@@ -237,6 +237,9 @@ pub struct Finished {
     pub run_s: Option<u64>,
     /// The run step's `timeout-minutes` on GitHub, when the run went through it.
     pub timeout_min: Option<u64>,
+    /// The OS and architecture the runner said it ran on (`Linux/X64`), from `result.json`;
+    /// `None` when it did not say (older runners, sharded and cut runs).
+    pub platform: Option<String>,
     /// "ran on GitHub (ubuntu-latest), run <url>, picked up after 6 s".
     pub ran_on: String,
     /// A sharded run's shards (#701), in shard order; `output` and `code` are their merge.
@@ -271,6 +274,10 @@ pub fn environmental(e: &str) -> Option<&str> {
     e.strip_prefix(ENV_MARK)
 }
 
+/// The environment variable that carries a suite run's first list (newline-separated test
+/// names) from the step to the point where its `RunSpec` is built; it is not sent as such.
+pub const FIRST_TESTS_ENV: &str = "MASON_FIRST_TESTS";
+
 /// What a run needs. Everything here comes from MASON's pinned definition and its own state,
 /// never from the task's tree.
 #[derive(Clone, Debug)]
@@ -296,6 +303,9 @@ pub struct RunSpec {
     pub only: Vec<u32>,
     /// Each shard's tests, indexed from 0, for the runner to take its own from `.mason/run.json`.
     pub shard_lists: Vec<Vec<String>>,
+    /// The task's own reds, which each shard runs before its other tests (`.mason/run.json`
+    /// `first`, read by scripts/test-shard.py). Empty: no test goes first.
+    pub first: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -380,6 +390,19 @@ impl Clock for SystemClock {
     }
     fn sleep(&self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+impl Site {
+    /// A `github_only` suite's site: the run never comes back to this machine or moves to a node,
+    /// whatever the mode says. It waits on GitHub instead.
+    pub fn never_here(mut self) -> Site {
+        self.fallback_local = false;
+        self.spill_after = None;
+        self.local_room = None;
+        self.local_barred = None;
+        self.node_move = None;
+        self
     }
 }
 
@@ -811,6 +834,12 @@ struct OwnRun {
     read_ms: u64,
     /// Jobs GitHub reports completed.
     done: u32,
+    /// Jobs queued, in progress, and of those the ones on macOS runners.
+    queued: u32,
+    running: u32,
+    macos_live: u32,
+    /// The jobs were read at least once.
+    jobs_read: bool,
     /// Queued for [`GHOST_AGE_S`] with no job: not asked about again.
     ghost: bool,
 }
@@ -860,6 +889,29 @@ impl AccountJobs {
         self.repos
             .values()
             .flat_map(|st| st.own_runs.iter().map(|(id, r)| (*id, r.done)))
+            .collect()
+    }
+
+    /// What GitHub's job list says of each of MASON's own runs in the lists, by run id.
+    pub fn own_jobs(&self) -> std::collections::BTreeMap<u64, OwnJobs> {
+        self.repos
+            .iter()
+            .flat_map(|(repo, st)| {
+                st.own_runs.iter().map(|(id, r)| {
+                    (
+                        *id,
+                        OwnJobs {
+                            repo: repo.clone(),
+                            done: r.done,
+                            queued: r.queued,
+                            running: r.running,
+                            macos: r.macos_live,
+                            jobs_read: r.jobs_read,
+                            ghost: r.ghost,
+                        },
+                    )
+                })
+            })
             .collect()
     }
 }
@@ -1046,6 +1098,14 @@ impl AccountJobs {
             {
                 run.etag = etag;
                 run.done = jobs.iter().filter(|j| j.status == "completed").count() as u32;
+                run.queued = jobs.iter().filter(|j| j.status == "queued").count() as u32;
+                run.running = jobs.iter().filter(|j| j.status == "in_progress").count() as u32;
+                run.macos_live = jobs
+                    .iter()
+                    .filter(|j| matches!(j.status.as_str(), "queued" | "in_progress"))
+                    .filter(|j| job_is_macos(j))
+                    .count() as u32;
+                run.jobs_read = true;
                 run.ghost = is_ghost_run(*list, created, jobs.is_empty(), now_ms);
             }
         }
@@ -1068,6 +1128,7 @@ pub fn spawn_other_workflows(d: &Arc<Daemon>) {
         return;
     }
     let mut seen = AccountJobs::default();
+    let mut reconciler = Reconciler::default();
     let mut every = OTHER_WORKFLOWS_EVERY_S;
     crate::bg::spawn_loop(d, "other-workflows", move |weak| {
         crate::bg::sleep(Duration::from_secs(every));
@@ -1092,11 +1153,467 @@ pub fn spawn_other_workflows(d: &Arc<Daemon>) {
                 Some((r, gh))
             })
             .collect();
-        d.broker
-            .set_other_jobs(seen.poll(&sources, crate::daemon::now_ms()));
+        let now = crate::daemon::now_ms();
+        let mut other = seen.poll(&sources, now);
         shrink_adopted(&d.broker, &seen.own_done());
+        let env = DaemonReconcileEnv {
+            d: &d,
+            sources: &sources,
+            now,
+        };
+        let complete = !other.stale && other.not_counted.is_empty();
+        let view = reconciler.pass(&d.broker, &seen.own_jobs(), &mut other, complete, &env, now);
+        *RECONCILE_VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        d.broker.set_other_jobs(other);
         true
     });
+}
+
+// ---- the reconcile against GitHub's job list ---------------------------------------------------
+
+/// What GitHub's job list says of one of MASON's own runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnJobs {
+    pub repo: String,
+    pub done: u32,
+    pub queued: u32,
+    pub running: u32,
+    /// Of the queued and running ones, the jobs on macOS runners.
+    pub macos: u32,
+    /// The jobs were read at least once.
+    pub jobs_read: bool,
+    /// Queued with no job for [`GHOST_AGE_S`]: GitHub will never run it.
+    pub ghost: bool,
+}
+
+impl OwnJobs {
+    /// Jobs queued or in progress.
+    pub fn live(&self) -> u32 {
+        self.queued + self.running
+    }
+    /// Does the run count: its jobs are known, it is not a ghost and it has live jobs.
+    fn counts(&self) -> bool {
+        self.jobs_read && !self.ghost && self.live() > 0
+    }
+}
+
+/// A hold of runner units for a remote run: a lease's grant or an adopted run.
+#[derive(Clone)]
+pub enum HoldTarget {
+    Lease(Grant),
+    /// The broker's holder id.
+    Adopted(u64),
+}
+
+/// One remote hold, with the GitHub run it is for when that is known.
+#[derive(Clone)]
+pub struct HoldRef {
+    pub run_id: Option<u64>,
+    pub label: String,
+    /// The runner units held (`gha`, `gha-macos`).
+    pub units: std::collections::BTreeMap<String, u32>,
+    pub target: HoldTarget,
+}
+
+/// A hold to cut: the pools to `want`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shrink {
+    pub run_id: u64,
+    pub label: String,
+    pub held: std::collections::BTreeMap<String, u32>,
+    pub want: std::collections::BTreeMap<String, u32>,
+}
+
+/// A run of MASON's that no hold, lease or record names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unowned {
+    pub run_id: u64,
+    pub repo: String,
+    pub queued: u32,
+    pub running: u32,
+    pub macos: u32,
+}
+
+/// What one reconcile decided. Pure.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub shrink: Vec<Shrink>,
+    /// Every unowned run with jobs, the ones to cancel included.
+    pub unowned: Vec<Unowned>,
+    /// The unowned runs that have been unowned longer than the grace.
+    pub cancel: Vec<u64>,
+    /// `run <id> (<label>): held H, jobs J`, after the shrinks.
+    pub mismatches: Vec<String>,
+    /// Runner units the holds keep after the shrinks, and the jobs MASON's runs have live.
+    pub held: u32,
+    pub jobs: u32,
+}
+
+/// Decide the reconcile: cut each hold to the jobs GitHub still has live for its run (never
+/// grow one), find the runs that nothing names (`records` are the run ids the records name) and
+/// say which have been unowned for longer than `grace_ms` (`since` is the memory of when each was
+/// first seen). `complete`: GitHub's lists were read in full, so a hold whose run is in neither
+/// is shown as having no jobs. Pure.
+pub fn reconcile_plan(
+    holds: &[HoldRef],
+    own: &std::collections::BTreeMap<u64, OwnJobs>,
+    records: &std::collections::BTreeSet<u64>,
+    since: &mut std::collections::BTreeMap<u64, u64>,
+    complete: bool,
+    grace_ms: u64,
+    now_ms: u64,
+) -> Plan {
+    use mason_scheduler::{GHA, GHA_MACOS};
+    let mut plan = Plan::default();
+    let named: std::collections::BTreeSet<u64> = holds.iter().filter_map(|h| h.run_id).collect();
+    for h in holds {
+        let held_gha = h.units.get(GHA).copied().unwrap_or(0);
+        let Some(rid) = h.run_id else {
+            plan.held += held_gha;
+            continue;
+        };
+        let Some(j) = own.get(&rid) else {
+            plan.held += held_gha;
+            if complete && held_gha > 0 {
+                plan.mismatches.push(format!(
+                    "run {rid} ({}): held {held_gha}, jobs 0",
+                    h.label
+                ));
+            }
+            continue;
+        };
+        let mut after = held_gha;
+        if j.counts() {
+            let mut want = std::collections::BTreeMap::new();
+            for (pool, live) in [(GHA, j.live()), (GHA_MACOS, j.macos)] {
+                if h.units.get(pool).copied().unwrap_or(0) > live {
+                    want.insert(pool.to_string(), live);
+                }
+            }
+            if let Some(w) = want.get(GHA) {
+                after = *w;
+            }
+            if !want.is_empty() {
+                plan.shrink.push(Shrink {
+                    run_id: rid,
+                    label: h.label.clone(),
+                    held: h.units.clone(),
+                    want,
+                });
+            }
+        }
+        plan.held += after;
+        if j.jobs_read && !j.ghost && after != j.live() {
+            plan.mismatches.push(format!(
+                "run {rid} ({}): held {after}, jobs {}",
+                h.label,
+                j.live()
+            ));
+        }
+    }
+    let mut unowned_now = std::collections::BTreeSet::new();
+    for (rid, j) in own {
+        if j.counts() {
+            plan.jobs += j.live();
+        }
+        if !j.counts() || named.contains(rid) || records.contains(rid) {
+            continue;
+        }
+        unowned_now.insert(*rid);
+        let first = *since.entry(*rid).or_insert(now_ms);
+        if now_ms.saturating_sub(first) > grace_ms {
+            plan.cancel.push(*rid);
+        }
+        plan.unowned.push(Unowned {
+            run_id: *rid,
+            repo: j.repo.clone(),
+            queued: j.queued,
+            running: j.running,
+            macos: j.macos,
+        });
+        plan.held += j.live();
+    }
+    since.retain(|r, _| unowned_now.contains(r));
+    plan
+}
+
+/// Passes in a row the held units and MASON's live jobs may differ by more than
+/// [`DRIFT_TOLERANCE`] before `gha_drift` rises.
+pub const DRIFT_PASSES: u32 = 5;
+/// The difference the drift alert tolerates.
+pub const DRIFT_TOLERANCE: u32 = 2;
+
+/// Counts the passes in a row the held units and the live jobs differ by more than
+/// [`DRIFT_TOLERANCE`].
+#[derive(Clone, Debug, Default)]
+pub struct DriftWatch {
+    over: u32,
+}
+
+impl DriftWatch {
+    /// One pass, after the shrinks and the unowned count acted. `true`: the alert is up.
+    pub fn pass(&mut self, held: u32, jobs: u32) -> bool {
+        if held.abs_diff(jobs) > DRIFT_TOLERANCE {
+            self.over = self.over.saturating_add(1);
+        } else {
+            self.over = 0;
+        }
+        self.over >= DRIFT_PASSES
+    }
+}
+
+/// What the status shows of the last reconcile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileView {
+    pub github_running: u32,
+    pub github_queued: u32,
+    pub held: u32,
+    pub mismatches: Vec<String>,
+    pub unowned: Vec<String>,
+    /// The `gha_drift` alert text, while it is up.
+    pub drift: Option<String>,
+}
+
+static RECONCILE_VIEW: Mutex<Option<ReconcileView>> = Mutex::new(None);
+
+/// The last reconcile's view, for `mason status` (none before the first pass).
+pub fn reconcile_view() -> Option<ReconcileView> {
+    RECONCILE_VIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// The `gha_drift` alert, while it is up: `(key, kind, text)`.
+pub fn gha_drift_alert() -> Option<(String, String, String)> {
+    let text = reconcile_view()?.drift?;
+    Some(("gha_drift".into(), "environment".into(), text))
+}
+
+/// What the reconcile asks of the outside world.
+pub trait ReconcileEnv {
+    /// The remote holds: leases' and adopted runs'.
+    fn holds(&self) -> Vec<HoldRef>;
+    /// The run ids the records name; `full`: every task's records, else the recent ones.
+    fn records(&self, full: bool) -> std::collections::BTreeSet<u64>;
+    /// Cancel an unowned run of `repo` and delete its ref; the ref, when it was cancelled.
+    fn cancel(&self, repo: &str, run: u64) -> Option<String>;
+}
+
+/// The reconcile's memory between passes.
+#[derive(Default)]
+pub struct Reconciler {
+    since: std::collections::BTreeMap<u64, u64>,
+    drift: DriftWatch,
+    /// How long a run is unowned before it is cancelled; 0: [`RECONCILE_GRACE_MS`].
+    pub grace_ms: u64,
+}
+
+/// A run nothing names is cancelled after this long (the record orphan window's floor).
+pub const RECONCILE_GRACE_MS: u64 = 30 * 60 * 1000;
+
+impl Reconciler {
+    /// A reconcile that cancels a run once it has been unowned for longer than `grace_ms`.
+    pub fn with_grace(grace_ms: u64) -> Self {
+        Reconciler {
+            grace_ms,
+            ..Default::default()
+        }
+    }
+
+    /// One pass, from GitHub's job list: cut the holds to the jobs still live, count the
+    /// unowned runs in `other` and cancel the ones unowned past the grace. Returns what to show.
+    pub fn pass(
+        &mut self,
+        b: &crate::sched::Broker,
+        own: &std::collections::BTreeMap<u64, OwnJobs>,
+        other: &mut crate::sched::OtherJobs,
+        complete: bool,
+        env: &dyn ReconcileEnv,
+        now_ms: u64,
+    ) -> ReconcileView {
+        let grace = if self.grace_ms == 0 {
+            RECONCILE_GRACE_MS
+        } else {
+            self.grace_ms
+        };
+        let holds = env.holds();
+        let mut plan = reconcile_plan(
+            &holds,
+            own,
+            &env.records(false),
+            &mut self.since,
+            complete,
+            grace,
+            now_ms,
+        );
+        for sh in &plan.shrink {
+            for h in holds.iter().filter(|h| h.run_id == Some(sh.run_id)) {
+                let cut = match &h.target {
+                    HoldTarget::Lease(g) => g.shrink_to(&sh.want),
+                    HoldTarget::Adopted(id) => b.shrink_remote_to(*id, &sh.want),
+                };
+                for (pool, held, now) in cut {
+                    tracing::info!(
+                        key = %h.label, %pool, held, now, run = sh.run_id,
+                        "GitHub has fewer jobs of the run than units held: gave back the rest"
+                    );
+                }
+            }
+        }
+        // A cancel is made only after a full walk of the records still names nothing.
+        if !plan.cancel.is_empty() {
+            let fresh = env.records(true);
+            let mut cancelled = vec![];
+            for rid in plan.cancel.clone() {
+                if fresh.contains(&rid) {
+                    continue;
+                }
+                let Some(u) = plan.unowned.iter().find(|u| u.run_id == rid) else {
+                    continue;
+                };
+                if let Some(git_ref) = env.cancel(&u.repo, rid) {
+                    tracing::warn!(run = rid, ref_name = %git_ref, "cancelled an own run no record names");
+                    cancelled.push(rid);
+                }
+            }
+            for rid in &cancelled {
+                if let Some(u) = plan.unowned.iter().find(|u| u.run_id == *rid) {
+                    plan.held = plan.held.saturating_sub(u.queued + u.running);
+                    plan.jobs = plan.jobs.saturating_sub(u.queued + u.running);
+                }
+                self.since.remove(rid);
+            }
+            plan.unowned.retain(|u| !cancelled.contains(&u.run_id));
+        }
+        // The runs nothing names are counted against the pool at once.
+        let mut parts = vec![];
+        for u in &plan.unowned {
+            other.gha_running += u.running;
+            other.gha_queued += u.queued;
+            other.macos_running += u.macos.min(u.running);
+            other.macos_queued += u.macos.saturating_sub(u.running);
+            parts.push(format!("unowned run {} {} jobs", u.run_id, u.running + u.queued));
+        }
+        if !parts.is_empty() {
+            if !other.label.is_empty() {
+                other.label.push_str(", ");
+            }
+            other.label.push_str(&parts.join(", "));
+        }
+        let mut view = ReconcileView {
+            held: plan.held,
+            mismatches: plan.mismatches.clone(),
+            unowned: plan
+                .unowned
+                .iter()
+                .map(|u| format!("unowned run {}: {} jobs", u.run_id, u.queued + u.running))
+                .collect(),
+            ..Default::default()
+        };
+        for j in own.values().filter(|j| j.jobs_read && !j.ghost) {
+            view.github_running += j.running;
+            view.github_queued += j.queued;
+        }
+        if self.drift.pass(plan.held, plan.jobs) {
+            let runs: Vec<String> = plan
+                .mismatches
+                .iter()
+                .cloned()
+                .chain(view.unowned.iter().cloned())
+                .collect();
+            view.drift = Some(format!(
+                "MASON holds {} runner units and GitHub runs {} of its jobs: {}",
+                plan.held,
+                plan.jobs,
+                runs.join("; ")
+            ));
+        }
+        view
+    }
+}
+
+/// Cancel one of MASON's own runs that nothing names (refused for a run on any other ref);
+/// the run, when it is cancelled or GitHub has finished it already.
+pub fn cancel_unowned_run(gh: &GitHub, run: u64) -> Option<ActionRun> {
+    let (r, _) = gh.run_changed(run, None).ok()??;
+    if r.status != "completed" {
+        gh.cancel_own_run(&r).ok()?;
+    }
+    Some(r)
+}
+
+struct DaemonReconcileEnv<'a> {
+    d: &'a Arc<Daemon>,
+    sources: &'a [(AccountRepo, GitHub)],
+    now: u64,
+}
+
+impl ReconcileEnv for DaemonReconcileEnv<'_> {
+    fn holds(&self) -> Vec<HoldRef> {
+        let mut out = vec![];
+        for h in lease_holds() {
+            let units: std::collections::BTreeMap<String, u32> = h
+                .grant
+                .units()
+                .into_iter()
+                .filter(|(k, _)| mason_scheduler::is_gha_pool(k))
+                .collect();
+            out.push(HoldRef {
+                run_id: State::load(&h.record).and_then(|s| s.run_id),
+                label: h.label.clone(),
+                units,
+                target: HoldTarget::Lease(h.grant.clone()),
+            });
+        }
+        for (id, _key, record, units) in self.d.broker.adopted_remote_held() {
+            out.push(HoldRef {
+                run_id: State::load(&record).and_then(|s| s.run_id),
+                label: out_label(&record),
+                units,
+                target: HoldTarget::Adopted(id),
+            });
+        }
+        out
+    }
+
+    fn records(&self, full: bool) -> std::collections::BTreeSet<u64> {
+        let roots = record_roots(
+            self.d,
+            self.now,
+            full,
+            vec![
+                self.d.cfg.landing_dir(),
+                self.d.cfg.data_dir.join("checks"),
+            ],
+        );
+        run_records(&roots)
+            .iter()
+            .filter_map(|r| State::load(r).and_then(|s| s.run_id))
+            .collect()
+    }
+
+    fn cancel(&self, repo: &str, run: u64) -> Option<String> {
+        let gh = &self.sources.iter().find(|(r, _)| r.repo == repo)?.1;
+        let r = cancel_unowned_run(gh, run)?;
+        // The ref goes with it, through a project whose remote is this repository.
+        for p in self.d.projects().values() {
+            let Some(rc) = &p.services.remote else {
+                continue;
+            };
+            if rc.repo != repo {
+                continue;
+            }
+            if let Some(site) = site_for(self.d, &p.id, &p.path) {
+                let target = format!("refs/heads/{}", r.branch);
+                if git::run(&site.cwd, &["push", &site.remote, "--delete", &target]).is_ok() {
+                    delete_ref_caches(&site, &target);
+                }
+                break;
+            }
+        }
+        Some(r.branch)
+    }
 }
 
 // ---- the snapshot -----------------------------------------------------------------------------
@@ -1181,6 +1698,7 @@ pub fn run_json(spec: &RunSpec) -> String {
         "shards": spec.shards.max(1),
         "matrix": spec.active(),
         "shard_lists": spec.shard_lists,
+        "first": spec.first,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -1585,6 +2103,8 @@ struct State {
     run_s: Option<u64>,
     /// The run step's `timeout-minutes`.
     timeout_min: Option<u64>,
+    /// The runner's `OS/ARCH` from `result.json`, empty when not said.
+    platform: String,
     /// The shards of the run, 1-based; empty for a run that is not sharded.
     shards: Vec<u32>,
     /// What each collected shard sent besides its output (`<id>.shard-<k>.log`), so a daemon
@@ -1636,6 +2156,7 @@ impl State {
                 ("phase", self.phase.clone()),
                 ("run_s", opt(self.run_s)),
                 ("timeout_min", opt(self.timeout_min)),
+                ("platform", self.platform.clone()),
                 (
                     "parts",
                     self.parts
@@ -1692,6 +2213,7 @@ impl State {
             phase: s("phase"),
             run_s: n("run_s"),
             timeout_min: n("timeout_min"),
+            platform: s("platform"),
             shards: s("shards")
                 .split(',')
                 .filter_map(|v| v.parse().ok())
@@ -2037,7 +2559,9 @@ fn sweep_stale_refs_now(d: &Daemon, now: u64) {
 
 // ---- running ----------------------------------------------------------------------------------
 
+// `Finished` is passed by value everywhere a run ends; boxing it would touch every caller.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Finished),
     /// The owner skipped or forced, or the task is gone: the run was cancelled.
@@ -2345,6 +2869,9 @@ struct Artifact {
     run_s: u64,
     /// `"build"` or `"run"`: where the run ended; absent from older runners.
     phase: Option<String>,
+    /// The runner's OS (`RUNNER_OS`) and architecture (`RUNNER_ARCH`); absent from older runners.
+    os: Option<String>,
+    arch: Option<String>,
     /// The results file(s) the suite names, as paths relative to the worktree.
     results: Vec<(PathBuf, Vec<u8>)>,
 }
@@ -2416,6 +2943,11 @@ fn read_artifact(zip: &Path, into: &Path) -> Result<Artifact, String> {
         phase: v["phase"]
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
+            .map(str::to_string),
+        os: v["os"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        arch: v["arch"]
+            .as_str()
+            .filter(|s| !s.is_empty())
             .map(str::to_string),
         results: regular_files(&into.join("results")),
     })
@@ -2508,6 +3040,7 @@ fn finished_from(st: &State, log: &Path) -> Finished {
         phase: Some(st.phase.clone()).filter(|p| !p.is_empty()),
         run_s: st.run_s,
         timeout_min: st.timeout_min,
+        platform: Some(st.platform.clone()).filter(|p| !p.is_empty()),
         ran_on: st.where_text(),
         parts,
         missing: vec![],
@@ -2949,6 +3482,7 @@ pub fn execute(
                         phase: None,
                         run_s: None,
                         timeout_min: Some(step_timeout_min(spec.limit)),
+                        platform: None,
                         ran_on,
                         parts,
                         missing,
@@ -2993,6 +3527,11 @@ pub fn execute(
                 st.ran_ms = Some((a.build_s + a.run_s) * 1000);
                 st.phase = a.phase.clone().unwrap_or_default();
                 st.run_s = Some(a.run_s);
+                st.platform = match (&a.os, &a.arch) {
+                    (Some(o), Some(h)) => format!("{o}/{h}"),
+                    (Some(o), None) => o.clone(),
+                    _ => String::new(),
+                };
                 st.timeout_min = Some(step_timeout_min(spec.limit));
                 st.collected = true;
                 st.save(&rec);
@@ -4206,6 +4745,26 @@ impl Grant {
         if let Some((dir, id)) = &g.hold {
             set_hold_units(dir, id, &g.held);
         }
+    }
+    /// Cut the grant to `want` units of each pool named there when it holds more (GitHub has
+    /// fewer jobs of the run live). Never grows it. The lease keeps working: collecting results
+    /// needs no runner. Returns `(pool, held, now)` for each pool cut.
+    pub fn shrink_to(
+        &self,
+        want: &std::collections::BTreeMap<String, u32>,
+    ) -> Vec<(String, u32, u32)> {
+        let held = self.units();
+        let mut give = std::collections::BTreeMap::new();
+        let mut out = vec![];
+        for (pool, w) in want {
+            let h = held.get(pool).copied().unwrap_or(0);
+            if *w < h {
+                give.insert(pool.clone(), h - *w);
+                out.push((pool.clone(), h, *w));
+            }
+        }
+        self.give(&give);
+        out
     }
     /// Shards of the run are made again: ask for `units`, at the rank and from the wait start
     /// the run had (#820), and wait. What is still held is given back first. `false`: the
@@ -6433,6 +6992,7 @@ pub fn spec_for(
         shards: 0,
         only: vec![],
         shard_lists: vec![],
+        first: vec![],
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
@@ -7274,6 +7834,7 @@ mod tests {
             shards: 0,
             only: vec![],
             shard_lists: vec![],
+            first: vec![],
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,
@@ -8153,6 +8714,36 @@ mod tests {
             };
             assert_eq!(f.code, 1);
             assert_eq!(f.phase.as_deref(), want, "said {said:?}");
+        }
+    }
+
+    #[test]
+    fn read_artifact_reads_os_and_arch_when_present_and_none_when_absent() {
+        for (meta, want) in [
+            (
+                "{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2,\"os\":\"Windows\",\"arch\":\"X64\"}",
+                (Some("Windows"), Some("X64")),
+            ),
+            ("{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2}", (None, None)),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let src = t.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("output.log"), "ok\n").unwrap();
+            std::fs::write(src.join("result.json"), meta).unwrap();
+            let zip = t.path().join("a.zip");
+            let o = Command::new("zip")
+                .arg("-qr")
+                .arg(&zip)
+                .args(["output.log", "result.json"])
+                .current_dir(&src)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            let into = t.path().join("into");
+            std::fs::create_dir_all(&into).unwrap();
+            let a = read_artifact(&zip, &into).unwrap();
+            assert_eq!((a.os.as_deref(), a.arch.as_deref()), want);
         }
     }
 
@@ -9768,6 +10359,26 @@ mod tests {
         let s2 = site(&r2, gh2, clock(), true);
         let out = run_or_fallback(&s2, &spec("x7"), logs.path(), &|| None, &Grant::test()).unwrap();
         assert!(out.is_none());
+    }
+
+    /// A `github_only` run (its command refuses a Mac without CI) that no runner picks up is
+    /// never run here: not at the timeout, not as a favor-remote spill. It ends as an
+    /// environmental failure instead.
+    #[test]
+    fn a_github_only_run_is_never_taken_back_here() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let mut s = site(&r, gh, clock(), true);
+        s.spill_after = Some(Duration::from_secs(30));
+        s.local_room = Some(Arc::new(|| None));
+        let s = s.never_here();
+        assert!(!s.fallback_local && s.local_room.is_none() && s.spill_after.is_none());
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(&s, &spec("x7g"), logs.path(), &|| None, &Grant::test());
+        assert!(!matches!(out, Ok(None)), "a github_only run came back here");
     }
 
     /// A room function that says no (with a reason) for its first `no_for` asks and room after,
@@ -13263,5 +13874,225 @@ mod tests {
                 assert_eq!(st.cancelled_by, by);
             }
         }
+    }
+
+    // ---- the reconcile against GitHub's job list ----
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Default)]
+    struct FakeEnv {
+        holds: Vec<HoldRef>,
+        records: BTreeSet<u64>,
+        cancelled: Mutex<Vec<u64>>,
+    }
+
+    impl ReconcileEnv for FakeEnv {
+        fn holds(&self) -> Vec<HoldRef> {
+            self.holds.clone()
+        }
+        fn records(&self, _full: bool) -> BTreeSet<u64> {
+            self.records.clone()
+        }
+        fn cancel(&self, _repo: &str, run: u64) -> Option<String> {
+            self.cancelled.lock().unwrap().push(run);
+            Some(format!("mason/run/{run}"))
+        }
+    }
+
+    fn own_run(id: u64, queued: u32, running: u32, macos: u32, done: u32) -> (u64, OwnJobs) {
+        (
+            id,
+            OwnJobs {
+                repo: "o/mason".into(),
+                done,
+                queued,
+                running,
+                macos,
+                jobs_read: true,
+                ghost: false,
+            },
+        )
+    }
+
+    fn lease_hold(b: &Arc<crate::sched::Broker>, run: u64, units: &[(&str, u32)]) -> HoldRef {
+        let lease = b
+            .acquire(
+                mason_core::TaskId(run),
+                "#1 test step",
+                mason_scheduler::Rank::new(false, 3, 0, run, run, false),
+                mason_scheduler::Needs::of(units),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        let grant = Grant::of(lease);
+        HoldRef {
+            run_id: Some(run),
+            label: "#1 test step".into(),
+            units: grant.units(),
+            target: HoldTarget::Lease(grant),
+        }
+    }
+
+    fn reconcile_once(
+        r: &mut Reconciler,
+        b: &Arc<crate::sched::Broker>,
+        own: &BTreeMap<u64, OwnJobs>,
+        env: &FakeEnv,
+        now: u64,
+    ) -> (ReconcileView, crate::sched::OtherJobs) {
+        let mut other = crate::sched::OtherJobs::default();
+        let v = r.pass(b, own, &mut other, true, env, now);
+        (v, other)
+    }
+
+    #[test]
+    fn a_leased_split_run_gives_back_the_units_of_jobs_github_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let hold = lease_hold(&b, 5, &[("gha", 8)]);
+        let HoldTarget::Lease(grant) = hold.target.clone() else {
+            unreachable!()
+        };
+        assert_eq!(b.used("gha"), 8);
+        let env = FakeEnv {
+            holds: vec![hold],
+            ..Default::default()
+        };
+        let own = BTreeMap::from([own_run(5, 0, 3, 0, 5)]);
+        let mut r = Reconciler::default();
+        let (view, _) = reconcile_once(&mut r, &b, &own, &env, 1);
+        assert_eq!(b.used("gha"), 3);
+        assert_eq!(grant.units(), units_of(3));
+        assert_eq!(view.held, 3);
+        assert!(view.mismatches.is_empty(), "{:?}", view.mismatches);
+    }
+
+    #[test]
+    fn a_hold_never_grows_from_the_job_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let hold = lease_hold(&b, 5, &[("gha", 3)]);
+        let env = FakeEnv {
+            holds: vec![hold],
+            ..Default::default()
+        };
+        let own = BTreeMap::from([own_run(5, 2, 6, 0, 0)]);
+        let mut r = Reconciler::default();
+        let (view, _) = reconcile_once(&mut r, &b, &own, &env, 1);
+        assert_eq!(b.used("gha"), 3);
+        assert_eq!(view.mismatches, vec!["run 5 (#1 test step): held 3, jobs 8"]);
+    }
+
+    #[test]
+    fn a_macos_hold_shrinks_with_its_macos_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 8, 4, 0);
+        let hold = lease_hold(&b, 6, &[("gha", 4), ("gha-macos", 4)]);
+        let env = FakeEnv {
+            holds: vec![hold],
+            ..Default::default()
+        };
+        let own = BTreeMap::from([own_run(6, 0, 2, 2, 2)]);
+        let mut r = Reconciler::default();
+        reconcile_once(&mut r, &b, &own, &env, 1);
+        assert_eq!((b.used("gha"), b.used("gha-macos")), (2, 2));
+    }
+
+    #[test]
+    fn an_own_run_no_record_names_is_counted_then_cancelled_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let env = FakeEnv::default();
+        let own = BTreeMap::from([own_run(77, 0, 2, 0, 0)]);
+        let mut r = Reconciler {
+            grace_ms: 1000,
+            ..Default::default()
+        };
+        let (view, other) = reconcile_once(&mut r, &b, &own, &env, 10);
+        assert_eq!(other.gha_running, 2);
+        assert!(other.label.contains("unowned run 77"), "{}", other.label);
+        assert_eq!(view.unowned, vec!["unowned run 77: 2 jobs"]);
+        assert!(env.cancelled.lock().unwrap().is_empty());
+        let (view, other) = reconcile_once(&mut r, &b, &own, &env, 10 + 1001);
+        assert_eq!(*env.cancelled.lock().unwrap(), vec![77]);
+        assert_eq!(other.gha_running, 0, "the count is dropped with the run");
+        assert!(view.unowned.is_empty());
+    }
+
+    #[test]
+    fn an_unowned_run_inside_the_grace_is_counted_and_not_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let env = FakeEnv::default();
+        let own = BTreeMap::from([own_run(78, 1, 1, 0, 0)]);
+        let mut r = Reconciler {
+            grace_ms: 1000,
+            ..Default::default()
+        };
+        for now in [10, 500, 1010] {
+            let (_, other) = reconcile_once(&mut r, &b, &own, &env, now);
+            assert_eq!((other.gha_running, other.gha_queued), (1, 1));
+        }
+        assert!(env.cancelled.lock().unwrap().is_empty());
+        // A record that names it makes it owned again, and the clock starts over.
+        let named = FakeEnv {
+            records: BTreeSet::from([78]),
+            ..Default::default()
+        };
+        let (_, other) = reconcile_once(&mut r, &b, &own, &named, 5000);
+        assert_eq!(other.gha_running, 0);
+    }
+
+    #[test]
+    fn a_ghost_run_is_neither_counted_nor_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let env = FakeEnv::default();
+        let mut ghost = own_run(47899956152, 3, 0, 0, 0);
+        ghost.1.ghost = true;
+        let own = BTreeMap::from([ghost]);
+        let mut r = Reconciler {
+            grace_ms: 1,
+            ..Default::default()
+        };
+        for now in [10, 100, 10_000] {
+            let (view, other) = reconcile_once(&mut r, &b, &own, &env, now);
+            assert_eq!((other.gha_running, other.gha_queued), (0, 0));
+            assert!(view.unowned.is_empty());
+        }
+        assert!(env.cancelled.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn drift_alert_rises_after_five_passes_over_two_and_clears_within_two() {
+        let mut w = DriftWatch::default();
+        for _ in 0..4 {
+            assert!(!w.pass(10, 7), "three apart, but not five passes yet");
+        }
+        assert!(w.pass(10, 7), "the fifth pass in a row");
+        assert!(w.pass(10, 6));
+        assert!(!w.pass(10, 8), "within two: cleared");
+        assert!(!w.pass(10, 7), "the count starts over");
+        // Two apart never rises.
+        let mut w = DriftWatch::default();
+        assert!((0..20).all(|_| !w.pass(9, 7)));
+        // Through the reconcile: holds of 3 units against a run with 0 live jobs read.
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::sched::tests::runner_broker(dir.path(), 20, 2, 0);
+        let hold = lease_hold(&b, 5, &[("gha", 6)]);
+        let env = FakeEnv {
+            holds: vec![hold],
+            ..Default::default()
+        };
+        let own = BTreeMap::new();
+        let mut r = Reconciler::default();
+        let mut last = ReconcileView::default();
+        for i in 0..5 {
+            last = reconcile_once(&mut r, &b, &own, &env, i).0;
+            assert_eq!(last.drift.is_some(), i == 4, "pass {i}");
+        }
+        assert!(last.drift.unwrap().contains("run 5"), "names the run");
     }
 }

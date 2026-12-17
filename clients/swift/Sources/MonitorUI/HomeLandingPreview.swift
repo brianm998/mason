@@ -68,10 +68,16 @@ private struct HomeLandingProject: View {
                 Button {
                     if i < project.batchIds.count { model.go(.landingBatch(project.batchIds[i])) }
                 } label: {
-                    Text(summary).font(theme.small()).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                    Text(summary).font(theme.small())
+                        .foregroundStyle(batchSeverityColor(i < project.batchSeverities.count ? project.batchSeverities[i] : "", theme))
+                        .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("home:landing-batch:\(i < project.batchIds.count ? project.batchIds[i] : 0)")
+            }
+
+            ForEach(project.batches.filter { !$0.steps.isEmpty }, id: \.id) { b in
+                LandingStepStripView(batch: b, compact: compact)
             }
 
             ForEach(Array(project.githubHeaders.enumerated()), id: \.offset) { _, g in

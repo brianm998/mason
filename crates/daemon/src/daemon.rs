@@ -188,6 +188,9 @@ pub struct Daemon {
     pub health_stuck: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The owner chose "Update now" while a takeover waits for landing batches.
     pub update_now: AtomicBool,
+    /// A newer update request offered while a built update waits for landing batches: it
+    /// replaces the waiting one (#3033). Latest wins.
+    pub update_replace: Mutex<Option<crate::update::Request>>,
     /// What the last look at the update channel found.
     pub update_check: Mutex<crate::update::Check>,
     /// An automatic update held for the gap: `(waiting since, next window)`, both in ms.
@@ -530,6 +533,7 @@ impl Daemon {
                 ..Default::default()
             }),
             update_now: AtomicBool::new(false),
+            update_replace: Mutex::new(None),
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
             debt_settle_wake: AtomicBool::new(false),
@@ -578,6 +582,8 @@ impl Daemon {
                     .join(mason_adapter_api::contract::TAKEOVER_MARKER),
             );
             crate::landing::abandon_left_behind(&d);
+            // The post-land hold and the post-land runs a restart cut off (#3012).
+            crate::landing::resume_post_land(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             crate::https_credentials::spawn_refresh(&d);

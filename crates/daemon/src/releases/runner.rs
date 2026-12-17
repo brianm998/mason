@@ -63,6 +63,10 @@ pub trait Host: Send + Sync {
     fn ci_reading(&self, sha: &str) -> Result<super::ci_read::CiReading, String> {
         self.ci(sha).map(super::ci_read::CiReading::plain)
     }
+    /// Between two looks at CI the gate is waiting for (a minute). Tests override it.
+    fn ci_pause(&self) {
+        std::thread::sleep(Duration::from_secs(60));
+    }
     /// The first secret the train lists that is missing (#1694's check), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
     /// A path the train needs at `sha` that is missing there (task 2526: the notes footer).
@@ -245,6 +249,14 @@ pub struct Runner {
     pub wait: Duration,
     /// Called at named points (`polling`, `step:<name>`); the tests and the exit script use it.
     pub hook: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+/// Polls of "no CI runs on it" (a sha just landed) before the wait gives up on runs appearing.
+const NO_RUNS_POLLS: u32 = 5;
+
+/// A reading worth asking again: runs still going or being rerun, or none yet.
+fn ci_waits(r: &super::ci_read::CiReading) -> bool {
+    r.ci == Ci::Unknown && (r.pending || r.why == "no CI runs on it")
 }
 
 fn ended_of(o: Outcome, e: &RunEvidence) -> Ended {
@@ -773,6 +785,19 @@ impl Runner {
             .map_err(|g| before(g.to_string()))
     }
 
+    fn note(&self, r: &BuildRecord, lines: &[String]) -> Result<(), Stop> {
+        for line in lines {
+            self.emit(EventKind::ReleaseNotesDrafted {
+                project: r.project,
+                train: r.train.clone(),
+                build: r.build,
+                text: line.clone(),
+            })
+            .map_err(|e| before(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn gate(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
         let w = self.world().map_err(|e| before(e.to_string()))?;
         let running = w
@@ -789,18 +814,57 @@ impl Runner {
         let local_sha = self.host.local_sha().map_err(before)?;
         let base_red = self.host.base_red().map_err(before)?;
         let remote_sha = self.host.remote_sha().map_err(before)?;
-        let reading = self.host.ci_reading(&local_sha).map_err(before)?;
+        let mut reading = self.host.ci_reading(&local_sha).map_err(before)?;
         // What MASON did to read it (a rerun of jobs that never got a runner) goes on record
         // even when the gate then waits.
-        for line in &reading.notes {
-            self.emit(EventKind::ReleaseNotesDrafted {
-                project: r.project,
-                train: r.train.clone(),
-                build: r.build,
-                text: line.clone(),
-            })
-            .map_err(|e| before(e.to_string()))?;
+        self.note(r, &reading.notes)?;
+        // CI that is still running, being rerun or not yet started is waited for, up to the
+        // train's bound (task 3060). A red or a real failure ends the wait at once; the
+        // override skips it; the checks of `gate` are the same afterwards.
+        let overridden = job
+            .ci_override
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let max_polls = job.train.ci_wait.max_minutes;
+        let (mut polls, mut empty, mut waited) = (0u32, 0u32, false);
+        let mut timed_out = false;
+        while !overridden && ci_waits(&reading) {
+            if polls >= max_polls || empty > NO_RUNS_POLLS {
+                timed_out = true;
+                break;
+            }
+            if !waited {
+                waited = true;
+                (self.hook)("gate:waiting");
+                self.note(
+                    r,
+                    &[format!(
+                        "waiting for CI on {}: {} (up to {} min)",
+                        &local_sha[..local_sha.len().min(10)],
+                        reading.why,
+                        max_polls
+                    )],
+                )?;
+            }
+            self.host.ci_pause();
+            polls += 1;
+            reading = self.host.ci_reading(&local_sha).map_err(before)?;
+            empty = if ci_waits(&reading) && !reading.pending {
+                empty + 1
+            } else {
+                0
+            };
+            self.note(r, &reading.notes)?;
         }
+        if waited {
+            let how = if timed_out {
+                format!("still not settled: {}", reading.why)
+            } else {
+                format!("{:?}", reading.ci)
+            };
+            self.note(r, &[format!("stopped waiting for CI after {polls} min: {how}")])?;
+        }
+        let waited_for = timed_out.then_some(polls);
         let facts = GateFacts {
             base_red,
             remote_sha,
@@ -815,11 +879,17 @@ impl Runner {
                     g.reason = format!("{why} ({})", g.reason);
                 }
             }
-            let more = if g.gate == mason_releases::release_run::Gate::CiNotGreen {
+            let mut more = if g.gate == mason_releases::release_run::Gate::CiNotGreen {
                 super::ci_read::suffix(&reading)
             } else {
                 String::new()
             };
+            if let (Some(n), true) = (
+                waited_for,
+                g.gate == mason_releases::release_run::Gate::CiNotGreen,
+            ) {
+                more.push_str(&format!("; still waiting after {n} min"));
+            }
             before(format!("{g}{more}"))
         })?;
         for line in log {

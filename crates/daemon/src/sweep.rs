@@ -305,6 +305,9 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
     // 4f. A test step whose only GitHub run was never polled: restart the step once (#2971).
     crate::never_polled::pass(d, &w, crate::daemon::now_ms());
 
+    // 4g. A test step open past `stuck_min` with no run open and no wait: restart it once.
+    crate::never_polled::silent_pass(d, &w, crate::daemon::now_ms());
+
     // 5. Projections that no longer match the log (every tenth pass; it replays everything).
     if st.passes.is_multiple_of(10) {
         if let Err(e) = d.store.verify() {

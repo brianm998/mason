@@ -717,6 +717,39 @@ impl Budget {
     }
 }
 
+/// The highest tier (C0 over C1 over C2 over C3) among `paths` by the manifest `tiers`. `None`
+/// when nothing can be placed: no manifest, or no paths. A path no rule names is C2 (the
+/// manifest's own default).
+pub fn change_tier(
+    tiers: &mason_definition::code_tiers::Tiers,
+    paths: &[String],
+) -> Option<mason_definition::code_tiers::Tier> {
+    if tiers.rules.is_empty() {
+        return None;
+    }
+    paths.iter().map(|p| tiers.tier_of(p, None).0).min()
+}
+
+/// The budget limit for a change of tier `change` (decision 2806, amending 1667). The scalar
+/// `impact_budget = "20m"` is every tier, as before. The table form budgets only a change whose
+/// highest tier is C2 or C3, by that tier's key; a C0 or C1 change, an unplaced one, or a tier the
+/// table does not name, is never budgeted.
+pub fn budget_limit(
+    scalar: Option<std::time::Duration>,
+    per_tier: &BTreeMap<String, std::time::Duration>,
+    change: Option<mason_definition::code_tiers::Tier>,
+) -> Option<std::time::Duration> {
+    use mason_definition::code_tiers::Tier;
+    if per_tier.is_empty() {
+        return scalar;
+    }
+    match change? {
+        Tier::C2 => per_tier.get("c2").copied(),
+        Tier::C3 => per_tier.get("c3").copied(),
+        Tier::C0 | Tier::C1 => None,
+    }
+}
+
 /// Shorten a long list of filters: every module whose tests the list picks entirely becomes one
 /// `module::` prefix.
 fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> {
@@ -3774,6 +3807,68 @@ mod tests {
         assert_eq!(names(&wait), ["new2"]);
         let (run, _) = budget(100, &[], &[]).split(ex(&[("x", 1)]));
         assert_eq!(names(&run), ["x"]);
+    }
+
+    fn tier_manifest() -> mason_definition::code_tiers::Tiers {
+        mason_definition::code_tiers::Tiers::parse(
+            "[[rule]]\ntier = \"C0\"\npaths = [\"core/**\"]\nreason = \"x\"\n\
+             [[rule]]\ntier = \"C1\"\npaths = [\"mid/**\"]\nreason = \"x\"\n\
+             [[rule]]\ntier = \"C3\"\npaths = [\"docs/**\", \"leaf/**\"]\nreason = \"x\"\n",
+        )
+        .unwrap()
+    }
+
+    fn per_tier() -> BTreeMap<String, std::time::Duration> {
+        [("c2", 300u64), ("c3", 120)]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), std::time::Duration::from_secs(v)))
+            .collect()
+    }
+
+    #[test]
+    fn the_change_tier_is_the_highest_of_its_paths_and_unplaced_without_a_manifest() {
+        use mason_definition::code_tiers::Tier;
+        let t = tier_manifest();
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(change_tier(&t, &p(&["leaf/a.rs"])), Some(Tier::C3));
+        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "other/b.rs"])), Some(Tier::C2));
+        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "mid/b.rs"])), Some(Tier::C1));
+        assert_eq!(change_tier(&t, &p(&["leaf/a.rs", "core/x.rs"])), Some(Tier::C0));
+        assert_eq!(change_tier(&Default::default(), &p(&["leaf/a.rs"])), None);
+        assert_eq!(change_tier(&t, &[]), None);
+    }
+
+    #[test]
+    fn a_tier_budget_applies_to_a_c2_or_c3_change_only() {
+        use mason_definition::code_tiers::Tier;
+        let m = std::time::Duration::from_secs;
+        let tiers = per_tier();
+        assert_eq!(budget_limit(None, &tiers, Some(Tier::C3)), Some(m(120)));
+        assert_eq!(budget_limit(None, &tiers, Some(Tier::C2)), Some(m(300)));
+        // A C0 or C1 change, and one the manifest cannot place, is never split.
+        assert_eq!(budget_limit(None, &tiers, Some(Tier::C0)), None);
+        assert_eq!(budget_limit(None, &tiers, Some(Tier::C1)), None);
+        assert_eq!(budget_limit(None, &tiers, None), None);
+        // The scalar form keeps its meaning: every tier, placed or not.
+        let none = BTreeMap::new();
+        assert_eq!(budget_limit(Some(m(60)), &none, Some(Tier::C0)), Some(m(60)));
+        assert_eq!(budget_limit(Some(m(60)), &none, None), Some(m(60)));
+        assert_eq!(budget_limit(None, &none, Some(Tier::C3)), None);
+    }
+
+    #[test]
+    fn a_c3_change_defers_the_picks_past_two_minutes_in_rank_order() {
+        use mason_definition::code_tiers::Tier;
+        let limit = budget_limit(None, &per_tier(), Some(Tier::C3)).unwrap();
+        // Each measured at 50 s: two fit in 2 m, the third waits, then everything after it.
+        let b = budget(
+            limit.as_millis() as u64,
+            &[("a", 50_000), ("b", 50_000), ("c", 50_000), ("d", 1_000)],
+            &[],
+        );
+        let (run, wait) = b.split(ex(&[("c", 1), ("a", 0), ("b", 1), ("d", 1)]));
+        assert_eq!(names(&run), ["a", "d", "b"]);
+        assert_eq!(names(&wait), ["c"]);
     }
 
     #[test]

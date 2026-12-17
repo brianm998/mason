@@ -29,8 +29,12 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
 - Never rerun the whole workspace to check a few failures.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
-- Deleting or renaming a test trips the weakening scan: in the same commit message and in the one
-  weakening question, name each removed test and the test (or deleted code) that replaces it; a waiver
+- Deleting or renaming a test trips the weakening scan: in the same commit message, name each removed
+  test and the test (or deleted code) that replaces it. At `submit_change` the trust reviewer judges
+  the finding first: if it approves, the waiver is recorded and the submission accepted; if it objects,
+  the submission is refused with its concerns. Ask the owner with the question key `weakening` only
+  after such an objection, naming each removed test and its replacement and quoting the reviewer's
+  concerns; a question about a change the reviewer approved is not asked. A waiver
   covers the removals it listed (file, kind, count), not the head: a develop merge or a commit that
   adds no new or larger removal keeps it, and a new or larger removal needs a new waiver.
 - Clear a weakening finding yourself: for each removed test or assertion, add one that checks the new
@@ -121,4 +125,5 @@ A field added to a struct that several crates build literally (e.g. `AgentCaps` 
 - Add a new `[feature.<name>]` table to `clients/features.toml` right after the related feature's table, never at the end of the file: every client task appends there, so batch-mates conflict (#1649, #1690).
 - A `[feature.<name>]` table in clients/features.toml whose clients differ (one "done", another "todo" or "na") needs `platform_reason`, and android "todo"/"na" its own `android_reason`; only the landing lint tier checks it (conformance features), so add them before you submit (#2193, #2206, #2216, #2218-#2220, #2251).
 - A new `EventKind`: put its variant (crates/core/src/event.rs), its `encode`/`decode` arms and its `samples()` entry (crates/store/src/codec.rs) right after the kind it relates to, not after the last one; tasks that all append at the end conflict in every batch.
+- A land refusal "breaks code on the base: adds <field> to <Struct>" whose flagged lines are a same-named struct in another module or crate, or a `-> path::Type {` return type, is a false semantic finding: resubmit unchanged and say so in the submission; never rename your structs to get past it.
 - A conflict in docs/config/census.tsv: take develop's file, then run `python3 -I docs/config/config-census.py` on the merged tree and commit its output; never hand-merge its rows.

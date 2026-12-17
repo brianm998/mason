@@ -797,6 +797,7 @@ dependencies = [
  "mason-adapters",
  "mason-conformance",
  "mason-core",
+ "mason-daemon",
  "mason-definition",
  "mason-devices",
  "mason-engine",

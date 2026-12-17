@@ -3300,6 +3300,17 @@ fn main() {
                             .as_str()
                             .map_or(String::new(), |e| format!(": {e}"))
                     );
+                    if let Some(h) = r["holding"].as_str() {
+                        if r["replacing"].as_bool().unwrap_or(false) {
+                            println!(
+                                "replacing the built update to {h}, which waits for landing; the replacement to {} is {}",
+                                r["target"].as_str().unwrap_or("?"),
+                                r["phase"].as_str().unwrap_or("?")
+                            );
+                        } else {
+                            println!("holding   the built update to {h} waits for landing");
+                        }
+                    }
                     if let Some(w) = r["build_where"].as_str() {
                         let secs = r["build_secs"].as_u64();
                         println!(
@@ -3415,7 +3426,13 @@ fn main() {
                     if let Some(s) = sha {
                         body["sha"] = json!(s);
                     }
-                    or_die(d.call("POST", "/update", Some(&body)));
+                    let started = or_die(d.call("POST", "/update", Some(&body)));
+                    // An update was already waiting for landing: this request replaces it.
+                    if let Some(r) = started["replaces"].as_str() {
+                        println!("{r}");
+                        println!("`mason update status` shows the replacement being built");
+                        return;
+                    }
                     // Follow it until it finishes, or the daemon is replaced.
                     let (mut shown, mut seen_down) = (0usize, false);
                     // The daemon logs "taking over" just before it execs, and its log does not
@@ -7086,9 +7103,8 @@ fn github_line(r: &Value) -> Option<String> {
         .map(|(u, l)| format!("; macOS {u} of {l}"))
         .unwrap_or_default();
     let mut line = format!("{head}: {}{mac}", parts.join(", "));
-    if let Some(n) = r["confirmed_units"].as_u64() {
-        let used = pool("gha").map_or(0, |(u, _)| u);
-        line.push_str(&format!("; GitHub confirms {n} of {used} in use"));
+    if let Some(t) = resources::github_jobs_text(&r["github"]) {
+        line.push_str(&format!("; {t}"));
     }
     for h in r["stale_holds"].as_array().into_iter().flatten() {
         line.push_str(&format!(
@@ -7253,6 +7269,27 @@ mod answer_tests {
             Some("13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4")
         );
         assert_eq!(super::github_line(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn gha_line_shows_github_jobs_next_to_held_units_and_lists_mismatches() {
+        let r = serde_json::json!({
+            "pools": [{"name": "gha", "used": 19, "limit": 20}],
+            "checks": 3, "test_steps": 0, "batches": 0, "debts": 0,
+            "github": {
+                "running": 19, "queued": 2, "held": 19,
+                "mismatches": ["run 7 (#9 check): held 8, jobs 3"],
+                "unowned": ["unowned run 9: 2 jobs"],
+            },
+        });
+        let line = super::github_line(&r).unwrap();
+        assert!(
+            line.contains("GitHub: 19 jobs running, 2 queued (MASON's runs); held 19"),
+            "{line}"
+        );
+        assert!(line.contains("run 7 (#9 check): held 8, jobs 3"), "{line}");
+        assert!(line.contains("unowned run 9: 2 jobs"), "{line}");
+        assert!(!line.contains("confirms"), "{line}");
     }
 }
 

@@ -691,7 +691,6 @@ pub(super) fn narrow_step(
     suite: &Suite,
     since: Option<&Since>,
     reds: Option<&Vec<String>>,
-    fail_first: bool,
     paths: Option<&[String]>,
 ) -> StepNarrow {
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
@@ -705,7 +704,7 @@ pub(super) fn narrow_step(
     if suite.narrow_packages {
         let red_since = since.and(reds);
         let mut not_run = None;
-        let step = package_step(red_since, fail_first, || {
+        let step = package_step(red_since, || {
             match narrow_packages_for_step(c, suite, since, reds, paths) {
                 Ok(x) => Some(x),
                 Err(note) => {
@@ -715,7 +714,8 @@ pub(super) fn narrow_step(
             }
         });
         return match (step, not_run) {
-            (StepNarrow::Whole, Some(note)) => StepNarrow::NotRun(note),
+            // A suite with reds since the last green step is never left unrun.
+            (StepNarrow::Whole, Some(note)) if red_since.is_none() => StepNarrow::NotRun(note),
             (step, _) => step,
         };
     }
@@ -724,87 +724,50 @@ pub(super) fn narrow_step(
 }
 
 /// [`narrow_step`] for a package-narrowed suite. Tests that failed since the last green step
-/// (`red_since`) are not tracked by package, so the suite runs whole unless the fail-first
-/// phase will run every one of them by name before the narrowed pick (s1462). `narrow` gives
-/// `None` when the change cannot be read or reaches everything: the suite runs whole.
+/// (`red_since`) are not tracked by package, so the suite runs whole unless the narrowed pick
+/// is known to hold every one of them ([`reds_in_pick`]). `narrow` gives `None` when the change
+/// cannot be read or reaches everything: the suite runs whole.
 pub(super) fn package_step(
     red_since: Option<&Vec<String>>,
-    fail_first: bool,
     narrow: impl FnOnce() -> Option<(Suite, String, Option<Vec<String>>)>,
 ) -> StepNarrow {
-    if red_since.is_some_and(|r| !fail_first || !reds_fit_first_phase(r)) {
-        return StepNarrow::Whole;
-    }
     match narrow() {
+        Some((s, ..)) if red_since.is_some_and(|r| !reds_in_pick(r, &s)) => StepNarrow::Whole,
         Some((s, n, g)) => StepNarrow::Run(Box::new(s), n, g),
         None => StepNarrow::Whole,
     }
 }
 
-/// The most tests the fail-first phase runs.
+/// The most of a task's own reds that run first in each shard of the main run.
 pub(super) const FAIL_FIRST_CAP: usize = 20;
 
-/// How far back a red or a flake makes a test likely to fail.
-pub(super) const FAIL_FIRST_WINDOW_MS: u64 = 14 * 86_400_000;
-
-/// Whether a round's reds can all run in the first phase: each is known by name, and there are
-/// no more than it takes. A red with no names (a build, a hang) cannot be run by name.
+/// Whether a round's reds can all be run first: each is known by name, and there are no more
+/// than it takes. A red with no names (a build, a hang) cannot be run by name.
 pub(super) fn reds_fit_first_phase(reds: &[String]) -> bool {
     !reds.is_empty() && reds.len() <= FAIL_FIRST_CAP
 }
 
-/// The risk of each test of `suite` seen red lately: 2 for each task whose check last saw it
-/// red and for a test that failed on every run of a task's step, 1 for each flake.
-pub(super) fn fail_risk(
-    suite: &str,
-    sightings: &[(u64, String, String, u64)],
-    flaky: &[(String, String, u64)],
-    persistent: &[(String, String, u64)],
-) -> std::collections::BTreeMap<String, u32> {
-    let seen = sightings.iter().map(|(_, s, t, _)| (s, t, 2));
-    let stayed = persistent.iter().map(|(s, t, _)| (s, t, 2));
-    let flaked = flaky.iter().map(|(s, t, _)| (s, t, 1));
-    let mut risk: std::collections::BTreeMap<String, u32> = Default::default();
-    for (s, t, by) in seen.chain(stayed).chain(flaked) {
-        if s == suite {
-            *risk.entry(t.clone()).or_default() += by;
-        }
+/// The tests each shard of the main run runs first: the task's own reds that are not known-red,
+/// when they all fit ([`reds_fit_first_phase`]); empty otherwise (nothing goes first).
+pub(super) fn first_list(own_reds: &[String], known: &[String]) -> Vec<String> {
+    if !reds_fit_first_phase(own_reds) {
+        return vec![];
     }
-    risk
-}
-
-/// The tests of `risk` to run first: the riskiest, then by name, no known-red one, at most
-/// [`FAIL_FIRST_CAP`].
-pub(super) fn rank_by_risk(
-    risk: &std::collections::BTreeMap<String, u32>,
-    quarantined: &[String],
-) -> Vec<String> {
-    let mut ranked: Vec<(&String, u32)> = risk
+    own_reds
         .iter()
-        .filter(|(t, r)| **r > 0 && !quarantined.contains(t))
-        .map(|(t, r)| (t, *r))
-        .collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    ranked
-        .into_iter()
-        .take(FAIL_FIRST_CAP)
-        .map(|(t, _)| t.clone())
+        .filter(|t| !known.contains(t))
+        .cloned()
         .collect()
 }
 
-/// The risk map of `suite` from the store, over [`FAIL_FIRST_WINDOW_MS`].
-pub(super) fn fail_history(
-    store: &mason_store::Store,
-    suite: &str,
-    now: u64,
-) -> std::collections::BTreeMap<String, u32> {
-    let since = now.saturating_sub(FAIL_FIRST_WINDOW_MS);
-    fail_risk(
-        suite,
-        &store.red_sightings_since(since).unwrap_or_default(),
-        &store.flaky_since(since).unwrap_or_default(),
-        &store.persistent_reds_since(since).unwrap_or_default(),
-    )
+/// Whether every red is known to be in `pick`'s tests: the pick names its tests
+/// ([`Suite::selected_tests`], libtest filters) and each red contains one of them. A pick that
+/// does not name its tests proves nothing, so the suite runs whole.
+pub(super) fn reds_in_pick(reds: &[String], pick: &Suite) -> bool {
+    !reds.is_empty()
+        && reds
+            .iter()
+            .all(|r| pick.selected_tests.iter().any(|t| r.contains(t.as_str())))
 }
 
 /// The narrowed copy of `suite` for this task's test step (s386), with a note naming what it
@@ -1012,7 +975,18 @@ pub(super) fn narrow_packages_for_step(
     .join("\n");
     // `impact_budget`: the map's extra picks run in rank order up to the budget; the rest wait
     // for the landing batch (decision 1667).
-    let budget = suite.impact_budget.map(|d| crate::affected::Budget {
+    // The table form budgets by the tier of the whole change, and the brake turns it off while the
+    // backstop is stale (decision 2806).
+    let eff = crate::impact_brake::effective(
+        &c.d,
+        &c.project.id,
+        crate::whole_every::schedule_of(&c.project).as_deref(),
+        suite,
+        &c.wt,
+        &all,
+        crate::daemon::now_ms(),
+    );
+    let budget = eff.limit.map(|d| crate::affected::Budget {
         limit_ms: d.as_millis() as u64,
         times: c
             .d
@@ -1060,6 +1034,13 @@ pub(super) fn narrow_packages_for_step(
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
+    if let Some(len) = oversized_command(&s) {
+        eprintln!(
+            "suite {}: runs whole because the narrowed command is {len} bytes (limit {NARROWED_COMMAND_MAX_BYTES})",
+            suite.name
+        );
+        return Err(None);
+    }
     s.min_tests = 1;
     s.narrowed = true;
     s.selected_tests = selected;
@@ -1083,12 +1064,29 @@ pub(super) fn narrow_packages_for_step(
         eprintln!("suite {}: {w}", suite.name);
         note = format!("{note}; {w}");
     }
-    if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
-        let line = deferred_line(deferred.len(), b);
+    if let Some(why) = &eff.braked {
+        let line = format!("tier budgets off: {why}; every impact pick runs");
         eprintln!("suite {}: {line}", suite.name);
         note = format!("{note}; {line}");
-        let file = c.task_dir().join("deferred-tests.txt");
-        let _ = std::fs::write(file, deferred.join("\n") + "\n");
+    }
+    if let Some(b) = eff.limit.filter(|_| !deferred.is_empty()) {
+        let file = c.task_dir().join(crate::impact_brake::NAMES_FILE);
+        let line = if eff.owed {
+            let debt = crate::impact_brake::owe_deferred(
+                &c.d,
+                &c.project.id,
+                c.task.0,
+                &deferred,
+                eff.tier,
+                crate::daemon::now_ms(),
+            );
+            crate::impact_brake::deferred_note(deferred.len(), debt, eff.tier)
+        } else {
+            let _ = std::fs::write(&file, deferred.join("\n") + "\n");
+            deferred_line(deferred.len(), b)
+        };
+        eprintln!("suite {}: {line}", suite.name);
+        note = format!("{note}; {line}");
     }
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
@@ -1533,6 +1531,22 @@ pub(super) fn landing_tier(d: &Daemon, pid: ProjectId) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this runs whole.
+const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
+
+/// The longest of a suite's command, build and shard command, when it is over the bound.
+fn oversized_command(s: &Suite) -> Option<usize> {
+    let lens = [
+        Some(s.command.len()),
+        s.build.as_ref().map(|b| b.len()),
+        s.dev_shard_command.as_ref().map(|b| b.len()),
+    ];
+    lens.into_iter()
+        .flatten()
+        .filter(|l| *l > NARROWED_COMMAND_MAX_BYTES)
+        .max()
+}
+
 #[cfg(test)]
 mod results_file_tests {
     use super::*;
@@ -1823,6 +1837,26 @@ mod narrow_batch_tests {
         let mut s = suite();
         s.dev_command = None;
         assert!(narrow_for_batch(&Definition::empty(), &s, d.path(), &b).is_err());
+    }
+
+    #[test]
+    fn narrowed_command_over_the_argument_limit_runs_whole() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES + 1);
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 1));
+        let mut s = suite();
+        s.build = Some("y".repeat(NARROWED_COMMAND_MAX_BYTES + 5));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 5));
+        let mut s = suite();
+        s.dev_shard_command = Some("z".repeat(NARROWED_COMMAND_MAX_BYTES + 9));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 9));
+    }
+
+    #[test]
+    fn narrowed_command_under_the_limit_is_unchanged() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES);
+        assert_eq!(oversized_command(&s), None);
     }
 
     #[test]
