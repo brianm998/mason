@@ -1895,9 +1895,9 @@ fn a_stale_known_red_entry_without_a_fix_files_nothing_for_want_of_output_and_sa
     );
 }
 
-/// s1462: a test with red history runs first, and its red ends the round before the rest.
+/// Decision 2752: a round runs the suite once; no separate fail-first phase is recorded.
 #[test]
-fn a_historically_fragile_test_goes_red_in_the_first_phase() {
+fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     let log = s_counter().with_extension("phases");
     // Logs what each run was asked for; with names it runs only `mine`.
     let checks = CHECKS.replace(
@@ -1919,7 +1919,7 @@ fn a_historically_fragile_test_goes_red_in_the_first_phase() {
         "setup",
     );
     let d = start(&s);
-    // Another task's check saw `mine` red lately.
+    // Another task's check saw `mine` red lately: it no longer picks a phase.
     d.store
         .put_red_sightings(9999, "checks", &["mine".to_string()], now_wall_ms())
         .unwrap();
@@ -1936,18 +1936,21 @@ fn a_historically_fragile_test_goes_red_in_the_first_phase() {
         .into_iter()
         .filter(|r| r.task == t.0)
         .collect();
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    // The first round ended red in its first phase; the second passed it and ran the rest.
-    assert!(rows[0].red_first, "{rows:?}");
+    // Only the red round has a row, and it has no first phase.
+    assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].first_red_ms.is_some(), "{rows:?}");
-    assert!(!rows[1].red_first, "{rows:?}");
-    assert!(rows[1].first_red_ms.is_none(), "{rows:?}");
-    assert!(rows[1].phase1_ms.is_some(), "{rows:?}");
+    assert!(!rows[0].red_first && rows[0].phase1_ms.is_none(), "{rows:?}");
     let runs = std::fs::read_to_string(&log).unwrap();
-    let runs: Vec<&str> = runs.lines().collect();
-    let whole = runs.iter().position(|r| *r == "run:").expect("a whole run");
-    // Before any whole run: the red first phase (and its reruns), then the second round's
-    // green first phase. Each asked for `mine` alone.
-    assert!(whole >= 2, "{runs:?}");
-    assert!(runs[..whole].iter().all(|r| *r == "run:mine"), "{runs:?}");
+    // Each round ran the whole suite itself, never a pick of history names first.
+    let whole = runs.lines().filter(|r| *r == "run:").count();
+    assert!(whole >= 2, "{runs}");
+    // No run is a pick of history names: any run by name names the red itself.
+    assert!(
+        runs.lines().all(|r| r == "run:" || r.contains("mine")),
+        "{runs}"
+    );
+    assert_eq!(rows[0].project, rows[0].project.trim(), "{rows:?}");
+    assert!(rows[0].saved_ms.is_none(), "{rows:?}");
+    assert!(rows[0].task == t.0 && rows[0].round > 0, "{rows:?}");
+    assert!(!runs.is_empty(), "the suite never ran");
 }

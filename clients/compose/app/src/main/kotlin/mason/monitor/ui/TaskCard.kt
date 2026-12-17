@@ -91,11 +91,11 @@ internal fun TaskCard(
             Column(
                 (if (width == null) Modifier.size(size.width.dp, size.height.dp) else Modifier.width(width))
                     .clip(shape)
-                    .background(theme.graph(GraphTone.of(c.status)))
+                    .background(theme.graph(GraphTone.of(c.status), c.isWaiting))
                     .let { if (selected) it.border(SidebarCard.RING.dp, theme.accent, shape) else it }
                     .clickable { open(id) }
                     .testTag(tag)
-                    .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (badge?.let { " ${it.spoken}." } ?: "")) },
+                    .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (if (c.isWaiting) " ${c.waitingPhrase}." else "") + (badge?.let { " ${it.spoken}." } ?: "")) },
             ) {
                 val textModifier = (if (width == null) Modifier.weight(1f) else Modifier).fillMaxWidth().clipToBounds()
                     .padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp, end = TaskCardLayout.RIGHT_PAD.dp)

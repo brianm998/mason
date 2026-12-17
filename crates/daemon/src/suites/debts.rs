@@ -1434,7 +1434,6 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         cover: Cover {

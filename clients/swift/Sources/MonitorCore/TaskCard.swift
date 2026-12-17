@@ -115,6 +115,8 @@ public struct TaskCardContent: Equatable, Sendable {
     public var testImmune = false
     public var diagnosis = ""
     public var badge: Mason_V1_TaskBadge?
+    /// What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "".
+    public var waitingOn = ""
     /// The running cell's count (set by the view from the live bar); shown above the bar from M.
     public var countText = ""
     /// The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon.
@@ -154,7 +156,14 @@ public struct TaskCardContent: Equatable, Sendable {
         testImmune = r.testImmune; diagnosis = r.diagnosis
         badge = r.hasBadge ? r.badge : nil
         github = GithubLinks.chips(r)
+        waitingOn = r.waitingOn
     }
+
+    /// Whether the card is drawn faded (#3057).
+    public var isWaiting: Bool { !waitingOn.isEmpty }
+
+    /// "waiting: for another task to land", "waiting: for a resource", "waiting" or "".
+    public var waitingPhrase: String { CardFade.phrase(waitingOn: waitingOn) }
 
     /// From a graph node: its `row` when the daemon sent one, else its own fields (every field
     /// the row would have had is simply absent).

@@ -30,6 +30,7 @@ public struct Theme {
     }
 
     private func c(_ light: String, _ dark: String) -> Color { Color(hex: self.dark ? dark : light) }
+    func pick(_ light: String, _ dark: String) -> String { self.dark ? dark : light }
 
     public var background: Color { c(MasonTokens.colorLightBackground, MasonTokens.colorDarkBackground) }
     public var surface: Color { c(MasonTokens.colorLightSurface, MasonTokens.colorDarkSurface) }

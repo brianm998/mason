@@ -415,7 +415,7 @@ pub fn run(
                 &format!("#{} challenge", t.0),
                 rank,
                 needs,
-                &|| true,
+                &crate::fallback::slot_alive(d, t),
                 &mut |_why| {},
             ) {
                 Ok(s) => Some(s),

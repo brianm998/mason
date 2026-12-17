@@ -39,19 +39,61 @@ fn connect(sock: &Path) -> HostClient {
     HostClient::connect(sock, protocol::PREVIOUS, protocol::CURRENT, "test").unwrap()
 }
 
-/// Read from `offset` until the bytes contain `needle`.
-fn read_until(c: &mut HostClient, offset: u64, needle: &str) -> String {
-    c.attach(offset).unwrap();
+/// Hang guard for every read loop: never a speed check, only a stop for a lost exit or output.
+const GUARD: Duration = Duration::from_secs(30);
+
+/// The next event, or what went wrong, within the deadline.
+fn next(c: &mut HostClient, end: Instant) -> Result<Event, String> {
+    c.next_event_until(&|| Instant::now() >= end)
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// Read from `offset` until the bytes contain `needle`; `Err` says what was read instead.
+fn read_until_within(
+    c: &mut HostClient,
+    offset: u64,
+    needle: &str,
+    limit: Duration,
+) -> Result<String, String> {
+    c.attach(offset).map_err(|e| format!("attach: {e:?}"))?;
+    let end = Instant::now() + limit;
     let mut got = vec![];
     loop {
-        if let Event::Data { bytes, .. } = c.next_event().unwrap() {
-            got.extend(bytes);
-            let text = String::from_utf8_lossy(&got).into_owned();
-            if text.contains(needle) {
-                return text;
+        match next(c, end) {
+            Ok(Event::Data { bytes, .. }) => {
+                got.extend(bytes);
+                let text = String::from_utf8_lossy(&got).into_owned();
+                if text.contains(needle) {
+                    return Ok(text);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(format!(
+                    "waiting for {needle:?}: {e}; read {} bytes so far: {:?}",
+                    got.len(),
+                    String::from_utf8_lossy(&got)
+                ))
             }
         }
     }
+}
+
+fn read_until(c: &mut HostClient, offset: u64, needle: &str) -> String {
+    read_until_within(c, offset, needle, GUARD).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The host's directory listing, for failure messages (journal, record, socket).
+fn journal_listing(root: &Path) -> String {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(root.join("a")) {
+        for e in rd.flatten() {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            out.push(format!("{}={len}B", e.file_name().to_string_lossy()));
+        }
+    }
+    out.sort();
+    out.join(" ")
 }
 
 fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
@@ -69,11 +111,16 @@ fn a_controller_connects_and_gets_output_and_the_exit() {
     let mut c = connect(&info.sock);
     c.attach(0).unwrap();
     let mut text = String::new();
+    let end = Instant::now() + GUARD;
     let rec = loop {
-        match c.next_event().unwrap() {
-            Event::Data { bytes, .. } => text.push_str(&String::from_utf8_lossy(&bytes)),
-            Event::Heartbeat { .. } => {}
-            Event::Exit(rec) => break rec,
+        match next(&mut c, end) {
+            Ok(Event::Data { bytes, .. }) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(Event::Heartbeat { .. }) => {}
+            Ok(Event::Exit(rec)) => break rec,
+            Err(e) => panic!(
+                "no exit: {e}; output so far {text:?}; host dir: {}",
+                journal_listing(&r)
+            ),
         }
     };
     let text = text.trim();
@@ -110,14 +157,31 @@ fn stop_ends_the_child_and_the_exit_is_reported() {
     read_until(&mut c, 0, "first");
     assert!(pid_alive(info.child_pid));
     c.stop(100).unwrap();
+    let end = Instant::now() + GUARD;
     loop {
-        match c.next_event().unwrap() {
-            Event::Exit(rec) => {
+        match next(&mut c, end) {
+            Ok(Event::Exit(rec)) => {
                 assert_ne!(rec.code, 0, "it was stopped, not finished");
                 break;
             }
-            Event::Data { .. } | Event::Heartbeat { .. } => {}
+            Ok(Event::Data { .. }) | Ok(Event::Heartbeat { .. }) => {}
+            Err(e) => panic!("no exit after stop: {e}; host dir: {}", journal_listing(&r)),
         }
     }
     wait_until("the child to end", || !pid_alive(info.child_pid));
+}
+
+#[test]
+fn read_until_reports_what_it_got_when_the_needle_never_comes() {
+    let (_d, r) = root();
+    let info = start(&r, "a", &print_then_wait());
+    let mut c = connect(&info.sock);
+    let err = read_until_within(&mut c, 0, "never-printed", Duration::from_millis(1500))
+        .expect_err("the needle is never printed");
+    assert!(err.contains("never-printed"), "{err}");
+    assert!(
+        err.contains("first"),
+        "it names the bytes it did read: {err}"
+    );
+    c.stop(100).unwrap();
 }

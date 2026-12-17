@@ -5452,6 +5452,24 @@ impl Store {
         })
     }
 
+    /// Forget every red run kept over exactly this base and task key, whatever its filter. A
+    /// batch whose CI could not verify it (jobs that never got a runner) calls this, so a later
+    /// batch over the same heads runs CI again and no earlier red of the same batch is reused.
+    pub fn forget_red_batch_runs_over(
+        &self,
+        project: &str,
+        base: &str,
+        tasks: &str,
+    ) -> Result<usize, StoreError> {
+        let (p, b, t) = (project.to_string(), base.to_string(), tasks.to_string());
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM batch_runs WHERE project = ?1 AND base = ?2 AND tasks = ?3 AND green = 0",
+                params![p, b, t],
+            )
+        })
+    }
+
     /// Runs older than `before_ms` are forgotten.
     pub fn prune_batch_runs(&self, before_ms: u64) -> Result<usize, StoreError> {
         self.write(move |c| {
