@@ -821,6 +821,21 @@ public final class MonitorModel {
         prefs.setBool(open, for: Keys.section(state))
     }
 
+    // MARK: home stage lists
+
+    static func homeSectionKey(_ state: String) -> String { "home.section.\(state).expanded" }
+
+    /// Whether Home's list for this stage shows its cards (kept apart from the sidebar's fold).
+    public func isHomeSectionExpanded(_ state: String) -> Bool {
+        _ = prefsRevision
+        return prefs.bool(Self.homeSectionKey(state)) ?? true
+    }
+
+    public func setHomeSectionExpanded(_ state: String, _ open: Bool) {
+        prefs.setBool(open, for: Self.homeSectionKey(state))
+        prefsRevision &+= 1
+    }
+
     // MARK: paused banners
 
     private var collapsedPauseKeys: [String] {

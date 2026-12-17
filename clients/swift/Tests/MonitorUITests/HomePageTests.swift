@@ -10,14 +10,19 @@ import XCTest
 
 @MainActor
 final class HomePageTests: XCTestCase {
-    private func model(questions: Int) -> MonitorModel {
+    private func model(questions: Int, developingRows: Int = 0) -> MonitorModel {
         let model = MonitorModel(preferences: MemoryPreferences())
         model.connected = true
         model.home = .with {
             $0.status = "Working"
             $0.stages = [
                 .with { $0.state = "queued"; $0.title = "Queued" },
-                .with { $0.state = "developing"; $0.title = "Developing" },
+                .with { s in
+                    s.state = "developing"; s.title = "Developing"
+                    s.rows = (0..<developingRows).map { i in
+                        .with { $0.id = UInt64(100 + i); $0.key = "#\(100 + i)"; $0.project = "web"; $0.title = "Developing task \(i)"; $0.state = "developing" }
+                    }
+                },
             ]
             $0.attention = (0..<questions).map { i in
                 .with {
@@ -105,5 +110,36 @@ final class HomePageTests: XCTestCase {
         XCTAssertNotNil(page.frames["home:landing-project:web"])
         XCTAssertNotNil(page.frames["graph:card:21"])
         XCTAssertNotNil(page.frames["home:open-landing"])
+    }
+
+    func testHomeStagesRenderTaskCards() {
+        let page = render(model(questions: 0, developingRows: 2), compact: false)
+        guard page.frames.keys.contains(where: { $0.hasPrefix("section-title:") }) else { return }
+        XCTAssertNotNil(page.frames["home:stage-card:developing:100"])
+        XCTAssertNotNil(page.frames["home:stage-card:developing:101"])
+        XCTAssertNotNil(page.frames["home:stage:developing:toggle"])
+        XCTAssertNotNil(page.frames["home:cards:developing:smaller"])
+    }
+
+    func testFoldedHomeStageHidesCardsAndSizeButtons() {
+        let m = model(questions: 0, developingRows: 2)
+        m.setHomeSectionExpanded("developing", false)
+        let page = render(m, compact: false)
+        guard page.frames.keys.contains(where: { $0.hasPrefix("section-title:") }) else { return }
+        XCTAssertNil(page.frames["home:stage-card:developing:100"])
+        XCTAssertNil(page.frames["home:cards:developing:smaller"])
+        XCTAssertNil(page.frames["home:cards:developing:larger"])
+        XCTAssertNotNil(page.frames["home:stage:developing:toggle"])
+        XCTAssertNotNil(page.frames["section-open:Developing"])
+    }
+
+    func testHomeStageSizeButtonsChangeCardSize() throws {
+        let m = model(questions: 0, developingRows: 1)
+        let before = render(m, compact: false)
+        guard let small = before.frames["home:stage-card:developing:100"] else { return }
+        m.stepTaskCardSize(view: TaskCardGrid.homeView("developing"), up: true, fallback: TaskCardGrid.homeDefault)
+        let after = try XCTUnwrap(render(m, compact: false).frames["home:stage-card:developing:100"])
+        XCTAssertGreaterThan(after.width, small.width)
+        XCTAssertEqual(m.taskCardSize(view: TaskCardGrid.sectionView("developing"), fallback: TaskCardGrid.sectionDefault), .m)
     }
 }

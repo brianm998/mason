@@ -799,6 +799,21 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         prefs.setBool(sectionKey(state), open)
     }
 
+    // ---- home stage lists ----
+
+    private var homeFolds by mutableStateOf(mapOf<String, Boolean>())
+
+    private fun homeSectionKey(state: String) = "home.section.$state.expanded"
+
+    /** Whether Home's list for this stage shows its cards; kept apart from the sidebar's fold, expanded by default. */
+    fun isHomeSectionExpanded(state: String): Boolean =
+        homeFolds[state] ?: prefs.bool(homeSectionKey(state)) ?: true
+
+    fun setHomeSectionExpanded(state: String, open: Boolean) {
+        homeFolds = homeFolds + (state to open)
+        prefs.setBool(homeSectionKey(state), open)
+    }
+
     // ---- paused banners ----
 
     /** The pause keys whose banner is collapsed to its icon; kept per device, across launches. */
