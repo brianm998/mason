@@ -39,7 +39,7 @@ struct LandingRedTestsSection: View {
             let s = LandingExplain.suspects(t)
             if !s.isEmpty { Text("Suspects: \(s)").font(theme.small()).foregroundStyle(theme.muted) }
             ForEach(LandingExplain.reproducers(t), id: \.index) { r in
-                if let openSplit { Button(r.text) { openSplit(r.index) }.buttonStyle(.link).font(theme.small()) }
+                if let openSplit { TaskLink(title: r.text, font: theme.small()) { openSplit(r.index) } }
                 else { Text(r.text).font(theme.small()).foregroundStyle(theme.muted) }
             }
             if !t.firstFailureLine.isEmpty {
