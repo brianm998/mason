@@ -3202,7 +3202,7 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|f| format!("frozen: {}", f.reason))
             .collect();
-        if self.d.landing().draining() {
+        if self.d.landing().holds_batch_work(pid) {
             let why = crate::drainfill::hold_reason(
                 self.d.landing().drain_work_window(),
                 crate::drainfill::typical_batch(self.d, project),
@@ -3250,7 +3250,7 @@ impl<'a> Ctx<'a> {
                 "frozen until the post-land suites are green".into()
             };
         }
-        if self.d.landing().draining() {
+        if self.d.landing().holds_batch_work(pid) {
             let checks = crate::update::running_check_lines(self.d);
             // Why this project's batch is held: what it takes against what the wait has left.
             let why = crate::drainfill::hold_reason(
