@@ -161,6 +161,8 @@ fn a_true_base_red_still_freezes_with_the_run_and_the_error_in_the_reason() {
         || w.landed(t1) && w.landed(t2),
         || stuck(&w, &[t1, t2]),
     );
+    assert!(w.landed(t1) && w.landed(t2), "{}", stuck(&w, &[t1, t2]));
+    assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     wait_for("the batch note", 30, || {
         notes(&w)
             .iter()
