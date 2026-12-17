@@ -208,6 +208,7 @@ uses = { test-suite = 1 }
 # hangs it; so it runs on GitHub's macOS runner only. mason-run.yml's macOS image has no
 # XcodeGen, so the command installs it when missing.
 [suite.ios-unit]
+github_only = true
 ci_jobs = ["monitor-ios"]
 command = "command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
 parser = "xctest"
