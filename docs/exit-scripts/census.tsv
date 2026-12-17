@@ -1155,6 +1155,7 @@ s3028.sh	cargo-manifest	-p mason-daemon --test it -- --exact crash_gates::the_ga
 s3029.sh	text-lint	-	$t ;; SessionStepper( ;; ^android = "done" ;; ^Summary:	n	n	-	mentions docs/stages
 s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3056.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_exit_map::map_picks_join_own_scripts landing_exit_map::no_map_or_stale_map_ ;; -p mason-daemon --lib -- --exact exitcov_job::tests::shard_push_uses_the_covmap_credentials	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3065.sh	e2e	-p mason-daemon --test it -- --exact shard_build_once::the_run_job_needs_the_build_job shard_build_once::the_run_job_dow	-	n	n	-	-
 s312.sh	cargo-manifest	-p mason-definition --lib -- worktree_setup_is_the_command_steps_before_the_first_agent_change ;; -p mason-daemon --test it -- paying_a_debt_runs_the_worktree_setup_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s313.sh	text-lint	-	return windows_free_memory_mb ;; drop(first)	n	n	-	-
 s317.sh	wrapper	-	fn llm_holders ;; llm_holders ;; failed on all 2 runs: alpha ;; compile_jobs 1	n	n	-	-
