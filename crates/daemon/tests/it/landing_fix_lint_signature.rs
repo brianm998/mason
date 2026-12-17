@@ -91,9 +91,14 @@ struct Diag<'a>(&'a W);
 impl Drop for Diag<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let rows = self.0.d.store.batches(Some("scratch"), 20).unwrap_or_default();
-            for r in rows {
-                eprintln!("batch {}: {}", r.id, r.note);
+            let root = self.0.s.data_dir.join("t").join("batches");
+            for dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
+                    if let Ok(text) = std::fs::read_to_string(f.path()) {
+                        let tail: String = text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+                        eprintln!("== {}\n{tail}", f.path().display());
+                    }
+                }
             }
             let runs = std::fs::read_to_string(self.0.s.data_dir.join("landing-fix-runs.jsonl"));
             eprintln!("fix runs: {}", runs.unwrap_or_default());
