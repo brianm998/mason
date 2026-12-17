@@ -3386,6 +3386,77 @@ impl Broker {
         out
     }
 
+    /// The counted adopted runs as `(holder id, key, record, runner units held)`, for the
+    /// reconcile against GitHub's job list.
+    pub fn adopted_remote_held(
+        &self,
+    ) -> Vec<(u64, String, std::path::PathBuf, BTreeMap<String, u32>)> {
+        let st = lock(&self.st);
+        st.meta
+            .iter()
+            .filter_map(|(id, m)| match m {
+                Meta::Remote { key, record } => {
+                    let units = st
+                        .ledger
+                        .holder(*id)?
+                        .needs
+                        .amounts
+                        .iter()
+                        .filter(|(k, n)| **n > 0 && mason_scheduler::is_gha_pool(k))
+                        .map(|(k, n)| (k.clone(), *n))
+                        .collect();
+                    Some((*id, key.clone(), record.clone(), units))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Cut the holder `id` (a lease's or an adopted run's) to `want` units of each runner pool
+    /// named there: GitHub has fewer jobs of the run queued or in progress than it holds units.
+    /// Never grows a hold, and the waiters are woken to take the freed units. Returns
+    /// `(pool, held, now)` for each pool cut.
+    pub fn shrink_remote_to(
+        &self,
+        id: u64,
+        want: &BTreeMap<String, u32>,
+    ) -> Vec<(String, u32, u32)> {
+        let mut st = lock(&self.st);
+        let Some(h) = st.ledger.holder(id) else {
+            return vec![];
+        };
+        let mut give: BTreeMap<String, u32> = BTreeMap::new();
+        let mut out = vec![];
+        for (pool, w) in want {
+            if !mason_scheduler::is_gha_pool(pool) {
+                continue;
+            }
+            let held = h.needs.amounts.get(pool).copied().unwrap_or(0);
+            if *w >= held {
+                continue;
+            }
+            let cut = held - *w;
+            give.insert(pool.clone(), cut);
+            if pool == GHA {
+                // The work and debt shares move with the run's jobs.
+                for k in [GHA_WORK, mason_scheduler::GHA_DEBT] {
+                    if let Some(n) = h.needs.amounts.get(k) {
+                        give.insert(k.to_string(), (*n).min(cut));
+                    }
+                }
+            }
+            out.push((pool.clone(), held, *w));
+        }
+        if out.is_empty() {
+            return out;
+        }
+        st.ledger.shrink(id, &give);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+        out
+    }
+
     /// Release the adopted remote runs (counted or waiting) for which `release(key, record)` says
     /// so, and return them: one run, one hold, and a run GitHub has finished holds nothing.
     pub fn release_adopted_where(
@@ -7352,6 +7423,30 @@ pub(crate) mod tests {
         thermal.set_die(98.0);
         drop(b.pass(lock(&b.st)));
         assert!(held(&b, update));
+    }
+
+    #[test]
+    fn shrink_remote_to_shrinks_a_lease_hold_and_grants_the_freed_units_to_the_next_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 8, 2, 0);
+        let eight = BTreeMap::from([("gha".to_string(), 8)]);
+        let lease = queue_task(&b, 1, &eight);
+        assert!(held(&b, lease));
+        let waiter = queue_gha(&b, 2);
+        assert!(!held(&b, waiter), "the pool is full");
+        // GitHub still has 3 of the 8 jobs: the other 5 units go back, the waiter is granted.
+        let cut = b.shrink_remote_to(lease, &BTreeMap::from([("gha".to_string(), 3)]));
+        assert_eq!(cut, vec![("gha".to_string(), 8, 3)]);
+        assert!(held(&b, waiter));
+        assert_eq!(b.used("gha"), 4);
+        // It never grows, and a pool it does not hold is not touched.
+        let again = b.shrink_remote_to(
+            lease,
+            &BTreeMap::from([("gha".to_string(), 7), ("gha-macos".to_string(), 1)]),
+        );
+        assert!(again.is_empty());
+        assert_eq!(b.used("gha"), 4);
+        assert_eq!(b.used("gha-macos"), 0);
     }
 
     #[test]

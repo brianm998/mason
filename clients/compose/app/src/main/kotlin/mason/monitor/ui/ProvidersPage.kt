@@ -493,7 +493,7 @@ private fun CardUsage(card: ProviderCard, p: ProviderStatus) {
     val theme = LocalTheme.current
     ProviderUsage.windows(p).forEach { w ->
         Column(Modifier.testTag("providers:window:${card.name}:${w.id}")) {
-            Text(listOf(w.label, w.used, w.left).filter { it.isNotEmpty() }.joinToString(" · "), style = theme.small(color = theme.text))
+            Text(listOf(w.label, w.used, w.left).filter { it.isNotEmpty() }.joinToString(" · "), style = theme.small(color = if (w.lastKnown) theme.muted else theme.text))
             w.fraction?.let {
                 androidx.compose.material3.LinearProgressIndicator(
                     progress = { it }, color = if (it >= 0.9f) theme.attention else theme.accent,
@@ -501,6 +501,7 @@ private fun CardUsage(card: ProviderCard, p: ProviderStatus) {
                 )
             }
             if (w.reset.isNotEmpty()) Text(w.reset, style = theme.small(color = theme.muted))
+            if (w.lastKnown && w.age.isNotEmpty()) Text(w.age, style = theme.small(color = theme.muted))
             if (w.runsOut.isNotEmpty()) Text(w.runsOut, style = theme.small(color = providerToneColor(theme, w.tone)))
         }
     }

@@ -975,7 +975,18 @@ pub(super) fn narrow_packages_for_step(
     .join("\n");
     // `impact_budget`: the map's extra picks run in rank order up to the budget; the rest wait
     // for the landing batch (decision 1667).
-    let budget = suite.impact_budget.map(|d| crate::affected::Budget {
+    // The table form budgets by the tier of the whole change, and the brake turns it off while the
+    // backstop is stale (decision 2806).
+    let eff = crate::impact_brake::effective(
+        &c.d,
+        &c.project.id,
+        crate::whole_every::schedule_of(&c.project).as_deref(),
+        suite,
+        &c.wt,
+        &all,
+        crate::daemon::now_ms(),
+    );
+    let budget = eff.limit.map(|d| crate::affected::Budget {
         limit_ms: d.as_millis() as u64,
         times: c
             .d
@@ -1053,12 +1064,29 @@ pub(super) fn narrow_packages_for_step(
         eprintln!("suite {}: {w}", suite.name);
         note = format!("{note}; {w}");
     }
-    if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
-        let line = deferred_line(deferred.len(), b);
+    if let Some(why) = &eff.braked {
+        let line = format!("tier budgets off: {why}; every impact pick runs");
         eprintln!("suite {}: {line}", suite.name);
         note = format!("{note}; {line}");
-        let file = c.task_dir().join("deferred-tests.txt");
-        let _ = std::fs::write(file, deferred.join("\n") + "\n");
+    }
+    if let Some(b) = eff.limit.filter(|_| !deferred.is_empty()) {
+        let file = c.task_dir().join(crate::impact_brake::NAMES_FILE);
+        let line = if eff.owed {
+            let debt = crate::impact_brake::owe_deferred(
+                &c.d,
+                &c.project.id,
+                c.task.0,
+                &deferred,
+                eff.tier,
+                crate::daemon::now_ms(),
+            );
+            crate::impact_brake::deferred_note(deferred.len(), debt, eff.tier)
+        } else {
+            let _ = std::fs::write(&file, deferred.join("\n") + "\n");
+            deferred_line(deferred.len(), b)
+        };
+        eprintln!("suite {}: {line}", suite.name);
+        note = format!("{note}; {line}");
     }
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
