@@ -278,6 +278,8 @@ manifest() {
     while read -r rid pk tg filt; do
       [ -n "$pk" ] || continue
       [ "$tg" = - ] && tg=
+      # `--test NAME` and `--bin NAME` are two words of the target.
+      case "$tg" in --test|--bin) tg="$tg ${filt%% *}"; filt=${filt#* } ;; esac
       row="$rid $pk ${tg:--} $filt"
       if [ -n "$log" ]; then
         covered_by_run "$filt" "$log" || echo "manifest row $row matched no passing test" >> "$work/bad.$id"
