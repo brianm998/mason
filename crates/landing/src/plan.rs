@@ -748,6 +748,28 @@ pub fn pin_early_checked(
     base_first: bool,
     shares: SharesFn,
 ) -> Pin {
+    pin_early_probed(ids, suspect, red, None, pair, passed, base_first, shares)
+}
+
+/// Runs several sets at once and answers, in order, whether each is red.
+pub type ProbeFn<'a> = &'a mut dyn FnMut(&[Vec<u64>]) -> Vec<bool>;
+
+/// [`pin_early_checked`] that, once the suspect (if any) is cleared, probes the members
+/// side by side when `probe` is given: each member but the last alone, all at once. One red is
+/// the culprit; several red are each blamed; none red leaves the last as the culprit once it
+/// is confirmed red alone (one more run). A red that no single member explains (the last is
+/// green alone too) goes on to the halving search.
+#[allow(clippy::too_many_arguments)]
+pub fn pin_early_probed(
+    ids: &[u64],
+    suspect: Option<u64>,
+    red: &mut dyn FnMut(&[u64]) -> bool,
+    probe: Option<ProbeFn>,
+    pair: Option<PairFn>,
+    passed: &mut dyn FnMut(&[u64]),
+    base_first: bool,
+    shares: SharesFn,
+) -> Pin {
     let mut base_asked = false;
     if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
         if base_first {
@@ -761,6 +783,35 @@ pub fn pin_early_checked(
                 return Pin::Base;
             }
             return Pin::Groups(vec![vec![s]]);
+        }
+    }
+    if let Some(probe) = probe.filter(|_| ids.len() > 1) {
+        if base_first && !base_asked {
+            base_asked = true;
+            if red(&[]) {
+                return Pin::Base;
+            }
+        }
+        let (last, rest) = ids.split_last().expect("more than one task");
+        let sets: Vec<Vec<u64>> = rest.iter().map(|i| vec![*i]).collect();
+        let answers = probe(&sets);
+        if answers.len() == rest.len() {
+            let reds: Vec<u64> = rest
+                .iter()
+                .zip(&answers)
+                .filter(|(_, r)| **r)
+                .map(|(i, _)| *i)
+                .collect();
+            // Every other member red alone looks like the base's red: the usual search asks.
+            let looks_like_base = !base_first && reds.len() > 1 && reds.len() == rest.len();
+            if !looks_like_base {
+                if !reds.is_empty() {
+                    return Pin::Groups(reds.into_iter().map(|i| vec![i]).collect());
+                }
+                if red(&[*last]) {
+                    return Pin::Groups(vec![vec![*last]]);
+                }
+            }
         }
     }
     pin_with_base(ids, red, pair, passed, base_first, base_asked)
@@ -1674,6 +1725,79 @@ mod tests {
             let both = pin_paired(&ids, &mut |s| is_red(s), &mut |a, b| (is_red(a), is_red(b)));
             assert_eq!(one, both, "{bad:?}");
         }
+    }
+
+    fn probed(ids: &[u64], bad: &[u64], rounds: &mut usize) -> Pin {
+        let is_red = |s: &[u64]| !bad.is_empty() && bad.iter().all(|b| s.contains(b));
+        let rounds_cell = std::cell::Cell::new(0usize);
+        let r = pin_early_probed(
+            ids,
+            None,
+            &mut |s| is_red(s),
+            Some(&mut |sets: &[Vec<u64>]| {
+                rounds_cell.set(rounds_cell.get() + 1);
+                sets.iter().map(|s| is_red(s)).collect()
+            }),
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        *rounds = rounds_cell.get();
+        r
+    }
+
+    #[test]
+    fn members_probed_side_by_side_find_the_one_red() {
+        let ids = [1, 2, 3, 4];
+        for bad in [1, 2, 3] {
+            let mut rounds = 0;
+            assert_eq!(
+                probed(&ids, &[bad], &mut rounds),
+                Pin::Groups(vec![vec![bad]])
+            );
+            assert_eq!(rounds, 1);
+        }
+        // Several red alone: each is blamed.
+        let mut rounds = 0;
+        let r = pin_early_probed(
+            &ids,
+            None,
+            &mut |s| s.contains(&1) || s.contains(&3),
+            Some(&mut |sets: &[Vec<u64>]| {
+                rounds += 1;
+                sets.iter()
+                    .map(|s| s.contains(&1) || s.contains(&3))
+                    .collect()
+            }),
+            None,
+            &mut |_| {},
+            true,
+            &mut |_, _| false,
+        );
+        assert_eq!(r, Pin::Groups(vec![vec![1], vec![3]]));
+    }
+
+    #[test]
+    fn all_green_probes_blame_the_member_set_aside() {
+        let mut rounds = 0;
+        assert_eq!(
+            probed(&[1, 2, 3, 4], &[4], &mut rounds),
+            Pin::Groups(vec![vec![4]])
+        );
+        assert_eq!(rounds, 1);
+    }
+
+    #[test]
+    fn no_single_red_falls_back_to_halving() {
+        // Red only with 1 and 4 together: no member is red alone, the last is green alone too.
+        let mut rounds = 0;
+        let r = probed(&[1, 2, 3, 4], &[1, 4], &mut rounds);
+        assert_eq!(r, Pin::Groups(vec![vec![1, 4]]));
+        assert_eq!(
+            r,
+            pin(&[1, 2, 3, 4], &mut |s| s.contains(&1) && s.contains(&4))
+        );
     }
 
     #[test]
