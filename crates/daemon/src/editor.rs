@@ -84,7 +84,7 @@ pub fn base_files(d: &Daemon, p: &ProjectCfg, pid: ProjectId) -> Files {
     };
     let definition = match d.current_origin(pid) {
         crate::defs::Origin::Builtin => BUILTIN.to_string(),
-        crate::defs::Origin::Project { .. } => {
+        crate::defs::Origin::Project { .. } | crate::defs::Origin::LastGood { .. } => {
             show(".mason/mason.toml").unwrap_or_else(|| BUILTIN.to_string())
         }
     };
