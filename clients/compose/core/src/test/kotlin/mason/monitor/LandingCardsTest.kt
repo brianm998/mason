@@ -83,6 +83,19 @@ class LandingCardsTest {
     }
 
     @Test
+    fun aHeldBackMemberIsSentBackNotVerifying() {
+        val b = BatchLine(id = 9, phase = "verifying", split_round = 1, tasks = listOf(1L, 2L, 3L), held_back = listOf(1L))
+        val s = LandingCards.split(b)
+        assertEquals(listOf("Sent back", "Verifying (round 1)"), s.map { it.label })
+        assertEquals(listOf(2L, 3L), s[1].tasks)
+    }
+
+    @Test
+    fun aFirstRoundBatchWithNothingHeldIsNotSplit() {
+        assertTrue(LandingCards.split(BatchLine(id = 9, phase = "verifying", split_round = 1, tasks = listOf(1L, 2L))).isEmpty())
+    }
+
+    @Test
     fun aPromotingBatchListsItsRestAsPushing() {
         val b = BatchLine(id = 9, phase = "promoting", split_round = 2, tasks = listOf(1L, 2L, 3L), landed = listOf(1L))
         assertEquals(listOf("Landed", "Pushing"), LandingCards.split(b).map { it.label })
@@ -98,6 +111,15 @@ class LandingCardsTest {
         assertEquals(listOf(1, 2), g.map { it.ordinal })
         assertEquals("Next: #1 #2 · full at 2 tasks · starts now", LandingCards.plannedText(g[0], true))
         assertEquals("Then: #3 · end of the queue", LandingCards.plannedText(g[1], false))
+    }
+
+    @Test
+    fun aPlannedGroupShowsWhenItLandsAndABatchShowsItsFinish() {
+        val g = PlannedGroup(ordinal = 1, tasks = listOf(1L), ends_text = "full at 1 tasks", lands_text = "lands ~09:10")
+        assertEquals("Next: #1 · full at 1 tasks · lands ~09:10", LandingCards.plannedText(g, true))
+        val b = mason.v1.BatchLine(id = 7, eta_text = "lands ~07:25 if green, +~40 min per red round")
+        assertEquals("lands ~07:25 if green, +~40 min per red round", LandingPages.etaText(b))
+        assertEquals(null, LandingPages.etaText(mason.v1.BatchLine(id = 8)))
     }
 
     @Test
