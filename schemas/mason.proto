@@ -2111,6 +2111,12 @@ message BatchLine {
   string rank_text = 38;
   repeated KeptApart kept_apart = 39;
   optional Blocker waits_on = 40;
+  // #2826: how the batch was chosen ("32 tasks with no conflict between them; 5 waiting: #2611
+  // conflicts with #2751 in landing.rs; ..."), from the same conflict graph as the waiting tasks'
+  // `conflicts`, and how many waiting tasks it holds out. Empty / 0 once the batch has ended or
+  // from an older daemon. (41-42: after #2958's 35-40.)
+  string plan_note = 41;
+  uint32 held_out = 42;
 }
 
 // #2958: a queued task kept out of a batch (or group), and by what.
@@ -2626,6 +2632,21 @@ message TaskLanding {
   // (forming, merging, lint, ...) for a member. Empty from an older daemon.
   string step_id = 17;
   string step_name = 18;
+  // #2826: what a queued task conflicts with (predicted by a trial merge, semantic, or resolved
+  // already), why it is difficult to merge, and the merge commit it was resolved ahead in.
+  repeated ConflictInfo conflicts = 19;
+  string difficult = 20;
+  string resolved_ahead = 21;
+}
+
+// One conflict of a waiting task (#2826).
+message ConflictInfo {
+  // "#2751" for another task, "base" for the base branch.
+  string with = 1;
+  repeated string files = 2;
+  // "predicted" | "semantic" | "resolved"
+  string kind = 3;
+  string evidence = 4;
 }
 
 message ProviderStatus {
