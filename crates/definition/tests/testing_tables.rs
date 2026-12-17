@@ -507,7 +507,6 @@ fn masons_own_impact_map_selects_suites_by_path() {
         let p: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
         d.testing.impact.select(&p, &all)
     };
-    let one = |n: &str| Selection::Some(vec![n.to_string()]);
     let two = |a: &str, b: &str| Selection::Some(vec![a.to_string(), b.to_string()]);
     // A client change also runs `guards` (the repository's own checks).
     assert_eq!(
