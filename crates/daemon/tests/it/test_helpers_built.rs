@@ -84,6 +84,7 @@ fn the_script_builds_the_helpers_for_the_workspace_only() {
     ] {
         assert!(all.contains(&format!("--bin {bin}")), "{bin}: {all}");
     }
+    assert!(all.contains("--features test-config"), "masond needs its test hooks: {all}");
     assert_eq!(shim_run(&["-p", "mason-core"]), "");
     assert!(shim_run(&["-p", "mason-core", "-p", "mason-adapters", "--test", "x"])
         .contains("--bin step-host"));
