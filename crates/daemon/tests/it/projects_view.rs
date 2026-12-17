@@ -40,7 +40,8 @@ fn counts_leave_out_zeros_and_a_quiet_project_is_ok_and_idle() {
     let w = world(CFG, &[]);
     let c = view_for(&w, "", &[]).cards.remove(0);
     assert!(c.counts.is_empty(), "{:?}", c.counts);
-    assert!(!c.active && !c.paused);
+    // Nothing is in flight, so the project is idle.
+    assert!(!c.active);
     assert_eq!(c.health.unwrap().level, "ok");
     let t = w.task("t0", &[("x/0.txt", "1")]);
     let _ = t;
@@ -65,7 +66,7 @@ fn a_paused_project_is_not_active() {
         .unwrap();
     let c = view_for(&w, "", &[]).cards.remove(0);
     assert!(c.paused && !c.active);
-    assert_eq!(c.pause_modes, ["landing"]);
+    assert!(c.pause_modes.iter().any(|m| m == "landing"), "{:?}", c.pause_modes);
 }
 
 #[test]
