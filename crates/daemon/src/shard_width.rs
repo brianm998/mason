@@ -111,6 +111,9 @@ mod tests {
         assert_eq!(width(4, 1, 5), 1);
         assert_eq!(width(2, 18, 18), 2);
         assert_eq!(width(0, 18, 18), 1);
+        assert_eq!(width(4, 18, 3), 3);
+        assert_eq!(width(4, 2, 18), 1);
+        assert_eq!(width(8, 40, 40), 4);
     }
 
     #[test]
