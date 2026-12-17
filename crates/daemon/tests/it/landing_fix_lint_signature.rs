@@ -85,27 +85,6 @@ fn agent(edit: &str) -> Value {
     )}])
 }
 
-/// On a failing run, say what the batches and the fix runs recorded.
-struct Diag<'a>(&'a W);
-
-impl Drop for Diag<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let root = self.0.s.data_dir.join("t").join("batches");
-            for dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-                for f in std::fs::read_dir(dir.path()).into_iter().flatten().flatten() {
-                    if let Ok(text) = std::fs::read_to_string(f.path()) {
-                        let tail: String = text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
-                        eprintln!("== {}\n{tail}", f.path().display());
-                    }
-                }
-            }
-            let runs = std::fs::read_to_string(self.0.s.data_dir.join("landing-fix-runs.jsonl"));
-            eprintln!("fix runs: {}", runs.unwrap_or_default());
-        }
-    }
-}
-
 #[test]
 fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
@@ -122,7 +101,13 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let w = fixture(turns, &marker);
     let a = w.task("left half", &[("left", "1")]);
     let b = w.task("right half", &[("right", "2")]);
-    let _diag = Diag(&w);
+    let count = || {
+        std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    };
+    wait_for("the first fix attempt", 120, || count() >= 1);
+    wait_for("the second fix attempt", 120, || count() >= 2);
     wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
     let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()
