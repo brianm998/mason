@@ -316,9 +316,6 @@ struct State {
     /// The head each task joined the queue with, kept until its verdict (what a force binds to
     /// once the task is in a running batch and no longer in `waiting`).
     heads: HashMap<TaskId, String>,
-    /// The head and findings of the last base-conflict verdict sent to each task, so the same
-    /// findings at the same head fail the task instead of sending it back again (#3036).
-    semantic_sent: HashMap<TaskId, (String, Vec<String>)>,
     /// Batches in a row each task was deferred for a conflict with its mates (#2783).
     deferrals: HashMap<TaskId, u32>,
     /// Milliseconds tasks waited with nothing running, per project.
