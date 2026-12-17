@@ -1208,6 +1208,15 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no stage pages yet"
 platform_reason = "The Android phone app has no stage pages; iOS and the desktop clients show the card grid"
 
+[feature.task-card-auto-size]
+description = "Task cards size themselves: Auto is the default size of Home's stage lists and the stage pages, the largest size whose columns and rows hold the number of cards in the space the list has (XS and a scroll when none does; a size change waits for two layout passes unless the count changed). - and + switch a list to a fixed size, starting from the size Auto shows; an A button next to them (highlighted while Auto is on) returns to Auto. A kept fixed size stays. The Landed page and the landing project cards keep their own sizing"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "The Android Home redesign is #2750; the phone app has no card lists yet"
+platform_reason = "The Android phone app has no task-card lists; the desktop and iOS clients size them automatically"
+
 [feature.queue-hold-banner]
 description = "One line at the top of home when most waiting work is held by one thing: an exclusive request (named, with where it came from and how long it has waited, and what it waits for), one gate (CPU, syspolicyd, the build disk, memory, the disk floor), or a test that is red on the base for many tasks; with the number of tasks behind it (s527)"
 swift = "done"

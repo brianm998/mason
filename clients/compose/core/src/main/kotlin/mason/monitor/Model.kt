@@ -679,20 +679,49 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The view's card size: [fallback] (S) when none was kept; [legacyScaleKey] names an older scale preference that stands in until the new key is written. */
     fun taskCardSize(view: String, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): TaskCardSize =
-        cardSizes[view] ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
+        (if (cardAuto[view] == true) null else cardSizes[view]) ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
             ?: legacyScaleKey?.let { k -> prefs.double(k)?.let(TaskCardSize::fromLegacyScale) }
             ?: fallback
 
+    /** Task #2990: the views switched to Auto or to a fixed size this run (the preference follows). */
+    private var cardAuto by mutableStateOf(mapOf<String, Boolean>())
+    /** The size each Auto list shows now, kept by its grid so '-' and '+' start from it (not a preference). */
+    private val autoShown = HashMap<String, TaskCardSize>()
+
+    /** Whether the view's card size is Auto (stored as "auto"); a kept fixed size or an older scale means fixed; else [autoDefault]. */
+    fun taskCardIsAuto(view: String, legacyScaleKey: String? = null, autoDefault: Boolean = false): Boolean {
+        cardAuto[view]?.let { return it }
+        val n = prefs.string("taskCard.size.$view")
+        if (n == TaskCardGrid.AUTO_NAME) return true
+        if (TaskCardSize.named(n) != null) return false
+        if (legacyScaleKey != null && prefs.double(legacyScaleKey) != null) return false
+        return autoDefault
+    }
+
+    /** The size a list shows: the fixed size, or for Auto the one its grid last chose ([fallback] before it chose). */
+    fun taskCardShownSize(view: String, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false): TaskCardSize =
+        if (taskCardIsAuto(view, legacyScaleKey, autoDefault)) autoShown[view] ?: fallback else taskCardSize(view, legacyScaleKey, fallback)
+
+    /** The grid tells the model which size Auto shows now. */
+    fun reportTaskCardAutoSize(view: String, size: TaskCardSize) { autoShown[view] = size }
+
+    /** Returns the view to Auto. */
+    fun setTaskCardAuto(view: String) {
+        cardAuto = cardAuto + (view to true)
+        prefs.setString("taskCard.size.$view", TaskCardGrid.AUTO_NAME)
+    }
+
     /** Whether "+" ([up]) or "-" has a next size in this view. */
-    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): Boolean {
-        val s = taskCardSize(view, legacyScaleKey, fallback)
+    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false): Boolean {
+        val s = taskCardShownSize(view, legacyScaleKey, fallback, autoDefault)
         return s.stepped(if (up) 1 else -1) != s
     }
 
-    /** Steps the view's card size up or down one size; nothing happens at an end. */
-    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S) {
-        val n = taskCardSize(view, legacyScaleKey, fallback).stepped(if (up) 1 else -1)
+    /** Steps the view's card size up or down one size (from the size Auto shows, which makes it fixed); nothing happens at an end. */
+    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false) {
+        val n = taskCardShownSize(view, legacyScaleKey, fallback, autoDefault).stepped(if (up) 1 else -1)
         cardSizes = cardSizes + (view to n)
+        cardAuto = cardAuto + (view to false)
         prefs.setString("taskCard.size.$view", n.name)
     }
 

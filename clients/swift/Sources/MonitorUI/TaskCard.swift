@@ -285,7 +285,8 @@ struct CardBarView: View {
 }
 
 /// "-" and "+" (smaller and larger cards) for a view's card size, kept in the preferences under
-/// a key per view. Small bordered buttons; each is disabled at its end.
+/// a key per view, and "A" (Auto, task #2990) for the lists that size themselves. Small bordered
+/// buttons; "-" and "+" are disabled at their end.
 struct TaskCardSizeControls: View {
     let model: MonitorModel
     /// The view's key in the preferences.
@@ -296,17 +297,27 @@ struct TaskCardSizeControls: View {
     var idPrefix = "cards"
     /// The size when none was kept.
     var fallback: TaskCardSize = .s
+    /// Whether the view offers Auto, and starts in it when no size was kept.
+    var autoDefault = false
 
     var body: some View {
+        let isAuto = autoDefault && model.taskCardIsAuto(view: view, legacyScaleKey: legacyScaleKey, autoDefault: true)
         HStack(spacing: 6) {
-            Button { model.stepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback) } label: { Image(systemName: "minus") }
-                .disabled(!model.canStepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback))
+            Button { model.stepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault) } label: { Image(systemName: "minus") }
+                .disabled(!model.canStepTaskCardSize(view: view, up: false, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault))
                 .help("Smaller cards").accessibilityLabel("Smaller cards")
                 .accessibilityIdentifier("\(idPrefix):smaller")
-            Button { model.stepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback) } label: { Image(systemName: "plus") }
-                .disabled(!model.canStepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback))
+            Button { model.stepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault) } label: { Image(systemName: "plus") }
+                .disabled(!model.canStepTaskCardSize(view: view, up: true, legacyScaleKey: legacyScaleKey, fallback: fallback, autoDefault: autoDefault))
                 .help("Larger cards").accessibilityLabel("Larger cards")
-                .accessibilityIdentifier("\(idPrefix):larger")
+                .accessibilityIdentifier("\(idPrefix):bigger")
+            if autoDefault {
+                Button { model.setTaskCardAuto(view: view) } label: { Text("A").fontWeight(isAuto ? .bold : .regular) }
+                    .background(isAuto ? Color.accentColor.opacity(0.35) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                    .help("Size the cards to the space").accessibilityLabel("Automatic card size")
+                    .accessibilityAddTraits(isAuto ? .isSelected : [])
+                    .accessibilityIdentifier("\(idPrefix):auto")
+            }
         }
         .buttonStyle(.bordered).controlSize(.small)
     }
