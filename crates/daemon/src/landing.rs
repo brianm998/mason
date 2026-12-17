@@ -409,6 +409,95 @@ pub struct PostLandHold {
     pub fix: Option<u64>,
 }
 
+/// A green post-land run: the tests it passed are no longer red on the base.
+fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
+    for (suite, passed) in &r.passed {
+        let _ = d.store.ledger_lift(suite, passed);
+    }
+}
+
+/// At startup (#3012): the holds a red post-land run left are put back at once, and the landings
+/// whose post-land run never finished are run again (one thread per project, once the
+/// definitions are read). A hold that was lifted or a run that finished left nothing behind.
+pub fn resume_post_land(d: &Arc<Daemon>) {
+    for (name, reason, fix) in d.store.postland_holds().unwrap_or_default() {
+        if let Some(pid) = d.project_id_by_name(&name) {
+            d.landing
+                .lock()
+                .postland_holds
+                .insert(pid, PostLandHold { reason, fix });
+        }
+    }
+    let mut by_project: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
+    for (name, batch, commit) in d.store.postland_pending().unwrap_or_default() {
+        by_project.entry(name).or_default().push((batch, commit));
+    }
+    for (name, landings) in by_project {
+        let Some(pid) = d.project_id_by_name(&name) else {
+            continue;
+        };
+        let d2 = d.clone();
+        let spawned = std::thread::Builder::new()
+            .name("postland-resume".into())
+            .spawn(move || resume_project(&d2, pid, landings));
+        if let Ok(t) = spawned {
+            d.shutdown.track(t);
+        }
+    }
+}
+
+fn resume_project(d: &Arc<Daemon>, pid: ProjectId, landings: Vec<(u64, String)>) {
+    let _caller = mason_adapter_api::github_budget::as_caller("landing");
+    // The definitions and the landing configuration are read first; a read that fails is tried
+    // again a while later.
+    let mut cfg = None;
+    for _ in 0..60 {
+        if d.is_shutting_down() {
+            return;
+        }
+        if d.ready_to_admit() {
+            if let Ok(c) = read_config(d, pid) {
+                cfg = Some(c);
+                break;
+            }
+        }
+        if d.wait_for_shutdown(Duration::from_millis(500)) {
+            return;
+        }
+    }
+    let Some(cfg) = cfg else {
+        return;
+    };
+    let Some(p) = d.project(pid) else {
+        return;
+    };
+    let Ok((ci, host)) = (|| -> Result<_, String> {
+        Ok((crate::services::ci(p)?, crate::services::host(p)?))
+    })() else {
+        return;
+    };
+    let def = d.current_def(pid);
+    let link = Arc::new(Link::default());
+    let r = Runner::new(d.clone(), pid, 0, vec![], cfg, "postland".into(), link, ci, host);
+    let log_dir = d
+        .cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("batches");
+    let mut first = true;
+    for (batch, commit) in &landings {
+        let runs_here = d.landing.postland_enter(pid, *batch, commit);
+        if first && !runs_here {
+            // A run of this process is going: it folds these landings in.
+            return;
+        }
+        first = false;
+    }
+    let log_dir = log_dir.join(format!("{}-postland", landings.last().map_or(0, |l| l.0)));
+    r.post_land_loop(&def, &log_dir);
+}
+
 impl State {
     /// Count `elapsed` as idle while tasks wait with nothing running; any other look ends the
     /// idle spell, so the reading is how long the queue has idled now, not a lifetime total.
@@ -4084,71 +4173,12 @@ fn run_batch(
             d2.crash.panic_point("batch");
             let tasks: Vec<(TaskId, String)> =
                 members.iter().map(|w| (w.task, w.branch.clone())).collect();
-            let member_runs: Vec<StepRunId> = members.iter().map(|w| w.run).collect();
-            let member_tasks: Vec<TaskId> = members.iter().map(|w| w.task).collect();
-            let fps: HashMap<u64, Footprint> = members
-                .iter()
-                .map(|w| (w.task.0, w.footprint.clone()))
-                .collect();
             let p = d2.project(pid).expect("project exists");
             let built = (|| -> Result<_, String> {
                 Ok((crate::services::ci(p)?, crate::services::host(p)?))
             })();
             match built {
-                Ok((ci, host)) => Runner {
-                    d: d2.clone(),
-                    pid,
-                    cfg,
-                    slot,
-                    kind,
-                    fps,
-                    member_runs,
-                    early_runs: Default::default(),
-                    deferred_runs: Default::default(),
-                    waits: members.clone(),
-                    member_tasks,
-                    runs: Default::default(),
-                    batch_id: Default::default(),
-                    steps: Default::default(),
-                    step_round: Default::default(),
-                    ci,
-                    real_ci_red: std::sync::atomic::AtomicBool::new(false),
-                    ci_red_jobs: Default::default(),
-                    ci_infra: Default::default(),
-                    ci_focus: Default::default(),
-                    split_delta: Default::default(),
-                    picks: Default::default(),
-                    cut_rest: Default::default(),
-                    forced_why: Default::default(),
-                    forced_run: Default::default(),
-                    whole_pending: Default::default(),
-                    whole_cover: Default::default(),
-                    interacts: Default::default(),
-                    probe_runs: Default::default(),
-                    sub_notes: Default::default(),
-                    ci_red_first: Default::default(),
-                    redispatched: Mutex::new(None),
-                    ci_red_pages: Default::default(),
-                    fast_tier: std::sync::atomic::AtomicBool::new(false),
-                    floor_red: std::sync::atomic::AtomicBool::new(false),
-                    reused: std::sync::atomic::AtomicUsize::new(0),
-                    yielded: std::sync::atomic::AtomicBool::new(false),
-                    pin_cut: std::sync::atomic::AtomicBool::new(false),
-                    lint_files: Mutex::new(vec![]),
-                    lint_where: Mutex::new(String::new()),
-                    lint_clean_at: Mutex::new(None),
-                    windows_clean_at: Mutex::new(None),
-                    lint_text: Mutex::new(String::new()),
-                    host,
-                    pr: Mutex::new(None),
-                    merged_ref: Mutex::new(None),
-                    service_error: Mutex::new(None),
-                    waiting_checks: Mutex::new((0, None)),
-                    offline: Mutex::new(None),
-                    stopped: Default::default(),
-                    link,
-                    stack: Mutex::new(None),
-                }
+                Ok((ci, host)) => Runner::new(d2.clone(), pid, slot, members, cfg, kind, link, ci, host)
                 .run(tasks),
                 Err(e) => {
                     for (t, _) in &tasks {
@@ -4327,6 +4357,82 @@ impl Drop for WaitingCheck<'_> {
                 self.0.d.poke();
             }
         }
+    }
+}
+
+impl Runner {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        d: Arc<Daemon>,
+        pid: ProjectId,
+        slot: usize,
+        members: Vec<Wait>,
+        cfg: LandingConfig,
+        kind: String,
+        link: Arc<Link>,
+        ci: Option<crate::services::Ci>,
+        host: Option<Arc<dyn GitHostAdapter>>,
+    ) -> Runner {
+        let fps: HashMap<u64, Footprint> = members
+            .iter()
+            .map(|w| (w.task.0, w.footprint.clone()))
+            .collect();
+        let member_runs: Vec<StepRunId> = members.iter().map(|w| w.run).collect();
+        let member_tasks: Vec<TaskId> = members.iter().map(|w| w.task).collect();
+        Runner {
+                    d,
+                    pid,
+                    cfg,
+                    slot,
+                    kind,
+                    fps,
+                    member_runs,
+                    early_runs: Default::default(),
+                    deferred_runs: Default::default(),
+                    waits: members,
+                    member_tasks,
+                    runs: Default::default(),
+                    batch_id: Default::default(),
+                    steps: Default::default(),
+                    step_round: Default::default(),
+                    ci,
+                    real_ci_red: std::sync::atomic::AtomicBool::new(false),
+                    ci_red_jobs: Default::default(),
+                    ci_infra: Default::default(),
+                    ci_focus: Default::default(),
+                    split_delta: Default::default(),
+                    picks: Default::default(),
+                    cut_rest: Default::default(),
+                    forced_why: Default::default(),
+                    forced_run: Default::default(),
+                    whole_pending: Default::default(),
+                    whole_cover: Default::default(),
+                    interacts: Default::default(),
+                    probe_runs: Default::default(),
+                    sub_notes: Default::default(),
+                    ci_red_first: Default::default(),
+                    redispatched: Mutex::new(None),
+                    ci_red_pages: Default::default(),
+                    fast_tier: std::sync::atomic::AtomicBool::new(false),
+                    floor_red: std::sync::atomic::AtomicBool::new(false),
+                    reused: std::sync::atomic::AtomicUsize::new(0),
+                    yielded: std::sync::atomic::AtomicBool::new(false),
+                    pin_cut: std::sync::atomic::AtomicBool::new(false),
+                    lint_files: Mutex::new(vec![]),
+                    lint_where: Mutex::new(String::new()),
+                    lint_clean_at: Mutex::new(None),
+                    windows_clean_at: Mutex::new(None),
+                    lint_text: Mutex::new(String::new()),
+                    host,
+                    pr: Mutex::new(None),
+                    merged_ref: Mutex::new(None),
+                    service_error: Mutex::new(None),
+                    waiting_checks: Mutex::new((0, None)),
+                    offline: Mutex::new(None),
+                    stopped: Default::default(),
+                    link,
+                    stack: Mutex::new(None),
+                }
     }
 }
 
@@ -8272,6 +8378,7 @@ impl Runner {
                     && !landed.is_empty()
                     && d.landing.lift_post_land_hold(self.pid)
                 {
+                    let _ = d.store.clear_postland_hold(&p.id);
                     tracing::info!(project = %p.id, "a verified batch landed: admissions resume");
                     d.poke();
                 }
@@ -14889,12 +14996,24 @@ impl Runner {
         def: &mason_definition::Definition,
         log_dir: &Path,
     ) {
+        // Kept until its run has finished, so a restart in between runs it again (#3012).
+        let name = self.project().id.clone();
+        let _ = self.d.store.add_postland_pending(&name, batch_id, commit);
         if !self.d.landing.postland_enter(self.pid, batch_id, commit) {
             return;
         }
         self.step(StepId::PostLand);
+        self.post_land_loop(def, log_dir);
+    }
+
+    /// Run the waiting post-land landings, folded, until none are left.
+    fn post_land_loop(&self, def: &mason_definition::Definition, log_dir: &Path) {
+        let name = self.project().id.clone();
         while let Some(range) = self.d.landing.postland_take(self.pid) {
             self.post_land_range(&range, def, log_dir);
+            for (b, _) in &range {
+                let _ = self.d.store.done_postland_pending(&name, *b);
+            }
         }
     }
 
@@ -14913,6 +15032,7 @@ impl Runner {
             if d.landing.lift_post_land_hold(self.pid) {
                 tracing::info!(project = %p.id, "post-land run green: admissions resume");
             }
+            let _ = d.store.clear_postland_hold(&p.id);
             d.landing.wake();
             d.poke();
         };
@@ -14929,6 +15049,7 @@ impl Runner {
             return;
         }
         if r.green {
+            lift_red_entries(d, &r);
             lift();
             return;
         }
@@ -14939,6 +15060,7 @@ impl Runner {
                 Some(again) if again.network.is_some() => return,
                 Some(again) if again.green => {
                     tracing::info!(batch = last_batch, "post-land red did not come back");
+                    lift_red_entries(d, &again);
                     lift();
                     return;
                 }
@@ -15041,6 +15163,27 @@ impl Runner {
                     })
                 });
         }
+        // The red is on the base at this tip: later batches and checks see it as red on develop
+        // (the known-red record) instead of blaming their own members (#3012).
+        let now = now_ms();
+        for s in &r.failed {
+            if r.timed_out.contains(s) {
+                continue;
+            }
+            let tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
+            let tests = if tests.is_empty() {
+                vec!["build".to_string()]
+            } else {
+                tests
+            };
+            for t in tests {
+                let _ = d.store.ledger_seen_red(s, &t, "base", &tip, now);
+                if let Some(f) = fix {
+                    let _ = d.store.ledger_set_fix(s, &t, f);
+                }
+            }
+        }
+        let _ = d.store.put_postland_hold(&p.id, &reason, fix);
         d.landing
             .lock()
             .postland_holds
