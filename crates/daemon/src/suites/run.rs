@@ -3418,20 +3418,22 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             vec![]
         };
         let first_runner;
-        let main_runner = if first_names.is_empty() {
+        // A run with no shard command has no first mechanism: it runs the pick in one go and
+        // its runner is not given the list (decision 2752).
+        let main_runner = if first_names.is_empty()
+            || crate::remote::shard_command(&suite, &suite.command).is_none()
+        {
             runner
         } else {
             let mut w = runner.clone();
             w.env
                 .push((crate::remote::FIRST_TESTS_ENV.into(), first_names.join("\n")));
-            if crate::remote::shard_command(&suite, &suite.command).is_some() {
-                let note = format!(
-                    "{name}: fail-first: {} own red(s) run first in each shard",
-                    first_names.len()
-                );
-                details.push(note.clone());
-                notes.push(note);
-            }
+            let note = format!(
+                "{name}: fail-first: {} own red(s) run first in each shard",
+                first_names.len()
+            );
+            details.push(note.clone());
+            notes.push(note);
             first_runner = w;
             &first_runner
         };
