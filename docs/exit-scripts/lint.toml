@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Static checks over repository text (#2883, step F3 of docs/exit-scripts/plan.md). Each [[row]] is
+# one test, `exit_lint::<id>` (crates/daemon/tests/it/exit_lint.rs). A row has `id`, `glob` (matched
+# against repository-relative paths; `**` is any number of segments), `reason`, and exactly one of:
+#   must_contain      some matched file contains the string (a regex when `regex = true`)
+#   must_not_contain  no matched file contains the string; `mutate` is the text the mutation test
+#                     appends to break the row (default: the string itself)
+#   file_exists       true: the glob matches at least one file
+# A row whose glob matches no file fails, so a moved file cannot empty it.
+# This table is read from the base commit (MASON_GATES) and is protected.
+
+[[row]]
+id = "pages_configure_pages_pinned"
+glob = ".github/workflows/pages.yml"
+must_contain = 'uses: actions/configure-pages@[0-9a-f]{40}( |$)'
+regex = true
+reason = "the Pages workflow runs configure-pages pinned to a commit SHA"
+
+[[row]]
+id = "ios_testflight_no_event_name"
+glob = ".github/workflows/ios-testflight.yml"
+must_not_contain = "github.event_name"
+reason = "the TestFlight workflow must not branch on the event name"
+
+[[row]]
+id = "wait_share_default"
+glob = "crates/core/src/introspect.rs"
+must_contain = "wait_share: 0.6,"
+reason = "the introspected wait share default is 0.6"
+
+[[row]]
+id = "thermal_default_die_limit"
+glob = "crates/daemon/src/sched.rs"
+must_contain = "DEFAULT_THERMAL_MAX_C: u32 = 97"
+reason = "the thermal gate's default die limit is 97 C"
+
+[[row]]
+id = "thermal_reads_smc"
+glob = "crates/daemon/src/thermal.rs"
+must_contain = "AppleSMC"
+reason = "the thermal gate reads the die temperature from the SMC"
+
+[[row]]
+id = "landing_fast_tier_not_ignored"
+glob = "crates/daemon/tests/landing_fast_tier.rs"
+must_not_contain = "#[ignore"
+reason = "the landing fast-tier tests must run, never be ignored"
+
+[[row]]
+id = "landing_fast_tier_no_2s_window"
+glob = "crates/daemon/tests/landing_fast_tier.rs"
+must_not_contain = 'window = \"2s\"'
+reason = "the fast-tier tests must not use a 2 s window (timing-dependent)"
+
+[[row]]
+id = "pay_cancelled_in_suites"
+glob = "crates/daemon/src/suites/**"
+must_contain = "PAY_CANCELLED"
+reason = "a debt payment that was cancelled has its own outcome in the suites code"
+
+[[row]]
+id = "selfguard_textconv_test"
+glob = "crates/daemon/tests/it/selfguard.rs"
+must_contain = 'contains("diff.x.textconv")'
+reason = "the self-guard test checks the textconv diff driver is neutralised"
+
+[[row]]
+id = "landing_window_10m"
+glob = ".mason/landing.toml"
+must_contain = 'window   = "10m"'
+reason = "the landing window is 10 minutes"
+
+[[row]]
+id = "test_step_shards_eight"
+glob = ".mason/mason.toml"
+must_contain = "\nshards = 8\n"
+reason = "the cargo suite is split eight ways"
+
+[[row]]
+id = "test_step_shard_command"
+glob = ".mason/mason.toml"
+must_contain = '(?m)^shard_command = .*scripts/test-shard\.py'
+regex = true
+reason = "each shard runs scripts/test-shard.py"
+
+[[row]]
+id = "test_shard_script_exists"
+glob = "scripts/test-shard.py"
+file_exists = true
+reason = "the sharder the suite command names exists"
