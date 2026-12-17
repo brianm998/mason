@@ -294,9 +294,7 @@ pub fn handoff_note(h: &Handoff) -> String {
 /// start on. `Err`: it does not wait at a limit, or no other account is accepting.
 pub fn request(d: &Daemon, task: u64, to: Option<&str>) -> Result<String, String> {
     let Some(wait) = d.provider_waits.get(task) else {
-        return Err(format!(
-            "task #{task} is not waiting at a provider limit, so there is nothing to move"
-        ));
+        return Err(not_waiting(d, task));
     };
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w
@@ -308,6 +306,22 @@ pub fn request(d: &Daemon, task: u64, to: Option<&str>) -> Result<String, String
         return Err(format!("task #{task} stopped waiting meanwhile"));
     }
     Ok(target)
+}
+
+/// Why a task with no recorded wait cannot be moved.
+fn not_waiting(d: &Daemon, task: u64) -> String {
+    let open = d
+        .world()
+        .ok()
+        .is_some_and(|w| w.open_run(TaskId(task)).is_some());
+    if open {
+        format!(
+            "task #{task}'s session is still running and cannot be handed off: it is not \
+             waiting at a provider limit"
+        )
+    } else {
+        format!("task #{task} is not waiting at a provider limit, so there is nothing to move")
+    }
 }
 
 /// Where a move would go now, if one is offered (another account is accepting).

@@ -885,7 +885,8 @@ fn waits_after_recovery(c: &Ctx) -> Result<(), ()> {
         .remove(&c.run);
     wait_while_paused(c)?;
     wait_while_owner_replies(c)?;
-    get_lease(c)
+    // A held account is a provider wait the owner sees and can move, as for a new step.
+    get_lease_as(c, !c.alt)
 }
 
 /// The session slot of a recovered agent whose live session was found again. It queues like a
@@ -898,7 +899,10 @@ fn lease_after_recovery(c: &Ctx) -> Result<(), ()> {
         c.d.set_parked(c.task, false);
     }
     loop {
-        wait_open(c)?;
+        // A recovered session waiting at a held account is a provider wait like any other: it
+        // is recorded (so `task move`, the offer and `[llm] move_after` see it after a restart),
+        // but a pause does not cut a running session off by itself.
+        wait_open_with(c, !c.alt, false)?;
         if !still_open(c) {
             c.release_lease();
             return Err(());
@@ -1273,13 +1277,6 @@ fn still_open(c: &Ctx) -> bool {
             .unwrap_or(true)
 }
 
-/// Wait while the step's account is held (see `holds`). Says why in the task's
-/// wait, once; no lease is held and no time is charged. `Err` when the task
-/// went away meanwhile.
-fn wait_open(c: &Ctx) -> Result<(), ()> {
-    wait_open_as(c, false)
-}
-
 /// The text a provider wait shows for a hold: "paused by brian since Sat 03:58", "budget".
 fn hold_reason(h: &mason_store::AccountHold) -> String {
     match h.kind.as_str() {
@@ -1291,10 +1288,17 @@ fn hold_reason(h: &mason_store::AccountHold) -> String {
     }
 }
 
-/// [`wait_open`]. `movable`: the step has no session here (it is about to start, or resumes
+/// Wait while the step's account is held (see `holds`). Says why in the task's
+/// wait, once; no lease is held and no time is charged. `Err` when the task
+/// went away meanwhile. `movable`: the step has no session here (it is about to start, or resumes
 /// after a limit), so every wait at the gate is a provider wait the owner sees and can move,
 /// and a pause or owner hold sends it to another account that is accepting (task 2579).
 fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
+    wait_open_with(c, movable, true)
+}
+
+/// [`wait_open_as`]. `pause_moves`: a pause (a manual hold) asks for a move at once.
+fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
     use crate::holds::Gate;
     let mut announced = false;
     let mut began = false;
@@ -1322,7 +1326,8 @@ fn wait_open_as(c: &Ctx, movable: bool) -> Result<(), ()> {
                     }
                     // A pause does not wait for `move_after`: it moves as soon as another
                     // account accepts.
-                    if hold.is_some_and(|h| h.kind == "manual")
+                    if pause_moves
+                        && hold.is_some_and(|h| h.kind == "manual")
                         && c.d.provider_waits.moving(c.task.0).is_none()
                     {
                         let _ = crate::moves::request(&c.d, c.task.0, None);
@@ -8145,8 +8150,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             .remove(&c.run)
             .is_some();
     let first = match adapter.reattach(&key, spec.clone()) {
-        Ok(Some(h)) => {
+        Ok(Some(mut h)) => {
             if recovered && lease_after_recovery(c).is_err() {
+                // Moved while it waited at its account's limit: the recovered session is
+                // stopped and the step starts again on the other account, in the same worktree,
+                // with the hand-off note.
+                if let Some(to) = c.d.provider_waits.moving(c.task.0) {
+                    h.cancel();
+                    move_session(c, &c.project.account, &to);
+                    c.agent_wait.store(true, Ordering::SeqCst);
+                    c.d.provider_waits.end(c.task.0);
+                }
                 contract.shutdown();
                 return None;
             }
@@ -8167,6 +8181,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         _ => {
             // No live session to go back to: a launch, after the waits a new step has.
             if recovered && waits_after_recovery(c).is_err() {
+                start_elsewhere(c);
                 contract.shutdown();
                 return None;
             }
