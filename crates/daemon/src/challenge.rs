@@ -26,6 +26,7 @@
 
 use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
+use crate::holds::SideKind;
 use mason_adapter_api::{SessionSpec, StepKind};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
@@ -373,6 +374,13 @@ pub fn run(
     tag: &str,
     text: &str,
 ) -> Challenge {
+    // The one gate for side sessions (task 2930): a held or paused account defers the
+    // challenge (no verdict, nothing charged), and its tokens count against the task's budget.
+    let sess = match crate::holds::side_session(d, &p.account, task.map(|t| t.0), SideKind::Challenge)
+    {
+        Ok(s) => s,
+        Err(why) => return Challenge::failed(&format!("deferred, not run ({why})")),
+    };
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
     let mapped = eff.mapping.entry(
         mason_definition::tiers::Tier::Light,
@@ -396,7 +404,8 @@ pub fn run(
     }
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(DEADLINE_S));
-    spec.run_key = Some(key);
+    spec.run_key = Some(key.clone());
+    spec.on_tokens = sess.sink(d);
     let slot = match task {
         Some(t) => {
             let needs = crate::sched::needs_of(&BTreeMap::new(), Some(&p.account));
@@ -420,12 +429,25 @@ pub fn run(
     };
     let adapter = crate::jobs::adapter_for(d, p, wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let started = std::time::Instant::now();
+    let model = spec.model.clone();
     let report = runner.run(spec, &contract);
     drop(slot);
     contract.shutdown();
     if let Some(u) = &report.usage {
         crate::usage::record_snapshot(d, &p.account, u);
     }
+    if let StepEnd::Hold(reason) = &report.end {
+        sess.ended_hold(d, reason);
+    }
+    sess.record(
+        d,
+        &p.id,
+        &key,
+        model.as_deref(),
+        started.elapsed().as_millis() as u64,
+        &report.tokens,
+    );
     match report.end {
         StepEnd::Accepted { submission, .. } => Challenge::from_submission(&submission),
         other => Challenge::failed(&format!(

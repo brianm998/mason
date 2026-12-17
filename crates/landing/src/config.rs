@@ -273,6 +273,10 @@ pub struct LandingConfig {
     /// `[plan] predict_jobs` (#2822): the most git processes the background conflict prediction
     /// runs at once. 0: prediction is off.
     pub predict_jobs: usize,
+    /// `[plan] difficult_max` (#3052): the most tasks in a batch that holds a difficult task.
+    pub difficult_max: usize,
+    /// `[plan] hotspots` (#3052): globs of files whose change makes a task difficult.
+    pub hotspots: Vec<String>,
     /// Keys this build does not know, skipped by [`parse_lenient`] (a newer MASON's file). Never
     /// set by [`parse`], which refuses them. Each is a sentence for the operator.
     pub ignored: Vec<String>,
@@ -334,6 +338,8 @@ impl Default for LandingConfig {
             testing_pause_hint: TestingPauseHint::default(),
             verify: Verify::Before,
             predict_jobs: DEFAULT_PREDICT_JOBS,
+            difficult_max: DEFAULT_DIFFICULT_MAX,
+            hotspots: vec![],
             ignored: vec![],
         }
     }
@@ -437,6 +443,9 @@ impl Default for TestingPauseHint {
 
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
+
+/// The default of `[plan] difficult_max`.
+pub const DEFAULT_DIFFICULT_MAX: usize = 3;
 
 pub const TOP: &[&str] = &[
     "mode",
@@ -627,6 +636,35 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "generated" {
+                            let list: Option<Vec<crate::resolve::Generated>> =
+                                rv.as_array().and_then(|a| {
+                                    a.iter()
+                                        .map(|x| {
+                                            let t = x.as_inline_table()?;
+                                            let get = |k: &str| {
+                                                t.get(k)
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .map(String::from)
+                                            };
+                                            Some(crate::resolve::Generated {
+                                                file: get("file")?,
+                                                command: get("command")?,
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            match list {
+                                Some(l) => c.resolve.generated = l,
+                                None => p.push(
+                                    "resolve.generated: must be a list of { file, command } \
+                                     tables"
+                                        .into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -650,7 +688,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 sorted_lines, append_lines, sorted_rows, generated, json_union, max_deferrals, \
                                  parallel"
                             )),
                         }
@@ -668,8 +706,28 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                     "plan.predict_jobs: must be a whole number from 0 to 64".into(),
                                 ),
                             },
+                            "difficult_max" => match pv.as_integer() {
+                                Some(n) if (1..=1000).contains(&n) => {
+                                    c.difficult_max = n as usize
+                                }
+                                _ => p.push(
+                                    "plan.difficult_max: must be a whole number from 1 to 1000"
+                                        .into(),
+                                ),
+                            },
+                            "hotspots" => match pv.as_array().map(|a| {
+                                a.iter()
+                                    .map(|x| x.as_str().filter(|s| !s.trim().is_empty()))
+                                    .collect::<Option<Vec<_>>>()
+                            }) {
+                                Some(Some(g)) => {
+                                    c.hotspots = g.into_iter().map(String::from).collect()
+                                }
+                                _ => p.push("plan.hotspots: must be a list of glob strings".into()),
+                            },
                             other => unknown.push(format!(
-                                "plan: unknown key `{other}`; the key is predict_jobs"
+                                "plan: unknown key `{other}`; the keys are predict_jobs, \
+                                 difficult_max, hotspots"
                             )),
                         }
                     }
@@ -1013,6 +1071,22 @@ pub fn whole_later_problems(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolve_generated_entries_parse() {
+        let text =
+            "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
+        let c = super::parse(text).unwrap();
+        assert_eq!(
+            c.resolve.generated,
+            vec![crate::resolve::Generated {
+                file: "docs/c.tsv".into(),
+                command: "python3 -I g.py".into()
+            }]
+        );
+        assert!(super::parse("[resolve]\ngenerated = [{ file = \"x\" }]\n").is_err());
+        assert!(super::parse("[resolve]\ngenerated = [\"x\"]\n").is_err());
+    }
+
+    #[test]
     fn lenient_parse_skips_keys_a_newer_mason_wrote() {
         let text = "window = \"5m\"\nfuture_key = 1\n[[tier]]\nname = \"lint\"\nnext_thing = true\n\n[resolve]\nmigrations = [\"a\"]\nfancy = [\"b\"]\n";
         let c = parse_lenient(text).unwrap();
@@ -1134,6 +1208,17 @@ mod tests {
         assert_eq!(parse("[plan]\npredict_jobs = 0\n").unwrap().predict_jobs, 0);
         assert!(parse("[plan]\npredict_jobs = -1\n").is_err());
         assert!(parse("[plan]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn difficult_max_and_hotspots_read_the_plan_table() {
+        let c = parse("").unwrap();
+        assert_eq!((c.difficult_max, c.hotspots.len()), (3, 0));
+        let c = parse("[plan]\ndifficult_max = 2\nhotspots = [\"a/**\", \"b.rs\"]\n").unwrap();
+        assert_eq!(c.difficult_max, 2);
+        assert_eq!(c.hotspots, vec!["a/**".to_string(), "b.rs".to_string()]);
+        assert!(parse("[plan]\ndifficult_max = 0\n").is_err());
+        assert!(parse("[plan]\nhotspots = [1]\n").is_err());
     }
 
     #[test]

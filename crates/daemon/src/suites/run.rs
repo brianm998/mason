@@ -939,6 +939,27 @@ pub(super) fn run_remote(
             crate::batch_progress::task_phase(&dd, step, &name, t);
         }));
     }
+    // A wait to be granted runner units again is a capacity wait of the task, as a first
+    // request's is: its activity, a wait event, and health's `capacity_wait_ms` (#3015).
+    if let (Some(step), Some(t)) = (run, task) {
+        let dd = d.clone();
+        site.on_wait = Some(Arc::new(move |text: Option<&str>| match text {
+            Some(text) => {
+                dd.emit_for_run(
+                    t,
+                    step,
+                    mason_core::EventKind::WaitStarted {
+                        task: t,
+                        on: format!("waiting for gha: {text}"),
+                        class: Some(mason_scheduler::GHA.to_string()),
+                    },
+                );
+            }
+            None => {
+                dd.emit_for_run(t, step, mason_core::EventKind::WaitEnded { task: t });
+            }
+        }));
+    }
     let _hold = rm::HoldGuard::new(
         &d.cfg.hosts_dir(),
         &spec,
@@ -962,7 +983,7 @@ pub(super) fn run_remote(
                 output: String::new(),
                 stop: match why {
                     rm::StopWhy::Skipped => Stop::Skipped,
-                    rm::StopWhy::Gone => Stop::Gone,
+                    rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
                 },
                 timed_out: false,
                 stalled: None,
@@ -1041,17 +1062,26 @@ pub(super) fn run_on_node(
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
     // Which group of a multi-group batch command runs (display only, #2258).
     let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+    let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
     // The build comes first in the job: its output counts the build (display only).
     let mut building = build
         .and(run)
         .zip(watch)
         .map(|(r, w)| crate::buildfeed::BuildFeed::of_suite(d, r, &w.name));
-    let mut on_output = |_: u64, b: &[u8]| {
+    let mut on_output = |off: u64, b: &[u8]| {
+        // Output the node streams back is output: it restarts the quiet clock like a local
+        // run's (a lint run's quiet build showed "no output for 5 min" with a fresh log).
+        if let Some(run) = run {
+            d.progress_observe(run, id, off, b);
+        }
         if let Some(bf) = building.as_mut() {
             bf.feed(b);
         }
         if let Some(g) = groups.as_mut() {
             g.feed(b);
+        }
+        if let Some(l) = lint.as_mut() {
+            l.feed(b);
         }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
@@ -1130,7 +1160,7 @@ pub(super) fn run_on_node(
             output: String::new(),
             stop: match why {
                 rm::StopWhy::Skipped => Stop::Skipped,
-                rm::StopWhy::Gone => Stop::Gone,
+                rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
             },
             timed_out: false,
             stalled: None,
@@ -1335,6 +1365,7 @@ pub(super) fn run_hosted_once(
             let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
             // Which group of a multi-group batch command runs (display only, #2258).
             let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+            let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
             // A suite's build run: its output counts units compiled (display only).
             let mut building = crate::buildfeed::building_now()
@@ -1345,6 +1376,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(&old);
+                }
+                if let Some(l) = lint.as_mut() {
+                    l.feed(&old);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(&old);
@@ -1362,6 +1396,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(b);
+                }
+                if let Some(x) = lint.as_mut() {
+                    x.feed(b);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);
@@ -2502,22 +2539,54 @@ pub(super) struct Phased {
     pub(super) notes: Vec<String>,
 }
 
+/// Which run of a round `run_phases` asks for.
+pub(super) enum Part<'a> {
+    /// The fail-first phase's own suite copy.
+    First(&'a Suite),
+    /// The round's pick. `Some(names)`: the fail-first phase ran these green already, so the
+    /// rest skips them (see [`skip_ran_names`]) when the suite can.
+    Rest(Option<&'a [String]>),
+}
+
+/// `suite` with `names` left out of its run, or `None` when it cannot: it has no `skip`
+/// template with `{skips}` (a `{tests}` template names tests another way), or no names. The
+/// copy keeps the template with the names baked in, so known-red skips add to them, and its
+/// minimum is lowered by the tests that already ran, so a rest run that skips everything is
+/// still held to the rest of the minimum.
+pub(super) fn skip_ran_names(suite: &Suite, names: &[String]) -> Option<Suite> {
+    let t = suite.skip.as_deref()?;
+    if names.is_empty() || !t.contains("{skips}") || t.contains("{tests}") {
+        return None;
+    }
+    let extra: String = names
+        .iter()
+        .map(|n| format!(" --skip {}", quote(n)))
+        .collect();
+    let baked = t.replace("{skips}", &format!("{{skips}}{extra}"));
+    let mut s = suite.clone();
+    // `skip_command` fills nothing for no tests, so the names are filled in by hand.
+    s.command = t.replace("{skips}", extra.trim_start());
+    s.skip = Some(baked);
+    s.min_tests = s.min_tests.saturating_sub(names.len() as u32);
+    Some(s)
+}
+
 /// Run `first`, then the rest unless the first ended the round. `run` runs the suite copy it
-/// is given, or with `None` the round's whole pick.
+/// is given, or the round's whole pick.
 pub(super) fn run_phases(
     first: Option<&FirstPhase>,
-    run: &mut dyn FnMut(Option<&Suite>) -> SuiteRun,
+    run: &mut dyn FnMut(Part<'_>) -> SuiteRun,
 ) -> Phased {
     let Some(f) = first else {
         return Phased {
-            ran: run(None),
+            ran: run(Part::Rest(None)),
             first_ms: None,
             red_first: false,
             notes: vec![],
         };
     };
     let started = std::time::Instant::now();
-    let r = run(Some(&f.suite));
+    let r = run(Part::First(&f.suite));
     let first_ms = Some(started.elapsed().as_millis() as u64);
     if first_phase_ends(&r, f.required) {
         let mut red_first = false;
@@ -2547,6 +2616,14 @@ pub(super) fn run_phases(
             notes: vec![],
         };
     }
+    // Tests that ran green are not run again; a run that matched none, or a skip, ran nothing.
+    let ran_green = matches!(
+        r,
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Flaky | SuiteOutcome::Excused | SuiteOutcome::Proven,
+            ..
+        }
+    );
     let mut notes = vec![format!(
         "{}: the fail-first phase of {} test(s) did not end the round",
         f.suite.name,
@@ -2561,11 +2638,50 @@ pub(super) fn run_phases(
         notes.extend(n);
     }
     Phased {
-        ran: run(None),
+        ran: run(Part::Rest(ran_green.then_some(f.names.as_slice()))),
         first_ms,
         red_first: false,
         notes,
     }
+}
+
+/// The suites that go beside the cargo suite as it starts (#2893): selected, not whole-only, no
+/// `build`, no `rerun`, not proven for this tree, and either holding nothing (`fmt`) or only
+/// `compile` (`clippy`). None of them needs a result of the cargo suite. Empty when the cargo
+/// suite is not selected or is already proven. Suites already taken (`done`, `side`) and the
+/// exit scripts (which have their own beside) are left out.
+pub(super) fn light_beside(
+    def: &Definition,
+    step: &Step,
+    sels: &[Sel],
+    project_test: Option<&str>,
+    done: &[(String, SuiteOutcome)],
+    side: &std::collections::HashMap<String, SuiteRun>,
+    is_proven: &dyn Fn(&str) -> bool,
+) -> Vec<Suite> {
+    if !sels
+        .iter()
+        .any(|s| s.selected && s.suite.name == CARGO_SUITE && !is_proven(CARGO_SUITE))
+    {
+        return vec![];
+    }
+    sels.iter()
+        .filter(|s| {
+            s.selected
+                && !s.whole
+                && s.suite.name != CARGO_SUITE
+                && !runs_changed_exit_scripts(&s.suite)
+                && !done.iter().any(|(n, _)| *n == s.suite.name)
+                && !side.contains_key(&s.suite.name)
+        })
+        .filter_map(|s| with_project_test(&s.suite, project_test).ok())
+        .filter(|s| {
+            s.build.is_none()
+                && s.rerun.is_none()
+                && !is_proven(&s.name)
+                && (suite_uses(def, s).is_empty() || compile_only(def, step, s))
+        })
+        .collect()
 }
 
 /// The exit-scripts suite to start beside the cargo suite, as it will run in this step (#1582), or
@@ -2683,6 +2799,7 @@ pub(super) fn run_side_by_side(
     lock: &crate::daemon::RepoLock,
     suites: &[Suite],
     tree: &Tree,
+    stop: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> std::collections::HashMap<String, SuiteRun> {
     std::thread::scope(|sc| {
         let runs: Vec<_> = suites
@@ -2692,6 +2809,9 @@ pub(super) fn run_side_by_side(
                     let needs = run_needs(&c.def, &c.step, suite);
                     let mut who = who.clone();
                     who.env = held_env(c, &needs);
+                    if let Some(stop) = stop {
+                        who.stop = Some(stop.clone());
+                    }
                     let check = who.check(&suite.name);
                     // A skipped suite holds nothing: `run_suite` sees the skip before it runs.
                     // Nor does one already green for this tree: `run_suite` reuses it (s380).
@@ -3078,8 +3198,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             .filter_map(|s| with_project_test(&s.suite, project_test.as_deref()).ok())
             .filter(|s| compile_only(&c.def, &c.step, s))
             .collect();
-        if builds_only.len() > 1 {
-            side = run_side_by_side(c, &who, &lock, &builds_only, &tree);
+        // With the cargo suite to run in this loop, they start beside it instead (#2893).
+        let beside_cargo = sels
+            .iter()
+            .any(|s| s.selected && !s.whole && s.suite.name == CARGO_SUITE)
+            && !proven(d, &tree, CARGO_SUITE);
+        if builds_only.len() > 1 && !beside_cargo {
+            side = run_side_by_side(c, &who, &lock, &builds_only, &tree, None);
         }
     }
     // From the second test step on: what changed since the last green one, and the suites that
@@ -3529,8 +3654,9 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 let mut run_cargo = || {
                     run_phases(first.as_ref(), &mut |part| {
                         let own;
+                        let rest_skipping;
                         let (as_who, part_suite) = match part {
-                            Some(p1) => {
+                            Part::First(p1) => {
                                 // Its own run ids, so neither phase takes the other's for its own.
                                 let mut w = who.clone();
                                 w.id_prefix.push('f');
@@ -3538,7 +3664,15 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                 own = w;
                                 (&own, p1)
                             }
-                            None => (runner, run_suite_def),
+                            Part::Rest(ran) => {
+                                match ran.and_then(|n| skip_ran_names(run_suite_def, n)) {
+                                    Some(rest) => {
+                                        rest_skipping = rest;
+                                        (runner, &rest_skipping)
+                                    }
+                                    None => (runner, run_suite_def),
+                                }
+                            }
                         };
                         run_suite(
                             as_who,
@@ -3552,22 +3686,76 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         )
                     })
                 };
-                let phased = match beside {
-                    Some(es) => {
-                        let (phased, exit_run) = run_beside(
-                            &stop,
-                            run_cargo,
-                            |p| !matches!(p.ran, SuiteRun::Done { .. }),
-                            || {
-                                let mut w = who.clone();
-                                w.stop = Some(stop.clone());
-                                run_exit_beside(!suite.narrowed, c, &w, &lock, &es, &tree)
-                            },
-                        );
-                        side.insert(es.name.clone(), exit_run);
-                        phased
-                    }
-                    None => run_cargo(),
+                let lights: Vec<Suite> = if !sel.whole && suite.name == CARGO_SUITE && per_suite {
+                    light_beside(
+                        &c.def,
+                        &c.step,
+                        &sels,
+                        project_test.as_deref(),
+                        &outcomes,
+                        &side,
+                        &|n| proven(d, &tree, n),
+                    )
+                    .into_iter()
+                    .filter(|l| {
+                        let name = &l.name;
+                        let keeps = since.as_ref().is_some_and(|s| {
+                            (!s.paths.is_empty() || s.base_only > 0)
+                                && since_keeps_green(&c.def, l, &s.paths, reds.contains_key(name))
+                        });
+                        !keeps
+                    })
+                    .filter_map(|l| {
+                        match narrow_step(c, &l, since.as_ref(), reds.get(&l.name), false, None) {
+                            StepNarrow::Whole => Some(l),
+                            StepNarrow::Run(narrowed, _, None) => Some(*narrowed),
+                            StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => None,
+                        }
+                    })
+                    .collect()
+                } else {
+                    vec![]
+                };
+                let phased = if beside.is_none() && lights.is_empty() {
+                    run_cargo()
+                } else {
+                    let (phased, others) = run_beside(
+                        &stop,
+                        run_cargo,
+                        |p| !matches!(p.ran, SuiteRun::Done { .. }),
+                        || {
+                            std::thread::scope(|sc| {
+                                let exit = beside.as_ref().map(|es| {
+                                    sc.spawn(|| {
+                                        let mut w = who.clone();
+                                        w.stop = Some(stop.clone());
+                                        let r = run_exit_beside(
+                                            !suite.narrowed,
+                                            c,
+                                            &w,
+                                            &lock,
+                                            es,
+                                            &tree,
+                                        );
+                                        (es.name.clone(), r)
+                                    })
+                                });
+                                let mut got = if lights.is_empty() {
+                                    std::collections::HashMap::new()
+                                } else {
+                                    run_side_by_side(c, &who, &lock, &lights, &tree, Some(&stop))
+                                };
+                                if let Some(h) = exit {
+                                    if let Ok((n, r)) = h.join() {
+                                        got.insert(n, r);
+                                    }
+                                }
+                                got
+                            })
+                        },
+                    );
+                    side.extend(others);
+                    phased
                 };
                 first_ms = phased.first_ms;
                 red_first = phased.red_first;
@@ -4499,6 +4687,42 @@ pub(super) enum End {
     },
 }
 
+/// What the exit scripts read as `MASON_CARGO_RUN_LOG` (decision 2751): the libtest lines of a
+/// cargo-workspace run on this tree. Only a run that passed gives one, from its parsed cases: `ok`
+/// for each pass, `ignored` for each case that did not run, so a filter matching one is never
+/// credited. A red, reused, unparsed or empty run gives none: the scripts then run whole.
+pub(super) fn cargo_run_log(res: &SuiteRun) -> Option<String> {
+    let SuiteRun::Done {
+        outcome: SuiteOutcome::Proven,
+        results: Some(r),
+        ..
+    } = res
+    else {
+        return None;
+    };
+    let mut out = String::new();
+    let mut passed = false;
+    // A case answered from another run did not run here: it is no proof for this tree's log.
+    for c in r.cases.iter().filter(|c| !c.credited) {
+        let word = match c.status {
+            mason_testing::Status::Pass => {
+                passed = true;
+                "ok"
+            }
+            mason_testing::Status::Skip => "ignored",
+            mason_testing::Status::Fail(_) => return None,
+        };
+        if c.name.contains('\n') {
+            continue;
+        }
+        out.push_str(&format!("test {} ... {word}\n", c.name));
+    }
+    passed.then_some(out)
+}
+
+/// Read by the exit-script runners: the file of libtest lines of a cargo-workspace run on this tree.
+pub(crate) const CARGO_RUN_LOG_ENV: &str = "MASON_CARGO_RUN_LOG";
+
 /// Run the named suites in `wt` (a batch's integration worktree, at the tree
 /// to be landed) once, as the landing engine does over a batch's union diff.
 /// They belong to no task, so a skip is read from `members`: the run stops when every member
@@ -4586,6 +4810,8 @@ pub(crate) fn run_over(
             })
         })
         .collect();
+    // The file of libtest lines the cargo-workspace suite of this round wrote, once it passed.
+    let cargo_log: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
     let one = |name: &String| -> Prepared {
         let mut notes: Vec<String> = vec![];
         let Some(suite) = def.testing.suite(name) else {
@@ -4657,6 +4883,18 @@ pub(crate) fn run_over(
             None => None,
         };
         let mut report = crate::batch_red_tests::Report::default();
+        // The exit tier's runner reads the names this round's cargo-workspace run passed on this
+        // very tree (decision 2751); a suite that runs off this Mac cannot read the file.
+        let here = suites
+            .iter()
+            .position(|s| s == name)
+            .is_some_and(|i| !concurrent[i]);
+        if here && is_exit_runner(suite) {
+            if let Some(log) = cargo_log.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                who.env
+                    .push((CARGO_RUN_LOG_ENV.into(), log.display().to_string()));
+            }
+        }
         let mut res = run_suite_observed(
             &who,
             &p.path,
@@ -4668,6 +4906,12 @@ pub(crate) fn run_over(
             &mut |_| {},
             Some(&mut report),
         );
+        if here && name == CARGO_SUITE {
+            let file = log_dir.join(format!("{id_prefix}-cargo-run-names.log"));
+            let text = cargo_run_log(&res);
+            let written = text.as_deref().is_some_and(|t| std::fs::write(&file, t).is_ok());
+            *cargo_log.lock().unwrap_or_else(|e| e.into_inner()) = written.then_some(file);
+        }
         // Whatever the run did not give back as its jobs ended goes now: the next suite takes
         // its own units when it goes to GitHub.
         who.cover.release_units();
@@ -5411,5 +5655,228 @@ mod attempts_tests {
         assert_ne!(a, run_key_for(d.path(), "cargo test -p x"));
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(a, run_key_for(d.path(), "cargo test"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_testing::ParserKind;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn skipping(min_tests: u32, skip: Option<&str>) -> Suite {
+        let mut s = Suite::new("cargo", "cargo test --workspace", ParserKind::Regex);
+        s.min_tests = min_tests;
+        s.skip = skip.map(String::from);
+        s
+    }
+
+    fn green() -> SuiteRun {
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Proven,
+            results: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn green_first_phase_names_are_skipped_in_the_rest() {
+        let s = skipping(0, Some("cargo test --workspace -- {skips}"));
+        let rest = skip_ran_names(&s, &names(&["a::b", "c::d"])).unwrap();
+        assert_eq!(
+            rest.command,
+            "cargo test --workspace -- --skip 'a::b' --skip 'c::d'"
+        );
+        // Known-red skips added later keep the names.
+        let t = rest.skip.as_deref().unwrap();
+        let both = crate::knownred::skip_command(t, &names(&["x::y"])).unwrap();
+        assert_eq!(
+            both,
+            "cargo test --workspace -- --skip 'x::y' --skip 'a::b' --skip 'c::d'"
+        );
+        // No template, a `{tests}` template, or no names: nothing to skip.
+        assert!(skip_ran_names(&skipping(0, None), &names(&["a"])).is_none());
+        assert!(skip_ran_names(&skipping(0, Some("x {tests}")), &names(&["a"])).is_none());
+        assert!(skip_ran_names(&s, &[]).is_none());
+    }
+
+    #[test]
+    fn red_first_phase_leaves_the_rest_unchanged() {
+        let s = skipping(0, Some("cargo test -- {skips}"));
+        let mut f = Suite::new("cargo", "x", ParserKind::Regex);
+        f.rerun = Some("cargo test -- {tests}".into());
+        let first = FirstPhase {
+            suite: f,
+            names: names(&["a"]),
+            required: false,
+        };
+        let vacuous = || SuiteRun::Product {
+            feedback: String::new(),
+            failing: vec![],
+            red: Some((RedKind::Vacuous, String::new())),
+        };
+        for (r, skips) in [(green as fn() -> SuiteRun, true), (vacuous, false)] {
+            let mut seen = None;
+            let mut calls = 0;
+            run_phases(Some(&first), &mut |part| match part {
+                Part::First(_) => r(),
+                Part::Rest(ran) => {
+                    calls += 1;
+                    seen = Some(ran.and_then(|n| skip_ran_names(&s, n)).is_some());
+                    green()
+                }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(seen, Some(skips));
+        }
+    }
+
+    #[test]
+    fn rest_skip_keeps_the_min_tests_check() {
+        let s = skipping(5, Some("cargo test -- {skips}"));
+        let rest = skip_ran_names(&s, &names(&["a", "b"])).unwrap();
+        assert_eq!(rest.min_tests, 3);
+        let rest = skip_ran_names(&s, &names(&["a", "b", "c", "d", "e", "f"])).unwrap();
+        assert_eq!(rest.min_tests, 0);
+    }
+}
+
+#[cfg(test)]
+mod light_beside_tests {
+    use super::*;
+    use mason_testing::ParserKind;
+
+    fn suite(name: &str, uses: &[(&str, u32)]) -> Suite {
+        let mut s = Suite::new(name, "true", ParserKind::Tap);
+        s.uses = uses.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        s
+    }
+
+    fn sel(s: Suite, selected: bool) -> Sel {
+        Sel {
+            suite: s,
+            selected,
+            why: String::new(),
+            whole: false,
+            candidate: false,
+        }
+    }
+
+    fn step() -> Step {
+        Step::new("test", mason_definition::StepType::Test, State::Testing)
+    }
+
+    fn names(v: &[Suite]) -> Vec<&str> {
+        v.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    fn sels() -> Vec<Sel> {
+        let mut built = suite("built", &[("compile", 1)]);
+        built.build = Some("make".into());
+        let mut rerun = suite("rerun", &[("compile", 1)]);
+        rerun.rerun = Some("t {tests}".into());
+        vec![
+            sel(suite(CARGO_SUITE, &[("compile", 1)]), true),
+            sel(suite("fmt", &[]), true),
+            sel(suite("clippy", &[("compile", 1)]), true),
+            sel(suite("client-conformance", &[("compile", 1)]), true),
+            sel(suite("heavy", &[("compile", 1), ("test-suite", 1)]), true),
+            sel(built, true),
+            sel(rerun, true),
+            sel(suite("proven", &[]), true),
+            sel(suite("off", &[]), false),
+        ]
+    }
+
+    fn pick(sels: &[Sel], proven: &[&str]) -> Vec<String> {
+        let def = Definition::empty();
+        let p = |n: &str| proven.contains(&n);
+        names(&light_beside(
+            &def,
+            &step(),
+            sels,
+            None,
+            &[],
+            &Default::default(),
+            &p,
+        ))
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    #[test]
+    fn light_beside_picks_the_suites_that_need_nothing_of_the_cargo_run() {
+        assert_eq!(
+            pick(&sels(), &["proven"]),
+            ["fmt", "clippy", "client-conformance"]
+        );
+    }
+
+    #[test]
+    fn light_beside_picks_nothing_without_a_cargo_suite_to_run() {
+        let mut s = sels();
+        s[0].selected = false;
+        assert!(pick(&s, &[]).is_empty());
+        // A cargo suite already proven for the tree is not run, so nothing goes beside it.
+        assert!(pick(&sels(), &[CARGO_SUITE]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cargo_run_log_tests {
+    use super::*;
+    use mason_testing::{Case, Results, Status};
+
+    fn done(outcome: SuiteOutcome, cases: Vec<(&str, Status)>) -> SuiteRun {
+        SuiteRun::Done {
+            outcome,
+            results: Some(Results {
+                cases: cases
+                    .into_iter()
+                    .map(|(n, s)| Case {
+                        name: n.into(),
+                        status: s,
+                        ms: None,
+                        credited: false,
+                    })
+                    .collect(),
+                starved: vec![],
+            }),
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn a_passed_run_gives_ok_and_ignored_lines() {
+        let r = done(
+            SuiteOutcome::Proven,
+            vec![("x::a", Status::Pass), ("x::b", Status::Skip)],
+        );
+        assert_eq!(
+            cargo_run_log(&r).as_deref(),
+            Some("test x::a ... ok\ntest x::b ... ignored\n")
+        );
+    }
+
+    #[test]
+    fn a_red_reused_or_empty_run_gives_no_log() {
+        let red = done(SuiteOutcome::Proven, vec![("x::a", Status::Fail("no".into()))]);
+        assert!(cargo_run_log(&red).is_none());
+        let reused = SuiteRun::Done {
+            outcome: SuiteOutcome::Reused,
+            results: None,
+            notes: vec![],
+        };
+        assert!(cargo_run_log(&reused).is_none());
+        let failed = done(SuiteOutcome::Failed, vec![("x::a", Status::Pass)]);
+        assert!(cargo_run_log(&failed).is_none());
+        let none = done(SuiteOutcome::Proven, vec![("x::a", Status::Skip)]);
+        assert!(cargo_run_log(&none).is_none());
+        let empty = done(SuiteOutcome::Proven, vec![]);
+        assert!(cargo_run_log(&empty).is_none());
     }
 }

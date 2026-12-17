@@ -120,8 +120,23 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+# Rewritten from the merged tree, never merged row by row (task 2968).
+generated    = [{ file = "docs/config/census.tsv", command = "python3 -I docs/config/config-census.py" }]
 generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
 parallel     = 4
+
+# A task that is hard to merge (#3052): predicted to conflict with the base or with two or more
+# waiting tasks, a semantic overlap, or a change to a hotspot file. It is never in a batch of more
+# than `difficult_max` tasks; clean tasks form large batches. A predicted conflict with the base is
+# resolved while the task waits, and assembly merges that resolution.
+[plan]
+difficult_max = 3
+hotspots = [
+  "crates/daemon/src/landing.rs",
+  "schemas/mason.proto",
+  "crates/core/src/**",
+  "crates/store/src/migrations.rs",
+]

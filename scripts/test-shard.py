@@ -14,7 +14,10 @@ A test belongs to the shard whose list names it. A test in no list (new since th
 recorded) belongs to shard `fnv1a64(name) % shards + 1`, so every test runs on exactly one shard.
 An executable that cannot list its tests (`harness = false`) runs whole, on the shard its target
 name hashes to. Doc tests are listed and split the same way, with `cargo test --doc`; a command
-that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them.
+that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them. Doc tests run only
+in the packages listed in `.mason/doc-test-packages.txt` (one name per line, `#` comments): a
+whole-workspace run gets `-p <name>` for each, an explicit `-p` set is cut down to the listed ones,
+an empty list runs no doc tests and an absent file keeps the old whole-workspace doc run.
 
 The exit status is 0 only when every executable run passed. Leading NAME=value words of the cargo
 command are set in the environment of everything this runs. Each executable runs in its package's
@@ -127,8 +130,9 @@ def name_matches(name, wanted, exact):
     return any((name == w) if exact else (w in name) for w in wanted)
 
 
-def list_executables(flags, root, env):
-    """Build the tests and return [{name, src, exe, dir, pkg}] from cargo's JSON messages."""
+def list_executables(flags, root, env, helpers=None):
+    """Build the tests and return [{name, src, exe, dir, pkg}] from cargo's JSON messages. With a
+    list as `helpers`, the non-test executables cargo built (the binaries tests run) go in it."""
     cmd = flags + ["--no-run", "--message-format=json-render-diagnostics"]
     p = subprocess.Popen(cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=sys.stderr, text=True)
     found, seen = [], set()
@@ -145,7 +149,11 @@ def list_executables(flags, root, env):
             continue
         if m.get("reason") != "compiler-artifact":
             continue
-        if not m.get("profile", {}).get("test") or not m.get("executable"):
+        if not m.get("executable"):
+            continue
+        if not m.get("profile", {}).get("test"):
+            if helpers is not None and m["executable"] not in helpers:
+                helpers.append(m["executable"])
             continue
         exe = m["executable"]
         if exe in seen:
@@ -166,6 +174,53 @@ def list_executables(flags, root, env):
     if rc != 0:
         raise SystemExit(f"test-shard: `{' '.join(cmd)}` failed with status {rc}")
     return found
+
+
+def target_root(path):
+    """The cargo target directory a built file is under (the parent of `debug`/`release`), or
+    its own directory when it is not under a `deps` directory."""
+    d = os.path.dirname(path)
+    if os.path.basename(d) == "deps":
+        return os.path.dirname(os.path.dirname(d))
+    return os.path.dirname(d)
+
+
+def emit_manifest(items, helpers, out):
+    """Copy the test executables and helper binaries to the same paths under `out` (relative to the
+    target directory) and write out/manifest.json. Returns the manifest."""
+    import shutil
+    files = [i["exe"] for i in items] + list(helpers)
+    if not files:
+        raise SystemExit("test-shard: no test executable found")
+    root = target_root(items[0]["exe"] if items else helpers[0])
+    rel = lambda p: os.path.relpath(p, root)
+    os.makedirs(out, exist_ok=True)
+    for f in files:
+        dst = os.path.join(out, rel(f))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(f, dst)
+    bins_dir = rel(os.path.dirname(os.path.dirname(items[0]["exe"]))) if items else "."
+    man = {"bins": bins_dir,
+           "items": [dict(i, exe=rel(i["exe"])) for i in items],
+           "helpers": [rel(h) for h in helpers]}
+    with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(man, f, indent=1)
+    return man
+
+
+def load_prebuilt(d):
+    """(items with absolute exe paths under `d`, bins dir) from d/manifest.json. A file the
+    manifest names that is not there is an error naming it: a shard never rebuilds."""
+    try:
+        with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
+            man = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"test-shard: prebuilt artifact is incomplete: cannot read {d}/manifest.json: {e}")
+    items = [dict(i, exe=os.path.join(d, i["exe"])) for i in man.get("items", [])]
+    for path in [i["exe"] for i in items] + [os.path.join(d, h) for h in man.get("helpers", [])]:
+        if not os.path.isfile(path):
+            raise SystemExit(f"test-shard: prebuilt artifact is incomplete: missing {path}")
+    return items, os.path.join(d, man.get("bins", "."))
 
 
 def exe_env(item, env, libtest):
@@ -335,11 +390,87 @@ def strip_package(flags, name):
     return out
 
 
+DOC_LIST = os.path.join(".mason", "doc-test-packages.txt")
+
+
+def read_doc_list(root):
+    """The package names in .mason/doc-test-packages.txt, or None when the file is absent."""
+    try:
+        with open(os.path.join(root, DOC_LIST), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+
+
+def named_packages(flags):
+    """The package names `-p`/`--package` give in the cargo flags."""
+    out, i = [], 0
+    while i < len(flags):
+        f = flags[i]
+        if f in ("-p", "--package") and i + 1 < len(flags):
+            out.append(flags[i + 1])
+            i += 2
+            continue
+        if f.startswith(("-p=", "--package=")):
+            out.append(f.split("=", 1)[1])
+        elif f.startswith("-p") and len(f) > 2:
+            out.append(f[2:])
+        i += 1
+    return out
+
+
+def workspace_members(root, env):
+    """The workspace's package names from `cargo metadata`, or None when it cannot be read."""
+    rc, out = run(["cargo", "metadata", "--no-deps", "--format-version", "1"], root, env)
+    if rc != 0:
+        return None
+    try:
+        start = out.index("{")
+        return {p["name"] for p in json.loads(out[start:])["packages"]}
+    except (ValueError, KeyError):
+        return None
+
+
+def doc_flags_from_list(flags, listed):
+    """The cargo flags for the doc run, cut down to the listed packages (possibly none)."""
+    excluded, out, i = set(), [], 0
+    while i < len(flags):
+        f = flags[i]
+        if f == "--exclude" and i + 1 < len(flags):
+            excluded.add(flags[i + 1])
+            i += 2
+            continue
+        if f.startswith("--exclude="):
+            excluded.add(f.split("=", 1)[1])
+            i += 1
+            continue
+        out.append(f)
+        i += 1
+    flags = out
+    named = named_packages(flags)
+    if named:
+        for n in named:
+            if n not in listed:
+                flags = strip_package(flags, n)
+        return flags
+    flags = [f for f in flags if f not in ("--workspace", "--all")]
+    for n in listed:
+        if n not in excluded:
+            flags += ["-p", n]
+    return flags
+
+
 def main():
     ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
     ap.add_argument("--run-json", default=".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
     ap.add_argument("--shards", type=int, default=0)
+    ap.add_argument("--prebuilt", default=os.environ.get("MASON_PREBUILT") or None,
+                    help="run the executables a build job shipped in DIR; never calls cargo to build")
+    ap.add_argument("--emit-manifest", default=os.environ.get("MASON_EMIT_MANIFEST") or None,
+                    help="build, copy the test executables and helper binaries to DIR, write "
+                         "DIR/manifest.json and exit")
     ap.add_argument("cargo", nargs=argparse.REMAINDER)
     args = ap.parse_args()
     words = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
@@ -350,6 +481,17 @@ def main():
             plan = json.load(f)
     except (OSError, ValueError) as e:
         raise SystemExit(f"test-shard: cannot read {args.run_json}: {e}")
+    if args.emit_manifest:
+        helpers = []
+        penv0, flags0, _, _ = split_cargo(words)
+        env0 = dict(os.environ)
+        env0.update(penv0)
+        flags0 = [f for f in flags0 if f != "--doc"]
+        items0 = list_executables(flags0, os.getcwd(), env0, helpers)
+        man = emit_manifest(items0, helpers, args.emit_manifest)
+        print(f"test-shard: emitted {len(man['items'])} executables and {len(man['helpers'])} helpers "
+              f"to {args.emit_manifest}")
+        return 0
     lists = plan.get("shard_lists") or []
     shards = args.shards or int(plan.get("shards") or 0) or len(lists) or 1
     shard = args.shard
@@ -367,7 +509,11 @@ def main():
     doc_only = "--doc" in flags
     flags = [f for f in flags if f != "--doc"]
     selected = any(f.split("=", 1)[0] in TARGET_FLAGS for f in flags)
-    items = [] if doc_only else list_executables(flags, root, env)
+    if args.prebuilt and not doc_only:
+        items, bins = load_prebuilt(args.prebuilt)
+        env["MASON_PREBUILT_BINS"] = bins
+    else:
+        items = [] if doc_only else list_executables(flags, root, env)
     if not items and not doc_only:
         print("test-shard: no test executable found", file=sys.stderr)
         return 1
@@ -413,8 +559,22 @@ def main():
     docs = None
     no_lib = False
     doc_flags = list(flags)
-    if not selected:
-        rc, out = run(flags + ["--doc"] + filters + ["--", "--list"], root, env)
+    no_doc_packages = False
+    listed = None if selected else read_doc_list(root)
+    if listed is not None:
+        members = workspace_members(root, env)
+        missing = [n for n in listed if members is not None and n not in members]
+        if missing:
+            raise SystemExit(f"test-shard: {DOC_LIST} names a package that is not in the workspace: "
+                             + ", ".join(missing))
+        doc_flags = doc_flags_from_list(flags, listed)
+        no_doc_packages = not named_packages(doc_flags)
+        if no_doc_packages:
+            print(f"test-shard: no doc tests to run ({DOC_LIST} lists none of the selected packages)")
+    if not selected and no_doc_packages:
+        docs, rc = [], 0
+    elif not selected:
+        rc, out = run(doc_flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
         # A bin-only package named with `-p` has no doc tests and cargo refuses `--doc` for it:
         # drop it from the doc command and list again.
@@ -435,7 +595,7 @@ def main():
         doc_cmd = []
     elif docs is None:
         doc_cmd = [] if shard_of([], "doc-tests", shards) != shard else \
-            flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
+            doc_flags + ["--doc"] + filters + (["--"] + libtest if libtest else [])
     else:
         cands = docs
         if wanted:
@@ -444,7 +604,7 @@ def main():
                     matched.add(w)
             cands = [n for n in docs if name_matches(n, wanted, exact)]
         mine = [n for n in cands if shard_of(lists, n, shards) == shard]
-        doc_cmd = flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
+        doc_cmd = doc_flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
         kept_total += len(mine)
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())

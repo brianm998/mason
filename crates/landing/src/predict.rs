@@ -60,6 +60,7 @@ fn handled(r: &Resolvers, json_union: &[String], path: &str) -> bool {
     ]
     .iter()
     .any(|g| g.iter().any(|p| glob_match(p, path)))
+        || r.is_generated_file(path)
 }
 
 /// The conflicted `files` that no known resolver handles.

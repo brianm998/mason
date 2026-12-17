@@ -20,6 +20,13 @@ data class Announcement(
     val sound: Boolean = true,
     val speech: Boolean = true,
     val soundFamily: String? = null,
+    /** The `mason://` page the alert is about, and a short title for its bar row (empty from an
+     *  older daemon). A folded summary lists the parts it stood for. */
+    val target: String = "",
+    val title: String = "",
+    val parts: List<SpokenPart> = emptyList(),
+    /** The alert key behind it (`failed:12`); null when it is not an alert's announcement. */
+    val alert: String? = null,
 ) {
     /** The daemon chooses the family. Local alerts and older daemons use the kind. */
     val family: String
@@ -31,6 +38,22 @@ data class Announcement(
             else -> "info"
         }
 }
+
+/** One thing a folded summary stood for, and where it leads. */
+data class SpokenPart(val title: String, val target: String)
+
+/** What the notification bar shows for an announcement that was spoken or sounded (#2985). */
+data class SpokenRow(
+    /** `spoken:<announcement key>`. */
+    val key: String,
+    val kind: String,
+    val title: String,
+    val target: String,
+    val parts: List<SpokenPart>,
+    val alert: String?,
+    /** It was only a sound, no speech. */
+    val soundOnly: Boolean,
+)
 
 /**
  * What actually makes noise. Each call finishes by calling `then` exactly once, when the sound or
@@ -110,7 +133,12 @@ class Announcer(
     var daemonDown by mutableStateOf(false)
         private set
     private var lostSince: Long? = null
+    private var holdUntilMs: Long? = null
+    private var holdWhat = ""
     private val seen = mutableSetOf<String>()
+    /** The bar rows for what was spoken, oldest first; a row stays until its alert clears. */
+    var spokenRows by mutableStateOf<List<SpokenRow>>(emptyList())
+        private set
 
     fun update(s: SpeechSettings) {
         settings = s
@@ -126,7 +154,18 @@ class Announcer(
         if (!seen.add(a.id)) return
         if (isMuted() || a.kind !in settings.kinds) return
         queueItems.addLast(a)
+        addSpokenRow(a)
         pump()
+    }
+
+    /** Every announcement that speaks or sounds also becomes a bar row that opens its target. */
+    private fun addSpokenRow(a: Announcement) {
+        if (!a.speech && !a.sound) return
+        val key = "spoken:${a.id}"
+        if (spokenRows.any { it.key == key }) return
+        spokenRows = spokenRows + SpokenRow(
+            key, a.kind, a.title.ifEmpty { a.sentence }, a.target.ifEmpty { "mason://health" }, a.parts, a.alert, !a.speech,
+        )
     }
 
     private fun pump() {
@@ -176,6 +215,12 @@ class Announcer(
         isSpeaker = v.optBoolean("speaker", false)
         reachesWithoutMonitor = if (v.has("reaches_without_monitor")) v.optBoolean("reaches_without_monitor") else null
         if (!isSpeaker) return
+        // The alerts that still hold: a row whose alert is not listed is gone.
+        v.optJSONArray("live_alerts")?.let { arr ->
+            val live = (0 until arr.length()).map { arr.getString(it) }.toSet()
+            val kept = spokenRows.filter { r -> r.alert?.let { it in live } ?: true }
+            if (kept.size != spokenRows.size) spokenRows = kept
+        }
         val list = v.optJSONArray("announcements") ?: return
         for (i in 0 until list.length()) {
             val x = list.getJSONObject(i)
@@ -187,12 +232,22 @@ class Announcer(
                     sound = x.optBoolean("sound", true),
                     speech = x.optBoolean("speech", true),
                     soundFamily = x.opt("sound_name") as? String,
+                    target = x.optString("target", ""),
+                    title = x.optString("title", ""),
+                    parts = x.optJSONArray("parts")?.let { ps ->
+                        (0 until ps.length()).map { SpokenPart(ps.getJSONObject(it).optString("title", ""), ps.getJSONObject(it).optString("target", "")) }
+                    } ?: emptyList(),
+                    alert = x.opt("alert") as? String,
                 ),
             )
         }
     }
 
     // ---- the lost connection ----
+
+    /** A planned restart is awaited: no "daemon down" before `untilMs`, and then it says `what` instead (null lifts it). */
+    @Synchronized
+    fun holdDaemonDown(untilMs: Long?, what: String) { holdUntilMs = untilMs; holdWhat = what }
 
     /** The connection went down (call on each failed attempt; only the first sets the clock). */
     @Synchronized
@@ -211,8 +266,10 @@ class Announcer(
     fun check(nowMs: Long) {
         val t = lostSince ?: return
         if (daemonDown || nowMs - t < DAEMON_DOWN_AFTER_MS) return
+        val hold = holdUntilMs
+        if (hold != null && nowMs < hold) return
         daemonDown = true
-        enqueue(Announcement("daemon_down:$t", "daemon_down", DAEMON_DOWN_SENTENCE))
+        enqueue(Announcement("daemon_down:$t", "daemon_down", if (hold == null) DAEMON_DOWN_SENTENCE else "mason D $holdWhat."))
     }
 
     // ---- settings ----

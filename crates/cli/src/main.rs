@@ -13,7 +13,7 @@
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
-//! mason debt list [--project P] | run <id> | waive <id> --reason R
+//! mason debt list [--project P] | run <id> (queues it) | waive <id> --reason R
 //! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
@@ -178,7 +178,7 @@ mason: command-line client for the MASON pipeline
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
-  mason task land-now <id> [--off] | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
                                       | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
@@ -212,7 +212,7 @@ mason: command-line client for the MASON pipeline
                                       --all is a fast track: the task skips the suites, but run_check
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
-  mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
+  mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; queue one to run on the base branch, or write it off (owner)
   mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
@@ -3425,10 +3425,12 @@ fn main() {
                     // (`None` until the first answer; an inner `None` is a build directory.)
                     let mut first_running: Option<Option<String>> = None;
                     let mut target: Option<String> = None;
-                    let patience: u64 = std::env::var("MASON_UPDATE_WAIT_S")
+                    // The daemon's own estimate of a takeover's downtime (30 s until it tells);
+                    // the env override wins.
+                    let env_patience: Option<u64> = std::env::var("MASON_UPDATE_WAIT_S")
                         .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(30);
+                        .and_then(|v| v.parse().ok());
+                    let mut expected_s: u64 = 30;
                     let mut down_since: Option<std::time::Instant> = None;
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(7800);
                     loop {
@@ -3439,12 +3441,16 @@ fn main() {
                         let Ok(r) = d.call("GET", "/update", None) else {
                             seen_down = true; // the daemon is being replaced
                             let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                            let patience = env_patience.unwrap_or(expected_s + expected_s / 2);
                             if since.elapsed().as_secs() > patience {
                                 die("the daemon went away while taking over and has not come back. If the new build is crashing it is rolled back by itself after three crashes; `mason update status` shows where things stand once a daemon answers");
                             }
                             continue;
                         };
                         down_since = None;
+                        if let Some(ms) = r["expected_downtime_ms"].as_u64() {
+                            expected_s = ms.div_ceil(1000);
+                        }
                         if first_running.is_none() {
                             first_running = Some(r["running"].as_str().map(str::to_string));
                         }
@@ -3925,6 +3931,10 @@ fn main() {
                 if let Some(l) = p["express"].as_str() {
                     println!("  {l}");
                 }
+
+                for l in landing_queue_eta_lines(p) {
+                    println!("  {l}");
+                }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
                     .as_array()
@@ -3996,6 +4006,10 @@ fn main() {
                 for l in landing_step_progress(b) {
                     println!("      {l}");
                 }
+                // When it lands if green, and what a red round adds (#3010).
+                if let Some(l) = landing_eta_line(b) {
+                    println!("    {l}");
+                }
                 // What a promoting batch is doing: merging, re-checking after develop moved,
                 // pushing (#2183).
                 if let Some(p) = b["promote"].as_str() {
@@ -4007,7 +4021,12 @@ fn main() {
                 }
                 // What looks wrong with it: a count past the whole suite, a split (#2258).
                 if let Some(w) = b["warning"].as_str().filter(|w| !w.is_empty()) {
-                    println!("    warning: {w}");
+                    // A step the batch is stuck in says so in its own words (#2659).
+                    if b["stuck_step"].as_str().is_some_and(|s| !s.is_empty()) {
+                        println!("    {w}");
+                    } else {
+                        println!("    warning: {w}");
+                    }
                 }
                 // The repair session live, or what it left, and the round's rungs (s2959).
                 for key in ["fix_line", "rung_line"] {
@@ -4087,6 +4106,12 @@ fn main() {
                         },
                         x["reason"].as_str().unwrap_or("")
                     );
+                    if let Some(st) = x["state"].as_str().filter(|h| !h.is_empty()) {
+                        println!(
+                            "      {st}: {}",
+                            x["state_why"].as_str().unwrap_or_default()
+                        );
+                    }
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
                     }
@@ -4102,9 +4127,10 @@ fn main() {
                     .unwrap_or_else(|| die("which debt? give its number"));
                 finish(&a);
                 let r = or_die(d.call("POST", &format!("/debts/{id}/run"), None));
-                println!("{}", r["detail"].as_str().unwrap_or(""));
-                if r["paid"] != json!(true) {
-                    exit(1);
+                let (line, code) = debt_run_report(id, &r);
+                println!("{line}");
+                if code != 0 {
+                    exit(code);
                 }
             }
             Some("waive") => {
@@ -5383,6 +5409,7 @@ fn main() {
                     let id = task_id(&mut a);
                     let reason = a.opt("--reason").unwrap_or_default();
                     let off = sub == "land-now" && a.flag("--off");
+                    let whole = sub == "land-now" && a.flag("--batch");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
                     if off {
@@ -5396,7 +5423,7 @@ fn main() {
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/{sub}"),
-                            Some(&json!({"reason": reason})),
+                            Some(&json!({"reason": reason, "batch": whole})),
                         ));
                         println!(
                             "Debt #{} recorded. {}",
@@ -6631,12 +6658,47 @@ fn landing_step_line(b: &Value) -> Option<String> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis() as u64);
+        // How long in the step, against its usual time (#2659).
+        let usual = b["step"]["typical_ms"]
+            .as_u64()
+            .filter(|t| *t > 0)
+            .map_or(String::new(), |t| format!(" (usually {} min)", t / 60_000));
         return Some(match since {
-            Some(at) => format!("{line}, {} min", now.saturating_sub(at) / 60_000),
+            Some(at) => format!("{line}, {} min{usual}", now.saturating_sub(at) / 60_000),
             None => line.to_string(),
         });
     }
     b["ended"].as_str().map(|e| format!("ended: {e}"))
+}
+
+/// `lands ~07:25 if green, +~40 min per red round` for a live batch with an estimate (#3010).
+fn landing_eta_line(b: &Value) -> Option<String> {
+    b["eta_text"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// A project's queue estimates: per planned group `lands ~HH:MM` with its tasks, and how far
+/// off the recent first estimates were (#3010).
+fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
+    let mut out = vec![];
+    for g in p["queue_eta"].as_array().into_iter().flatten() {
+        let Some(t) = g["lands_text"].as_str().filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let tasks: Vec<String> = g["tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_u64().map(|t| format!("#{t}")))
+            .collect();
+        out.push(format!("queued {}: {t}", tasks.join(", ")));
+    }
+    if let Some(a) = p["eta_accuracy"].as_str().filter(|a| !a.is_empty()) {
+        out.push(a.to_string());
+    }
+    out
 }
 
 /// What the current step says about how far along it is (#2658): the figure ("2 of 5 suites"),
@@ -6968,6 +7030,22 @@ fn agents_line(s: &Value) -> Option<String> {
     ))
 }
 
+/// The line `mason debt run` prints for the route's answer, and its exit code: 0 when the debt
+/// was queued or is paid, 1 when the request was refused.
+fn debt_run_report(id: u64, r: &Value) -> (String, i32) {
+    let detail = r["detail"].as_str().unwrap_or("");
+    if r["queued"] == json!(true) {
+        let line = if r["running"] == json!(true) {
+            format!("debt #{id} is being paid now; `mason debt list` shows how it goes")
+        } else {
+            let ahead = r["ahead"].as_u64().unwrap_or(0);
+            format!("debt #{id} queued: {ahead} ahead of it; `mason debt list` shows how it goes")
+        };
+        return (line, 0);
+    }
+    (detail.to_string(), i32::from(r["paid"] != json!(true)))
+}
+
 /// "13 of 16 runners: 7 checks, 4 test steps, 2 debts" from the `remote` of `mason status
 /// --json`; `None` when nothing is out.
 fn github_line(r: &Value) -> Option<String> {
@@ -7179,6 +7257,33 @@ mod answer_tests {
 }
 
 #[cfg(test)]
+mod debt_run_report_tests {
+    use super::debt_run_report;
+    use serde_json::json;
+
+    #[test]
+    fn queued_exits_zero_with_the_hint() {
+        let (line, code) = debt_run_report(
+            4,
+            &json!({"queued": true, "ahead": 2, "detail": "queued: 2 ahead of it"}),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            line,
+            "debt #4 queued: 2 ahead of it; `mason debt list` shows how it goes"
+        );
+    }
+
+    #[test]
+    fn paid_exits_zero_and_a_refusal_exits_one() {
+        let (line, code) = debt_run_report(4, &json!({"paid": true, "detail": "already paid"}));
+        assert_eq!((line.as_str(), code), ("already paid", 0));
+        let (line, code) = debt_run_report(9, &json!({"paid": false, "detail": "no such debt"}));
+        assert_eq!((line.as_str(), code), ("no such debt", 1));
+    }
+}
+
+#[cfg(test)]
 mod notice_tests {
     use super::split_notice;
 
@@ -7384,5 +7489,44 @@ mod landing_progress_tests {
             ]
         );
         assert!(landing_step_progress(&json!({"step": null})).is_empty());
+    }
+
+    /// #2659: the step line carries the usual time of the step.
+    #[test]
+    fn stuck_step_line_shows_the_time_in_the_step_against_its_usual_time() {
+        let b = json!({
+            "step_line": "step 2 of 9: merging (round 1)",
+            "step": {"entered_ms": 1, "typical_ms": 240_000},
+            "stuck_step": "merging",
+        });
+        let line = landing_step_line(&b).unwrap();
+        assert!(
+            line.starts_with("step 2 of 9: merging (round 1), "),
+            "{line}"
+        );
+        assert!(line.ends_with(" min (usually 4 min)"), "{line}");
+        let none = json!({"step_line": "step 2 of 9: merging", "step": {"entered_ms": 1}});
+        assert!(!landing_step_line(&none).unwrap().contains("usually"));
+    }
+
+    #[test]
+    fn the_landing_lines_show_the_estimates() {
+        let b = json!({"eta_text": "lands ~07:25 if green, +~40 min per red round"});
+        assert_eq!(
+            landing_eta_line(&b).as_deref(),
+            Some("lands ~07:25 if green, +~40 min per red round")
+        );
+        assert_eq!(landing_eta_line(&json!({"eta_text": ""})), None);
+        let p = json!({
+            "queue_eta": [{"tasks": [4, 5], "lands_text": "lands ~09:10"}, {"tasks": [6], "lands_text": ""}],
+            "eta_accuracy": "estimates: batches landed a median of 5 min late (last 8)",
+        });
+        assert_eq!(
+            landing_queue_eta_lines(&p),
+            [
+                "queued #4, #5: lands ~09:10",
+                "estimates: batches landed a median of 5 min late (last 8)"
+            ]
+        );
     }
 }

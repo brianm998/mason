@@ -240,16 +240,14 @@ description = "Home counts the questions that need the owner and opens the Needs
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The Android monitor follows in its own task"
+android = "done"
 
 [feature.home-landing-preview]
 description = "Home previews up to three Landing project cards in Landing order, with batch tasks, queued counts and holds. A project opens its card on Landing and a task opens its task page"
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-android_reason = "The Android monitor follows in its own task"
+android = "done"
 
 [feature.home-compilation]
 description = "Home's Compilation section: what holds a compile slot (and how long it has used no CPU), what waits for one and why, in line order (a landing marked), the CPU reading, what the daemon stopped lately, and a stepper for how many compiles may run at once"
@@ -414,6 +412,15 @@ ios = "done"
 android = "todo"
 android_reason = "The phone task page shows the card, the running line and Diagnose, but its list rows do not show the diagnosis badge yet"
 
+[feature.failed-page-choices]
+description = "The Failed page lists each failed task with its failure line and the choices that would fix it, inline like the Needs you page: the diagnosis card with its options and context field, \"Diagnosing…\" while one runs, otherwise the buttons the task allows"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "The Android app has no Failed page list yet; its failed tasks open the task page"
+platform_reason = "Shared list logic and the daemon's home.failed items are the same on every client; only the desktop and iPad page layouts draw it so far"
+
 [feature.progress-cells]
 description = "Filled, part, hatched and empty cells; a running cell fills in proportion to a real total, lighter for a typical one, outline for none; a percentage only from a real total, the count and typical range for a history total, the count alone for none; a progress line per running step with a counting time; amber and never red when slow or quiet"
 swift = "done"
@@ -453,6 +460,24 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-batch-steps]
+description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a click on a running batch's card, or on its line in Home's landing preview, opens the page"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
+[feature.landing-eta]
+description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "The Android phone app has no landing batch screen yet; the Swift, iOS and Compose monitors show the estimates"
+android_reason = "The Android phone app has no landing batch screen for it yet"
+
 [feature.phone-compact-pages]
 description = "Landing, Landed, Health, Settings and the task graph have compact phone pages (one column, disclosure sections) instead of the wide pages"
 swift = "n/a"
@@ -470,6 +495,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.landing-lint-step-bar]
+description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+platform_reason = "Phone apps follow the desktop monitors"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.github-links]
@@ -802,6 +836,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.spoken-alert-rows]
+description = "Every spoken or sounded alert also adds a notification row with a speaker mark before its title that opens the page the alert is about (a folded summary lists its parts); a banner for the same alert is marked, not repeated; the row goes when the alert clears"
+platform_reason = "The Compose rows have no dismiss X yet: they stay until the alert clears"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet; its phone bar (#2732) will show these rows"
+
 [feature.speech-settings]
 description = "Which conditions make noise, which sound each family uses and which voice speaks are configurable, with voices listed from the operating system"
 swift = "done"
@@ -825,6 +868,15 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.planned-restart-countdown]
+description = "When masond restarts on purpose (an update takeover, a restart or a stop) it tells every monitor first; the monitor shows 'masond restarting (update to <hash>) — back in ~N s' with a live countdown, tries once when the daemon is due back, and raises 'daemon down' (and speaks it) only after the due time plus half the downtime (at least 15 s) has passed, saying 'masond did not come back after the update'"
+swift = "done"
+compose = "done"
+ios = "done"
+platform_reason = "The phone app (Android) has no connection banner of this kind: it only says Connection lost, so it never reads the Restarting message"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): PhoneApp.kt only says Connection lost, with no daemon-restart state to count down"
 
 [feature.sidebar-resize]
 description = "The left panel is resized by dragging its divider (220 to 640 before text zoom, the main view keeps 360, the width is remembered per device), and Home and search are pinned above the scrolling list"
@@ -1152,6 +1204,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no Settings page yet"
 
+[feature.number-entry]
+description = "Every number the owner gives masond (Settings caps, tracker interval, in-flight cap, review days, runner pool, compile limit, CPU gate and settle, provider sessions, node limits) keeps its minus and plus and the number can be clicked (tapped on the phone) to type a new value: Return or leaving the field sends it once, Escape cancels, a value out of range or not a number is not sent and the range shows under the field. The control stays enabled and shows the new number while the save is pending, and the Settings notice line keeps its height so the page does not jump on the answer (#3031)"
+swift = "done"
+compose = "done"
+platform_reason = "The Android phone app has its own session stepper in a module that does not share the desktop UI code; it keeps minus and plus"
+ios = "done"
+android = "todo"
+android_reason = "The phone session stepper lives in the android module, which depends only on core, not on the shared number entry component"
+
 [feature.settings-review]
 description = "Settings starts with a Pipeline review section: an on/off switch, the time of day, every N days (with Daily and Weekly), each saved through POST /review; the last run with links to the proposals it filed and its summary, the next run, any problem with review.toml, and Run now through POST /review/run, off while a review is running (s1093)"
 swift = "done"
@@ -1173,8 +1234,7 @@ description = "Home's Hosts section: one card per host (this Mac, each node, Git
 swift = "done"
 compose = "done"
 ios = "done"
-android = "todo"
-android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+android = "done"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"
@@ -1326,6 +1386,13 @@ android_reason = "The Android task (#2758) follows the Compose desktop one"
 
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "done"
+
+[feature.task-graph-pinned-headings]
+description = "Task graph: the state labels and the priority band labels stay pinned to the edge when the graph is scrolled, and follow it along their own length"
 swift = "done"
 ios = "done"
 compose = "done"

@@ -17,20 +17,25 @@ use crate::claude::{
 use mason_adapter_api::contract::preamble;
 use mason_adapter_api::{
     netguard, AdapterError, AgentAdapter, AgentCaps, AgentEvent, BillingKind, Blocked, BlockedWhy,
-    SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot, Window, WindowSpec,
-    WindowState,
+    ModelInfo, SessionHandle, SessionSpec, TokenReport, UsageModel, UsageSnapshot, Window,
+    WindowSpec, WindowState,
 };
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const PREFIXES: &[&str] = &["LC_", "OPENAI_", "CODEX_"];
 
 /// The efforts this provider's CLI accepts (the current models refuse `minimal`).
-pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+///
+/// With no catalogue to read (see [`CodexAdapter::catalogue`]) this is the whole list: the union
+/// of the efforts the CLI's own catalogue has shown, `ultra` among them.
+pub const EFFORT_LEVELS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// Every effort name the CLI has ever taken, weakest first: the scale a refused effort is
 /// moved along to the nearest one the model does accept.
-const EFFORT_SCALE: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_SCALE: [&str; 7] = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /// The quoted words (`'low'`, `"high"`) of `text`, in order.
 fn quoted(text: &str) -> Vec<String> {
@@ -47,6 +52,94 @@ fn quoted(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The effort of `supported` nearest to `asked` along [`EFFORT_SCALE`] (the stronger one on a
+/// tie). `None` when `asked` is itself supported, is not on the scale, or nothing supported is.
+fn nearest_effort(asked: &str, supported: &[String]) -> Option<String> {
+    let rank = |e: &str| EFFORT_SCALE.iter().position(|x| *x == e);
+    let want = rank(&asked.to_lowercase())?;
+    if supported.iter().any(|e| e.eq_ignore_ascii_case(asked)) {
+        return None;
+    }
+    supported
+        .iter()
+        .filter_map(|e| rank(&e.to_lowercase()))
+        .min_by_key(|r| (r.abs_diff(want), std::cmp::Reverse(*r)))
+        .map(|r| EFFORT_SCALE[r].to_string())
+}
+
+/// The models in a `models_cache.json` text, in `priority` order. Lenient: unknown fields are
+/// skipped, an entry with no `slug` is skipped, and anything unreadable or empty is `None`.
+fn parse_catalogue(text: &str) -> Option<Vec<ModelInfo>> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let mut rows: Vec<(i64, ModelInfo)> = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| {
+            let slug = m.get("slug")?.as_str()?.to_string();
+            let efforts = m
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|l| l.get("effort").and_then(Value::as_str))
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let info = ModelInfo {
+                display_name: m
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&slug)
+                    .to_string(),
+                offered: m.get("visibility").and_then(Value::as_str) == Some("list"),
+                efforts,
+                default_effort: m
+                    .get("default_reasoning_level")
+                    .and_then(Value::as_str)
+                    .map(String::from),
+                slug,
+            };
+            Some((
+                m.get("priority")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX),
+                info,
+            ))
+        })
+        .collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|(p, _)| *p);
+    Some(rows.into_iter().map(|(_, m)| m).collect())
+}
+
+type Cached = (PathBuf, SystemTime, Arc<Vec<ModelInfo>>);
+
+/// The parsed catalogues by file, each kept while the file's mtime stays the same.
+static CATALOGUES: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+
+/// The catalogue file under `home`, parsed once per mtime. Missing or unreadable: `None`.
+fn catalogue_at(home: &Path) -> Option<Arc<Vec<ModelInfo>>> {
+    let file = home.join("models_cache.json");
+    let mtime = std::fs::metadata(&file).ok()?.modified().ok()?;
+    let mut cache = CATALOGUES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, c)) = cache.iter().find(|(f, t, _)| *f == file && *t == mtime) {
+        return Some(c.clone());
+    }
+    let parsed = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| parse_catalogue(&t))
+        .map(Arc::new);
+    cache.retain(|(f, _, _)| *f != file);
+    if let Some(c) = &parsed {
+        cache.push((file, mtime, c.clone()));
+    }
+    parsed
 }
 
 /// A 400 `unsupported_value` refusal of the reasoning effort in a failure message, as the
@@ -102,6 +195,7 @@ impl EffortRetry {
         spec: &SessionSpec,
         again: Again,
         inner: Box<dyn SessionHandle>,
+        first: Option<AgentEvent>,
     ) -> Box<dyn SessionHandle> {
         if spec.effort.is_none() {
             return inner;
@@ -114,7 +208,7 @@ impl EffortRetry {
             inner,
             cur,
             retried: false,
-            queued: Default::default(),
+            queued: first.into_iter().collect(),
         })
     }
 
@@ -284,11 +378,63 @@ impl CodexAdapter {
         self
     }
 
-    /// The note for a model name this adapter drops because it belongs to another provider.
-    pub fn foreign_note(spec: &SessionSpec) -> Option<String> {
-        let m = spec.model.as_deref()?;
-        let owner = mason_adapter_api::foreign_model("codex", m)?;
-        Some(mason_adapter_api::foreign_model_note("codex", m, owner))
+    /// The `CODEX_HOME` of this adapter's account, falling back to `~/.codex`.
+    fn home(&self) -> Option<PathBuf> {
+        home_from(self.parent_env.as_deref().unwrap_or(&[])).or_else(default_home)
+    }
+
+    /// The account's model catalogue (`models_cache.json`), in priority order. `None` when
+    /// there is none to read; never an error.
+    pub fn catalogue(&self) -> Option<Arc<Vec<ModelInfo>>> {
+        catalogue_at(&self.home()?)
+    }
+
+    /// Why `m` is dropped (another provider's name, or one the catalogue does not list), or
+    /// `None` when it passes to the CLI.
+    fn unlisted_note(&self, m: &str) -> Option<String> {
+        if let Some(owner) = mason_adapter_api::foreign_model("codex", m) {
+            return Some(mason_adapter_api::foreign_model_note("codex", m, owner));
+        }
+        let cat = self.catalogue()?;
+        (!cat.iter().any(|i| i.slug == m))
+            .then(|| format!("asked for {m}, which codex does not list; codex ran its default"))
+    }
+
+    /// The note for a model name this adapter drops because it belongs to another provider or
+    /// is not in the catalogue.
+    pub fn foreign_note(&self, spec: &SessionSpec) -> Option<String> {
+        self.unlisted_note(spec.model.as_deref()?)
+    }
+
+    /// The effort the session's model does take instead of the asked one, from the catalogue.
+    /// The model is the chosen one, or the CLI's default (the first offered) when none passes.
+    /// `None` when nothing needs to move or the catalogue does not know the model.
+    fn effort_for(&self, spec: &SessionSpec) -> Option<String> {
+        let asked = spec.effort.as_deref()?;
+        let cat = self.catalogue()?;
+        let chosen = spec
+            .model
+            .as_deref()
+            .filter(|m| self.unlisted_note(m).is_none());
+        let info = match chosen {
+            Some(m) => cat.iter().find(|i| i.slug == m)?,
+            None => cat.iter().find(|i| i.offered)?,
+        };
+        nearest_effort(asked, &info.efforts)
+    }
+
+    /// `spec` with its effort moved to one the model takes, and the note for it.
+    fn settle_effort(&self, mut spec: SessionSpec) -> (SessionSpec, Option<AgentEvent>) {
+        let ev = self.effort_for(&spec).map(|used| {
+            let asked = spec.effort.clone().unwrap_or_default();
+            spec.effort = Some(used.clone());
+            AgentEvent::EffortRetry {
+                detail: format!("the catalogue lists no {asked} for the model; ran {used}"),
+                asked,
+                used,
+            }
+        });
+        (spec, ev)
     }
 
     pub fn build_command(
@@ -335,8 +481,8 @@ impl CodexAdapter {
         }
         let mut cfg = |k: &str, v: String| args.extend(["-c".into(), format!("{k}={v}")]);
         cfg("approval_policy", toml_str("never"));
-        if let Some(m) = &spec.effort {
-            cfg("model_reasoning_effort", toml_str(m));
+        if let Some(m) = self.effort_for(spec).or_else(|| spec.effort.clone()) {
+            cfg("model_reasoning_effort", toml_str(&m));
         }
         cfg(
             "mcp_servers.mason.command",
@@ -377,7 +523,7 @@ impl CodexAdapter {
         );
         if let Some(m) = &spec.model {
             // A claude model name never reaches this CLI: it runs its default (task 2961).
-            if mason_adapter_api::foreign_model("codex", m).is_none() {
+            if self.unlisted_note(m).is_none() {
                 args.extend(["-m".into(), m.clone()]);
             }
         }
@@ -407,10 +553,29 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn capabilities(&self) -> AgentCaps {
+        let cat = self.catalogue();
         AgentCaps {
             resume: true,
             mcp: true,
-            effort_levels: EFFORT_LEVELS.map(String::from).to_vec(),
+            effort_levels: cat
+                .as_ref()
+                .map(|c| {
+                    let mut v: Vec<String> = EFFORT_SCALE
+                        .iter()
+                        .filter(|e| c.iter().any(|m| m.efforts.iter().any(|x| x == **e)))
+                        .map(|e| e.to_string())
+                        .collect();
+                    // An effort the scale does not know is still the CLI's.
+                    for m in c.iter() {
+                        for e in &m.efforts {
+                            if !v.contains(e) {
+                                v.push(e.clone());
+                            }
+                        }
+                    }
+                    v
+                })
+                .unwrap_or_else(|| EFFORT_LEVELS.map(String::from).to_vec()),
             usage_reports: true,
             plan_reports: false,
             text_deltas: false,
@@ -419,7 +584,13 @@ impl AgentAdapter for CodexAdapter {
             guard_hook: false,
             read_only_mode: true,
             model_on_resume: false,
-            models: vec![],
+            models: cat
+                .iter()
+                .flat_map(|c| c.iter())
+                .filter(|m| m.offered)
+                .map(|m| m.slug.clone())
+                .collect(),
+            model_efforts: cat.map(|c| c.to_vec()).unwrap_or_default(),
         }
     }
 
@@ -454,12 +625,13 @@ impl AgentAdapter for CodexAdapter {
     }
 
     fn start(&self, spec: SessionSpec) -> Result<Box<dyn SessionHandle>, AdapterError> {
+        let (spec, moved) = self.settle_effort(spec);
         let cmd = self.build_command(&spec, None)?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
         let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
-        let note = Self::foreign_note(&spec);
+        let note = self.foreign_note(&spec);
         Ok(mason_adapter_api::Warned::wrap(
-            EffortRetry::wrap(self, &spec, Again::Start, h),
+            EffortRetry::wrap(self, &spec, Again::Start, h, moved),
             note,
         ))
     }
@@ -470,6 +642,7 @@ impl AgentAdapter for CodexAdapter {
         note: String,
         spec: SessionSpec,
     ) -> Result<Box<dyn SessionHandle>, AdapterError> {
+        let (spec, moved) = self.settle_effort(spec);
         let cmd = self.build_command(&spec, Some((id, &note)))?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
         let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
@@ -477,9 +650,9 @@ impl AgentAdapter for CodexAdapter {
             id: id.to_string(),
             note,
         };
-        let note = Self::foreign_note(&spec);
+        let note = self.foreign_note(&spec);
         Ok(mason_adapter_api::Warned::wrap(
-            EffortRetry::wrap(self, &spec, again, h),
+            EffortRetry::wrap(self, &spec, again, h, moved),
             note,
         ))
     }
@@ -539,10 +712,134 @@ fn failure(msg: &str) -> ResultInfo {
     }
 }
 
+/// The host's local offset from UTC in minutes (`date +%z`); `None` when it cannot be read.
+fn host_offset_min() -> Option<i32> {
+    let out = std::process::Command::new("/bin/date")
+        .arg("+%z")
+        .output()
+        .ok()?;
+    let t = String::from_utf8(out.stdout).ok()?;
+    let t = t.trim();
+    if t.len() != 5 || !t.is_ascii() {
+        return None;
+    }
+    let sign = match &t[..1] {
+        "-" => -1,
+        "+" => 1,
+        _ => return None,
+    };
+    Some(sign * (t[1..3].parse::<i32>().ok()? * 60 + t[3..5].parse::<i32>().ok()?))
+}
+
+/// The reset time a usage-limit message names (`... or try again at Dec 18th, 2026 8:20 PM.`)
+/// as epoch seconds. The time is the host's local time at `offset_min` from UTC. With no year,
+/// the next occurrence after `now_s`. Anything unreadable, in the past, or over 35 days ahead
+/// gives `None`.
+fn reset_from_message(msg: &str, now_s: u64, offset_min: i32) -> Option<u64> {
+    let low = msg.to_lowercase();
+    let (_, rest) = low.rsplit_once("try again at ")?;
+    let rest = rest.trim().trim_end_matches('.').trim();
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let month_name = toks.first()?.trim_end_matches('.');
+    let months = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let month = months
+        .iter()
+        .position(|m| month_name.len() >= 3 && month_name.starts_with(m))? as i64
+        + 1;
+    let day_tok = toks.get(1)?.trim_end_matches(',');
+    let digits: String = day_tok.chars().take_while(char::is_ascii_digit).collect();
+    let suffix = &day_tok[digits.len()..];
+    if !matches!(suffix, "" | "st" | "nd" | "rd" | "th") {
+        return None;
+    }
+    let day: i64 = digits.parse().ok()?;
+    let mut i = 2;
+    let mut year: Option<i64> = None;
+    if let Some(t) = toks.get(i) {
+        if !t.contains(':') {
+            let y = t.trim_end_matches(',');
+            if y.len() != 4 {
+                return None;
+            }
+            year = Some(y.parse().ok()?);
+            i += 1;
+        }
+    }
+    let clock = toks.get(i)?;
+    let (h, m) = clock.split_once(':')?;
+    let (mm_digits, mer) = match toks.get(i + 1) {
+        Some(x) => (m, Some(*x)),
+        None => {
+            let d: String = m.chars().take_while(char::is_ascii_digit).collect();
+            let rest = &m[d.len()..];
+            (m, (!rest.is_empty()).then_some(rest))
+        }
+    };
+    let mm: String = mm_digits.chars().take_while(char::is_ascii_digit).collect();
+    let mut hour: i64 = h.parse().ok()?;
+    let min: i64 = mm.parse().ok()?;
+    match mer {
+        Some("am") | Some("pm") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            hour %= 12;
+            if mer == Some("pm") {
+                hour += 12;
+            }
+        }
+        None => {}
+        Some(_) => return None,
+    }
+    if toks.len() != i + 1 + usize::from(toks.get(i + 1).is_some()) {
+        return None;
+    }
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 {
+        return None;
+    }
+    let at = |y: i64| -> Option<u64> {
+        let yy = if month <= 2 { y - 1 } else { y };
+        let era = yy.div_euclid(400);
+        let yoe = yy.rem_euclid(400);
+        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        let secs = days * 86400 + hour * 3600 + min * 60 - i64::from(offset_min) * 60;
+        u64::try_from(secs).ok()
+    };
+    let when = match year {
+        Some(y) => at(y)?,
+        None => {
+            let now_year = 1970 + (now_s / 31_556_952) as i64;
+            [now_year - 1, now_year, now_year + 1]
+                .into_iter()
+                .filter_map(at)
+                .find(|&t| t > now_s)?
+        }
+    };
+    (when > now_s && when - now_s <= 35 * 86400).then_some(when)
+}
+
 /// A limit message: the session file's reading when there is one (the window the CLI says is
 /// full), otherwise only that work was refused and the text it came with (ADR 0043). The
 /// message is kept as the reason when the file names none.
 fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    limit_snapshot_at(st, msg, now_s, host_offset_min())
+}
+
+/// [`limit_snapshot`] with the clock and the host's UTC offset (minutes; `None`: unreadable, so
+/// a time in the message stays unknown) passed in.
+fn limit_snapshot_at(
+    st: &mut ParseState,
+    msg: &str,
+    now_s: u64,
+    offset_min: Option<i32>,
+) -> Option<AgentEvent> {
     if failure(msg).api_error_status != Some(429) {
         return None;
     }
@@ -551,9 +848,10 @@ fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
         ..Default::default()
     });
     if snap.blocked.is_none() {
+        let until = offset_min.and_then(|o| reset_from_message(msg, now_s, o));
         snap.blocked = Some(Blocked {
             why: BlockedWhy::Unreported(clip(msg, 300)),
-            until: None,
+            until,
         });
     }
     if st.usage.as_ref() == Some(&snap) {
@@ -863,6 +1161,79 @@ mod tests {
         (ev, st)
     }
 
+    const LIMIT_MSG: &str =
+        "You've hit your usage limit. Upgrade to Pro, or try again at Dec 18th, 2026 8:20 PM.";
+    const NOW: u64 = 1797379200; // 2026-12-16 00:00 UTC
+
+    #[test]
+    fn a_usage_limit_message_gives_its_reset_as_an_epoch() {
+        assert_eq!(reset_from_message(LIMIT_MSG, NOW, -300), Some(1797643200));
+    }
+
+    #[test]
+    fn a_reset_without_a_year_takes_the_next_occurrence() {
+        let m = "limit. try again at Dec 18 8:20 PM.";
+        assert_eq!(reset_from_message(m, NOW, -300), Some(1797643200));
+        // Jan 2 is next year: 17 days on from Dec 16 is in range, the next Dec 18 is not.
+        let m = "limit. try again at Jan 2nd 9:00 AM.";
+        assert_eq!(reset_from_message(m, NOW, 0), Some(1798880400));
+    }
+
+    #[test]
+    fn a_reset_in_24_hour_form_is_read() {
+        let m = "limit. try again at Dec 18th, 2026 20:20.";
+        assert_eq!(reset_from_message(m, NOW, -300), Some(1797643200));
+        let m = "limit. try again at Dec 18th, 2026 12:00 AM.";
+        assert_eq!(reset_from_message(m, NOW, 0), Some(1797552000));
+    }
+
+    #[test]
+    fn an_unreadable_reset_stays_unknown() {
+        for m in [
+            "limit reached",
+            "try again at soon.",
+            "try again at Foo 18th, 2026 8:20 PM.",
+            "try again at Dec 18th, 2026 8:20 PM later.",
+            "try again at Dec 18th, 2026 25:20.",
+            "try again at Dec 99th 8:20 PM.",
+            "try again at Dec 18th, 2026 13:20 PM.",
+        ] {
+            assert_eq!(reset_from_message(m, NOW, 0), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn a_reset_in_the_past_or_over_35_days_out_is_ignored() {
+        assert_eq!(
+            reset_from_message("try again at Dec 10th, 2026 8:20 PM.", NOW, 0),
+            None
+        );
+        assert_eq!(
+            reset_from_message("try again at Feb 1st, 2027 8:20 PM.", NOW, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_limit_with_no_blocked_window_in_the_file_still_gets_the_message_reset() {
+        let mut st = ParseState::new(Dialect::Codex);
+        st.codex_home = Some(tmp("nolimit"));
+        let Some(AgentEvent::Usage(u)) = limit_snapshot_at(&mut st, LIMIT_MSG, NOW, Some(-300))
+        else {
+            panic!("no usage event");
+        };
+        let b = u.blocked.unwrap();
+        assert_eq!(b.until, Some(1797643200));
+        assert!(matches!(b.why, BlockedWhy::Unreported(_)));
+        // An unreadable host offset leaves the time unknown.
+        let mut st = ParseState::new(Dialect::Codex);
+        st.codex_home = Some(tmp("nolimit2"));
+        let Some(AgentEvent::Usage(u)) = limit_snapshot_at(&mut st, LIMIT_MSG, NOW, None) else {
+            panic!("no usage event");
+        };
+        assert_eq!(u.blocked.unwrap().until, None);
+    }
+
     #[test]
     fn an_owner_chats_access_maps_to_the_sandbox() {
         use mason_adapter_api::{Access, SessionSpec};
@@ -1107,6 +1478,8 @@ mod tests {
             ("OPENAI_API_KEY".into(), "k".into()),
             ("ANTHROPIC_API_KEY".into(), "no".into()),
             ("GITHUB_TOKEN".into(), "no".into()),
+            // No catalogue unless a test makes one: never the machine's own.
+            ("CODEX_HOME".into(), "/nonexistent/codex-home".into()),
         ]);
         a
     }
@@ -1118,13 +1491,13 @@ mod tests {
             sp.model = Some(m.into());
             let c = adapter().build_command(&sp, None).unwrap();
             assert!(!c.args.iter().any(|a| a == "-m"), "{m}: {:?}", c.args);
-            let note = CodexAdapter::foreign_note(&sp).unwrap();
+            let note = adapter().foreign_note(&sp).unwrap();
             assert!(note.contains(m) && note.contains("claude"), "{note}");
         }
         let sp = spec(StepKind::Develop);
         let c = adapter().build_command(&sp, None).unwrap();
         assert!(c.args.join(" ").contains("-m gpt-5-codex"));
-        assert!(CodexAdapter::foreign_note(&sp).is_none());
+        assert!(adapter().foreign_note(&sp).is_none());
     }
 
     #[test]
@@ -1423,13 +1796,120 @@ mod tests {
     const MINIMAL_400: &str = "unexpected status 400 Bad Request: Unsupported value: 'minimal' is not supported with the 'gpt-6.2-sol' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'.";
 
     #[test]
-    fn the_efforts_are_the_current_models_and_minimal_is_not_among_them() {
-        assert_eq!(EFFORT_LEVELS, ["low", "medium", "high", "xhigh", "max"]);
-        assert!(!adapter()
-            .capabilities()
-            .effort_levels
+    fn the_static_efforts_include_ultra_and_not_minimal() {
+        assert_eq!(
+            EFFORT_LEVELS,
+            ["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        let a = adapter();
+        assert!(a.catalogue().is_none());
+        let e = a.capabilities().effort_levels;
+        assert!(e.iter().any(|e| e == "ultra") && !e.iter().any(|e| e == "minimal"));
+    }
+
+    const CATALOGUE: &str = include_str!("../fixtures/codex/models_cache.json");
+
+    /// An adapter whose account home holds the fixture catalogue.
+    fn with_catalogue() -> (tempfile::TempDir, CodexAdapter) {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("models_cache.json"), CATALOGUE).unwrap();
+        let mut a = adapter();
+        a.parent_env = Some(vec![("CODEX_HOME".into(), d.path().display().to_string())]);
+        (d, a)
+    }
+
+    #[test]
+    fn the_catalogue_lists_offered_models_in_priority_order() {
+        let (_d, a) = with_catalogue();
+        let caps = a.capabilities();
+        assert_eq!(caps.models, ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]);
+        assert_eq!(caps.model_efforts.len(), 4);
+        assert_eq!(caps.effort_levels.last().map(String::as_str), Some("ultra"));
+        let luna = caps.model_efforts.iter().find(|m| m.slug == "gpt-6-luna");
+        let luna = luna.unwrap();
+        assert_eq!(luna.display_name, "GPT-6-Luna");
+        assert_eq!(luna.default_effort.as_deref(), Some("medium"));
+        assert!(!luna.efforts.iter().any(|e| e == "ultra"));
+    }
+
+    #[test]
+    fn a_hidden_model_is_known_but_not_offered() {
+        let (_d, a) = with_catalogue();
+        let caps = a.capabilities();
+        let h = caps
+            .model_efforts
             .iter()
-            .any(|e| e == "minimal"));
+            .find(|m| m.slug == "gpt-reserve")
+            .unwrap();
+        assert!(!h.offered);
+        assert!(!caps.models.iter().any(|m| m == "gpt-reserve"));
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("gpt-reserve".into());
+        assert!(a.foreign_note(&sp).is_none());
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(c.args.join(" ").contains("-m gpt-reserve"));
+    }
+
+    #[test]
+    fn an_effort_the_model_lacks_moves_to_the_nearest_it_has_before_launch() {
+        let (_d, a) = with_catalogue();
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("gpt-6-luna".into());
+        sp.effort = Some("ultra".into());
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(c.args.join(" ").contains("model_reasoning_effort=\"max\""));
+        let (moved, ev) = a.settle_effort(sp.clone());
+        assert_eq!(moved.effort.as_deref(), Some("max"));
+        assert!(matches!(
+            ev,
+            Some(AgentEvent::EffortRetry { ref asked, ref used, .. }) if asked == "ultra" && used == "max"
+        ));
+        // A model that has it keeps it; no model named means the first offered one.
+        sp.model = Some("gpt-6.2-sol".into());
+        assert!(a.settle_effort(sp.clone()).1.is_none());
+        sp.model = None;
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(c
+            .args
+            .join(" ")
+            .contains("model_reasoning_effort=\"ultra\""));
+    }
+
+    #[test]
+    fn without_a_catalogue_the_static_efforts_stand() {
+        let a = adapter();
+        let caps = a.capabilities();
+        assert!(caps.models.is_empty() && caps.model_efforts.is_empty());
+        assert_eq!(caps.effort_levels, EFFORT_LEVELS.map(String::from).to_vec());
+        let mut sp = spec(StepKind::Develop);
+        sp.effort = Some("ultra".into());
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(c
+            .args
+            .join(" ")
+            .contains("model_reasoning_effort=\"ultra\""));
+        // An unreadable file is no catalogue either.
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("models_cache.json"), "{not json").unwrap();
+        let mut b = adapter();
+        b.parent_env = Some(vec![("CODEX_HOME".into(), d.path().display().to_string())]);
+        assert!(b.catalogue().is_none());
+    }
+
+    #[test]
+    fn a_model_the_catalogue_does_not_list_is_dropped_with_a_note() {
+        let (_d, a) = with_catalogue();
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("gpt-typo".into());
+        let note = a.foreign_note(&sp).unwrap();
+        assert!(
+            note.contains("gpt-typo") && note.contains("does not list"),
+            "{note}"
+        );
+        let c = a.build_command(&sp, None).unwrap();
+        assert!(!c.args.iter().any(|x| x == "-m"), "{:?}", c.args);
+        // Without a catalogue only the family rule applies.
+        assert!(adapter().foreign_note(&sp).is_none());
     }
 
     #[test]
