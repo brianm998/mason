@@ -28,6 +28,8 @@ private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 
 /// The dash of a file-hold edge on the graph page (#2254).
 let holdDash: [CGFloat] = [5, 3]
+/// The dots of a diagnosis-wait edge: a different pattern from the dashed hold.
+let waitDash: [CGFloat] = [1.5, 3.5]
 
 /// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
 /// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
@@ -99,7 +101,10 @@ struct TaskGraphEdges: View {
                 // A file hold is dashed: same colour, width and arrowhead as a blocker, but it is
                 // a wait that lapses by itself, not a dependency.
                 let style = e.isHold
-                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash) : StrokeStyle(lineWidth: 1.5)
+                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash)
+                    : e.isWait
+                        ? StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
+                        : StrokeStyle(lineWidth: 1.5)
                 ctx.stroke(line, with: .color(color), style: style)
                 var head = Path()
                 head.move(to: e.end); head.addLine(to: e.wingA); head.addLine(to: e.wingB); head.closeSubpath()
