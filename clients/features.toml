@@ -1442,6 +1442,15 @@ compose = "done"
 android = "todo"
 android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
 
+[feature.task-card-waiting-fade]
+description = "A task card whose task waits (for another task to land, or for a resource) is drawn in its usual background colour at reduced saturation; its spoken label and hover panel say what it waits on (TaskRow.waiting_on)"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+platform_reason = "The Android phone graph still draws its own card; iOS and the desktop clients have the shared card"
+android_reason = "The phone graph still draws its own card; it moves to the shared card in a later task"
+
 [feature.task-graph-home-strip]
 description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page"
 swift = "done"

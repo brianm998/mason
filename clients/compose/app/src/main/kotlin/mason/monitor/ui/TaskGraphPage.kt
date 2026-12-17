@@ -53,11 +53,17 @@ import mason.v1.ProgressCell
 import mason.v1.TaskGraphView
 
 /** A card's colour by status: running green, waiting amber, problem red, done the muted neutral. */
-internal fun Theme.graph(tone: GraphTone): Color = when (tone) {
-    GraphTone.Running -> ok
-    GraphTone.Waiting -> slow
-    GraphTone.Problem -> attention
-    GraphTone.Done -> muted
+internal fun Theme.graph(tone: GraphTone, waiting: Boolean = false): Color {
+    val c = when (tone) {
+        GraphTone.Running -> ok
+        GraphTone.Waiting -> slow
+        GraphTone.Problem -> attention
+        GraphTone.Done -> muted
+    }
+    if (!waiting) return c
+    // A waiting card keeps the hue and the lightness at 45% of the saturation (#3057).
+    val (r, g, b) = CardFade.fade(c.red.toDouble(), c.green.toDouble(), c.blue.toDouble(), true)
+    return Color(r.toFloat(), g.toFloat(), b.toFloat(), c.alpha)
 }
 
 private fun Theme.edgeColor() = text.copy(alpha = 0.55f)
@@ -112,6 +118,9 @@ internal fun GraphNodePanel(node: GraphNode, openNeed: (Long) -> Unit, modifier:
         Text(GraphTone.of(node.status).word, style = theme.small(FontWeight.SemiBold, theme.graph(GraphTone.of(node.status))),
             modifier = Modifier.testTag("graph:panel:status"))
         if (node.status_text.isNotEmpty()) Text(node.status_text, style = theme.small(color = theme.text), modifier = Modifier.testTag("graph:panel:status-text"))
+        CardFade.phrase(node.row?.waiting_on ?: "").takeIf { it.isNotEmpty() }?.let {
+            Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("graph:panel:waiting"))
+        }
         val run = if (node.state in GraphProgress.FINISHED) null else cells.running
         if (run != null) {
             val now = if (model != null) rememberDaemonNow(model) else System.currentTimeMillis()

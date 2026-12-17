@@ -761,6 +761,11 @@ message TaskRow {
   // of its landing batch: the job's page, else the run's, else the Actions list of its branch,
   // else the runners page while it waits for a runner unit. Additive.
   repeated CiLink active_github = 37;
+  // What the task waits on, for the card's colour (#3057): `landing` (a file hold: another task
+  // must land first), `resource` (a slot, CPU, disk, memory, an LLM session the broker holds it for, or a
+  // provider limit), `other` (a start time, a red base, the daemon's own command), or empty (not
+  // waiting, waiting for the owner, or held only by `--after` blockers). Additive.
+  string waiting_on = 38;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
