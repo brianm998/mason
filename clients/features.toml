@@ -497,6 +497,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.landing-step-strip]
+description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour; the batch page lists every step and round"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose monitor draws the step strip in the follow-up task; the Swift and iOS monitors have it"
+android_reason = "The phone's Landing screen lists tasks as lines, with no batch block to hold a strip"
+
 [feature.landing-lint-step-bar]
 description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
 swift = "done"
