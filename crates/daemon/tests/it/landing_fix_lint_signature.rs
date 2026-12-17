@@ -104,6 +104,7 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     ];
     let w = fixture(turns, &marker);
     let data = w.s.data_dir.clone();
+    let daemon = w.d.clone();
     std::thread::spawn(move || {
         use std::io::Write;
         let mut err = std::fs::OpenOptions::new()
@@ -114,6 +115,12 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
         let _ = writeln!(err, "WATCHDOG: stage {} data dir {}", STAGE.load(std::sync::atomic::Ordering::SeqCst), data.display());
         let _ = writeln!(err, "{:?}", std::fs::read_dir(&data).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
         let _ = writeln!(err, "{:?}", std::fs::read_dir(data.join("t")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
+        if let Ok(events) = daemon.store.read_since(0, 100_000) {
+            for e in events.iter().rev().take(40).rev() {
+                let line = format!("{:?}", e.event.kind);
+                let _ = writeln!(err, "EVENT {}", &line[..line.len().min(300)]);
+            }
+        }
         let mut stack = vec![data.clone()];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
