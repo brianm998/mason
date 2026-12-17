@@ -705,6 +705,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** The grid tells the model which size Auto shows now. */
     fun reportTaskCardAutoSize(view: String, size: TaskCardSize) { autoShown[view] = size }
 
+    /** Sets the view to a fixed [size]. */
+    fun setTaskCardFixed(view: String, size: TaskCardSize) {
+        cardSizes = cardSizes + (view to size)
+        cardAuto = cardAuto + (view to false)
+        prefs.setString("taskCard.size.$view", size.name)
+    }
+
     /** Returns the view to Auto. */
     fun setTaskCardAuto(view: String) {
         cardAuto = cardAuto + (view to true)
