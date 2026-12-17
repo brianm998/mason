@@ -84,6 +84,7 @@ fn a_predicted_conflict_shows_on_both_batches() {
 
     // A batch that is running holds task 9999; both Rust tasks are predicted to conflict with it.
     mark("queued");
+    mark(&format!("waits {:?}", mason_daemon::landing::queue_waits(&w.d, pid)));
     let _ = mason_daemon::landing::planned_groups(&w.d, pid);
     mark("planned before batch");
     let at = now();

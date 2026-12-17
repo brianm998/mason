@@ -3911,7 +3911,7 @@ fn kept_text(
     let mut s = format!("#{task}: {}", kind.phrase(from_task));
     if from_batch > 0 {
         s.push_str(&format!(" (batch #{from_batch})"));
-    } else if from_group > 0 {
+    } else if from_group > 0 && kind != mason_landing::plan::KeptApartKind::Lane {
         s.push_str(&format!(" (group {from_group})"));
     }
     s
