@@ -289,10 +289,7 @@ fn scripted_task(kind: Kind) -> Result<String, String> {
             ),
         )
         .map_err(|e| e.to_string())?;
-        let mut cfg = DaemonConfig::new(root.join("d"), config, sib("step-host"), sib("mason-mcp"));
-        cfg.sweep_interval = Duration::from_secs(3600);
-        cfg.heartbeat = Duration::from_millis(100);
-        cfg.hold_retry = Duration::from_millis(300);
+        let cfg = sandbox_config(root.join("d"), config, sib("step-host"), sib("mason-mcp"));
         let d: Arc<Daemon> =
             Daemon::start(cfg).map_err(|e| format!("the sandbox daemon did not start: {e}"))?;
         let pid = d
@@ -325,34 +322,7 @@ fn scripted_task(kind: Kind) -> Result<String, String> {
         // Generous: the scripted task takes seconds on an idle machine, but this runs
         // before every update, on a machine that may be running many tasks' tests, and
         // a self-test that fails for want of a CPU blocks the update.
-        let limit = Duration::from_secs(300);
-        let end = Instant::now() + limit;
-        loop {
-            let w = d.world().map_err(|e| e.to_string())?;
-            match w.tasks.get(&task).map(|t| (t.state, t.failure.clone())) {
-                Some((State::Landed, _)) => break,
-                Some((s @ (State::Failed | State::Canceled), why)) => {
-                    return Err(match why {
-                        Some(why) if !why.is_empty() => {
-                            format!("the scripted task ended {s:?}: {why}")
-                        }
-                        _ => format!("the scripted task ended {s:?}"),
-                    })
-                }
-                _ => {}
-            }
-            if Instant::now() > end {
-                let at = w
-                    .tasks
-                    .get(&task)
-                    .map_or("missing".to_string(), |t| format!("{:?}", t.state));
-                return Err(format!(
-                    "the scripted task did not land in {} s (it is {at})",
-                    limit.as_secs()
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_landed(&d, task, Duration::from_secs(300))?;
         let landed = sh(&origin, &["show", "main:hello.txt"])?;
         if landed.trim() != "hello" {
             return Err("the scripted task landed but its file is not on the remote".into());
@@ -366,4 +336,107 @@ fn scripted_task(kind: Kind) -> Result<String, String> {
     })();
     let _ = std::fs::remove_dir_all(&root);
     r
+}
+
+/// The sandbox daemon's configuration. It measures nothing of the real machine (a fixed CPU
+/// reading, so no heat shed, disk prober or syspolicyd sampler) and never asks GitHub for a
+/// newer version: a hot or rate-limited coordinator must not hold the scripted landing.
+pub fn sandbox_config(
+    data: PathBuf,
+    config: PathBuf,
+    host_bin: PathBuf,
+    mcp_bin: PathBuf,
+) -> DaemonConfig {
+    let mut cfg = DaemonConfig::new(data, config, host_bin, mcp_bin);
+    cfg.sweep_interval = Duration::from_secs(3600);
+    cfg.heartbeat = Duration::from_millis(100);
+    cfg.hold_retry = Duration::from_millis(300);
+    cfg.cpu = Some(crate::cpu::FakeCpu::new(0));
+    cfg.no_update_checker = true;
+    cfg
+}
+
+/// Wait up to `limit` for `task` to land in the sandbox; the error says what it waited on.
+pub fn wait_landed(d: &Arc<Daemon>, task: TaskId, limit: Duration) -> Result<(), String> {
+    let end = Instant::now() + limit;
+    loop {
+        let w = d.world().map_err(|e| e.to_string())?;
+        match w.tasks.get(&task).map(|t| (t.state, t.failure.clone())) {
+            Some((State::Landed, _)) => return Ok(()),
+            Some((s @ (State::Failed | State::Canceled), why)) => {
+                return Err(match why {
+                    Some(why) if !why.is_empty() => {
+                        format!("the scripted task ended {s:?}: {why}")
+                    }
+                    _ => format!("the scripted task ended {s:?}"),
+                })
+            }
+            _ => {}
+        }
+        if Instant::now() > end {
+            drop(w);
+            return Err(format!(
+                "the scripted task did not land in {} s ({})",
+                limit.as_secs(),
+                timeout_report(d, task)
+            ));
+        }
+        drop(w);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Where the scripted task stands: state, step, its open batch with phase, round and note, what
+/// the broker says it waits for, and the newest progress note.
+fn timeout_report(d: &Arc<Daemon>, task: TaskId) -> String {
+    let (state, step, activity) = match d.world() {
+        Ok(w) => w.tasks.get(&task).map_or(
+            ("missing".to_string(), String::new(), String::new()),
+            |t| {
+                (
+                    format!("{:?}", t.state),
+                    format!("{:?}", t.step),
+                    format!("{:?}", t.activity),
+                )
+            },
+        ),
+        Err(e) => (format!("unreadable: {e}"), String::new(), String::new()),
+    };
+    let batch = d
+        .store
+        .batches(None, 50)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| b.finished_at.is_none() && b.tasks.split(',').any(|t| t.trim() == task.0.to_string()));
+    let note = batch
+        .as_ref()
+        .and_then(|b| crate::batch_progress::note_of(b.id))
+        .map(|n| format!("{} (step {})", n.detail, n.step));
+    describe_wait(
+        &state,
+        &step,
+        &activity,
+        batch.as_ref().map(|b| (b.id, b.phase.as_str(), b.round, b.note.as_str())),
+        d.broker.explain_task(task).as_deref(),
+        note.as_deref(),
+    )
+}
+
+/// The words of a timeout: every part is named, and "none" says it is absent.
+pub fn describe_wait(
+    state: &str,
+    step: &str,
+    activity: &str,
+    batch: Option<(u64, &str, u64, &str)>,
+    wait: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    let batch = batch.map_or("batch: none open".to_string(), |(id, phase, round, n)| {
+        format!("batch: #{id}, phase {phase}, round {round}, note \"{n}\"")
+    });
+    format!(
+        "it is {state}; step {step}, activity {activity}; {batch}; wait: {}; newest note: {}",
+        wait.unwrap_or("none"),
+        note.unwrap_or("none")
+    )
 }
