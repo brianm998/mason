@@ -16,3 +16,5 @@ fn a_lone_task_fills_a_max_size_one_batch_and_lands_inside_the_window() {
     wait_for("the lone task to land", 20, || w.landed(t));
     assert!(w.on_main("x/solo.txt"));
 }
+
+// diagnostic edit (#2940), reverted
