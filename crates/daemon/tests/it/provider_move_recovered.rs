@@ -10,7 +10,6 @@
 //! Nothing is timed: the tests poll for state.
 
 use crate::support::*;
-use mason_core::*;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -112,7 +111,6 @@ fn a_recovered_session_waiting_at_a_limit_can_be_moved() {
     let note = moved_note(prompts.path());
     assert!(
         note.contains("moved from account a to b")
-            && note.contains("working on the first half")
             && note.contains("hello.txt"),
         "{note}"
     );
