@@ -39,7 +39,9 @@ struct TaskCard: View {
     private var boxWidth: CGFloat { width ?? size.box.width }
 
     var body: some View {
-        card
+        // One lookup per render: the bar and the spoken label share it (task #2845).
+        let resting = model?.restingCells(task: content.id) ?? []
+        return card(resting: resting)
             .contentShape(Rectangle())
             .onTapGesture { open(content.id) }
             .pointingHand()
@@ -48,7 +50,7 @@ struct TaskCard: View {
             #endif
             .contextMenu { taskMenu }
             .accessibilityElement(children: accessory == nil && approve == nil ? .ignore : .contain)
-            .accessibilityLabel(spokenLabel)
+            .accessibilityLabel(spokenLabel(resting))
             .accessibilityAddTraits(.isButton)
             .accessibilityIdentifier("graph:card:\(content.id)")
     }
@@ -65,18 +67,18 @@ struct TaskCard: View {
         if let model { model.perform(item, task: content.id) } else if item == .open { open(content.id) }
     }
 
-    @ViewBuilder private var card: some View {
+    @ViewBuilder private func card(resting: [ProgressCell]) -> some View {
         if let node {
-            core.graphHoverPanel(node: node, model: model, open: open)
+            core(resting: resting).graphHoverPanel(node: node, model: model, open: open)
         } else {
-            core
+            core(resting: resting)
         }
     }
 
-    private var core: some View {
+    private func core(resting: [ProgressCell]) -> some View {
         let tone = GraphTone(status: content.status)
         return VStack(alignment: .leading, spacing: 0) {
-            inner
+            inner(resting: resting)
                 .frame(width: boxWidth, height: width == nil ? size.box.height : nil, alignment: .topLeading)
                 .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting)))
                 .overlay(alignment: .topTrailing) {
@@ -94,9 +96,9 @@ struct TaskCard: View {
         }
     }
 
-    @ViewBuilder private var inner: some View {
+    @ViewBuilder private func inner(resting: [ProgressCell]) -> some View {
         if let model {
-            LiveProgress(live: model.progress.entry(content.id), fallback: model.restingCells(task: content.id)) { cells in
+            LiveProgress(live: model.progress.entry(content.id), fallback: resting) { cells in
                 column(bar: GraphProgressBar(cells: cells, status: content.status))
             }
         } else {
@@ -104,8 +106,8 @@ struct TaskCard: View {
         }
     }
 
-    private var spokenLabel: String {
-        let running = model.flatMap { GraphProgressBar(cells: $0.restingCells(task: content.id), status: content.status)?.spoken } ?? ""
+    private func spokenLabel(_ resting: [ProgressCell]) -> String {
+        let running = model == nil ? "" : (GraphProgressBar(cells: resting, status: content.status)?.spoken ?? "")
         let badge = style.map { " " + $0.spoken + "." } ?? ""
         if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + badge }
         let word = GraphHoverPanel.word(GraphTone(status: content.status))
@@ -309,3 +311,35 @@ struct TaskCardSizeControls: View {
         .buttonStyle(.bordered).controlSize(.small)
     }
 }
+
+/// What a graph card draws from: its node, its resting cells, the size, and the selection. Two
+/// equal values draw the same card, so `.equatable()` skips the rebuild (task #2845).
+struct GraphCardValue: Equatable {
+    var node: Mason_V1_GraphNode
+    var cells: [ProgressCell]
+    var size: TaskCardSize
+    var selected: Bool = false
+}
+
+/// A graph card that is rebuilt only when its `GraphCardValue` changes. The model, `open` and
+/// the theme are not part of the value: the model is one object for the app's life and `open`
+/// closes over it.
+struct EquatableGraphCard: View, Equatable {
+    let value: GraphCardValue
+    let model: MonitorModel?
+    let open: (UInt64) -> Void
+
+    static func == (a: Self, b: Self) -> Bool { a.value == b.value }
+
+    var body: some View {
+        #if DEBUG
+        let _ = { GraphCardBuilds.n += 1 }()
+        #endif
+        TaskCard(node: value.node, size: value.size, model: model, open: open)
+    }
+}
+
+#if DEBUG
+/// Card bodies built, for the offscreen test that counts them.
+enum GraphCardBuilds { nonisolated(unsafe) static var n = 0 }
+#endif
