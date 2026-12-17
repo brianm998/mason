@@ -1023,6 +1023,13 @@ pub(super) fn narrow_packages_for_step(
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
+    if let Some(len) = oversized_command(&s) {
+        eprintln!(
+            "suite {}: runs whole because the narrowed command is {len} bytes (limit {NARROWED_COMMAND_MAX_BYTES})",
+            suite.name
+        );
+        return Err(None);
+    }
     s.min_tests = 1;
     s.narrowed = true;
     s.selected_tests = selected;
@@ -1496,6 +1503,22 @@ pub(super) fn landing_tier(d: &Daemon, pid: ProjectId) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this runs whole.
+const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
+
+/// The longest of a suite's command, build and shard command, when it is over the bound.
+fn oversized_command(s: &Suite) -> Option<usize> {
+    let lens = [
+        Some(s.command.len()),
+        s.build.as_ref().map(|b| b.len()),
+        s.dev_shard_command.as_ref().map(|b| b.len()),
+    ];
+    lens.into_iter()
+        .flatten()
+        .filter(|l| *l > NARROWED_COMMAND_MAX_BYTES)
+        .max()
+}
+
 #[cfg(test)]
 mod results_file_tests {
     use super::*;
@@ -1786,6 +1809,26 @@ mod narrow_batch_tests {
         let mut s = suite();
         s.dev_command = None;
         assert!(narrow_for_batch(&Definition::empty(), &s, d.path(), &b).is_err());
+    }
+
+    #[test]
+    fn narrowed_command_over_the_argument_limit_runs_whole() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES + 1);
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 1));
+        let mut s = suite();
+        s.build = Some("y".repeat(NARROWED_COMMAND_MAX_BYTES + 5));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 5));
+        let mut s = suite();
+        s.dev_shard_command = Some("z".repeat(NARROWED_COMMAND_MAX_BYTES + 9));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 9));
+    }
+
+    #[test]
+    fn narrowed_command_under_the_limit_is_unchanged() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES);
+        assert_eq!(oversized_command(&s), None);
     }
 
     #[test]
