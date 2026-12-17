@@ -706,6 +706,59 @@ pub fn has_open_card(d: &Daemon, key: &str) -> bool {
         .is_some_and(|t| crate::diagnose::pending_card(d, t).is_some())
 }
 
+/// The finding about diagnoses that wait for the owner on their own cards.
+const PENDING_DIAGNOSIS: &str = "failures:pending-diagnosis";
+
+/// Whether a finding already has its own owner card or alert, so a health session has nothing to
+/// ask the owner about it.
+fn with_owner(d: &Daemon, f: &Finding) -> bool {
+    f.key == PENDING_DIAGNOSIS || f.key.starts_with("proposed:") || has_open_card(d, &f.key)
+}
+
+/// The numbers of the open owner cards: the failed tasks whose diagnosis card is pending, and
+/// those diagnoses' ids.
+fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
+    let mut out = std::collections::BTreeSet::new();
+    let Ok(w) = d.world() else { return out };
+    for r in d
+        .store
+        .diagnoses(None)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.status == "pending" && crate::diagnose::row_card(r).is_some())
+    {
+        if w.tasks
+            .get(&TaskId(r.task))
+            .is_some_and(|t| t.state == State::Failed)
+        {
+            out.insert(r.id);
+            out.insert(r.task);
+        }
+    }
+    out
+}
+
+/// The `#N` numbers a question names.
+fn hash_numbers(text: &str) -> Vec<u64> {
+    text.split('#')
+        .skip(1)
+        .filter_map(|p| {
+            let digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// Whether a question names only diagnoses or tasks that already have an open owner card.
+fn only_carded(d: &Daemon, question: &str) -> bool {
+    let nums = hash_numbers(question);
+    if nums.is_empty() {
+        return false;
+    }
+    let carded = carded_numbers(d);
+    nums.iter().all(|n| carded.contains(n))
+}
+
 /// One check at `now`. Callable directly: tests drive it with a time of their own.
 pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     let (_facts, findings) = report(d, now);
@@ -782,6 +835,17 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
             "a failed task has had neither a diagnosis nor a recovery decision for over the limit",
         );
     }
+    // The diagnosis card is the owner's channel for `failures:pending-diagnosis`: the finding
+    // only re-raises that alert, so it never opens a session by itself (task 3017).
+    let handled: Vec<(String, u64)> = handled
+        .into_iter()
+        .chain(
+            findings
+                .iter()
+                .filter(|f| f.key == PENDING_DIAGNOSIS)
+                .map(|f| (f.key.clone(), now)),
+        )
+        .collect();
     let fresh = health::fresh(&findings, &handled, now, limits.cooldown_ms);
     let mut out = Tick {
         fresh: fresh.iter().map(|f| f.key.clone()).collect(),
@@ -1014,7 +1078,9 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
          decide; the recommendation first) or `direct_fix` (only when nothing can land for \
          MASON's own project; the daemon decides that, not you).\n\n# The report\n",
     );
-    for f in all {
+    let (carded, own): (Vec<&Finding>, Vec<&Finding>) =
+        all.iter().partition(|f| with_owner(d, f));
+    for f in own {
         s.push_str(&format!(
             "- [{}] `{}` ({}): {}\n",
             f.severity.name(),
@@ -1024,6 +1090,20 @@ pub fn prompt(d: &Arc<Daemon>, all: &[Finding], fresh: &[Finding], now: u64) -> 
         ));
         for e in &f.evidence {
             s.push_str(&format!("    - {e}\n"));
+        }
+    }
+    if !carded.is_empty() {
+        s.push_str(
+            "\n# Already with the owner; do not ask about these\n\
+             Each of these has its own owner card or alert. Record them as known and end with \
+             your own findings; a `needs_owner` about them is refused.\n",
+        );
+        for f in carded {
+            s.push_str(&format!("- `{}`: {}\n", f.key, f.summary));
+            for e in &f.evidence {
+                let e = e.split("; it asks:").next().unwrap_or(e);
+                s.push_str(&format!("    - {e}\n"));
+            }
         }
     }
     if fresh.iter().any(|f| f.key.starts_with("stuck:host:")) {
@@ -1398,6 +1478,14 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
     }
     if let Some(n) = a.get("needs_owner").filter(|v| v.is_object()) {
         kinds.push("needs_owner");
+        let question = n["question"].as_str().unwrap_or("");
+        if only_carded(d, question) {
+            lines.push(format!(
+                "needs_owner refused: the question names only diagnoses or tasks that already \
+                 have an open owner card; record them as known and end with your own findings: \
+                 {question}"
+            ));
+        } else {
         // Steps the owner is to carry out on a machine, as data (task 1622); shown with the
         // recommendation, never run by MASON.
         let steps =
@@ -1406,7 +1494,8 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         for (i, st) in steps.iter().enumerate() {
             rec.push_str(&format!("\n{}", crate::ownersteps::step_text(i, st)));
         }
-        needs = Some((n["question"].as_str().unwrap_or("").to_string(), rec));
+        needs = Some((question.to_string(), rec));
+        }
     }
     if let Some(f) = a.get("direct_fix").filter(|v| v.is_object()) {
         kinds.push("direct_fix");
