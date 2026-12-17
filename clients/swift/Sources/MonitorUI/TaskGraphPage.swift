@@ -139,7 +139,6 @@ struct TaskGraphHeadingCells: View {
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
     var openLanded: () -> Void = {}
-
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
@@ -282,6 +281,17 @@ struct TaskGraphCanvas: View {
     var labels = true
     var open: (UInt64) -> Void = { _ in }
     var openLanded: () -> Void = {}
+    /// The part of the canvas in view, in canvas coordinates; nil until measured (all cards build).
+    var visible: CGRect?
+
+    /// The cards to build for a visible rect: those whose frame meets it plus a margin. Pure.
+    static func cardsToBuild(_ nodes: [Mason_V1_GraphNode], geometry g: TaskGraphGeometry, visible: CGRect?) -> [Mason_V1_GraphNode] {
+        guard let v = visible else { return nodes }
+        let area = v.insetBy(dx: -cullMargin, dy: -cullMargin)
+        return nodes.filter { g.cardRect($0).intersects(area) }
+    }
+    /// How far past the viewport cards are still built, so a short scroll shows no blank.
+    static let cullMargin: CGFloat = 400
 
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
@@ -315,9 +325,11 @@ struct TaskGraphCanvas: View {
                 }
             }
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
-            ForEach(graph.nodes, id: \.id) { n in
+            ForEach(Self.cardsToBuild(graph.nodes, geometry: g, visible: visible), id: \.id) { n in
                 let r = g.cardRect(n)
-                TaskCard(node: n, size: self.size, model: model, open: open)
+                EquatableGraphCard(value: GraphCardValue(node: n, cells: model?.restingCells(task: n.id) ?? [], size: self.size),
+                                   model: model, open: open)
+                    .equatable()
                     .offset(x: r.minX, y: r.minY)
             }
         }
@@ -439,6 +451,9 @@ struct GraphScroller: View {
     private static let space = "graph-scroll"
     @State private var placed = false
     @State private var nearOrigin: String?
+    /// The loaded window of the canvas: moves only when the viewport leaves it, so a scroll does
+    /// not rebuild the canvas on every frame.
+    @State private var loaded: CGRect?
     /// How far the graph is scrolled; the pinned labels follow it along their own length.
     @State private var scroll: CGPoint = .zero
 
@@ -447,10 +462,21 @@ struct GraphScroller: View {
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
-                                open: open, openLanded: openLanded)
+                                open: open, openLanded: openLanded, visible: loaded)
                     .background(GeometryReader { p in
                         Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
                     })
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        // The viewport in canvas coordinates.
+                        let content = proxy.frame(in: .scrollView)
+                        let view = proxy.bounds(of: .scrollView) ?? .zero
+                        return CGRect(x: view.minX - content.minX, y: view.minY - content.minY,
+                                      width: view.width, height: view.height)
+                    } action: { view in
+                        guard view.width > 0, view.height > 0 else { return }
+                        if let l = loaded, l.contains(view) { return }
+                        loaded = view.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+                    }
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
                         if vertical {
