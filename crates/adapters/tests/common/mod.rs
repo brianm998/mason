@@ -26,16 +26,46 @@ pub fn step_host_bin() -> PathBuf {
     static BUILT: std::sync::Once = std::sync::Once::new();
     BUILT.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let ok = std::process::Command::new(cargo)
-            .args(["build", "-q", "-p", "mason-step-host", "--bin", "step-host"])
-            // The suite's runner gives this process RUSTC_BOOTSTRAP=1 for `--report-time`
-            // (s634); build scripts rerun when it changes, so a build that kept it would
-            // recompile the workspace the suite's build just compiled without it.
-            .env_remove("RUSTC_BOOTSTRAP")
-            .status()
-            .unwrap()
-            .success();
+        let mut cmd = std::process::Command::new(cargo);
+        cmd.args(["build", "-q", "-p", "mason-step-host", "--bin", "step-host"]);
+        // RUSTC_BOOTSTRAP (s634) and cargo's per-test variables make `ring`'s build script
+        // rerun, recompiling the workspace the suite's build just compiled.
+        for name in
+            nested_cargo_env_removals(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()))
+        {
+            cmd.env_remove(name);
+        }
+        let ok = cmd.status().unwrap().success();
         assert!(ok, "could not build step-host");
     });
     bin
+}
+
+/// The variables to drop from a nested `cargo`, given the names of the current environment.
+/// Cargo and `scripts/test-shard.py` set these for a test binary; `ring`'s build script declares
+/// `rerun-if-env-changed` for `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, so a nested build that
+/// kept them reruns it and rebuilds rustls and everything above it. `CARGO`, `CARGO_HOME`,
+/// `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and the like are kept: the nested build needs them.
+/// This is a copy of the one in `crates/daemon/tests/support/mod.rs`; keep the two in step.
+pub fn nested_cargo_env_removals<I, S>(names: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names
+        .into_iter()
+        .map(|n| n.as_ref().to_string())
+        .filter(|n| {
+            matches!(
+                n.as_str(),
+                "CARGO_MANIFEST_DIR"
+                    | "CARGO_MANIFEST_PATH"
+                    | "CARGO_CRATE_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_TARGET_TMPDIR"
+                    | "RUSTC_BOOTSTRAP"
+            ) || n.starts_with("CARGO_PKG_")
+                || n.starts_with("CARGO_BIN_")
+        })
+        .collect()
 }

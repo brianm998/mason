@@ -116,6 +116,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                         GithubHeaderLink(cur, "landing:github")
                         LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
                     }
+                    batchStepBar(group)?.let { StepBar(it, theme) }
                     if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
                     cur.ci?.let { ci ->
                         Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))

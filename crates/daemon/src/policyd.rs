@@ -90,6 +90,44 @@ pub fn find_pid(ps_out: &str) -> Option<u32> {
     })
 }
 
+/// Samples with no `syspolicyd` pid before the pipeline holds new non-Apple processes: the hold
+/// starts on the sample after this many (more than 2 missing).
+pub const DOWN_AFTER: u32 = 2;
+
+/// Counts consecutive samples that found no `syspolicyd`. Pure.
+#[derive(Debug, Default)]
+pub struct Down {
+    missing: u32,
+}
+
+impl Down {
+    /// One sample: `found` is whether a live `syspolicyd` answered. Returns whether new
+    /// non-Apple processes are held. The hold lifts on the first live sample.
+    pub fn sample(&mut self, found: bool) -> bool {
+        if found {
+            self.missing = 0;
+        } else {
+            self.missing = self.missing.saturating_add(1);
+        }
+        self.missing > DOWN_AFTER
+    }
+}
+
+/// Is the spawn hold for a missing `syspolicyd` on? One alert names it.
+pub fn alerts() -> Vec<(String, String, String)> {
+    if !mason_platform::process::spawn_held() {
+        return Vec::new();
+    }
+    vec![(
+        "syspolicyd_down".to_string(),
+        "paused".to_string(),
+        "macOS's syspolicyd is not running, so every new non-Apple program would hang. New \
+         compiles, agents, test binaries and step hosts wait until it is back; running work \
+         is left alone"
+            .to_string(),
+    )]
+}
+
 /// CPU time samples turned into a held reading. Pure: the times are passed in.
 #[derive(Debug, Default)]
 pub struct Meter {
@@ -168,6 +206,7 @@ impl Sampler {
     fn run(&self) {
         let mut meter = Meter::default();
         let mut pid: Option<u32> = None;
+        let mut down = Down::default();
         loop {
             if pid.is_none() {
                 pid = ps(&["-A", "-o", "pid=,comm="])
@@ -188,6 +227,15 @@ impl Sampler {
                     pid = None;
                     meter.lost();
                 }
+            }
+            let hold = down.sample(sample.is_some());
+            if mason_platform::process::set_spawn_hold(hold) != hold {
+                tracing::warn!(
+                    hold,
+                    "syspolicyd {}: new non-Apple processes {}",
+                    if hold { "is down" } else { "is back" },
+                    if hold { "are held" } else { "go ahead" }
+                );
             }
             let v = if sample.is_some() {
                 meter.reading(now).unwrap_or(NONE)
@@ -227,6 +275,32 @@ mod tests {
         assert_eq!(parse_cputime(""), None);
         assert_eq!(parse_cputime("abc"), None);
         assert_eq!(parse_cputime("1:2:3:4"), None);
+    }
+
+    #[test]
+    fn no_pid_for_three_samples_holds_new_compiles_and_agents_but_not_system_tools() {
+        use mason_platform::process::hold_applies;
+        use std::ffi::OsStr;
+        let mut d = Down::default();
+        assert!(!d.sample(false));
+        assert!(!d.sample(false));
+        assert!(d.sample(false), "the third missing sample holds");
+        assert!(d.sample(false));
+        assert!(hold_applies(OsStr::new("/Users/x/.cargo/bin/cargo")));
+        assert!(hold_applies(OsStr::new("/Users/x/.local/bin/claude")));
+        assert!(!hold_applies(OsStr::new("/usr/bin/git")));
+        assert!(!hold_applies(OsStr::new("/bin/ps")));
+        assert!(!hold_applies(OsStr::new("/System/Library/x")));
+    }
+
+    #[test]
+    fn a_returning_pid_releases_the_hold_at_once() {
+        let mut d = Down::default();
+        for _ in 0..5 {
+            d.sample(false);
+        }
+        assert!(!d.sample(true));
+        assert!(!d.sample(false), "the count starts again");
     }
 
     #[test]
