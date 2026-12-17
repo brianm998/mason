@@ -1,22 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
 plugins {
     kotlin("jvm")
     id("org.jetbrains.compose")
     id("org.jetbrains.kotlin.plugin.compose")
     id("com.squareup.wire")
-}
-
-// One bytecode target for Java and Kotlin, whatever JDK runs Gradle. Left to the JDK, a runner whose
-// default is newer than Kotlin can target (JDK 25 against Kotlin 2.1's 23) fails the build with
-// "Inconsistent JVM-target compatibility". 17 is what the Android module compiles to.
-java {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
-}
-kotlin {
-    compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }
 
 dependencies {
