@@ -56,6 +56,7 @@ fn spec() -> RunSpec {
         partial_lists: false,
         shards_wanted: 8,
         width: 0,
+        first: vec![],
     }
 }
 

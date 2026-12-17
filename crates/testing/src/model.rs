@@ -155,6 +155,10 @@ pub struct Suite {
     /// suite, otherwise it runs on this Mac. Together with `remote = false` the stricter one
     /// wins: the suite runs on this Mac. Default true.
     pub github: bool,
+    /// `github_only = true`: the suite runs on GitHub Actions under every placement mode and
+    /// never on this machine or a node, and a run GitHub hands back is not taken here either
+    /// (its command refuses a machine without CI). Default false.
+    pub github_only: bool,
     /// `runs_on = "macos-15"`: the runner kind when the suite runs on GitHub Actions; without
     /// it the project's `[remote_runs] runs_on`.
     pub runs_on: Option<String>,
@@ -304,6 +308,7 @@ impl Suite {
             impact_budget: None,
             remote: true,
             github: true,
+            github_only: false,
             runs_on: None,
             shards: 0,
             shard_command: None,

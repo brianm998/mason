@@ -106,7 +106,6 @@ private fun TopBarRow(
         horizontalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.padding(theme.spacing),
     ) {
-        SidebarToggle(model)
         TopBarMascot(model, mascot)
         // Home on top; back and forward in a row under it.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
@@ -946,7 +945,7 @@ private fun InfoStatus(model: MonitorModel) {
 
 /**
  * The sidebar toggle: the "sidebar" glyph (a rounded rectangle with a left panel line), drawn in the
- * same place whether the panel is shown or hidden. It never truncates.
+ * panel's upper right while it is shown, over the main view's upper left while it is hidden. It never truncates.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -964,7 +963,7 @@ internal fun SidebarToggle(model: MonitorModel) {
                 .clickable { model.toggleSidebar() }
                 .padding(5.dp)
                 .semantics { contentDescription = label }
-                .testTag("topbar:sidebar-toggle"),
+                .testTag("sidebar-toggle"),
         ) {
             val stroke = 1.5.dp.toPx()
             val r = 3.dp.toPx()

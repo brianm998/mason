@@ -39,6 +39,8 @@ pub struct GraphTask {
     /// The tasks a file hold (s398) holds it back for: queued, and waiting for these to land
     /// because they change a file it names. An edge each, but no group: the hold lapses by itself.
     pub held_for: Vec<TaskId>,
+    /// The tasks a diagnosis wait (#2744) retries this one after: it restarts when they land.
+    pub waits_for: Vec<TaskId>,
 }
 
 impl Default for GraphTask {
@@ -58,6 +60,7 @@ impl Default for GraphTask {
             text: String::new(),
             step: String::new(),
             held_for: vec![],
+            waits_for: vec![],
         }
     }
 }
@@ -135,6 +138,8 @@ pub enum EdgeKind {
     Blocker,
     /// A file hold (s398): the later task waits for the earlier to land, for a while.
     Hold,
+    /// A diagnosis wait (#2744): the failed task retries by itself when the earlier lands.
+    Wait,
 }
 
 impl EdgeKind {
@@ -143,6 +148,7 @@ impl EdgeKind {
         match self {
             EdgeKind::Blocker => "",
             EdgeKind::Hold => "hold",
+            EdgeKind::Wait => "wait",
         }
     }
 }
@@ -554,7 +560,14 @@ pub fn layout_folded(
             }
         }
     }
-    let mut seen: BTreeSet<(TaskId, TaskId, bool)> = BTreeSet::new();
+    for t in &order {
+        for w in &t.waits_for {
+            if slot.contains_key(w) && *w != t.id {
+                kinds.push((*w, t.id, EdgeKind::Wait));
+            }
+        }
+    }
+    let mut seen: BTreeSet<(TaskId, TaskId, u8)> = BTreeSet::new();
     let edges = kinds
         .iter()
         .map(|(a, b, kind)| {
@@ -564,7 +577,7 @@ pub fn layout_folded(
                 *kind,
             )
         })
-        .filter(|(a, b, kind)| a != b && seen.insert((*a, *b, *kind == EdgeKind::Hold)))
+        .filter(|(a, b, kind)| a != b && seen.insert((*a, *b, *kind as u8)))
         .collect::<Vec<_>>()
         .iter()
         .map(|(a, b, kind)| {
@@ -1388,6 +1401,28 @@ mod tests {
         assert_eq!((e.from.0, e.to.0, e.kind), (1, 2, EdgeKind::Hold));
         assert_eq!(e.kind.name(), "hold");
         assert_eq!(EdgeKind::Blocker.name(), "");
+    }
+
+    #[test]
+    fn a_diagnosis_wait_is_a_wait_edge() {
+        let mut x = t(2, State::Failed);
+        x.waits_for = vec![TaskId(1), TaskId(99)];
+        let g = lay(&[t(1, State::Developing), x]);
+        assert_eq!(g.edges.len(), 1);
+        let e = g.edges[0];
+        assert_eq!((e.from.0, e.to.0, e.kind), (1, 2, EdgeKind::Wait));
+        assert_eq!(e.kind.name(), "wait");
+    }
+
+    #[test]
+    fn a_wait_and_a_blocker_on_the_same_pair_are_both_kept() {
+        let mut x = t(2, State::Failed);
+        x.blockers = vec![TaskId(1)];
+        x.waits_for = vec![TaskId(1)];
+        let g = lay(&[t(1, State::Developing), x]);
+        let mut k: Vec<&str> = g.edges.iter().map(|e| e.kind.name()).collect();
+        k.sort();
+        assert_eq!(k, vec!["", "wait"]);
     }
 
     #[test]

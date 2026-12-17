@@ -69,6 +69,8 @@ pub struct Train {
     pub fix: FixConfig,
     /// `[train.drafts]`: how many drafts of the train MASON keeps.
     pub drafts: DraftsConfig,
+    /// `[train.ci_wait]` (task 3060): how long the gate waits for pending CI.
+    pub ci_wait: CiWaitConfig,
     /// `[train.schedule]` (task 2525): when the train builds by itself; none when absent.
     pub schedule: Option<ScheduleConfig>,
 }
@@ -129,6 +131,26 @@ impl Default for DraftsConfig {
     fn default() -> Self {
         DraftsConfig {
             keep: Self::DEFAULT_KEEP,
+        }
+    }
+}
+
+/// `[train.ci_wait]` (task 3060): the gate polls CI that is still running or being rerun, for at
+/// most `max_minutes`, instead of failing the build at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CiWaitConfig {
+    pub max_minutes: u32,
+}
+
+impl CiWaitConfig {
+    pub const DEFAULT_MAX_MINUTES: u32 = 120;
+    pub const MAX_MINUTES: u32 = 1440;
+}
+
+impl Default for CiWaitConfig {
+    fn default() -> Self {
+        CiWaitConfig {
+            max_minutes: Self::DEFAULT_MAX_MINUTES,
         }
     }
 }
@@ -389,7 +411,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 18] = [
+const TRAIN_KEYS: [&str; 19] = [
     "name",
     "scope",
     "tag",
@@ -407,6 +429,7 @@ const TRAIN_KEYS: [&str; 18] = [
     "notes",
     "fix",
     "drafts",
+    "ci_wait",
     "schedule",
 ];
 
@@ -661,6 +684,7 @@ impl<'s> Cx<'s> {
         let destinations = self.destinations(t, f);
         let fix = self.fix(t, f);
         let drafts = self.drafts(t, f);
+        let ci_wait = self.ci_wait(t, f);
         let schedule = self.schedule(t, f);
         Train {
             name,
@@ -679,6 +703,7 @@ impl<'s> Cx<'s> {
             destinations,
             fix,
             drafts,
+            ci_wait,
             schedule,
         }
     }
@@ -1220,6 +1245,28 @@ impl<'s> Cx<'s> {
         out
     }
 
+    fn ci_wait(&mut self, t: &dyn TableLike, f: &str) -> CiWaitConfig {
+        let mut out = CiWaitConfig::default();
+        let Some((s, _)) = self.sub(t, f, "ci_wait") else {
+            return out;
+        };
+        let p = join(f, "ci_wait");
+        self.unknown_keys(s, &p, &["max_minutes"]);
+        if let Some(item) = s.get("max_minutes") {
+            match item.as_integer() {
+                Some(n) if (0..=i64::from(CiWaitConfig::MAX_MINUTES)).contains(&n) => {
+                    out.max_minutes = n as u32;
+                }
+                _ => self.bad(
+                    item.span(),
+                    &join(&p, "max_minutes"),
+                    "must be a whole number from 0 to 1440",
+                ),
+            }
+        }
+        out
+    }
+
     fn destinations(&mut self, t: &dyn TableLike, f: &str) -> Vec<Destination> {
         let Some(rows) = self.rows(t, f, "destinations") else {
             return vec![Destination::GithubDraft];
@@ -1559,6 +1606,17 @@ workflows = [{ file = ".github/workflows/release.yml", required = true }]
         assert!(e
             .iter()
             .any(|p| p.message.contains("unknown key `retries`")));
+    }
+
+    #[test]
+    fn ci_wait_defaults_to_two_hours_and_is_bounded() {
+        let k = |extra: &str| {
+            parse(&format!("{FIX_TRAIN}{extra}")).map(|c| c.trains[0].ci_wait.max_minutes)
+        };
+        assert_eq!(k("").unwrap(), 120);
+        assert_eq!(k("\n[train.ci_wait]\nmax_minutes = 30\n").unwrap(), 30);
+        assert!(k("\n[train.ci_wait]\nmax_minutes = 1441\n").is_err());
+        assert!(k("\n[train.ci_wait]\nmax_minute = 3\n").is_err());
     }
 
     #[test]
