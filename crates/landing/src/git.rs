@@ -258,7 +258,7 @@ pub fn credential_available(origin: &str) -> bool {
 }
 
 /// The settings every MASON git call carries, beating anything in `.git/config`.
-pub const HYGIENE_ARGS: [&str; 8] = [
+pub const HYGIENE_ARGS: [&str; 12] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -267,6 +267,10 @@ pub const HYGIENE_ARGS: [&str; 8] = [
     "protocol.ext.allow=never",
     "-c",
     "merge.verifySignatures=false",
+    "-c",
+    "rerere.enabled=false",
+    "-c",
+    "rerere.autoUpdate=false",
 ];
 
 /// Does a local config key name something git would run?
@@ -1286,6 +1290,52 @@ mod texts_at_tests {
 #[cfg(test)]
 mod hygiene_tests {
     use super::*;
+
+    #[test]
+    fn hygiene_args_turn_rerere_off() {
+        let a = HYGIENE_ARGS.to_vec();
+        assert!(a.windows(2).any(|w| w == ["-c", "rerere.enabled=false"]));
+        assert!(a.windows(2).any(|w| w == ["-c", "rerere.autoUpdate=false"]));
+    }
+
+    #[test]
+    fn a_merge_ignores_a_recorded_rerere_resolution() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let sh = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(r)
+                .output()
+                .unwrap();
+            (out.status.success(), out)
+        };
+        assert!(sh(&["init", "-q", "-b", "main"]).0);
+        assert!(sh(&["config", "rerere.enabled", "true"]).0);
+        std::fs::write(r.join("f"), "base\n").unwrap();
+        assert!(sh(&["add", "."]).0);
+        assert!(sh(&["commit", "-q", "-m", "base"]).0);
+        assert!(sh(&["checkout", "-q", "-b", "side"]).0);
+        std::fs::write(r.join("f"), "side\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "side"]).0);
+        assert!(sh(&["checkout", "-q", "main"]).0);
+        std::fs::write(r.join("f"), "main\n").unwrap();
+        assert!(sh(&["commit", "-q", "-am", "main"]).0);
+        // Record a resolution with rerere on.
+        assert!(!sh(&["merge", "side"]).0);
+        std::fs::write(r.join("f"), "resolved\n").unwrap();
+        assert!(sh(&["rerere"]).0);
+        assert!(sh(&["merge", "--abort"]).0);
+        // A MASON merge must still report the conflict and stage nothing.
+        let err = run(r, &["merge", "--no-edit", "side"]);
+        assert!(err.is_err(), "the merge must conflict");
+        let (_, st) = sh(&["status", "--porcelain"]);
+        let st = String::from_utf8_lossy(&st.stdout).to_string();
+        assert!(st.contains("UU f"), "still unmerged: {st}");
+        let content = std::fs::read_to_string(r.join("f")).unwrap();
+        assert!(content.contains("<<<<<<<"), "{content}");
+    }
 
     #[test]
     fn command_carries_the_hygiene_args_and_env() {
