@@ -1161,6 +1161,7 @@ s3061.sh	cargo-manifest	-p mason-daemon --lib -- --exact protect::tests::test_se
 s3064.sh	cargo-manifest	-p mason-daemon --test it -- --exact test_helpers_built::a_built_helper_that_exists_is_returned test_helpers_built::a_bu	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3065.sh	e2e	-p mason-daemon --test it -- --exact shard_build_once::the_run_job_needs_the_build_job shard_build_once::the_run_job_dow	-	n	n	-	-
 s3066.sh	cargo-manifest	-p mason-daemon --test it -- --exact test_timers::every_daemon_timer_field_is_classified ;; -p mason-daemon --test it -- --exact test_timers::a_test_world_keeps_no_production_timer_without_a_reason ;; -p mason-daemon --test it -- --exact test_timers::landing_windows_over_five_seconds_are_listed_with_a_reason	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3068.sh	cargo+text	-p mason-daemon --test it -- trust_review_paths	review(&found, &change, &head) ;; crate::trustreview::judge ;; crate::trustreview::judge	n	n	-	-
 s3070.sh	text-lint	-	graph.groups ;; graph:layout ;; graph:group:	n	n	-	-
 s3073.sh	e2e	-	^Summary:  ;; feature.landing-testing-pause	n	n	-	mentions docs/stages
 s312.sh	cargo-manifest	-p mason-definition --lib -- worktree_setup_is_the_command_steps_before_the_first_agent_change ;; -p mason-daemon --test it -- paying_a_debt_runs_the_worktree_setup_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

@@ -5222,7 +5222,7 @@ impl Runner {
             {
                 return Ok(());
             }
-            let why = format!(
+            let mut why = format!(
                 "{}{}",
                 crate::selfguard::RESOLUTION_HOLD,
                 found.short(&format!("mason task show {task}"))
@@ -5237,6 +5237,62 @@ impl Runner {
                 .map(|h| h.head)
                 .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| format!("resolution:{hash}"));
+            // The trust reviewer judges it first (#2940): approved, the resolution stands and the
+            // merge goes on; an objection holds it as before, with the reviewer's words.
+            if let Some(cfg) = p
+                .self_cfg
+                .as_ref()
+                .filter(|c| c.review == crate::config::ReviewBy::Agent)
+            {
+                let changed: Vec<crate::protect::Changed> = files
+                    .iter()
+                    .map(|f| crate::protect::Changed {
+                        path: f.clone(),
+                        added: false,
+                    })
+                    .collect();
+                let subject = crate::trustreview::Subject::landing(
+                    d,
+                    &p,
+                    &int_wt,
+                    format!("task #{task}'s conflict resolution"),
+                    (1 << 62) | task,
+                    crate::trustreview::Subject::task_text(d, task)
+                        .into_iter()
+                        .collect(),
+                    "This is how a conflict between the task and the base was resolved while \
+                     the landing batch was assembled; the diff is the resolution's own."
+                        .to_string(),
+                );
+                match crate::trustreview::judge(
+                    &subject,
+                    &found,
+                    &changed,
+                    diff,
+                    &head,
+                    cfg.review_model.as_deref(),
+                ) {
+                    crate::trustreview::Judged::Approved(r) => {
+                        let reasons = format!(
+                            "{why}\nreviewer {} approved: {}",
+                            r.model,
+                            r.summary.replace('\n', " ")
+                        );
+                        if d.store.put_hold(task, &head, &hash, &reasons, now_ms()).is_ok() {
+                            let _ = d.store.approve_hold(
+                                task,
+                                &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                                now_ms(),
+                            );
+                        }
+                        return Ok(());
+                    }
+                    crate::trustreview::Judged::Refused(text)
+                    | crate::trustreview::Judged::Unavailable(text) => {
+                        why = format!("{why}; {text}");
+                    }
+                }
+            }
             let _ = d.store.put_hold(task, &head, &hash, &why, now_ms());
             Err(why)
         };
@@ -12953,6 +13009,69 @@ impl Runner {
         use crate::fixagent::{gate, mechanical, remaining, restore, session, Failure};
         let wt = batch.int_wt;
         let member_heads: Vec<&str> = active.iter().map(|task| task.head.as_str()).collect();
+        // A repair that touches a protected file, or has a weakening finding, is the trust
+        // reviewer's to judge (#2940): approved, it goes on to verification like any repair;
+        // an objection sets it aside, with the reviewer's words in the result and the batch note.
+        let review = |found: &crate::protect::Inspection,
+                      change: &crate::selfguard::Change,
+                      head: &str|
+         -> Result<(), String> {
+            let plain = || {
+                found
+                    .protected
+                    .first()
+                    .map(|(path, why)| format!("protected path {path} ({why})"))
+                    .or_else(|| {
+                        found
+                            .weakening
+                            .first()
+                            .map(crate::selfguard::describe_finding)
+                    })
+                    .unwrap_or_default()
+            };
+            let Some(cfg) = self
+                .project()
+                .self_cfg
+                .as_ref()
+                .filter(|c| c.review == crate::config::ReviewBy::Agent)
+            else {
+                return Err(plain());
+            };
+            let tasks: Vec<crate::trustreview::TaskText> = active
+                .iter()
+                .filter_map(|t| crate::trustreview::Subject::task_text(&self.d, t.id))
+                .collect();
+            let context = format!(
+                "This is a repair made by a fix-forward agent for landing batch #{batch_id}, not \
+                 a task's own change. The checks of the batch were red: {}.\n{}",
+                red.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                mason_landing::judge::tail(&red.notes.join("\n"), 40),
+            );
+            let subject = crate::trustreview::Subject::landing(
+                &self.d,
+                self.project(),
+                wt,
+                format!("batch #{batch_id}'s fix-forward repair"),
+                u64::MAX - batch_id,
+                tasks,
+                context,
+            );
+            match crate::trustreview::judge(
+                &subject,
+                found,
+                &change.files,
+                &change.diff,
+                head,
+                cfg.review_model.as_deref(),
+            ) {
+                crate::trustreview::Judged::Approved(_) => Ok(()),
+                crate::trustreview::Judged::Refused(text)
+                | crate::trustreview::Judged::Unavailable(text) => Err(format!(
+                    "{}; the reviewer set the repair aside: {text}",
+                    plain()
+                )),
+            }
+        };
         let check = || -> Result<String, Failure> {
             let head = gate(
                 self.project(),
@@ -12962,6 +13081,7 @@ impl Runner {
                 &member_heads,
                 &asm.head,
                 self.cfg.fix_max_lines,
+                &review,
             )?;
             if let Some((path, why)) =
                 append_only_violation(wt, &self.cfg.append_only, &asm.base_tip, &head)
