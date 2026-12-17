@@ -16818,13 +16818,13 @@ mod tests {
         let mut failing = std::collections::BTreeMap::new();
         failing.insert(
             "cargo-workspace".to_string(),
-            vec!["a_request_behind".to_string()],
+            vec!["a::a_request_behind".to_string()],
         );
         let notes = vec![
             "cargo-workspace: red".to_string(),
-            "thread 'a_request_behind' panicked at properties.rs:9: boom".to_string(),
+            "thread 'a::a_request_behind' panicked at properties.rs:9: boom".to_string(),
         ];
-        let tasks = vec![(1363, "Fix a_request_behind".to_string(), State::Testing)];
+        let tasks = vec![(1363, "Fix a::a_request_behind".to_string(), State::Testing)];
         let b = base_fix_body(
             "batch #1010 is red",
             1010,
@@ -16834,7 +16834,7 @@ mod tests {
             Path::new("/logs/batches/1010"),
             &tasks,
         );
-        assert!(b.contains("- a_request_behind (suite cargo-workspace)"));
+        assert!(b.contains("- a::a_request_behind (suite cargo-workspace)"));
         assert!(b.contains("panicked at properties.rs:9: boom"));
         assert!(b.contains("abc123") && b.contains("#1010"));
         assert!(b.contains("#1363") && b.contains("/logs/batches/1010"));
