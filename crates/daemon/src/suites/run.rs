@@ -95,6 +95,8 @@ pub(super) struct StepFacts {
     /// The run step's `timeout-minutes`.
     pub(super) timeout_min: Option<u64>,
     pub(super) cut: bool,
+    /// The OS (and architecture) the runner said it ran on: `Linux/X64`, `macOS` for a node.
+    pub(super) platform: Option<String>,
 }
 
 /// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
@@ -360,6 +362,107 @@ pub(super) fn run_hosted(
 /// both (#621). A second loss in a row still fails the step.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_hosted_resuming(
+    d: &Arc<Daemon>,
+    project: &str,
+    id: &str,
+    cmd: &str,
+    cwd: &Path,
+    limit: Duration,
+    log_dir: &Path,
+    check: Check,
+    run: Option<StepRunId>,
+    watch: Option<&Suite>,
+    th: Thresholds,
+    env: Vec<(String, String)>,
+    resume: Option<&str>,
+    place: Option<(Option<TaskId>, &Suite)>,
+    cover: &Cover,
+    batch_round: Option<&str>,
+) -> Result<Ran, String> {
+    let ran = run_hosted_resuming_unchecked(
+        d,
+        project,
+        id,
+        cmd,
+        cwd,
+        limit,
+        log_dir,
+        check,
+        run,
+        watch,
+        th,
+        env,
+        resume,
+        place,
+        cover,
+        batch_round,
+    )?;
+    // A result from another OS than the suite's own is no result about the suite: an error (so
+    // a task's step is infra, a base run is "not run at the base"), never a green.
+    if let Some(suite) = place.map(|(_, s)| s).or(watch) {
+        if let Some(why) = platform_mismatch(suite, &ran) {
+            tracing::warn!(run = %id, "{why}");
+            return Err(why);
+        }
+    }
+    Ok(ran)
+}
+
+/// The OS family a runner label names: `windows-*`, `ubuntu-*` (and `linux`), `macos-*`.
+pub(super) fn label_os(label: &str) -> Option<&'static str> {
+    let l = label.trim().to_ascii_lowercase();
+    if l.starts_with("windows") {
+        Some("Windows")
+    } else if l.starts_with("ubuntu") || l.starts_with("linux") {
+        Some("Linux")
+    } else if l.starts_with("macos") {
+        Some("macOS")
+    } else {
+        None
+    }
+}
+
+/// Does a run that reported `reported` (`OS` or `OS/ARCH`, as `RUNNER_OS`/`RUNNER_ARCH`) fit a
+/// suite with `suite_runs_on`? A suite with no `runs_on`, a label of no known family, and a run
+/// that reported nothing (an older artifact) match anything. A matrix list matches any of its
+/// labels' OSes.
+pub(super) fn platform_matches(suite_runs_on: Option<&str>, reported: Option<&str>) -> bool {
+    let (Some(want), Some(got)) = (suite_runs_on, reported) else {
+        return true;
+    };
+    let got = got.split('/').next().unwrap_or_default();
+    let families: Vec<&str> = want
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+        .filter_map(label_os)
+        .collect();
+    families.is_empty() || families.iter().any(|f| f.eq_ignore_ascii_case(got))
+}
+
+/// Why `ran` is not a result about `suite`: it ran on another OS than the suite's `runs_on`.
+pub(super) fn platform_mismatch(suite: &Suite, ran: &Ran) -> Option<String> {
+    let reported = ran.step.as_ref().and_then(|s| s.platform.as_deref());
+    let want = suite.runs_on.as_deref();
+    if platform_matches(want, reported) {
+        return None;
+    }
+    let want_os = want
+        .map(|w| {
+            w.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
+                .filter_map(label_os)
+                .collect::<Vec<_>>()
+                .join(" or ")
+        })
+        .unwrap_or_default();
+    Some(format!(
+        "run of {} ran on {}, not {}: not used",
+        suite.name,
+        reported.unwrap_or_default().split('/').next().unwrap_or_default(),
+        want_os
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hosted_resuming_unchecked(
     d: &Arc<Daemon>,
     project: &str,
     id: &str,
@@ -1174,6 +1277,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         total_s: f.ran_ms.map(|m| m / 1000),
         timeout_min: f.timeout_min,
         cut: f.timed_out,
+        platform: f.platform.clone(),
     };
     Ran {
         code: f.code,
@@ -4963,6 +5067,7 @@ mod remote_tests {
             phase: None,
             run_s: None,
             timeout_min: None,
+            platform: None,
             ran_on: "ran on GitHub (ubuntu-latest), run u, picked up after 6 s".into(),
             parts: vec![],
             missing: vec![],

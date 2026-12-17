@@ -202,7 +202,8 @@ jobs:
           if [ "$code" -gt 128 ]; then signal=$(( code - 128 )); fi
           jq -n --argjson code "$code" --argjson signal "$signal" \
              --argjson build_s "$build_s" --argjson run_s "$run_s" --arg phase "$phase" \
-             '{code: $code, signal: $signal, build_s: $build_s, run_s: $run_s, phase: $phase}' > "$out/result.json"
+             --arg os "$RUNNER_OS" --arg arch "$RUNNER_ARCH" \
+             '{code: $code, signal: $signal, build_s: $build_s, run_s: $run_s, phase: $phase, os: $os, arch: $arch}' > "$out/result.json"
 
       - name: upload
         if: always()

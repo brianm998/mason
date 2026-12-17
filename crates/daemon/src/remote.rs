@@ -223,6 +223,9 @@ pub struct Finished {
     pub run_s: Option<u64>,
     /// The run step's `timeout-minutes` on GitHub, when the run went through it.
     pub timeout_min: Option<u64>,
+    /// The OS and architecture the runner said it ran on (`Linux/X64`), from `result.json`;
+    /// `None` when it did not say (older runners, sharded and cut runs).
+    pub platform: Option<String>,
     /// "ran on GitHub (ubuntu-latest), run <url>, picked up after 6 s".
     pub ran_on: String,
     /// A sharded run's shards (#701), in shard order; `output` and `code` are their merge.
@@ -1551,6 +1554,8 @@ struct State {
     run_s: Option<u64>,
     /// The run step's `timeout-minutes`.
     timeout_min: Option<u64>,
+    /// The runner's `OS/ARCH` from `result.json`, empty when not said.
+    platform: String,
     /// The shards of the run, 1-based; empty for a run that is not sharded.
     shards: Vec<u32>,
     /// What each collected shard sent besides its output (`<id>.shard-<k>.log`), so a daemon
@@ -1601,6 +1606,7 @@ impl State {
                 ("phase", self.phase.clone()),
                 ("run_s", opt(self.run_s)),
                 ("timeout_min", opt(self.timeout_min)),
+                ("platform", self.platform.clone()),
                 (
                     "parts",
                     self.parts
@@ -1656,6 +1662,7 @@ impl State {
             phase: s("phase"),
             run_s: n("run_s"),
             timeout_min: n("timeout_min"),
+            platform: s("platform"),
             shards: s("shards")
                 .split(',')
                 .filter_map(|v| v.parse().ok())
@@ -2001,7 +2008,9 @@ fn sweep_stale_refs_now(d: &Daemon, now: u64) {
 
 // ---- running ----------------------------------------------------------------------------------
 
+// `Finished` is passed by value everywhere a run ends; boxing it would touch every caller.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Finished),
     /// The owner skipped or forced, or the task is gone: the run was cancelled.
@@ -2271,6 +2280,9 @@ struct Artifact {
     run_s: u64,
     /// `"build"` or `"run"`: where the run ended; absent from older runners.
     phase: Option<String>,
+    /// The runner's OS (`RUNNER_OS`) and architecture (`RUNNER_ARCH`); absent from older runners.
+    os: Option<String>,
+    arch: Option<String>,
     /// The results file(s) the suite names, as paths relative to the worktree.
     results: Vec<(PathBuf, Vec<u8>)>,
 }
@@ -2342,6 +2354,11 @@ fn read_artifact(zip: &Path, into: &Path) -> Result<Artifact, String> {
         phase: v["phase"]
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
+            .map(str::to_string),
+        os: v["os"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        arch: v["arch"]
+            .as_str()
+            .filter(|s| !s.is_empty())
             .map(str::to_string),
         results: regular_files(&into.join("results")),
     })
@@ -2434,6 +2451,7 @@ fn finished_from(st: &State, log: &Path) -> Finished {
         phase: Some(st.phase.clone()).filter(|p| !p.is_empty()),
         run_s: st.run_s,
         timeout_min: st.timeout_min,
+        platform: Some(st.platform.clone()).filter(|p| !p.is_empty()),
         ran_on: st.where_text(),
         parts,
         missing: vec![],
@@ -2872,6 +2890,7 @@ pub fn execute(
                         phase: None,
                         run_s: None,
                         timeout_min: Some(step_timeout_min(spec.limit)),
+                        platform: None,
                         ran_on,
                         parts,
                         missing,
@@ -2916,6 +2935,11 @@ pub fn execute(
                 st.ran_ms = Some((a.build_s + a.run_s) * 1000);
                 st.phase = a.phase.clone().unwrap_or_default();
                 st.run_s = Some(a.run_s);
+                st.platform = match (&a.os, &a.arch) {
+                    (Some(o), Some(h)) => format!("{o}/{h}"),
+                    (Some(o), None) => o.clone(),
+                    _ => String::new(),
+                };
                 st.timeout_min = Some(step_timeout_min(spec.limit));
                 st.collected = true;
                 st.save(&rec);
@@ -7917,6 +7941,36 @@ mod tests {
             };
             assert_eq!(f.code, 1);
             assert_eq!(f.phase.as_deref(), want, "said {said:?}");
+        }
+    }
+
+    #[test]
+    fn read_artifact_reads_os_and_arch_when_present_and_none_when_absent() {
+        for (meta, want) in [
+            (
+                "{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2,\"os\":\"Windows\",\"arch\":\"X64\"}",
+                (Some("Windows"), Some("X64")),
+            ),
+            ("{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2}", (None, None)),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let src = t.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("output.log"), "ok\n").unwrap();
+            std::fs::write(src.join("result.json"), meta).unwrap();
+            let zip = t.path().join("a.zip");
+            let o = Command::new("zip")
+                .arg("-qr")
+                .arg(&zip)
+                .args(["output.log", "result.json"])
+                .current_dir(&src)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            let into = t.path().join("into");
+            std::fs::create_dir_all(&into).unwrap();
+            let a = read_artifact(&zip, &into).unwrap();
+            assert_eq!((a.os.as_deref(), a.arch.as_deref()), want);
         }
     }
 
