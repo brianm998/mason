@@ -634,14 +634,9 @@ struct ProviderCardView: View {
             }
             HStack(spacing: theme.spacingSmall) {
                 Text(card.sessions).font(theme.small()).foregroundStyle(theme.muted).wraps()
-                Button { model.stepProviderSessionLimit(card.name, by: -1) } label: { Image(systemName: "minus") }
-                    .accessibilityLabel("Fewer sessions")
-                    .disabled(!model.canAct)
-                    .accessibilityIdentifier("providers:sessions:decrease:\(card.name)")
-                Button { model.stepProviderSessionLimit(card.name, by: 1) } label: { Image(systemName: "plus") }
-                    .accessibilityLabel("More sessions")
-                    .disabled(!model.canAct)
-                    .accessibilityIdentifier("providers:sessions:increase:\(card.name)")
+                NumberEntry(value: Int(model.usage?.providers.first { $0.name == card.name }?.sessionsLimit ?? 0), range: 0...1000,
+                            id: "providers:sessions:\(card.name)", decreaseID: "providers:sessions:decrease:\(card.name)",
+                            increaseID: "providers:sessions:increase:\(card.name)", enabled: model.canAct) { model.setProviderSessionLimit(card.name, UInt32($0)) }
             }
             .buttonStyle(.bordered)
             .hint("Lowering the limit never stops anything running; it holds back new work until the count falls.")

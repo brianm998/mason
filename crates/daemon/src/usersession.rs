@@ -358,6 +358,35 @@ fn no_read_only(provider: crate::config::Provider, account: &str) -> Option<Stri
     })
 }
 
+/// What the adapter's own catalogue says about each model, by slug: its display name, whether
+/// it is offered, the efforts it takes and its default. Empty for an adapter with no catalogue.
+fn model_efforts_json(caps: &mason_adapter_api::AgentCaps) -> Value {
+    let mut m = serde_json::Map::new();
+    for i in &caps.model_efforts {
+        m.insert(
+            i.slug.clone(),
+            json!({"display_name": i.display_name, "offered": i.offered,
+                   "efforts": i.efforts, "default_effort": i.default_effort}),
+        );
+    }
+    Value::Object(m)
+}
+
+/// The refusal for an effort the catalogue says `model` lacks, naming what it takes.
+fn model_lacks_effort(
+    caps: &mason_adapter_api::AgentCaps,
+    model: &str,
+    effort: &str,
+) -> Option<String> {
+    let info = caps.model_efforts.iter().find(|i| i.slug == model)?;
+    (!info.efforts.is_empty() && !info.efforts.iter().any(|e| e == effort)).then(|| {
+        format!(
+            "the model {model} takes the efforts: {}",
+            info.efforts.join(", ")
+        )
+    })
+}
+
 /// The accounts a chat can use, with what each adapter says it can do: the clients build their
 /// picker from this and never from a list of their own.
 pub fn choices(d: &Daemon) -> Value {
@@ -381,6 +410,7 @@ pub fn choices(d: &Daemon) -> Value {
                 "default_model": a.model,
                 "models": models,
                 "effort_levels": caps.effort_levels,
+                "model_efforts": model_efforts_json(&caps),
                 "read_only": caps.read_only_mode,
                 "model_on_resume": caps.model_on_resume,
                 "resume": caps.resume,
@@ -453,6 +483,16 @@ pub fn settings(
                 caps.effort_levels.join(", ")
             )
         });
+    }
+    let model_now = if model.is_empty() {
+        acct.and_then(|a| a.model.clone()).unwrap_or_default()
+    } else {
+        model.clone()
+    };
+    if !effort.is_empty() {
+        if let Some(e) = model_lacks_effort(&caps, &model_now, &effort) {
+            return Err(e);
+        }
     }
     let access = match &chosen.access {
         Some(a) => Access::parse(a)
@@ -2275,5 +2315,46 @@ mod tests {
         assert!(p.contains("# The conversation so far\nOwner: hi\n"));
         assert!(p.ends_with("# The owner writes\nand now?"));
         assert!(!replay_prompt(None, "Owner: hi\n", "x").contains("How the conversation began"));
+    }
+
+    fn codex_caps() -> mason_adapter_api::AgentCaps {
+        let info = |slug: &str, offered: bool, efforts: &[&str]| mason_adapter_api::ModelInfo {
+            slug: slug.into(),
+            display_name: slug.to_uppercase(),
+            offered,
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: Some("low".into()),
+        };
+        mason_adapter_api::AgentCaps {
+            model_efforts: vec![
+                info("gpt-a", true, &["low", "max", "ultra"]),
+                info("gpt-luna", true, &["low", "max"]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn choices_list_codex_models_and_their_efforts() {
+        let j = model_efforts_json(&codex_caps());
+        assert_eq!(j["gpt-a"]["efforts"], json!(["low", "max", "ultra"]));
+        assert_eq!(j["gpt-luna"]["default_effort"], json!("low"));
+        assert_eq!(j["gpt-luna"]["display_name"], json!("GPT-LUNA"));
+        assert_eq!(j["gpt-a"]["offered"], json!(true));
+        assert_eq!(
+            model_efforts_json(&mason_adapter_api::AgentCaps::default()),
+            json!({})
+        );
+    }
+
+    #[test]
+    fn an_effort_the_chosen_codex_model_lacks_is_refused() {
+        let caps = codex_caps();
+        let e = model_lacks_effort(&caps, "gpt-luna", "ultra").unwrap();
+        assert!(e.contains("gpt-luna") && e.contains("low, max"), "{e}");
+        assert!(model_lacks_effort(&caps, "gpt-a", "ultra").is_none());
+        // A model the catalogue does not know is not refused here.
+        assert!(model_lacks_effort(&caps, "other", "ultra").is_none());
+        assert!(model_lacks_effort(&caps, "", "ultra").is_none());
     }
 }
