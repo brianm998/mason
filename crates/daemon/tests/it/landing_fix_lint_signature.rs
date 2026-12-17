@@ -85,6 +85,8 @@ fn agent(edit: &str) -> Value {
     )}])
 }
 
+static STAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 #[test]
 fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
@@ -107,7 +109,7 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
             .open("/dev/stderr")
             .unwrap();
         std::thread::sleep(Duration::from_secs(420));
-        let _ = writeln!(err, "WATCHDOG: the test is stuck; data dir {}", data.display());
+        let _ = writeln!(err, "WATCHDOG: stage {} data dir {}", STAGE.load(std::sync::atomic::Ordering::SeqCst), data.display());
         let _ = writeln!(err, "{:?}", std::fs::read_dir(&data).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
         let _ = writeln!(err, "{:?}", std::fs::read_dir(data.join("t")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
         let mut stack = vec![data.clone()];
@@ -134,15 +136,20 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
             .map(|t| writeln!(err, "fix runs: {t}"));
         std::process::exit(1);
     });
+    STAGE.store(1, std::sync::atomic::Ordering::SeqCst);
     let a = w.task("left half", &[("left", "1")]);
+    STAGE.store(2, std::sync::atomic::Ordering::SeqCst);
     let b = w.task("right half", &[("right", "2")]);
     let count = || {
         std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
             .map(|t| t.lines().count())
             .unwrap_or(0)
     };
+    STAGE.store(3, std::sync::atomic::Ordering::SeqCst);
     wait_for("the first fix attempt", 120, || count() >= 1);
+    STAGE.store(4, std::sync::atomic::Ordering::SeqCst);
     wait_for("the second fix attempt", 120, || count() >= 2);
+    STAGE.store(5, std::sync::atomic::Ordering::SeqCst);
     wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
     let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()
