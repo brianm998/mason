@@ -341,6 +341,11 @@ pub enum FailCause {
     CheckNoResult,
     /// Landing could not land: CI service, push, auth, services unusable.
     LandingService,
+    /// Landing found the base red (or an environment difference): the task waits behind the
+    /// freeze. Class Code: it is never retried by itself (#2921).
+    BaseRed,
+    /// A suite changed the checkout under a landing batch. Class Code: the owner looks.
+    Tampered,
     /// Red rounds used up.
     RedRounds,
     /// The owner or the review rejected the change.
@@ -381,6 +386,8 @@ impl FailCause {
             FailCause::Network => "network".into(),
             FailCause::CheckNoResult => "check_no_result".into(),
             FailCause::LandingService => "landing_service".into(),
+            FailCause::BaseRed => "base_red".into(),
+            FailCause::Tampered => "tampered".into(),
             FailCause::RedRounds => "red_rounds".into(),
             FailCause::Review => "review".into(),
             FailCause::Weakening => "weakening".into(),
@@ -405,6 +412,8 @@ impl FailCause {
             "network" => FailCause::Network,
             "check_no_result" => FailCause::CheckNoResult,
             "landing_service" => FailCause::LandingService,
+            "base_red" => FailCause::BaseRed,
+            "tampered" => FailCause::Tampered,
             "red_rounds" => FailCause::RedRounds,
             "review" => FailCause::Review,
             "weakening" => FailCause::Weakening,
