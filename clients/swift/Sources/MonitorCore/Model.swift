@@ -117,6 +117,8 @@ public final class MonitorModel {
     public var settings: SettingsSnapshot?
     public var notifySettings: NotifySettings?
     public var settingsNotice: String?
+    /// Counts the answers to settings saves, so a control showing a pending number can drop it when its save is refused.
+    public var settingsAnswers = 0
     /// The release settings sheet (the gear on a configured project, #1703) is showing.
     public var releaseSettingsOpen = false
     /// The preview of the trigger change the sheet asked for (a unified diff), and the daemon's
@@ -2175,6 +2177,7 @@ public final class MonitorModel {
         if r.id == "review", r.ok { reviewSettings = ReviewSettings(json: r.json) }
         if r.id == "review-save" {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
+            settingsAnswers += 1
             // The answer is the review as it stands now; a refusal puts the controls back.
             if r.ok { reviewSettings = ReviewSettings(json: r.json) } else { raw("GET", "/review", id: "review") }
         }
@@ -2206,6 +2209,7 @@ public final class MonitorModel {
         }
         if ["settings-save", "notify-save", "notify-test", "schedule-run"].contains(r.id) {
             settingsNotice = r.ok ? Self.settingsDone(r.id) : r.error
+            settingsAnswers += 1
             if r.ok, r.id == "settings-save" || r.id == "notify-save" { loadSettings() }
         }
     }
