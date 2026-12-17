@@ -2909,7 +2909,7 @@ mod tests {
         let mut left = w.to_vec();
         let mut by_select = vec![];
         while !left.is_empty() {
-            let ids = select(&left, 2);
+            let ids = select(&left, 2, DEFAULT_DIFFICULT_MAX);
             left.retain(|c| !ids.contains(&c.id));
             by_select.push(ids);
         }
