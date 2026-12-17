@@ -3302,6 +3302,17 @@ fn main() {
                             .as_str()
                             .map_or(String::new(), |e| format!(": {e}"))
                     );
+                    if let Some(h) = r["holding"].as_str() {
+                        if r["replacing"].as_bool().unwrap_or(false) {
+                            println!(
+                                "replacing the built update to {h}, which waits for landing; the replacement to {} is {}",
+                                r["target"].as_str().unwrap_or("?"),
+                                r["phase"].as_str().unwrap_or("?")
+                            );
+                        } else {
+                            println!("holding   the built update to {h} waits for landing");
+                        }
+                    }
                     if let Some(w) = r["build_where"].as_str() {
                         let secs = r["build_secs"].as_u64();
                         println!(
@@ -3417,7 +3428,13 @@ fn main() {
                     if let Some(s) = sha {
                         body["sha"] = json!(s);
                     }
-                    or_die(d.call("POST", "/update", Some(&body)));
+                    let started = or_die(d.call("POST", "/update", Some(&body)));
+                    // An update was already waiting for landing: this request replaces it.
+                    if let Some(r) = started["replaces"].as_str() {
+                        println!("{r}");
+                        println!("`mason update status` shows the replacement being built");
+                        return;
+                    }
                     // Follow it until it finishes, or the daemon is replaced.
                     let (mut shown, mut seen_down) = (0usize, false);
                     // The daemon logs "taking over" just before it execs, and its log does not

@@ -761,6 +761,11 @@ message TaskRow {
   // of its landing batch: the job's page, else the run's, else the Actions list of its branch,
   // else the runners page while it waits for a runner unit. Additive.
   repeated CiLink active_github = 37;
+  // What the task waits on, for the card's colour (#3057): `landing` (a file hold: another task
+  // must land first), `resource` (a slot, CPU, disk, memory, an LLM session the broker holds it for, or a
+  // provider limit), `other` (a start time, a red base, the daemon's own command), or empty (not
+  // waiting, waiting for the owner, or held only by `--after` blockers). Additive.
+  string waiting_on = 38;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -1197,7 +1202,8 @@ message GraphEdge {
   // Draw as an arc above the lane: another card of the same lane lies between the two ends.
   bool arc = 3;
   // What the edge stands for: empty for a blocker (`--after`), "hold" for a file hold (the
-  // `to` task waits for `from` because both change a file; it lapses by itself).
+  // `to` task waits for `from` because both change a file; it lapses by itself), "wait" for a
+  // diagnosis wait (the failed `to` task retries by itself when `from` lands).
   string kind = 4;
 }
 
@@ -2094,12 +2100,48 @@ message BatchLine {
   string eta_text = 32;
   uint64 eta_green_ms = 33;
   uint64 eta_red_round_ms = 34;
+  // #2958: the landing lane ("rust" | "clients"), "client-only" for clients (empty for rust),
+  // the best member priority ("urgent" | "high" | "normal" | "low"), the batch's place among the
+  // running ones in words ("running 1st of 2 · high priority"), and the queued tasks this batch
+  // keeps out (the other side of their `kept_apart`). `waits_on` is reserved for a batch stacked
+  // on another; the daemon does not fill it yet.
+  string lane = 35;
+  string lane_text = 36;
+  string priority = 37;
+  string rank_text = 38;
+  repeated KeptApart kept_apart = 39;
+  optional Blocker waits_on = 40;
   // #2826: how the batch was chosen ("32 tasks with no conflict between them; 5 waiting: #2611
   // conflicts with #2751 in landing.rs; ..."), from the same conflict graph as the waiting tasks'
   // `conflicts`, and how many waiting tasks it holds out. Empty / 0 once the batch has ended or
-  // from an older daemon. (35-36: after #3010's 32-34.)
-  string plan_note = 35;
-  uint32 held_out = 36;
+  // from an older daemon. (41-42: after #2958's 35-40.)
+  string plan_note = 41;
+  uint32 held_out = 42;
+}
+
+// #2958: a queued task kept out of a batch (or group), and by what.
+message KeptApart {
+  uint64 task = 1;
+  // The task it is kept apart from (0: none, e.g. a full group) and that task's batch, when the
+  // batch has formed (`from_batch`) or is the planned group `from_group` (1-based, 0: none).
+  uint64 from_task = 2;
+  uint64 from_batch = 3;
+  uint32 from_group = 4;
+  // "predicted" | "resolved" | "same_behaviour" | "lane" | "max_size".
+  string kind = 5;
+  // "#2420: predicted conflict with #2769 (batch #1616)".
+  string text = 6;
+}
+
+// #2958: what keeps a group from starting beside the running batches.
+message Blocker {
+  // "cap" | "overlap".
+  string kind = 1;
+  uint64 batch = 2;
+  repeated string files = 3;
+  repeated string suites = 4;
+  // "shares crates/daemon/src/http.rs with batch #1616" or "1 of 1 Rust batch running".
+  string text = 5;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2363,6 +2405,17 @@ message PlannedGroup {
   // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
   // batch length. Empty when not known.
   string lands_text = 8;
+  // #2958: the group's lane, "rust" | "clients", and "client-only" for clients (empty for rust).
+  string lane = 9;
+  string lane_text = 10;
+  // The best member priority and where the group lands: "lands 2nd · high priority" (with
+  // "land now" first when its first member is flagged).
+  string priority = 11;
+  string rank_text = 12;
+  // Why each task is not in an earlier group or batch.
+  repeated KeptApart kept_apart = 13;
+  // What the group waits on to start (also in `starts`); absent when nothing.
+  optional Blocker waits_on = 14;
 }
 
 // One batch of a project, in the history list.

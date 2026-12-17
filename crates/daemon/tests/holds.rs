@@ -441,7 +441,16 @@ fn the_owner_can_hold_an_account_by_hand_and_release_it() {
 }
 
 fn usage_of(s: &Scratch, account: &str) -> Value {
-    let v: Value = serde_json::from_str(&s.mason_ok(&["usage", "--json"])).unwrap();
+    let o = s
+        .mason_within(&["usage", "--json"], Duration::from_secs(30))
+        .unwrap_or_else(|e| panic!("mason usage --json did not answer: {e}"));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+        panic!(
+            "usage --json unreadable ({e}): {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    });
     v["providers"]
         .as_array()
         .unwrap()
@@ -451,6 +460,43 @@ fn usage_of(s: &Scratch, account: &str) -> Value {
         .clone()
 }
 
+/// A bounded wait that, on giving up, prints the usage status and the tail of the daemon logs.
+fn wait_or_report(
+    s: &Scratch,
+    logs: &[std::path::PathBuf],
+    what: &str,
+    secs: u64,
+    f: impl FnMut() -> bool,
+) {
+    if let Err(e) = try_wait_for_exact(what, secs, 250, f) {
+        let usage = s
+            .mason_within(&["usage", "--json"], Duration::from_secs(20))
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_else(|e| format!("(usage unavailable: {e})"));
+        let mut tails = String::new();
+        for l in logs {
+            let text = std::fs::read_to_string(l).unwrap_or_default();
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(60);
+            tails.push_str(&format!(
+                "--- {} ---\n{}\n",
+                l.display(),
+                lines[from..].join("\n")
+            ));
+        }
+        let show = s
+            .mason_within(&["task", "show", "0", "--json"], Duration::from_secs(20))
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_else(|e| format!("(task show unavailable: {e})"));
+        panic!(
+            "gave up waiting for {what}: {e}
+usage: {usage}
+task 0: {show}
+{tails}"
+        );
+    }
+}
+
 #[test]
 fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
     let t0 = now();
@@ -458,22 +504,31 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
         "test -f hello.txt",
         script(vec![limit_turn(HOLD_S), develop_turn()]),
     );
-    let mut m = s.masond(&[], &[]);
+    let log1 = s.data_dir.join("masond-1.log");
+    let log2 = s.data_dir.join("masond-2.log");
+    let logs = vec![log1.clone(), log2.clone()];
+    let mut m = s.masond(&[], &[("MASON_TEST_STDERR", log1.to_str().unwrap())]);
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "First"]);
     s.mason_ok(&["task", "add", "Second"]);
     // Wait until the hold is stored and both tasks have launched twice (explore, then develop), so
     // the kill cannot come before the second task has met the limit.
-    wait_for("both tasks held and the hold stored", 60, || {
-        if usage_of(&s, "claude")["status"] != "blocked" {
-            return false;
-        }
-        let Ok(store) = mason_store::Store::open(s.data_dir.join("store.db")) else {
-            return false;
-        };
-        !store.account_holds().unwrap_or_default().is_empty()
-            && (0..2).all(|t| store.launches_for_task(t).map_or(0, |l| l.len()) >= 2)
-    });
+    wait_or_report(
+        &s,
+        &logs,
+        "both tasks held and the hold stored",
+        120,
+        || {
+            if usage_of(&s, "claude")["status"] != "blocked" {
+                return false;
+            }
+            let Ok(store) = mason_store::Store::open(s.data_dir.join("store.db")) else {
+                return false;
+            };
+            !store.account_holds().unwrap_or_default().is_empty()
+                && (0..2).all(|t| store.launches_for_task(t).map_or(0, |l| l.len()) >= 2)
+        },
+    );
     let p = usage_of(&s, "claude");
     assert!(
         p["doing"].as_str().unwrap().contains("usage limit")
@@ -508,7 +563,7 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
     }
     drop(store);
 
-    let mut m2 = s.masond(&[], &[]);
+    let mut m2 = s.masond(&[], &[("MASON_TEST_STDERR", log2.to_str().unwrap())]);
     s.wait_daemon(&mut m2);
     assert_eq!(
         usage_of(&s, "claude")["status"],
@@ -530,9 +585,23 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
         store.put_account_hold(h).unwrap();
     }
     drop(store);
-    s.wait_task(0, "landed", 300);
-    s.wait_task(1, "landed", 300);
-    wait_for("the rate-limit window to pass", 300, || {
+    for t in 0..2u64 {
+        wait_or_report(&s, &logs, &format!("task {t} to land"), 150, || {
+            let Ok(o) = s.mason_within(
+                &["task", "show", &t.to_string(), "--json"],
+                Duration::from_secs(20),
+            ) else {
+                return false;
+            };
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+            let now = v["state"].as_str().unwrap_or("");
+            if matches!(now, "failed" | "canceled") {
+                panic!("task {t} ended {now}: {v:#}");
+            }
+            now == "landed"
+        });
+    }
+    wait_or_report(&s, &logs, "the rate-limit window to pass", 180, || {
         usage_of(&s, "claude")["status"] == "ok"
     });
     assert_eq!(usage_of(&s, "claude")["status"], "ok");

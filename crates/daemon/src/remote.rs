@@ -237,6 +237,9 @@ pub struct Finished {
     pub run_s: Option<u64>,
     /// The run step's `timeout-minutes` on GitHub, when the run went through it.
     pub timeout_min: Option<u64>,
+    /// The OS and architecture the runner said it ran on (`Linux/X64`), from `result.json`;
+    /// `None` when it did not say (older runners, sharded and cut runs).
+    pub platform: Option<String>,
     /// "ran on GitHub (ubuntu-latest), run <url>, picked up after 6 s".
     pub ran_on: String,
     /// A sharded run's shards (#701), in shard order; `output` and `code` are their merge.
@@ -271,6 +274,10 @@ pub fn environmental(e: &str) -> Option<&str> {
     e.strip_prefix(ENV_MARK)
 }
 
+/// The environment variable that carries a suite run's first list (newline-separated test
+/// names) from the step to the point where its `RunSpec` is built; it is not sent as such.
+pub const FIRST_TESTS_ENV: &str = "MASON_FIRST_TESTS";
+
 /// What a run needs. Everything here comes from MASON's pinned definition and its own state,
 /// never from the task's tree.
 #[derive(Clone, Debug)]
@@ -296,6 +303,9 @@ pub struct RunSpec {
     pub only: Vec<u32>,
     /// Each shard's tests, indexed from 0, for the runner to take its own from `.mason/run.json`.
     pub shard_lists: Vec<Vec<String>>,
+    /// The task's own reds, which each shard runs before its other tests (`.mason/run.json`
+    /// `first`, read by scripts/test-shard.py). Empty: no test goes first.
+    pub first: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -380,6 +390,19 @@ impl Clock for SystemClock {
     }
     fn sleep(&self, ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+impl Site {
+    /// A `github_only` suite's site: the run never comes back to this machine or moves to a node,
+    /// whatever the mode says. It waits on GitHub instead.
+    pub fn never_here(mut self) -> Site {
+        self.fallback_local = false;
+        self.spill_after = None;
+        self.local_room = None;
+        self.local_barred = None;
+        self.node_move = None;
+        self
     }
 }
 
@@ -1181,6 +1204,7 @@ pub fn run_json(spec: &RunSpec) -> String {
         "shards": spec.shards.max(1),
         "matrix": spec.active(),
         "shard_lists": spec.shard_lists,
+        "first": spec.first,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -1585,6 +1609,8 @@ struct State {
     run_s: Option<u64>,
     /// The run step's `timeout-minutes`.
     timeout_min: Option<u64>,
+    /// The runner's `OS/ARCH` from `result.json`, empty when not said.
+    platform: String,
     /// The shards of the run, 1-based; empty for a run that is not sharded.
     shards: Vec<u32>,
     /// What each collected shard sent besides its output (`<id>.shard-<k>.log`), so a daemon
@@ -1636,6 +1662,7 @@ impl State {
                 ("phase", self.phase.clone()),
                 ("run_s", opt(self.run_s)),
                 ("timeout_min", opt(self.timeout_min)),
+                ("platform", self.platform.clone()),
                 (
                     "parts",
                     self.parts
@@ -1692,6 +1719,7 @@ impl State {
             phase: s("phase"),
             run_s: n("run_s"),
             timeout_min: n("timeout_min"),
+            platform: s("platform"),
             shards: s("shards")
                 .split(',')
                 .filter_map(|v| v.parse().ok())
@@ -2037,7 +2065,9 @@ fn sweep_stale_refs_now(d: &Daemon, now: u64) {
 
 // ---- running ----------------------------------------------------------------------------------
 
+// `Finished` is passed by value everywhere a run ends; boxing it would touch every caller.
 #[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Outcome {
     Done(Finished),
     /// The owner skipped or forced, or the task is gone: the run was cancelled.
@@ -2345,6 +2375,9 @@ struct Artifact {
     run_s: u64,
     /// `"build"` or `"run"`: where the run ended; absent from older runners.
     phase: Option<String>,
+    /// The runner's OS (`RUNNER_OS`) and architecture (`RUNNER_ARCH`); absent from older runners.
+    os: Option<String>,
+    arch: Option<String>,
     /// The results file(s) the suite names, as paths relative to the worktree.
     results: Vec<(PathBuf, Vec<u8>)>,
 }
@@ -2416,6 +2449,11 @@ fn read_artifact(zip: &Path, into: &Path) -> Result<Artifact, String> {
         phase: v["phase"]
             .as_str()
             .filter(|p| matches!(*p, "build" | "run"))
+            .map(str::to_string),
+        os: v["os"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        arch: v["arch"]
+            .as_str()
+            .filter(|s| !s.is_empty())
             .map(str::to_string),
         results: regular_files(&into.join("results")),
     })
@@ -2508,6 +2546,7 @@ fn finished_from(st: &State, log: &Path) -> Finished {
         phase: Some(st.phase.clone()).filter(|p| !p.is_empty()),
         run_s: st.run_s,
         timeout_min: st.timeout_min,
+        platform: Some(st.platform.clone()).filter(|p| !p.is_empty()),
         ran_on: st.where_text(),
         parts,
         missing: vec![],
@@ -2949,6 +2988,7 @@ pub fn execute(
                         phase: None,
                         run_s: None,
                         timeout_min: Some(step_timeout_min(spec.limit)),
+                        platform: None,
                         ran_on,
                         parts,
                         missing,
@@ -2993,6 +3033,11 @@ pub fn execute(
                 st.ran_ms = Some((a.build_s + a.run_s) * 1000);
                 st.phase = a.phase.clone().unwrap_or_default();
                 st.run_s = Some(a.run_s);
+                st.platform = match (&a.os, &a.arch) {
+                    (Some(o), Some(h)) => format!("{o}/{h}"),
+                    (Some(o), None) => o.clone(),
+                    _ => String::new(),
+                };
                 st.timeout_min = Some(step_timeout_min(spec.limit));
                 st.collected = true;
                 st.save(&rec);
@@ -6433,6 +6478,7 @@ pub fn spec_for(
         shards: 0,
         only: vec![],
         shard_lists: vec![],
+        first: vec![],
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
@@ -7274,6 +7320,7 @@ mod tests {
             shards: 0,
             only: vec![],
             shard_lists: vec![],
+            first: vec![],
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,
@@ -8153,6 +8200,36 @@ mod tests {
             };
             assert_eq!(f.code, 1);
             assert_eq!(f.phase.as_deref(), want, "said {said:?}");
+        }
+    }
+
+    #[test]
+    fn read_artifact_reads_os_and_arch_when_present_and_none_when_absent() {
+        for (meta, want) in [
+            (
+                "{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2,\"os\":\"Windows\",\"arch\":\"X64\"}",
+                (Some("Windows"), Some("X64")),
+            ),
+            ("{\"code\":0,\"signal\":0,\"build_s\":1,\"run_s\":2}", (None, None)),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let src = t.path().join("src");
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::write(src.join("output.log"), "ok\n").unwrap();
+            std::fs::write(src.join("result.json"), meta).unwrap();
+            let zip = t.path().join("a.zip");
+            let o = Command::new("zip")
+                .arg("-qr")
+                .arg(&zip)
+                .args(["output.log", "result.json"])
+                .current_dir(&src)
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            let into = t.path().join("into");
+            std::fs::create_dir_all(&into).unwrap();
+            let a = read_artifact(&zip, &into).unwrap();
+            assert_eq!((a.os.as_deref(), a.arch.as_deref()), want);
         }
     }
 
@@ -9768,6 +9845,26 @@ mod tests {
         let s2 = site(&r2, gh2, clock(), true);
         let out = run_or_fallback(&s2, &spec("x7"), logs.path(), &|| None, &Grant::test()).unwrap();
         assert!(out.is_none());
+    }
+
+    /// A `github_only` run (its command refuses a Mac without CI) that no runner picks up is
+    /// never run here: not at the timeout, not as a favor-remote spill. It ends as an
+    /// environmental failure instead.
+    #[test]
+    fn a_github_only_run_is_never_taken_back_here() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let mut s = site(&r, gh, clock(), true);
+        s.spill_after = Some(Duration::from_secs(30));
+        s.local_room = Some(Arc::new(|| None));
+        let s = s.never_here();
+        assert!(!s.fallback_local && s.local_room.is_none() && s.spill_after.is_none());
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(&s, &spec("x7g"), logs.path(), &|| None, &Grant::test());
+        assert!(!matches!(out, Ok(None)), "a github_only run came back here");
     }
 
     /// A room function that says no (with a reason) for its first `no_for` asks and room after,
