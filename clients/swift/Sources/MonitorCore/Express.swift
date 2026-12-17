@@ -13,6 +13,11 @@ public struct ExpressRow: Equatable, Sendable {
     /// What Land now will do for it, in words (from the card, the way #2819 says it).
     public var outcome: String
     public var canLand: Bool
+
+    public init(task: UInt64, key: String, title: String, batch: UInt64, outcome: String, canLand: Bool) {
+        self.task = task; self.key = key; self.title = title; self.batch = batch
+        self.outcome = outcome; self.canLand = canLand
+    }
 }
 
 /// The Express dialog (#2820): one question, two choices. Land now lists the running batch's tasks
