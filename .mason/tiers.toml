@@ -206,7 +206,7 @@ paths = [
 reason = "debts and the nightly backstop: C0 once tests are deferred to it"
 
 
-# C0: selection (not in PROTECTED today)
+# C0: selection (in PROTECTED since decision 2814)
 [[rule]]
 tier = "C0"
 paths = [
@@ -215,6 +215,7 @@ paths = [
   "crates/daemon/src/covtext.rs",
   "crates/daemon/src/scope.rs",
   "crates/daemon/src/exitcov.rs",
+  "crates/daemon/src/exitcov_job.rs",
   "crates/daemon/src/definition_selection.rs",
 ]
 reason = "decides what proves a change"
@@ -422,12 +423,11 @@ tier = "C1"
 paths = [
   "crates/daemon/src/update_plan.rs",
   "crates/daemon/src/stable_app.rs",
-  "crates/daemon/src/exitcov_job.rs",
   "crates/daemon/src/ci_watch.rs",
   "crates/core/src/ci_watch.rs",
   "crates/core/src/ci_stuck.rs",
 ]
-reason = "when to update; map job; base CI watch"
+reason = "when to update; base CI watch"
 
 [[rule]]
 tier = "C1"
