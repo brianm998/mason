@@ -110,15 +110,19 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
         let _ = writeln!(err, "WATCHDOG: the test is stuck; data dir {}", data.display());
         let _ = writeln!(err, "{:?}", std::fs::read_dir(&data).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
         let _ = writeln!(err, "{:?}", std::fs::read_dir(data.join("t")).map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>()));
-        let mut stack = vec![data.join("t").join("batches")];
+        let mut stack = vec![data.clone()];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
                 let path = e.path();
+                let skip = ["git", "w", "covmap", "locks"];
+                if skip.iter().any(|n| path.ends_with(n)) {
+                    continue;
+                }
                 match e.file_type() {
                     Ok(t) if t.is_dir() => stack.push(path),
                     Ok(t) if t.is_file() => {
                         let text = std::fs::read_to_string(&path).unwrap_or_default();
-                        let n = text.len().saturating_sub(1200);
+                        let n = text.len().saturating_sub(600);
                         let tail = text.get(n..).unwrap_or("");
                         let _ = writeln!(err, "== {}\n{tail}", path.display());
                     }
