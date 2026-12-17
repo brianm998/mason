@@ -804,6 +804,20 @@ impl SpeculativeWindow {
     pub fn on_red(&mut self) {
         self.size = (self.size / 2).max(1);
     }
+
+    /// The window after `outcomes` (oldest first, `true` went red) from a fresh start: what a
+    /// restarted daemon rebuilds from the stored batch history.
+    pub fn replay(max: usize, outcomes: &[bool]) -> Self {
+        let mut w = Self::new(max);
+        for red in outcomes {
+            if *red {
+                w.on_red();
+            } else {
+                w.on_merge();
+            }
+        }
+        w
+    }
 }
 
 /// How many recent batch outcomes [`batch_size`] is fed.
@@ -2061,6 +2075,13 @@ mod tests {
             with_fp(3, Footprint::new(["crates/a/x.rs"], ["unit"])),
         ];
         assert_eq!(batches(&w), vec![vec![1, 2, 3]]);
+    }
+
+    #[test]
+    fn a_replayed_window_matches_the_live_one() {
+        assert_eq!(SpeculativeWindow::replay(4, &[]).size(), 2);
+        assert_eq!(SpeculativeWindow::replay(4, &[false, false]).size(), 4);
+        assert_eq!(SpeculativeWindow::replay(4, &[true, true, true]).size(), 1);
     }
 
     #[test]

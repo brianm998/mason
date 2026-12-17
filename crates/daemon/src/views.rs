@@ -2419,6 +2419,9 @@ impl<'a> Ctx<'a> {
                     if c.speculate > 1 {
                         s.push_str(&format!(", up to {} stacked", c.speculate));
                     }
+                    if let Some(n) = crate::landing::speculation_note(self.d, *pid, &c) {
+                        s.push_str(&format!(", {n}"));
+                    }
                     if let Some(n) = crate::landing::batch_size_note(self.d, *pid, &c) {
                         s.push_str(&format!(", {n}"));
                     }
