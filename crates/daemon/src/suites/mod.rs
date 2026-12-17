@@ -83,6 +83,11 @@ struct Who {
     trust_base: bool,
     fresh: bool,
     candidate: bool,
+    /// The run reads the per-test evidence store (decision 2893): a landing batch's suites, a
+    /// debt payment and a ledger rerun leave out the tests already green on the same tree. A
+    /// whole test (`full.rs`), a forced whole run (`fresh`) and a task's step never set it here;
+    /// the test step has its own lookup.
+    credit: bool,
     /// For a landing batch's run (`task` is `None`): the tasks it verifies, whose skips and
     /// forces stop it.
     members: Members,
@@ -746,7 +751,44 @@ fn run_suite_observed(
     cwd: &Path,
     tree: &Tree,
     on_wait: &mut dyn FnMut(Option<String>),
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> SuiteRun {
+    let mut credited_note: Option<String> = None;
+    let mut res = run_suite_credited(
+        who,
+        c_repo,
+        repo_lock,
+        def,
+        suite,
+        cwd,
+        tree,
+        on_wait,
+        report,
+        &mut credited_note,
+    );
+    if let Some(note) = credited_note {
+        match &mut res {
+            SuiteRun::Done { notes, .. } => notes.insert(0, note),
+            SuiteRun::Product { feedback, .. } => *feedback = format!("{note}\n{feedback}"),
+            _ => {}
+        }
+    }
+    res
+}
+
+/// [`run_suite_observed`], and the note of the credit it used, if any (decision 2893).
+#[allow(clippy::too_many_arguments)]
+fn run_suite_credited(
+    who: &Who,
+    c_repo: &Path,
+    repo_lock: &crate::daemon::RepoLock,
+    def: &Definition,
+    suite: &Suite,
+    cwd: &Path,
+    tree: &Tree,
+    on_wait: &mut dyn FnMut(Option<String>),
     mut report: Option<&mut crate::batch_red_tests::Report>,
+    credited_note: &mut Option<String>,
 ) -> SuiteRun {
     let d = &who.d;
     // The test step writes the project's `test` command into its suites before it calls here;
@@ -824,6 +866,40 @@ fn run_suite_observed(
             .then(|| crate::knownred::skip_command(t, &quarantined))
             .flatten()
     });
+    // Tests already green on this very tree are left out of a landing, debt or ledger run, and a
+    // suite whose every test is credited is not run at all (decision 2893).
+    let credit = (skipped_cmd.is_none())
+        .then(|| {
+            let mut known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
+            // A ledger rerun runs under `<suite>~ledger`: the ledger's own tests are the
+            // known-red names of the suite itself, and no credit ever stands for them.
+            if let Some(base) = suite.name.strip_suffix("~ledger") {
+                known_names.extend(
+                    crate::knownred::known_for(&d.store, base)
+                        .into_iter()
+                        .map(|k| k.test),
+                );
+            }
+            credit_plan(who, def, suite, &tree.tree, &known_names)
+        })
+        .flatten();
+    if let Some(plan) = &credit {
+        *credited_note = Some(plan.note(&suite.name));
+        if plan.whole_run.is_some() {
+            return SuiteRun::Done {
+                outcome: SuiteOutcome::Reused,
+                results: None,
+                notes: vec![],
+            };
+        }
+    }
+    let run_env: Vec<(String, String)> = {
+        let mut e = who.env.clone();
+        if let Some(v) = credit.as_ref().and_then(|p| p.skip_env()) {
+            e.push((crate::remote::SKIP_TESTS_ENV.into(), v));
+        }
+        e
+    };
     let limit = suite.timeout.unwrap_or(Duration::from_secs(1800));
     let mut attempt = 0u32;
     let mut recovered: Option<Recovered> = None;
@@ -972,7 +1048,7 @@ fn run_suite_observed(
             who.run(),
             Some(suite),
             who.thresholds(),
-            who.env.clone(),
+            run_env.clone(),
             resume.as_deref(),
             who.place(suite),
             &who.cover,
