@@ -18,7 +18,7 @@ import kotlin.test.assertTrue
 /** Task #2750: the phone Home's order, Needs you line, Landing preview and Hosts cards. */
 class PhoneHomeTest {
     private val src = File("src/main/kotlin/mason/android/ui/PhoneScreens.kt").readText()
-    private val home = src.substringAfter("private fun HomePage").substringBefore("/** The session limit")
+    private val home = src.substringAfter("private fun HomePage").substringBefore("private fun SessionTotalLine")
 
     @Test fun needsYouLineCountsQuestions() {
         assertNull(phoneNeedsYouLine(HomeView()))
