@@ -99,6 +99,30 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
         agent("echo repaired > repair"),
     ];
     let w = fixture(turns, &marker);
+    let data = w.s.data_dir.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(420));
+        eprintln!("WATCHDOG: the test is stuck; data dir {}", data.display());
+        let mut stack = vec![data.join("t").join("batches")];
+        while let Some(p) = stack.pop() {
+            for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                let path = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => stack.push(path),
+                    Ok(t) if t.is_file() => {
+                        let text = std::fs::read_to_string(&path).unwrap_or_default();
+                        let n = text.len().saturating_sub(1200);
+                        let tail = text.get(n..).unwrap_or("");
+                        eprintln!("== {}\n{tail}", path.display());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = std::fs::read_to_string(data.join("landing-fix-runs.jsonl"))
+            .map(|t| eprintln!("fix runs: {t}"));
+        std::process::exit(1);
+    });
     let a = w.task("left half", &[("left", "1")]);
     let b = w.task("right half", &[("right", "2")]);
     let count = || {
