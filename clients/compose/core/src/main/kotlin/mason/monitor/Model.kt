@@ -284,6 +284,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm). */
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
+    /** The Express dialog (#2820); null when closed. */
+    var expressAsk by mutableStateOf<ExpressDialog?>(null)
     /** The Close window the owner pressed and has not yet confirmed. */
     var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
     /** The Testing pause dialog (#2816); null when closed. Its options come from `TESTING_PAUSE_OPTIONS`. */
@@ -679,20 +681,56 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The view's card size: [fallback] (S) when none was kept; [legacyScaleKey] names an older scale preference that stands in until the new key is written. */
     fun taskCardSize(view: String, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): TaskCardSize =
-        cardSizes[view] ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
+        (if (cardAuto[view] == true) null else cardSizes[view]) ?: TaskCardSize.named(prefs.string("taskCard.size.$view"))
             ?: legacyScaleKey?.let { k -> prefs.double(k)?.let(TaskCardSize::fromLegacyScale) }
             ?: fallback
 
+    /** Task #2990: the views switched to Auto or to a fixed size this run (the preference follows). */
+    private var cardAuto by mutableStateOf(mapOf<String, Boolean>())
+    /** The size each Auto list shows now, kept by its grid so '-' and '+' start from it (not a preference). */
+    private val autoShown = HashMap<String, TaskCardSize>()
+
+    /** Whether the view's card size is Auto (stored as "auto"); a kept fixed size or an older scale means fixed; else [autoDefault]. */
+    fun taskCardIsAuto(view: String, legacyScaleKey: String? = null, autoDefault: Boolean = false): Boolean {
+        cardAuto[view]?.let { return it }
+        val n = prefs.string("taskCard.size.$view")
+        if (n == TaskCardGrid.AUTO_NAME) return true
+        if (TaskCardSize.named(n) != null) return false
+        if (legacyScaleKey != null && prefs.double(legacyScaleKey) != null) return false
+        return autoDefault
+    }
+
+    /** The size a list shows: the fixed size, or for Auto the one its grid last chose ([fallback] before it chose). */
+    fun taskCardShownSize(view: String, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false): TaskCardSize =
+        if (taskCardIsAuto(view, legacyScaleKey, autoDefault)) autoShown[view] ?: fallback else taskCardSize(view, legacyScaleKey, fallback)
+
+    /** The grid tells the model which size Auto shows now. */
+    fun reportTaskCardAutoSize(view: String, size: TaskCardSize) { autoShown[view] = size }
+
+    /** Sets the view to a fixed [size]. */
+    fun setTaskCardFixed(view: String, size: TaskCardSize) {
+        cardSizes = cardSizes + (view to size)
+        cardAuto = cardAuto + (view to false)
+        prefs.setString("taskCard.size.$view", size.name)
+    }
+
+    /** Returns the view to Auto. */
+    fun setTaskCardAuto(view: String) {
+        cardAuto = cardAuto + (view to true)
+        prefs.setString("taskCard.size.$view", TaskCardGrid.AUTO_NAME)
+    }
+
     /** Whether "+" ([up]) or "-" has a next size in this view. */
-    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S): Boolean {
-        val s = taskCardSize(view, legacyScaleKey, fallback)
+    fun canStepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false): Boolean {
+        val s = taskCardShownSize(view, legacyScaleKey, fallback, autoDefault)
         return s.stepped(if (up) 1 else -1) != s
     }
 
-    /** Steps the view's card size up or down one size; nothing happens at an end. */
-    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S) {
-        val n = taskCardSize(view, legacyScaleKey, fallback).stepped(if (up) 1 else -1)
+    /** Steps the view's card size up or down one size (from the size Auto shows, which makes it fixed); nothing happens at an end. */
+    fun stepTaskCardSize(view: String, up: Boolean, legacyScaleKey: String? = null, fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false) {
+        val n = taskCardShownSize(view, legacyScaleKey, fallback, autoDefault).stepped(if (up) 1 else -1)
         cardSizes = cardSizes + (view to n)
+        cardAuto = cardAuto + (view to false)
         prefs.setString("taskCard.size.$view", n.name)
     }
 
@@ -958,6 +996,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun cancel(task: Long) = send(Command(cancel = TaskRef(task = task)))
     fun retry(task: Long, from: String = "", seen: Long = 0, restart: Boolean = false) =
         send(Command(retry = Retry(task = task, from = from, seen = seen, restart = restart)))
+    /** "Send back" on a reviewer's objection: the task goes round again with the concerns as feedback (#2941). */
+    fun sendBack(task: Long, a: Approval) =
+        send(Command(retry = Retry(task = task, message = a.review?.let { sendBackMessage(it) } ?: "")))
     fun approve(task: Long, priority: String = "") = send(Command(approve = ApproveTask(task = task, priority = priority)))
     /** Put a proposed task aside; it comes back only by hand. */
     fun deferTask(task: Long) = send(Command(defer = TaskRef(task = task)))
@@ -1013,9 +1054,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun diagnose(task: Long) = send(Command(diagnose = TaskRef(task = task)))
     fun addTask(project: String, title: String, body: String) =
         send(Command(add_task = AddTask(project = project, title = title, body = body)))
-    fun setSessionLimit(units: Int) {
-        val name = usage?.providers?.firstOrNull()?.name ?: "claude"
-        send(Command(set_limit = SetLimit(resource = "llm:$name", units = units)))
+    /** Sets one provider's own session limit (`llm:<name>`). */
+    fun setProviderSessionLimit(name: String, units: Int) =
+        send(Command(set_limit = SetLimit(resource = "llm:$name", units = maxOf(0, units))))
+    /** A provider card's minus (`by` -1) and plus (1): that provider's own limit moves by [by] and never goes below 0. */
+    fun stepProviderSessionLimit(name: String, by: Int) {
+        val limit = usage?.providers?.firstOrNull { it.name == name }?.sessions_limit?.toInt() ?: 0
+        setProviderSessionLimit(name, maxOf(0, limit + by))
     }
     /** How many compiles may run at once (the daemon refuses 0). */
     fun setCompileLimit(units: Int) =

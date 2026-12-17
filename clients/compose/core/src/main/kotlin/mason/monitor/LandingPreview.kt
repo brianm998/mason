@@ -22,6 +22,8 @@ class LandingPreview(cards: List<ProjectLanding>) {
         }
         /** The running batches' ids, in the order of [batchSummaries] (a click opens the batch page). */
         val batchIds: List<Long> = batches.map { it.first.id }
+        /** The running batches that carry steps: Home draws a strip for each (#2661). */
+        val batchesWithSteps = batches.map { it.first }.filter { it.steps.isNotEmpty() }
         val batchSummaries = batches.map { (batch, ids) ->
             val phase = batch.phase_words.ifEmpty { batch.state_text.ifEmpty { batch.phase } }
             val count = "${ids.size} task${if (ids.size == 1) "" else "s"}"

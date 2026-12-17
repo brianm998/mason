@@ -42,11 +42,11 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         val color = batchSeverityColor(b.severity, theme)
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
             Text("${b.project}: ${mason.monitor.LandingCards.batchSizeText(b)} · ${b.state_text.ifEmpty { b.phase }}", style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.testTag("batch:state"))
-            LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
         }
         if (b.severity_reason.isNotEmpty() && b.severity != "ok") Text("${b.severity}: ${b.severity_reason}", style = theme.body(color = color))
         Text(LandingPages.phaseText(b), style = theme.body(), modifier = Modifier.testTag("batch:phase"))
-        if (b.last_progress_ms > 0) Text("Nothing reported for ${Format.duration(b.last_progress_ms)}", style = theme.small(color = theme.muted), modifier = Modifier.testTag("batch:progress"))
+        if (b.running) LandingStepStrip(b, model.daemonNow())
+        LandingSteps.nothingReported(b)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batch:progress")) }
         LandingPages.etaText(b)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:eta")) }
         LandingPages.waitText(d)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("batch:waiting")) }
         if (d.note.isNotEmpty()) Text(d.note, style = theme.body(color = theme.muted))

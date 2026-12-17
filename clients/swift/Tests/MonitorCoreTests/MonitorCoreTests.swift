@@ -1194,6 +1194,41 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual(p.priority, "normal")
     }
 
+    func reviewObjection() -> Mason_V1_Approval {
+        var a = approval(hold: true)
+        a.kind = "review-objection"
+        a.review = .with {
+            $0.verdict = "object"
+            $0.model = "strong-model"
+            $0.summary = "It lowers the weakening scan's threshold."
+            $0.concerns = ["The threshold drops from 3 to 1", "No test covers it"]
+            $0.recommendation = "Send it back and keep the threshold."
+        }
+        return a
+    }
+
+    func testAReviewObjectionCardShowsTheSummaryConcernsAndRecommendationAndOffersSendBack() {
+        let it = reviewObjection().item(task: 3)
+        XCTAssertEqual(Array(it.texts[1...4]), ["It lowers the weakening scan's threshold.", "The threshold drops from 3 to 1", "No test covers it", "Send it back and keep the threshold."])
+        XCTAssertEqual(it.actions, ["approve", "reject", "send_back"])
+        XCTAssertEqual(reviewObjection().item(task: 3, owner: false).actions, [])
+        XCTAssertEqual(approval(hold: true).item(task: 3).actions, ["approve", "reject"])
+    }
+
+    func testSendBackSendsARetryCarryingTheReviewersConcerns() {
+        let (m, sent) = ownerModel()
+        m.sendBack(3, reviewObjection())
+        guard case .retry(let r)? = sent()[0].body else { return XCTFail() }
+        XCTAssertEqual(r.task, 3)
+        XCTAssertTrue(r.message.contains("The threshold drops from 3 to 1"))
+        XCTAssertTrue(r.message.contains("It recommends: Send it back and keep the threshold."))
+    }
+
+    func testAnApprovedReviewIsAQuietLine() {
+        let v = Mason_V1_ReviewView.with { $0.verdict = "approve"; $0.model = "strong-model"; $0.summary = "Adds a field." }
+        XCTAssertEqual(v.quietLine, "protected change approved by reviewer (strong-model): Adds a field.")
+    }
+
     func testRejectSendsTheReason() {
         let (m, sent) = ownerModel()
         m.reject(3, reason: "too broad")

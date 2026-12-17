@@ -285,7 +285,9 @@ async fn self_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     })
                 })
                 .collect();
-            json!({"projects": projects, "holds": holds, "standing_approvals": standing})
+            let week_ms = 7 * 24 * 3600 * 1000;
+            let reviews = crate::trustreview::self_json(&d2, now.saturating_sub(week_ms));
+            json!({"projects": projects, "holds": holds, "standing_approvals": standing, "reviews": reviews})
         })
         .await
         .map_err(pool_err)?;

@@ -1043,7 +1043,7 @@ fn agent_review(
                 Some(c.task),
                 &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
                 &format!("{}: {}", r.verdict.name(), r.summary),
-                "",
+                &crate::trustreview::record_json(&r, hash),
             );
             if r.verdict == crate::trustreview::Verdict::Approve && own.is_empty() {
                 let mut reasons = format!(
@@ -1070,6 +1070,14 @@ fn agent_review(
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }
         Err(e) => {
+            crate::attention::intervene(
+                d,
+                "trust_review",
+                Some(c.task),
+                crate::submit::REVIEWER_PREFIX,
+                &format!("failed: {e}"),
+                &crate::trustreview::failed_json(&e, hash),
+            );
             let note = crate::trustreview::failed_note(&e);
             wait_for_owner(c, head, &format!("{why}; {note}"), hash, coverable)
         }

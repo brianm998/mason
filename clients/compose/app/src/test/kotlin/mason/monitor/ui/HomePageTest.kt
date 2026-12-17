@@ -117,6 +117,8 @@ class HomePageTest {
 
     @Test fun homeStageSizeButtonsStepThatStageOnly() = runComposeUiTest {
         val model = model(developingRows = 1)
+        // Auto is the default (task #2990) and would show one card at XXL; this case steps fixed sizes from S.
+        model.setTaskCardFixed(TaskCardGrid.homeView("developing"), TaskCardSize.S)
         setContent { CompositionLocalProvider(LocalTheme provides theme) { MainPane(model) } }
         val before = onNodeWithTag("home:stage-card:developing:100").fetchSemanticsNode().size.width
         onNodeWithTag("home:cards:developing:bigger").performClick()

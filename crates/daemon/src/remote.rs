@@ -278,6 +278,10 @@ pub fn environmental(e: &str) -> Option<&str> {
 /// names) from the step to the point where its `RunSpec` is built; it is not sent as such.
 pub const FIRST_TESTS_ENV: &str = "MASON_FIRST_TESTS";
 
+/// The tests already green on this tree for a host kind (#2871): the kind on the first line, one
+/// name per line after it. It goes to `.mason/run.json` as `skip`, not to the runner's environment.
+pub const SKIP_TESTS_ENV: &str = "MASON_SKIP_TESTS";
+
 /// What a run needs. Everything here comes from MASON's pinned definition and its own state,
 /// never from the task's tree.
 #[derive(Clone, Debug)]
@@ -306,6 +310,9 @@ pub struct RunSpec {
     /// The task's own reds, which each shard runs before its other tests (`.mason/run.json`
     /// `first`, read by scripts/test-shard.py). Empty: no test goes first.
     pub first: Vec<String>,
+    /// Tests the daemon already knows are green on this tree (`.mason/run.json` `skip`, read by
+    /// scripts/test-shard.py): they are left out of every shard. Empty: none.
+    pub skip: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -1619,12 +1626,12 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
 // ---- the snapshot -----------------------------------------------------------------------------
 
 /// The toolchains a run of `suite` needs (`rust`, `java`, `swift`); the workflow sets up only
-/// these. MASON's own suites: `swift*` needs Xcode and `compose*` needs Java and Gradle; every
-/// other suite, and a check with no suite, is Rust.
+/// these. MASON's own suites: `swift*` and `ios*` need Xcode, `compose*` and `android*` need Java
+/// and Gradle; every other suite, and a check with no suite, is Rust.
 pub fn toolchains(suite: &str) -> Vec<&'static str> {
-    if suite.starts_with("swift") {
+    if suite.starts_with("swift") || suite.starts_with("ios") {
         vec!["swift"]
-    } else if suite.starts_with("compose") {
+    } else if suite.starts_with("compose") || suite.starts_with("android") {
         vec!["java"]
     } else {
         vec!["rust"]
@@ -1648,6 +1655,37 @@ pub fn xcode_requested(cmd: &str) -> Option<String> {
 /// the base doubled each time, up to 64 times the base.
 pub fn env_backoff(base: Duration, n: u32) -> Duration {
     base * (1u32 << n.min(6))
+}
+
+/// The `MASON_SKIP_TESTS` value: the host kind on the first line, then one name per line.
+pub fn skip_env_value(kind: &str, names: &[String]) -> String {
+    let mut v = kind.to_string();
+    for n in names {
+        v.push('\n');
+        v.push_str(n);
+    }
+    v
+}
+
+/// Move the skip list out of a spec's env into `spec.skip`, when it was made for `kind`.
+pub fn take_skip(spec: &mut RunSpec, kind: &str) {
+    let Some(at) = spec
+        .env
+        .iter()
+        .position(|(k, _)| k == SKIP_TESTS_ENV)
+    else {
+        return;
+    };
+    let (_, v) = spec.env.remove(at);
+    let mut lines = v.lines();
+    if lines.next() == Some(kind) && spec.shard_command.is_some() {
+        let skip: Vec<String> = lines.map(str::to_string).collect();
+        let union: std::collections::BTreeSet<&String> = spec.shard_lists.iter().flatten().collect();
+        spec.skip = skip
+            .into_iter()
+            .filter(|n| union.is_empty() || union.contains(n))
+            .collect();
+    }
 }
 
 /// `.mason/run.json`: what the runner is told, from the pinned definition.
@@ -1699,6 +1737,7 @@ pub fn run_json(spec: &RunSpec) -> String {
         "matrix": spec.active(),
         "shard_lists": spec.shard_lists,
         "first": spec.first,
+        "skip": spec.skip,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -7004,6 +7043,7 @@ pub fn spec_for(
         only: vec![],
         shard_lists: vec![],
         first: vec![],
+        skip: vec![],
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
@@ -7495,6 +7535,12 @@ pub(crate) fn run_retrying_check(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn client_unit_suites_get_their_toolchains() {
+        assert_eq!(super::toolchains("android-unit"), vec!["java"]);
+        assert_eq!(super::toolchains("ios-unit"), vec!["swift"]);
+    }
+
+    #[test]
     fn a_base_ref_is_looked_up_once_until_its_window_passes() {
         let memo: BaseRefMemo = Default::default();
         let key = || (PathBuf::from("/r"), "origin/main".to_string());
@@ -7846,6 +7892,7 @@ mod tests {
             only: vec![],
             shard_lists: vec![],
             first: vec![],
+            skip: vec![],
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,

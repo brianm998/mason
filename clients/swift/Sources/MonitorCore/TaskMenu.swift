@@ -36,7 +36,13 @@ extension MonitorModel {
     public func perform(_ item: TaskMenuItem, task id: UInt64) {
         switch item {
         case .open: go(.task(id))
-        case .landNow: askLandNow(.task(id))
+        case .landNow:
+            // The task's own Land now opens the Express list with only that task checked (#2820).
+            if let c = landing?.cards.first(where: { $0.items.contains { $0.task == id } }), canExpress(c) {
+                askExpress(project: c.project, only: id)
+            } else {
+                askLandNow(.task(id))
+            }
         case .cancel: cancel(id)
         case .copyId: CommandPasteboard.copy(String(id))
         case .copyLink: CommandPasteboard.copy(TaskMenu.link(id: id))

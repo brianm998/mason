@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.AnswerRequest
+import mason.monitor.askLandNowFromTask
 import mason.monitor.CellFill
 import mason.monitor.FailedPage
 import mason.monitor.Format
@@ -90,6 +91,8 @@ import mason.monitor.OtherKey
 import mason.monitor.otherAnswer
 import mason.monitor.otherBoxKey
 import mason.v1.Approval
+import mason.v1.ReviewView
+import mason.monitor.quietLine
 import mason.v1.ProposalInfo
 import mason.v1.DecisionCard
 import mason.v1.ProgressCell
@@ -709,6 +712,13 @@ fun StandingNotice(model: MonitorModel, now: Long) {
     }
 }
 
+/** The quiet line for a protected change the reviewer approved: shown, never asked about (#2941). */
+@Composable
+fun ReviewLine(task: Long, review: ReviewView) {
+    val theme = LocalTheme.current
+    Text(review.quietLine(), style = theme.small(color = theme.muted), modifier = Modifier.testTag("review:$task"))
+}
+
 /** What a task waiting for the owner's approval waits on, in full, with Approve and Reject. */
 @Composable
 fun ApprovalView(model: MonitorModel, task: Long, approval: Approval, project: String = "") {
@@ -727,13 +737,23 @@ fun ApprovalView(model: MonitorModel, task: Long, approval: Approval, project: S
             .testTag("approval:$task"),
     ) {
         LinkedText(model, approval.waiting_for, theme.title())
-        approval.lines.forEach { LinkedText(model, "• $it", theme.body()) }
-        if (approval.diff_hash.isNotEmpty()) Text("Diff ${approval.diff_hash}", style = theme.mono(color = theme.muted))
-        if (approval.branch.isNotEmpty()) Text("Branch ${approval.branch}", style = theme.mono(color = theme.muted))
-        if (approval.diff_command.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                Text(approval.diff_command, style = theme.mono(color = theme.muted))
-                CopyButton("copy", approval.diff_command)
+        val review = approval.review
+        var showDetails by remember { mutableStateOf(review == null) }
+        if (review != null) {
+            LinkedText(model, review.summary, theme.body(), modifier = Modifier.testTag("approval:$task:summary"))
+            review.concerns.forEach { LinkedText(model, "• $it", theme.body()) }
+            if (review.recommendation.isNotEmpty()) LinkedText(model, "Recommends: ${review.recommendation}", theme.body(FontWeight.SemiBold))
+            Pill(if (showDetails) "Hide details" else "Details", modifier = Modifier.testTag("approval:$task:details")) { showDetails = !showDetails }
+        }
+        if (showDetails) {
+            approval.lines.forEach { LinkedText(model, "• $it", theme.body()) }
+            if (approval.diff_hash.isNotEmpty()) Text("Diff ${approval.diff_hash}", style = theme.mono(color = theme.muted))
+            if (approval.branch.isNotEmpty()) Text("Branch ${approval.branch}", style = theme.mono(color = theme.muted))
+            if (approval.diff_command.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
+                    Text(approval.diff_command, style = theme.mono(color = theme.muted))
+                    CopyButton("copy", approval.diff_command)
+                }
             }
         }
         if (model.canAct) {
@@ -745,6 +765,7 @@ fun ApprovalView(model: MonitorModel, task: Long, approval: Approval, project: S
                     }
                     PendingPill(model, task, "defer", "Defer", modifier = Modifier.testTag("approval:$task:defer")) { model.deferTask(task) }
                 }
+                if (approval.review != null) PendingPill(model, task, "retry", "Send back", modifier = Modifier.testTag("approval:$task:send-back")) { model.sendBack(task, approval) }
                 PendingPill(model, task, "reject", "Reject", modifier = Modifier.testTag("approval:$task:reject")) { rejecting = !rejecting }
             }
             if (approval.kind == "hold" && project.isNotEmpty()) {
@@ -868,7 +889,7 @@ private fun run(model: MonitorModel, row: TaskRow, a: String) {
         "defer" -> model.deferTask(row.id)
         "undefer" -> model.undefer(row.id)
         "explore_anyway" -> model.exploreAnyway(row.id)
-        "land_now" -> model.landNow(row.id)
+        "land_now" -> model.askLandNowFromTask(row.id)
         "force" -> model.force(row.id)
         "skip_test" -> model.skipTest(row.id, row.step)
         "skip_all_tests" -> model.makeTestImmune(row.id)
