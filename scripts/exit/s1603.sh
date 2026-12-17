@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1603 exit test (#1600): a submission that weakens a check is refused; an owner waiver for
 # that exact diff hash accepts it with the findings in the note; one more commit is refused
 # again; a non-owner cannot waive.

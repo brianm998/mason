@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1582 exit test (decision 1572): a test step that selects both cargo-workspace and exit-scripts
 # starts the exit-scripts run beside the cargo run, and settles its cargo-only scripts from the
 # cargo run's results. Runs the unit tests that start both before either ends, and the runner test

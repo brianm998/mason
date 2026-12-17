@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2175 exit test: the exit-scripts-beside-cargo test passes; when it hangs, its message now
 # carries the broker's holders and waiters.
 set -euo pipefail

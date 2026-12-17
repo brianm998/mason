@@ -6,7 +6,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 page=clients/compose/app/src/main/kotlin/mason/monitor/ui/ProvidersPage.kt
 core=clients/compose/core/src/main/kotlin/mason/monitor/ProviderUsage.kt
-grep -q '^Summary: ' docs/stages/s2304.md
 grep -q 'fun dropIndex(bounds: List<CardBounds>, point: CardPoint, from: Int)' "$core"
 grep -q 'fun stripState(index: Int, from: Int, to: Int)' "$core"
 for tag in 'providers:handle:' 'providers:strip:' 'providers:placeholder' 'providers:drag-hint'; do

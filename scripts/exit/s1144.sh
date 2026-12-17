@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1144.md
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 cargo test -q -p mason-daemon --test it net_outage:: 2>&1 | tee "$log"

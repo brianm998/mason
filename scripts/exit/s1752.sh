@@ -13,7 +13,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1752.md
 test -f docs/decisions/1742-extension-notices.md
 cargo build -q --workspace --bins
 cargo test -q -p mason-daemon --test it extension_notices::

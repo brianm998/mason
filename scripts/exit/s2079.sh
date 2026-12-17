@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2079 exit test: the exit-scripts-beside-cargo test passes, and on a failure its message
 # carries the task's step runs and logs.
 set -euo pipefail

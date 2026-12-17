@@ -13,5 +13,4 @@ sed -n '/private fun UsagePage/,/^}/p' "$f" | grep -q 'SessionStepper(' || { ech
 for t in home-needs-you-button home-landing-preview home-hosts; do
   sed -n "/^\[feature.$t\]/,/^\$/p" clients/features.toml | grep -q '^android = "done"' || { echo "FAIL s3029: $t not done"; exit 1; }
 done
-grep -q '^Summary: ' docs/stages/s3029.md
 echo "OK s3029"

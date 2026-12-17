@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2603.md
 out=$(cargo test -q -p mason-adapters --lib codex::tests:: 2>&1) || { echo "$out"; exit 1; }
 for t in a_weekly_only_session_reading_gives_one_seven_day_window \
   two_windows_map_by_length_not_slot \

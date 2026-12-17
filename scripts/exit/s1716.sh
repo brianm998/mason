@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1716 exit test: a waiting runner request reserves its units only for pool_reserve_max_s, and the
 # daemon's broker lets a small step pass a stuck big one after that.
 set -euo pipefail

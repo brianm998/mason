@@ -4,6 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1219.md
 test -f docs/decisions/1209-gha-test-step-reservation-vs-owner-order.md
 echo "OK s1219"

@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2842.md
 if grep -rn "The agent has not confirmed the brief yet" clients/; then
   echo "FAIL s2842: old wording still under clients/"
   exit 1

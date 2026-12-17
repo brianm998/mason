@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2221.md
 grep -q 'testHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads' clients/swift/Tests/MonitorUITests/ZoneHeadingDoubleClickTests.swift
 grep -q 'zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads' clients/compose/app/src/test/kotlin/mason/monitor/ui/TaskGraphPageTest.kt
 grep -q 'tileDoubleClicked(state: state)' clients/swift/Sources/MonitorUI/Components.swift

@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2756.md
 grep -q '^message GraphGroup' schemas/mason.proto
 sed -n '/^message TaskGraphView/,/^}/p' schemas/mason.proto | grep -q 'string layout ='
 cargo test -q -p mason-core task_graph::

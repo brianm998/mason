@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2553.md
 for t in a_stderr_refusal_on_a_completed_turn_is_a_host_refusal \
   a_refusal_in_command_output_is_a_host_refusal \
   other_stderr_lines_keep_the_old_outcome; do

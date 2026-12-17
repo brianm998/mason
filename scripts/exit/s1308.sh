@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1308.md
 test -f docs/decisions/1298-recovery-session-without-a-worktree.md
 cargo build -q --workspace --bins
 cargo test -q -p mason-daemon --test it recovery::

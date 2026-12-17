@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2614 exit test: world snapshots. Narrowed refresh equals the full walk; a start with a
 # snapshot replays only the tail; a snapshot with another reducer hash is ignored; a real
 # daemon restarted after the log passed the snapshot interval replays only the tail.

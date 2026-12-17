@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # #1972 exit test: a flexible grant too short for a split suite is not pushed.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

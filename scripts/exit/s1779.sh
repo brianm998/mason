@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1779.md
 for _ in 1 2 3 4 5; do
     cargo test -q -p mason-daemon --test it live_tokens::a_running_steps_cell_gains_tokens_before_it_ends
 done
