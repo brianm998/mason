@@ -11,7 +11,7 @@ use mason_core::ProjectId;
 use mason_landing::config::LandingConfig;
 use mason_landing::git;
 use mason_landing::predict::{self, Cache, AGAINST_BASE};
-use mason_landing::semantic::{self, OverlapFinding};
+use mason_landing::semantic::{self, Finding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -30,9 +30,11 @@ pub struct Predict {
     base: BTreeMap<u64, Vec<String>>,
     /// Semantic overlaps between waiting tasks (#2926): a struct's fields against a literal, a
     /// function's parameters against a call, a proto field number taken twice.
-    sem_pairs: Vec<(u64, u64, Vec<OverlapFinding>)>,
+    sem_pairs: Vec<(u64, u64, Vec<Finding>)>,
     /// What a task's change breaks in the base tip (struct literals), by task.
-    sem_base: BTreeMap<u64, Vec<OverlapFinding>>,
+    sem_base: BTreeMap<u64, Vec<Finding>>,
+    /// A resolve-ahead pass is running (#3052).
+    pub(crate) ahead_running: bool,
 }
 
 impl Predict {
@@ -60,12 +62,12 @@ impl Predict {
     pub fn semantic_base(&self, task: u64) -> Vec<String> {
         self.sem_base
             .get(&task)
-            .map(|v| v.iter().filter(|f| f.blocks()).map(OverlapFinding::message).collect())
+            .map(|v| v.iter().map(Finding::message).collect())
             .unwrap_or_default()
     }
 
     /// The semantic overlaps between waiting tasks, for the views.
-    pub fn semantic_pairs(&self) -> &[(u64, u64, Vec<OverlapFinding>)] {
+    pub fn semantic_pairs(&self) -> &[(u64, u64, Vec<Finding>)] {
         &self.sem_pairs
     }
 
@@ -143,7 +145,7 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
         .spawn(move || {
             let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
             let (sem_pairs, sem_base) = semantic_pass(&repo, &tip, &waiting);
-            crate::landing::with_predict(&worker, pid, |st| {
+            let todo = crate::landing::with_predict(&worker, pid, |st| {
                 st.running = false;
                 if st.tip == tip {
                     st.rebuild(&cache, &cfg);
@@ -153,8 +155,16 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
                     }
                     let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
                     st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
+                    // Tasks predicted to conflict with the base are resolved while they wait.
+                    return waiting
+                        .iter()
+                        .filter(|(t, _)| st.base.contains_key(t))
+                        .cloned()
+                        .collect();
                 }
+                vec![]
             });
+            crate::difficult::start(&worker, pid, &cfg, &tip, todo);
         });
     if spawned.is_err() {
         crate::landing::with_predict(d, pid, |st| st.running = false);
@@ -226,7 +236,7 @@ fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: 
     cache.carry(old, new, &touched, &|h| own[h].clone());
 }
 
-type SemanticResult = (Vec<(u64, u64, Vec<OverlapFinding>)>, BTreeMap<u64, Vec<OverlapFinding>>);
+type SemanticResult = (Vec<(u64, u64, Vec<Finding>)>, BTreeMap<u64, Vec<Finding>>);
 
 /// Semantic overlaps (#2926): the symbols each waiting head changes against the base tip, the
 /// overlaps of each pair, and what each head breaks in a trial merge with the tip.

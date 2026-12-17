@@ -2,7 +2,9 @@
 
 //! Semantic overlaps (#2926) from fixture diffs: no git, no daemon.
 
-use mason_landing::semantic::{against_sites, between, scan_literals, Kind, Symbols};
+use mason_landing::semantic::{
+    against_sites, against_sites_warned, between, scan_literals, Kind, Symbols,
+};
 use std::collections::BTreeSet;
 
 /// A diff of one file with the whole of it as one hunk: `old` and `new` are full texts, lines
@@ -52,13 +54,13 @@ fn a_field_added_to_a_struct_breaks_an_exhaustive_destructure_in_the_base() {
         sym.structs["Task"].added,
         ["approved_text".to_string()].into()
     );
-    let base = "use mason_core::task::Task;\nfn f(t: Task) {\n    let Task { id, title } = t;\n}\n";
+    let base = "fn f(t: Task) {\n    let Task { id, title } = t;\n}\n";
     let found = against_sites(&sym, &sites("crates/store/src/snapshot.rs", base, "Task"));
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].kind, Kind::Literal);
     let m = found[0].message();
     assert!(m.contains("adds `approved_text` to `Task`"), "{m}");
-    assert!(m.contains("crates/store/src/snapshot.rs:3"), "{m}");
+    assert!(m.contains("crates/store/src/snapshot.rs:2"), "{m}");
 }
 
 #[test]
@@ -130,13 +132,13 @@ fn a_literal_a_task_adds_collides_with_a_field_another_task_adds() {
     let b = Symbols::from_diff(&diff(
         "crates/daemon/src/diagcause.rs",
         "fn f() {\n}\n",
-        "use mason_core::task::Task;\nfn f() {\n    let t = Task {\n        id: 1,\n        title: s,\n    };\n}\n",
+        "fn f() {\n    let t = Task {\n        id: 1,\n        title: s,\n    };\n}\n",
     ));
     let found = between(&a, &b);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0]
         .message()
-        .contains("crates/daemon/src/diagcause.rs:3"));
+        .contains("crates/daemon/src/diagcause.rs:2"));
     assert_eq!(between(&b, &a), found);
 }
 
@@ -222,47 +224,77 @@ fn a_function_a_task_adds_is_not_a_parameter_change() {
     assert!(a.fns.is_empty());
 }
 
-const CAND_OLD: &str = "pub struct Candidate {\n    pub id: u64,\n}\n";
-const CAND_NEW: &str = "pub struct Candidate {\n    pub id: u64,\n    pub passed_over: u32,\n}\n";
-
 #[test]
-fn a_struct_of_the_same_name_in_another_crate_is_not_a_site() {
-    let sym = Symbols::from_diff(&diff("crates/landing/src/plan.rs", CAND_OLD, CAND_NEW));
-    let bare = "fn f() {\n    Candidate { id: 1 };\n}\n";
-    assert!(against_sites(
-        &sym,
-        &sites("crates/daemon/src/update.rs", bare, "Candidate")
-    )
-    .is_empty());
-    let own =
-        "pub struct Candidate {\n    pub id: u64,\n}\nfn f() {\n    Candidate { id: 1 };\n}\n";
-    assert!(against_sites(&sym, &sites("crates/core/src/deps.rs", own, "Candidate")).is_empty());
+fn a_return_type_with_a_path_is_not_a_site() {
+    let text = "fn f() -> a::b::S {\n    todo!()\n}\nfn g() -> a::Map<K, V>::S {\n}\nimpl Drop for a::b::S {\n}\n";
+    assert!(sites("b.rs", text, "S").is_empty());
 }
 
 #[test]
-fn a_literal_reaching_the_struct_through_its_crate_is_found_but_advisory() {
-    let sym = Symbols::from_diff(&diff("crates/landing/src/plan.rs", CAND_OLD, CAND_NEW));
-    let imported = "use mason_landing::plan::Candidate;\nfn f() {\n    Candidate { id: 1 };\n}\n";
-    let found = against_sites(
-        &sym,
-        &sites("crates/daemon/src/a.rs", imported, "Candidate"),
-    );
+fn a_path_qualified_literal_is_still_a_site() {
+    let text = "fn f() {\n    let x = a::b::S { f: 1 };\n}\n";
+    assert_eq!(sites("b.rs", text, "S").len(), 1);
+}
+
+#[test]
+fn a_struct_name_inside_a_string_literal_is_not_a_site() {
+    let text = "fn f() {\n    let m = format!(\"S {x} is\");\n    let r = r#\"S {x}\"#;\n    let q = '\"';\n    let k = \"a \\\" S {y}\";\n    let s = S { f: 1 };\n}\n";
+    let found = sites("b.rs", text, "S");
     assert_eq!(found.len(), 1);
-    assert!(found[0].advisory && !found[0].blocks());
-    let qualified = "fn f() {\n    mason_landing::plan::Candidate { id: 1 };\n}\n";
+    assert_eq!(found[0].line, 6);
+}
+
+#[test]
+fn a_string_across_lines_hides_its_names() {
+    let text = "fn f() {\n    let m = \"first\n S {x}\n\";\n    let s = S { f: 1 };\n}\n";
+    let found = sites("b.rs", text, "S");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].line, 5);
+}
+
+#[test]
+fn unchanged_repeat_is_the_same_head_with_the_same_findings() {
+    use mason_landing::semantic::unchanged_repeat;
+    let f = vec!["a".to_string()];
+    assert!(unchanged_repeat(Some(("h", &f)), "h", &f));
+    assert!(!unchanged_repeat(Some(("h", &f)), "g", &f));
+    assert!(!unchanged_repeat(Some(("h", &f)), "h", &["b".to_string()]));
+    assert!(!unchanged_repeat(None, "h", &f));
+    assert!(!unchanged_repeat(Some(("h", &[])), "h", &[]));
+}
+
+const CTX_OLD: &str = "pub struct Ctx {\n    pub a: u8,\n}\n";
+const CTX_NEW: &str = "pub struct Ctx {\n    pub a: u8,\n    pub b: u8,\n}\n";
+
+#[test]
+fn a_ctx_of_another_module_is_not_the_changed_one() {
+    let sym = Symbols::from_diff(&diff("crates/daemon/src/views.rs", CTX_OLD, CTX_NEW));
+    let own = "struct Ctx {\n    x: u8,\n}\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/jobs.rs", own, "Ctx")).is_empty());
+    let qualified = "fn f() {\n    ci_watch::Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/k.rs", qualified, "Ctx")).is_empty());
+    let imported = "use crate::ci_watch::Ctx;\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/k.rs", imported, "Ctx")).is_empty());
+    let ours = "fn f() {\n    views::Ctx { a: 1 };\n}\n";
     assert_eq!(
-        against_sites(
-            &sym,
-            &sites("crates/daemon/src/b.rs", qualified, "Candidate")
-        )
-        .len(),
+        against_sites(&sym, &sites("crates/daemon/src/k.rs", ours, "Ctx")).len(),
         1
     );
-    let same = "fn f() {\n    Candidate { id: 1 };\n}\n";
-    let found = against_sites(
-        &sym,
-        &sites("crates/landing/src/landing.rs", same, "Candidate"),
-    );
-    assert_eq!(found.len(), 1);
-    assert!(found[0].blocks());
+}
+
+#[test]
+fn a_returned_reference_is_not_a_site() {
+    let text = "fn node(g: &Graph, id: u64) -> &Node {\n}\nfn m(g: &mut Graph) -> &mut Node {\n}\nfn l<'a>(g: &'a Graph) -> &'a Node {\n}\n";
+    assert!(sites("b.rs", text, "Node").is_empty());
+    let lit = "fn f() {\n    let n = &Node { id: 1 };\n}\n";
+    assert_eq!(sites("b.rs", lit, "Node").len(), 1);
+}
+
+#[test]
+fn a_glob_import_of_another_module_is_a_warning_not_a_finding() {
+    let sym = Symbols::from_diff(&diff("crates/daemon/src/views.rs", CTX_OLD, CTX_NEW));
+    let glob = "use crate::ci_watch::*;\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    let (found, warned) = against_sites_warned(&sym, &sites("crates/daemon/src/k.rs", glob, "Ctx"));
+    assert!(found.is_empty());
+    assert_eq!(warned, ["crates/daemon/src/k.rs:3".to_string()]);
 }

@@ -1393,7 +1393,7 @@ mod tests {
             "every_days = 0",
             "every_days = 31",
             "max_proposals = 0",
-            "effort = \"ultra\"",
+            "effort = \"extreme\"",
             "model = \"\"",
             "enabled = \"yes\"",
             "when = \"night\"",
@@ -1414,5 +1414,12 @@ mod tests {
             notice_line(&last),
             "Pipeline review: 0 proposed, 1 duplicate dropped, 1 over the cap"
         );
+    }
+
+    #[test]
+    fn ultra_is_a_known_effort_now_codex_has_it() {
+        assert!(effort_known("ultra"));
+        assert!(parse("effort = \"ultra\"").is_ok());
+        assert!(!effort_known("extreme"));
     }
 }
