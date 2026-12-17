@@ -92,7 +92,7 @@ struct PairSheet: View {
                 Button("Copy code") { copyToPasteboard(o.code) }.accessibilityIdentifier("devices:copy")
                 Text(o.hosts.joined(separator: ", ")).font(theme.small()).foregroundStyle(theme.muted)
                 switch o.state(nowMs: UInt64(now.timeIntervalSince1970 * 1000)) {
-                case .valid(let s):
+                case .valid:
                     Text(o.countdownText(nowMs: UInt64(now.timeIntervalSince1970 * 1000))).font(theme.body()).accessibilityIdentifier("devices:countdown")
                 case .expired:
                     Text("This code has expired.").font(theme.body()).foregroundStyle(theme.muted)
