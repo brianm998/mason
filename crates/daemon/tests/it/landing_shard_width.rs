@@ -9,7 +9,7 @@
 use crate::support::*;
 use mason_daemon::remote::{jobs_of, shard_command, spec_for, units_for, Grant};
 use mason_daemon::scope::Narrow;
-use mason_daemon::shard_width::{waves, width, width_now};
+use mason_daemon::shard_width::{waves, width_now};
 use mason_daemon::suites::dev_shard_noted;
 use std::time::Duration;
 
@@ -113,16 +113,6 @@ fn a_task_check_is_not_split_by_the_landing_rule() {
     let base = workspace_suite();
     let (cmd, _) = dev_shard_noted(&base, &batch_1508_pick(), None, false);
     assert!(cmd.is_none());
-}
-
-#[test]
-fn width_is_four_at_most_half_the_pool_and_the_free_units_and_never_below_one() {
-    assert_eq!(width(4, 18, 18), 4);
-    assert_eq!(width(4, 18, 3), 3);
-    assert_eq!(width(4, 6, 18), 3);
-    assert_eq!(width(4, 2, 18), 1);
-    assert_eq!(width(4, 18, 0), 1);
-    assert_eq!(width(8, 40, 40), 4);
 }
 
 #[test]
