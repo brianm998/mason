@@ -16,24 +16,24 @@ have contradictory requirements, including behavior that conflicts with another 
 do not choose between them or make a commit. End with a line 'Needs a decision: #ID and #ID' \
 naming both tasks and explaining the conflict. Otherwise use git commit -s to make one small commit on the current \
 integration branch. Never amend, rebase, reset, switch branches, or change any other ref. \
-Do not delete, skip, or weaken tests, raise limits, or edit protected files. In an exit script (scripts/exit/*.sh) you add lines or change markers, and \
+Do not delete, skip, or weaken tests or raise limits. You may edit protected files (gates, guards, \
+exit scripts, workflows) when the fix needs it: a strong reviewing model judges every such change \
+before it is verified, and sets the repair aside if it loosens a gate, so change only what the \
+fix needs and say why in the commit message. In an exit script (scripts/exit/*.sh) you add lines or change markers, and \
 never remove a command line: the weakening scan refuses a removed check. Leave the tree clean. \
 Landing will run the checks again.";
 
-/// The instructions, naming the protected files the repair may edit after all: those a task of
-/// this batch added (absent at the base), which the gate lets through. Without the list the agent
-/// reads "do not edit protected files" as covering them and gives up on a red it could fix.
+/// The instructions. `repairable` lists the protected files a task of this batch added: they
+/// are named so the agent knows they are within reach, and they go to the reviewer like any
+/// other protected edit.
 pub(crate) fn instructions(repairable: &[String]) -> String {
     if repairable.is_empty() {
         return INSTRUCTIONS.to_string();
     }
-    INSTRUCTIONS.replace(
-        "or edit protected files.",
-        &format!(
-            "or edit protected files, except these, which a task of this batch added and \
-             nothing landed depends on yet, so you may repair them: {}.",
-            repairable.join(", ")
-        ),
+    format!(
+        "{INSTRUCTIONS} These protected files were added by a task of this batch and nothing \
+         landed depends on them yet, so repairing them is the likeliest fix: {}.",
+        repairable.join(", ")
     )
 }
 
@@ -188,6 +188,13 @@ pub(crate) fn remaining(began: Instant, timeout: Duration) -> Result<Duration, F
     }
 }
 
+/// What the reviewer is asked about a repair that touches a protected file or has a weakening
+/// finding (#2940): `Ok` if it approves, `Err` with its words (or the plain refusal where no
+/// reviewer is on) if the repair is to be set aside.
+pub(crate) type Reviewer<'a> =
+    &'a dyn Fn(&crate::protect::Inspection, &crate::selfguard::Change, &str) -> Result<(), String>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gate(
     p: &ProjectCfg,
     wt: &Path,
@@ -196,6 +203,7 @@ pub(crate) fn gate(
     member_heads: &[&str],
     before: &str,
     max_lines: usize,
+    review: Reviewer,
 ) -> Result<String, Failure> {
     let head = mason_landing::agent::fix_commit(wt, branch, before, max_lines)
         .map_err(Failure::Refused)?;
@@ -205,25 +213,17 @@ pub(crate) fn gate(
         .self_cfg
         .as_ref()
         .map_or(&[][..], |cfg| cfg.protect.as_slice());
-    for file in change.files {
-        if let Some(why) = crate::protect::protected_because(&file.path, protects) {
-            // A protected file that is new in this batch (absent at the base, added by a
-            // member) may be repaired: nothing landed depends on it yet. The weakening scan
-            // and the dropped-line audit below still cover it.
-            let at = |rev: &str| git::run(wt, &["cat-file", "-e", &format!("{rev}:{}", file.path)]);
-            if at(base).is_err() && member_heads.iter().any(|m| at(m).is_ok()) {
-                continue;
-            }
-            return Err(Failure::Refused(format!(
-                "protected path {} ({why})",
-                file.path
-            )));
-        }
-    }
-    if let Some(finding) = crate::protect::scan_diff(&change.diff).first() {
-        return Err(Failure::Refused(crate::selfguard::describe_finding(
-            finding,
-        )));
+    let mut found = crate::protect::inspect_changed(&change.files, &change.diff, protects);
+    // A protected file that is new in this batch (absent at the base, added by a member) goes
+    // to the reviewer all the same, but a repair of it is no change to anything landed.
+    found.protected.retain(|(path, _)| {
+        let at = |rev: &str| git::run(wt, &["cat-file", "-e", &format!("{rev}:{path}")]);
+        !(at(base).is_err() && member_heads.iter().any(|m| at(m).is_ok()))
+    });
+    // A protected file or a weakening finding is the reviewer's call, not a refusal: it may
+    // approve, and an objection (or no answer) sets the repair aside with its words (#2940).
+    if !found.protected.is_empty() || !found.weakening.is_empty() {
+        review(&found, &change, &head).map_err(Failure::Refused)?;
     }
     let forks = member_heads
         .iter()

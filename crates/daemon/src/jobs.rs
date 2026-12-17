@@ -2151,13 +2151,13 @@ pub(crate) fn repair_contract(c: &Ctx) -> ContractHandle {
         c.project.base_ref(),
         c.branch.clone(),
         c.d.caps_for(&c.project),
-        c.project.self_cfg.as_ref().map(|s| WeakeningCheck {
-            base: c.project.base.clone(),
-            holds: s.holds,
-            note_file: c
-                .task_dir()
-                .join(format!("weakening-note-repair-r{}.txt", c.run.0)),
-            waived: Some(waiver_of(&c.d, c.task)),
+        c.project.self_cfg.as_ref().map(|s| {
+            weakening_check(
+                c,
+                s,
+                c.task_dir()
+                    .join(format!("weakening-note-repair-r{}.txt", c.run.0)),
+            )
         }),
         None,
         crate::contentscan::Source::new(&c.d.cfg.config_dir, &c.project.id),
@@ -6415,7 +6415,45 @@ fn change_validator(
                         crate::selfguard::submission_hash(&wt, &base_ref, &w.base, "HEAD")
                             .is_ok_and(|h| f(&h, &found))
                     });
-                if waived {
+                // The reviewer judges a finding at once, before the agent may ask the owner
+                // (#2940): approved, its waiver is recorded and the submission accepted;
+                // otherwise the submission is refused with its concerns.
+                let mut objection = None;
+                let mut approved = false;
+                if !found.is_empty() && !waived {
+                    if let Some(rv) = &w.review {
+                        if let Ok(ch) = crate::selfguard::change_in(&wt, &base_ref, &w.base, "HEAD")
+                        {
+                            match rv(&ch, &found, &tip) {
+                                crate::trustreview::Judged::Approved(r) => {
+                                    approved = true;
+                                    let list: Vec<String> = found
+                                        .iter()
+                                        .map(crate::selfguard::describe_finding)
+                                        .collect();
+                                    let _ = std::fs::write(
+                                        &w.note_file,
+                                        format!(
+                                            "Findings the reviewer ({}) approved: {}\n{}\n",
+                                            r.model,
+                                            r.summary.replace('\n', " "),
+                                            list.join("\n")
+                                        ),
+                                    );
+                                }
+                                crate::trustreview::Judged::Refused(text) => {
+                                    let _ = std::fs::write(w.note_file.with_extension("review"), &text);
+                                    objection = Some(text);
+                                }
+                                crate::trustreview::Judged::Unavailable(_) => {}
+                            }
+                        }
+                    }
+                }
+                if approved {
+                    // Accepted: the waiver is recorded (as the owner's would be) and landing
+                    // finds the hold approved by the reviewer.
+                } else if waived {
                     // The owner waived exactly this diff (#1600): accepted, findings kept.
                     let list: Vec<String> = found
                         .iter()
@@ -6426,8 +6464,16 @@ fn change_validator(
                         format!("Findings the owner waived:\n{}\n", list.join("\n")),
                     );
                 } else if !found.is_empty() {
-                    match w.holds {
-                        crate::config::Holds::Review => {
+                    match (&objection, w.holds) {
+                        (Some(text), _) => {
+                            for f in &found {
+                                problems.push(format!(
+                                    "the change weakens a check, which MASON does not land: {}. The trust reviewer objects: {text}. Restore the check, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening` and quote the reviewer's concerns and recommendation in the card; they can waive these findings (a waiver covers exactly the removals it listed: a merge from the base or a commit that adds no new or larger removal keeps it, a new or larger removal needs a new answer)",
+                                    crate::selfguard::describe_finding(f)
+                                ));
+                            }
+                        }
+                        (None, crate::config::Holds::Review) => {
                             for f in &found {
                                 problems.push(format!(
                                     "the change weakens a check, which MASON does not land: {}. Restore it, or reach the same goal without weakening it. If the task itself calls for this removal, ask the owner with the question key `weakening`; they can waive these findings (a waiver covers exactly the removals it listed: a merge from the base or a commit that adds no new or larger removal keeps it, a new or larger removal needs a new answer)",
@@ -6435,7 +6481,7 @@ fn change_validator(
                                 ));
                             }
                         }
-                        crate::config::Holds::Owner => {
+                        (None, crate::config::Holds::Owner) => {
                             let list: Vec<String> = found
                                 .iter()
                                 .map(crate::selfguard::describe_finding)
@@ -6576,6 +6622,48 @@ struct WeakeningCheck {
     note_file: PathBuf,
     /// Has the owner waived the weakening findings of the diff with this hash (#1600)?
     waived: Option<Waived>,
+    /// The trust reviewer, asked before the agent is refused or may ask the owner (#2940).
+    review: Option<WeakReview>,
+}
+
+/// Asked with the submitted change, its findings and the head: the reviewer's verdict. On an
+/// approval it has already recorded the waiver.
+type WeakReview = Arc<
+    dyn Fn(&crate::selfguard::Change, &[crate::protect::Finding], &str) -> crate::trustreview::Judged
+        + Send
+        + Sync,
+>;
+
+/// What `submit_change` checks of a weakening for this task: the project's base, what its
+/// `[self] holds` says, the owner's waiver, and (under `review = "agent"`) the trust reviewer.
+fn weakening_check(c: &Ctx, s: &crate::config::SelfCfg, note_file: PathBuf) -> WeakeningCheck {
+    let review = (s.review == crate::config::ReviewBy::Agent).then(|| -> WeakReview {
+        let subject = crate::trustreview::Subject::of(c);
+        let (model, protect, task) = (s.review_model.clone(), s.protect.clone(), c.task);
+        Arc::new(move |change, found, head| {
+            let inspected = crate::protect::inspect_changed(&change.files, &change.diff, &protect);
+            let judged = crate::trustreview::judge(
+                &subject,
+                &inspected,
+                &change.files,
+                &change.diff,
+                head,
+                model.as_deref(),
+            );
+            if let crate::trustreview::Judged::Approved(r) = &judged {
+                let hash = crate::protect::diff_hash(&change.diff);
+                crate::selfguard::record_reviewer_waiver(&subject.d, task, head, &hash, found, r);
+            }
+            judged
+        })
+    });
+    WeakeningCheck {
+        base: c.project.base.clone(),
+        holds: s.holds,
+        note_file,
+        waived: Some(waiver_of(&c.d, c.task)),
+        review,
+    }
 }
 
 /// Asked with the hash of the submitted diff and its findings: does an owner-approved waiver
@@ -7573,11 +7661,8 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             c.project.base_ref(),
             c.branch.clone(),
             c.d.caps_for(&c.project),
-            c.project.self_cfg.as_ref().map(|s| WeakeningCheck {
-                base: c.project.base.clone(),
-                holds: s.holds,
-                note_file: dir.join(format!("weakening-note-r{}.txt", c.run.0)),
-                waived: Some(waiver_of(&c.d, c.task)),
+            c.project.self_cfg.as_ref().map(|s| {
+                weakening_check(c, s, dir.join(format!("weakening-note-r{}.txt", c.run.0)))
             }),
             Some(PlannedChange {
                 plan: {
@@ -9028,6 +9113,18 @@ fn finish_agent_inner(c: &Ctx, report: StepReport, dir: &Path) {
                 if let Some(why) = stale_weakening_why(c) {
                     card.why = why;
                     earlier = None;
+                }
+            }
+            // The reviewer already approved this diff (#2940): there is nothing for the owner to
+            // decide, so the question is acknowledged, not asked. After an objection the card
+            // carries the reviewer's words and recommendation.
+            if card.key == "weakening" {
+                if reviewer_approved_head(c) {
+                    earlier.get_or_insert_with(|| {
+                        "the trust reviewer approved this change, so no waiver is needed".to_string()
+                    });
+                } else if let Some(text) = reviewer_objection(c) {
+                    card.why = format!("{} The trust reviewer's view: {text}", card.why);
                 }
             }
             // Asked a second time after being acknowledged once, the agent is not getting
@@ -11036,6 +11133,7 @@ mod tests {
                 holds,
                 note_file: note.clone(),
                 waived: None,
+                review: None,
             }),
             None,
             Default::default(),
@@ -11195,6 +11293,7 @@ mod tests {
                 waived: Some(Arc::new(move |h, _| {
                     w.lock().unwrap().as_deref() == Some(h)
                 })),
+                review: None,
             }),
             None,
             Default::default(),
@@ -11928,7 +12027,37 @@ fn dir_feedback(c: &Ctx, task: TaskId) -> String {
     std::fs::read_to_string(c.d.cfg.task_dir(task.0).join("feedback.txt")).unwrap_or_default()
 }
 
-/// The card for a question the agent keeps asking after the owner answered it.
+/// Did the trust reviewer approve the diff of this task's branch (#2940)?
+fn reviewer_approved_head(c: &Ctx) -> bool {
+    c.project.self_cfg.as_ref().is_some()
+        && git::rev_parse(&c.project.path, &c.branch)
+            .ok()
+            .and_then(|head| {
+                crate::selfguard::submission_hash(
+                    &c.project.path,
+                    &c.project.base_ref(),
+                    &c.project.base,
+                    &head,
+                )
+                .ok()
+            })
+            .is_some_and(|hash| crate::selfguard::reviewer_approved(&c.d, c.task, &hash))
+}
+
+/// What the trust reviewer objected to at this step's last submission, if it did.
+fn reviewer_objection(c: &Ctx) -> Option<String> {
+    let dir = c.task_dir();
+    let mut found = None;
+    for r in (1..=c.run.0).rev().take(50) {
+        let f = dir.join(format!("weakening-note-r{r}.review"));
+        if let Ok(t) = std::fs::read_to_string(&f) {
+            found = Some(t.trim().to_string());
+            break;
+        }
+    }
+    found.filter(|t| !t.is_empty())
+}
+
 /// For a `weakening` question of a self-hosting project: `Some(why)` when no owner waiver covers
 /// the branch's current head and diff hash (the earlier answer can no longer take effect),
 /// naming the waived diff and what was added since. `None` when a waiver covers it, or the
@@ -11984,6 +12113,7 @@ fn stale_weakening_why(c: &Ctx) -> Option<String> {
     })
 }
 
+/// The card for a question the agent keeps asking after the owner answered it.
 fn reasked_card(
     card: &mason_adapter_api::card::Card,
     prev: &str,
