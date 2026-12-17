@@ -121,6 +121,7 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
                 let _ = writeln!(err, "EVENT {}", &line[..line.len().min(300)]);
             }
         }
+        let _ = writeln!(err, "BATCHES {:?}", daemon.store.batches(Some("scratch"), 20));
         let mut stack = vec![data.clone()];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
