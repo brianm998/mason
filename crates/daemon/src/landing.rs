@@ -314,6 +314,9 @@ struct State {
     waiting: HashMap<ProjectId, Vec<Wait>>,
     verdicts: HashMap<TaskId, Verdict>,
     running: HashMap<ProjectId, Vec<Running>>,
+    /// Batches (by their link's address) that went red and are being searched (rerun, fix,
+    /// blame, split): they no longer hold their lane, so the next batch may form beside them.
+    searching: HashSet<usize>,
     coordinators: HashSet<ProjectId>,
     /// Tasks in a running batch that have not been given a verdict yet: what a batch that
     /// panics owes an answer to.
@@ -3757,13 +3760,23 @@ fn form_and_start(
                 let fp = members
                     .iter()
                     .fold(Footprint::default(), |a, w| a.union(&w.footprint));
-                let running: Vec<Footprint> = d
-                    .landing
-                    .lock()
-                    .running
+                let running: Vec<Footprint> = {
+                    let g = d.landing.lock();
+                    let searching = &g.searching;
+                    g.running
                     .get(&pid)
-                    .map(|v| v.iter().map(|r| r.footprint.clone()).collect())
-                    .unwrap_or_default();
+                    .map(|v| {
+                        let all: Vec<(Footprint, bool)> = v
+                            .iter()
+                            .map(|r| (
+                                r.footprint.clone(),
+                                searching.contains(&(Arc::as_ptr(&r.link) as usize)),
+                            ))
+                            .collect();
+                        plan::holding_lane(&all)
+                    })
+                    .unwrap_or_default()
+                };
                 let ahead = if plan::may_run_alongside(&running, &fp, cfg.parallel) {
                     None
                 } else {
@@ -4083,10 +4096,13 @@ impl Drop for SlotGuard {
     fn drop(&mut self) {
         // Whatever is stacked on it hears that it ended.
         self.link.end();
-        if let Some(r) = self.d.landing.lock().running.get_mut(&self.pid) {
+        let mut g = self.d.landing.lock();
+        g.searching.remove(&(Arc::as_ptr(&self.link) as usize));
+        if let Some(r) = g.running.get_mut(&self.pid) {
             // By link: a slot given back early may already be another batch's.
             r.retain(|x| !Arc::ptr_eq(&x.link, &self.link));
         }
+        drop(g);
         self.d.landing.wake();
         self.d.poke();
     }
@@ -5945,6 +5961,15 @@ impl Runner {
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             };
+            if !vr.green
+                && d.landing
+                    .lock()
+                    .searching
+                    .insert(Arc::as_ptr(&self.link) as usize)
+            {
+                // Red: the batch leaves the line while it is searched, so the next one forms.
+                d.landing.wake();
+            }
             // -- a stacked batch's result waits for the batch ahead
             if let Some(s) = &stack {
                 if !vr.green {

@@ -634,6 +634,16 @@ pub fn plan_groups_d(
     out
 }
 
+/// The running batches that still hold their lane: those not (`true`) in the red search. A red
+/// batch in its ladder or split leaves the line, so the next batch may form beside it.
+pub fn holding_lane(running: &[(Footprint, bool)]) -> Vec<Footprint> {
+    running
+        .iter()
+        .filter(|(_, searching)| !searching)
+        .map(|(f, _)| f.clone())
+        .collect()
+}
+
 /// What keeps a batch from running beside the running ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocker {
@@ -1792,6 +1802,21 @@ mod tests {
         ));
         let both = [rust, fp("c", Lane::Clients)];
         assert!(!may_run_alongside(&both, &fp("d", Lane::Clients), 1));
+    }
+
+    #[test]
+    fn a_red_batch_does_not_hold_its_lane() {
+        let fp = Footprint {
+            files: ["a".to_string()].into(),
+            suites: ["cargo-workspace".to_string()].into(),
+            lane: Lane::Rust,
+            ..Default::default()
+        };
+        let held = holding_lane(&[(fp.clone(), false)]);
+        assert!(!may_run_alongside(&held, &fp, 1));
+        let red = holding_lane(&[(fp.clone(), true)]);
+        assert!(red.is_empty());
+        assert!(may_run_alongside(&red, &fp, 1));
     }
 
     #[test]
