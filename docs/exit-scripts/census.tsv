@@ -1,5 +1,5 @@
 script	class	cargo_tests_named	strings_checked	uses_sleep	weight_measured	duplicate_of	notes
-s00.sh	e2e	-	pull_request_target ;; self-hosted	n	n	-	calls repo gate: bash scripts/check-spdx.sh "$tmp/good.rs"
+s00.sh	e2e	-	pull_request_target ;; actions/checkout ;; self-hosted	n	n	-	calls repo gate: bash scripts/check-spdx.sh "$tmp/good.rs"
 s01.sh	e2e	-	^## Conclusion ;; ^Status: measured	n	n	-	hand-checked
 s02.sh	e2e	-p mason-core -p mason-engine	-	n	n	-	calls repo gate: bash scripts/check-pure.sh crates/core/src crates/engine/src crates/scheduler/sr
 s03.sh	e2e	-p mason-store	^ACK [0-9]+$	y	n	-	-
