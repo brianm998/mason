@@ -31,6 +31,9 @@ pub struct Resolvers {
     /// Tab-separated tables with a header line and rows sorted by their first column
     /// (`docs/exit-scripts/census.tsv`).
     pub sorted_rows: Vec<String>,
+    /// Lists of `<key> -- <names...>` lines whose names are merged per key
+    /// (`.mason/regression-tests.txt`): see [`token_lines`].
+    pub token_lines: Vec<String>,
     /// Module lists that a task may replace with a list generated from the directory
     /// (`crates/daemon/src/lib.rs`): see [`generated_list`].
     pub generated_lists: Vec<String>,
@@ -53,6 +56,7 @@ impl Resolvers {
             && self.sorted_lines.is_empty()
             && self.append_lines.is_empty()
             && self.sorted_rows.is_empty()
+            && self.token_lines.is_empty()
             && self.generated_lists.is_empty()
             && self.generated.is_empty()
     }
@@ -224,6 +228,127 @@ pub fn sorted_rows(base: &str, ours: &str, theirs: &str, task_ours: bool) -> Opt
         text.push_str(v);
         text.push('\n');
     }
+    Some(text)
+}
+
+/// Split a list line into its key (the text before the first ` -- `) and its names. Blank
+/// lines and comments are not test lines.
+fn token_split(line: &str) -> Option<(&str, Vec<&str>)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with('#') {
+        return None;
+    }
+    Some(match t.split_once(" -- ") {
+        Some((k, rest)) => (k.trim_end(), rest.split_whitespace().collect()),
+        None => (t, Vec::new()),
+    })
+}
+
+/// Merge lists of `<key> -- <names...>` lines (`.mason/regression-tests.txt`) where each side
+/// appended names to the line of one key. A key's names come out as the base's, then the names
+/// `first` added, then those `second` added, without duplicates; a key a side adds is put after
+/// the last test line of `base`. A side that removes a line or a name, or changes a comment or
+/// blank line, is refused (`None`).
+pub fn token_lines(base: &str, first: &str, second: &str) -> Option<String> {
+    use std::collections::HashSet;
+    let base_lines: Vec<&str> = base.lines().collect();
+    let mut keys: Vec<&str> = Vec::new();
+    let mut extra: Vec<Vec<&str>> = Vec::new();
+    let mut new_keys: Vec<(&str, Vec<&str>)> = Vec::new();
+    let base_keys: HashSet<&str> = base_lines
+        .iter()
+        .filter_map(|l| token_split(l).map(|(k, _)| k))
+        .collect();
+    for l in &base_lines {
+        if let Some((k, _)) = token_split(l) {
+            keys.push(k);
+            extra.push(Vec::new());
+        }
+    }
+    for side in [first, second] {
+        let lines: Vec<&str> = side.lines().collect();
+        // Non-test lines must be unchanged (same sequence).
+        let plain = |ls: &[&str]| -> Vec<String> {
+            ls.iter()
+                .filter(|l| token_split(l).is_none())
+                .map(|l| l.to_string())
+                .collect()
+        };
+        if plain(&lines) != plain(&base_lines) {
+            return None;
+        }
+        let mut seen: HashSet<&str> = HashSet::new();
+        for l in &lines {
+            let Some((k, names)) = token_split(l) else {
+                continue;
+            };
+            if !seen.insert(k) {
+                return None;
+            }
+            if let Some(i) = keys.iter().position(|b| *b == k) {
+                let have: Vec<&str> = base_lines
+                    .iter()
+                    .filter_map(|b| token_split(b))
+                    .find(|(bk, _)| *bk == k)?
+                    .1;
+                if have.iter().any(|n| !names.contains(n)) {
+                    return None;
+                }
+                for n in names {
+                    if !have.contains(&n) && !extra[i].contains(&n) {
+                        extra[i].push(n);
+                    }
+                }
+            } else if let Some(e) = new_keys.iter_mut().find(|(nk, _)| *nk == k) {
+                for n in names {
+                    if !e.1.contains(&n) {
+                        e.1.push(n);
+                    }
+                }
+            } else {
+                new_keys.push((k, names));
+            }
+        }
+        if base_keys.iter().any(|k| !seen.contains(k)) {
+            return None;
+        }
+    }
+    let last = base_lines.iter().rposition(|l| token_split(l).is_some());
+    let render = |k: &str, names: &[&str]| {
+        if names.is_empty() {
+            k.to_string()
+        } else {
+            format!("{k} -- {}", names.join(" "))
+        }
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut ki = 0;
+    for (i, l) in base_lines.iter().enumerate() {
+        match token_split(l) {
+            Some((k, names)) => {
+                if extra[ki].is_empty() {
+                    out.push((*l).to_string());
+                } else {
+                    let all: Vec<&str> = names.iter().chain(extra[ki].iter()).copied().collect();
+                    out.push(render(k, &all));
+                }
+                ki += 1;
+            }
+            None => out.push((*l).to_string()),
+        }
+        if last == Some(i) {
+            for (k, names) in &new_keys {
+                out.push(render(k, names));
+            }
+        }
+    }
+    if last.is_none() {
+        for (k, names) in &new_keys {
+            out.push(render(k, names));
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
     Some(text)
 }
 
@@ -427,6 +552,9 @@ pub fn merge_file(
     if matches(&r.sorted_rows, path) {
         // A row both sides changed keeps the task's: the other is regenerated, not lost.
         return sorted_rows(base, ours, theirs, side == BaseSide::Theirs);
+    }
+    if matches(&r.token_lines, path) {
+        return token_lines(base, b_first, b_second);
     }
     if matches(&r.generated_lists, path) && (is_generated(ours) || is_generated(theirs)) {
         // The existence check replaces `keeps_added`: the task's `mod` line is dropped on purpose.
@@ -649,6 +777,35 @@ mod tests {
         // Neither or both generated: left to the resolvers.
         assert_eq!(generated_side(base, added, base, &has), None);
         assert_eq!(generated_side(base, gen, gen, &has), None);
+    }
+
+    #[test]
+    fn two_tasks_adding_names_to_one_target_line_keep_both_in_order() {
+        let base = "# c\n-p a --test it -- t1 t2\n-p b --test x -- u1\n";
+        let one = "# c\n-p a --test it -- t1 t2 t3\n-p b --test x -- u1\n";
+        let two = "# c\n-p a --test it -- t1 t2 t4\n-p b --test x -- u1 u2\n";
+        let want = "# c\n-p a --test it -- t1 t2 t3 t4\n-p b --test x -- u1 u2\n";
+        assert_eq!(token_lines(base, one, two).as_deref(), Some(want));
+    }
+
+    #[test]
+    fn a_name_both_sides_add_appears_once_and_a_new_target_line_is_kept() {
+        let base = "# c\n-p a --test it -- t1\n# end\n";
+        let one = "# c\n-p a --test it -- t1 t2\n# end\n-p n --test z -- n1\n";
+        let two = "# c\n-p a --test it -- t1 t2\n# end\n";
+        let want = "# c\n-p a --test it -- t1 t2\n-p n --test z -- n1\n# end\n";
+        assert_eq!(token_lines(base, one, two).as_deref(), Some(want));
+    }
+
+    #[test]
+    fn a_removed_line_is_refused_and_left_conflicted() {
+        let base = "# c\n-p a --test it -- t1\n-p b --test x -- u1\n";
+        let gone = "# c\n-p a --test it -- t1\n";
+        let comment = "# changed\n-p a --test it -- t1\n-p b --test x -- u1\n";
+        let name = "# c\n-p a --test it -- \n-p b --test x -- u1\n";
+        assert_eq!(token_lines(base, gone, base), None);
+        assert_eq!(token_lines(base, base, comment), None);
+        assert_eq!(token_lines(base, base, name), None);
     }
 
     #[test]

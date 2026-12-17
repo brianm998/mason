@@ -120,6 +120,8 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+# Names appended to one `-p pkg --test target --` line merge per line (task 3092).
+token_lines  = [".mason/regression-tests.txt"]
 # Rewritten from the merged tree, never merged row by row (task 2968).
 generated    = [{ file = "docs/config/census.tsv", command = "python3 -I docs/config/config-census.py" }]
 generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
