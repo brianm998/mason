@@ -199,4 +199,54 @@ final class LandingCardsTests: XCTestCase {
         cmd.closeWindow = .with { $0.project = "mason" }
         XCTAssertEqual(PendingCommand.describeNamed(cmd)?.key, "close_window:mason")
     }
+
+    // MARK: #2959 badges
+
+    func testPlannedGroupBadges() {
+        var c = card("p", queued: 3)
+        var a = Mason_V1_PlannedGroup(); a.ordinal = 1; a.tasks = [200]; a.endsText = "x"
+        var b = Mason_V1_PlannedGroup(); b.ordinal = 2; b.tasks = [201, 202]; b.endsText = "end"
+        b.lane = "clients"; b.priority = "high"; b.rankText = "lands 2nd · high priority"
+        b.starts = "after batch #1616 lands"
+        var k = Mason_V1_KeptApart(); k.task = 201; k.text = "#201: predicted conflict with #2769 (batch #1616)"
+        b.keptApart = [k]
+        b.waitsOn = .with { $0.text = "1 of 1 Rust batch running" }
+        c.planned = [a, b]
+        let r = LandingCards.plannedGroups(c)
+        XCTAssertEqual(r[1].rank, "2nd")
+        XCTAssertEqual(r[1].priority, "high")
+        XCTAssertTrue(r[1].clientOnly)
+        XCTAssertEqual(r[1].rankText, "lands 2nd · high priority")
+        XCTAssertEqual(r[1].keptApart, ["#201: predicted conflict with #2769 (batch #1616)"])
+        XCTAssertEqual(r[1].waitsOn, "1 of 1 Rust batch running")
+        XCTAssertEqual(r[1].starts, "after batch #1616 lands", "a later group keeps its starts")
+        XCTAssertFalse(r[0].clientOnly)
+        XCTAssertEqual(LandingCards.ordinalWord(11), "11th")
+        XCTAssertEqual(LandingCards.ordinalWord(3), "3rd")
+    }
+
+    func testRunningBatchKeepsOutLine() {
+        var b = Mason_V1_BatchLine()
+        b.lane = "clients"; b.priority = "urgent"; b.rankText = "running 1st of 2 · urgent priority"
+        var k = Mason_V1_KeptApart(); k.text = "#2420: predicted conflict with #2769"
+        b.keptApart = [k]
+        let x = LandingCards.batchBadges(b)
+        XCTAssertEqual(x.keepsOut, ["#2420: predicted conflict with #2769"])
+        XCTAssertEqual(x.priority, "urgent")
+        XCTAssertTrue(x.clientOnly)
+        XCTAssertFalse(x.isEmpty)
+    }
+
+    func testOlderDaemonShowsNoBadges() {
+        XCTAssertTrue(LandingCards.batchBadges(Mason_V1_BatchLine()).isEmpty)
+        var c = card("p", queued: 1)
+        var g = Mason_V1_PlannedGroup(); g.ordinal = 1; g.tasks = [200]
+        c.planned = [g]
+        let r = LandingCards.plannedGroups(c)[0]
+        XCTAssertEqual(r.priority, "")
+        XCTAssertFalse(r.clientOnly)
+        XCTAssertTrue(r.keptApart.isEmpty)
+        XCTAssertEqual(r.waitsOn, "")
+        XCTAssertEqual(r.rankText, "")
+    }
 }
