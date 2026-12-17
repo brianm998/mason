@@ -1,3 +1,25 @@
+s637 fails cargo-only problems (other lines besides cargo test)
+s641 no cargo test line
+s656 fails cargo-only problems (other lines besides cargo test)
+s679 fails cargo-only problems (other lines besides cargo test)
+s697 fails cargo-only problems (other lines besides cargo test)
+s700 fails cargo-only problems (other lines besides cargo test)
+s707 fails cargo-only problems (other lines besides cargo test)
+s714 fails cargo-only problems (other lines besides cargo test)
+s738 fails cargo-only problems (other lines besides cargo test)
+s745 fails cargo-only problems (other lines besides cargo test)
+s746 fails cargo-only problems (other lines besides cargo test)
+s747 fails cargo-only problems (other lines besides cargo test)
+s752 no cargo test line
+s762 no cargo test line
+s781 no cargo test line
+s796 no cargo test line
+s802 no cargo test line
+s807 line is more than cargo test: cargo test -q -p mason-daemon --lib -- \
+s840 no cargo test line
+s885 no cargo test line
+s912 fails cargo-only problems (other lines besides cargo test)
+s930 line is more than cargo test: bash scripts/exit/s799.sh
 s1022 no cargo test line
 s1023 no cargo test line
 s1026 no cargo test line
@@ -15,6 +37,7 @@ s1068 no cargo test line
 s1073 no cargo test line
 s1081 no cargo test line
 s1086 no cargo test line
+s1098 fails cargo-only problems (other lines besides cargo test)
 s1099 no cargo test line
 s1100 no cargo test line
 s1102 no cargo test line
@@ -26,10 +49,12 @@ s1114 no cargo test line
 s1115 line is more than cargo test: grep -q 'rustup default 1.96.0' docs/nodes.md
 s1144 no cargo test line
 s1145 no cargo test line
+s1149 fails cargo-only problems (other lines besides cargo test)
 s1156 no cargo test line
 s1163 no cargo test line
 s1172 no cargo test line
 s1177 line is more than cargo test: grep -q 'string context = 4;' schemas/mason.proto
+s1180 fails cargo-only problems (other lines besides cargo test)
 s1206 line is more than cargo test: grep -q 'self.recover_failed(failing);' crates/daemon/src/daemon.rs
 s1219 no cargo test line
 s1237 line is more than cargo test: grep -q 'o\["warnings"\]' clients/swift/Sources/MonitorCore/AddProject.swift
@@ -204,13 +229,3 @@ s2847 no cargo test line
 s2849 line is more than cargo test: grep -q 'git_credentials' crates/daemon/src/views.rs
 s2907 no cargo test line
 s2911 no cargo test line
-s641 no cargo test line
-s752 no cargo test line
-s762 no cargo test line
-s781 no cargo test line
-s796 no cargo test line
-s802 no cargo test line
-s807 line is more than cargo test: cargo test -q -p mason-daemon --lib -- \
-s840 no cargo test line
-s885 no cargo test line
-s930 line is more than cargo test: bash scripts/exit/s799.sh

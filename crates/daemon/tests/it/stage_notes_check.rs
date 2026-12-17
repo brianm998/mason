@@ -131,7 +131,7 @@ fn no_exit_script_still_greps_the_stage_note_summary() {
     let mut bad = Vec::new();
     for s in exit_scripts() {
         for l in std::fs::read_to_string(&s).unwrap().lines() {
-            if l.starts_with("grep -q '^Summary: ' docs/stages/") && l.ends_with(".md") {
+            if l.starts_with("grep -q '^Summary: ' docs/stages/") {
                 bad.push(s.display().to_string());
             }
         }
