@@ -411,7 +411,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 18] = [
+const TRAIN_KEYS: [&str; 19] = [
     "name",
     "scope",
     "tag",
