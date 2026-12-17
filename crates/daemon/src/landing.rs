@@ -2947,12 +2947,18 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
                 && c.predicted_apart.contains(&earlier)
                 && !c.apart_from.contains(&earlier)
         });
+        let untested = normal.iter().any(|c| c.id == later && c.untested);
         let kind = if predicted {
             plan::KeptApartKind::Predicted
         } else {
             plan::KeptApartKind::Resolved
         };
         let text = kind.phrase(earlier);
+        let text = if untested {
+            "landing alone: its test step was skipped".to_string()
+        } else {
+            text
+        };
         out.push(QueueWait {
             task: later,
             behind: earlier,
@@ -3243,6 +3249,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             apart_from: apart_of(d, pid, w.task.0),
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
+            untested: untested_debt(d, pid, w.task).is_some(),
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
@@ -3382,6 +3389,17 @@ fn shifts_everything(f: &str) -> bool {
     )
 }
 
+/// The open debt that skips the task's own test step, if it has one: such a task has not been
+/// tested, so it lands in a batch of its own (#3011).
+fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
+    let def = d.current_def(pid);
+    let step = def
+        .steps
+        .iter()
+        .find(|s| s.kind == mason_definition::StepType::Test)?;
+    crate::suites::skip_for(d, task, "", &step.name)
+}
+
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
 /// (and none that shifts every build). `Err` says why not, and the task goes through the batch
@@ -3394,6 +3412,9 @@ fn qualifies_alone(
 ) -> Result<(), String> {
     if cfg.verify != config::Verify::After {
         return Err("verify is \"before\"".into());
+    }
+    if let Some(debt) = untested_debt(d, pid, w.task) {
+        return Err(format!("its test step was skipped (debt #{debt})"));
     }
     if cfg.mode != config::Mode::Direct {
         return Err("only the direct mode lands alone".into());
@@ -3675,6 +3696,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
+                    untested: untested_debt(d, pid, w.task).is_some(),
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
@@ -16568,6 +16590,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: plan::Lane::Rust,
+            untested: false,
             passed_over: 0,
             difficult: false,
         };
@@ -17189,6 +17212,7 @@ mod tests {
             apart_from: Default::default(),
             predicted_apart: Default::default(),
             lane: Default::default(),
+            untested: false,
             passed_over: 0,
             difficult: false,
         };
