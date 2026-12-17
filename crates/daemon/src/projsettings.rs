@@ -1137,6 +1137,19 @@ pub fn catalogue(d: &Daemon, name: &str, c: &Caller, legacy: &Value) -> Result<V
     }))
 }
 
+/// The models and efforts the provider's own adapter reports (for Codex, its catalogue).
+fn provider_models(p: crate::config::Provider) -> Value {
+    let (_, caps) = crate::jobs::provider_caps_of(p);
+    let models: Vec<Value> = caps
+        .model_efforts
+        .iter()
+        .filter(|m| m.offered)
+        .map(|m| json!({"model": m.slug, "name": m.display_name, "efforts": m.efforts,
+                         "default_effort": m.default_effort}))
+        .collect();
+    json!({"models": caps.models, "effort_levels": caps.effort_levels, "catalogue": models})
+}
+
 fn entry_json(e: &mason_definition::tiers::Entry) -> Value {
     json!({"model": e.model, "effort": e.effort})
 }
@@ -1201,6 +1214,7 @@ fn models(
         .collect();
     json!({
         "provider": pname,
+        "provider_models": provider_models(agent.provider),
         "provider_written_as_table": doc.get("provider").is_some_and(|p| p.is_table_like()),
         "steps": steps,
         "diagnose": {"enabled": cfg.diagnose, "entry": entry_json(&dg), "source": dsrc.label()},
