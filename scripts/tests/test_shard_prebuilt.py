@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""test-shard.py --emit-manifest / --prebuilt (#2892): tests are built once and shards run the
+built executables without calling cargo."""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "..", "test-shard.py")
+
+FAKE_CARGO = """#!/bin/sh
+echo "$@" >> "$FAKE_CARGO_LOG"
+T="$FAKE_TARGET/debug/deps"
+mkdir -p "$T"
+for n in alpha beta; do
+  printf '#!/bin/sh\\nif [ "$1" = "--list" ]; then echo "t_%s_one: test"; echo "t_%s_two: test"; echo; echo "2 tests, 0 benchmarks"; else for a in "$@"; do case "$a" in t_*) echo "test $a ... ok";; esac; done; echo "test result: ok."; fi\\n' $n $n > "$T/$n-1234"
+  chmod +x "$T/$n-1234"
+  echo '{"reason":"compiler-artifact","profile":{"test":true},"executable":"'"$T/$n-1234"'","manifest_path":"'"$FAKE_PKG"'/Cargo.toml","package_id":"path+file:///x/'$n'#0.1.0","target":{"name":"'$n'","kind":["test"],"src_path":"'"$FAKE_PKG"'/tests/'$n'.rs"}}'
+done
+printf '#!/bin/sh\\nexit 0\\n' > "$FAKE_TARGET/debug/helper"; chmod +x "$FAKE_TARGET/debug/helper"
+echo '{"reason":"compiler-artifact","profile":{"test":false},"executable":"'"$FAKE_TARGET"'/debug/helper","manifest_path":"'"$FAKE_PKG"'/Cargo.toml","package_id":"path+file:///x/h#0.1.0","target":{"name":"helper","kind":["bin"],"src_path":"'"$FAKE_PKG"'/src/main.rs"}}'
+"""
+
+
+class Fixture:
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        r = self.tmp.name
+        self.bindir = os.path.join(r, "bin")
+        self.target = os.path.join(r, "target")
+        self.pkg = os.path.join(r, "pkg")
+        self.log = os.path.join(r, "cargo.log")
+        self.out = os.path.join(r, "out")
+        for d in (self.bindir, self.pkg):
+            os.makedirs(d)
+        with open(os.path.join(self.bindir, "cargo"), "w") as f:
+            f.write(FAKE_CARGO)
+        os.chmod(os.path.join(self.bindir, "cargo"), 0o755)
+        open(self.log, "w").close()
+        self.run_json = os.path.join(r, "run.json")
+        with open(self.run_json, "w") as f:
+            json.dump({"shards": 2, "shard_lists": [["t_alpha_one", "t_beta_one"], ["t_alpha_two", "t_beta_two"]]}, f)
+
+    def env(self):
+        e = dict(os.environ)
+        e.update(PATH=self.bindir + os.pathsep + e["PATH"], FAKE_CARGO_LOG=self.log,
+                 FAKE_TARGET=self.target, FAKE_PKG=self.pkg)
+        e.pop("MASON_PREBUILT", None)
+        e.pop("MASON_EMIT_MANIFEST", None)
+        return e
+
+    def sh(self, *args):
+        # `--lib` selects targets: no doc tests, so cargo is not asked for them.
+        return subprocess.run([sys.executable, "-I", SCRIPT, "--run-json", self.run_json, *args,
+                               "--", "cargo", "test", "--lib"],
+                              capture_output=True, text=True, env=self.env(), cwd=self.tmp.name)
+
+    def cargo_calls(self):
+        with open(self.log) as f:
+            return f.read().splitlines()
+
+
+class PrebuiltTest(unittest.TestCase):
+    def test_emit_names_both_executables_and_calls_cargo_once(self):
+        fx = Fixture()
+        r = fx.sh("--emit-manifest", fx.out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        man = json.load(open(os.path.join(fx.out, "manifest.json")))
+        self.assertEqual(sorted(i["name"] for i in man["items"]), ["alpha", "beta"])
+        self.assertEqual(man["helpers"], ["debug/helper"])
+        for i in man["items"]:
+            self.assertTrue(os.path.isfile(os.path.join(fx.out, i["exe"])))
+        self.assertTrue(os.access(os.path.join(fx.out, "debug/helper"), os.X_OK))
+        self.assertEqual(len(fx.cargo_calls()), 1)
+
+    def test_prebuilt_runs_only_the_shards_share_and_never_calls_cargo(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        open(fx.log, "w").close()
+        r = fx.sh("--prebuilt", fx.out, "--shard", "2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("test t_alpha_two ... ok", r.stdout)
+        self.assertIn("test t_beta_two ... ok", r.stdout)
+        self.assertNotIn("t_alpha_one ... ok", r.stdout)
+        self.assertNotIn("t_beta_one ... ok", r.stdout)
+        self.assertEqual(fx.cargo_calls(), [])
+
+    def test_missing_executable_fails_naming_it_and_does_not_rebuild(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        man = json.load(open(os.path.join(fx.out, "manifest.json")))
+        gone = os.path.join(fx.out, man["items"][0]["exe"])
+        os.remove(gone)
+        open(fx.log, "w").close()
+        r = fx.sh("--prebuilt", fx.out, "--shard", "1")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(gone, r.stderr)
+        self.assertEqual(fx.cargo_calls(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
