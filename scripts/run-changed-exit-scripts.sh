@@ -163,7 +163,7 @@ if [ "${MASON_EXIT_CACHE:-}" = 1 ] && [ -n "${MASON_EXIT_TREE_KEY:-}" ] && [ -z 
 fi
 cache_file() { # cache_file SCRIPT: the record that this script passed on this tree
   # A pass without the cargo parts is not a pass for a run that runs them (#1291).
-  printf '%s\n' "$1" "$(hash_stdin < "$1")" "$tree_key" "${MASON_EXIT_REPEAT:-}" "${MASON_TESTS_ALREADY_RAN:+tests-ran}" | hash_stdin
+  printf '%s\n' "$1" "$(hash_stdin < "$1")" "$(hash_stdin < "$here/../docs/exit-scripts/cargo-manifest.txt" 2>/dev/null)" "$tree_key" "${MASON_EXIT_REPEAT:-}" "${MASON_TESTS_ALREADY_RAN:+tests-ran}" | hash_stdin
 }
 # The cache settings are this run's own. A script that drives this runner itself (s759) must not
 # take them, or its inner run prints `MASON-EXIT-KEY` lines too (#1291).
@@ -237,6 +237,11 @@ for s in $selected; do
   rc=0
   t0=$SECONDS
   run_limited "$s" "$this" "$log" || rc=$?
+  # The cargo test lines moved to docs/exit-scripts/cargo-manifest.txt (#2882) are part of the script's
+  # verdict: each row must match a passing test of the cargo run (or runs once, with no log).
+  if [ "$rc" -eq 0 ]; then
+    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest "$s" >> "$log" 2>&1 || rc=1
+  fi
   # The measured time of a finished run, read by scripts/record-exit-weights.sh (#1277).
   echo "MASON-EXIT-TIME $id $((SECONDS - t0))"
   if [ "$rc" -eq 0 ]; then
@@ -259,6 +264,13 @@ for s in $selected; do
 done
 if [ "$n" -eq 0 ]; then
   echo "NONE"
+elif [ -n "$run_log" ]; then
+  # Rows of deleted scripts are answered from the cargo run's log as well (#2882).
+  if ! mout=$(MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest --retired 2>&1); then
+    echo "FAIL cargo-manifest-retired"
+    printf '%s\n' "$mout" | tail -n 30 | sed 's/^/    | /'
+    fail=1
+  fi
 fi
 if [ "$answered" -gt 0 ]; then
   echo "exit-scripts: $answered script(s) answered from the cargo-workspace run"

@@ -97,7 +97,6 @@ s978 mason-daemon --test it a_guard_line_naming_a_file_one_task_added
 s989 mason-store --test store partial_baseline red_sightings
 s989 mason-daemon --lib redwatch::tests knownred::tests rerun::tests fixsync::tests
 s989 mason-daemon --test it red_develop
-
 s2402 mason-daemon --test it files_already_at_the_values_bump_nothing_and_tag_the_base
 s2402 mason-daemon --test it a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag
 s2405 mason-store --lib codec::tests
