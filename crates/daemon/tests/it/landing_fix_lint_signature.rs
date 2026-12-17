@@ -29,6 +29,10 @@ exit 1
 }
 
 fn fixture(turns: Vec<Value>, marker: &std::path::Path) -> W {
+    fixture_with(turns, marker, true)
+}
+
+fn fixture_with(turns: Vec<Value>, marker: &std::path::Path, lint_tier: bool) -> W {
     let scratch = Scratch::new("true", json!({"turns": turns}));
     scratch.write_project("scratch", "true", "");
     let definition = r#"
@@ -58,11 +62,17 @@ parser = "tap"
 min_tests = 1
 level = "unit"
 "#;
-    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"check\"]\n\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
+    let lint_part = if lint_tier {
+        "[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n\n"
+    } else {
+        ""
+    };
+    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"check\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
+    let landing = landing.replacen("[on_red]", &format!("{lint_part}[on_red]"), 1);
     scratch.push_files(
         &[
             (".mason/mason.toml", definition),
-            (".mason/landing.toml", landing),
+            (".mason/landing.toml", &landing),
             ("batch.sh", BATCH),
             ("lint.sh", &lint_script(marker)),
             (
@@ -175,4 +185,22 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
         .collect();
     assert_eq!(runs.len(), 2, "{runs:?}");
     let _ = std::fs::remove_file(&marker);
+}
+
+#[test]
+fn probe_without_lint_tier() {
+    let marker = std::env::temp_dir().join("probe-a");
+    let w = fixture_with(vec![], &marker, false);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    wait_for("probe a lands", 150, || w.landed(a) && w.landed(b));
+}
+
+#[test]
+fn probe_with_lint_tier() {
+    let marker = std::env::temp_dir().join("probe-b");
+    let w = fixture_with(vec![], &marker, true);
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    wait_for("probe b lands", 150, || w.landed(a) && w.landed(b));
 }
