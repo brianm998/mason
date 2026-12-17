@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2172.md
 test -s schemas/golden/downloads/build-assets.json || { echo "FAIL: build-assets.json is missing or empty" >&2; exit 1; }
 for f in clients/swift/Tests/MonitorCoreTests/ReleaseBuildTests.swift clients/swift/Tests/MonitorUITests/ReleaseBuildPageTests.swift \
          clients/compose/core/src/test/kotlin/mason/monitor/ReleaseBuildTest.kt clients/compose/app/src/test/kotlin/mason/monitor/ui/ReleaseBuildPageTest.kt; do

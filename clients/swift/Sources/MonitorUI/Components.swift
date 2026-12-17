@@ -1408,7 +1408,7 @@ struct ReviewTab: View {
             Text("Review the pipeline").font(theme.title())
             Text("Starts a chat in which the agent reviews MASON and proposes tickets. Nothing is sent until you press Start.")
                 .font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
-            if let open = p.openSession {
+            if p.openSession != nil {
                 HStack {
                     Text("A review chat is already open.")
                     Button("Open it") { model.openReviewChat(); isPresented = false }

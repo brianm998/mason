@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2238 exit test: a suite's build is counted. A fixture build echoes five `Compiling` lines
 # before its tests; the step's record has a build sub-count of 5 before the first test is
 # counted, the usual total is offered from past builds, and a cached build shows none.

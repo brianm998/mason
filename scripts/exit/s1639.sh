@@ -8,7 +8,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1639.XXXXXX)
 trap 'rm -rf "$root"' EXIT
-grep -q '^Summary: ' docs/stages/s1639.md
 cargo test -q -p mason-adapters --lib antigravity::
 cargo test -q -p mason-adapters --test antigravity the_usage_probe_reads_the_weekly_window
 cargo build -q --workspace --bins

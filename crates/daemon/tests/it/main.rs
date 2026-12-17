@@ -3,8 +3,20 @@
 //! The daemon's integration tests, merged into one executable (s475).
 //!
 //! Each file is a module here, so the test names are `module::test_name`. The files that need a
-//! process of their own stay beside this directory as separate targets: those that set
-//! environment variables (`git_blips`, `ssh_keys`) and those in `.mason/serial-tests.txt`.
+//! process of their own stay beside this directory as separate targets; the list, with a reason
+//! for each, is `standalone_targets::KEEP_APART`:
+//!
+//! - `nodes`, `landing_node`: set `MASON_NO_MDNS` and `MASON_NODE*`; their own `WORLDS` mutex.
+//! - `git_blips`: stub `git` on `PATH`, sets `MASON_GIT`; process-wide `SERIAL` and `STUB`.
+//! - `ssh_keys`: sets `MASON_GITHUB_URL`, `MASON_GITHUB_SSH`, `MASON_SSH_ADD`.
+//! - `scheduling`, `holds`, `wait_classes`, `stallwatch`, `taskcache_own`: in
+//!   `.mason/serial-tests.txt` (`holds` and `stallwatch` also kill or stop processes).
+//! - `leaks`: counts every step host, agent and daemon process with `ps`.
+//! - `daemon_threads`: counts the threads of its own process.
+//! - `fold_recheck_beats`: batch promote/beat state is process-wide, keyed by batch id.
+//! - `world_slots`: tests the slot lock `it` holds; sets `MASON_*_CHILD_DIR` for children.
+//! - `early_exit_demo`: a failing scenario for s545, enabled by `MASON_EARLY_EXIT_DEMO`.
+//! - `exit_runner_budget`, `git_spawn`: std only; they do not link the daemon.
 
 #[path = "../support/mod.rs"]
 mod support;

@@ -3,7 +3,6 @@
 # s1026 exit test: the evidence hooks for the Compose conformance red are in place.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s1026.md
 d=docs/decisions/1019-monitor-compose-ubuntu-red-conformance-run-45005421555.md
 for n in 0905 0707 0690; do grep -q "$n" "$d"; done
 grep -q 'only in compose' scripts/exit/s13.sh

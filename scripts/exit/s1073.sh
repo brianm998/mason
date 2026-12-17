@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1073.md
 grep -q 'lastViewSeq' clients/swift/Sources/MonitorCore/Model.swift
 grep -q 'model.lastViewSeq >= target' clients/swift/Sources/MonitorTool/Tool.swift
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then

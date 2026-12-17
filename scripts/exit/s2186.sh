@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2186 exit test: exit scripts beside the cargo suite are told its tests ran, and a step that
 # holds the suite's slots runs a fallback under that hold instead of queuing again (#2163).
 set -euo pipefail

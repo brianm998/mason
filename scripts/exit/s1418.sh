@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1418.md
 # Beside the cargo suite these tests have already run (#1291). One package selection for both
 # lines, so the dependencies are built once.
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then

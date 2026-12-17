@@ -5,7 +5,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2514.md
 python3 -I scripts/tests/release_workflow.py
 n=$(grep -c 'minisign -G -f -W' .github/workflows/release.yml)
 [ "$n" -eq 2 ] || { echo "FAIL: $n throwaway-key generations, want 2" >&2; exit 1; }

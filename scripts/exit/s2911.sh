@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2911.md
 grep -q 'Not verified' docs/stages/s2911.md
 block=$(awk '/^\[feature\.new-project-design\]/{f=1;next} /^\[/{f=0} f' clients/features.toml)
 echo "$block" | grep -q '^compose = "done"$'

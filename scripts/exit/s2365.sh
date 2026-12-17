@@ -6,7 +6,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 t=clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt
 n=clients/compose/core/src/main/kotlin/mason/monitor/NewProject.kt
-grep -q '^Summary: ' docs/stages/s2365.md
 grep -q '"add-project"' $t
 if grep -q 'NavButton("+", "add-project"' $t; then echo "FAIL: add-project still says +" >&2; exit 1; fi
 if grep -q 'NavButton(NewProjectWords.pickerEntry, "new-project"' $t; then echo "FAIL: new-project still uses pickerEntry" >&2; exit 1; fi

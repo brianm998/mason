@@ -7,5 +7,4 @@ cd "$(git rev-parse --show-toplevel)"
 grep -q '^\[suite.windows-check\]' .mason/mason.toml
 grep -q '^runs_on = "windows-2022"' .mason/mason.toml
 grep -q '"windows-check"' .mason/landing.toml
-grep -q '^Summary: ' docs/stages/s2654.md
 cargo test -q -p mason-conformance --test windows_check

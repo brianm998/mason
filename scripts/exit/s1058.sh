@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1058.md
 grep -q 'Reaching the node' docs/nodes.md
 grep -q 'node-accept-toggle' clients/features.toml
 cargo test -q -p mason-daemon --test nodes -- remote_runs

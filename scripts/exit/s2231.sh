@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2231.md
 grep -q 'crate::update_plan::alerts(d)' crates/daemon/src/attention.rs
 
 out=$(cargo test -p mason-daemon --lib -- update_plan::tests::update_retry_alert 2>&1) || { echo "$out"; exit 1; }

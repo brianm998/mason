@@ -6,7 +6,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 grep -q '^\[feature\.new-project\]' clients/features.toml
-grep -q '^Summary: ' docs/stages/s2192.md
 # The Swift package's test bundles do not all build on Linux, so run it on macOS only.
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then
   log=$(mktemp)

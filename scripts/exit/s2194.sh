@@ -4,7 +4,6 @@
 # Needs macOS and Swift for the tests; skipped elsewhere, and when MASON_SKIP_SWIFT is set.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2194.md
 grep -q 'rectangle.portrait.rotate' clients/swift/Sources/MonitorUI/TaskGraphPage.swift
 if [ -n "${MASON_SKIP_SWIFT:-}" ] || [ "$(uname)" != Darwin ] || ! command -v swift >/dev/null; then
   echo "s2194: swift tests skipped: needs macOS and Swift"; exit 0

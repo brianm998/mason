@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2120 exit test: owner waits stop holding capacity and expire to a safe default. A real daemon
 # on a scratch repository: a task that needs attention does not block admission, a low-risk card
 # takes its recommendation after the window on a driven clock and others get one reminder, an

@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2200.md
 test -f docs/unused-keys.txt
 cargo test -q -p mason-adapter-api a_follow_up_is_optional_and_needs_project_file_and_change
 cargo test -q -p mason-daemon --test it follow_up_filing

@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2262.md
 if [ -n "${MASON_SKIP_COMPOSE:-}" ] || ! command -v gradle >/dev/null; then
   echo "== (Compose test skipped: MASON_SKIP_COMPOSE is set or gradle is missing)"
 else

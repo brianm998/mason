@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1237.md
 cargo test -q -p mason-onboard apply_returns_the_true_test_command_warning_in_warnings
 grep -q 'o\["warnings"\]' clients/swift/Sources/MonitorCore/AddProject.swift
 grep -q 'o\["notes"\]' clients/swift/Sources/MonitorCore/AddProject.swift

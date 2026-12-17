@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2650 exit test (#2616): a batch reopened after a restart keeps what it already has for the same
 # head. A real daemon on a `direct-ci` project with a command CI: the daemon is killed after the
 # batch's CI run finished green; the restarted daemon reopens the batch and it lands with no new

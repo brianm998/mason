@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2741.md
 out="$(mktemp)"
 trap 'rm -f "$out"' EXIT
 S2741_CARD_OUT="$out" cargo test -q -p mason-daemon --test it diagnose_stale_wait

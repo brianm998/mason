@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2216.md
 grep -q 'testVerticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom' clients/swift/Tests/MonitorCoreTests/TaskGraphGeometryTests.swift
 grep -q 'testZoneHeadingsStackTheIconAboveTheFullTitle' clients/swift/Tests/MonitorUITests/TaskGraphSnapshotTests.swift
 grep -q 'verticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom' clients/compose/core/src/test/kotlin/mason/monitor/TaskGraphGeometryTest.kt

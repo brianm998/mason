@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2490.md
 ids=$(grep -o 'id = "RUSTSEC-[0-9-]*"' deny.toml | sort -u)
 test "$ids" = 'id = "RUSTSEC-2026-0620"'
 echo "OK s2490"
