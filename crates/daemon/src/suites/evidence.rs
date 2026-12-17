@@ -1383,6 +1383,63 @@ mod reuse_tests {
         def
     }
 
+    fn ran_on_platform(platform: Option<&str>) -> crate::suites::run::Ran {
+        use crate::suites::run::{Ran, StepFacts, Stop};
+        Ran {
+            code: 0,
+            signal: 0,
+            output: String::new(),
+            stop: Stop::No,
+            timed_out: false,
+            stalled: None,
+            ran_ms: Some(1000),
+            narrowed: false,
+            resumed: None,
+            ran_on: None,
+            host: "github".into(),
+            step: Some(StepFacts {
+                has_result: true,
+                platform: platform.map(str::to_string),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn a_base_result_from_another_os_is_not_used_as_the_base() {
+        let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        let why = crate::suites::run::platform_mismatch(&suite, &ran_on_platform(Some("Linux/X64")))
+            .expect("a Linux run is not a Windows suite's base");
+        assert!(why.contains("Linux") && why.contains("Windows"), "{why}");
+        assert!(
+            crate::suites::run::platform_mismatch(&suite, &ran_on_platform(Some("Windows/X64")))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_base_result_with_no_reported_platform_is_used_as_before() {
+        let mut suite = Suite::new("windows-check", "x", ParserKind::Regex);
+        suite.runs_on = Some("windows-2022".into());
+        assert!(crate::suites::run::platform_mismatch(&suite, &ran_on_platform(None)).is_none());
+    }
+
+    #[test]
+    fn platform_matches_maps_runner_label_families() {
+        use crate::suites::run::platform_matches as m;
+        assert!(m(Some("windows-2022"), Some("Windows/X64")));
+        assert!(!m(Some("windows-2022"), Some("Linux/X64")));
+        assert!(m(Some("ubuntu-latest"), Some("Linux")));
+        assert!(!m(Some("ubuntu-24.04"), Some("macOS/ARM64")));
+        assert!(m(Some("macos-14"), Some("macOS/ARM64")));
+        assert!(!m(Some("macos-14"), Some("Windows")));
+        assert!(m(Some("[\"windows-2022\",\"ubuntu-latest\"]"), Some("Linux/X64")));
+        assert!(!m(Some("[\"windows-2022\",\"ubuntu-latest\"]"), Some("macOS")));
+        assert!(m(None, Some("Linux/X64")));
+        assert!(m(Some("windows-2022"), None));
+    }
+
     #[test]
     fn paths_the_impact_map_sends_elsewhere_are_left_out_of_a_suite() {
         let mut def = Definition::empty();
