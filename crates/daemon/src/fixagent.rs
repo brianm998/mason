@@ -108,7 +108,11 @@ pub(crate) fn session(
         wt,
         &prompt,
         time_left,
-        format!("fix{batch}x{}", crate::daemon::now_ms()),
+        (
+            format!("fix{batch}x{}", crate::daemon::now_ms()),
+            crate::holds::SideKind::Fix,
+            None,
+        ),
         Some((format!("b{batch}"), "repair session".to_string())),
     );
     // What the session left, kept for the result the ladder records next (s2959).
