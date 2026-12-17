@@ -3,6 +3,8 @@
 //! #3051: abandoning a batch in its fix rung stops the repair session at once and the batch ends
 //! `abandoned`, with no further rung. The stop is driven through the abandon mark; nothing here
 //! asserts a duration.
+// `nix` is a Unix-only dependency, so this module is not built on Windows.
+#![cfg(unix)]
 
 use crate::support::{self, *};
 use mason_core::*;

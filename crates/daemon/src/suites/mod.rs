@@ -1102,24 +1102,6 @@ fn run_suite_observed(
             report_passes(report, suite, &j.results);
         }
         record_test_times(who, &suite.name, &ran.host, &j.results);
-        // Every test of a run the daemon ran itself from a snapshot is evidence for the tree,
-        // whatever the run covered (decision 2864).
-        {
-            let known_names: Vec<String> = known.iter().map(|k| k.test.clone()).collect();
-            let whole_run =
-                !suite.narrowed && suite.selected_tests.is_empty() && skipped_cmd.is_none();
-            record_evidence(
-                who,
-                def,
-                suite,
-                tree,
-                &ran,
-                &j,
-                &known_names,
-                &id,
-                whole_run,
-            );
-        }
         record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {

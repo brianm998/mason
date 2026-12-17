@@ -19,10 +19,6 @@ in the packages listed in `.mason/doc-test-packages.txt` (one name per line, `#`
 whole-workspace run gets `-p <name>` for each, an explicit `-p` set is cut down to the listed ones,
 an empty list runs no doc tests and an absent file keeps the old whole-workspace doc run.
 
-`skip` in `.mason/run.json` lists tests the daemon already knows are green on this tree: they are left
-out of every shard's share (a binary whose share is then empty is skipped) and the shard prints
-`test-shard: N credited test(s) not run`.
-
 `first` in `.mason/run.json` lists the task's own reds. For each executable, a shard first runs the
 names of `first` that are in its share (one invocation, `--exact`); when that fails it stops: no
 other executable and no doc test runs, `test-shard: stopped at a red from the first list` is printed
@@ -509,9 +505,6 @@ def main():
         raise SystemExit(f"test-shard: shard {shard} is not one of 1..{shards} (set MASON_SHARD)")
     lists = [set(l) for l in lists]
     first = set(plan.get("first") or [])
-    # Tests the daemon already knows are green on this tree (decision 2864): left out of `mine`.
-    skip = set(plan.get("skip") or [])
-    credited_total = 0
 
     penv, flags, filters, libtest = split_cargo(words)
     lt_flags, wanted, exact = split_libtest(libtest)
@@ -550,9 +543,6 @@ def main():
                         matched.add(w)
                 cands = [n for n in cands if name_matches(n, wanted, exact)]
             mine = [n for n in cands if shard_of(lists, n, shards) == shard]
-            if skip:
-                credited_total += sum(1 for n in mine if n in skip)
-                mine = [n for n in mine if n not in skip]
             if not mine:
                 continue
             kept = len(mine)
@@ -643,9 +633,6 @@ def main():
                     matched.add(w)
             cands = [n for n in docs if name_matches(n, wanted, exact)]
         mine = [n for n in cands if shard_of(lists, n, shards) == shard]
-        if skip:
-            credited_total += sum(1 for n in mine if n in skip)
-            mine = [n for n in mine if n not in skip]
         doc_cmd = doc_flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
         kept_total += len(mine)
     if doc_cmd:
@@ -654,8 +641,6 @@ def main():
         if rc != 0:
             failed.append("doc tests")
     unmatched = [w for w in dict.fromkeys(wanted) if w not in matched]
-    if credited_total:
-        print(f"test-shard: {credited_total} credited test(s) not run")
     for w in unmatched:
         print(f"test-shard: name matched no test: {w}")
     print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "

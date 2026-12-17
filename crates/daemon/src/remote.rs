@@ -278,10 +278,6 @@ pub fn environmental(e: &str) -> Option<&str> {
 /// names) from the step to the point where its `RunSpec` is built; it is not sent as such.
 pub const FIRST_TESTS_ENV: &str = "MASON_FIRST_TESTS";
 
-/// The tests already green on this tree for a host kind (#2871): the kind on the first line, one
-/// name per line after it. It goes to `.mason/run.json` as `skip`, not to the runner's environment.
-pub const SKIP_TESTS_ENV: &str = "MASON_SKIP_TESTS";
-
 /// What a run needs. Everything here comes from MASON's pinned definition and its own state,
 /// never from the task's tree.
 #[derive(Clone, Debug)]
@@ -310,9 +306,6 @@ pub struct RunSpec {
     /// The task's own reds, which each shard runs before its other tests (`.mason/run.json`
     /// `first`, read by scripts/test-shard.py). Empty: no test goes first.
     pub first: Vec<String>,
-    /// Tests the daemon already knows are green on this tree (`.mason/run.json` `skip`, read by
-    /// scripts/test-shard.py): they are left out of every shard. Empty: none.
-    pub skip: Vec<String>,
     /// What a shard's runner runs instead of `command`.
     pub shard_command: Option<String>,
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
@@ -1657,37 +1650,6 @@ pub fn env_backoff(base: Duration, n: u32) -> Duration {
     base * (1u32 << n.min(6))
 }
 
-/// The `MASON_SKIP_TESTS` value: the host kind on the first line, then one name per line.
-pub fn skip_env_value(kind: &str, names: &[String]) -> String {
-    let mut v = kind.to_string();
-    for n in names {
-        v.push('\n');
-        v.push_str(n);
-    }
-    v
-}
-
-/// Move the skip list out of a spec's env into `spec.skip`, when it was made for `kind`.
-pub fn take_skip(spec: &mut RunSpec, kind: &str) {
-    let Some(at) = spec
-        .env
-        .iter()
-        .position(|(k, _)| k == SKIP_TESTS_ENV)
-    else {
-        return;
-    };
-    let (_, v) = spec.env.remove(at);
-    let mut lines = v.lines();
-    if lines.next() == Some(kind) && spec.shard_command.is_some() {
-        let skip: Vec<String> = lines.map(str::to_string).collect();
-        let union: std::collections::BTreeSet<&String> = spec.shard_lists.iter().flatten().collect();
-        spec.skip = skip
-            .into_iter()
-            .filter(|n| union.is_empty() || union.contains(n))
-            .collect();
-    }
-}
-
 /// `.mason/run.json`: what the runner is told, from the pinned definition.
 pub fn run_json(spec: &RunSpec) -> String {
     let env: serde_json::Map<String, serde_json::Value> = spec
@@ -1737,7 +1699,6 @@ pub fn run_json(spec: &RunSpec) -> String {
         "matrix": spec.active(),
         "shard_lists": spec.shard_lists,
         "first": spec.first,
-        "skip": spec.skip,
         "shard_command": spec.shard_command,
     })
     .to_string()
@@ -6051,10 +6012,21 @@ fn orphan_after_ms(site: &Site) -> u64 {
 /// Cancel an adopted run nobody will collect, delete its ref, end its record and remove its
 /// hold.
 pub fn cancel_hold(site: &Site, holds: &Path, record: &Path) {
+    cancel_hold_by(site, holds, record, "backstop");
+}
+
+/// Write `by` as who cancels the run of `record`; gives the record.
+fn mark_cancelled(record: &Path, by: &str) -> Option<State> {
+    let mut st = State::load(record)?;
+    st.cancelled_by = by.into();
+    st.save(record);
+    Some(st)
+}
+
+/// [`cancel_hold`] recording `by` as who cancelled the run (`cancelled_by`).
+pub fn cancel_hold_by(site: &Site, holds: &Path, record: &Path, by: &str) {
     let Some(id) = record_id(record) else { return };
-    if let Some(mut st) = State::load(record) {
-        st.cancelled_by = "backstop".into();
-        st.save(record);
+    if let Some(mut st) = mark_cancelled(record, by) {
         cancel(site, &st);
         delete_ref(site, &mut st, record);
     }
@@ -6200,7 +6172,7 @@ fn site_of_state(d: &Arc<Daemon>, st: &State) -> Option<Site> {
 /// Cancel the GitHub run behind `record` now (a check superseded on another tree, #823): its
 /// run is cancelled, its ref deleted, its record ended and its hold removed, which gives the
 /// units back. `false`: there is no such run out.
-pub fn cancel_record(d: &Arc<Daemon>, record: &Path) -> bool {
+pub fn cancel_record(d: &Arc<Daemon>, record: &Path, by: &str) -> bool {
     let Some(st) = State::load(record) else {
         return false;
     };
@@ -6210,7 +6182,7 @@ pub fn cancel_record(d: &Arc<Daemon>, record: &Path) -> bool {
     let Some(site) = site_of_state(d, &st) else {
         return false;
     };
-    cancel_hold(&site, &holds_dir(&d.cfg.hosts_dir()), record);
+    cancel_hold_by(&site, &holds_dir(&d.cfg.hosts_dir()), record, by);
     true
 }
 
@@ -7032,7 +7004,6 @@ pub fn spec_for(
         only: vec![],
         shard_lists: vec![],
         first: vec![],
-        skip: vec![],
         shard_command: None,
         partial_lists: false,
         shards_wanted: 0,
@@ -7875,7 +7846,6 @@ mod tests {
             only: vec![],
             shard_lists: vec![],
             first: vec![],
-            skip: vec![],
             shard_command: None,
             partial_lists: false,
             shards_wanted: 0,
@@ -13841,6 +13811,24 @@ mod tests {
                 (!gh.dispatches.lock().unwrap().is_empty() && *gh.looks.lock().unwrap() >= 1)
                     .then_some(StopWhy::Detached)
             }
+        }
+
+        #[test]
+        fn a_cancel_by_record_says_who_cancelled() {
+            token();
+            let r = repo();
+            let t = tempfile::tempdir().unwrap();
+            let zip = artifact(t.path(), GREEN, 0, None);
+            let gh = FakeGh::new(&r, &zip, Mode::Normal);
+            let s = site(&r, gh.clone(), clock(), false);
+            let logs = tempfile::tempdir().unwrap();
+            execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test()).unwrap();
+            let rec = record_path(logs.path(), ID);
+            assert!(mark_cancelled(&rec, "yield to #7").is_some());
+            assert_eq!(State::load(&rec).unwrap().cancelled_by, "yield to #7");
+            // The cancel itself ends the record, with the same name on it.
+            cancel_hold_by(&s, &logs.path().join("holds"), &rec, "yield to #8");
+            assert!(State::load(&rec).is_none());
         }
 
         #[test]
