@@ -226,7 +226,6 @@ pub fn run_whole_ranked(
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),

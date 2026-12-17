@@ -203,11 +203,11 @@ impl Judge for DaemonJudge {
                     .with_why(format!("the `[ci]` adapter cannot start: {e}")))
             }
         };
-        Ok(ci_read::read_rerunning(
+        Ok(ci_read::read_rerunning_persisted(
             adapter.as_ref().map(|(a, _)| a.as_ref()),
             &which,
             sha,
-            ci_read::requested(),
+            &self.d.cfg.data_dir.join("release-ci-reruns"),
         ))
     }
 
@@ -588,18 +588,30 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
             ci_override: job.ci_override.clone(),
         })
     })();
-    add(
-        "gate",
-        facts.and_then(|f| {
-            gate(&f).map(|_| ()).map_err(|g| {
-                if g.gate == mason_releases::release_run::Gate::CiNotGreen {
-                    format!("{}{}", g.reason, ci_read::suffix(&reading))
-                } else {
-                    g.reason
-                }
-            })
-        }),
-    );
+    // Pending CI is not an error: the build waits for it (task 3060).
+    let mut waiting = false;
+    let gate_res = facts.and_then(|f| {
+        gate(&f).map(|_| ()).map_err(|g| {
+            if g.gate == mason_releases::release_run::Gate::CiNotGreen {
+                waiting = reading.pending;
+                format!("{}{}", g.reason, ci_read::suffix(&reading))
+            } else {
+                g.reason
+            }
+        })
+    });
+    if waiting {
+        gates.push(json!({
+            "gate": "gate",
+            "ok": true,
+            "reason": format!(
+                "CI is still running: the build will wait up to {} min",
+                c.train.ci_wait.max_minutes
+            ),
+        }));
+    } else {
+        add("gate", gate_res);
+    }
     let build = plan
         .next_build
         .max(w.next_build_number(job.project, &c.train.name));

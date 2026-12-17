@@ -1107,6 +1107,9 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
+    if place.is_some_and(|(_, s)| s.github_only) {
+        site = site.never_here();
+    }
     if let Some(left) = pickup_left {
         site.pickup_timeout = site.pickup_timeout.min(left);
     }
@@ -1717,6 +1720,11 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
+    let site = if ps.github_only {
+        site.never_here()
+    } else {
+        site
+    };
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),

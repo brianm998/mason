@@ -1045,7 +1045,7 @@ fn run_session(
         &format!("#{} refine", t.id.0),
         rank,
         needs,
-        &|| true,
+        &crate::fallback::slot_alive(d, t.id),
         &mut |_why| {},
     ) {
         Ok(s) => s,
