@@ -2322,7 +2322,7 @@ fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
     flag
 }
 
-fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
+pub(crate) fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
     }
@@ -2738,6 +2738,81 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .unwrap_or_default()
 }
 
+/// Why `task` is difficult to merge (#3052), or None: a conflict with the base, a semantic
+/// overlap, conflicts with two or more waiting tasks, or a change to a `[plan] hotspots` file.
+fn difficult_of(
+    d: &Daemon,
+    pid: ProjectId,
+    task: u64,
+    files: &std::collections::BTreeSet<String>,
+    cfg: &LandingConfig,
+) -> Option<String> {
+    let (base, semantic, conflicting) = {
+        let g = d.landing.lock();
+        match g.predict.get(&pid) {
+            Some(p) => (
+                p.base_conflict(task).cloned(),
+                !p.semantic_base(task).is_empty()
+                    || p.semantic_pairs()
+                        .iter()
+                        .any(|(a, b, _)| *a == task || *b == task),
+                p.apart_of(task).len(),
+            ),
+            None => (None, false, 0),
+        }
+    };
+    plan::difficult_reason(base.as_deref(), semantic, conflicting, files, &cfg.hotspots)
+}
+
+/// Say on each difficult waiting task why it is, and whether its conflict with the base is
+/// already resolved (#3052).
+fn note_difficult(d: &Daemon, pid: ProjectId, cfg: &LandingConfig, normal: &[Candidate], waiting: &[Wait]) {
+    let Some(p) = d.project(pid) else { return };
+    for c in normal.iter().filter(|c| c.difficult) {
+        let Some(w) = waiting.iter().find(|w| w.task.0 == c.id) else {
+            continue;
+        };
+        let Some(why) = difficult_of(d, pid, c.id, &w.footprint.files, cfg) else {
+            continue;
+        };
+        let ahead = if mason_landing::ahead::exists(&p.path, c.id, &w.head) {
+            ", resolved ahead"
+        } else {
+            ""
+        };
+        let text = format!("difficult: {why}{ahead}");
+        d.progress_report(w.run, |p, now| p.set_message(&text, now));
+    }
+}
+
+/// A conflict with the base that could not be resolved ahead (#3052) sends the task back to
+/// development before any batch. False when the task is no longer waiting at that head (a batch
+/// took it): then nothing is sent and assembly decides as before.
+pub(crate) fn send_back_unresolved(d: &Arc<Daemon>, pid: ProjectId, task: u64, head: &str, files: &str) -> bool {
+    let waiting = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .is_some_and(|q| q.iter().any(|w| w.task.0 == task && w.head == head));
+    if !waiting {
+        return false;
+    }
+    let files = files.trim().replace('\n', ", ");
+    take(d, pid, TaskId(task));
+    deliver(
+        d,
+        TaskId(task),
+        Verdict::Conflict {
+            reason: format!("conflicts with the base in {files}; resolving it ahead was refused"),
+            feedback: format!(
+                "Your change conflicts with the base branch in: {files}. Resolving it while the task waited to land did not produce a merge that keeps what both sides meant. Bring in the latest base branch and resolve it."
+            ),
+        },
+    );
+    true
+}
+
 /// File in a task directory: the semantic findings of the last send-back and the head they were for.
 const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
 
@@ -2932,12 +3007,13 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
     } else {
         moving.len()
     };
-    plan::plan_groups(
+    plan::plan_groups_d(
         &normal,
         landing_clock(d),
         cfg.window,
         effective_max_size(d, pid, &cfg),
         others,
+        cfg.difficult_max,
     )
 }
 
@@ -2993,6 +3069,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
             passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+            difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
     }
     Some((normal, cfg))
@@ -3414,6 +3491,7 @@ fn form_and_start(
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
                     passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+                    difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
             }
         }
@@ -3431,6 +3509,7 @@ fn form_and_start(
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
     note_overlaps(d, &normal, &waiting);
+    note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
     // `moving.len()` is what the plan sees; the setting makes the window always count.
@@ -3451,7 +3530,7 @@ fn form_and_start(
         guard += 1;
         let max_size = effective_max_size(d, pid, &cfg);
         let window = if closing { Duration::ZERO } else { cfg.window };
-        match plan::form_batch(&normal, now, window, max_size, others) {
+        match plan::form_batch_d(&normal, now, window, max_size, others, cfg.difficult_max) {
             Formation::Empty => {
                 if closing {
                     d.landing.lock().close_window.remove(&pid);
@@ -3669,7 +3748,7 @@ fn moving_tasks(d: &Daemon, pid: ProjectId) -> Vec<u64> {
     v
 }
 
-fn take(d: &Daemon, pid: ProjectId, task: TaskId) {
+pub(crate) fn take(d: &Daemon, pid: ProjectId, task: TaskId) {
     if let Some(q) = d.landing.lock().waiting.get_mut(&pid) {
         q.retain(|w| w.task != task);
     }
@@ -13680,16 +13759,28 @@ impl Runner {
         // lands while it goes on.
         let mut red = red;
         let mut red_pair = red_pair;
+        // A small batch on suites that run off this Mac: each member but the last alone, all
+        // at once, instead of halving (probe k of N, in the split progress). The runner takes
+        // three sets at a time, so a batch of four fits in one round.
+        let probe_members = side_by_side && ids.len() > 1 && ids.len() <= 4;
+        let mut red_probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+            let n = sets.len();
+            let mut out = red_many(sets);
+            out.resize(n, false);
+            out
+        };
         // Nothing lands early on this path: the sub-batch search above is the one that does.
         let mut passed = |_: &[u64]| {};
         let found = if let [one] = ids[..] {
             // One task blamed by impact: it is run before it is parked (#2397).
             plan::pin_single(one, &mut red, &mut shares)
         } else {
-            plan::pin_early_checked(
+            plan::pin_early_probed(
                 &ids,
                 guess,
                 &mut red,
+                probe_members
+                    .then_some(&mut red_probe as &mut dyn FnMut(&[Vec<u64>]) -> Vec<bool>),
                 side_by_side
                     .then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
                 &mut passed,
@@ -16202,6 +16293,7 @@ mod tests {
             predicted_apart: Default::default(),
             lane: plan::Lane::Rust,
             passed_over: 0,
+            difficult: false,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -16822,6 +16914,7 @@ mod tests {
             predicted_apart: Default::default(),
             lane: Default::default(),
             passed_over: 0,
+            difficult: false,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
