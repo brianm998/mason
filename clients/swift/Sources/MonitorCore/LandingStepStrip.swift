@@ -25,6 +25,11 @@ public struct StepChip: Equatable {
 public struct StepStripLine: Equatable {
     public let text: String
     public let style: StepStyle
+
+    public init(text: String, style: StepStyle) {
+        self.text = text
+        self.style = style
+    }
 }
 
 /// The step strip of one live batch (#2660): the planned steps, the current one's progress, the
