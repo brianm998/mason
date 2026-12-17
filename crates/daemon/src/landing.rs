@@ -2764,7 +2764,7 @@ fn apart_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTreeSet
 }
 
 /// Run `f` on the project's conflict predictions, under the landing lock (so keep it short).
-pub(crate) fn with_predict<R>(
+pub fn with_predict<R>(
     d: &Daemon,
     pid: ProjectId,
     f: impl FnOnce(&mut crate::conflictpredict::Predict) -> R,
@@ -2947,11 +2947,12 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
                 && c.predicted_apart.contains(&earlier)
                 && !c.apart_from.contains(&earlier)
         });
-        let text = if predicted {
-            format!("predicted conflict with #{earlier}")
+        let kind = if predicted {
+            plan::KeptApartKind::Predicted
         } else {
-            format!("overlaps #{earlier}")
+            plan::KeptApartKind::Resolved
         };
+        let text = kind.phrase(earlier);
         out.push(QueueWait {
             task: later,
             behind: earlier,
@@ -3066,6 +3067,128 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
     )
 }
 
+/// A queued task a running batch keeps out: a trial merge predicted a conflict with one of its
+/// tasks (#2958).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunKept {
+    pub task: u64,
+    pub from_task: u64,
+    pub from_batch: u64,
+    pub kind: plan::KeptApartKind,
+}
+
+/// What the views draw of the plan besides the groups themselves (#2958).
+#[derive(Clone, Debug, Default)]
+pub struct PlanExtras {
+    /// Queued tasks' ranks (priority, then age): the priority is `rank / 1e9`.
+    pub ranks: std::collections::BTreeMap<u64, u64>,
+    /// Tasks of the groups flagged land-now.
+    pub land_now: BTreeSet<u64>,
+    /// Queued tasks kept out by a running batch.
+    pub from_running: Vec<RunKept>,
+    /// What keeps the first group from starting beside the running batches, and the cap.
+    pub first_blocker: Option<plan::Blocker>,
+    pub parallel: usize,
+}
+
+/// The priority a rank stands for ("urgent" | "high" | "normal" | "low").
+pub fn priority_of_rank(rank: u64) -> &'static str {
+    match rank / 1_000_000_000 {
+        0 => "urgent",
+        1 => "high",
+        2 => "normal",
+        _ => "low",
+    }
+}
+
+/// The project's running batches: row id and footprint.
+pub fn running_footprints(d: &Daemon, pid: ProjectId) -> Vec<(u64, Footprint)> {
+    d.landing
+        .lock()
+        .running
+        .get(&pid)
+        .map(|v| {
+            v.iter()
+                .map(|r| {
+                    (
+                        r.link.batch.load(std::sync::atomic::Ordering::SeqCst),
+                        r.footprint.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rank, land-now marks, what running batches keep out and what blocks the first group (read
+/// only). `groups` is [`planned_groups`].
+pub fn plan_extras(d: &Daemon, pid: ProjectId, groups: &[plan::PlannedGroup]) -> PlanExtras {
+    let Some((normal, cfg)) = planned_candidates(d, pid) else {
+        return PlanExtras::default();
+    };
+    let running = running_footprints(d, pid);
+    let mut out = PlanExtras {
+        ranks: normal.iter().map(|c| (c.id, c.rank)).collect(),
+        parallel: cfg.parallel,
+        ..Default::default()
+    };
+    let waiting: Vec<Wait> = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    for w in &waiting {
+        if matches!(
+            flag_of(d, w).as_deref(),
+            Some("now" | crate::suites::LAND_NOW_RUNNING)
+        ) {
+            out.land_now.insert(w.task.0);
+        }
+    }
+    // Every open batch of the project (one in its post-land tier too) keeps out the tasks a
+    // trial merge predicted to conflict with its members.
+    let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    let open: Vec<mason_store::BatchRow> = d
+        .store
+        .batches(Some(&pname), 50)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.finished_at.is_none())
+        .collect();
+    for b in &open {
+        let batch = &b.id;
+        let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+        let done: Vec<u64> = ids(&b.landed).into_iter().chain(ids(&b.parked)).collect();
+        let members: Vec<u64> = ids(&b.tasks)
+            .into_iter()
+            .filter(|t| !done.contains(t))
+            .collect();
+        for c in &normal {
+            if let Some(m) = members.iter().find(|m| c.predicted_apart.contains(m)) {
+                out.from_running.push(RunKept {
+                    task: c.id,
+                    from_task: *m,
+                    from_batch: *batch,
+                    kind: plan::KeptApartKind::Predicted,
+                });
+            }
+        }
+    }
+    if let Some(first) = groups.first() {
+        let fp = first
+            .tasks
+            .iter()
+            .filter_map(|t| waiting.iter().find(|w| w.task.0 == *t))
+            .map(|w| w.footprint.clone())
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or_default();
+        out.first_blocker = plan::alongside_blocker(&running, &fp, cfg.parallel);
+    }
+    out
+}
+
 /// Why each queued task is kept behind another, read-only (the views show it on the card).
 pub fn queue_waits(d: &Daemon, pid: ProjectId) -> Vec<QueueWait> {
     planned_candidates(d, pid)
@@ -3109,6 +3232,9 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         {
             continue;
         }
+        // Read before the literal: its guard would live to the end of the statement, and
+        // `difficult_of` takes the same lock.
+        let passed_over = d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0);
         normal.push(Candidate {
             id: w.task.0,
             rank: w.rank,
@@ -3117,7 +3243,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             apart_from: apart_of(d, pid, w.task.0),
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
-            passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+            passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
     }
@@ -3532,6 +3658,7 @@ fn form_and_start(
                         }
                     }
                 }
+                let passed_over = d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0);
                 normal.push(Candidate {
                     id: w.task.0,
                     rank: w.rank,
@@ -3540,7 +3667,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
-                    passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+                    passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
             }

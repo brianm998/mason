@@ -2094,6 +2094,42 @@ message BatchLine {
   string eta_text = 32;
   uint64 eta_green_ms = 33;
   uint64 eta_red_round_ms = 34;
+  // #2958: the landing lane ("rust" | "clients"), "client-only" for clients (empty for rust),
+  // the best member priority ("urgent" | "high" | "normal" | "low"), the batch's place among the
+  // running ones in words ("running 1st of 2 · high priority"), and the queued tasks this batch
+  // keeps out (the other side of their `kept_apart`). `waits_on` is reserved for a batch stacked
+  // on another; the daemon does not fill it yet.
+  string lane = 35;
+  string lane_text = 36;
+  string priority = 37;
+  string rank_text = 38;
+  repeated KeptApart kept_apart = 39;
+  optional Blocker waits_on = 40;
+}
+
+// #2958: a queued task kept out of a batch (or group), and by what.
+message KeptApart {
+  uint64 task = 1;
+  // The task it is kept apart from (0: none, e.g. a full group) and that task's batch, when the
+  // batch has formed (`from_batch`) or is the planned group `from_group` (1-based, 0: none).
+  uint64 from_task = 2;
+  uint64 from_batch = 3;
+  uint32 from_group = 4;
+  // "predicted" | "resolved" | "same_behaviour" | "lane" | "max_size".
+  string kind = 5;
+  // "#2420: predicted conflict with #2769 (batch #1616)".
+  string text = 6;
+}
+
+// #2958: what keeps a group from starting beside the running batches.
+message Blocker {
+  // "cap" | "overlap".
+  string kind = 1;
+  uint64 batch = 2;
+  repeated string files = 3;
+  repeated string suites = 4;
+  // "shares crates/daemon/src/http.rs with batch #1616" or "1 of 1 Rust batch running".
+  string text = 5;
 }
 
 // The landing step a batch is in now: "step 6 of 9: suites (round 1)".
@@ -2357,6 +2393,17 @@ message PlannedGroup {
   // #3010: "lands ~07:25": when the group's tasks land, from the batch ahead and the recent
   // batch length. Empty when not known.
   string lands_text = 8;
+  // #2958: the group's lane, "rust" | "clients", and "client-only" for clients (empty for rust).
+  string lane = 9;
+  string lane_text = 10;
+  // The best member priority and where the group lands: "lands 2nd · high priority" (with
+  // "land now" first when its first member is flagged).
+  string priority = 11;
+  string rank_text = 12;
+  // Why each task is not in an earlier group or batch.
+  repeated KeptApart kept_apart = 13;
+  // What the group waits on to start (also in `starts`); absent when nothing.
+  optional Blocker waits_on = 14;
 }
 
 // One batch of a project, in the history list.

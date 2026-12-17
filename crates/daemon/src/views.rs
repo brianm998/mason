@@ -2686,9 +2686,13 @@ impl<'a> Ctx<'a> {
             eta_red_round_ms: estimate.as_ref().and_then(|e| e.red_round_ms).unwrap_or(0),
             fix_line: String::new(),
             rung_line: String::new(),
+            ..Default::default()
         };
         let line = {
             let mut line = line;
+            if open {
+                self.badge_batch(b, &mut line);
+            }
             let (_, fixes, live, rungs) = self.fix_view(b);
             line.fix_line = crate::fixvisible::fix_line(live.as_ref(), &fixes);
             line.rung_line = crate::fixvisible::rung_line(&rungs, &fixes);
@@ -2698,6 +2702,50 @@ impl<'a> Ctx<'a> {
             crate::github_links::check_batch(&base, &line);
         }
         line
+    }
+
+    /// A running batch's lane, priority, place among the running ones and the queued tasks it
+    /// keeps out (#2958).
+    fn badge_batch(&self, b: &mason_store::BatchRow, line: &mut BatchLine) {
+        let Some(pid) = self
+            .d
+            .projects()
+            .iter()
+            .find(|(_, p)| p.id == b.project)
+            .map(|(i, _)| *i)
+        else {
+            return;
+        };
+        let running = crate::landing::running_footprints(self.d, pid);
+        if let Some((_, fp)) = running.iter().find(|(id, _)| *id == b.id) {
+            line.lane = fp.lane.name().into();
+            line.lane_text = fp.lane.badge().into();
+        }
+        let mut ids: Vec<u64> = running.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let best = line
+            .tasks
+            .iter()
+            .filter_map(|t| self.w.tasks.get(&TaskId(*t)))
+            .map(|t| t.priority)
+            .min();
+        let prio = match best {
+            Some(Priority::Urgent) => "urgent",
+            Some(Priority::High) => "high",
+            Some(Priority::Normal) => "normal",
+            Some(Priority::Low) => "low",
+            None => "",
+        };
+        line.priority = prio.into();
+        if let Some(p) = ids.iter().position(|id| *id == b.id) {
+            let mut t = format!("running {} of {}", ordinal_word(p + 1), ids.len());
+            if !prio.is_empty() {
+                t.push_str(&format!(" · {prio} priority"));
+            }
+            line.rank_text = t;
+        }
+        let extras = crate::landing::plan_extras(self.d, pid, &[]);
+        line.kept_apart = keeps_out(&extras.from_running, b.id);
     }
 
     /// The batch as one thing (s788): its state in words, severity, time in the phase and the
@@ -2961,8 +3009,15 @@ impl<'a> Ctx<'a> {
                 .map(|b| self.batch_line(b, live, histories, in_flight))
                 .collect();
             let groups = crate::landing::planned_groups(self.d, pid);
+            let extras = crate::landing::plan_extras(self.d, pid, &groups);
             let behind = follows_batch(&groups, &crate::landing::queue_waits(self.d, pid));
-            let first = self.first_group_starts(pid, &c.project, &c.freezes, &groups);
+            let first = self.first_group_starts(
+                pid,
+                &c.project,
+                &c.freezes,
+                &groups,
+                extras.first_blocker.as_ref(),
+            );
             c.holds = self.hold_reasons(pid, &c.project, &c.freezes, !groups.is_empty());
             c.planned = groups
                 .iter()
@@ -2975,6 +3030,7 @@ impl<'a> Ctx<'a> {
                         line.ends_text = format!("after #{n}'s batch lands");
                         line.starts = line.ends_text.clone();
                     }
+                    badge_planned(&mut line, i, &groups, &extras);
                     line
                 })
                 .collect();
@@ -3098,8 +3154,9 @@ impl<'a> Ctx<'a> {
         project: &str,
         freezes: &[FreezeLine],
         groups: &[mason_landing::plan::PlannedGroup],
+        blocker: Option<&mason_landing::plan::Blocker>,
     ) -> String {
-        use mason_landing::plan::GroupEnd;
+        use mason_landing::plan::{Blocker, GroupEnd};
         let Some(first) = groups.first() else {
             return String::new();
         };
@@ -3138,6 +3195,10 @@ impl<'a> Ctx<'a> {
         let cap = crate::landing::load_config(self.d, pid)
             .map(|c| c.parallel.max(1))
             .unwrap_or(1);
+        if let Some(Blocker::Overlap { batch, .. }) = blocker {
+            // A running batch shares a file or suite with the group: it waits for that one.
+            return format!("after batch #{batch} lands");
+        }
         if running.len() >= cap {
             // The oldest running batch lands first.
             let oldest = running.iter().min().copied().unwrap_or(0);
@@ -3822,6 +3883,124 @@ fn planned_line(i: usize, g: &mason_landing::plan::PlannedGroup, starts: String)
         window_left_s: left,
         can_close_window: i == 0 && ends == "window",
         lands_text: String::new(),
+        ..Default::default()
+    }
+}
+
+/// "1st", "2nd", "3rd", "4th", ...
+fn ordinal_word(n: usize) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+/// The badge text of a kept-apart task, one function for groups and batches:
+/// "#2420: predicted conflict with #2769 (batch #1616)".
+fn kept_text(
+    task: u64,
+    kind: mason_landing::plan::KeptApartKind,
+    from_task: u64,
+    from_batch: u64,
+    from_group: u32,
+) -> String {
+    let mut s = format!("#{task}: {}", kind.phrase(from_task));
+    if from_batch > 0 {
+        s.push_str(&format!(" (batch #{from_batch})"));
+    } else if from_group > 0 && kind != mason_landing::plan::KeptApartKind::Lane {
+        s.push_str(&format!(" (group {from_group})"));
+    }
+    s
+}
+
+fn kept_line(
+    task: u64,
+    kind: mason_landing::plan::KeptApartKind,
+    from_task: u64,
+    from_batch: u64,
+    from_group: u32,
+) -> mason_protocol::KeptApart {
+    mason_protocol::KeptApart {
+        task,
+        from_task,
+        from_batch,
+        from_group,
+        kind: kind.name().into(),
+        text: kept_text(task, kind, from_task, from_batch, from_group),
+    }
+}
+
+/// The queued tasks batch `batch` keeps out: the other side of their `kept_apart`.
+fn keeps_out(kept: &[crate::landing::RunKept], batch: u64) -> Vec<mason_protocol::KeptApart> {
+    kept.iter()
+        .filter(|k| k.from_batch == batch)
+        .map(|k| kept_line(k.task, k.kind, k.from_task, k.from_batch, 0))
+        .collect()
+}
+
+/// Fill a planned group's lane, rank, kept-apart reasons and what it waits on (#2958).
+fn badge_planned(
+    line: &mut PlannedGroup,
+    i: usize,
+    groups: &[mason_landing::plan::PlannedGroup],
+    x: &crate::landing::PlanExtras,
+) {
+    let g = &groups[i];
+    line.lane = g.lane.name().into();
+    line.lane_text = g.lane.badge().into();
+    let best = g
+        .tasks
+        .iter()
+        .filter_map(|t| x.ranks.get(t))
+        .min()
+        .copied();
+    let prio = best.map_or("", crate::landing::priority_of_rank);
+    line.priority = prio.into();
+    let mut rank = String::new();
+    if g.tasks.first().is_some_and(|t| x.land_now.contains(t)) {
+        rank.push_str("land now · ");
+    }
+    rank.push_str(&format!("lands {}", ordinal_word(i + 1)));
+    if !prio.is_empty() {
+        rank.push_str(&format!(" · {prio} priority"));
+    }
+    line.rank_text = rank;
+    for k in &g.kept_apart {
+        let from_group = groups[..i]
+            .iter()
+            .position(|e| e.tasks.contains(&k.from_task))
+            .map_or(0, |p| p as u32 + 1);
+        line.kept_apart
+            .push(kept_line(k.task, k.kind, k.from_task, 0, from_group));
+    }
+    for k in x.from_running.iter().filter(|k| g.tasks.contains(&k.task)) {
+        line.kept_apart
+            .push(kept_line(k.task, k.kind, k.from_task, k.from_batch, 0));
+    }
+    if i == 0 {
+        if let Some(b) = &x.first_blocker {
+            use mason_landing::plan::Blocker;
+            line.waits_on = Some(mason_protocol::Blocker {
+                kind: b.kind().into(),
+                batch: match b {
+                    Blocker::Overlap { batch, .. } => *batch,
+                    Blocker::Cap { .. } => 0,
+                },
+                files: match b {
+                    Blocker::Overlap { files, .. } => files.clone(),
+                    Blocker::Cap { .. } => vec![],
+                },
+                suites: match b {
+                    Blocker::Overlap { suites, .. } => suites.clone(),
+                    Blocker::Cap { .. } => vec![],
+                },
+                text: b.text(x.parallel),
+            });
+        }
     }
 }
 
@@ -5697,6 +5876,96 @@ mod banner_level_tests {
 mod landing_card_tests {
     use super::*;
 
+    #[test]
+    fn planned_groups_carry_lane_rank_and_kept_apart() {
+        use crate::landing::{PlanExtras, RunKept};
+        use mason_landing::plan::{
+            Blocker, GroupEnd, KeptApart, KeptApartKind, Lane, PlannedGroup as G,
+        };
+        let groups = [
+            G {
+                tasks: vec![2769],
+                end: GroupEnd::MaxSize,
+                lane: Lane::Rust,
+                kept_apart: vec![],
+            },
+            G {
+                tasks: vec![2900],
+                end: GroupEnd::EndOfQueue,
+                lane: Lane::Clients,
+                kept_apart: vec![KeptApart {
+                    task: 2900,
+                    from_task: 2769,
+                    kind: KeptApartKind::Lane,
+                }],
+            },
+            G {
+                tasks: vec![2420, 2421],
+                end: GroupEnd::EndOfQueue,
+                lane: Lane::Rust,
+                kept_apart: vec![KeptApart {
+                    task: 2421,
+                    from_task: 2769,
+                    kind: KeptApartKind::Resolved,
+                }],
+            },
+        ];
+        let x = PlanExtras {
+            ranks: [(2769, 2_000_000_000 + 2769), (2420, 1_000_000_000 + 2420)].into(),
+            from_running: vec![RunKept {
+                task: 2420,
+                from_task: 2769,
+                from_batch: 1616,
+                kind: KeptApartKind::Predicted,
+            }],
+            first_blocker: Some(Blocker::Cap {
+                lane: Lane::Rust,
+                running: 1,
+            }),
+            parallel: 1,
+            ..Default::default()
+        };
+        let line = |i| {
+            let mut l = planned_line(i, &groups[i], String::new());
+            badge_planned(&mut l, i, &groups, &x);
+            l
+        };
+        let (a, b, c) = (line(0), line(1), line(2));
+        assert_eq!((a.lane.as_str(), a.lane_text.as_str()), ("rust", ""));
+        assert_eq!(a.rank_text, "lands 1st · normal priority");
+        assert_eq!(a.waits_on.as_ref().unwrap().text, "1 of 1 Rust batch running");
+        assert_eq!((b.lane.as_str(), b.lane_text.as_str()), ("clients", "client-only"));
+        assert_eq!(b.kept_apart[0].text, "#2900: client-only, lands in its own batch");
+        assert_eq!(b.kept_apart[0].from_group, 1);
+        assert_eq!(c.rank_text, "lands 3rd · high priority");
+        let texts: Vec<&str> = c.kept_apart.iter().map(|k| k.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "#2421: overlaps #2769 (group 1)",
+                "#2420: predicted conflict with #2769 (batch #1616)"
+            ]
+        );
+        assert!(c.waits_on.is_none());
+    }
+
+    #[test]
+    fn a_running_batch_names_the_tasks_it_keeps_out() {
+        use crate::landing::RunKept;
+        use mason_landing::plan::KeptApartKind::Predicted;
+        let k = |task, from_batch| RunKept {
+            task,
+            from_task: 2769,
+            from_batch,
+            kind: Predicted,
+        };
+        let out = keeps_out(&[k(2420, 1616), k(2421, 1616), k(5, 99)], 1616);
+        let tasks: Vec<u64> = out.iter().map(|o| o.task).collect();
+        assert_eq!(tasks, [2420, 2421]);
+        assert_eq!(out[0].text, "#2420: predicted conflict with #2769 (batch #1616)");
+        assert!(keeps_out(&[k(1, 7)], 8).is_empty());
+    }
+
     fn debt(status: &str) -> mason_store::DebtRow {
         mason_store::DebtRow {
             id: 1,
@@ -5854,10 +6123,14 @@ mod landing_card_tests {
             PlannedGroup {
                 tasks: vec![2769],
                 end: GroupEnd::Window(Duration::from_secs(237)),
+                lane: mason_landing::plan::Lane::Rust,
+                kept_apart: vec![],
             },
             PlannedGroup {
                 tasks: vec![2420, 2421],
                 end: GroupEnd::Window(Duration::from_secs(237)),
+                lane: mason_landing::plan::Lane::Rust,
+                kept_apart: vec![],
             },
         ];
         let waits = [QueueWait {
@@ -5878,10 +6151,14 @@ mod landing_card_tests {
         let full = PlannedGroup {
             tasks: vec![1, 2],
             end: GroupEnd::MaxSize,
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let wait = PlannedGroup {
             tasks: vec![3],
             end: GroupEnd::Window(Duration::from_secs(40)),
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let a = planned_line(0, &full, "now".into());
         assert_eq!(
@@ -5903,6 +6180,8 @@ mod landing_card_tests {
         let g = |end| PlannedGroup {
             tasks: vec![1],
             end,
+            lane: mason_landing::plan::Lane::Rust,
+            kept_apart: vec![],
         };
         let window = g(GroupEnd::Window(Duration::from_secs(40)));
         assert!(planned_line(0, &window, String::new()).can_close_window);
