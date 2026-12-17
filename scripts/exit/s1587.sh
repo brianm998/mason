@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1587 exit test (decision 1577): a finished test step's phases are stored per suite and `mason
 # task show` prints one line per suite with its phases and runner counts.
 set -euo pipefail

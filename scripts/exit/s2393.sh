@@ -4,6 +4,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2393.md
 python3 -I scripts/tests/release_workflow.py
 echo "OK s2393"

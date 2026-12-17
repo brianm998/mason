@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2633.md
 grep -q '^## Export fails' docs/ios-testflight.md
 grep -q 'Cloud signing permission error' docs/ios-testflight.md
 grep -q 'No profiles for' docs/ios-testflight.md

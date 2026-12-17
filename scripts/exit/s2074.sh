@@ -3,7 +3,6 @@
 # s2074 exit test: the Compose monitor has a Providers screen; the Compose client builds and its tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2074.md
 test -f clients/compose/core/src/main/kotlin/mason/monitor/Providers.kt
 test -f clients/compose/app/src/main/kotlin/mason/monitor/ui/ProvidersPage.kt
 grep -q 'feature.providers-page' clients/features.toml

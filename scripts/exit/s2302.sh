@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2302 exit test: a landing held by a pause is not requeued; the test waits for the pause to
 # show as the landing's wait before it asks the guard.
 set -euo pipefail

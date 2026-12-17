@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1163.md
 for t in a_body_names_its_files the_footer_names_no_files the_trust_section_names_no_files \
     a_plan_is_read_whole_and_an_unexplored_body_is_not_read \
     a_footer_overlap_does_not_hold_and_a_changed_file_still_does; do

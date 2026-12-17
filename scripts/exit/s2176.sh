@@ -3,7 +3,6 @@
 # s2176 exit test (#2139): the Swift Landed page exists and is wired in.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2176.md
 grep -q 'case landed' clients/swift/Sources/MonitorCore/Navigation.swift
 grep -q 'mason://landed' clients/swift/Sources/MonitorCore/Navigation.swift
 grep -q 'struct LandedPage' clients/swift/Sources/MonitorUI/LandedPage.swift

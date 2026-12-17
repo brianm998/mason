@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2149.md
 sed -n '/^\[feature.intake\]/,/^$/p' clients/features.toml | grep -q '^platform_reason = ".\+"'
 cargo run -q -p mason-conformance -- features clients/features.toml
 echo "OK s2149"

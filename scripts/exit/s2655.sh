@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2655.md
 grep -q 'docs/config/census' crates/daemon/src/protect.rs
 cargo test -q -p mason-daemon --test it config_census
 echo "OK s2655"

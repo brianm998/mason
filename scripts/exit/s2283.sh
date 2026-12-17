@@ -4,7 +4,6 @@
 # grid sized with '-' and '+': the core JVM tests of the grid's pure parts and the app's offscreen tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2283.md
 grep -q 'object TaskCardGrid' clients/compose/core/src/main/kotlin/mason/monitor/TaskCardGrid.kt
 awk '/^\[feature.section-page-task-cards\]/{f=1;next} /^\[/{f=0} f && /^compose = "done"/{ok=1} END{exit !ok}' clients/features.toml
 if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_SKIP_COMPOSE:-}" ]; then

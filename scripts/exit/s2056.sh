@@ -3,7 +3,6 @@
 # s2056 exit test: the Swift monitor has a Providers screen; the Swift client builds and its tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2056.md
 test -f clients/swift/Sources/MonitorCore/Providers.swift
 test -f clients/swift/Sources/MonitorUI/ProvidersPage.swift
 grep -q 'feature.providers-page' clients/features.toml

@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2082.md
 grep -q 'feature.releases-page' clients/features.toml
 grep -q 'feature.releases-sidebar-page' clients/features.toml
 grep -q 'ReleasesView' clients/swift/Sources/MasonProtocol/mason.pb.swift

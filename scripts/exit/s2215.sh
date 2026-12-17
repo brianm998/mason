@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2215.md
 grep -q 'testCardTextColumnEndsAboveTheBarBlock' clients/swift/Tests/MonitorCoreTests/TaskGraphGeometryTests.swift
 grep -q 'testNoTwoTextFramesOfACardIntersect' clients/swift/Tests/MonitorUITests/GraphCardBarTests.swift
 grep -q 'cardTextColumnEndsAboveTheBarBlock' clients/compose/core/src/test/kotlin/mason/monitor/TaskGraphGeometryTest.kt

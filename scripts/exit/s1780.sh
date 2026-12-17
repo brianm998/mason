@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1780 exit test (decision 1770): a test step's base check.
 #  1. An exit-scripts red made only of `not run` results plans no base run.
 #  2. A red with two real failures beside not-run ones plans a run whose MASON_EXIT_ONLY names just

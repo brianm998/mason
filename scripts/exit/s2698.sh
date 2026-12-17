@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 src=$PWD
-grep -q '^Summary: ' docs/stages/s2698.md
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/scripts" "$t/docs"

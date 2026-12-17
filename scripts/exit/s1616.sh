@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1616 exit test (#1619): a known-red `build` entry is reopened only by a real failure and is
 # lifted by a later whole green run of the suite.
 set -euo pipefail

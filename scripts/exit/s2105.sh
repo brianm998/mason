@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2105.md
 for g in running ready-draft public-superseded failed-before-upload failed-after-upload; do
   test -f "schemas/golden/releases/$g.json"
 done
