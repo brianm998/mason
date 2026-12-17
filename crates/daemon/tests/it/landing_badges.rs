@@ -84,12 +84,17 @@ fn a_predicted_conflict_shows_on_both_batches() {
 
     // A batch that is running holds task 9999; both Rust tasks are predicted to conflict with it.
     mark("queued");
+    let _ = mason_daemon::landing::planned_groups(&w.d, pid);
+    mark("planned before batch");
     let at = now();
     let batch = w.d.store.add_batch("scratch", "9999", at).unwrap();
     w.d.store
         .set_batch(batch, "merged", "", "", "", "", false, at)
         .unwrap();
     w.d.store.add_batch_step(batch, "suites", 1, at).unwrap();
+    mark("batch added");
+    let _ = mason_daemon::landing::planned_groups(&w.d, pid);
+    mark("planned after batch");
     mason_daemon::landing::with_predict(&w.d, pid, |p| {
         p.note_pair(one.0, 9999, vec!["x.rs".into()]);
         p.note_pair(two.0, 9999, vec!["y.rs".into()]);
