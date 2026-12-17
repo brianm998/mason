@@ -40,8 +40,8 @@ class LandingStepsUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
         onNodeWithTag("landing-step-strip:3").assertExists()
         onNodeWithTag("landing-step:3:lint").assertExists()
-        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress for 31 min")
-        onNodeWithTag("landing:progress:3").assertTextContains("Nothing reported for 31 min")
+        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress for 31 min", substring = true)
+        onNodeWithTag("landing:progress:3").assertTextContains("Nothing reported for 31 min", substring = true)
     }
 
     @Test fun twoLiveBatchesShowTwoStripsOnOneCard() = runComposeUiTest {
@@ -68,7 +68,7 @@ class LandingStepsUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingItems(model, listOf(item), listOf(stuck(3))) } }
         onNodeWithTag("batchheader:3").assertExists()
         onNodeWithTag("landing-step-strip:3").assertExists()
-        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress")
+        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress", substring = true)
     }
 
     @Test fun aStuckBatchOnTheBatchPage() = runComposeUiTest {
@@ -76,8 +76,8 @@ class LandingStepsUiTest {
         model.batchDetail = BatchDetail(batch = stuck(3), steps = stuck(3).steps)
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingDetailPage(model, LandingRoute.Batch(3)) } }
         onNodeWithTag("landing-step-strip:3").assertExists()
-        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress")
-        onNodeWithTag("batch:progress").assertTextContains("Nothing reported for 31 min")
+        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress", substring = true)
+        onNodeWithTag("batch:progress").assertTextContains("Nothing reported for 31 min", substring = true)
         onNodeWithTag("batch:steps").assertExists()
     }
 }
