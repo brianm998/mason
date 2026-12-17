@@ -44,7 +44,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         let latest = crate::http::latest_run(w, TaskId(t.id.0));
         for (id, record) in &runs {
             if let Some(r) = record {
-                crate::remote::cancel_record(d, r);
+                crate::remote::cancel_record(d, r, "never polled");
             }
             crate::remote_runs::finished(&hosts, id, Some("cancelled"));
         }

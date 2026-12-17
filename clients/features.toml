@@ -550,11 +550,10 @@ android = "done"
 
 [feature.landing-batch-badges]
 description = "Every landing batch and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
-swift = "todo"
-ios = "todo"
+swift = "done"
+ios = "done"
 compose = "done"
 android = "todo"
-platform_reason = "The Swift monitor's badges are task #2959, which lands separately from the Compose ones"
 android_reason = "The phone's own Landing screen lists tasks as lines, as for landing-task-cards"
 
 [feature.landing-land-now]
