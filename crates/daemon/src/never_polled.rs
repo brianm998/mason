@@ -68,3 +68,58 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
     }
     done
 }
+
+/// The reason a silent test step's automatic restart is recorded with.
+pub const SILENT_REASON: &str = "silent test step: no run open and no wait, restarted";
+
+/// Restart each testing task whose open test run is older than `stuck_min_ms` and which the
+/// restart guard finds neither live (its host silent past `host_silent`, nothing open on a node or
+/// GitHub) nor waiting (capacity, a runner, a heat-shed hold, a paused provider, approval). Once per
+/// attempt: a second silence is left to `stuck:host`. Returns the tasks restarted.
+pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
+    let hosts = d.cfg.hosts_dir();
+    let stale = d.cfg.health.limits.stuck_min_ms;
+    let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
+    let mut done = vec![];
+    for t in w.tasks.values().filter(|t| t.state == State::Testing) {
+        let Some(run) = w.open_run(t.id).and_then(|r| w.step_runs.get(&r)) else {
+            continue;
+        };
+        if run.step != State::Testing || now.saturating_sub(run.started_at.0) < stale {
+            continue;
+        }
+        // A never-polled GitHub run is `pass`'s to handle.
+        if !crate::remote_runs::never_polled_of(&hosts, t.id.0, now, stale).is_empty() {
+            continue;
+        }
+        let before = d
+            .store
+            .auto_retry_reasons_since(t.id.0, since)
+            .unwrap_or_default();
+        if before.iter().any(|r| r == SILENT_REASON || r == REASON) {
+            continue;
+        }
+        let facts = crate::restartguard::facts_at(d, w, t, now);
+        if facts.live.is_some() || facts.waiting.is_some() {
+            continue;
+        }
+        let ask = crate::http::RetryAsk {
+            to: Some("test".into()),
+            seen: Some(crate::http::latest_run(w, TaskId(t.id.0))),
+            restart: true,
+            message: Some(SILENT_REASON.into()),
+            ..Default::default()
+        };
+        match crate::http::retry_task(d, t.id.0, ask) {
+            Ok((to, step)) => {
+                let _ = d.store.record_auto_retry(t.id.0, now, SILENT_REASON);
+                tracing::info!(task = t.id.0, ?to, %step, "restarted a silent test step");
+                done.push(t.id.0);
+            }
+            Err((_, e)) => {
+                tracing::warn!(task = t.id.0, error = %e.0["error"], "silent test restart refused");
+            }
+        }
+    }
+    done
+}
