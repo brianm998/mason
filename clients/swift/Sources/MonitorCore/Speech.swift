@@ -148,6 +148,8 @@ public final class Announcer {
     public private(set) var spokenRows: [SpokenRow] = []
     /// Called when `spokenRows` changes.
     public var onSpokenChange: (() -> Void)?
+    private var holdUntil: Date?
+    private var holdWhat = ""
     private var seen: Set<String> = []
     private var prefs: Preferences?
 
@@ -265,6 +267,13 @@ public final class Announcer {
 
     // MARK: the lost connection
 
+    /// A planned restart is awaited: no "daemon down" before `until`, and then it says `what`
+    /// instead (`holdDaemonDown(until: nil, ...)` lifts it).
+    public func holdDaemonDown(until: Date?, what: String) {
+        holdUntil = until
+        holdWhat = what
+    }
+
     /// The connection went down (call on each failed attempt; only the first sets the clock).
     public func connectionLost(at now: Date) {
         if lostSince == nil { lostSince = now }
@@ -280,8 +289,10 @@ public final class Announcer {
     /// Look at the clock: after `daemonDownAfter` of failed reconnects, raise "daemon down" once.
     public func check(now: Date) {
         guard let t = lostSince, !daemonDown, now.timeIntervalSince(t) >= daemonDownAfter else { return }
+        if let h = holdUntil, now < h { return }
         daemonDown = true
-        enqueue(Announcement(id: "daemon_down:\(t.timeIntervalSince1970)", kind: "daemon_down", sentence: daemonDownSentence))
+        let sentence = holdUntil == nil ? daemonDownSentence : "mason D \(holdWhat)."
+        enqueue(Announcement(id: "daemon_down:\(t.timeIntervalSince1970)", kind: "daemon_down", sentence: sentence))
     }
 
     // MARK: settings
