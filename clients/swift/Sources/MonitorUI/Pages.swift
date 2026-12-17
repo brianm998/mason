@@ -40,15 +40,36 @@ struct MainPane: View {
         .id(model.history.visit)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(theme.background)
+        .paneProbe("main-pane")
         .overlay(alignment: .topTrailing) {
             if ios != nil { ConnectionPillView(model: model).padding(theme.spacing) }
         }
+        #if os(macOS)
+        // While the panel is hidden the toggle floats where the panel's edge would be.
+        .overlay(alignment: .topLeading) {
+            if model.sidebarHidden && ios == nil {
+                SidebarToggleButton(model: model)
+                    .padding(theme.spacingSmall)
+                    .background(theme.surface, in: RoundedRectangle(cornerRadius: theme.spacingSmall))
+                    .padding(theme.spacingSmall)
+            }
+        }
+        #endif
     }
 }
 
-func section<Content: View>(_ title: String, theme: Theme, state: String? = nil, open: (() -> Void)? = nil, trailing: AnyView? = nil, @ViewBuilder _ content: () -> Content) -> some View {
+func section<Content: View>(_ title: String, theme: Theme, state: String? = nil, open: (() -> Void)? = nil, trailing: AnyView? = nil, fold: (expanded: Bool, toggle: () -> Void)? = nil, count: String? = nil, @ViewBuilder _ content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: theme.spacing) {
         HStack(spacing: theme.spacingSmall) {
+            if let fold, let state {
+                Button(action: fold.toggle) {
+                    Image(systemName: fold.expanded ? "chevron.down" : "chevron.right").frame(width: theme.cell)
+                }
+                .buttonStyle(.plain).touchTarget()
+                .accessibilityLabel("\(title), \(fold.expanded ? "expanded" : "collapsed")")
+                .accessibilityValue(fold.expanded ? "expanded" : "collapsed")
+                .accessibilityIdentifier("home:stage:\(state):toggle")
+            }
             if let open {
                 // The title and the '>' next to it both open the section's page.
                 Button(action: open) { Text(title).font(theme.title()).foregroundStyle(theme.text) }
@@ -58,6 +79,7 @@ func section<Content: View>(_ title: String, theme: Theme, state: String? = nil,
                 Text(title).font(theme.title()).foregroundStyle(theme.text)
             }
             if let state { StateIcon(state: state) }
+            if let count { Text(count).font(theme.body(.semibold)).foregroundStyle(theme.muted) }
             if let open {
                 Button(action: open) { Image(systemName: "chevron.right").font(theme.body(.semibold)).foregroundStyle(theme.muted) }
                     .buttonStyle(.plain).touchTarget().hint("Open the \(title) page")
@@ -137,26 +159,19 @@ struct HomePage: View {
                 }
 
                 ForEach(model.home?.stages ?? [], id: \.state) { st in
-                    section(st.title, theme: theme, state: st.state, open: Page.sectionPage(st.state).map { p in { model.go(p) } }) {
-                        ForEach(st.rows, id: \.id) { r in
-                            // Not a Button: a link inside a button's label cannot be clicked on its own.
-                            // The row opens its task on a tap; the wait line's task numbers are links.
-                            let line = compact
-                                ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacingSmall))
-                                : AnyLayout(HStackLayout(spacing: theme.spacing))
-                            line {
-                                ProgressCells(clock: model.live, cells: r.progress, slow: r.slow)
-                                Text("\(r.project) \(r.key)").font(theme.body(.semibold)).linkStyle()
-                                Text(r.title).font(theme.body()).multilineTextAlignment(.leading)
-                                if r.hasWait { WaitBadge(cause: r.wait.cause) }
-                                LinkedText(model: model,
-                                           text: r.whyWaiting.isEmpty ? Format.duration(ms: r.inState(now: model.daemonNow())) : "\(r.whyWaiting), \(Format.duration(ms: r.inState(now: model.daemonNow())))",
-                                           font: theme.small(), color: r.slow ? theme.slow : theme.muted)
+                    let open = model.isHomeSectionExpanded(st.state)
+                    let view = TaskCardGrid.homeView(st.state)
+                    let size = model.taskCardSize(view: view, fallback: TaskCardGrid.homeDefault)
+                    section(st.title, theme: theme, state: st.state, open: Page.sectionPage(st.state).map { p in { model.go(p) } },
+                            trailing: open ? AnyView(TaskCardSizeControls(model: model, view: view, idPrefix: "home:cards:\(st.state)", fallback: TaskCardGrid.homeDefault)) : nil,
+                            fold: (expanded: open, toggle: { model.setHomeSectionExpanded(st.state, !open) }),
+                            count: "\(st.rows.count)") {
+                        if open {
+                            TaskCardGridView(rows: st.rows, size: size, compact: compact) { r, width in
+                                TaskCard(content: TaskCardContent(row: r, canAct: model.canAct, showAccount: true), size: size, width: width,
+                                         model: model, open: { model.go(.task($0)) }, approve: nil, accessory: nil)
+                                    .accessibilityIdentifier("home:stage-card:\(st.state):\(r.id)")
                             }
-                            .contentShape(Rectangle())
-                            .onTapGesture { model.go(.task(r.id)) }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityAddTraits(.isButton)
                         }
                     }
                     .accessibilityElement(children: .contain)
@@ -1011,12 +1026,17 @@ struct ProjectLandingCard: View {
             let color = batchSeverityColor(b.severity, theme)
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
-            Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            if b.steps.isEmpty {
+                Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
+            } else {
+                LandingStepStripView(batch: b, compact: compact)
+            }
             if !LandingCardText.etaText(b).isEmpty {
                 Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("batch-eta:\(b.id)")
             }
-            if !b.severityReason.isEmpty && b.severity != "ok" {
+            // With steps the stuck reason is the first line under the current step.
+            if b.steps.isEmpty && !b.severityReason.isEmpty && b.severity != "ok" {
                 Text(b.severityReason).font(theme.small()).foregroundStyle(color)
             }
             if b.lastProgressMs > 0 {
@@ -1665,6 +1685,37 @@ struct NeedsYouList: View {
     }
 }
 
+/// The card grid shared by the stage pages and Home: a grid of the size's width on a Mac, one fluid
+/// column of the screen's width on a phone.
+struct TaskCardGridView<Card: View>: View {
+    let rows: [TaskRow]
+    let size: TaskCardSize
+    var compact = false
+    let card: (TaskRow, CGFloat?) -> Card
+    @State private var pageWidth: CGFloat = 0
+
+    init(rows: [TaskRow], size: TaskCardSize, compact: Bool = false, @ViewBuilder card: @escaping (TaskRow, CGFloat?) -> Card) {
+        self.rows = rows; self.size = size; self.compact = compact; self.card = card
+    }
+
+    var body: some View {
+        if compact {
+            VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
+                ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box.width) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { g in
+                Color.clear.onAppear { pageWidth = g.size.width }.onChange(of: g.size.width) { _, w in pageWidth = w }
+            })
+        } else {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box.width, maximum: size.box.width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
+                      alignment: .leading, spacing: TaskCardGrid.gap) {
+                ForEach(rows, id: \.id) { r in card(r, nil) }
+            }
+        }
+    }
+}
+
 /// The wide task rows of a stage page. Testing adds suite progress and Skip testing.
 struct StageRows: View {
     @Environment(\.theme) var theme
@@ -1672,7 +1723,6 @@ struct StageRows: View {
     let name: String
     var compact = false
     @State private var askAll = false
-    @State private var pageWidth: CGFloat = 0
 
     var body: some View {
         let rows = model.sectionRows(name)
@@ -1717,20 +1767,7 @@ struct StageRows: View {
 
     /// The cards: a grid of the size's width on a Mac, one fluid column of the screen's width on a phone.
     @ViewBuilder func cards(_ rows: [TaskRow], size: TaskCardSize) -> some View {
-        if compact {
-            VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
-                ForEach(rows, id: \.id) { r in card(r, size: size, width: pageWidth > 0 ? pageWidth : size.box.width) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(GeometryReader { g in
-                Color.clear.onAppear { pageWidth = g.size.width }.onChange(of: g.size.width) { _, w in pageWidth = w }
-            })
-        } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box.width, maximum: size.box.width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
-                      alignment: .leading, spacing: TaskCardGrid.gap) {
-                ForEach(rows, id: \.id) { r in card(r, size: size, width: nil) }
-            }
-        }
+        TaskCardGridView(rows: rows, size: size, compact: compact) { r, width in card(r, size: size, width: width) }
     }
 
     /// One card; the page's per-card controls sit in its accessory slot.
