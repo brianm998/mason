@@ -5498,10 +5498,21 @@ fn orphan_after_ms(site: &Site) -> u64 {
 /// Cancel an adopted run nobody will collect, delete its ref, end its record and remove its
 /// hold.
 pub fn cancel_hold(site: &Site, holds: &Path, record: &Path) {
+    cancel_hold_by(site, holds, record, "backstop");
+}
+
+/// Write `by` as who cancels the run of `record`; gives the record.
+fn mark_cancelled(record: &Path, by: &str) -> Option<State> {
+    let mut st = State::load(record)?;
+    st.cancelled_by = by.into();
+    st.save(record);
+    Some(st)
+}
+
+/// [`cancel_hold`] recording `by` as who cancelled the run (`cancelled_by`).
+pub fn cancel_hold_by(site: &Site, holds: &Path, record: &Path, by: &str) {
     let Some(id) = record_id(record) else { return };
-    if let Some(mut st) = State::load(record) {
-        st.cancelled_by = "backstop".into();
-        st.save(record);
+    if let Some(mut st) = mark_cancelled(record, by) {
         cancel(site, &st);
         delete_ref(site, &mut st, record);
     }
@@ -5647,7 +5658,7 @@ fn site_of_state(d: &Arc<Daemon>, st: &State) -> Option<Site> {
 /// Cancel the GitHub run behind `record` now (a check superseded on another tree, #823): its
 /// run is cancelled, its ref deleted, its record ended and its hold removed, which gives the
 /// units back. `false`: there is no such run out.
-pub fn cancel_record(d: &Arc<Daemon>, record: &Path) -> bool {
+pub fn cancel_record(d: &Arc<Daemon>, record: &Path, by: &str) -> bool {
     let Some(st) = State::load(record) else {
         return false;
     };
@@ -5657,7 +5668,7 @@ pub fn cancel_record(d: &Arc<Daemon>, record: &Path) -> bool {
     let Some(site) = site_of_state(d, &st) else {
         return false;
     };
-    cancel_hold(&site, &holds_dir(&d.cfg.hosts_dir()), record);
+    cancel_hold_by(&site, &holds_dir(&d.cfg.hosts_dir()), record, by);
     true
 }
 
@@ -13286,6 +13297,24 @@ mod tests {
                 (!gh.dispatches.lock().unwrap().is_empty() && *gh.looks.lock().unwrap() >= 1)
                     .then_some(StopWhy::Detached)
             }
+        }
+
+        #[test]
+        fn a_cancel_by_record_says_who_cancelled() {
+            token();
+            let r = repo();
+            let t = tempfile::tempdir().unwrap();
+            let zip = artifact(t.path(), GREEN, 0, None);
+            let gh = FakeGh::new(&r, &zip, Mode::Normal);
+            let s = site(&r, gh.clone(), clock(), false);
+            let logs = tempfile::tempdir().unwrap();
+            execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test()).unwrap();
+            let rec = record_path(logs.path(), ID);
+            assert!(mark_cancelled(&rec, "yield to #7").is_some());
+            assert_eq!(State::load(&rec).unwrap().cancelled_by, "yield to #7");
+            // The cancel itself ends the record, with the same name on it.
+            cancel_hold_by(&s, &logs.path().join("holds"), &rec, "yield to #8");
+            assert!(State::load(&rec).is_none());
         }
 
         #[test]

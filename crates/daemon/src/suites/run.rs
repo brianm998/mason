@@ -293,7 +293,11 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, key: &str) -> 
     let plan = plan_recovery(&all, key);
     for id in &plan.cancel {
         tracing::info!(%id, new = %key, "not reusing an earlier run: another tree, command or a newer attempt");
-        crate::remote::cancel_record(&who.d, &who.log_dir.join(format!("{id}.remote")));
+        crate::remote::cancel_record(
+            &who.d,
+            &who.log_dir.join(format!("{id}.remote")),
+            "superseded",
+        );
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
     }
     let keep: Vec<(String, String)> = all
