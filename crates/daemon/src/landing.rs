@@ -58,6 +58,11 @@ pub enum Verdict {
     Conflict { reason: String, feedback: String },
     /// Could not land and retrying will not help.
     Failed(String),
+    /// The base is red (or the environment differs): nobody is blamed and the task waits behind
+    /// the freeze. Never retried by itself (#2921).
+    BaseRed(String),
+    /// A suite changed the checkout under the batch: the owner looks. Never retried by itself.
+    Tampered(String),
     /// The host refused our credentials: nothing is wrong with the change. Landing is held for
     /// the project; the task stays in landing and submits again when the hold lifts.
     Held,
@@ -5196,6 +5201,8 @@ impl Runner {
                 break $l Ok(());
             }};
         }
+        // The typed kind of a failure that is not a plain landing service failure (#2921).
+        let mut typed_fail: Option<bool> = None; // Some(true): base red, Some(false): tampered
         let outcome: Result<(), String> = 'outer: loop {
             if d.is_shutting_down() {
                 return;
@@ -5866,6 +5873,7 @@ impl Runner {
                                 &format!("{}: {why}", self.project().id),
                             );
                             self.d.poke();
+                            typed_fail = Some(true);
                             break 'outer Err(why);
                         }
                         Ok(None) => {}
@@ -6017,6 +6025,7 @@ impl Runner {
                                         &format!("{}: {why}", self.project().id),
                                     );
                                     self.d.poke();
+                                    typed_fail = Some(true);
                                     break 'outer Err(why);
                                 }
                                 if active.len() == 1 {
@@ -7694,6 +7703,7 @@ impl Runner {
                     dirty,
                 })) => {
                     // A suite did it, not necessarily a task: nobody is blamed, the owner sees it.
+                    typed_fail = Some(false);
                     break Err(tampered_note(&expected, &found, &dirty));
                 }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
@@ -7986,7 +7996,12 @@ impl Runner {
                     } else if refused {
                         deliver(d, TaskId(*id), Verdict::Held);
                     } else {
-                        deliver(d, TaskId(*id), Verdict::Failed(why.clone()));
+                        let v = match typed_fail {
+                            Some(true) => Verdict::BaseRed(why.clone()),
+                            Some(false) => Verdict::Tampered(why.clone()),
+                            None => Verdict::Failed(why.clone()),
+                        };
+                        deliver(d, TaskId(*id), v);
                     }
                 }
             }
