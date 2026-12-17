@@ -1004,6 +1004,8 @@ pub(super) fn run_remote(
             })
         }));
     }
+    // The tests already green on this tree go to `run.json` as `skip` (decision 2864).
+    rm::take_skip(&mut spec, "github");
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
@@ -1156,6 +1158,8 @@ pub(super) fn run_on_node(
         rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
         build,
     );
+    // A node's run is not split by this daemon: the skip list is not for it (decision 2864).
+    rm::take_skip(&mut spec, "node");
     // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
     if spec.suite.is_empty() {
         spec.suite = place.map(|(_, s)| s.name.clone()).unwrap_or_default();
@@ -3289,9 +3293,63 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             suite.narrowed = true;
         }
         let mut reused_whole: Option<usize> = None;
+        // The tests an earlier daemon-run run of this tree passed, for this suite and host kind
+        // (decision 2864): a whole suite of them is not run, a sharded run leaves them out.
+        let mut credit_env: Option<String> = None;
         if per_suite && ran_beside.is_none() {
             c.release_lease();
-            let reused = !sel.whole && proven(d, &tree, &suite.name);
+            if fail_first && !sel.candidate {
+                let kind = match crate::place::place_of(
+                    d,
+                    &c.project.id,
+                    Some(c.task.0),
+                    &suite,
+                    "suite",
+                ) {
+                    crate::place::Place::GitHub { .. } => Some("github"),
+                    crate::place::Place::Node { .. } => Some("node"),
+                    crate::place::Place::Local { .. } => None,
+                };
+                let credit = kind.and_then(|k| {
+                    credit_for(d, &c.project.id, &c.def, &suite, &tree.tree, k).map(|cr| (k, cr))
+                });
+                if let Some((kind, cr)) = credit {
+                    let planned: Vec<String> = if suite.selected_tests.is_empty() {
+                        shard_lists(d, &c.project.id, &suite, 1)
+                            .into_iter()
+                            .flatten()
+                            .collect()
+                    } else {
+                        suite.selected_tests.clone()
+                    };
+                    if let Some(run) = all_credited(&cr, &planned) {
+                        reused_whole = Some(planned.len());
+                        let note = format!(
+                            "{name}: every test already green on this tree (run {run}), not run again"
+                        );
+                        details.push(note.clone());
+                        notes.push(note);
+                    } else if kind == "github"
+                        && crate::remote::shard_command(&suite, &suite.command).is_some()
+                    {
+                        let names: Vec<String> = cr.names.iter().cloned().collect();
+                        let from = cr
+                            .listing
+                            .as_ref()
+                            .map(|(_, r)| format!(" (run {r})"))
+                            .unwrap_or_default();
+                        let note = format!(
+                            "{name}: {} test(s) already green on this tree, not run again{from}",
+                            names.len()
+                        );
+                        details.push(note.clone());
+                        notes.push(note);
+                        credit_env = Some(crate::remote::skip_env_value(kind, &names));
+                    }
+                }
+            }
+            let reused =
+                (!sel.whole && proven(d, &tree, &suite.name)) || reused_whole.is_some();
             if let Some(b) = suite
                 .build
                 .as_ref()
@@ -3540,6 +3598,16 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             notes.push(note);
             first_runner = w;
             &first_runner
+        };
+        let skip_runner;
+        let main_runner = match credit_env.as_ref().filter(|_| runs_here) {
+            Some(v) => {
+                let mut w = main_runner.clone();
+                w.env.push((crate::remote::SKIP_TESTS_ENV.into(), v.clone()));
+                skip_runner = w;
+                &skip_runner
+            }
+            None => main_runner,
         };
         let round_started = std::time::Instant::now();
         let mut whole_again = false;
