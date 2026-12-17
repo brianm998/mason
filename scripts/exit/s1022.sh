@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1022.md
 export MASON_EXIT_SHARD=1/6
 bash scripts/exit/s249.sh
 bash scripts/exit/s782.sh

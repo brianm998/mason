@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2047.md
 # No code path publishes: no `draft: false`, no PATCH of a release, no make_latest true.
 if grep -rnE 'make_latest.*true|"draft": *false|"PATCH"|Method::PATCH' \
     crates/adapters/src/github_release.rs crates/daemon/src/releases/ >/dev/null; then

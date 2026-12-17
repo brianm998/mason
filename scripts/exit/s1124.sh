@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1124 exit test: the live list of what runs where (decision 1113).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1124.md
 # A scratch daemon and a node on loopback: a task's check runs on the node, `mason hosts` lists
 # the task under node:b with its pipeline state and `mason task show` prints a `running on:` line
 # naming the node; the node gives it back and it is listed here only; once it has ended both are

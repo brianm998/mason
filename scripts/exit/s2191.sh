@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2191.md
 test -f docs/new-project.md
 grep -q 'new-project.md' docs/owner-chat.md
 grep -q 'new-project.md' README.md

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2111 exit test: refine split (#1750). Approving a split brief files three queued,
 # explored children in dependency order, the parent ends canceled as an umbrella, and the
 # issue stays open until the last child lands and then closes.

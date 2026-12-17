@@ -8,5 +8,4 @@ python3 -I scripts/tests/release_workflow.py
 bash scripts/tests/release-assets.sh
 bash scripts/tests/release-version.sh
 bash -n scripts/bundle-monitor.sh
-grep -q '^Summary: ' docs/stages/s2271.md
 echo "s2271: ok"

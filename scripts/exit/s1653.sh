@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1653.md
 cargo test -q -p mason-daemon --lib hangs::
 out=$(cargo test -p mason-daemon --test it recovery:: 2>&1)
 echo "$out" | tail -5

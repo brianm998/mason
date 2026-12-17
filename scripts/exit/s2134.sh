@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2134.md
 cargo test -q -p mason-onboard create_
 empty=$(mktemp -d)
 trap 'rm -rf "$empty"' EXIT

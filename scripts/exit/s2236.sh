@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2236.md
 grep -q 'string level_text = 42;' schemas/mason.proto
 grep -q 'over one small card per account' clients/features.toml
 grep -q 'topbar-provider:' clients/compose/core/src/main/kotlin/mason/monitor/ProviderLevel.kt

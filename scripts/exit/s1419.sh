@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1419 exit test: the deps schedule's rules, and a real daemon filing one grouped update task.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

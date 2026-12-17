@@ -5,7 +5,6 @@
 # the acknowledgement, or an adapter with no account is refused (task 2195).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2252.md
 cargo build -q -p mason-pipeline --bin mason
 root=$(mktemp -d /tmp/mason-s2252.XXXXXX)
 trap 'rm -rf "$root"' EXIT

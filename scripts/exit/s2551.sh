@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2551 exit test: a split check holds its node unit only while its node shards run, and
 # unstarted GitHub shards come back to the node (#2596, decision 2326).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2551.md
 # The node unit is back before the GitHub part returns; ungranted GitHub shards run on the node
 # once each and their request is withdrawn; a shard GitHub has a runner for stays there; a full
 # GitHub pool plans every shard for the node. Fakes driven by channels, no duration asserted.

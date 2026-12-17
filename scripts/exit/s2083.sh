@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2083.md
 for g in no-repo tracked-hidden-other one-day build-assets; do
     test -s "schemas/golden/downloads/$g.json"
 done

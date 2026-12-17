@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2740 exit test: a design-mode New Project session refuses Create (spec_not_approved)
 # until the owner approved STARTUP.md, and Create then commits STARTUP.md at the repository root.
 set -euo pipefail
