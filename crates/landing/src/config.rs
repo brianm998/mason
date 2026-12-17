@@ -632,7 +632,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 rv.as_array().and_then(|a| {
                                     a.iter()
                                         .map(|x| {
-                                            let t = x.as_table_like()?;
+                                            let t = x.as_inline_table()?;
                                             let get = |k: &str| {
                                                 t.get(k)
                                                     .and_then(|v| v.as_str())
