@@ -16,7 +16,7 @@ use mason_store::state_name;
 
 /// The sections of the sidebar, in order. Needs-you comes first and is not a
 /// state of its own: it is `needs_attention`.
-const ORDER: [State; 11] = [
+pub(crate) const ORDER: [State; 11] = [
     State::NeedsAttention,
     State::Queued,
     State::Exploring,
@@ -55,14 +55,14 @@ fn title_of(s: State) -> &'static str {
 
 /// The text on a count tile: the state name with spaces, except that
 /// needs_attention reads "stuck". The sidebar title is separate (`title_of`).
-fn tile_label_of(s: State) -> String {
+pub(crate) fn tile_label_of(s: State) -> String {
     match s {
         State::NeedsAttention => "stuck".into(),
         _ => state_name(s).replace('_', " "),
     }
 }
 
-fn tooltip_of(s: State) -> &'static str {
+pub(crate) fn tooltip_of(s: State) -> &'static str {
     match s {
         State::NeedsAttention => {
             "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
@@ -81,7 +81,7 @@ fn tooltip_of(s: State) -> &'static str {
     }
 }
 
-fn wants_you(s: State) -> bool {
+pub(crate) fn wants_you(s: State) -> bool {
     matches!(s, State::NeedsAttention | State::Failed | State::Proposed)
 }
 
@@ -640,7 +640,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Does the task belong in sidebar section `s`? Each task is in exactly one.
-    fn in_section(&self, t: &Task, s: State) -> bool {
+    pub(crate) fn in_section(&self, t: &Task, s: State) -> bool {
         if s == State::NeedsAttention {
             self.needs_you(t)
         } else {
@@ -2416,9 +2416,14 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn landing(&self, project: &str) -> LandingView {
+        self.landing_scoped(project, &self.projects)
+    }
+
+    /// The landing view for `project` among the selected `projects` (empty: all of them).
+    pub(crate) fn landing_scoped(&self, project: &str, projects: &[String]) -> LandingView {
         let in_scope = |p: &str| {
             (project.is_empty() || p == project)
-                && (self.projects.is_empty() || self.projects.iter().any(|x| x == p))
+                && (projects.is_empty() || projects.iter().any(|x| x == p))
         };
         let freezes: Vec<FreezeLine> = self
             .d
@@ -3724,6 +3729,7 @@ impl<'a> Ctx<'a> {
             ViewKind::TestingPauseOptions => Body::TestingPauseOptions(
                 crate::testing_pause_view::options(self, self.single_project(project)),
             ),
+            ViewKind::Projects => Body::Projects(crate::projects_view::projects(self)),
             ViewKind::Usage => Body::Usage(self.usage()),
             ViewKind::Editor => Body::Editor(self.editor(project, step)),
             ViewKind::CpuHistory => Body::CpuHistory(self.d.cpu_history(

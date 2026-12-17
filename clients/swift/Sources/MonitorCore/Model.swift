@@ -83,6 +83,8 @@ public final class MonitorModel {
     /// The project to reveal on the next visit from the Home preview.
     public var landingFocus: String?
     public var landed: LandedView?
+    /// The Project view's cards, one per registered project (decision 2889); sent only while that page shows.
+    public var projectCards: Mason_V1_ProjectsView?
     /// The Timeline page's view (#2621); sent only while that page shows.
     public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
@@ -2131,6 +2133,7 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
+        case .projects(let x)?: if projectCards != x { projectCards = x }
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }

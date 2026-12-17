@@ -34,6 +34,7 @@ struct MainPane: View {
             case .health: HealthPage(model: model)
             case .graph: TaskGraphPage(model: model)
             case .timeline: TimelinePage(model: model)
+            case .projects: ProjectsPage(model: model)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name)
             }

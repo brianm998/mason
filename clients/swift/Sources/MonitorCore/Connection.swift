@@ -236,6 +236,7 @@ public final class MonitorConnection {
         case .task(let id): views.append(.taskDetail); taskId = id
         case .landing: views.append(.landing)
         case .landed: views.append(.landed)
+        case .projects: views.append(contentsOf: [.projects, .landing])
         case .timeline: views.append(.timeline)
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id

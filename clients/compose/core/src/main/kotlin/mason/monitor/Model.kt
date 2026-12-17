@@ -26,6 +26,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
     var sidebar by mutableStateOf<SidebarView?>(null)
     var home by mutableStateOf<HomeView?>(null)
+    /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
+    var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
     /** The CPU shares, apart from `home` so the CPU section reads only this. Null from an older daemon. */
     var cpu by mutableStateOf<CpuUsage?>(null)
     /** Each task's colour in the CPU bar while it is among the shares. */
@@ -2061,6 +2063,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
+        v.projects?.let { if (projectCards != it) projectCards = it }
         v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.

@@ -73,6 +73,9 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
   /// What a testing pause would cover for one project, per set kind (#2814); `Subscribe.project`
   /// (or the only selected project) picks it. Asked for only while the pause dialog is open.
   case testingPauseOptions // = 16
+
+  /// One card per registered project (decision 2889), whatever `Subscribe.project` says.
+  case projects // = 17
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -98,6 +101,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     case 14: self = .landed
     case 15: self = .timeline
     case 16: self = .testingPauseOptions
+    case 17: self = .projects
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -121,6 +125,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     case .landed: return 14
     case .timeline: return 15
     case .testingPauseOptions: return 16
+    case .projects: return 17
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -144,6 +149,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     .landed,
     .timeline,
     .testingPauseOptions,
+    .projects,
   ]
 
 }
@@ -1891,6 +1897,14 @@ public nonisolated struct Mason_V1_View: Sendable {
     set {body = .testingPauseOptions(newValue)}
   }
 
+  public var projects: Mason_V1_ProjectsView {
+    get {
+      if case .projects(let v)? = body {return v}
+      return Mason_V1_ProjectsView()
+    }
+    set {body = .projects(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -1910,6 +1924,7 @@ public nonisolated struct Mason_V1_View: Sendable {
     case landed(Mason_V1_LandedView)
     case timeline(Mason_V1_TimelineView)
     case testingPauseOptions(Mason_V1_TestingPauseOptionsView)
+    case projects(Mason_V1_ProjectsView)
 
   }
 
@@ -3767,11 +3782,11 @@ public nonisolated struct Mason_V1_Approval: Sendable {
   /// `kind` is "review-objection", "review-unsure" or "review-failed", and `lines`,
   /// `diff_hash` and `diff_command` are the details. Additive.
   public var review: Mason_V1_ReviewView {
-    get {return _review ?? Mason_V1_ReviewView()}
+    get {_review ?? Mason_V1_ReviewView()}
     set {_review = newValue}
   }
   /// Returns true if `review` has been explicitly set.
-  public var hasReview: Bool {return self._review != nil}
+  public var hasReview: Bool {self._review != nil}
   /// Clears the value of `review`. Subsequent reads from it will return its default value.
   public mutating func clearReview() {self._review = nil}
 
@@ -5681,6 +5696,20 @@ public nonisolated struct Mason_V1_BatchLine: @unchecked Sendable {
   /// Clears the value of `waitsOn`. Subsequent reads from it will return its default value.
   public mutating func clearWaitsOn() {_uniqueStorage()._waitsOn = nil}
 
+  /// #2826: how the batch was chosen ("32 tasks with no conflict between them; 5 waiting: #2611
+  /// conflicts with #2751 in landing.rs; ..."), from the same conflict graph as the waiting tasks'
+  /// `conflicts`, and how many waiting tasks it holds out. Empty / 0 once the batch has ended or
+  /// from an older daemon. (41-42: after #2958's 35-40.)
+  public var planNote: String {
+    get {_storage._planNote}
+    set {_uniqueStorage()._planNote = newValue}
+  }
+
+  public var heldOut: UInt32 {
+    get {_storage._heldOut}
+    set {_uniqueStorage()._heldOut = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -6176,6 +6205,158 @@ public nonisolated struct Mason_V1_TestingPauseState: Sendable {
   public var reason: String = String()
 
   public var endReason: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// The Project view: one card per registered project, the self project first (decision 2889).
+public nonisolated struct Mason_V1_ProjectsView: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var cards: [Mason_V1_ProjectCard] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_ProjectCard: @unchecked Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String {
+    get {_storage._project}
+    set {_uniqueStorage()._project = newValue}
+  }
+
+  /// MASON's own repository.
+  public var isSelf: Bool {
+    get {_storage._isSelf}
+    set {_uniqueStorage()._isSelf = newValue}
+  }
+
+  /// A pause is in force for this project (or for everything).
+  public var paused: Bool {
+    get {_storage._paused}
+    set {_uniqueStorage()._paused = newValue}
+  }
+
+  /// The modes of the pauses in force.
+  public var pauseModes: [String] {
+    get {_storage._pauseModes}
+    set {_uniqueStorage()._pauseModes = newValue}
+  }
+
+  /// False when paused, or when no task is in flight and no release is in progress.
+  public var active: Bool {
+    get {_storage._active}
+    set {_uniqueStorage()._active = newValue}
+  }
+
+  /// One per state, zeros left out.
+  public var counts: [Mason_V1_StateCount] {
+    get {_storage._counts}
+    set {_uniqueStorage()._counts = newValue}
+  }
+
+  public var release: Mason_V1_ProjectReleaseCard {
+    get {_storage._release ?? Mason_V1_ProjectReleaseCard()}
+    set {_uniqueStorage()._release = newValue}
+  }
+  /// Returns true if `release` has been explicitly set.
+  public var hasRelease: Bool {_storage._release != nil}
+  /// Clears the value of `release`. Subsequent reads from it will return its default value.
+  public mutating func clearRelease() {_uniqueStorage()._release = nil}
+
+  public var placement: Mason_V1_Placement {
+    get {_storage._placement ?? Mason_V1_Placement()}
+    set {_uniqueStorage()._placement = newValue}
+  }
+  /// Returns true if `placement` has been explicitly set.
+  public var hasPlacement: Bool {_storage._placement != nil}
+  /// Clears the value of `placement`. Subsequent reads from it will return its default value.
+  public mutating func clearPlacement() {_uniqueStorage()._placement = nil}
+
+  public var health: Mason_V1_ProjectHealth {
+    get {_storage._health ?? Mason_V1_ProjectHealth()}
+    set {_uniqueStorage()._health = newValue}
+  }
+  /// Returns true if `health` has been explicitly set.
+  public var hasHealth: Bool {_storage._health != nil}
+  /// Clears the value of `health`. Subsequent reads from it will return its default value.
+  public mutating func clearHealth() {_uniqueStorage()._health = nil}
+
+  /// What the Express button needs, as in `ProjectLanding`.
+  public var offerTestingPause: Bool {
+    get {_storage._offerTestingPause}
+    set {_uniqueStorage()._offerTestingPause = newValue}
+  }
+
+  public var offerReason: String {
+    get {_storage._offerReason}
+    set {_uniqueStorage()._offerReason = newValue}
+  }
+
+  public var testingPause: Mason_V1_TestingPauseState {
+    get {_storage._testingPause ?? Mason_V1_TestingPauseState()}
+    set {_uniqueStorage()._testingPause = newValue}
+  }
+  /// Returns true if `testingPause` has been explicitly set.
+  public var hasTestingPause: Bool {_storage._testingPause != nil}
+  /// Clears the value of `testingPause`. Subsequent reads from it will return its default value.
+  public mutating func clearTestingPause() {_uniqueStorage()._testingPause = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+public nonisolated struct Mason_V1_ProjectReleaseCard: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var configured: Bool = false
+
+  public var inProgress: Bool = false
+
+  public var train: String = String()
+
+  public var version: String = String()
+
+  /// The step a running build is at.
+  public var step: String = String()
+
+  /// The latest result in words ("1.2.0 build 4", "failed"); empty: none.
+  public var latest: String = String()
+
+  public var failed: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_ProjectHealth: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// `ok`, `warn` or `error`.
+  public var level: String = String()
+
+  /// One sentence naming the worst thing; empty when ok.
+  public var line: String = String()
+
+  /// A `mason://` address that opens it; empty when ok.
+  public var `open`: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -6925,11 +7106,49 @@ public nonisolated struct Mason_V1_TaskLanding: @unchecked Sendable {
     set {_uniqueStorage()._stepName = newValue}
   }
 
+  /// #2826: what a queued task conflicts with (predicted by a trial merge, semantic, or resolved
+  /// already), why it is difficult to merge, and the merge commit it was resolved ahead in.
+  public var conflicts: [Mason_V1_ConflictInfo] {
+    get {_storage._conflicts}
+    set {_uniqueStorage()._conflicts = newValue}
+  }
+
+  public var difficult: String {
+    get {_storage._difficult}
+    set {_uniqueStorage()._difficult = newValue}
+  }
+
+  public var resolvedAhead: String {
+    get {_storage._resolvedAhead}
+    set {_uniqueStorage()._resolvedAhead = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _storage = _StorageClass.defaultInstance
+}
+
+/// One conflict of a waiting task (#2826).
+public nonisolated struct Mason_V1_ConflictInfo: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "#2751" for another task, "base" for the base branch.
+  public var with: String = String()
+
+  public var files: [String] = []
+
+  /// "predicted" | "semantic" | "resolved"
+  public var kind: String = String()
+
+  public var evidence: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 public nonisolated struct Mason_V1_ProviderStatus: @unchecked Sendable {
@@ -7369,62 +7588,115 @@ public nonisolated struct Mason_V1_ProviderStats: Sendable {
 
 /// One limit window. A window reported without a percentage has
 /// has_percent = false and shows its state and reset only.
-public nonisolated struct Mason_V1_UsageWindow: Sendable {
+public nonisolated struct Mason_V1_UsageWindow: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
-  public var id: String = String()
+  public var id: String {
+    get {_storage._id}
+    set {_uniqueStorage()._id = newValue}
+  }
 
-  public var label: String = String()
+  public var label: String {
+    get {_storage._label}
+    set {_uniqueStorage()._label = newValue}
+  }
 
   /// false: the adapter can report it, nothing has yet
-  public var reported: Bool = false
+  public var reported: Bool {
+    get {_storage._reported}
+    set {_uniqueStorage()._reported = newValue}
+  }
 
-  public var hasPercent_p: Bool = false
+  public var hasPercent_p: Bool {
+    get {_storage._hasPercent_p}
+    set {_uniqueStorage()._hasPercent_p = newValue}
+  }
 
   /// 0..100, only when has_percent
-  public var percent: Double = 0
+  public var percent: Double {
+    get {_storage._percent}
+    set {_uniqueStorage()._percent = newValue}
+  }
 
-  public var hasReset_p: Bool = false
+  public var hasReset_p: Bool {
+    get {_storage._hasReset_p}
+    set {_uniqueStorage()._hasReset_p = newValue}
+  }
 
   /// epoch seconds
-  public var resetsAt: UInt64 = 0
+  public var resetsAt: UInt64 {
+    get {_storage._resetsAt}
+    set {_uniqueStorage()._resetsAt = newValue}
+  }
 
   /// "resets in 2 h 14 m, at 15:00" (local time; "UTC" only on a UTC machine)
-  public var resetsText: String = String()
+  public var resetsText: String {
+    get {_storage._resetsText}
+    set {_uniqueStorage()._resetsText = newValue}
+  }
 
   /// "ok" | "warning" | "blocked"
-  public var state: String = String()
+  public var state: String {
+    get {_storage._state}
+    set {_uniqueStorage()._state = newValue}
+  }
 
   /// "up 12 points over 6 h 0 m" or ""
-  public var trend: String = String()
+  public var trend: String {
+    get {_storage._trend}
+    set {_uniqueStorage()._trend = newValue}
+  }
 
-  public var age: String = String()
+  public var age: String {
+    get {_storage._age}
+    set {_uniqueStorage()._age = newValue}
+  }
 
   /// top bar: "5-hour 82%, resets 1 h 10 m"
-  public var shortText: String = String()
+  public var shortText: String {
+    get {_storage._shortText}
+    set {_uniqueStorage()._shortText = newValue}
+  }
 
   /// Task 2186: when the window reaches 100% at the rate it has filled this period (epoch
   /// seconds). Unset without a percent or a rising trend, or once it is full.
-  public var hasRunsOutAt_p: Bool = false
+  public var hasRunsOutAt_p: Bool {
+    get {_storage._hasRunsOutAt_p}
+    set {_uniqueStorage()._hasRunsOutAt_p = newValue}
+  }
 
-  public var runsOutAt: UInt64 = 0
+  public var runsOutAt: UInt64 {
+    get {_storage._runsOutAt}
+    set {_uniqueStorage()._runsOutAt = newValue}
+  }
 
   /// "at this rate: limit in ~2 h 0 m, before the reset"; "" when unset
-  public var runsOutText: String = String()
+  public var runsOutText: String {
+    get {_storage._runsOutText}
+    set {_uniqueStorage()._runsOutText = newValue}
+  }
 
   /// Task 2296: this window's zone, by the rule the card level uses: "ok" | "low" | "blocked";
   /// "" when not reported.
-  public var zone: String = String()
+  public var zone: String {
+    get {_storage._zone}
+    set {_uniqueStorage()._zone = newValue}
+  }
 
   /// Task 2989: not in the latest snapshot; drawn from the newest earlier reading. `age` then
   /// reads "last reading 2 h 0 m ago".
-  public var lastKnown: Bool = false
+  public var lastKnown: Bool {
+    get {_storage._lastKnown}
+    set {_uniqueStorage()._lastKnown = newValue}
+  }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _storage = _StorageClass.defaultInstance
 }
 
 public nonisolated struct Mason_V1_SpendView: Sendable {
@@ -8699,7 +8971,7 @@ public nonisolated struct Mason_V1_BuildDownloads: Sendable {
 fileprivate nonisolated let _protobuf_package = "mason.v1"
 
 nonisolated extension Mason_V1_ViewKind: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0VIEW_UNSPECIFIED\0\u{1}HEADER\0\u{1}SIDEBAR\0\u{1}HOME\0\u{1}TASK_DETAIL\0\u{1}LANDING\0\u{1}USAGE\0\u{1}EDITOR\0\u{1}CPU_HISTORY\0\u{1}DISK_HISTORY\0\u{1}RELEASES\0\u{1}RELEASE\0\u{1}DOWNLOADS\0\u{1}TASK_GRAPH\0\u{1}LANDED\0\u{1}TIMELINE\0\u{1}TESTING_PAUSE_OPTIONS\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0VIEW_UNSPECIFIED\0\u{1}HEADER\0\u{1}SIDEBAR\0\u{1}HOME\0\u{1}TASK_DETAIL\0\u{1}LANDING\0\u{1}USAGE\0\u{1}EDITOR\0\u{1}CPU_HISTORY\0\u{1}DISK_HISTORY\0\u{1}RELEASES\0\u{1}RELEASE\0\u{1}DOWNLOADS\0\u{1}TASK_GRAPH\0\u{1}LANDED\0\u{1}TIMELINE\0\u{1}TESTING_PAUSE_OPTIONS\0\u{1}PROJECTS\0")
 }
 
 nonisolated extension Mason_V1_ResumeKind: SwiftProtobuf._ProtoNameProviding {
@@ -11436,7 +11708,7 @@ nonisolated extension Mason_V1_Error: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".View"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}header\0\u{1}sidebar\0\u{1}home\0\u{3}task_detail\0\u{1}landing\0\u{1}usage\0\u{1}editor\0\u{3}cpu_history\0\u{3}disk_history\0\u{1}releases\0\u{1}release\0\u{1}downloads\0\u{3}task_graph\0\u{1}landed\0\u{1}timeline\0\u{3}testing_pause_options\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}header\0\u{1}sidebar\0\u{1}home\0\u{3}task_detail\0\u{1}landing\0\u{1}usage\0\u{1}editor\0\u{3}cpu_history\0\u{3}disk_history\0\u{1}releases\0\u{1}release\0\u{1}downloads\0\u{3}task_graph\0\u{1}landed\0\u{1}timeline\0\u{3}testing_pause_options\0\u{1}projects\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -11652,6 +11924,19 @@ nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._Messa
           self.body = .testingPauseOptions(v)
         }
       }()
+      case 17: try {
+        var v: Mason_V1_ProjectsView?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .projects(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .projects(v)
+        }
+      }()
       default: break
       }
     }
@@ -11726,6 +12011,10 @@ nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._Messa
     case .testingPauseOptions?: try {
       guard case .testingPauseOptions(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 16)
+    }()
+    case .projects?: try {
+      guard case .projects(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
     }()
     case nil: break
     }
@@ -15008,6 +15297,10 @@ nonisolated extension Mason_V1_Approval: SwiftProtobuf.Message, SwiftProtobuf._M
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.kind.isEmpty {
       try visitor.visitSingularStringField(value: self.kind, fieldNumber: 1)
     }
@@ -17966,7 +18259,7 @@ nonisolated extension Mason_V1_NumberLine: SwiftProtobuf.Message, SwiftProtobuf.
 
 nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BatchLine"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0\u{3}verify_round\0\u{3}round_limit\0\u{3}fix_line\0\u{3}rung_line\0\u{3}stuck_step\0\u{3}held_back\0\u{3}eta_text\0\u{3}eta_green_ms\0\u{3}eta_red_round_ms\0\u{1}lane\0\u{3}lane_text\0\u{1}priority\0\u{3}rank_text\0\u{3}kept_apart\0\u{3}waits_on\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}project\0\u{1}phase\0\u{1}tasks\0\u{1}landed\0\u{1}parked\0\u{1}note\0\u{1}running\0\u{1}ci\0\u{3}allowed_actions\0\u{3}state_text\0\u{1}severity\0\u{3}severity_reason\0\u{3}phase_ms\0\u{3}typical_ms\0\u{3}split_round\0\u{1}remaining\0\u{1}members\0\u{3}phase_words\0\u{1}suites\0\u{3}last_progress_ms\0\u{3}github_links\0\u{3}pr_url\0\u{3}current_step\0\u{1}steps\0\u{3}verify_round\0\u{3}round_limit\0\u{3}fix_line\0\u{3}rung_line\0\u{3}stuck_step\0\u{3}held_back\0\u{3}eta_text\0\u{3}eta_green_ms\0\u{3}eta_red_round_ms\0\u{1}lane\0\u{3}lane_text\0\u{1}priority\0\u{3}rank_text\0\u{3}kept_apart\0\u{3}waits_on\0\u{3}plan_note\0\u{3}held_out\0")
 
   fileprivate class _StorageClass {
     var _id: UInt64 = 0
@@ -18009,6 +18302,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
     var _rankText: String = String()
     var _keptApart: [Mason_V1_KeptApart] = []
     var _waitsOn: Mason_V1_Blocker? = nil
+    var _planNote: String = String()
+    var _heldOut: UInt32 = 0
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -18059,6 +18354,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       _rankText = source._rankText
       _keptApart = source._keptApart
       _waitsOn = source._waitsOn
+      _planNote = source._planNote
+      _heldOut = source._heldOut
     }
   }
 
@@ -18117,6 +18414,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         case 38: try { try decoder.decodeSingularStringField(value: &_storage._rankText) }()
         case 39: try { try decoder.decodeRepeatedMessageField(value: &_storage._keptApart) }()
         case 40: try { try decoder.decodeSingularMessageField(value: &_storage._waitsOn) }()
+        case 41: try { try decoder.decodeSingularStringField(value: &_storage._planNote) }()
+        case 42: try { try decoder.decodeSingularUInt32Field(value: &_storage._heldOut) }()
         default: break
         }
       }
@@ -18249,6 +18548,12 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
       try { if let v = _storage._waitsOn {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 40)
       } }()
+      if !_storage._planNote.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._planNote, fieldNumber: 41)
+      }
+      if _storage._heldOut != 0 {
+        try visitor.visitSingularUInt32Field(value: _storage._heldOut, fieldNumber: 42)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -18298,6 +18603,8 @@ nonisolated extension Mason_V1_BatchLine: SwiftProtobuf.Message, SwiftProtobuf._
         if _storage._rankText != rhs_storage._rankText {return false}
         if _storage._keptApart != rhs_storage._keptApart {return false}
         if _storage._waitsOn != rhs_storage._waitsOn {return false}
+        if _storage._planNote != rhs_storage._planNote {return false}
+        if _storage._heldOut != rhs_storage._heldOut {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -19253,6 +19560,283 @@ nonisolated extension Mason_V1_TestingPauseState: SwiftProtobuf.Message, SwiftPr
     if lhs.startedBy != rhs.startedBy {return false}
     if lhs.reason != rhs.reason {return false}
     if lhs.endReason != rhs.endReason {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectsView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectsView"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cards\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.cards) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.cards.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.cards, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectsView, rhs: Mason_V1_ProjectsView) -> Bool {
+    if lhs.cards != rhs.cards {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectCard"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{3}is_self\0\u{1}paused\0\u{3}pause_modes\0\u{1}active\0\u{1}counts\0\u{1}release\0\u{1}placement\0\u{1}health\0\u{3}offer_testing_pause\0\u{3}offer_reason\0\u{3}testing_pause\0")
+
+  fileprivate class _StorageClass {
+    var _project: String = String()
+    var _isSelf: Bool = false
+    var _paused: Bool = false
+    var _pauseModes: [String] = []
+    var _active: Bool = false
+    var _counts: [Mason_V1_StateCount] = []
+    var _release: Mason_V1_ProjectReleaseCard? = nil
+    var _placement: Mason_V1_Placement? = nil
+    var _health: Mason_V1_ProjectHealth? = nil
+    var _offerTestingPause: Bool = false
+    var _offerReason: String = String()
+    var _testingPause: Mason_V1_TestingPauseState? = nil
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _project = source._project
+      _isSelf = source._isSelf
+      _paused = source._paused
+      _pauseModes = source._pauseModes
+      _active = source._active
+      _counts = source._counts
+      _release = source._release
+      _placement = source._placement
+      _health = source._health
+      _offerTestingPause = source._offerTestingPause
+      _offerReason = source._offerReason
+      _testingPause = source._testingPause
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._project) }()
+        case 2: try { try decoder.decodeSingularBoolField(value: &_storage._isSelf) }()
+        case 3: try { try decoder.decodeSingularBoolField(value: &_storage._paused) }()
+        case 4: try { try decoder.decodeRepeatedStringField(value: &_storage._pauseModes) }()
+        case 5: try { try decoder.decodeSingularBoolField(value: &_storage._active) }()
+        case 6: try { try decoder.decodeRepeatedMessageField(value: &_storage._counts) }()
+        case 7: try { try decoder.decodeSingularMessageField(value: &_storage._release) }()
+        case 8: try { try decoder.decodeSingularMessageField(value: &_storage._placement) }()
+        case 9: try { try decoder.decodeSingularMessageField(value: &_storage._health) }()
+        case 10: try { try decoder.decodeSingularBoolField(value: &_storage._offerTestingPause) }()
+        case 11: try { try decoder.decodeSingularStringField(value: &_storage._offerReason) }()
+        case 12: try { try decoder.decodeSingularMessageField(value: &_storage._testingPause) }()
+        default: break
+        }
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every if/case branch local when no optimizations
+      // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+      // https://github.com/apple/swift-protobuf/issues/1182
+      if !_storage._project.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._project, fieldNumber: 1)
+      }
+      if _storage._isSelf != false {
+        try visitor.visitSingularBoolField(value: _storage._isSelf, fieldNumber: 2)
+      }
+      if _storage._paused != false {
+        try visitor.visitSingularBoolField(value: _storage._paused, fieldNumber: 3)
+      }
+      if !_storage._pauseModes.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._pauseModes, fieldNumber: 4)
+      }
+      if _storage._active != false {
+        try visitor.visitSingularBoolField(value: _storage._active, fieldNumber: 5)
+      }
+      if !_storage._counts.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._counts, fieldNumber: 6)
+      }
+      try { if let v = _storage._release {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+      } }()
+      try { if let v = _storage._placement {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+      } }()
+      try { if let v = _storage._health {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 9)
+      } }()
+      if _storage._offerTestingPause != false {
+        try visitor.visitSingularBoolField(value: _storage._offerTestingPause, fieldNumber: 10)
+      }
+      if !_storage._offerReason.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._offerReason, fieldNumber: 11)
+      }
+      try { if let v = _storage._testingPause {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 12)
+      } }()
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectCard, rhs: Mason_V1_ProjectCard) -> Bool {
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._project != rhs_storage._project {return false}
+        if _storage._isSelf != rhs_storage._isSelf {return false}
+        if _storage._paused != rhs_storage._paused {return false}
+        if _storage._pauseModes != rhs_storage._pauseModes {return false}
+        if _storage._active != rhs_storage._active {return false}
+        if _storage._counts != rhs_storage._counts {return false}
+        if _storage._release != rhs_storage._release {return false}
+        if _storage._placement != rhs_storage._placement {return false}
+        if _storage._health != rhs_storage._health {return false}
+        if _storage._offerTestingPause != rhs_storage._offerTestingPause {return false}
+        if _storage._offerReason != rhs_storage._offerReason {return false}
+        if _storage._testingPause != rhs_storage._testingPause {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectReleaseCard"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}configured\0\u{3}in_progress\0\u{1}train\0\u{1}version\0\u{1}step\0\u{1}latest\0\u{1}failed\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularBoolField(value: &self.configured) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.inProgress) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.train) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.version) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.step) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.latest) }()
+      case 7: try { try decoder.decodeSingularBoolField(value: &self.failed) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.configured != false {
+      try visitor.visitSingularBoolField(value: self.configured, fieldNumber: 1)
+    }
+    if self.inProgress != false {
+      try visitor.visitSingularBoolField(value: self.inProgress, fieldNumber: 2)
+    }
+    if !self.train.isEmpty {
+      try visitor.visitSingularStringField(value: self.train, fieldNumber: 3)
+    }
+    if !self.version.isEmpty {
+      try visitor.visitSingularStringField(value: self.version, fieldNumber: 4)
+    }
+    if !self.step.isEmpty {
+      try visitor.visitSingularStringField(value: self.step, fieldNumber: 5)
+    }
+    if !self.latest.isEmpty {
+      try visitor.visitSingularStringField(value: self.latest, fieldNumber: 6)
+    }
+    if self.failed != false {
+      try visitor.visitSingularBoolField(value: self.failed, fieldNumber: 7)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectReleaseCard, rhs: Mason_V1_ProjectReleaseCard) -> Bool {
+    if lhs.configured != rhs.configured {return false}
+    if lhs.inProgress != rhs.inProgress {return false}
+    if lhs.train != rhs.train {return false}
+    if lhs.version != rhs.version {return false}
+    if lhs.step != rhs.step {return false}
+    if lhs.latest != rhs.latest {return false}
+    if lhs.failed != rhs.failed {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectHealth: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectHealth"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}level\0\u{1}line\0\u{1}open\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.level) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.line) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.`open`) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.level.isEmpty {
+      try visitor.visitSingularStringField(value: self.level, fieldNumber: 1)
+    }
+    if !self.line.isEmpty {
+      try visitor.visitSingularStringField(value: self.line, fieldNumber: 2)
+    }
+    if !self.`open`.isEmpty {
+      try visitor.visitSingularStringField(value: self.`open`, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectHealth, rhs: Mason_V1_ProjectHealth) -> Bool {
+    if lhs.level != rhs.level {return false}
+    if lhs.line != rhs.line {return false}
+    if lhs.`open` != rhs.`open` {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -20509,7 +21093,7 @@ nonisolated extension Mason_V1_BatchMemberDetail: SwiftProtobuf.Message, SwiftPr
 
 nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TaskLanding"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}status\0\u{1}position\0\u{1}why\0\u{1}batch\0\u{1}phase\0\u{3}phase_index\0\u{3}phase_total\0\u{3}phase_ms\0\u{3}ci_state\0\u{3}allowed_actions\0\u{1}standing\0\u{1}row\0\u{3}step_id\0\u{3}step_name\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}task\0\u{1}key\0\u{1}title\0\u{1}project\0\u{1}status\0\u{1}position\0\u{1}why\0\u{1}batch\0\u{1}phase\0\u{3}phase_index\0\u{3}phase_total\0\u{3}phase_ms\0\u{3}ci_state\0\u{3}allowed_actions\0\u{1}standing\0\u{1}row\0\u{3}step_id\0\u{3}step_name\0\u{1}conflicts\0\u{1}difficult\0\u{3}resolved_ahead\0")
 
   fileprivate class _StorageClass {
     var _task: UInt64 = 0
@@ -20530,6 +21114,9 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
     var _row: Mason_V1_TaskRow? = nil
     var _stepID: String = String()
     var _stepName: String = String()
+    var _conflicts: [Mason_V1_ConflictInfo] = []
+    var _difficult: String = String()
+    var _resolvedAhead: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20558,6 +21145,9 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
       _row = source._row
       _stepID = source._stepID
       _stepName = source._stepName
+      _conflicts = source._conflicts
+      _difficult = source._difficult
+      _resolvedAhead = source._resolvedAhead
     }
   }
 
@@ -20594,6 +21184,9 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
         case 16: try { try decoder.decodeSingularMessageField(value: &_storage._row) }()
         case 17: try { try decoder.decodeSingularStringField(value: &_storage._stepID) }()
         case 18: try { try decoder.decodeSingularStringField(value: &_storage._stepName) }()
+        case 19: try { try decoder.decodeRepeatedMessageField(value: &_storage._conflicts) }()
+        case 20: try { try decoder.decodeSingularStringField(value: &_storage._difficult) }()
+        case 21: try { try decoder.decodeSingularStringField(value: &_storage._resolvedAhead) }()
         default: break
         }
       }
@@ -20660,6 +21253,15 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
       if !_storage._stepName.isEmpty {
         try visitor.visitSingularStringField(value: _storage._stepName, fieldNumber: 18)
       }
+      if !_storage._conflicts.isEmpty {
+        try visitor.visitRepeatedMessageField(value: _storage._conflicts, fieldNumber: 19)
+      }
+      if !_storage._difficult.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._difficult, fieldNumber: 20)
+      }
+      if !_storage._resolvedAhead.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._resolvedAhead, fieldNumber: 21)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20687,10 +21289,58 @@ nonisolated extension Mason_V1_TaskLanding: SwiftProtobuf.Message, SwiftProtobuf
         if _storage._row != rhs_storage._row {return false}
         if _storage._stepID != rhs_storage._stepID {return false}
         if _storage._stepName != rhs_storage._stepName {return false}
+        if _storage._conflicts != rhs_storage._conflicts {return false}
+        if _storage._difficult != rhs_storage._difficult {return false}
+        if _storage._resolvedAhead != rhs_storage._resolvedAhead {return false}
         return true
       }
       if !storagesAreEqual {return false}
     }
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ConflictInfo: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ConflictInfo"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}with\0\u{1}files\0\u{1}kind\0\u{1}evidence\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.with) }()
+      case 2: try { try decoder.decodeRepeatedStringField(value: &self.files) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.evidence) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.with.isEmpty {
+      try visitor.visitSingularStringField(value: self.with, fieldNumber: 1)
+    }
+    if !self.files.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.files, fieldNumber: 2)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 3)
+    }
+    if !self.evidence.isEmpty {
+      try visitor.visitSingularStringField(value: self.evidence, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ConflictInfo, rhs: Mason_V1_ConflictInfo) -> Bool {
+    if lhs.with != rhs.with {return false}
+    if lhs.files != rhs.files {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.evidence != rhs.evidence {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -21337,107 +21987,175 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
   public static let protoMessageName: String = _protobuf_package + ".UsageWindow"
   public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0\u{1}zone\0\u{3}last_known\0")
 
+  fileprivate class _StorageClass {
+    var _id: String = String()
+    var _label: String = String()
+    var _reported: Bool = false
+    var _hasPercent_p: Bool = false
+    var _percent: Double = 0
+    var _hasReset_p: Bool = false
+    var _resetsAt: UInt64 = 0
+    var _resetsText: String = String()
+    var _state: String = String()
+    var _trend: String = String()
+    var _age: String = String()
+    var _shortText: String = String()
+    var _hasRunsOutAt_p: Bool = false
+    var _runsOutAt: UInt64 = 0
+    var _runsOutText: String = String()
+    var _zone: String = String()
+    var _lastKnown: Bool = false
+
+      // This property is used as the initial default value for new instances of the type.
+      // The type itself is protecting the reference to its storage via CoW semantics.
+      // This will force a copy to be made of this reference when the first mutation occurs;
+      // hence, it is safe to mark this as `nonisolated(unsafe)`.
+      static nonisolated(unsafe) let defaultInstance = _StorageClass()
+
+    private init() {}
+
+    init(copying source: _StorageClass) {
+      _id = source._id
+      _label = source._label
+      _reported = source._reported
+      _hasPercent_p = source._hasPercent_p
+      _percent = source._percent
+      _hasReset_p = source._hasReset_p
+      _resetsAt = source._resetsAt
+      _resetsText = source._resetsText
+      _state = source._state
+      _trend = source._trend
+      _age = source._age
+      _shortText = source._shortText
+      _hasRunsOutAt_p = source._hasRunsOutAt_p
+      _runsOutAt = source._runsOutAt
+      _runsOutText = source._runsOutText
+      _zone = source._zone
+      _lastKnown = source._lastKnown
+    }
+  }
+
+  fileprivate mutating func _uniqueStorage() -> _StorageClass {
+    if !isKnownUniquelyReferenced(&_storage) {
+      _storage = _StorageClass(copying: _storage)
+    }
+    return _storage
+  }
+
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
-    while let fieldNumber = try decoder.nextFieldNumber() {
-      // The use of inline closures is to circumvent an issue where the compiler
-      // allocates stack space for every case branch when no optimizations are
-      // enabled. https://github.com/apple/swift-protobuf/issues/1034
-      switch fieldNumber {
-      case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
-      case 2: try { try decoder.decodeSingularStringField(value: &self.label) }()
-      case 3: try { try decoder.decodeSingularBoolField(value: &self.reported) }()
-      case 4: try { try decoder.decodeSingularBoolField(value: &self.hasPercent_p) }()
-      case 5: try { try decoder.decodeSingularDoubleField(value: &self.percent) }()
-      case 6: try { try decoder.decodeSingularBoolField(value: &self.hasReset_p) }()
-      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.resetsAt) }()
-      case 8: try { try decoder.decodeSingularStringField(value: &self.resetsText) }()
-      case 9: try { try decoder.decodeSingularStringField(value: &self.state) }()
-      case 10: try { try decoder.decodeSingularStringField(value: &self.trend) }()
-      case 11: try { try decoder.decodeSingularStringField(value: &self.age) }()
-      case 12: try { try decoder.decodeSingularStringField(value: &self.shortText) }()
-      case 13: try { try decoder.decodeSingularBoolField(value: &self.hasRunsOutAt_p) }()
-      case 14: try { try decoder.decodeSingularUInt64Field(value: &self.runsOutAt) }()
-      case 15: try { try decoder.decodeSingularStringField(value: &self.runsOutText) }()
-      case 16: try { try decoder.decodeSingularStringField(value: &self.zone) }()
-      case 17: try { try decoder.decodeSingularBoolField(value: &self.lastKnown) }()
-      default: break
+    _ = _uniqueStorage()
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      while let fieldNumber = try decoder.nextFieldNumber() {
+        // The use of inline closures is to circumvent an issue where the compiler
+        // allocates stack space for every case branch when no optimizations are
+        // enabled. https://github.com/apple/swift-protobuf/issues/1034
+        switch fieldNumber {
+        case 1: try { try decoder.decodeSingularStringField(value: &_storage._id) }()
+        case 2: try { try decoder.decodeSingularStringField(value: &_storage._label) }()
+        case 3: try { try decoder.decodeSingularBoolField(value: &_storage._reported) }()
+        case 4: try { try decoder.decodeSingularBoolField(value: &_storage._hasPercent_p) }()
+        case 5: try { try decoder.decodeSingularDoubleField(value: &_storage._percent) }()
+        case 6: try { try decoder.decodeSingularBoolField(value: &_storage._hasReset_p) }()
+        case 7: try { try decoder.decodeSingularUInt64Field(value: &_storage._resetsAt) }()
+        case 8: try { try decoder.decodeSingularStringField(value: &_storage._resetsText) }()
+        case 9: try { try decoder.decodeSingularStringField(value: &_storage._state) }()
+        case 10: try { try decoder.decodeSingularStringField(value: &_storage._trend) }()
+        case 11: try { try decoder.decodeSingularStringField(value: &_storage._age) }()
+        case 12: try { try decoder.decodeSingularStringField(value: &_storage._shortText) }()
+        case 13: try { try decoder.decodeSingularBoolField(value: &_storage._hasRunsOutAt_p) }()
+        case 14: try { try decoder.decodeSingularUInt64Field(value: &_storage._runsOutAt) }()
+        case 15: try { try decoder.decodeSingularStringField(value: &_storage._runsOutText) }()
+        case 16: try { try decoder.decodeSingularStringField(value: &_storage._zone) }()
+        case 17: try { try decoder.decodeSingularBoolField(value: &_storage._lastKnown) }()
+        default: break
+        }
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
-    if !self.id.isEmpty {
-      try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
-    }
-    if !self.label.isEmpty {
-      try visitor.visitSingularStringField(value: self.label, fieldNumber: 2)
-    }
-    if self.reported != false {
-      try visitor.visitSingularBoolField(value: self.reported, fieldNumber: 3)
-    }
-    if self.hasPercent_p != false {
-      try visitor.visitSingularBoolField(value: self.hasPercent_p, fieldNumber: 4)
-    }
-    if self.percent.bitPattern != 0 {
-      try visitor.visitSingularDoubleField(value: self.percent, fieldNumber: 5)
-    }
-    if self.hasReset_p != false {
-      try visitor.visitSingularBoolField(value: self.hasReset_p, fieldNumber: 6)
-    }
-    if self.resetsAt != 0 {
-      try visitor.visitSingularUInt64Field(value: self.resetsAt, fieldNumber: 7)
-    }
-    if !self.resetsText.isEmpty {
-      try visitor.visitSingularStringField(value: self.resetsText, fieldNumber: 8)
-    }
-    if !self.state.isEmpty {
-      try visitor.visitSingularStringField(value: self.state, fieldNumber: 9)
-    }
-    if !self.trend.isEmpty {
-      try visitor.visitSingularStringField(value: self.trend, fieldNumber: 10)
-    }
-    if !self.age.isEmpty {
-      try visitor.visitSingularStringField(value: self.age, fieldNumber: 11)
-    }
-    if !self.shortText.isEmpty {
-      try visitor.visitSingularStringField(value: self.shortText, fieldNumber: 12)
-    }
-    if self.hasRunsOutAt_p != false {
-      try visitor.visitSingularBoolField(value: self.hasRunsOutAt_p, fieldNumber: 13)
-    }
-    if self.runsOutAt != 0 {
-      try visitor.visitSingularUInt64Field(value: self.runsOutAt, fieldNumber: 14)
-    }
-    if !self.runsOutText.isEmpty {
-      try visitor.visitSingularStringField(value: self.runsOutText, fieldNumber: 15)
-    }
-    if !self.zone.isEmpty {
-      try visitor.visitSingularStringField(value: self.zone, fieldNumber: 16)
-    }
-    if self.lastKnown != false {
-      try visitor.visitSingularBoolField(value: self.lastKnown, fieldNumber: 17)
+    try withExtendedLifetime(_storage) { (_storage: _StorageClass) in
+      if !_storage._id.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._id, fieldNumber: 1)
+      }
+      if !_storage._label.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._label, fieldNumber: 2)
+      }
+      if _storage._reported != false {
+        try visitor.visitSingularBoolField(value: _storage._reported, fieldNumber: 3)
+      }
+      if _storage._hasPercent_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasPercent_p, fieldNumber: 4)
+      }
+      if _storage._percent.bitPattern != 0 {
+        try visitor.visitSingularDoubleField(value: _storage._percent, fieldNumber: 5)
+      }
+      if _storage._hasReset_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasReset_p, fieldNumber: 6)
+      }
+      if _storage._resetsAt != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._resetsAt, fieldNumber: 7)
+      }
+      if !_storage._resetsText.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._resetsText, fieldNumber: 8)
+      }
+      if !_storage._state.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._state, fieldNumber: 9)
+      }
+      if !_storage._trend.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._trend, fieldNumber: 10)
+      }
+      if !_storage._age.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._age, fieldNumber: 11)
+      }
+      if !_storage._shortText.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._shortText, fieldNumber: 12)
+      }
+      if _storage._hasRunsOutAt_p != false {
+        try visitor.visitSingularBoolField(value: _storage._hasRunsOutAt_p, fieldNumber: 13)
+      }
+      if _storage._runsOutAt != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._runsOutAt, fieldNumber: 14)
+      }
+      if !_storage._runsOutText.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._runsOutText, fieldNumber: 15)
+      }
+      if !_storage._zone.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._zone, fieldNumber: 16)
+      }
+      if _storage._lastKnown != false {
+        try visitor.visitSingularBoolField(value: _storage._lastKnown, fieldNumber: 17)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Mason_V1_UsageWindow, rhs: Mason_V1_UsageWindow) -> Bool {
-    if lhs.id != rhs.id {return false}
-    if lhs.label != rhs.label {return false}
-    if lhs.reported != rhs.reported {return false}
-    if lhs.hasPercent_p != rhs.hasPercent_p {return false}
-    if lhs.percent != rhs.percent {return false}
-    if lhs.hasReset_p != rhs.hasReset_p {return false}
-    if lhs.resetsAt != rhs.resetsAt {return false}
-    if lhs.resetsText != rhs.resetsText {return false}
-    if lhs.state != rhs.state {return false}
-    if lhs.trend != rhs.trend {return false}
-    if lhs.age != rhs.age {return false}
-    if lhs.shortText != rhs.shortText {return false}
-    if lhs.hasRunsOutAt_p != rhs.hasRunsOutAt_p {return false}
-    if lhs.runsOutAt != rhs.runsOutAt {return false}
-    if lhs.runsOutText != rhs.runsOutText {return false}
-    if lhs.zone != rhs.zone {return false}
-    if lhs.lastKnown != rhs.lastKnown {return false}
+    if lhs._storage !== rhs._storage {
+      let storagesAreEqual: Bool = withExtendedLifetime((lhs._storage, rhs._storage)) { (_args: (_StorageClass, _StorageClass)) in
+        let _storage = _args.0
+        let rhs_storage = _args.1
+        if _storage._id != rhs_storage._id {return false}
+        if _storage._label != rhs_storage._label {return false}
+        if _storage._reported != rhs_storage._reported {return false}
+        if _storage._hasPercent_p != rhs_storage._hasPercent_p {return false}
+        if _storage._percent != rhs_storage._percent {return false}
+        if _storage._hasReset_p != rhs_storage._hasReset_p {return false}
+        if _storage._resetsAt != rhs_storage._resetsAt {return false}
+        if _storage._resetsText != rhs_storage._resetsText {return false}
+        if _storage._state != rhs_storage._state {return false}
+        if _storage._trend != rhs_storage._trend {return false}
+        if _storage._age != rhs_storage._age {return false}
+        if _storage._shortText != rhs_storage._shortText {return false}
+        if _storage._hasRunsOutAt_p != rhs_storage._hasRunsOutAt_p {return false}
+        if _storage._runsOutAt != rhs_storage._runsOutAt {return false}
+        if _storage._runsOutText != rhs_storage._runsOutText {return false}
+        if _storage._zone != rhs_storage._zone {return false}
+        if _storage._lastKnown != rhs_storage._lastKnown {return false}
+        return true
+      }
+      if !storagesAreEqual {return false}
+    }
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
