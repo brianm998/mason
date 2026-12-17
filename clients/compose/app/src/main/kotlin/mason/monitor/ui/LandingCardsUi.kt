@@ -88,7 +88,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             Text(c.project, style = theme.title(), modifier = Modifier.bringIntoViewRequester(requester)
                 .onGloballyPositioned { placed = true })
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
-            TestingPauseButton(model, c.project, always = true)
+            ExpressButton(model, c.project)
             LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             c.freezes.forEach { f ->
                 Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))
@@ -115,7 +115,6 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                         Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
                         GithubHeaderLink(cur, "landing:github")
-                        LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
                     }
                     batchStepBar(group)?.let { StepBar(it, theme) }
                     if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
@@ -184,14 +183,12 @@ internal fun LandingTaskCard(model: MonitorModel, item: TaskLanding, size: TaskC
     val w = LocalLandingInnerWidth.current ?: 260.0
     val sz = size ?: LandingCards.taskCardSize(w)
     val extra = LandingCards.extras(item)
-    val showLand = model.canLandNow(item)
     TaskCard(
         LandingCards.taskContent(item), sz, width = w.dp, model = model,
         open = { model.go(Page.Task(it)) },
-        accessory = if (extra.isEmpty() && !showLand) null else ({
+        accessory = if (extra.isEmpty()) null else ({
             Column(Modifier.padding(top = theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 if (extra.isNotEmpty()) Text(extra, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:extras:${item.task}"))
-                LandNowButton(model, LandNowTarget.Task(item.task), showLand)
             }
         }),
     )

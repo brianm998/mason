@@ -329,6 +329,8 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Express dialog (#2820); nil when closed.
+    public var expressAsk: ExpressDialog?
     /// The Testing pause dialog (#2815); nil when closed. Its options come from `TESTING_PAUSE_OPTIONS`.
     public var testingPauseAsk: TestingPauseDialog?
     public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
