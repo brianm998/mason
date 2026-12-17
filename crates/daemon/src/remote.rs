@@ -1626,12 +1626,12 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
 // ---- the snapshot -----------------------------------------------------------------------------
 
 /// The toolchains a run of `suite` needs (`rust`, `java`, `swift`); the workflow sets up only
-/// these. MASON's own suites: `swift*` needs Xcode and `compose*` needs Java and Gradle; every
-/// other suite, and a check with no suite, is Rust.
+/// these. MASON's own suites: `swift*` and `ios*` need Xcode, `compose*` and `android*` need Java
+/// and Gradle; every other suite, and a check with no suite, is Rust.
 pub fn toolchains(suite: &str) -> Vec<&'static str> {
-    if suite.starts_with("swift") {
+    if suite.starts_with("swift") || suite.starts_with("ios") {
         vec!["swift"]
-    } else if suite.starts_with("compose") {
+    } else if suite.starts_with("compose") || suite.starts_with("android") {
         vec!["java"]
     } else {
         vec!["rust"]
@@ -7534,6 +7534,12 @@ pub(crate) fn run_retrying_check(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn client_unit_suites_get_their_toolchains() {
+        assert_eq!(super::toolchains("android-unit"), vec!["java"]);
+        assert_eq!(super::toolchains("ios-unit"), vec!["swift"]);
+    }
+
     #[test]
     fn a_base_ref_is_looked_up_once_until_its_window_passes() {
         let memo: BaseRefMemo = Default::default();
