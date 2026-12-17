@@ -523,6 +523,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
     }
     d.card?.let { DecisionCardView(model, r.id, it) }
     d.approval?.let { ApprovalView(model, r.id, it, r.project) }
+    d.review?.let { if (it.verdict == "approve" && d.approval == null) ReviewLine(r.id, it) }
     if (d.holds == "owner" && model.canAct) ProtectedApprovalToggle(model, r.id, d.protected_approval)
     d.proposal?.let { ProposalView(model, r, it) }
     if (d.failure.isNotEmpty()) LinkedText(model, "Failed: ${d.failure}", theme.body(color = theme.attention), Modifier.testTag("detail:failure"))

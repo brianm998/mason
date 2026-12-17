@@ -625,6 +625,7 @@ struct TaskDetailPage: View {
                 else { DecisionCardView(model: model, task: r.id, card: d.card) }
             }
             if d.hasApproval { ApprovalView(model: model, task: r.id, approval: d.approval, project: r.project) }
+            if d.hasReview, d.review.verdict == "approve", !d.hasApproval { ReviewLine(task: r.id, review: d.review) }
             if d.holds == "owner" && model.canAct {
                 ProtectedApprovalToggle(model: model, task: r.id, on: d.protectedApproval)
             }

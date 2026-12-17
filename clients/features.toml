@@ -779,6 +779,14 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.trust-review-card]
+description = "A protected change the trust reviewer objected to, was unsure of or could not judge shows a card with the reviewer's summary, its concerns as a list and its recommendation, with Approve, Send back (the task goes round again with the concerns as feedback) and Reject for the owner only; the raw path list, diff hash and diff command sit under Details. A change the reviewer approved shows only as a quiet line on the task page, never as something that needs the owner (#2941)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
 [feature.attention-link]
 description = "The top bar says how many tasks need the owner; clicking it opens the first one"
 swift = "done"

@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.Approval
+import mason.v1.ReviewView
 import mason.v1.CellState
 import mason.v1.DecisionCard
 import mason.v1.TaskRow
@@ -70,12 +71,17 @@ fun DecisionCard.item(task: Long, owner: Boolean = true): Item {
 /** What an approval shows: what the task waits on in full; Approve and Reject for the owner only. */
 fun Approval.item(task: Long, owner: Boolean = true): Item {
     val texts = mutableListOf(waiting_for)
+    review?.let { texts += it.summary; texts += it.concerns; texts += it.recommendation }
     texts += lines
     if (diff_hash.isNotEmpty()) texts += "diff $diff_hash"
     if (branch.isNotEmpty()) texts += branch
     if (diff_command.isNotEmpty()) texts += diff_command
-    return Item("approval:$task", texts, if (owner) listOf("approve", "reject") else emptyList())
+    return Item("approval:$task", texts, if (!owner) emptyList() else if (review != null) listOf("approve", "send_back", "reject") else listOf("approve", "reject"))
 }
+
+/** The quiet line for a protected change the reviewer approved. */
+fun ReviewView.quietLine(): String = "protected change approved by reviewer ($model): $summary"
+
 
 /**
  * Everything this client is showing, as items: what the conformance run reads.
@@ -162,6 +168,7 @@ fun MonitorModel.visibleItems(): List<Item> {
             d.steps.forEachIndexed { i, s -> out += Item("step:${s.run}", listOf(s.name, s.outcome) + s.launches.map { it.display } + listOf(s.context).filter { it.isNotEmpty() }, order = i) }
             d.card?.let { out += it.item(r.id, canAct) }
             d.approval?.let { out += it.item(r.id, canAct) }
+            d.review?.let { v -> if (v.verdict == "approve" && d.approval == null) out += Item("review:${r.id}", listOf(v.quietLine())) }
         }
     }
     return out
@@ -231,4 +238,12 @@ fun mason.v1.UsageView.items(): List<Item> {
         }
     }
     return out
+}
+
+/** The feedback a send-back carries: what the reviewer objects to and what it recommends (#2941). */
+fun sendBackMessage(r: ReviewView): String {
+    val lines = mutableListOf("The trust reviewer did not approve this change: ${r.summary}")
+    lines += r.concerns.map { "- $it" }
+    if (r.recommendation.isNotEmpty()) lines += "It recommends: ${r.recommendation}"
+    return lines.joinToString("\n")
 }

@@ -960,6 +960,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun cancel(task: Long) = send(Command(cancel = TaskRef(task = task)))
     fun retry(task: Long, from: String = "", seen: Long = 0, restart: Boolean = false) =
         send(Command(retry = Retry(task = task, from = from, seen = seen, restart = restart)))
+    /** "Send back" on a reviewer's objection: the task goes round again with the concerns as feedback (#2941). */
+    fun sendBack(task: Long, a: Approval) =
+        send(Command(retry = Retry(task = task, message = a.review?.let { sendBackMessage(it) } ?: "")))
     fun approve(task: Long, priority: String = "") = send(Command(approve = ApproveTask(task = task, priority = priority)))
     /** Put a proposed task aside; it comes back only by hand. */
     fun deferTask(task: Long) = send(Command(defer = TaskRef(task = task)))
