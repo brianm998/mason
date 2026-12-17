@@ -749,6 +749,9 @@ impl Scratch {
         // (s1576). A short one keeps the retries and drops the clock; tests about the backoff
         // set their own.
         c.network_backoff = vec![Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3];
+        // A batch held for want of a network looks again after this long (15 s in production);
+        // tests that hold one would wait it out (#2890).
+        c.network_probe = Duration::from_millis(200);
         c
     }
 
