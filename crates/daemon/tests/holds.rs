@@ -440,15 +440,38 @@ fn the_owner_can_hold_an_account_by_hand_and_release_it() {
     );
 }
 
-fn usage_of(s: &Scratch, account: &str) -> Value {
-    let v: Value = serde_json::from_str(&s.mason_ok(&["usage", "--json"])).unwrap();
+/// `usage --json` for one account, bounded; None when the call fails, times out or lacks the account.
+fn try_usage(s: &Scratch, account: &str) -> Option<Value> {
+    let o = s
+        .mason_within(&["usage", "--json"], Duration::from_secs(20))
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&o.stdout).ok()?;
     v["providers"]
-        .as_array()
-        .unwrap()
+        .as_array()?
         .iter()
         .find(|p| p["name"] == account)
-        .unwrap()
-        .clone()
+        .cloned()
+}
+
+fn usage_of(s: &Scratch, account: &str) -> Value {
+    try_usage(s, account).expect("usage --json answers with the account")
+}
+
+/// A CLI call that must succeed, bounded so it cannot outlast the test.
+fn mason_bounded(s: &Scratch, args: &[&str]) -> String {
+    let o = s
+        .mason_within(args, Duration::from_secs(30))
+        .expect("mason answers in time");
+    assert!(
+        o.status.success(),
+        "mason {args:?} failed: {}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).to_string()
 }
 
 #[test]
@@ -465,7 +488,7 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
     // Wait until the hold is stored and both tasks have launched twice (explore, then develop), so
     // the kill cannot come before the second task has met the limit.
     wait_for("both tasks held and the hold stored", 60, || {
-        if usage_of(&s, "claude")["status"] != "blocked" {
+        if try_usage(&s, "claude").is_none_or(|u| u["status"] != "blocked") {
             return false;
         }
         let Ok(store) = mason_store::Store::open(s.data_dir.join("store.db")) else {
@@ -533,20 +556,20 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
     s.wait_task(0, "landed", 300);
     s.wait_task(1, "landed", 300);
     wait_for("the rate-limit window to pass", 300, || {
-        usage_of(&s, "claude")["status"] == "ok"
+        try_usage(&s, "claude").is_some_and(|u| u["status"] == "ok")
     });
     assert_eq!(usage_of(&s, "claude")["status"], "ok");
 
     // By hand, from the CLI.
-    s.mason_ok(&["account", "hold", "claude", "--reason", "testing"]);
+    mason_bounded(&s, &["account", "hold", "claude", "--reason", "testing"]);
     assert_eq!(usage_of(&s, "claude")["status"], "blocked");
-    let o = s.mason(&["account", "release", "nope"]);
+    let o = s
+        .mason_within(&["account", "release", "nope"], Duration::from_secs(30))
+        .expect("mason answers in time");
     assert!(!o.status.success());
-    assert!(s
-        .mason_ok(&["account", "release", "claude"])
-        .contains("Released"));
+    assert!(mason_bounded(&s, &["account", "release", "claude"]).contains("Released"));
     assert_eq!(usage_of(&s, "claude")["status"], "ok");
-    let metrics: Value = serde_json::from_str(&s.mason_ok(&["metrics", "--json"])).unwrap();
+    let metrics: Value = serde_json::from_str(&mason_bounded(&s, &["metrics", "--json"])).unwrap();
     assert_eq!(metrics["by_kind"]["account_hold"], 1, "{metrics}");
     assert_eq!(metrics["by_kind"]["account_release"], 1, "{metrics}");
 }
