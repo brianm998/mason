@@ -91,7 +91,7 @@ fn a_post_land_run_cut_by_a_restart_runs_again_at_startup() {
 fn a_post_land_red_is_recorded_as_red_on_develop_for_later_batches() {
     let w = world_built(&toml(), &[]);
     land_a_red(&w);
-    let reds = w.d.store.ledger_base_reds("integration", u64::MAX / 2).unwrap();
+    let reds = w.d.store.ledger_base_reds("integration", 0).unwrap();
     assert!(
         !reds.is_empty(),
         "the post-land red is in the known-red record of the base"
