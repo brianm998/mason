@@ -38,6 +38,13 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
     }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
+    // The suite's build step built every helper (#2891): use it, run no nested cargo.
+    let flagged = std::env::var_os("MASON_TEST_HELPERS_BUILT").is_some();
+    match helper_path(target, name, flagged) {
+        Ok(Some(path)) => return path,
+        Ok(None) => {}
+        Err(e) => panic!("{e}"),
+    }
     let mut built = BUILT.lock().unwrap();
     if !built.iter().any(|b| b == name) {
         let started = Instant::now();
@@ -62,6 +69,25 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// Where a helper binary is when the suite's build step built it (`built`): the file under the
+/// profile's `target`, or an error naming that step when it is missing. `Ok(None)` when it was not
+/// built by the suite (a test run by hand): the caller builds it.
+pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<PathBuf>, String> {
+    if !built {
+        return Ok(None);
+    }
+    let path = target.join(name);
+    if path.exists() {
+        Ok(Some(path))
+    } else {
+        Err(format!(
+            "{} is missing: the helper binaries are built by the suite's build step; run \
+             `scripts/build-test-helpers.sh`",
+            path.display()
+        ))
+    }
 }
 
 /// The variables to drop from a nested `cargo`, given the names of the current environment.

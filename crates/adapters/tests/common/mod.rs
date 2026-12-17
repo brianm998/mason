@@ -23,6 +23,16 @@ pub fn step_host_bin() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap(); // target/debug
     let bin = target.join("step-host");
+    // The suite's build step built it (#2891): run no nested cargo.
+    if std::env::var_os("MASON_TEST_HELPERS_BUILT").is_some() {
+        assert!(
+            bin.exists(),
+            "{} is missing: the helper binaries are built by the suite's build step; run \
+             `scripts/build-test-helpers.sh`",
+            bin.display()
+        );
+        return bin;
+    }
     static BUILT: std::sync::Once = std::sync::Once::new();
     BUILT.call_once(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
