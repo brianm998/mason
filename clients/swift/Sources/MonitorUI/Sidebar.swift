@@ -337,7 +337,7 @@ struct RowView: View, Equatable {
                     }
                 }
                 .foregroundStyle(theme.background)
-                .background(shape.fill(theme.graph(tone)))
+                .background(shape.fill(theme.graph(tone, waiting: !row.waitingOn.isEmpty)))
                 .clipShape(shape)
                 .overlay(alignment: .topTrailing) {
                     if let badge {
@@ -392,6 +392,7 @@ struct RowView: View, Equatable {
         .padding(.horizontal, theme.spacing).padding(.vertical, SidebarCardLook.gap / 2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)"
+            + (row.waitingOn.isEmpty ? "" : ", " + CardFade.phrase(waitingOn: row.waitingOn))
             + (badge.map { ", " + $0.spoken } ?? ""))
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
     }

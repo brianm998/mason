@@ -6,13 +6,19 @@ import SwiftUI
 
 extension Theme {
     /// A card's colour by status: running green, waiting amber, problem red, done the muted neutral.
-    func graph(_ tone: GraphTone) -> Color {
+    func graph(_ tone: GraphTone) -> Color { graph(tone, waiting: false) }
+
+    /// The same, at reduced saturation for a card whose task waits (#3057): `CardFade` keeps the
+    /// hue and the lightness.
+    func graph(_ tone: GraphTone, waiting: Bool) -> Color {
+        let hex: String
         switch tone {
-        case .running: return ok
-        case .waiting: return slow
-        case .problem: return attention
-        case .done: return muted
+        case .running: hex = pick(MasonTokens.colorLightOk, MasonTokens.colorDarkOk)
+        case .waiting: hex = pick(MasonTokens.colorLightSlow, MasonTokens.colorDarkSlow)
+        case .problem: hex = pick(MasonTokens.colorLightAttention, MasonTokens.colorDarkAttention)
+        case .done: hex = pick(MasonTokens.colorLightTextMuted, MasonTokens.colorDarkTextMuted)
         }
+        return Color(hex: CardFade.hex(hex, waiting: waiting))
     }
 }
 

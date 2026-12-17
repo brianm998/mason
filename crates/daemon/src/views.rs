@@ -755,60 +755,93 @@ impl<'a> Ctx<'a> {
     /// [`Self::why_waiting`], with the task a file hold holds it for when the sentence is the
     /// file hold's (#2253), from one call of `file_hold`.
     pub(crate) fn why_waiting_held(&self, t: &Task) -> (String, Option<TaskId>) {
-        let plain = |s: String| (s, None);
+        let (s, h, _) = self.why_waiting_kind(t);
+        (s, h)
+    }
+
+    /// What the task waits on, as `TaskRow.waiting_on` says it (#3057): `landing`, `resource`,
+    /// `other` or "".
+    pub(crate) fn waiting_on(&self, t: &Task) -> String {
+        self.why_waiting_kind(t).2.to_string()
+    }
+
+    /// [`Self::why_waiting_held`], with what the wait is on: `landing` (a file hold),
+    /// `resource` (a slot, CPU, disk, memory, an LLM session the broker holds it for, a provider limit), `other` (a
+    /// start time, a red base, the daemon's own command) or "" (not waiting, waiting for the
+    /// owner, or held only by `--after` blockers): one call, so the words and the kind agree.
+    pub(crate) fn why_waiting_kind(&self, t: &Task) -> (String, Option<TaskId>, &'static str) {
+        let plain = |s: String, k: &'static str| (s, None, k);
         // A session waiting at a provider limit says so, with when it should pass (task 1645).
         if let Some(l) = crate::moves::line(self.d, t.id.0) {
-            return plain(l);
+            return plain(l, "resource");
         }
         if let Some(i) = self.own_command(t) {
-            return plain(i.sentence);
+            return plain(i.sentence, "other");
         }
         // The sentence comes with the structured wait, from the same plan.
         if let Some(i) = self.wait_view.tasks.get(&t.id.0) {
             return plain(
                 crate::nodewait::line_for(self.d, i, self.now)
                     .unwrap_or_else(|| i.sentence.clone()),
+                "resource",
             );
         }
         if let Some(w) = self.waits.get(&t.id) {
-            return plain(w.clone());
+            return plain(w.clone(), "resource");
         }
         if let Some(i) = self.red_wait(t) {
-            return plain(i.sentence);
+            return plain(i.sentence, "other");
         }
         if t.state == State::Proposed && !t.blockers.is_empty() {
-            return plain(format!(
-                "Proposed, held behind {}",
-                t.blockers
-                    .iter()
-                    .map(|b| format!("#{}", b.0))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            return plain(
+                format!(
+                    "Proposed, held behind {}",
+                    t.blockers
+                        .iter()
+                        .map(|b| format!("#{}", b.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "",
+            );
         }
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
-            return self
-                .d
-                .queued_wait_in(self.w, t, self.nightly())
-                .unwrap_or_else(|| plain("Waiting for an LLM session to be free".into()));
+            return match self.d.queued_wait_in(self.w, t, self.nightly()) {
+                Some((s, Some(other))) => (s, Some(other), "landing"),
+                // Admitted past the freeze is not a wait (#2978).
+                Some((s, None)) if s == crate::inflight::FREEZE_ADMIT => (s, None, ""),
+                Some((s, None)) => (s, None, "other"),
+                // Ready: the next free LLM session claims it. A session it already waits for
+                // comes with the broker's wait above.
+                None => plain("Waiting for an LLM session to be free".into(), ""),
+            };
         }
-        plain(match &t.activity {
-            Activity::Waiting(WaitReason::On(w)) => w.clone(),
-            Activity::Waiting(WaitReason::NotBefore(_)) => "Waiting for its start time".into(),
-            Activity::Waiting(WaitReason::Owner) => "Waiting for your answer".into(),
-            Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => {
-                crate::blockers::held_line(self.w, t).unwrap_or_default()
+        match &t.activity {
+            Activity::Waiting(WaitReason::On(w)) => {
+                let own = w == APPROVAL_WAIT || w == OWNER_ACTION_WAIT;
+                plain(w.clone(), if own { "" } else { "other" })
             }
-            Activity::Held(by) => format!(
-                "Held, blocked by {}",
-                by.iter()
-                    .map(|b| format!("#{}", b.0))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            Activity::Waiting(WaitReason::NotBefore(_)) => {
+                plain("Waiting for its start time".into(), "other")
+            }
+            Activity::Waiting(WaitReason::Owner) => plain("Waiting for your answer".into(), ""),
+            Activity::Held(_) if crate::blockers::held_line(self.w, t).is_some() => plain(
+                crate::blockers::held_line(self.w, t).unwrap_or_default(),
+                "",
             ),
-            Activity::Paused => "Paused".into(),
-            _ => String::new(),
-        })
+            Activity::Held(by) => plain(
+                format!(
+                    "Held, blocked by {}",
+                    by.iter()
+                        .map(|b| format!("#{}", b.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "",
+            ),
+            Activity::Paused => plain("Paused".into(), ""),
+            _ => plain(String::new(), ""),
+        }
     }
 
     /// When the task entered its present state.
@@ -923,6 +956,7 @@ impl<'a> Ctx<'a> {
             state: state_name(t.state).to_string(),
             activity,
             why_waiting: self.why_waiting(t),
+            waiting_on: self.waiting_on(t),
             wait: self
                 .wait_view
                 .tasks

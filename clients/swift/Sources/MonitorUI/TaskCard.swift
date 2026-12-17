@@ -78,7 +78,7 @@ struct TaskCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             inner
                 .frame(width: boxWidth, height: width == nil ? size.box.height : nil, alignment: .topLeading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting)))
                 .overlay(alignment: .topTrailing) {
                     if style == nil {
                         Circle().fill(theme.background).frame(width: 6, height: 6).padding(.top, 6).padding(.trailing, 6)
@@ -110,6 +110,7 @@ struct TaskCard: View {
         if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + badge }
         let word = GraphHoverPanel.word(GraphTone(status: content.status))
         return "\(content.key) \(content.title). \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
+            + (content.waitingPhrase.isEmpty ? "" : " \(content.waitingPhrase).")
             + (running.isEmpty ? "" : " \(running).") + badge
     }
 

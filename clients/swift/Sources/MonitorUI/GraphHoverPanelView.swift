@@ -40,6 +40,10 @@ struct GraphHoverPanelView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            if !panel.waitingPhrase.isEmpty {
+                Text(panel.waitingPhrase).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("graph:waiting-phrase")
+            }
             if let model {
                 LiveProgress(live: model.progress.entry(taskId), fallback: model.restingCells(task: taskId)) { cells in
                     if let c = cells.running { ProgressLine(clock: model.live, cell: c) }
