@@ -118,4 +118,11 @@ class LandingPagesTest {
         assertEquals("CI queued", d?.waiting_on)
         assertNull(Codec.message("not json", BatchDetail::class.java))
     }
+
+    @Test
+    fun payNoticeReadsQueuedPaidAndNotPaid() {
+        assertEquals("Queued: 2 ahead.", LandingPages.payNotice("""{"queued":true,"ahead":2,"detail":"queued: 2 ahead of it"}"""))
+        assertEquals("Paid.", LandingPages.payNotice("""{"paid":true}"""))
+        assertEquals("Not paid:", LandingPages.payNotice("""{"paid":false}"""))
+    }
 }

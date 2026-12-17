@@ -109,6 +109,21 @@ pub const UNFINISHED_PHASES: &[(&str, Option<&str>)] = &[
 /// The phases of a batch that has ended. A restart never sees them on an unfinished batch.
 pub const FINISHED_PHASES: &[&str] = &["landed", "parked", "failed", "yielded", "abandoned"];
 
+/// Mark a batch so a restart does not reopen it: its resume record becomes `SKIPPED` + `why`.
+/// Shared by the owner's abandon and the Update now takeover, so the two cannot drift.
+pub fn mark_not_to_reopen(store: &mason_store::Store, id: u64, project: &str, why: &str) {
+    if let Ok(Some(r)) = store.batch_resume(id) {
+        let _ = store.put_batch_resume(
+            id,
+            project,
+            &format!("{SKIPPED}{why}"),
+            &r.base,
+            r.slot,
+            now_ms(),
+        );
+    }
+}
+
 /// Can this unfinished batch of a dead daemon be reopened? `Err` says why not.
 pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result<Offer, String> {
     match UNFINISHED_PHASES.iter().find(|(p, _)| *p == b.phase) {
