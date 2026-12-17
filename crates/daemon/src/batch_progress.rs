@@ -586,6 +586,8 @@ pub struct BatchProgressInputs<'a> {
     pub whole: &'a dyn Fn(&str) -> Option<u64>,
     /// The group each multi-group run is in: `(run id, k, n)`.
     pub groups: &'a [(String, u32, u32)],
+    /// What each lint run says it is doing: `(run id, activity)` (see [`LintFeed`]).
+    pub lint: &'a [(String, String)],
     /// The project's GitHub web base (empty: not on GitHub, so no link) and the runner pool's
     /// `(used, limit)`, for the link a suite on GitHub carries (#2663).
     pub web_base: &'a str,
@@ -806,6 +808,106 @@ impl GroupFeed {
     }
 }
 
+/// Which check of the lint suite runs, and how far clippy is, read from its output: the suite
+/// prints `lint step K of N: name` before each check, and cargo writes `Building [==>] 120/253:
+/// crate` lines (`CARGO_TERM_PROGRESS_WHEN=always`), `\r`-separated. Display only: the verdict
+/// is the suite's own `pass_regex`/`fail_regex`.
+pub type LintStep = (u32, u32, String, Option<(u32, u32)>);
+
+/// The last marker of `log` and the last cargo progress line after it, or `None` before the
+/// first marker. Pure; a log that ends mid-line is read as far as it goes.
+pub fn lint_progress(log: &str) -> Option<LintStep> {
+    let mut step: Option<(u32, u32, String)> = None;
+    let mut units: Option<(u32, u32)> = None;
+    for line in log.split(['\n', '\r']) {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("lint step ") {
+            let parsed = rest.split_once(": ").and_then(|(kn, name)| {
+                let (k, n) = kn.split_once(" of ")?;
+                Some((k.parse().ok()?, n.parse().ok()?, name.trim().to_string()))
+            });
+            if parsed.is_some() {
+                step = parsed;
+                units = None;
+            }
+        } else if line.contains("Building") {
+            let found = line.split_whitespace().find_map(|t| {
+                let (a, b) = t.strip_suffix(':')?.split_once('/')?;
+                let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+                (b > 0 && a <= b).then_some((a, b))
+            });
+            if found.is_some() {
+                units = found;
+            }
+        }
+    }
+    step.map(|(k, n, name)| (k, n, name, units))
+}
+
+/// `step 6 of 7 (clippy), 120 of 253 crates`.
+pub fn lint_activity(s: &LintStep) -> String {
+    match s.3 {
+        Some((a, b)) => format!("step {} of {} ({}), {a} of {b} crates", s.0, s.1, s.2),
+        None => format!("step {} of {} ({})", s.0, s.1, s.2),
+    }
+}
+
+/// The activity of each lint run, by run id. Kept short; a local run reads its log again from
+/// the start after a restart.
+static LINTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// A feed for a lint run's output (display only).
+#[derive(Debug)]
+pub struct LintFeed {
+    id: String,
+    tail: Vec<u8>,
+    last: String,
+}
+
+impl LintFeed {
+    /// A feed for the batch run `id` running `cmd`; `None` for any other run.
+    pub fn new(id: &str, cmd: &str) -> Option<LintFeed> {
+        crate::sweep::parse_batch_host_id(id)?;
+        (suite_of(id) == "lint" && cmd.contains("lint step 1 of")).then(|| LintFeed {
+            id: id.to_string(),
+            tail: vec![],
+            last: String::new(),
+        })
+    }
+
+    /// The activity after `bytes` more output.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(bytes);
+        const KEEP: usize = 16 * 1024;
+        if self.tail.len() > KEEP {
+            let over = self.tail.len() - KEEP;
+            self.tail.drain(..over);
+        }
+        let Some(step) = lint_progress(&String::from_utf8_lossy(&self.tail)) else {
+            return;
+        };
+        let now = lint_activity(&step);
+        if now != self.last {
+            let mut g = LINTS.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|(id, _)| *id != self.id);
+            g.push((self.id.clone(), now.clone()));
+            let over = g.len().saturating_sub(64);
+            g.drain(..over);
+            self.last = now;
+        }
+    }
+}
+
+fn lints_with_prefix(prefix: &str) -> Vec<(String, String)> {
+    LINTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(id, _)| id.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
 /// The groups of the runs whose id starts with `prefix`.
 fn groups_with_prefix(prefix: &str) -> Vec<(String, u32, u32)> {
     GROUPS
@@ -999,8 +1101,13 @@ pub fn assemble(i: &BatchProgressInputs) -> Live {
                     .iter()
                     .find(|(id, k, _)| *id == run.id && *k > 0)
                     .map(|(_, k, n)| format!("group {k} of {n}"));
+                let lint = i
+                    .lint
+                    .iter()
+                    .find(|(id, _)| *id == run.id)
+                    .map(|(_, a)| a.clone());
                 if s.done == 0 {
-                    s.activity = group.unwrap_or_else(|| "running".into());
+                    s.activity = group.or(lint).unwrap_or_else(|| "running".into());
                 } else {
                     s.activity = group.unwrap_or_default();
                     // A total the run reports itself is exact; any other is an expectation, kept
@@ -1160,6 +1267,7 @@ pub fn collect(
         }
     };
     let groups = groups_with_prefix(&prefix);
+    let lint = lints_with_prefix(&prefix);
     let promote = promote_of(batch);
     let mut live = assemble(&BatchProgressInputs {
         entered_ms,
@@ -1172,6 +1280,7 @@ pub fn collect(
         expected: &expected,
         whole: &whole,
         groups: &groups,
+        lint: &lint,
         web_base: &crate::github_links::base_for(d, project),
         pool: crate::github_links::pool_of(d, remote.iter().any(|r| r.waiting)),
     });
@@ -1557,6 +1666,7 @@ mod tests {
             expected: &|_| Some(2057),
             whole: &|_| Some(6207),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         })
@@ -1596,6 +1706,7 @@ mod tests {
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
+            lint: &[],
             web_base: "https://github.com/o/r",
             pool,
         });
@@ -1650,6 +1761,7 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -1670,6 +1782,7 @@ mod tests {
             expected: &|_| Some(5354),
             whole: &|_| Some(5354),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -1690,6 +1803,7 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -1732,6 +1846,7 @@ mod tests {
             expected: &|_| Some(400),
             whole: &|_| Some(5354),
             groups: &groups,
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -1890,6 +2005,7 @@ mod tests {
             expected: &|_| Some(1100),
             whole: &|_| Some(1100),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -1938,5 +2054,133 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(push.words(), "pushing");
+    }
+
+    fn clippy_log() -> String {
+        let mut log = String::new();
+        for k in 1..=5 {
+            log.push_str(&format!("lint step {k} of 7: x\n"));
+        }
+        log.push_str("lint step 6 of 7: clippy\n");
+        log.push_str("    Checking a v0.1.0\n");
+        log.push_str("Building [=>                  ] 12/253: mason-core\r");
+        log.push_str("Building [======>             ] 120/253: mason-daemon\r");
+        log
+    }
+
+    #[test]
+    fn the_lint_parser_reads_the_step_and_the_crate_count() {
+        assert_eq!(
+            lint_progress(&clippy_log()),
+            Some((6, 7, "clippy".to_string(), Some((120, 253))))
+        );
+        let mut log = clippy_log();
+        log.push_str("lint step 7 of 7: conformance\n   Compiling b v0.1.0\n");
+        assert_eq!(
+            lint_progress(&log),
+            Some((7, 7, "conformance".to_string(), None))
+        );
+        assert_eq!(lint_progress("   Compiling b v0.1.0\nBuilding [=] 3/9: x\r"), None);
+        // Cut mid-line, mid-marker, mid-count: no panic, and the last whole line wins.
+        let log = clippy_log();
+        for n in 0..log.len() {
+            if log.is_char_boundary(n) {
+                let _ = lint_progress(&log[..n]);
+            }
+        }
+        let cut = format!("{}Building [=====", clippy_log());
+        assert_eq!(lint_progress(&cut).unwrap().3, Some((120, 253)));
+        assert_eq!(lint_progress("lint step 6 of"), None);
+    }
+
+    #[test]
+    fn a_lint_run_shows_its_step_and_no_test_count() {
+        let mut run = node_run("b9-r1-lint-lint");
+        run.name = "lint".into();
+        let act = lint_activity(&lint_progress(&clippy_log()).unwrap());
+        assert_eq!(act, "step 6 of 7 (clippy), 120 of 253 crates");
+        let lint = vec![("b9-r1-lint-lint".to_string(), act.clone())];
+        let live = assemble(&BatchProgressInputs {
+            entered_ms: 0,
+            records: &[],
+            runs: &[run.clone()],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            broker_waits: &[],
+            expected: &|_| None,
+            whole: &|_| None,
+            groups: &[],
+            lint: &lint,
+            web_base: "",
+            pool: (0, 0),
+        });
+        assert_eq!(live.suites[0].activity, act);
+        assert_eq!(count_text(&live.suites[0]), "");
+        assert_eq!(line(&live.suites[0]), format!("lint on marmot, {act}"));
+        let live = assemble(&BatchProgressInputs {
+            entered_ms: 0,
+            records: &[],
+            runs: &[run],
+            remote: &[],
+            node_waits: &[],
+            slot_wait: None,
+            broker_waits: &[],
+            expected: &|_| None,
+            whole: &|_| None,
+            groups: &[],
+            lint: &[],
+            web_base: "",
+            pool: (0, 0),
+        });
+        assert_eq!(live.suites[0].activity, "running");
+    }
+
+    #[test]
+    fn the_lint_feed_follows_a_log_fed_in_chunks() {
+        let id = "b990004-r1-lint-lint";
+        assert!(LintFeed::new(id, "cargo fmt").is_none());
+        assert!(LintFeed::new("b990004-r1-0-u-unit", "lint step 1 of 7: a").is_none());
+        let mut f = LintFeed::new(id, "echo \"lint step 1 of 7: spdx\"").unwrap();
+        let log = clippy_log();
+        for chunk in log.as_bytes().chunks(7) {
+            f.feed(chunk);
+        }
+        assert_eq!(
+            lints_with_prefix("b990004-"),
+            vec![(id.to_string(), "step 6 of 7 (clippy), 120 of 253 crates".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_lint_command_prints_markers_no_verdict_regex_matches() {
+        let text = include_str!("../../../.mason/mason.toml");
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let lint = &doc["suite"]["lint"];
+        let cmd = lint["command"].as_str().unwrap();
+        let pass = regex::Regex::new(lint["pass_regex"].as_str().unwrap()).unwrap();
+        let fail = regex::Regex::new(lint["fail_regex"].as_str().unwrap()).unwrap();
+        assert!(cmd.contains("CARGO_TERM_PROGRESS_WHEN=always"));
+        let names = [
+            "spdx",
+            "workflows",
+            "exit-guards",
+            "portability",
+            "fmt",
+            "clippy",
+            "conformance",
+        ];
+        let mut lines = vec![];
+        for (i, name) in names.iter().enumerate() {
+            let marker = format!("lint step {} of 7: {name}", i + 1);
+            assert!(cmd.contains(&format!("echo \"{marker}\"")), "{marker}");
+            lines.push(marker);
+        }
+        lines.push("Building [======>             ] 120/253: mason-daemon".into());
+        lines.push("   Compiling mason-conformance v0.1.0".into());
+        for l in &lines {
+            assert!(!pass.is_match(l) && !fail.is_match(l), "{l}");
+        }
+        assert!(pass.is_match("lint clean"));
     }
 }

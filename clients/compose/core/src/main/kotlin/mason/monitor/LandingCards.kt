@@ -149,12 +149,13 @@ object LandingCards {
 
     /** What became of the tasks of a batch that split: landed, parked, still being verified. Empty when it has not split. */
     fun split(b: BatchLine): List<Segment> {
-        if (b.split_round == 0 && b.landed.isEmpty() && b.parked.isEmpty()) return emptyList()
-        val done = (b.landed + b.parked).toSet()
+        if (b.split_round <= 1 && b.landed.isEmpty() && b.parked.isEmpty() && b.held_back.isEmpty()) return emptyList()
+        val done = (b.landed + b.parked + b.held_back).toSet()
         val rest = b.tasks.filter { it !in done }
         return buildList {
             if (b.landed.isNotEmpty()) add(Segment("Landed", b.landed))
             if (b.parked.isNotEmpty()) add(Segment("Parked", b.parked))
+            if (b.held_back.isNotEmpty()) add(Segment("Sent back", b.held_back))
             if (rest.isNotEmpty() && b.phase == "promoting") add(Segment("Pushing", rest))
             else if (rest.isNotEmpty()) add(Segment(if (b.split_round > 0) "Verifying (round ${b.split_round})" else "Verifying", rest))
         }
@@ -168,6 +169,7 @@ object LandingCards {
         val tasks = g.tasks.joinToString(" ") { "#$it" }
         val parts = mutableListOf(if (first) "Next: $tasks" else "Then: $tasks")
         if (g.ends_text.isNotEmpty()) parts += g.ends_text
+        if (g.lands_text.isNotEmpty()) parts += g.lands_text
         if (first && g.starts.isNotEmpty()) parts += "starts ${g.starts}"
         return parts.joinToString(" · ")
     }

@@ -641,6 +641,161 @@ fn local_model_gate(d: &Daemon, account: &str) -> Option<Gate> {
     }
 }
 
+// ---- side sessions (task 2930) ----
+
+/// The side sessions a task or a batch causes, apart from its own steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideKind {
+    Conflict,
+    Fix,
+    Challenge,
+    Refine,
+    Critic,
+    Validate,
+}
+
+impl SideKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            SideKind::Conflict => "conflict",
+            SideKind::Fix => "fix",
+            SideKind::Challenge => "challenge",
+            SideKind::Refine => "refine",
+            SideKind::Critic => "critic",
+            SideKind::Validate => "validate",
+        }
+    }
+
+    /// Validation is on the task's critical path: it waits at the gate. The others defer.
+    pub fn waits(self) -> bool {
+        matches!(self, SideKind::Validate)
+    }
+}
+
+/// Is the account held at `now` for a side session? The words say why. A hold whose reset has
+/// passed is open (the ordinary gate clears it); a side session never claims a probe.
+pub fn side_held_at(d: &Daemon, account: &str, now: u64) -> Option<String> {
+    let h = hold_of(d, account)?;
+    match h.until_ms {
+        Some(u) if now >= u => None,
+        _ => Some(waiting_text(&h, now, d.probes.owner(account))),
+    }
+}
+
+/// One side session that passed the gate: it records its end and tokens against the account and
+/// the task's budget.
+pub struct SideSession {
+    pub kind: SideKind,
+    pub account: String,
+    pub task: Option<u64>,
+    guard: Option<std::sync::Arc<crate::task_budget::Guard>>,
+}
+
+/// Why a side session did not start: the account is held (the words say how), or the task's
+/// budget is reached.
+pub fn side_session(
+    d: &Daemon,
+    account: &str,
+    task: Option<u64>,
+    kind: SideKind,
+) -> Result<SideSession, String> {
+    side_session_with(d, account, task, kind, std::time::Duration::from_secs(5))
+}
+
+/// [`side_session`] with the poll interval of a waiting kind (the tests shorten it).
+pub fn side_session_with(
+    d: &Daemon,
+    account: &str,
+    task: Option<u64>,
+    kind: SideKind,
+    poll: std::time::Duration,
+) -> Result<SideSession, String> {
+    while let Some(why) = side_held_at(d, account, now_ms()) {
+        if !kind.waits() {
+            return Err(format!("{}: {why}", kind.name()));
+        }
+        if let Some(t) = task {
+            if crate::task_budget::over(d, mason_core::TaskId(t)).is_some() {
+                return Err(format!("{}: the task's budget is reached", kind.name()));
+            }
+        }
+        std::thread::sleep(poll);
+    }
+    let guard = task.map(|t| crate::task_budget::Guard::for_task(d, mason_core::TaskId(t)));
+    Ok(SideSession {
+        kind,
+        account: account.into(),
+        task,
+        guard,
+    })
+}
+
+impl SideSession {
+    /// The token sink of the session: the task budget's guard (none for a session of no task).
+    pub fn sink(&self, d: &std::sync::Arc<Daemon>) -> Option<mason_adapter_api::TokensSink> {
+        let guard = self.guard.clone()?;
+        let d = d.clone();
+        Some(std::sync::Arc::new(move |stream, t| {
+            guard.watch(&d, stream, t)
+        }))
+    }
+
+    /// The session ended in a provider hold: hold the account, as a step's session does.
+    pub fn ended_hold(&self, d: &Daemon, reason: &HoldReason) {
+        observe_end(d, &self.account, self.task.unwrap_or(0), reason);
+    }
+
+    /// Keep the session's tokens under the task and look at the account's budget.
+    pub fn record(
+        &self,
+        d: &Daemon,
+        project: &str,
+        key: &str,
+        model: Option<&str>,
+        elapsed_ms: u64,
+        tokens: &mason_adapters::runner::TokenTotals,
+    ) {
+        let Some(task) = self.task else {
+            return;
+        };
+        let adapter = account_of(d, &self.account)
+            .map(|a| crate::providers::adapter_name(a.adapter))
+            .unwrap_or_default();
+        let who = crate::usage::Attempt {
+            key,
+            task,
+            project,
+            step: self.kind.name(),
+            account: &self.account,
+            model,
+            adapter,
+            elapsed_ms,
+        };
+        crate::usage::record_tokens(d, &who, tokens);
+        check_budget(d, &self.account);
+    }
+}
+
+/// The provider hold an agent's outcome stands for, if it is one.
+pub fn hold_reason_of(o: &mason_adapter_api::Outcome) -> Option<HoldReason> {
+    use mason_adapter_api::Outcome as O;
+    match o {
+        O::UsageLimit { resets_at } => Some(HoldReason::UsageLimit {
+            resets_at: resets_at.clone(),
+        }),
+        O::ProviderDown { detail } => Some(HoldReason::ProviderDown {
+            detail: detail.clone(),
+        }),
+        O::NotLoggedIn { detail } => Some(HoldReason::NotLoggedIn {
+            detail: detail.clone(),
+        }),
+        O::CreditsExhausted { detail } => Some(HoldReason::CreditsExhausted {
+            detail: detail.clone(),
+        }),
+        _ => None,
+    }
+}
+
 /// The probe's session got a real answer from the provider: lift the hold now.
 pub fn probe_ok(d: &Daemon, account: &str, task: u64) {
     if d.probes.owner(account) != Some(task) {

@@ -1886,6 +1886,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(silent_alerts(d));
     out.extend(crate::basecheck::filer_alerts(d));
     out.extend(bursts);
+    crate::views::Ctx::new(d, &w).sweep_stuck();
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
     out.extend(ceiling_alerts(d, &w));
@@ -1978,6 +1979,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
         ));
     }
     out.extend(crate::shed::alerts(d));
+    out.extend(crate::policyd::alerts());
     // A provider event is one item, whatever number of tasks wait on it.
     out.extend(crate::holds::alerts(d));
     // A debt is owed once a run has tried it and its suite was still red (s393).

@@ -309,7 +309,7 @@ fn a_build_that_crashes_is_rolled_back_by_itself_with_an_alert() {
     });
     // c2 builds and passes its self-test, then dies the moment it starts.
     // (The command line gives up waiting for a daemon that does not come back, and says so.)
-    let o = s.mason(&["update", "--sha", &src.shas[1]]);
+    let o = s.mason_with_env(&["update", "--sha", &src.shas[1]], &[("MASON_UPDATE_WAIT_S", "2")]);
     assert!(
         String::from_utf8_lossy(&o.stderr).contains("has not come back"),
         "{}",
@@ -881,7 +881,11 @@ fn auto_disabled_starts_no_update() {
     wait_status(&s, "the check to see it", 600, |v| {
         v["latest"] == next.as_str()
     });
-    std::thread::sleep(Duration::from_secs(3));
+    // One more check after the one that saw the commit: the earlier pass has finished.
+    let seen = status(&s)["checked_at_ms"].as_u64();
+    wait_status(&s, "a later check", 600, |v| {
+        v["checked_at_ms"].as_u64() > seen
+    });
     assert_eq!(status(&s)["running"], src.shas[0].as_str());
     assert_eq!(plan_text(&status(&s)), "");
     drop(m.child.kill());
@@ -906,7 +910,11 @@ fn without_an_auto_table_the_daemon_starts_no_update() {
     wait_status(&s, "the check to see it", 600, |v| {
         v["latest"] == next.as_str()
     });
-    std::thread::sleep(Duration::from_secs(3));
+    // One more check after the one that saw the commit: the earlier pass has finished.
+    let seen = status(&s)["checked_at_ms"].as_u64();
+    wait_status(&s, "a later check", 600, |v| {
+        v["checked_at_ms"].as_u64() > seen
+    });
     assert_eq!(status(&s)["running"], src.shas[0].as_str());
     assert_eq!(plan_text(&status(&s)), "");
     drop(m.child.kill());

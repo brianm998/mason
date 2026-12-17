@@ -539,10 +539,134 @@ fn failure(msg: &str) -> ResultInfo {
     }
 }
 
+/// The host's local offset from UTC in minutes (`date +%z`); `None` when it cannot be read.
+fn host_offset_min() -> Option<i32> {
+    let out = std::process::Command::new("/bin/date")
+        .arg("+%z")
+        .output()
+        .ok()?;
+    let t = String::from_utf8(out.stdout).ok()?;
+    let t = t.trim();
+    if t.len() != 5 || !t.is_ascii() {
+        return None;
+    }
+    let sign = match &t[..1] {
+        "-" => -1,
+        "+" => 1,
+        _ => return None,
+    };
+    Some(sign * (t[1..3].parse::<i32>().ok()? * 60 + t[3..5].parse::<i32>().ok()?))
+}
+
+/// The reset time a usage-limit message names (`... or try again at Dec 18th, 2026 8:20 PM.`)
+/// as epoch seconds. The time is the host's local time at `offset_min` from UTC. With no year,
+/// the next occurrence after `now_s`. Anything unreadable, in the past, or over 35 days ahead
+/// gives `None`.
+fn reset_from_message(msg: &str, now_s: u64, offset_min: i32) -> Option<u64> {
+    let low = msg.to_lowercase();
+    let (_, rest) = low.rsplit_once("try again at ")?;
+    let rest = rest.trim().trim_end_matches('.').trim();
+    let toks: Vec<&str> = rest.split_whitespace().collect();
+    let month_name = toks.first()?.trim_end_matches('.');
+    let months = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let month = months
+        .iter()
+        .position(|m| month_name.len() >= 3 && month_name.starts_with(m))? as i64
+        + 1;
+    let day_tok = toks.get(1)?.trim_end_matches(',');
+    let digits: String = day_tok.chars().take_while(char::is_ascii_digit).collect();
+    let suffix = &day_tok[digits.len()..];
+    if !matches!(suffix, "" | "st" | "nd" | "rd" | "th") {
+        return None;
+    }
+    let day: i64 = digits.parse().ok()?;
+    let mut i = 2;
+    let mut year: Option<i64> = None;
+    if let Some(t) = toks.get(i) {
+        if !t.contains(':') {
+            let y = t.trim_end_matches(',');
+            if y.len() != 4 {
+                return None;
+            }
+            year = Some(y.parse().ok()?);
+            i += 1;
+        }
+    }
+    let clock = toks.get(i)?;
+    let (h, m) = clock.split_once(':')?;
+    let (mm_digits, mer) = match toks.get(i + 1) {
+        Some(x) => (m, Some(*x)),
+        None => {
+            let d: String = m.chars().take_while(char::is_ascii_digit).collect();
+            let rest = &m[d.len()..];
+            (m, (!rest.is_empty()).then_some(rest))
+        }
+    };
+    let mm: String = mm_digits.chars().take_while(char::is_ascii_digit).collect();
+    let mut hour: i64 = h.parse().ok()?;
+    let min: i64 = mm.parse().ok()?;
+    match mer {
+        Some("am") | Some("pm") => {
+            if !(1..=12).contains(&hour) {
+                return None;
+            }
+            hour %= 12;
+            if mer == Some("pm") {
+                hour += 12;
+            }
+        }
+        None => {}
+        Some(_) => return None,
+    }
+    if toks.len() != i + 1 + usize::from(toks.get(i + 1).is_some()) {
+        return None;
+    }
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 {
+        return None;
+    }
+    let at = |y: i64| -> Option<u64> {
+        let yy = if month <= 2 { y - 1 } else { y };
+        let era = yy.div_euclid(400);
+        let yoe = yy.rem_euclid(400);
+        let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        let secs = days * 86400 + hour * 3600 + min * 60 - i64::from(offset_min) * 60;
+        u64::try_from(secs).ok()
+    };
+    let when = match year {
+        Some(y) => at(y)?,
+        None => {
+            let now_year = 1970 + (now_s / 31_556_952) as i64;
+            [now_year - 1, now_year, now_year + 1]
+                .into_iter()
+                .filter_map(at)
+                .find(|&t| t > now_s)?
+        }
+    };
+    (when > now_s && when - now_s <= 35 * 86400).then_some(when)
+}
+
 /// A limit message: the session file's reading when there is one (the window the CLI says is
 /// full), otherwise only that work was refused and the text it came with (ADR 0043). The
 /// message is kept as the reason when the file names none.
 fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    limit_snapshot_at(st, msg, now_s, host_offset_min())
+}
+
+/// [`limit_snapshot`] with the clock and the host's UTC offset (minutes; `None`: unreadable, so
+/// a time in the message stays unknown) passed in.
+fn limit_snapshot_at(
+    st: &mut ParseState,
+    msg: &str,
+    now_s: u64,
+    offset_min: Option<i32>,
+) -> Option<AgentEvent> {
     if failure(msg).api_error_status != Some(429) {
         return None;
     }
@@ -551,9 +675,10 @@ fn limit_snapshot(st: &mut ParseState, msg: &str) -> Option<AgentEvent> {
         ..Default::default()
     });
     if snap.blocked.is_none() {
+        let until = offset_min.and_then(|o| reset_from_message(msg, now_s, o));
         snap.blocked = Some(Blocked {
             why: BlockedWhy::Unreported(clip(msg, 300)),
-            until: None,
+            until,
         });
     }
     if st.usage.as_ref() == Some(&snap) {
@@ -861,6 +986,79 @@ mod tests {
             .flat_map(|l| crate::claude::parse_line(l, &mut st))
             .collect();
         (ev, st)
+    }
+
+    const LIMIT_MSG: &str =
+        "You've hit your usage limit. Upgrade to Pro, or try again at Dec 18th, 2026 8:20 PM.";
+    const NOW: u64 = 1797379200; // 2026-12-16 00:00 UTC
+
+    #[test]
+    fn a_usage_limit_message_gives_its_reset_as_an_epoch() {
+        assert_eq!(reset_from_message(LIMIT_MSG, NOW, -300), Some(1797643200));
+    }
+
+    #[test]
+    fn a_reset_without_a_year_takes_the_next_occurrence() {
+        let m = "limit. try again at Dec 18 8:20 PM.";
+        assert_eq!(reset_from_message(m, NOW, -300), Some(1797643200));
+        // Jan 2 is next year: 17 days on from Dec 16 is in range, the next Dec 18 is not.
+        let m = "limit. try again at Jan 2nd 9:00 AM.";
+        assert_eq!(reset_from_message(m, NOW, 0), Some(1798880400));
+    }
+
+    #[test]
+    fn a_reset_in_24_hour_form_is_read() {
+        let m = "limit. try again at Dec 18th, 2026 20:20.";
+        assert_eq!(reset_from_message(m, NOW, -300), Some(1797643200));
+        let m = "limit. try again at Dec 18th, 2026 12:00 AM.";
+        assert_eq!(reset_from_message(m, NOW, 0), Some(1797552000));
+    }
+
+    #[test]
+    fn an_unreadable_reset_stays_unknown() {
+        for m in [
+            "limit reached",
+            "try again at soon.",
+            "try again at Foo 18th, 2026 8:20 PM.",
+            "try again at Dec 18th, 2026 8:20 PM later.",
+            "try again at Dec 18th, 2026 25:20.",
+            "try again at Dec 99th 8:20 PM.",
+            "try again at Dec 18th, 2026 13:20 PM.",
+        ] {
+            assert_eq!(reset_from_message(m, NOW, 0), None, "{m}");
+        }
+    }
+
+    #[test]
+    fn a_reset_in_the_past_or_over_35_days_out_is_ignored() {
+        assert_eq!(
+            reset_from_message("try again at Dec 10th, 2026 8:20 PM.", NOW, 0),
+            None
+        );
+        assert_eq!(
+            reset_from_message("try again at Feb 1st, 2027 8:20 PM.", NOW, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_limit_with_no_blocked_window_in_the_file_still_gets_the_message_reset() {
+        let mut st = ParseState::new(Dialect::Codex);
+        st.codex_home = Some(tmp("nolimit"));
+        let Some(AgentEvent::Usage(u)) = limit_snapshot_at(&mut st, LIMIT_MSG, NOW, Some(-300))
+        else {
+            panic!("no usage event");
+        };
+        let b = u.blocked.unwrap();
+        assert_eq!(b.until, Some(1797643200));
+        assert!(matches!(b.why, BlockedWhy::Unreported(_)));
+        // An unreadable host offset leaves the time unknown.
+        let mut st = ParseState::new(Dialect::Codex);
+        st.codex_home = Some(tmp("nolimit2"));
+        let Some(AgentEvent::Usage(u)) = limit_snapshot_at(&mut st, LIMIT_MSG, NOW, None) else {
+            panic!("no usage event");
+        };
+        assert_eq!(u.blocked.unwrap().until, None);
     }
 
     #[test]
