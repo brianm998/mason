@@ -3658,7 +3658,15 @@ fn form_and_start(
                         }
                     }
                 }
-                let passed_over = d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0);
+                // Read in its own statement: a guard taken inside the literal below lives to the
+                // end of the `push`, and `difficult_of` takes the same lock (a self-deadlock).
+                let passed_over = d
+                    .landing
+                    .lock()
+                    .passed_over
+                    .get(&w.task.0)
+                    .copied()
+                    .unwrap_or(0);
                 normal.push(Candidate {
                     id: w.task.0,
                     rank: w.rank,
