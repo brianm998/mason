@@ -190,6 +190,13 @@ pub const DEFAULT_GHA_FULL_SHARE: u32 = 50;
 /// The name of the full-CI share in `mason resources limit` and limits.kv. It is not a pool.
 pub const GHA_FULL_SHARE: &str = "gha_full_share";
 
+/// Aging of waiting requests: seconds waited per priority level gained, `mason resources limit
+/// age_step_s N` (0: how long a request has waited does not count). It is not a pool.
+pub const AGE_STEP_S: &str = "age_step_s";
+/// The most percent of a machine resource's units that interactive runs may hold while pipeline
+/// work waits for it (0: no cap), `mason resources limit interactive_share N`. It is not a pool.
+pub const INTERACTIVE_SHARE: &str = "interactive_share";
+
 /// GitHub's macOS job limit for the free plan: a job on a `macos*` runner counts against this
 /// as well as against `gha_ceiling` (#819).
 pub const DEFAULT_GHA_MACOS_CEILING: u32 = 5;
@@ -685,6 +692,15 @@ struct State {
     self_waits: BTreeMap<u64, u64>,
     /// The self-deadlocks already logged, by resource, so each is logged once while it lasts.
     deadlocks_logged: BTreeSet<String>,
+    /// When each self-deadlock was first seen, by resource, while it lasts.
+    deadlock_since: BTreeMap<String, Instant>,
+    /// When a self-waiting check was last failed to break a deadlock, by resource.
+    deadlock_failed_at: BTreeMap<String, Instant>,
+    /// Tasks whose self-waiting check request was failed with "deadlock: retry" and whose
+    /// caller has not yet asked why (see [`Broker::take_deadlock_failed`]).
+    deadlock_failed: BTreeSet<TaskId>,
+    /// How long a self-deadlock must last before the youngest check is failed.
+    deadlock_grace: Duration,
     /// Where a `mason run` lease came from (`--origin`, else the caller's working directory),
     /// by lease id (s527).
     origins: HashMap<u64, String>,
@@ -830,6 +846,14 @@ pub struct WaitAlert {
 
 /// After this long on a kernel lock the task's wait says what it waits for.
 const KERNEL_WAIT_SAYS_AFTER: Duration = Duration::from_secs(60);
+
+/// A self-deadlock that lasts this long has its youngest check failed.
+const DEADLOCK_GRACE: Duration = Duration::from_secs(5);
+/// At most one check is failed per resource in this time.
+const DEADLOCK_FAIL_EVERY: Duration = Duration::from_secs(60);
+
+/// The error text a check's caller gets when its request was failed to break a deadlock.
+pub const DEADLOCK_RETRY: &str = "deadlock: retry";
 
 /// Each self-deadlock in the ledger as it is: the resource and what to tell the owner.
 fn deadlocks_in(st: &State) -> Vec<(String, String)> {
@@ -1467,6 +1491,10 @@ impl Broker {
                 lease_tasks: HashMap::new(),
                 self_waits: BTreeMap::new(),
                 deadlocks_logged: BTreeSet::new(),
+                deadlock_since: BTreeMap::new(),
+                deadlock_failed_at: BTreeMap::new(),
+                deadlock_failed: BTreeSet::new(),
+                deadlock_grace: DEADLOCK_GRACE,
                 origins: HashMap::new(),
                 wait_credit: HashMap::new(),
                 kept_places: HashMap::new(),
@@ -1552,6 +1580,10 @@ impl Broker {
                             st.gha_full_share = n.min(100);
                             continue;
                         }
+                        if name == AGE_STEP_S || name == INTERACTIVE_SHARE {
+                            Self::apply_order_limit(&mut st, name, n);
+                            continue;
+                        }
                         // A saved `compile` count is the owner's word and replaces
                         // cpu.compile_jobs; the CPU and disk gates still apply.
                         let kind = kind_for(&st, name);
@@ -1618,6 +1650,16 @@ impl Broker {
         self.cv.notify_all();
     }
 
+    /// Set the queue-order limits of the ledger: `age_step_s` and `interactive_share` (0: off).
+    fn apply_order_limit(st: &mut State, name: &str, n: u32) {
+        if name == AGE_STEP_S {
+            st.ledger
+                .set_age_step((n > 0).then(|| u64::from(n) * 1000));
+        } else {
+            st.ledger.set_interactive_share((n > 0).then_some(n));
+        }
+    }
+
     /// Change a limit while things run. Lowering it takes nothing away: it only
     /// stops new grants until the count falls. Survives a restart.
     pub fn set_limit(&self, name: &str, units: u32) -> Result<(), String> {
@@ -1632,6 +1674,13 @@ impl Broker {
             st.gha_ceiling = units;
         } else if name == GHA_MACOS_CEILING {
             st.gha_macos_ceiling = units;
+        } else if name == AGE_STEP_S {
+            Self::apply_order_limit(&mut st, name, units);
+        } else if name == INTERACTIVE_SHARE {
+            if units > 100 {
+                return Err("`interactive_share` is a percent: 0 to 100".into());
+            }
+            Self::apply_order_limit(&mut st, name, units);
         } else if name == GHA_FULL_SHARE {
             if units > 100 {
                 return Err("`gha_full_share` is a percent: 0 to 100".into());
@@ -2637,8 +2686,63 @@ impl Broker {
                 tracing::error!(%resource, "{text}");
             }
         }
-        st.deadlocks_logged = stuck.into_iter().map(|(r, _)| r).collect();
+        st.deadlocks_logged = stuck.iter().map(|(r, _)| r.clone()).collect();
+        self.break_deadlocks(st, &stuck);
         self.publish_waits(st, now, free, floor, gate);
+    }
+
+    /// Fail the youngest self-waiting check of each resource whose self-deadlock has lasted
+    /// the grace period, at most once per resource per minute. Its wait ends as cancelled, its
+    /// caller reads [`DEADLOCK_RETRY`] from [`Broker::take_deadlock_failed`] and retries, and
+    /// the other holders can finish. Nothing else is failed.
+    fn break_deadlocks(&self, st: &mut State, stuck: &[(String, String)]) {
+        let now = Instant::now();
+        st.deadlock_since
+            .retain(|r, _| stuck.iter().any(|(s, _)| s == r));
+        for (resource, _) in stuck {
+            let since = *st.deadlock_since.entry(resource.clone()).or_insert(now);
+            if now.duration_since(since) < st.deadlock_grace {
+                continue;
+            }
+            if st
+                .deadlock_failed_at
+                .get(resource)
+                .is_some_and(|t| t.elapsed() < DEADLOCK_FAIL_EVERY)
+            {
+                continue;
+            }
+            let snap = st.ledger.snapshot();
+            let youngest = snap
+                .waiting
+                .iter()
+                .filter(|w| {
+                    st.self_waits.contains_key(&w.id)
+                        && w.needs.amounts.get(resource).copied().unwrap_or(0) > 0
+                })
+                .max_by_key(|w| (w.since, w.id))
+                .map(|w| w.id);
+            let Some(id) = youngest else { continue };
+            let task = st.lease_tasks.get(&id).copied();
+            tracing::error!(%resource, id, "self-deadlock: failing the youngest self-waiting check ({DEADLOCK_RETRY})");
+            st.ledger.release(id);
+            st.self_waits.remove(&id);
+            if let Some(t) = task {
+                st.deadlock_failed.insert(t);
+            }
+            st.deadlock_failed_at.insert(resource.clone(), now);
+            st.deadlock_since.remove(resource);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Was `task`'s check request failed to break a self-deadlock? Reads and clears the mark.
+    pub fn take_deadlock_failed(&self, task: TaskId) -> bool {
+        lock(&self.st).deadlock_failed.remove(&task)
+    }
+
+    /// Set how long a self-deadlock lasts before a check is failed (tests).
+    pub fn set_deadlock_grace(&self, d: Duration) {
+        lock(&self.st).deadlock_grace = d;
     }
 
     /// Store the wait explanation of every waiting task, for readers that must
@@ -5659,6 +5763,7 @@ fn compile_reason(w: &mason_scheduler::Wait, now: u64, limit: u32) -> (&'static 
             "memory",
             format!("{free_mb} MB memory free, {floor_mb} MB needed"),
         ),
+        WaitCause::InteractiveShare { .. } => ("interactive-share", explain(w, now)),
         WaitCause::TooBig { .. } => ("too-big", explain(w, now)),
         WaitCause::Unknown { .. } => ("unknown", explain(w, now)),
     }
