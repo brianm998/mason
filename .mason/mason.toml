@@ -66,22 +66,22 @@ ci_jobs = ["test (ubuntu-latest, *)"]
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
 timeout = "60m"
-build ="{project_test} --no-run"
+build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" --workspace"
 # Per-test times (s634, decision 0627): libtest's `--report-time` ends each result line in
 # `<1.234s>`. Stable libtest accepts it only with RUSTC_BOOTSTRAP=1 in the test process's own
 # environment, so the variable goes to the test executables through a cargo `runner` and to the
 # doc tests through `RUSTDOC`, never to cargo or rustc: anyhow, thiserror and proc-macro2 rerun
 # their build scripts when it changes, and a run or build that differs from the last recompiles
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
-command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-rerun = "{project_test} -- --exact {tests}"
+command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+rerun = "MASON_TEST_HELPERS_BUILT=1 {project_test} -- --exact {tests}"
 # The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
 # instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
 # went red twice on codec::tests::every_event_kind_round_trips). The library and binary tests of the
 # whole workspace, the same set and runner as [suite.cargo-unit]; no doc tests, no integration targets.
 # Duration on the node: not measured (no measurement was taken in this session).
 # The full run stays owed under the skip debts.
-fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+fast_command = '''MASON_TEST_HELPERS_BUILT=1 {project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # On GitHub the whole suite does not fit one runner's 40 minutes (the `it` binary alone is 553 tests),
 # so it is split `shards` ways, balanced by the per-test times recorded above (#701, decision 0722).
 # Each runner runs `shard_command` instead of `command`: scripts/test-shard.py lists every test
@@ -90,7 +90,7 @@ fast_command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runne
 # ignores both keys; a narrowed run (`dev_command`) is not split.
 # On since 2026-11-20, now that the daemon that reads these keys is running (s729 had them commented out).
 shards = 8
-shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 # The affected tests, not the whole workspace (decision 0539, superseding 0205). `{tests_for_change}`
 # is the test targets a change can affect, selected from the measured coverage map
 # (crates/daemon/src/affected.rs): a changed test file runs itself, and a changed `src` file runs
@@ -101,12 +101,12 @@ shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" p
 # (owner-edited). The landing batch keeps the narrowed selection past a red (`narrow_past_red` in
 # landing.toml) and the nightly full test (`[schedule.full-ci]`) is the backstop.
 # `: {packages}` is a no-op that a daemon older than s546 needs to accept the key.
-dev_command = ''': {packages}; RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
+dev_command = ''': {packages}; MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 # A narrowed run that picks the packages or one whole test target is split like the whole run, with
 # the same script, so a change that selects the daemon's `it` binary is not one runner's 90 minutes
 # (#880, decision 0836). Several groups or a name filter stay on one runner.
-dev_shard_command = '''RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
+dev_shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
@@ -141,7 +141,7 @@ timeout = "60m"
 build = "{project_test} --lib --bins --no-run"
 command = '''{project_test} --lib --bins --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 dev_command = ''': {packages}; {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-dev_build = ": {packages}; {project_test} {tests_for_change} --no-run"
+dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 narrow_packages = true
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'
