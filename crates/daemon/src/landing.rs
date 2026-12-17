@@ -7577,6 +7577,22 @@ impl Runner {
             if !base_excused {
                 self.d.landing.clear(self.pid, "redbase");
                 let _ = self.d.store.clear_freeze(&self.project().id);
+            } else {
+                // The ladder's runs left the integration worktree on a sub-batch: put it back on
+                // the assembled union that is about to be promoted.
+                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let wt = batch.int_wt;
+                let _ = git::run(wt, &["merge", "--abort"]);
+                if git::run(
+                    wt,
+                    &["checkout", "--force", "-B", batch.int_branch, &asm.head],
+                )
+                .is_err()
+                    || git::run(wt, &["reset", "--hard", "--quiet", &asm.head]).is_err()
+                {
+                    break 'outer Err("could not put the integration worktree back on the verified union".to_string());
+                }
+                let _ = git::run(wt, &["clean", "-fd", "--quiet"]);
             }
 
             // -- promote
