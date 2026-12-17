@@ -944,6 +944,27 @@ pub(super) fn run_remote(
             crate::batch_progress::task_phase(&dd, step, &name, t);
         }));
     }
+    // A wait to be granted runner units again is a capacity wait of the task, as a first
+    // request's is: its activity, a wait event, and health's `capacity_wait_ms` (#3015).
+    if let (Some(step), Some(t)) = (run, task) {
+        let dd = d.clone();
+        site.on_wait = Some(Arc::new(move |text: Option<&str>| match text {
+            Some(text) => {
+                dd.emit_for_run(
+                    t,
+                    step,
+                    mason_core::EventKind::WaitStarted {
+                        task: t,
+                        on: format!("waiting for gha: {text}"),
+                        class: Some(mason_scheduler::GHA.to_string()),
+                    },
+                );
+            }
+            None => {
+                dd.emit_for_run(t, step, mason_core::EventKind::WaitEnded { task: t });
+            }
+        }));
+    }
     let _hold = rm::HoldGuard::new(
         &d.cfg.hosts_dir(),
         &spec,
