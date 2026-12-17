@@ -31,10 +31,10 @@ private fun fail(m: String): Nothing {
 
 private fun List<String>.opt(name: String) = indexOf(name).takeIf { it >= 0 }?.let { getOrNull(it + 1) }
 
-private fun until(what: String, seconds: Int = 15, cond: () -> Boolean) {
+private fun until(what: String, seconds: Int = 15, detail: (() -> String)? = null, cond: () -> Boolean) {
     val end = System.currentTimeMillis() + seconds * 1000
     while (!cond()) {
-        if (System.currentTimeMillis() > end) fail("timed out waiting for $what")
+        if (System.currentTimeMillis() > end) fail("timed out waiting for $what" + (detail?.let { " (${it()})" } ?: ""))
         Thread.sleep(50)
     }
 }
@@ -108,7 +108,10 @@ fun main(argv: Array<String>) {
     val port = Discovery.port(args) ?: fail("--port P (or --data-dir D)")
     val model = MonitorModel()
     MonitorConnection(model, { Discovery.info(args) ?: DaemonInfo(port) }).start()
-    until("a connection") { model.connected && model.header != null && model.sidebar != null && model.home != null }
+    // 60 s like the real-daemon waits in s13: a loaded runner can take longer than 15 s to connect.
+    until("a connection", seconds = 60, detail = {
+        "connected=${model.connected} header=${model.header != null} sidebar=${model.sidebar != null} home=${model.home != null}"
+    }) { model.connected && model.header != null && model.sidebar != null && model.home != null }
     when (cmd) {
         "conformance" -> conformance(model, File(args.opt("--out") ?: fail("--out DIR")))
         "editor" -> editor(model, args, File(args.opt("--out") ?: fail("--out DIR")))
