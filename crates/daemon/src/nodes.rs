@@ -2791,12 +2791,12 @@ mod tests {
         let without = json!({"toolchains": {"rust": ["1.96.0"]}, "needs": {"xcodegen": false}});
         // An older node says nothing of needs: it is not taken to have one.
         let old = json!({"toolchains": {"rust": ["1.96.0"]}});
-        assert!(covers_run(&with, "ios-build", "make", &needs));
-        assert!(!covers_run(&without, "ios-build", "make", &needs));
-        assert!(!covers_run(&old, "ios-build", "make", &needs));
-        assert!(covers_run(&without, "ios-build", "make", &[]));
+        assert!(covers_run(&with, "gen-build", "make", &needs));
+        assert!(!covers_run(&without, "gen-build", "make", &needs));
+        assert!(!covers_run(&old, "gen-build", "make", &needs));
+        assert!(covers_run(&without, "gen-build", "make", &[]));
         let mut suite =
-            mason_testing::Suite::new("ios-build", "make", mason_testing::ParserKind::Tap);
+            mason_testing::Suite::new("gen-build", "make", mason_testing::ParserKind::Tap);
         suite.needs = needs;
         assert!(covers(&with, Some(&suite)));
         assert!(!covers(&without, Some(&suite)));
