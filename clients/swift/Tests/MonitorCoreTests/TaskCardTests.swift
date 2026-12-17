@@ -27,7 +27,7 @@ final class TaskCardTests: XCTestCase {
 
     func testTheSixBoxes() {
         XCTAssertEqual(TaskCardSize.allCases.map { [$0.box.width, $0.box.height] },
-                       [[88, 40], [128, 56], [192, 92], [256, 128], [320, 180], [384, 254]])
+                       [[88, 36], [128, 56], [192, 92], [256, 128], [320, 180], [384, 254]])
         XCTAssertEqual(TaskCardSize.allCases.map(\.name), ["XS", "S", "M", "L", "XL", "XXL"])
         XCTAssertEqual(TaskCardSize(name: "XL"), .xl)
         XCTAssertNil(TaskCardSize(name: "huge"))

@@ -44,7 +44,7 @@ class TaskCardTest {
 
     @Test fun theSixBoxes() {
         assertEquals(
-            listOf(listOf(88.0, 40.0), listOf(128.0, 56.0), listOf(192.0, 92.0), listOf(256.0, 128.0), listOf(320.0, 180.0), listOf(384.0, 254.0)),
+            listOf(listOf(88.0, 36.0), listOf(128.0, 56.0), listOf(192.0, 92.0), listOf(256.0, 128.0), listOf(320.0, 180.0), listOf(384.0, 254.0)),
             TaskCardSize.entries.map { listOf(it.width, it.height) },
         )
         assertEquals(listOf("XS", "S", "M", "L", "XL", "XXL"), TaskCardSize.entries.map { it.name })

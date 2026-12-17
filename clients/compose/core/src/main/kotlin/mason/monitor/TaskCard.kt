@@ -16,7 +16,7 @@ import kotlin.math.min
  * shows. Each size shows everything the one before it shows ([TaskCardLayout.fit] decides which lines fit).
  */
 enum class TaskCardSize(val width: Double, val height: Double) {
-    XS(88.0, 40.0), S(128.0, 56.0), M(192.0, 92.0), L(256.0, 128.0), XL(320.0, 180.0), XXL(384.0, 254.0);
+    XS(88.0, 36.0), S(128.0, 56.0), M(192.0, 92.0), L(256.0, 128.0), XL(320.0, 180.0), XXL(384.0, 254.0);
 
     /** The box's width at a text zoom: the zoom-1 width times the zoom. */
     fun width(zoom: Double): Double = width * TaskCardLayout.clampZoom(zoom)

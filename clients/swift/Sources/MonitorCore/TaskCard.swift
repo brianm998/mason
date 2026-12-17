@@ -13,10 +13,10 @@ public enum TaskCardSize: Int, CaseIterable, Equatable, Sendable, Comparable {
 
     public static func < (a: TaskCardSize, b: TaskCardSize) -> Bool { a.rawValue < b.rawValue }
 
-    /// The card's box at text zoom 1: 88x40, 128x56, 192x92, 256x128, 320x180, 384x254.
+    /// The card's box at text zoom 1: 88x36, 128x56, 192x92, 256x128, 320x180, 384x254.
     public var box: CGSize {
         switch self {
-        case .xs: return CGSize(width: 88, height: 40)
+        case .xs: return CGSize(width: 88, height: 36)
         case .s: return CGSize(width: 128, height: 56)
         case .m: return CGSize(width: 192, height: 92)
         case .l: return CGSize(width: 256, height: 128)
