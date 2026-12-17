@@ -57,12 +57,21 @@ fn with_key(after: &str) -> String {
 }
 
 fn base() -> W {
-    world(LANDING, &[(".mason/mason.toml", DEF), ("checks.sh", CHECKS)])
+    world_with(
+        LANDING,
+        // Without it a change to `.mason/**` waits for the owner (task 2396), before landing.
+        &|_| "protect_minimal = false\n".to_string(),
+        &[(".mason/mason.toml", DEF), ("checks.sh", CHECKS)],
+    )
 }
 
 /// A world that forms a batch of one at once, for the tests that file a single task.
 fn solo() -> W {
-    world(SOLO, &[("checks.sh", CHECKS)])
+    world_with(
+        SOLO,
+        &|_| "protect_minimal = false\n".to_string(),
+        &[("checks.sh", CHECKS)],
+    )
 }
 
 /// What the world knows when a wait times out: each task's state and the batches.
