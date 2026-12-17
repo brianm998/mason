@@ -945,7 +945,38 @@ struct LandingTaskCard: View {
                         open: { model.go(.task($0)) },
                         accessory: AnyView(VStack(alignment: .leading, spacing: theme.spacingSmall) {
                             if !extra.isEmpty { Text(extra).font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true) }
+                            ConflictBadges(item: it)
                         }))
+    }
+}
+
+/// #2827: a waiting task's conflict badges and "difficult" chip; the evidence is the hover text.
+struct ConflictBadges: View {
+    let item: Mason_V1_TaskLanding
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let badges = ConflictPlan.badges(item)
+        let chip = ConflictPlan.difficultChip(item)
+        if !badges.isEmpty || chip != nil {
+            VStack(alignment: .leading, spacing: 2) {
+                if let chip {
+                    Text(chip).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().strokeBorder(theme.attention))
+                        .accessibilityIdentifier("landing-difficult:\(item.task)")
+                }
+                ForEach(badges, id: \.detail) { b in
+                    Text(b.text).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                        .padding(.horizontal, 6).padding(.vertical, 1)
+                        .background(Capsule().strokeBorder(theme.muted))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(b.detail)
+                        .accessibilityLabel(b.detail)
+                        .accessibilityIdentifier("landing-conflict:\(item.task)")
+                }
+            }
+        }
     }
 }
 
@@ -1041,6 +1072,10 @@ struct ProjectLandingCard: View {
                 Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             } else {
                 LandingStepStripView(batch: b, compact: compact)
+            }
+            ForEach(ConflictPlan.batchLines(b), id: \.self) { l in
+                LinkedText(model: model, text: l, font: theme.small(), color: theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !LandingCardText.etaText(b).isEmpty {
                 Text(LandingCardText.etaText(b)).font(theme.small()).foregroundStyle(theme.muted)

@@ -31,6 +31,8 @@ import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
@@ -118,6 +120,7 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                         GithubHeaderLink(cur, "landing:github")
                     }
                     BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}:${cur.id}")
+                    ConflictPlan.batchLines(cur).forEach { LinkedText(model, it, theme.small(color = theme.muted)) }
                     if (hasSteps) LandingStepStrip(cur, model.daemonNow())
                     else {
                         batchStepBar(group)?.let { StepBar(it, theme) }
@@ -189,12 +192,20 @@ internal fun LandingTaskCard(model: MonitorModel, item: TaskLanding, size: TaskC
     val w = LocalLandingInnerWidth.current ?: 260.0
     val sz = size ?: LandingCards.taskCardSize(w)
     val extra = LandingCards.extras(item)
+    val badges = ConflictPlan.badges(item)
+    val chip = ConflictPlan.difficultChip(item)
     TaskCard(
         LandingCards.taskContent(item), sz, width = w.dp, model = model,
         open = { model.go(Page.Task(it)) },
-        accessory = if (extra.isEmpty()) null else ({
+        accessory = if (extra.isEmpty() && badges.isEmpty() && chip == null) null else ({
             Column(Modifier.padding(top = theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 if (extra.isNotEmpty()) Text(extra, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:extras:${item.task}"))
+                // #2827: conflict badges and the difficult chip; the evidence is the badge's description.
+                chip?.let { Text(it, style = theme.small(FontWeight.SemiBold, theme.attention), modifier = Modifier.testTag("landing:difficult:${item.task}")) }
+                badges.forEach { b ->
+                    Text(b.text, style = theme.small(FontWeight.SemiBold, theme.attention),
+                        modifier = Modifier.testTag("landing:conflict:${item.task}").semantics { contentDescription = b.detail })
+                }
             }
         }),
     )

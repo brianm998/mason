@@ -469,6 +469,15 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-conflict-plan]
+description = "Waiting tasks on the landing views show conflict badges (predicted, semantic, resolved ahead) with the evidence on hover or in the detail, a 'difficult' chip with its reason, and each batch line and batch page show the plan note and how many tasks it held out"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+platform_reason = "Swift and Compose draw it first; the iOS and Android phone apps follow"
+android_reason = "Not in the Android phone app yet: it has no landing batch screen for it"
+
 [feature.landing-batch-steps]
 description = "The batch page lists the steps the batch went through, earliest first: name, round (when there is more than one), local start time, duration (a live 'running for' on the open step) and outcome; fix-forward is a step of its own; the page header has the 'Nothing reported for' line; a click on a running batch's card, or on its line in Home's landing preview, opens the page"
 swift = "done"
