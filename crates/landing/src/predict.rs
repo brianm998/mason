@@ -55,6 +55,7 @@ fn handled(r: &Resolvers, json_union: &[String], path: &str) -> bool {
         &r.sorted_lines,
         &r.append_lines,
         &r.sorted_rows,
+        &r.token_lines,
         &r.generated_lists,
         json_union,
     ]
@@ -217,6 +218,7 @@ mod tests {
     fn sorted_tables_use_the_configured_resolver() {
         let r = Resolvers {
             sorted_rows: vec!["docs/*.tsv".into()],
+            token_lines: vec![],
             ..Default::default()
         };
         assert_eq!(
