@@ -61,7 +61,7 @@ private struct HomeLandingProject: View {
             .buttonStyle(.plain)
             .touchTarget()
             .accessibilityIdentifier("home:landing-project:\(project.name)")
-            TestingPauseButton(model: model, project: project.name)
+            ExpressButton(model: model, project: project.name)
 
             // A click on a batch line opens that batch's page (#2988).
             ForEach(Array(project.batchSummaries.enumerated()), id: \.offset) { i, summary in

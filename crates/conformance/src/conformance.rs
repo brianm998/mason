@@ -296,6 +296,11 @@ fn card_item(task: u64, c: &DecisionCard, owner: bool) -> Item {
 /// Approve and Reject for the owner only.
 fn approval_item(task: u64, a: &Approval, owner: bool) -> Item {
     let mut texts = vec![a.waiting_for.clone()];
+    if let Some(r) = &a.review {
+        texts.push(r.summary.clone());
+        texts.extend(r.concerns.iter().cloned());
+        texts.push(r.recommendation.clone());
+    }
     texts.extend(a.lines.iter().cloned());
     if !a.diff_hash.is_empty() {
         texts.push(format!("diff {}", a.diff_hash));
@@ -306,12 +311,27 @@ fn approval_item(task: u64, a: &Approval, owner: bool) -> Item {
     if !a.diff_command.is_empty() {
         texts.push(a.diff_command.clone());
     }
-    let actions = if owner {
+    // A reviewer's objection can also be sent back, with the concerns as the feedback (#2941).
+    let actions = if owner && a.review.is_some() {
+        vec![
+            "approve".to_string(),
+            "send_back".to_string(),
+            "reject".to_string(),
+        ]
+    } else if owner {
         vec!["approve".to_string(), "reject".to_string()]
     } else {
         vec![]
     };
     Item::new(format!("approval:{task}"), texts, actions, 0)
+}
+
+/// The quiet line for a change the reviewer approved: shown, never asked about (#2941).
+pub fn review_line(r: &ReviewView) -> String {
+    format!(
+        "protected change approved by reviewer ({}): {}",
+        r.model, r.summary
+    )
 }
 
 /// Everything the views say is visible, as a flat list. `owner` says whether the
@@ -459,6 +479,16 @@ pub fn visible(views: &[View], owner: bool) -> Vec<Item> {
                 }
                 if let (Some(a), Some(r)) = (&t.approval, &t.row) {
                     out.push(approval_item(r.id, a, owner));
+                }
+                if let (Some(v), Some(r)) = (&t.review, &t.row) {
+                    if v.verdict == "approve" && t.approval.is_none() {
+                        out.push(Item::new(
+                            format!("review:{}", r.id),
+                            vec![review_line(v)],
+                            vec![],
+                            0,
+                        ));
+                    }
                 }
             }
             Some(Body::Editor(e)) => out.extend(editor_items(e)),
@@ -875,6 +905,7 @@ mod tests {
             diff_hash: "abc".into(),
             branch: "mason/p/t1".into(),
             diff_command: "git diff main...mason/p/t1".into(),
+            review: None,
         };
         assert_eq!(
             approval_item(7, &a, true).actions,

@@ -38,7 +38,11 @@ final class BackKeepsScrollTests: XCTestCase {
     }
 
     private func model() -> MonitorModel {
-        let m = MonitorModel()
+        // Auto is the default card size (task #2990) and shrinks 120 cards to fit the pane; this test needs a tall page.
+        let prefs = MemoryPreferences()
+        prefs.setString("S", for: MonitorModel.taskCardKey(TaskCardGrid.homeView("developing")))
+        prefs.setString("M", for: MonitorModel.taskCardKey(TaskCardGrid.sectionView("developing")))
+        let m = MonitorModel(preferences: prefs)
         m.connected = true
         let rows: [TaskRow] = (1...120).map { i in
             .with {

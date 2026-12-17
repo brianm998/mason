@@ -22,6 +22,29 @@ object TaskCardGrid {
     val SECTION_DEFAULT = TaskCardSize.M
     val LANDED_DEFAULT = TaskCardSize.S
 
+    /** The stored value of an Auto view. */
+    const val AUTO_NAME = "auto"
+
+    /** What Home keeps for its fixed sections when it shares its height among the stage lists (an estimate). */
+    const val HOME_FIXED_RESERVE = 320.0
+
+    /** How many rows of [size] fit [height] dp with the gap between them (at least 1). */
+    fun rows(height: Double, size: TaskCardSize): Int {
+        if (!height.isFinite() || height <= 0) return 1
+        return max(1, ((height + GAP) / (size.height + GAP)).toInt())
+    }
+
+    /**
+     * Task #2990: the largest size whose columns (for [width]) times rows (for [height]) hold [count] cards; XS
+     * when even that does not fit (the list then scrolls). [minRows] is the least rows the list is given.
+     */
+    fun autoSize(count: Int, width: Double, height: Double, minRows: Int = 1): TaskCardSize {
+        for (size in TaskCardSize.entries.reversed()) {
+            if (columns(width, size) * max(minRows, rows(height, size)) >= count) return size
+        }
+        return TaskCardSize.XS
+    }
+
     /** How many cards of [size] fit a row of [width] dp with the gap between them (at least 1). */
     fun columns(width: Double, size: TaskCardSize): Int {
         if (!width.isFinite() || width <= 0) return 1
@@ -35,5 +58,28 @@ object TaskCardGrid {
     fun landedContent(c: LandedCard, nowMs: Long): TaskCardContent {
         val t = TaskCardContent.of(c)
         return if (c.landed_ms > 0) t.copy(activity = "landed ${DeviceList.lastSeenText(c.landed_ms, nowMs)}") else t
+    }
+}
+
+/**
+ * Task #2990: keeps an Auto list from flickering. A new choice is taken when the count changed, or when it
+ * came up on two passes in a row; it compares inputs, no timers.
+ */
+class TaskCardAutoHold {
+    var shown: TaskCardSize? = null
+        private set
+    private var pending: TaskCardSize? = null
+    private var count: Int? = null
+
+    /** The size to show for this pass's [choice] over [n] cards. */
+    fun update(choice: TaskCardSize, n: Int): TaskCardSize {
+        val cur = shown
+        val sameCount = count == n
+        count = n
+        if (cur == null || !sameCount) { shown = choice; pending = null; return choice }
+        if (choice == cur) { pending = null; return cur }
+        if (pending == choice) { shown = choice; pending = null; return choice }
+        pending = choice
+        return cur
     }
 }

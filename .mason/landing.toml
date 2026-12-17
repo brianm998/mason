@@ -37,6 +37,12 @@ parallel = 1
 # keeps the hold and runs the post-land run again (decision 2870). Tasks that do not qualify keep
 # the batch path, capped by max_size above.
 verify   = "after"
+# 2026-12-17, owner (#3026): stack the next batch on the one that is verifying, inside a window
+# that starts at 2, grows by one per landing and halves on a red (decision 1446). Only 3 of 168
+# batches went red in round 1 over the last 3 days (about 2%), so stacking rarely has to be
+# thrown away. The window is rebuilt from the stored batch history after a restart. To undo:
+# delete this line (0 is off; 1 stacks nothing).
+speculate = 2
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
 known_red_max = 20
@@ -129,6 +135,8 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+# Names appended to one `-p pkg --test target --` line merge per line (task 3092).
+token_lines  = [".mason/regression-tests.txt"]
 # Rewritten from the merged tree, never merged row by row (task 2968).
 generated    = [{ file = "docs/config/census.tsv", command = "python3 -I docs/config/config-census.py" }]
 generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]

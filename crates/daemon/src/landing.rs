@@ -293,7 +293,8 @@ impl Stack {
     }
 }
 
-/// A project's speculation state (task 1385). In memory: a restart starts over.
+/// A project's speculation state (task 1385). Kept in memory; a restart rebuilds the window by
+/// replaying the stored batch outcomes (`Landing::seed_speculation`).
 struct Speculation {
     window: plan::SpeculativeWindow,
     /// The latest batches, oldest first: `true` went red.
@@ -392,8 +393,13 @@ struct State {
     /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
     /// both wait (#2493). Dropped when a task leaves the queue.
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
+    /// Tasks whose conflict a resolver resolved while assembling a batch (#3025): iffy.
+    resolved: HashSet<u64>,
     /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
     forming: HashMap<u64, (String, u64)>,
+    /// How each recent batch was chosen (#2826): its tasks (sorted), the plan note and the
+    /// number of waiting tasks held out, as the conflict graph said when it formed.
+    plans: Vec<(Vec<u64>, String, u32)>,
     /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
     predict: HashMap<ProjectId, crate::conflictpredict::Predict>,
 }
@@ -652,6 +658,17 @@ impl Landing {
             .unwrap_or_default()
     }
 
+    /// The plan note recorded when the batch of `tasks` formed (#2826).
+    pub fn plan_of(&self, tasks: &[u64]) -> Option<(String, u32)> {
+        let mut key = tasks.to_vec();
+        key.sort_unstable();
+        self.lock()
+            .plans
+            .iter()
+            .find(|p| p.0 == key)
+            .map(|p| (p.1.clone(), p.2))
+    }
+
     /// Where a forming batch's assembly stands: the words and when it last moved (task 2818).
     pub fn forming_of(&self, batch: u64) -> Option<(String, u64)> {
         self.lock().forming.get(&batch).cloned()
@@ -898,6 +915,18 @@ impl Landing {
             .or_insert_with(|| Speculation::new(max));
         s.window.set_max(max);
         (s.window.size(), s.recent.iter().copied().collect())
+    }
+
+    /// Start the project's window from the stored outcomes if it has none yet (after a restart),
+    /// and say how big it is.
+    pub fn seed_speculation(&self, p: ProjectId, max: usize, outcomes: &[bool]) -> usize {
+        let mut g = self.lock();
+        let s = g.speculation.entry(p).or_insert_with(|| Speculation {
+            window: plan::SpeculativeWindow::replay(max, outcomes),
+            recent: outcomes.iter().copied().collect(),
+        });
+        s.window.set_max(max);
+        s.window.size()
     }
 
     /// A batch went red (`true`) or landed without ever going red.
@@ -1774,6 +1803,13 @@ fn normalize_error(line: &str) -> String {
         .join(" ")
 }
 
+/// A line MASON writes itself about which tests a suite ran, not output of the suite.
+fn is_selection_note(line: &str) -> bool {
+    ["narrowed to", "the filtered pick", "skipped by", "not run,", "not selected"]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
 /// The first error line of `suite`'s part of a run's notes (`<suite>: <output>`): the first line
 /// that states an error, else the last line of its output, with the lint tier's own header
 /// ("the batch is not lint clean ...") left out. `None` when the notes say nothing of the suite.
@@ -1783,8 +1819,13 @@ fn suite_error(notes: &[String], suite: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("the batch is not lint clean"))
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with("the batch is not lint clean") && !is_selection_note(l)
+        })
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
     lines
         .iter()
         .find(|l| looks_like_error(l))
@@ -1816,6 +1857,10 @@ fn matches_batch_red(batch: &RedShape, other: &RedShape) -> Result<String, Strin
                 ));
             }
             None => match (batch.errors.get(s), other.errors.get(s)) {
+                // A batch red with no failing test and no error line is unknown, not different.
+                (None, _) => {
+                    return Err(format!("the batch's red names no test or error in {s}"))
+                }
                 (Some(a), Some(b)) if a == b => {
                     matched.push(format!("{s}: the same first error `{a}`"))
                 }
@@ -2802,6 +2847,18 @@ fn recent_outcomes(d: &Daemon, pid: ProjectId) -> Vec<bool> {
         .unwrap_or_default()
 }
 
+/// The stacking window now, "stacking window 1 of 2", when speculation is on. The window comes
+/// from the stored batch history, so it survives a restart.
+pub fn speculation_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    if cfg.speculate == 0 || cfg.mode.uses_pr() {
+        return None;
+    }
+    let size = d
+        .landing
+        .seed_speculation(pid, cfg.speculate, &recent_outcomes(d, pid));
+    Some(format!("stacking window {size} of {}", cfg.speculate))
+}
+
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
 /// batches that went red in their first round.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
@@ -3002,6 +3059,7 @@ fn semantic_base_of(d: &Daemon, pid: ProjectId, task: u64) -> Vec<String> {
 /// from the tasks merged before it in that batch (`order`), so the pair is never one batch again.
 fn mark_apart(d: &Daemon, pid: ProjectId, order: &[u64], resolved: &[u64]) {
     let mut g = d.landing.lock();
+    g.resolved.extend(resolved.iter().copied());
     let v = g.apart.entry(pid).or_default();
     for r in resolved {
         for e in order.iter().take_while(|t| *t != r) {
@@ -3040,13 +3098,23 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
                 && !c.apart_from.contains(&earlier)
         });
         let untested = normal.iter().any(|c| c.id == later && c.untested);
-        let kind = if predicted {
+        let risk_kind = match (
+            normal.iter().find(|c| c.id == later),
+            normal.iter().find(|c| c.id == earlier),
+        ) {
+            (Some(a), Some(b)) => plan::apart_kind(a, b)
+                .filter(|k| matches!(k, plan::KeptApartKind::Iffy | plan::KeptApartKind::Alone)),
+            _ => None,
+        };
+        let kind = if let Some(k) = risk_kind {
+            k
+        } else if predicted {
             plan::KeptApartKind::Predicted
         } else {
             plan::KeptApartKind::Resolved
         };
         let text = kind.phrase(earlier);
-        let text = if untested {
+        let text = if untested || risk_kind == Some(plan::KeptApartKind::Alone) {
             "landing alone: its test step was skipped".to_string()
         } else {
             text
@@ -3060,12 +3128,69 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
     out
 }
 
+/// The conflict graph of the project's waiting tasks (#2826): predictions, semantic findings,
+/// conflicts resolved at assembly or ahead, and why a task is difficult. `with_ahead` also asks
+/// git whether a resolved merge is kept (one `rev-parse` per task with a base conflict).
+pub(crate) fn conflict_graph(
+    d: &Daemon,
+    pid: ProjectId,
+    cfg: Option<&LandingConfig>,
+    with_ahead: bool,
+) -> crate::conflict_view::Graph {
+    let waiting: Vec<Wait> = d.landing.lock().waiting.get(&pid).cloned().unwrap_or_default();
+    let mut i = {
+        let g = d.landing.lock();
+        let ids: Vec<u64> = waiting.iter().map(|w| w.task.0).collect();
+        let mut i = crate::conflict_view::Inputs::default();
+        if let Some(p) = g.predict.get(&pid) {
+            i.pairs = p.pairs().to_vec();
+            i.base = p.base_conflicts().clone();
+            i.sem_pairs = p.semantic_pairs().to_vec();
+            i.sem_base = p.semantic_bases().clone();
+        }
+        i.resolved = g
+            .apart
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .filter(|(a, b)| ids.contains(a) && ids.contains(b))
+            .copied()
+            .collect();
+        i
+    };
+    if let (true, Some(p)) = (with_ahead, d.project(pid)) {
+        for w in &waiting {
+            if i.base.contains_key(&w.task.0) && mason_landing::ahead::exists(&p.path, w.task.0, &w.head) {
+                let commit = git::rev_parse(&p.path, &mason_landing::batch::ahead_ref(w.task.0, &w.head))
+                    .unwrap_or_default();
+                i.ahead.insert(w.task.0, commit.chars().take(10).collect());
+            }
+        }
+    }
+    if let Some(cfg) = cfg {
+        for w in &waiting {
+            if let Some(why) = difficult_of(d, pid, w.task.0, &w.footprint.files, cfg) {
+                i.difficult.insert(w.task.0, why);
+            }
+        }
+    }
+    crate::conflict_view::Graph::build(&i)
+}
+
 /// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
-/// duplicate is visible before it costs a round (#2493).
-fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+/// duplicate is visible before it costs a round (#2493). A task with a predicted or semantic
+/// conflict gets the conflict graph's words, the same the views and the CLI show (#2826).
+fn note_overlaps(d: &Daemon, pid: ProjectId, normal: &[Candidate], waiting: &[Wait]) {
+    let graph = conflict_graph(d, pid, None, false);
     for r in wait_reasons(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == r.task) {
-            let text = format!("waits: {}", r.text);
+            let line = graph.line(r.task);
+            let overlap = r.text.starts_with("overlaps") || r.text.starts_with("predicted");
+            let text = if overlap && !line.is_empty() {
+                format!("waits: {line}")
+            } else {
+                format!("waits: {}", r.text)
+            };
             d.progress_report(w.run, |p, now| p.set_message(&text, now));
         }
     }
@@ -3344,6 +3469,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             untested: untested_debt(d, pid, w.task).is_some(),
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
+            risk: risk_of(d, pid, w.task, &w.footprint.files),
         });
     }
     Some((normal, cfg))
@@ -3470,6 +3596,8 @@ pub fn env_build_reason(
 /// post-land run recorded on the batch it was run for. `mason report` counts both.
 pub const LANDED_ALONE: &str = "landed alone, verified after landing";
 pub const POST_LAND_RED: &str = "post-land red";
+/// The note of a post-land revert's batch (#3027); a landing whose note has it is never reverted.
+pub const POST_LAND_REVERT: &str = "revert of";
 
 /// Files whose change on the base means a task tested before it cannot be trusted without a
 /// full run, whatever else it touches: they change what everything builds against.
@@ -3479,6 +3607,41 @@ fn shifts_everything(f: &str) -> bool {
         name,
         "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain.toml"
     )
+}
+
+/// Whether a change to `files` touches the landing code itself (#3025).
+pub fn touches_landing(files: &std::collections::BTreeSet<String>) -> bool {
+    files.iter().any(|f| {
+        f.starts_with("crates/landing/")
+            || f == "crates/daemon/src/landing.rs"
+            || f.starts_with("crates/daemon/src/suites")
+    })
+}
+
+/// The task's risk class (#3025): never when its test step was skipped (#3011's check), iffy when
+/// a batch sent it back before, a resolver resolved its conflict, or it changes the landing code.
+pub fn risk_of(
+    d: &Daemon,
+    pid: ProjectId,
+    task: TaskId,
+    files: &std::collections::BTreeSet<String>,
+) -> plan::Risk {
+    if untested_debt(d, pid, task).is_some() {
+        return plan::Risk::Never;
+    }
+    let id = task.0.to_string();
+    let sent_back = d
+        .project(pid)
+        .and_then(|p| d.store.batches(Some(&p.id), 200).ok())
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|b| b.parked.split(',').any(|t| t == id))
+        });
+    if sent_back || d.landing.lock().resolved.contains(&task.0) || touches_landing(files) {
+        plan::Risk::Iffy
+    } else {
+        plan::Risk::Maybe
+    }
 }
 
 /// The open debt that skips the task's own test step, if it has one: such a task has not been
@@ -3791,6 +3954,7 @@ fn form_and_start(
                     untested: untested_debt(d, pid, w.task).is_some(),
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
+                    risk: risk_of(d, pid, w.task, &w.footprint.files),
                 });
             }
         }
@@ -3807,7 +3971,7 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
-    note_overlaps(d, &normal, &waiting);
+    note_overlaps(d, pid, &normal, &waiting);
     note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
@@ -3871,6 +4035,10 @@ fn form_and_start(
                 } else {
                     // A running batch overlaps or the cap is reached: stack on one, or
                     // wait for it. Nothing is stacked under a freeze.
+                    if speculate > 0 {
+                        d.landing
+                            .seed_speculation(pid, speculate, &recent_outcomes(d, pid));
+                    }
                     let stack = (speculate > 0 && freeze.is_none())
                         .then(|| d.landing.stackable(pid, speculate))
                         .flatten();
@@ -3879,6 +4047,24 @@ fn form_and_start(
                         None => break,
                     }
                 };
+                // How this batch was chosen, from the conflict graph as it stands now: after
+                // the tasks leave the queue the predictions about them are dropped.
+                {
+                    let graph = conflict_graph(d, pid, Some(&cfg), false);
+                    let rest: Vec<u64> = normal
+                        .iter()
+                        .map(|c| c.id)
+                        .filter(|i| !ids.contains(i))
+                        .collect();
+                    let (note, held) = graph.plan_note(&ids, &rest);
+                    let mut key = ids.clone();
+                    key.sort_unstable();
+                    let mut g = d.landing.lock();
+                    g.plans.retain(|p| p.0 != key);
+                    g.plans.push((key, note, held));
+                    let n = g.plans.len();
+                    g.plans.drain(..n.saturating_sub(200));
+                }
                 for w in &members {
                     take(d, pid, w.task);
                 }
@@ -15316,7 +15502,9 @@ impl Runner {
         }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
+        let mut pinned = range.len() == 1;
         if range.len() > 1 && ladder.contains(&Rung::Bisect) {
+            pinned = true;
             let (mut lo, mut hi) = (0, range.len() - 1);
             while lo < hi {
                 let mid = (lo + hi) / 2;
@@ -15363,6 +15551,14 @@ impl Runner {
                     now_ms(),
                 );
             }
+        }
+        // The evidence is strong: back the landing out instead of filing a task (#3027).
+        if pinned
+            && self.cfg.post_land_revert
+            && self.post_land_revert(def, &suites, log_dir, (cb, &cc), &names, &r)
+        {
+            lift();
+            return;
         }
         // One task per hold: while the one filed is open, a further red files nothing.
         let held = d.landing.post_land_hold(self.pid);
@@ -15436,6 +15632,239 @@ impl Runner {
             .insert(self.pid, PostLandHold { reason, fix });
         d.landing.wake();
         d.poke();
+    }
+
+    /// `[on_red] post_land_revert` (#3027): the post-land bisect pinned landing `cb` (commit
+    /// `cc`). When the red reproduces on `cc` once more and `cc`'s parent is green, put a
+    /// `git revert` of it on the base, run it through the lint tier and the build floor, push it
+    /// as a batch of one, send the task back to development with the failing log, and lift the
+    /// hold (closing the "Fix or revert" task if one was filed). `false` in every other case: the
+    /// caller files "Fix or revert" as before. A fix task for a known red, and a revert, are
+    /// never reverted.
+    fn post_land_revert(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        log_dir: &Path,
+        (cb, cc): (u64, &str),
+        names: &str,
+        r: &crate::suites::OverRun,
+    ) -> bool {
+        let d = &self.d;
+        let p = self.project().clone();
+        let no = |why: &str| {
+            tracing::info!(project = %p.id, batch = cb, "post-land red not reverted: {why}");
+            false
+        };
+        if self.cfg.mode.uses_pr() {
+            return no("the project lands by pull request");
+        }
+        let Some(row) = d
+            .store
+            .batches(Some(&p.id), 500)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|b| b.id == cb))
+        else {
+            return no("the landing has no batch record");
+        };
+        if row.note.starts_with(POST_LAND_REVERT) {
+            return no("the landing is itself a revert");
+        }
+        let tasks: Vec<u64> = row
+            .landed
+            .split(',')
+            .filter_map(|t| t.trim().parse().ok())
+            .collect();
+        let [task] = tasks[..] else {
+            return no("the landing is not one task's");
+        };
+        // A fix task for a known red, or for this very hold, is never backed out.
+        let held_fix = d.landing.post_land_hold(self.pid).and_then(|h| h.fix);
+        let is_fix = held_fix == Some(task)
+            || freeze_fix_of(&d.store, &p.id) == Some(task)
+            || d.store
+                .ledger()
+                .map(|rows| rows.iter().any(|e| e.fix_task == Some(task)))
+                .unwrap_or(false)
+            || d.world().ok().is_some_and(|w| {
+                w.tasks
+                    .get(&TaskId(task))
+                    .is_some_and(|t| t.title.starts_with("Fix "))
+            });
+        if is_fix {
+            return no("the landing is a fix task");
+        }
+        // The red reproduces on the landing's own commit once more, and not on its parent.
+        match self.run_at(def, suites, cc, log_dir, &format!("b{cb}-postconfirm")) {
+            Some(again) if again.network.is_none() && !again.green => {}
+            _ => return no("the red did not reproduce on the landing's commit"),
+        }
+        let lock = d.repo_lock(self.pid);
+        let (parent, merge) = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let line = git::run(&p.path, &["rev-list", "--parents", "-n", "1", cc])
+                .unwrap_or_default();
+            let ids: Vec<&str> = line.split_whitespace().collect();
+            (ids.get(1).map(|s| s.to_string()), ids.len() > 2)
+        };
+        let Some(parent) = parent else {
+            return no("the landing has no parent");
+        };
+        match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
+            Some(at) if at.network.is_none() && at.green => {}
+            _ => return no("the landing's parent is not green"),
+        }
+        // The revert, on the base as it is now.
+        let remote = if self.cfg.mode.local_only() {
+            None
+        } else {
+            p.remote.as_deref()
+        };
+        let base_ref = remote.map_or_else(|| p.base.clone(), |r| format!("{r}/{}", p.base));
+        let wt = d
+            .cfg
+            .landing_dir()
+            .join(format!("{}-postland-revert", p.id));
+        let drop_wt = || {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&p.path, &wt);
+        };
+        let message = format!(
+            "Revert batch #{cb} (task #{task})\n\n{names} went red on {} after it landed.",
+            p.base
+        );
+        let made: Result<(String, String), String> = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (|| {
+                if let Some(rm) = remote {
+                    git::run(&p.path, &["fetch", "--prune", rm]).map_err(|e| e.to_string())?;
+                }
+                let tip = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
+                if !git::is_ancestor(&p.path, cc, &tip) {
+                    return Err(format!("{} no longer holds the landing", p.base));
+                }
+                git::remove_worktree(&p.path, &wt);
+                git::run(
+                    &p.path,
+                    &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+                )
+                .map_err(|e| e.to_string())?;
+                let mut args = vec!["revert", "--no-commit"];
+                if merge {
+                    args.extend(["-m", "1"]);
+                }
+                args.push(cc);
+                if let Err(e) = git::run(&wt, &args) {
+                    let _ = git::run(&wt, &["revert", "--abort"]);
+                    return Err(format!("the revert does not apply to {}: {e}", p.base));
+                }
+                git::run(&wt, &["commit", "--allow-empty", "-m", &message])
+                    .map_err(|e| e.to_string())?;
+                let commit = git::rev_parse(&wt, "HEAD").map_err(|e| e.to_string())?;
+                Ok((tip, commit))
+            })()
+        };
+        let (tip, commit) = match made {
+            Ok(x) => x,
+            Err(why) => {
+                drop_wt();
+                return no(&why);
+            }
+        };
+        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+            drop_wt();
+            return no(&format!("the revert's checkout could not be set up: {e}"));
+        }
+        let prefix = format!("b{cb}-revert");
+        let lint = self.lint_checks(def, &wt, log_dir, &prefix);
+        if !lint.green {
+            drop_wt();
+            return no("the revert is not green on the lint tier");
+        }
+        let floor = self.build_floor(def, &wt, &tip, log_dir, &prefix);
+        if !floor.green {
+            drop_wt();
+            return no("the revert is not green on the build floor");
+        }
+        let pushed = mason_landing::promote::promote(
+            &p.path,
+            &wt,
+            remote,
+            &p.base,
+            &base_ref,
+            &commit,
+            &d.cfg.network_backoff,
+        );
+        drop_wt();
+        if let Err(e) = pushed {
+            return no(&format!("the revert could not be pushed: {e:?}"));
+        }
+        // A batch of one, for `mason report`.
+        let note = format!("{POST_LAND_REVERT} #{cb}: {names} red after landing");
+        if let Ok(id) = d.store.add_batch(&p.id, "", now_ms()) {
+            let _ = d
+                .store
+                .set_batch(id, "landed", "", "", &note, &commit, true, now_ms());
+        }
+        tracing::warn!(project = %p.id, batch = cb, revert = %commit, "post-land red reverted: {names}");
+        // The task goes back to development, its branch restarted at the revert with its change
+        // applied again.
+        let applied = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let branch = p.branch(task);
+            git::remove_worktree(&p.path, &p.worktree(&d.cfg, task));
+            git::run(&p.path, &["branch", "-f", &branch, &commit])
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    git::remove_worktree(&p.path, &wt);
+                    git::run(&p.path, &["worktree", "add", &wt.to_string_lossy(), &branch])
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|_| {
+                    let mut args = vec!["cherry-pick"];
+                    if merge {
+                        args.extend(["-m", "1"]);
+                    }
+                    args.push(cc);
+                    let picked = git::run(&wt, &args);
+                    if picked.is_err() {
+                        let _ = git::run(&wt, &["cherry-pick", "--abort"]);
+                    }
+                    picked.map(|_| ()).map_err(|e| format!("it does not apply: {e}"))
+                })
+        };
+        drop_wt();
+        let _ = d.store.clear_task_step_green(task);
+        let _ = d.store.clear_landing_flag(task);
+        let branch_text = match applied {
+            Ok(()) => "Your branch starts at the revert, with your change applied again. Fix it there.".to_string(),
+            Err(why) => format!(
+                "Your branch starts at the revert, without your change ({why}). Bring it back from {cc} and fix it."
+            ),
+        };
+        let reason = format!("reverted from {}: {names} red after landing", p.base);
+        let feedback = format!(
+            "Your change landed in batch #{cb} and {names} went red on the base after it \
+             (it reproduced there twice and is green on its parent), so it was reverted in \
+             {commit}.\n\n{branch_text}\n\n{}",
+            r.notes.join("\n")
+        );
+        crate::jobs::reopen(d, TaskId(task), &reason, &feedback);
+        // A "Fix or revert" task filed for this hold is not needed any more.
+        if let Some(fix) = held_fix {
+            let open = d
+                .world()
+                .ok()
+                .and_then(|w| w.tasks.get(&TaskId(fix)).map(|t| task_is_open(t.state)))
+                .unwrap_or(false);
+            if open {
+                let _ = d.emit(EventKind::Canceled {
+                    task: TaskId(fix),
+                    delete_branch: true,
+                });
+            }
+        }
+        true
     }
 
     /// The post-land tier: suites on the base after it moved. Red freezes
@@ -16960,6 +17389,7 @@ mod tests {
             untested: false,
             passed_over: 0,
             difficult: false,
+            risk: Default::default(),
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -17582,6 +18012,7 @@ mod tests {
             untested: false,
             passed_over: 0,
             difficult: false,
+            risk: Default::default(),
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
@@ -17910,6 +18341,42 @@ mod base_red_verdict_tests {
             suite_error(&lint_note(green), "lint").as_deref(),
             Some("the clients are in parity")
         );
+    }
+
+    const NOTE: &str = "narrowed to 28 test groups (-p mason-daemon --test daemon_threads) over the batch's 8 changed file(s); the filtered pick is split across runners: estimated 37 min, over 15";
+
+    #[test]
+    fn suite_error_skips_the_selection_note_and_finds_no_error() {
+        let notes = vec![format!("cargo-workspace: {NOTE}")];
+        assert_eq!(suite_error(&notes, "cargo-workspace"), None);
+        let notes = vec![format!(
+            "cargo-workspace: {NOTE}\nerror[E0425]: cannot find value"
+        )];
+        assert!(suite_error(&notes, "cargo-workspace")
+            .unwrap()
+            .starts_with("error[E0425]"));
+    }
+
+    #[test]
+    fn a_batch_red_with_only_a_selection_note_is_not_a_different_first_error() {
+        let suite = "cargo-workspace".to_string();
+        let notes = vec![format!("{suite}: {NOTE}")];
+        let batch = RedShape {
+            failed: BTreeSet::from([suite.clone()]),
+            failing: BTreeMap::new(),
+            errors: suite_error(&notes, &suite)
+                .map(|e| (suite.clone(), e))
+                .into_iter()
+                .collect(),
+        };
+        let base = RedShape {
+            failed: BTreeSet::from([suite.clone()]),
+            failing: BTreeMap::new(),
+            errors: BTreeMap::from([(suite.clone(), "error: boom".to_string())]),
+        };
+        let why = matches_batch_red(&batch, &base).unwrap_err();
+        assert!(!why.contains("different first error"), "{why}");
+        assert!(why.contains("names no test or error"), "{why}");
     }
 
     #[test]

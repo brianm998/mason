@@ -19,6 +19,7 @@
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
+//! mason landing --conflicts
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
@@ -165,6 +166,7 @@ mason: command-line client for the MASON pipeline
                                       by hand: approve, reject or undefer
   mason task undefer <id>             move a deferred task back to proposed
   mason task reject <id> [--reason R] reject a proposed task or an approval step
+  mason task send-back <id> [--message M]   owner only: send a task the trust reviewer objected to round again, with its concerns (or M) as feedback
   mason task explore-anyway <id>      explore after all, even if it skipped exploring
   mason task override <id> <key> <value>
   mason task priority <id> urgent|high|normal|low   owner only; re-ranks its waiting requests
@@ -320,7 +322,8 @@ mason: command-line client for the MASON pipeline
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
-  mason landing                       batches, phases, freezes, and the landing queue
+  mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
+  mason landing --conflicts           the whole conflict graph of the waiting tasks: pairs, files, kind
   mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
   mason proposals held [drop ID]     proposals a weekly cap refused, kept (seen N times)
@@ -3646,6 +3649,24 @@ fn main() {
                     ));
                     println!("Approved proposal #{id}");
                 }
+                "send-back" => {
+                    let id = task_id(&mut a);
+                    let message = a.opt("--message");
+                    finish(&a);
+                    act_as_owner();
+                    // Without --message the reviewer's concerns are the feedback.
+                    let t = or_die(d.call("GET", &format!("/tasks/{id}"), None));
+                    let message = message.unwrap_or_else(|| send_back_message(&t["review"]));
+                    let mut body = json!({"message": message});
+                    if let Some(run) = t["last_run"].as_u64() {
+                        body["seen"] = json!(run);
+                    }
+                    let r = or_die(d.call("POST", &format!("/tasks/{id}/retry"), Some(&body)));
+                    println!(
+                        "Sent task #{id} back to {} with the reviewer's concerns",
+                        r["to"].as_str().unwrap_or("developing")
+                    );
+                }
                 "reject" => {
                     let id = task_id(&mut a);
                     let reason = a
@@ -3816,6 +3837,11 @@ fn main() {
                         .map_or(String::new(), |b| format!("\n  filing is blocked: {b}"))
                 );
             }
+            if r["reviews"].is_object() {
+                for l in review_summary_lines(&r["reviews"]) {
+                    println!("{l}");
+                }
+            }
             for h in r["holds"].as_array().into_iter().flatten() {
                 let head = h["head"].as_str().unwrap_or("");
                 println!(
@@ -3893,6 +3919,7 @@ fn main() {
         }
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");
+            let conflicts = a.flag("--conflicts");
             if close {
                 // Owner only: stop waiting for the batch window; the next group forms now and
                 // lands the normal way (suites, no override, no debt).
@@ -3921,6 +3948,14 @@ fn main() {
             let r = or_die(d.call("GET", "/landing", None));
             if json_out {
                 return println!("{r:#}");
+            }
+            if conflicts {
+                for p in r["projects"].as_array().into_iter().flatten() {
+                    for l in conflict_graph_lines(p) {
+                        println!("{l}");
+                    }
+                }
+                return;
             }
             if let Some(l) = r["drain"].as_str() {
                 println!("{l}");
@@ -3951,6 +3986,14 @@ fn main() {
 
                 for l in landing_queue_eta_lines(p) {
                     println!("  {l}");
+                }
+                // Why a waiting task waits: its conflicts and difficulty (#2826).
+                for c in p["conflict_lines"].as_array().into_iter().flatten() {
+                    println!(
+                        "  #{} waits: {}",
+                        c["task"],
+                        c["line"].as_str().unwrap_or("")
+                    );
                 }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
@@ -3998,6 +4041,10 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // How the batch was chosen, and what it holds out (#2826).
+                if let Some(n) = b["plan_note"].as_str().filter(|n| !n.is_empty()) {
+                    println!("    plan: {n}");
+                }
                 // Land now pressed on a member: from the click until the batch lands or gives the
                 // task back (#2536). Times are UTC.
                 if let Some(at) = b["land_now_at"].as_u64() {
@@ -4686,6 +4733,9 @@ fn main() {
                         );
                     }
                     println!("  activity  {}", t["activity"].as_str().unwrap_or("?"));
+                    for l in review_lines(&t) {
+                        println!("{l}");
+                    }
                     if let Some(state) = t["force"]["state"].as_str() {
                         let head = t["force"]["head"].as_str().unwrap_or("none");
                         let left = t["force"]["left_ms"].as_u64().map_or(String::new(), |ms| {
@@ -6352,6 +6402,86 @@ fn owner_steps_lines(option: &Value) -> Vec<String> {
     out
 }
 
+/// What `mason task show` says of the trust reviewer's verdict on a protected change (#2941).
+fn review_lines(t: &serde_json::Value) -> Vec<String> {
+    let r = &t["review"];
+    if !r.is_object() {
+        return vec![];
+    }
+    let plain = |v: &serde_json::Value| {
+        v.as_str()
+            .unwrap_or("")
+            .replace(|c: char| c.is_control(), " ")
+    };
+    let mut out = vec![format!(
+        "  reviewer  {} ({}), {}: {}",
+        plain(&r["verdict"]),
+        plain(&r["model"]),
+        plain(&r["status"]),
+        plain(&r["summary"])
+    )];
+    for c in r["concerns"].as_array().into_iter().flatten() {
+        out.push(format!("            concern: {}", plain(c)));
+    }
+    let rec = plain(&r["recommendation"]);
+    if !rec.is_empty() {
+        out.push(format!("            recommends: {rec}"));
+    }
+    out
+}
+
+/// The feedback a send-back carries: what the reviewer objects to and what it recommends.
+fn send_back_message(r: &serde_json::Value) -> String {
+    let mut lines = vec![format!(
+        "The trust reviewer did not approve this change: {}",
+        r["summary"].as_str().unwrap_or("(no summary)")
+    )];
+    for c in r["concerns"].as_array().into_iter().flatten() {
+        lines.push(format!("- {}", c.as_str().unwrap_or("")));
+    }
+    if let Some(rec) = r["recommendation"].as_str().filter(|x| !x.is_empty()) {
+        lines.push(format!("It recommends: {rec}"));
+    }
+    lines.join("\n")
+}
+
+/// What `mason self` says of the reviewer's work: its approvals of the last 7 days and the
+/// objections that still wait for the owner.
+fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
+    let plain = |v: &serde_json::Value| {
+        v.as_str()
+            .unwrap_or("")
+            .replace(|c: char| c.is_control(), " ")
+    };
+    let mut out = vec![];
+    for o in r["open"].as_array().into_iter().flatten() {
+        out.push(format!(
+            "task #{:<4} REVIEWER {} ({}): {}",
+            o["task"],
+            plain(&o["verdict"]).to_uppercase(),
+            plain(&o["model"]),
+            plain(&o["summary"])
+        ));
+        for c in o["concerns"].as_array().into_iter().flatten() {
+            out.push(format!("            concern: {}", plain(c)));
+        }
+    }
+    let approved = r["approved"].as_array().cloned().unwrap_or_default();
+    out.push(format!(
+        "{} protected change(s) approved by the reviewer in the last 7 days",
+        approved.len()
+    ));
+    for a in approved {
+        out.push(format!(
+            "task #{:<4} approved by reviewer ({}): {}",
+            a["task"],
+            plain(&a["model"]),
+            plain(&a["summary"])
+        ));
+    }
+    out
+}
+
 /// The step runs `task show` lists: each launch, and under its run what the agent said it
 /// tried and gave up. The agent's words are printed on one line, without control characters.
 fn run_lines(t: &serde_json::Value) -> Vec<String> {
@@ -6698,6 +6828,41 @@ fn landing_eta_line(b: &Value) -> Option<String> {
 
 /// A project's queue estimates: per planned group `lands ~HH:MM` with its tasks, and how far
 /// off the recent first estimates were (#3010).
+/// The whole conflict graph of one project for `mason landing --conflicts` (#2826): one line
+/// per pair or base conflict with its kind and files, then each waiting task's own line.
+fn conflict_graph_lines(p: &Value) -> Vec<String> {
+    let name = p["project"].as_str().unwrap_or("?");
+    let edges = p["conflicts"].as_array().cloned().unwrap_or_default();
+    if edges.is_empty() {
+        return vec![format!("{name}: no conflicts among the waiting tasks")];
+    }
+    let mut out = vec![format!("{name}: {} conflict(s)", edges.len())];
+    for e in &edges {
+        let other = match &e["other"] {
+            Value::String(s) => s.clone(),
+            v => format!("#{v}"),
+        };
+        let files: Vec<&str> = e["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.push(format!(
+            "  #{} -- {other}  {}  {}  {}",
+            e["task"],
+            e["kind"].as_str().unwrap_or("?"),
+            if files.is_empty() {
+                "-".to_string()
+            } else {
+                files.join(", ")
+            },
+            e["evidence"].as_str().unwrap_or("")
+        ));
+    }
+    out
+}
+
 fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
     let mut out = vec![];
     for g in p["queue_eta"].as_array().into_iter().flatten() {
@@ -7240,6 +7405,41 @@ mod answer_tests {
         assert_eq!(lines[1], "    tried   a lock (dropped: deadlock)");
         assert!(lines[2].starts_with("  run 5") && lines[2].ends_with("develop"));
         assert_eq!(lines[3], "    tried   a cache (dropped: stale [2J)");
+    }
+
+    #[test]
+    fn task_show_and_self_print_the_reviewers_verdict() {
+        let t = serde_json::json!({"review": {
+            "task": 7, "verdict": "object", "model": "strong", "summary": "Lowers a threshold.",
+            "concerns": ["drops from 3 to 1"], "recommendation": "send it back",
+            "status": "waiting for the owner", "at": 1,
+        }});
+        let lines = super::review_lines(&t);
+        assert_eq!(
+            lines,
+            vec![
+                "  reviewer  object (strong), waiting for the owner: Lowers a threshold.",
+                "            concern: drops from 3 to 1",
+                "            recommends: send it back",
+            ]
+        );
+        assert!(super::review_lines(&serde_json::json!({"review": null})).is_empty());
+        let s = super::review_summary_lines(&serde_json::json!({
+            "open": [t["review"].clone()],
+            "approved": [{"task": 8, "model": "strong", "summary": "Adds a field."}],
+        }));
+        assert!(
+            s[0].starts_with("task #7") && s[0].contains("REVIEWER OBJECT (strong)"),
+            "{s:?}"
+        );
+        assert_eq!(
+            s[2],
+            "1 protected change(s) approved by the reviewer in the last 7 days"
+        );
+        assert_eq!(
+            s[3],
+            "task #8    approved by reviewer (strong): Adds a field."
+        );
     }
 
     #[test]

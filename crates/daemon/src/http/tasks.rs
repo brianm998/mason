@@ -365,6 +365,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             Value::Null,
             |h| json!({"reasons": h.reasons, "approved_by": h.approved_by, "since": h.at}),
         );
+        v["review"] = crate::trustreview::task_json(d, t.id.0);
         v["protected_approval"] =
             json!(d.store.protected_approval(t.id.0).ok().flatten().is_some());
         v["holds"] = json!(d
