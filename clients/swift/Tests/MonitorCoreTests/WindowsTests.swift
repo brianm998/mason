@@ -65,15 +65,15 @@ final class WindowsTests: XCTestCase {
         let r = WindowRegistry(shared: shared)
         let a = r.open().model
         let b = r.open().model
-        a.setSidebarWidth(300)
+        a.setSidebarWidth(340)
         b.setSidebarWidth(420)
         a.toggleSidebar()
-        XCTAssertEqual(a.sidebarWidth, 300)
+        XCTAssertEqual(a.sidebarWidth, 340)
         XCTAssertEqual(b.sidebarWidth, 420)
         XCTAssertTrue(a.sidebarHidden)
         XCTAssertFalse(b.sidebarHidden)
         // The primary keeps the stored keys; the secondary never writes them.
-        XCTAssertEqual(shared.double(MonitorModel.Keys.sidebarWidth), 300)
+        XCTAssertEqual(shared.double(MonitorModel.Keys.sidebarWidth), 340)
         XCTAssertEqual(shared.bool(MonitorModel.Keys.sidebarHidden), true)
         XCTAssertEqual(b.setLandingCardWidth(500, for: "p"), 500)
         XCTAssertNotEqual(a.landingCardWidth("p"), 500)

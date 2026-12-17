@@ -61,15 +61,15 @@ class WindowsTest {
         val r = WindowRegistry(shared)
         val a = r.open().model
         val b = r.open().model
-        a.setSidebarWidth(300.0)
+        a.setSidebarWidth(340.0)
         b.setSidebarWidth(420.0)
         a.toggleSidebar()
-        assertEquals(300.0, a.sidebarBase)
+        assertEquals(340.0, a.sidebarBase)
         assertEquals(420.0, b.sidebarBase)
         assertTrue(a.sidebarHidden)
         assertFalse(b.sidebarHidden)
         // The primary keeps the stored keys; the secondary never writes them.
-        assertEquals(300.0, shared.double("sidebarWidth"))
+        assertEquals(340.0, shared.double("sidebarWidth"))
         assertEquals(true, shared.bool("sidebarHidden"))
         a.zoomIn()
         assertEquals(a.textScale, shared.double("textScale"))

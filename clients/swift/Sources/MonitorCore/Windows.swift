@@ -27,11 +27,11 @@ public final class WindowRegistry {
     private var open: [MonitorWindow] = []
     private var focusOrder: [Int] = []
     private var nextId = 1
-    private weak var lastPrimary: MonitorWindow?
+    private var lastPrimary: MonitorWindow?
 
-    public init(shared: Preferences = MemoryPreferences(), voice: SpeechSink = SilentSink(), chime: (() -> Void)? = nil) {
+    public init(shared: Preferences = MemoryPreferences(), voice: SpeechSink? = nil, chime: (() -> Void)? = nil) {
         self.shared = shared
-        self.voice = voice
+        self.voice = voice ?? SilentSink()
         self.chime = chime
     }
 
