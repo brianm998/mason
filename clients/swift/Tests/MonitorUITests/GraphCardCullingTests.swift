@@ -44,7 +44,7 @@ final class GraphCardCullingTests: XCTestCase {
 
     func testCardValueIgnoresAnUnrelatedPush() {
         var n = Mason_V1_GraphNode(); n.id = 7; n.key = "#7"
-        var c = Mason_V1_ProgressCell(); c.label = "x"
+        var c = Mason_V1_ProgressCell(); c.step = "x"
         let a = GraphCardValue(node: n, cells: [c], size: .s)
         XCTAssertEqual(a, GraphCardValue(node: n, cells: [c], size: .s))
         XCTAssertNotEqual(a, GraphCardValue(node: n, cells: [], size: .s))
