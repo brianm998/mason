@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2836 exit test: a new project's first milestone landing raises one project_ready alert
 # (with the How to try it text), a restart does not raise it again, and the routing sends it to
 # the monitor and speech by default.

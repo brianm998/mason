@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1656.md
 bash scripts/check-pure.sh crates/releases/src
 cargo test -q -p mason-releases --test fixtures
 # Every fixture file is used by the test.

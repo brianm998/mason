@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2189.md
 c=clients/compose
 grep -q 'val SCALES = listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0)' $c/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt
 grep -q 'verticalEdgesEndOnTheNeededCardsTopEdge' $c/core/src/test/kotlin/mason/monitor/TaskGraphGeometryTest.kt

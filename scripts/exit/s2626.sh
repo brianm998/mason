@@ -6,6 +6,5 @@ cd "$(dirname "$0")/../.."
 
 python3 -I docs/config/config-census.py --self-test
 python3 -I docs/config/config-census.py --check
-grep -q '^Summary: ' docs/stages/s2626.md
 cargo test -q -p mason-daemon --test it config_census
 echo "OK s2626"

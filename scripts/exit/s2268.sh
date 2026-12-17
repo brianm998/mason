@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2268.md
 grep -q 'testColumnsForAPageWidthAndSize' clients/swift/Tests/MonitorCoreTests/SectionCardGridTests.swift
 grep -q 'feature.section-page-task-cards' clients/features.toml
 

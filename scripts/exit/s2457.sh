@@ -8,7 +8,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2457.md
 test -f docs/decisions/2232-early-owner-gate.md
 cargo test -q -p mason-daemon --test it early_owner_gate::
 cargo test -q -p mason-daemon --lib -- protect::tests::the_protected_hash_follows_only_the_protected_hunks

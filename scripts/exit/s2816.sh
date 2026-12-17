@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2816 exit test: node results only for the declared file, a viewer call decided without its
 # query, and the session route changes things only by POST.
 set -euo pipefail

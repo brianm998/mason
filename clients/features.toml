@@ -1456,9 +1456,7 @@ description = "Task graph board layout for large graphs: dependency clusters and
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-platform_reason = "The Android task (#2758) follows the Compose desktop one"
-android_reason = "The Android task (#2758) follows the Compose desktop one"
+android = "done"
 
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"

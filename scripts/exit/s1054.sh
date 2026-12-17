@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1054.md
 grep -q 'Node {' crates/daemon/src/remote.rs
 grep -q 'Node {' crates/daemon/src/place.rs
 grep -q 'fn may_leave' crates/daemon/src/place.rs

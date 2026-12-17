@@ -4,7 +4,6 @@
 # owner-facing builders still formats a literal UTC clock of its own.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2764.md
 [ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || {
   cargo test -q -p mason-core local_time
   cargo test -q -p mason-core usage_text

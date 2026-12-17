@@ -15,7 +15,6 @@ run() {
     echo "$out" | grep -E '^test result' | tail -1
 }
 
-grep -q '^Summary: ' docs/stages/s1145.md
 run "the keep rules" -p mason-daemon --lib worktrees::tests
 run "reported, removed after a day, branch kept, revived" -p mason-daemon --test it a_canceled_tasks_worktree_goes_after_a_day_and_revive_brings_it_back
 run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources

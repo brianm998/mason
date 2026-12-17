@@ -1384,6 +1384,11 @@ pub(super) struct TestEvidence {
 
 /// The suite definition's own hash for the evidence key: of the definition's suite of that name,
 /// never the narrowed or project-test-filled copy a step runs (its `command` differs per task).
+pub fn evidence_hash_of(def: &Definition, suite: &Suite) -> String {
+    evidence_hash(def, suite)
+}
+
+/// As [`evidence_hash_of`], for this module's callers.
 pub(super) fn evidence_hash(def: &Definition, suite: &Suite) -> String {
     suite_def_hash(def, def.testing.suite(&suite.name).unwrap_or(suite))
 }
@@ -1523,6 +1528,58 @@ pub(super) fn record_evidence(
         &ev,
         now_ms(),
     );
+}
+
+/// What an agent's `run_check` run of `suite` proves about its tests, recorded under the key the
+/// test step reads. `host` is where it ran (`github`, a node's id, or `local`, which records
+/// nothing); `whole` says the run covered the whole suite. A diagnostic run is never passed here.
+/// Returns whether anything was recorded.
+#[allow(clippy::too_many_arguments)]
+pub fn record_check_evidence(
+    store: &mason_store::Store,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    task: u64,
+    tree: &str,
+    run: &str,
+    host: &str,
+    passed: bool,
+    log: &str,
+    env: &[(String, String)],
+    known: &[String],
+    whole: bool,
+    cwd: &Path,
+) -> bool {
+    let ran = Ran {
+        code: if passed { 0 } else { 1 },
+        signal: 0,
+        output: log.to_string(),
+        stop: Stop::No,
+        timed_out: false,
+        stalled: None,
+        ran_ms: None,
+        narrowed: !whole,
+        resumed: None,
+        ran_on: Some(run.to_string()),
+        host: host.to_string(),
+        step: None,
+    };
+    let j = judge_ran(suite, &ran, cwd);
+    let Some(ev) = evidence_of(suite, env, &ran, &j, known, whole) else {
+        return false;
+    };
+    write_evidence(
+        store,
+        project,
+        &evidence_hash(def, suite),
+        tree,
+        task,
+        run,
+        &ev,
+        now_ms(),
+    );
+    true
 }
 
 /// The tests of a suite already green on this tree and host kind, and what is planned.
@@ -2569,6 +2626,107 @@ mod credit_tests {
 
     fn suite(name: &str) -> Suite {
         Suite::new(name, "cargo test", mason_testing::ParserKind::Tap)
+    }
+
+    fn regex_suite(name: &str) -> Suite {
+        let mut s = Suite::new(name, "cargo test", mason_testing::ParserKind::Regex);
+        s.pass_regex = Some(r"^test (.+) \.\.\. ok$".into());
+        s.fail_regex = Some(r"^test (.+) \.\.\. FAILED$".into());
+        s
+    }
+
+    fn check_record(
+        st: &mason_store::Store,
+        tree: &str,
+        host: &str,
+        passed: bool,
+        log: &str,
+        known: &[&str],
+        whole: bool,
+    ) -> bool {
+        let def = Definition::empty();
+        record_check_evidence(
+            st,
+            "p",
+            &def,
+            &regex_suite("cargo-workspace"),
+            7,
+            tree,
+            "run-1",
+            host,
+            passed,
+            log,
+            &[],
+            &names(known),
+            whole,
+            Path::new("."),
+        )
+    }
+
+    fn credit_of(st: &mason_store::Store, tree: &str) -> Credit {
+        let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        Credit {
+            names: st.credited_all("p", &h, tree, "github").unwrap(),
+            listing: st.test_green_run("p", &h, tree, "github").unwrap(),
+        }
+    }
+
+    const LOG: &str = "test a ... ok\ntest b ... ok\ntest c ... FAILED\n";
+
+    #[test]
+    fn a_check_run_records_its_passes_and_reds_and_a_total_only_for_a_whole_green_run() {
+        let (_d, st) = store();
+        assert!(check_record(&st, "t", "github", false, LOG, &[], true));
+        let cr = credit_of(&st, "t");
+        assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a", "b"]));
+        assert_eq!(cr.listing, None, "a red run gives no complete listing");
+        assert!(check_record(&st, "t2", "github", true, "test a ... ok\ntest b ... ok\n", &[], true));
+        assert_eq!(credit_of(&st, "t2").listing.map(|l| l.0), Some(2));
+        // A scoped run records its passes and no total.
+        assert!(check_record(&st, "t3", "node-1", true, "test a ... ok\n", &[], false));
+        let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
+        assert_eq!(st.test_green_run("p", &h, "t3", "node").unwrap(), None);
+    }
+
+    #[test]
+    fn a_check_run_here_or_with_a_known_red_name_records_nothing_for_it() {
+        let (_d, st) = store();
+        assert!(!check_record(&st, "t", "local", true, "test a ... ok\n", &[], true));
+        assert!(check_record(&st, "t", "github", true, "test a ... ok\ntest k ... ok\n", &["k"], true));
+        let got = credit_of(&st, "t").names;
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["a"]));
+    }
+
+    #[test]
+    fn a_step_on_the_checks_tree_has_all_names_credited_and_on_another_tree_none() {
+        let (_d, st) = store();
+        let log = "test a ... ok\ntest b ... ok\n";
+        check_record(&st, "t", "github", true, log, &[], true);
+        let planned = names(&["a", "b"]);
+        assert!(all_credited(&credit_of(&st, "t"), &planned).is_some());
+        // The base moved: a different tree has nothing credited.
+        let other = credit_of(&st, "t2");
+        assert!(other.names.is_empty());
+        assert_eq!(all_credited(&other, &planned), None);
+    }
+
+    #[test]
+    fn half_credited_names_are_exactly_what_the_skip_list_would_carry() {
+        let (_d, st) = store();
+        check_record(&st, "t", "github", true, "test a ... ok\n", &[], false);
+        let cr = credit_of(&st, "t");
+        assert_eq!(all_credited(&cr, &names(&["a", "b"])), None);
+        assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a"]));
+    }
+
+    #[test]
+    fn a_name_red_on_the_tree_in_any_run_is_never_credited() {
+        let (_d, st) = store();
+        check_record(&st, "t", "github", false, "test a ... ok\ntest b ... FAILED\n", &[], true);
+        check_record(&st, "t", "github", true, "test a ... ok\ntest b ... ok\n", &[], true);
+        let cr = credit_of(&st, "t");
+        assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a"]));
+        assert_eq!(all_credited(&cr, &names(&["a", "b"])), None);
     }
 
     #[test]

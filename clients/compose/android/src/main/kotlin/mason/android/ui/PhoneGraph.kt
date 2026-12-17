@@ -159,11 +159,44 @@ internal fun PhoneBadge(style: TaskBadgeStyle, diameter: androidx.compose.ui.uni
     }
 }
 
-/** The size and orientation controls, above the scrolling graph. */
+/** The label of a board group, worded as the desktop clients do: a pool says it has no dependencies; a cluster over several projects lists them. */
+internal fun phoneGroupTitle(g: mason.v1.GraphGroup): String =
+    if (g.kind == "pool") "No dependencies \u00B7 ${g.label}"
+    else if (g.projects.size > 1) "${g.label}\n${g.projects.joinToString(", ")}" else g.label
+
+/** The group labels a view draws (board layout only). */
+internal fun phoneGroupLabels(g: TaskGraphView): List<String> = g.groups.map(::phoneGroupTitle)
+
+/** The priority band labels a view draws (timeline layout only; the board has none). */
+internal fun phoneBandLabels(g: TaskGraphView): List<String> =
+    g.bands.map { "${it.priority.replaceFirstChar { c -> c.uppercase() }} ${it.count}" }
+
+/** The Auto / Timeline / Board choice as a compact menu; a choice is kept and sent as `Subscribe.graph_layout`. */
+@Composable
+private fun GraphLayoutMenu(model: MonitorModel) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        TextButton({ open = true }, Modifier.testTag("graph:layout").semantics { contentDescription = "Graph layout: Auto, Timeline or Board" }) {
+            Text(model.graphLayout.title)
+        }
+        androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            for (c in GraphLayoutChoice.values()) {
+                androidx.compose.material3.DropdownMenuItem(
+                    text = { Text(c.title) },
+                    onClick = { model.pickGraphLayout(c); open = false },
+                    modifier = Modifier.testTag("graph:layout:${c.wire}"),
+                )
+            }
+        }
+    }
+}
+
+/** The size, layout and orientation controls, above the scrolling graph. */
 @Composable
 private fun GraphControls(model: MonitorModel) {
     val ink = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        GraphLayoutMenu(model)
         IconButton(model::graphSmaller, Modifier.testTag("graph:smaller"), enabled = model.graphScale > TaskGraphGeometry.SCALES.first()) {
             Text("\u2212", style = MaterialTheme.typography.titleLarge)
         }
@@ -198,6 +231,25 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
             if (i > 0) {
                 val rule = geo.zoneRule(z.first_slot)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
+            }
+        }
+        g.bands.forEachIndexed { i, b ->
+            val r = geo.bandLabelRect(b)
+            Text(phoneBandLabels(g)[i], Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:band:${b.priority}"),
+                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (i > 0) {
+                val rule = geo.bandRule(b)
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
+            }
+        }
+        g.groups.forEachIndexed { i, grp ->
+            val r = geo.groupLabelRect(grp)
+            Text(phoneGroupTitle(grp), Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).testTag("graph:group:$i"),
+                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = if (geo.vertical) 3 else 6,
+                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (i > 0) {
+                val rule = geo.groupRule(grp)
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep).testTag("graph:group-rule:$i"))
             }
         }
         Canvas(Modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp)) {

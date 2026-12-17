@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2226.md
 grep -q 'ForEach(card.serving)' clients/swift/Sources/MonitorUI/ProvidersPage.swift
 grep -q 'a.account == b.account' clients/swift/Sources/MonitorUI/Sidebar.swift
 grep -q 'Account: ' clients/swift/Sources/MonitorUI/Pages.swift

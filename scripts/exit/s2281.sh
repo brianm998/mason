@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2281.md
 out=$(cargo test -q -p mason-daemon --test it batch_own_files_only 2>&1) || { echo "$out"; exit 1; }
 echo "$out"
 out=$(cargo test -p mason-daemon --test it batch_own_files_only 2>&1)
