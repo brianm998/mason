@@ -74,3 +74,26 @@ s2279 mason-daemon --test it flaky_probation::
 s2285 mason-daemon --test it landing_client_tier::
 s2312 mason-daemon --test it landing_split_recheck::
 s2328 mason-daemon --test it duration_verdict::
+s554 mason-core --lib health::
+s559 mason-daemon --lib taskcache::tests
+s594 mason-step-host --test host launch
+s644 mason-daemon --lib sched::tests
+s666 mason-daemon --test it a_scoped_run_check an_unscoped_run_check after_a_red_full_run
+s681 mason-scheduler --test properties converted_request a_person_s_exclusive an_exclusive_request_gives_up
+s746 mason-daemon --lib iso_times_and_ref_names a_skip_while_queued_or_running a_second_task_changing_only_crate_b
+s746 mason-daemon --test it a_pr_wait_shows_the_hosts_checks a_draining_update_stops_a_red_batch a_hot_die_holds_further_machine_work
+s746 mason-pipeline --bin mason no_tracked_file_but_the_definition_is_unmapped a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names
+s754 mason-daemon --test scheduling an_agent_whose_check_is_on_github
+s754 mason-pipeline --bin mason agents_and_github_lines
+s800 mason-core --lib ci_watch::
+s807 mason-pipeline - doctor_reports_missing_llvm_tools
+s81 mason-landing - deadline_tests proc::tests
+s830 mason-daemon --lib remote::tests::a_run_nobody_picks_up remote::tests::a_refused_push remote::tests::a_run_cancelled_at_the_limit remote::tests::two_misses remote::tests::a_red_run_is_a_result remote::tests::a_skip_while_a_run_waits remote::tests::a_narrowed_run_of_three_targets narrowed_shard_tests
+s871 mason-testing --lib narrow::tests::file_and_path_placeholders narrow::tests::a_split_unit_gives
+s871 mason-definition --test testing_tables a_pytest_suite_narrowed
+s930 mason-daemon --test it suites_schedule::
+s961 mason-daemon --lib sweep:: remote::
+s978 mason-daemon --test it a_guard_line_naming_a_file_one_task_added
+s989 mason-store --test store partial_baseline red_sightings
+s989 mason-daemon --lib redwatch::tests knownred::tests rerun::tests fixsync::tests
+s989 mason-daemon --test it red_develop

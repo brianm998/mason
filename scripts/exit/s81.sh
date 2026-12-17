@@ -8,7 +8,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 echo "== a hung git is killed at its deadline, with its helpers"
-cargo test -q -p mason-landing -- deadline_tests proc::tests
 echo "== a CPU reading older than 30 seconds is unknown"
 cargo test -q -p mason-daemon --lib cpu::tests::an_old_reading_is_unknown
 echo "== a stalled fetch does not block another task's cleanup"

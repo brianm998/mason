@@ -11,6 +11,5 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 # The fake-GitHub tests: retry, skip cancel, a narrowed run as shards; the narrowed shard command.
-cargo test -q -p mason-daemon --lib -- remote::tests::a_run_nobody_picks_up remote::tests::a_refused_push remote::tests::a_run_cancelled_at_the_limit remote::tests::two_misses remote::tests::a_red_run_is_a_result remote::tests::a_skip_while_a_run_waits remote::tests::a_narrowed_run_of_three_targets narrowed_shard_tests
 cargo test -q -p mason-daemon --test it fallback_lease
 echo "s830 ok"

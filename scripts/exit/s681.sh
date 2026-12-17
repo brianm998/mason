@@ -7,6 +7,5 @@
 # once compile drains. A person's exclusive request is unchanged.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-scheduler --test properties -- converted_request a_person_s_exclusive an_exclusive_request_gives_up
 cargo test -q -p mason-daemon --test origin_rank
 echo "s681: ok"

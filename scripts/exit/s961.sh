@@ -5,5 +5,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-step-host --test portable
-cargo test -q -p mason-daemon --lib -- sweep:: remote::
 echo "s961 passed"
