@@ -82,6 +82,9 @@ fn a_predicted_conflict_shows_on_both_batches() {
         p.note_pair(two.0, 9999, vec!["y.rs".into()]);
     });
 
+    // The checks run in a closure so the cleanup below always runs: a daemon that is still
+    // draining with a queue does not shut down.
+    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
     let world = w.d.world().unwrap();
     let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
     let card = view
@@ -130,8 +133,19 @@ fn a_predicted_conflict_shows_on_both_batches() {
         .expect("the client-only group");
     assert_eq!(client.lane, "clients");
     assert_eq!(client.lane_text, "client-only");
-    // Leave nothing open for the daemon's shutdown to wait on.
+    }));
+    // Leave nothing open for the daemon's shutdown to wait on: end the recorded batch, let the
+    // queue land.
     w.d.store
         .set_batch(batch, "abandoned", "", "", "", "", true, now())
         .unwrap();
+    w.d.landing().set_draining(false);
+    w.d.landing().wake();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    while !(w.landed(one) && w.landed(two) && w.landed(swift)) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if let Err(e) = checked {
+        std::panic::resume_unwind(e);
+    }
 }
