@@ -113,9 +113,9 @@ fn a_flaky_red_that_passed_its_rerun_skips_the_fix_rung() {
 // (c) A Windows-only check cannot be read on a non-Windows host.
 #[test]
 fn a_windows_check_has_no_reading_on_this_host() {
-    let names = vec!["windows-check".to_string()];
+    let names = ["windows-check".to_string()];
     assert_eq!(host_bound_elsewhere(names.iter()), !cfg!(windows));
-    let others = vec!["cargo-workspace".to_string()];
+    let others = ["cargo-workspace".to_string()];
     assert!(!host_bound_elsewhere(others.iter()));
 }
 
