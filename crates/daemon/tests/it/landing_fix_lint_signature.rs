@@ -12,7 +12,9 @@ const BATCH: &str = "echo '1..1'\necho 'ok 1 - batch'\n";
 fn lint_script(marker: &std::path::Path) -> String {
     format!(
         r#"
+echo '1..1'
 if [ -e repair ] || [ ! -e left ] || [ ! -e right ]; then
+    echo 'ok 1 - lint'
     exit 0
 fi
 if [ -e '{m}' ]; then
