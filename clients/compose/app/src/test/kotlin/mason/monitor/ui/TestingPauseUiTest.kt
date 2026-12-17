@@ -4,7 +4,7 @@ package mason.monitor.ui
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
@@ -36,8 +36,8 @@ class TestingPauseUiTest {
     @Test fun dialogShowsCountsAndChoicesChangeTheDialog() = runComposeUiTest {
         var d = TestingPauseDialog("mason", options = options)
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPauseDialogView(d) { d = it } } }
-        onNodeWithTag("testing-pause:title").assertTextContains("Pause testing for mason")
-        onNodeWithTag("testing-pause:count:waiting").assertTextContains("31 tasks, 1 important")
+        onNodeWithTag("testing-pause:title").assertTextEquals("Pause testing for mason while its queue lands?")
+        onNodeWithTag("testing-pause:count:waiting").assertTextEquals("31 tasks, 1 important")
         onNodeWithTag("testing-pause:full-test").assertIsDisplayed()
         onNodeWithTag("testing-pause:scope:all").performClick()
         onNodeWithTag("testing-pause:set:until_empty").performClick()
@@ -52,7 +52,7 @@ class TestingPauseUiTest {
         onNodeWithTag("testing-pause:mason").performClick()
         assertEquals("mason", m.testingPauseAsk?.project)
         onNodeWithTag("testing-pause:dialog").assertIsDisplayed()
-        onNodeWithTag("testing-pause:blocker").assertTextContains("Loading")
+        onNodeWithTag("testing-pause:blocker").assertTextEquals("Loading what the pause would cover…")
     }
 
     @Test fun bannerHasAnEndButtonOnlyForOwners() = runComposeUiTest {
