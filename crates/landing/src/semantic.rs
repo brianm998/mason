@@ -46,6 +46,8 @@ pub struct Site {
     pub added: bool,
     /// Unqualified, in a file that declares its own struct of this name: it builds that one.
     pub local: bool,
+    /// The lowercase module segment written right before the name (`run` in `suites::run::Ran {`).
+    pub qualifier: Option<String>,
 }
 
 /// What a diff changes, in the terms above.
@@ -515,6 +517,21 @@ pub fn scan_literals(
             i = j;
             continue;
         }
+        let mut qualifier = None;
+        if let Some(head) = before.strip_suffix("::") {
+            let seg = head
+                .rsplit(|c: char| !is_ident(c))
+                .next()
+                .unwrap_or_default();
+            // `End::Ran {` and `Self::Ran {` are enum variants or associated items, not structs.
+            if seg.starts_with(|c: char| c.is_ascii_uppercase()) {
+                i = j;
+                continue;
+            }
+            if !seg.is_empty() {
+                qualifier = Some(seg.to_string());
+            }
+        }
         let Some(close) = matching(&text, k) else {
             i = j;
             continue;
@@ -530,6 +547,7 @@ pub fn scan_literals(
             fields: body_fields(body),
             added,
             local: declared.contains(name) && !before.ends_with("::"),
+            qualifier,
         });
         i = j;
     }
@@ -789,7 +807,12 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
     for (name, change) in &sym.structs {
         let hits: Vec<String> = sites
             .iter()
-            .filter(|s| &s.name == name && !other_struct(s, change) && breaks(s, change))
+            .filter(|s| {
+                &s.name == name
+                    && !other_struct(s, change)
+                    && module_matches(s, change)
+                    && breaks(s, change)
+            })
             .map(|s| {
                 format!(
                     "`{}:{}` builds or destructures `{name}` exhaustively",
@@ -811,6 +834,21 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
 /// The site builds a struct of the same name declared in its own file, not the changed one.
 fn other_struct(site: &Site, change: &FieldChange) -> bool {
     site.local && !change.defined_in.is_empty() && !change.defined_in.contains(&site.path)
+}
+
+/// A qualified site names a module of the changed struct's file; when it names none, it is a
+/// same-named struct elsewhere or the check is unsure, and neither sends a task back.
+fn module_matches(site: &Site, change: &FieldChange) -> bool {
+    let Some(q) = &site.qualifier else {
+        return true;
+    };
+    let q = q.strip_prefix("mason_").unwrap_or(q);
+    change.defined_in.iter().any(|p| {
+        p.split('/').any(|c| {
+            let c = c.strip_suffix(".rs").unwrap_or(c);
+            c == q
+        })
+    })
 }
 
 /// Semantic overlaps of two waiting tasks, either way round.

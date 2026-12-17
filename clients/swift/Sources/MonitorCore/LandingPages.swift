@@ -8,6 +8,17 @@ import SwiftProtobuf
 /// and the debt page. The daemon's answers are decoded here, laid out here and tested here; the
 /// views only draw what these return.
 public enum LandingPages {
+    /// What the debt list says after "Pay now": the daemon queues the payment and answers at once.
+    public static func payNotice(_ json: String) -> String {
+        guard let d = json.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "Asked." }
+        let detail = o["detail"] as? String ?? ""
+        if o["queued"] as? Bool == true {
+            if o["running"] as? Bool == true { return "Queued: being paid now." }
+            return "Queued: \(o["ahead"] as? Int ?? 0) ahead."
+        }
+        return ((o["paid"] as? Bool == true ? "Paid. " : "Not paid. ") + detail).trimmingCharacters(in: .whitespaces)
+    }
+
     /// Decodes a daemon answer (proto3 JSON, unknown fields ignored); nil when it is not one.
     public static func decode<M: Message>(_ type: M.Type, _ json: String) -> M? {
         var o = JSONDecodingOptions()
@@ -279,15 +290,9 @@ extension MonitorModel {
             let waived = r.id.hasPrefix("debt-waive:")
             if r.ok {
                 if waived, let id = UInt64(r.id.dropFirst("debt-waive:".count)) { landingPages.drop(debt: id) }
-                landingPages.debtNotice = waived ? "Waived." : payNotice(r.json)
+                landingPages.debtNotice = waived ? "Waived." : LandingPages.payNotice(r.json)
                 loadDebts(landingPages.debtProject)
             } else { landingPages.debtNotice = r.error }
         }
-    }
-
-    private func payNotice(_ json: String) -> String {
-        guard let d = json.data(using: .utf8), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return "Asked." }
-        let detail = o["detail"] as? String ?? ""
-        return (o["paid"] as? Bool == true ? "Paid. " : "Not paid. ") + detail
     }
 }
