@@ -2643,6 +2643,40 @@ mod build_choice_tests {
         let rs = check_run_spec("mason", "t1r1-check0", &check(None), "ubuntu-latest");
         assert_eq!(rs.suite, "");
     }
+
+    #[test]
+    fn every_suite_of_masons_definition_gets_the_toolchain_its_command_needs() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.mason/mason.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let doc: toml_edit::DocumentMut = text.parse().unwrap();
+        let suites = doc["suite"].as_table().unwrap();
+        let mut seen = 0;
+        for (name, t) in suites.iter() {
+            if t.get("runs_on").is_none() {
+                continue;
+            }
+            let Some(cmd) = t.get("command").and_then(|c| c.as_str()) else {
+                continue;
+            };
+            let want = if cmd.contains("gradle") {
+                "java"
+            } else if cmd.contains("swift ")
+                || cmd.contains("xcodebuild")
+                || cmd.contains("make ios")
+            {
+                "swift"
+            } else {
+                "rust"
+            };
+            assert!(
+                crate::remote::toolchains(name).contains(&want),
+                "suite {name} runs `{want}` tools but gets {:?}",
+                crate::remote::toolchains(name)
+            );
+            seen += 1;
+        }
+        assert!(seen >= 2, "the definition's GitHub suites were not read");
+    }
 }
 
 #[cfg(test)]
