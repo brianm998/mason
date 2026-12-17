@@ -2,7 +2,9 @@
 
 //! Semantic overlaps (#2926) from fixture diffs: no git, no daemon.
 
-use mason_landing::semantic::{against_sites, between, scan_literals, Kind, Symbols};
+use mason_landing::semantic::{
+    against_sites, against_sites_warned, between, scan_literals, Kind, Symbols,
+};
 use std::collections::BTreeSet;
 
 /// A diff of one file with the whole of it as one hunk: `old` and `new` are full texts, lines
@@ -220,4 +222,40 @@ fn a_function_a_task_adds_is_not_a_parameter_change() {
         "fn x() {\n}\nfn y(a: u8) {\n}\n",
     ));
     assert!(a.fns.is_empty());
+}
+
+const CTX_OLD: &str = "pub struct Ctx {\n    pub a: u8,\n}\n";
+const CTX_NEW: &str = "pub struct Ctx {\n    pub a: u8,\n    pub b: u8,\n}\n";
+
+#[test]
+fn a_ctx_of_another_module_is_not_the_changed_one() {
+    let sym = Symbols::from_diff(&diff("crates/daemon/src/views.rs", CTX_OLD, CTX_NEW));
+    let own = "struct Ctx {\n    x: u8,\n}\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/jobs.rs", own, "Ctx")).is_empty());
+    let qualified = "fn f() {\n    ci_watch::Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/k.rs", qualified, "Ctx")).is_empty());
+    let imported = "use crate::ci_watch::Ctx;\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    assert!(against_sites(&sym, &sites("crates/daemon/src/k.rs", imported, "Ctx")).is_empty());
+    let ours = "fn f() {\n    views::Ctx { a: 1 };\n}\n";
+    assert_eq!(
+        against_sites(&sym, &sites("crates/daemon/src/k.rs", ours, "Ctx")).len(),
+        1
+    );
+}
+
+#[test]
+fn a_returned_reference_is_not_a_site() {
+    let text = "fn node(g: &Graph, id: u64) -> &Node {\n}\nfn m(g: &mut Graph) -> &mut Node {\n}\nfn l<'a>(g: &'a Graph) -> &'a Node {\n}\n";
+    assert!(sites("b.rs", text, "Node").is_empty());
+    let lit = "fn f() {\n    let n = &Node { id: 1 };\n}\n";
+    assert_eq!(sites("b.rs", lit, "Node").len(), 1);
+}
+
+#[test]
+fn a_glob_import_of_another_module_is_a_warning_not_a_finding() {
+    let sym = Symbols::from_diff(&diff("crates/daemon/src/views.rs", CTX_OLD, CTX_NEW));
+    let glob = "use crate::ci_watch::*;\nfn f() {\n    Ctx { x: 1 };\n}\n";
+    let (found, warned) = against_sites_warned(&sym, &sites("crates/daemon/src/k.rs", glob, "Ctx"));
+    assert!(found.is_empty());
+    assert_eq!(warned, ["crates/daemon/src/k.rs:3".to_string()]);
 }
