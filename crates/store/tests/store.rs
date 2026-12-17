@@ -1635,6 +1635,27 @@ fn forgetting_a_tasks_red_runs_keeps_greens_and_other_tasks() {
 }
 
 #[test]
+fn forgetting_red_runs_over_a_batch_key_keeps_greens_and_other_keys() {
+    use mason_store::batch_run_key as key;
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let k = key(&[(1, "a".into())]);
+    let other = key(&[(2, "b".into())]);
+    s.put_batch_run("p", "b1", &k, "full", false, "{}", 1)
+        .unwrap();
+    s.put_batch_run("p", "b1", &k, "rerun|x", false, "{}", 1)
+        .unwrap();
+    s.put_batch_run("p", "b1", &k, "green", true, "{}", 1)
+        .unwrap();
+    s.put_batch_run("p", "b1", &other, "full", false, "{}", 1)
+        .unwrap();
+    assert_eq!(s.forget_red_batch_runs_over("p", "b1", &k).unwrap(), 2);
+    assert_eq!(s.batch_run("p", "b1", &k, "full").unwrap(), None);
+    assert!(s.batch_run("p", "b1", &k, "green").unwrap().is_some());
+    assert!(s.batch_run("p", "b1", &other, "full").unwrap().is_some());
+}
+
+#[test]
 fn full_test_rows_survive_a_restart_and_come_back_newest_first() {
     let (_d, p) = db();
     let row = |commit: &str, trigger: &str| mason_store::FullTestRow {

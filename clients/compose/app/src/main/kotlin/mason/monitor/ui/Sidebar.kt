@@ -53,9 +53,14 @@ fun SidebarPane(model: MonitorModel, width: Dp) {
             if (i >= 0) state.animateScrollToItem(i)
         }
     }
-    Column(Modifier.width(width).fillMaxHeight().background(theme.surface.copy(alpha = 0.6f))) {
+    Column(Modifier.width(width).fillMaxHeight().background(theme.surface.copy(alpha = 0.6f)).testTag("sidebar-pane")) {
         Column {
-            NavRow("⌂  Home", "sidebar:home", model.page == Page.Home, bold = true) { model.goHome() }
+            // The toggle has its own spot at the trailing end of the header row.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { NavRow("⌂  Home", "sidebar:home", model.page == Page.Home, bold = true) { model.goHome() } }
+                SidebarToggle(model)
+                Spacer(Modifier.width(theme.spacing))
+            }
             SearchBox(model)
         }
         HorizontalDivider(color = theme.border)

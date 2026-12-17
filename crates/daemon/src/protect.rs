@@ -51,6 +51,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: which exit scripts a change runs",
     ),
     (
+        "scripts/run-regression-tests.sh",
+        "gates: the regression suite's command",
+    ),
+    (
         "scripts/cargo-only.sh",
         "gates: what the daemon and the exit-scripts suite run to tell a cargo-only change",
     ),
@@ -149,6 +153,34 @@ pub const PROTECTED: &[(&str, &str)] = &[
     (
         "crates/daemon/src/suites/**",
         "verdict logic: running suites (submodules)",
+    ),
+    (
+        "crates/daemon/src/affected.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/covmap.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/covtext.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/scope.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/exitcov.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/exitcov_job.rs",
+        "verdict logic: test selection (what proves a change)",
+    ),
+    (
+        "crates/daemon/src/definition_selection.rs",
+        "verdict logic: test selection (what proves a change)",
     ),
     (
         "crates/daemon/src/selftest.rs",
@@ -1154,6 +1186,50 @@ mod tests {
         }];
         assert!(inspect_changed_in(ProtectSet::Minimal, &files, diff, &[]).clean());
         assert!(!inspect_changed_in(ProtectSet::Full, &files, diff, &[]).clean());
+    }
+
+    const SELECTION_FILES: [&str; 7] = [
+        "crates/daemon/src/affected.rs",
+        "crates/daemon/src/covmap.rs",
+        "crates/daemon/src/covtext.rs",
+        "crates/daemon/src/scope.rs",
+        "crates/daemon/src/exitcov.rs",
+        "crates/daemon/src/exitcov_job.rs",
+        "crates/daemon/src/definition_selection.rs",
+    ];
+
+    #[test]
+    fn test_selection_files_are_protected_by_exact_path() {
+        for p in SELECTION_FILES {
+            let why = protected_because(p, &[]).unwrap_or_default();
+            assert!(why.contains("test selection"), "{p}: {why}");
+        }
+        for p in [
+            "crates/daemon/src/affected_x.rs",
+            "crates/daemon/src/scope/other.rs",
+        ] {
+            assert!(protected_because(p, &[]).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn every_test_selection_entry_names_an_existing_file() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+        for p in SELECTION_FILES {
+            assert!(
+                std::path::Path::new(root).join(p).is_file(),
+                "{p} is protected but does not exist"
+            );
+        }
+    }
+
+    #[test]
+    fn a_diff_touching_affected_rs_is_not_clean() {
+        let files = [Changed {
+            path: "crates/daemon/src/affected.rs".into(),
+            added: false,
+        }];
+        assert!(!inspect_changed(&files, "", &[]).clean());
     }
 
     #[test]

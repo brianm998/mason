@@ -322,6 +322,9 @@ pub fn pending(d: &Daemon, t: &Task) -> bool {
 pub fn pass(d: &Arc<Daemon>) {
     // Stuck batches, bursts and tasks told to wait are looked after first (s1176).
     crate::diagcause::pass(d);
+    // A hand-off nobody answered, and a base-fix task that failed (#2922).
+    crate::fallback::ttl_pass(d, now_ms());
+    crate::fallback::fix_task_pass(d, now_ms());
     let Ok(w) = d.world() else { return };
     let now = now_ms();
     // Tasks that failed waiting on a blocking proposal that has since landed (#1721).

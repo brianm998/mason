@@ -286,6 +286,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
     /** The Close window the owner pressed and has not yet confirmed. */
     var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
+    /** The Testing pause dialog (#2816); null when closed. Its options come from `TESTING_PAUSE_OPTIONS`. */
+    var testingPauseAsk by mutableStateOf<TestingPauseDialog?>(null)
+    /** The project whose End the testing pause awaits its confirm. */
+    var endTestingPauseAsk by mutableStateOf<String?>(null)
     /** The Release now dialog and the release-plan picker (#1701); null when closed. */
     var releaseDialog by mutableStateOf<ReleaseDialogState?>(null)
     var releasePlan by mutableStateOf<ReleasePlanState?>(null)
@@ -388,6 +392,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var graphScale by mutableStateOf(TaskGraphGeometry.snapScale(prefs.double(KEY_GRAPH_SCALE) ?: 1.0))
         private set
     var graphVertical by mutableStateOf(prefs.bool(KEY_GRAPH_VERTICAL) ?: false)
+        private set
+    /** The task graph's layout choice (#2757), kept in the preferences: `auto`, `timeline` or `board`. */
+    var graphLayout by mutableStateOf(GraphLayoutChoice.of(prefs.string(KEY_GRAPH_LAYOUT)))
         private set
     /** The Timeline page's span (24 h unless the kept value is one of the offered) and hidden states (#2622). */
     var timelineSpanMs by mutableStateOf(
@@ -691,6 +698,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The task graph's card size (S when none was kept; an old `graphScale` maps to the nearest size). */
     val graphSize: TaskCardSize get() = taskCardSize("graph", KEY_GRAPH_SCALE)
+    /** Keeps the choice and sends the subscription again, so the daemon lays the graph out anew. */
+    fun pickGraphLayout(choice: GraphLayoutChoice) {
+        if (choice == graphLayout) return
+        graphLayout = choice
+        prefs.setString(KEY_GRAPH_LAYOUT, choice.wire)
+        subscribe?.invoke()
+    }
     fun toggleGraphOrientation() {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
@@ -804,6 +818,21 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         overrides = overrides + (state to open)
         storedExpanded[sectionKey(state)] = open
         prefs.setBool(sectionKey(state), open)
+    }
+
+    // ---- home stage lists ----
+
+    private var homeFolds by mutableStateOf(mapOf<String, Boolean>())
+
+    private fun homeSectionKey(state: String) = "home.section.$state.expanded"
+
+    /** Whether Home's list for this stage shows its cards; kept apart from the sidebar's fold, expanded by default. */
+    fun isHomeSectionExpanded(state: String): Boolean =
+        homeFolds[state] ?: prefs.bool(homeSectionKey(state)) ?: true
+
+    fun setHomeSectionExpanded(state: String, open: Boolean) {
+        homeFolds = homeFolds + (state to open)
+        prefs.setBool(homeSectionKey(state), open)
     }
 
     // ---- paused banners ----
@@ -1984,6 +2013,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.cpu_history?.let { cpuHistory = it }
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
+        v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
         v.timeline?.let { if (timeline != it) timeline = it }
@@ -2084,6 +2114,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_MUTE = "muted"
         const val KEY_GRAPH_SCALE = "graphScale"
         const val KEY_GRAPH_VERTICAL = "graphVertical"
+        const val KEY_GRAPH_LAYOUT = "taskGraph.layout"
         const val KEY_TIMELINE_SPAN = "timeline.spanMs"
         const val KEY_TIMELINE_HIDDEN = "timeline.hidden"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"

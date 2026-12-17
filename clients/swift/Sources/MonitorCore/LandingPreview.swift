@@ -9,6 +9,10 @@ public struct LandingPreview {
         public let batchSummaries: [String]
         /// The running batches' ids, in the order of `batchSummaries` (a tap opens the batch page).
         public let batchIds: [UInt64]
+        /// The running batches' severity ("ok", "warn", "stuck"), in the same order: a stuck one is painted.
+        public let batchSeverities: [String]
+        /// The running batches themselves (their step strips).
+        public let batches: [Mason_V1_BatchLine]
         /// Per running batch with a GitHub piece: the one compact link and the rest for a menu.
         public let githubHeaders: [(first: GithubLink, rest: [GithubLink])]
         public let queuedCount: Int
@@ -26,6 +30,8 @@ public struct LandingPreview {
             let batches = card.batches.filter(\.running)
             githubHeaders = batches.compactMap(GithubLinks.header)
             batchIds = batches.map(\.id)
+            batchSeverities = batches.map(\.severity)
+            self.batches = batches
             let taskLists = batches.map { $0.members.isEmpty ? $0.tasks : $0.members.map(\.task) }
             batchSummaries = zip(batches, taskLists).map { batch, ids in
                 let phase = batch.phaseWords.isEmpty

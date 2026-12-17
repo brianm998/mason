@@ -20,6 +20,7 @@ fn finished(shards: &[u32], timed_out: bool, out: &str) -> Finished {
         phase: None,
         run_s: None,
         timeout_min: None,
+        platform: None,
         ran_on: String::new(),
         parts: shards
             .iter()
