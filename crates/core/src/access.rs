@@ -245,11 +245,6 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
         OwnerOnly,
     ),
     ("DELETE", "/projects/{name}/testing-pause", OwnerOnly),
-    (
-        "POST",
-        "/projects/{name}/testing-pause/suggestion",
-        OwnerOnly,
-    ),
     ("POST", "/projects/{name}/ssh-remote", OwnerOnly),
     (
         "POST",
@@ -360,7 +355,6 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/providers/{name}/resume", OwnerOnly),
     ("GET", "/projects/{name}/ssh-keys", Read),
     ("POST", "/projects/{name}/ssh-key", LocalOnly),
-    ("POST", "/projects/{name}/ssh-remote", OwnerOnly),
     ("POST", "/pause", OwnerOnly),
     ("POST", "/resume", OwnerOnly),
     ("GET", "/pauses", Read),
@@ -383,7 +377,6 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/demo", Read),
     ("POST", "/demo/next", OwnerOnly),
     ("GET", "/landing", Read),
-    ("POST", "/projects/{name}/landing/close-window", OwnerOnly),
     ("GET", "/self", Read),
     ("POST", "/hooks/github", Open),
     ("GET", "/update", Read),
