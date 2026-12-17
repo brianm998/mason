@@ -140,7 +140,18 @@ object ProviderServing {
 }
 
 /** A task waiting at an account's limit. [text] is the daemon's own sentence. */
-data class ProviderWaitRow(val task: Long, val title: String, val account: String, val text: String)
+data class ProviderWaitRow(
+    val task: Long, val title: String, val account: String, val text: String,
+    /** The account the daemon would start the task on now (`TaskRow.move_offered`); "" when it offers no move. */
+    val offered: String = "",
+    /** Why it offers none (`TaskRow.move_refusal`). */
+    val refusal: String = "",
+) {
+    /** The Move button is enabled only when the daemon names an account. */
+    val canMove: Boolean get() = offered.isNotEmpty()
+    /** The button's label: "Move to codex", else the plain words (the button is then disabled). */
+    val moveLabel: String get() = if (canMove) "Move to $offered" else "Move to another provider"
+}
 
 object ProviderCards {
     /** The cards in the owner's priority order; those with no priority last, in the daemon's order. */
@@ -169,7 +180,7 @@ object ProviderCards {
         if (!w.startsWith(start)) return@mapNotNull null
         val end = w.indexOf(" limit", start.length)
         if (end < 0) return@mapNotNull null
-        ProviderWaitRow(r.id, r.title, w.substring(start.length, end), w)
+        ProviderWaitRow(r.id, r.title, w.substring(start.length, end), w, r.move_offered, r.move_refusal)
     }
 
     /**

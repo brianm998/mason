@@ -196,6 +196,9 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The daemon's refusal of a click on "Move to another provider", by task: shown on that
+    /// task's row until the next sidebar poll replaces it.
+    public var moveRefusals: [UInt64: String] = [:]
     /// Projects with a standing approval of protected-file changes (#2497).
     public var standingApprovals: [StandingApproval] = []
     /// Always allow pressed, not yet confirmed.
@@ -1810,7 +1813,9 @@ public final class MonitorModel {
         case "prov-policy":
             if r.ok { refreshProviders() } else { providerNotice = r.error }
         default:
-            if !r.ok { providerNotice = r.error }
+            if r.id.hasPrefix("prov-move:"), let task = UInt64(r.id.dropFirst("prov-move:".count)) {
+                if r.ok { moveRefusals[task] = nil } else { moveRefusals[task] = r.error }
+            } else if !r.ok { providerNotice = r.error }
         }
     }
 
@@ -2104,6 +2109,7 @@ public final class MonitorModel {
             }
             noteMonitorBuild()
         case .sidebar(let x)?:
+            if !moveRefusals.isEmpty { moveRefusals = [:] }
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
                 heldSidebar = nil
