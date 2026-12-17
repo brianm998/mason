@@ -10400,6 +10400,12 @@ fn land_job(c: &Ctx) {
             };
             c.fail_cause(cause, format!("landing failed: {why}"))
         }
+        crate::landing::Verdict::BaseRed(why) => {
+            c.fail_cause(FailCause::BaseRed, format!("landing failed: {why}"))
+        }
+        crate::landing::Verdict::Tampered(why) => {
+            c.fail_cause(FailCause::Tampered, format!("landing failed: {why}"))
+        }
         crate::landing::Verdict::Held => {}
     }
 }
