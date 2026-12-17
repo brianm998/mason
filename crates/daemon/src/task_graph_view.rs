@@ -41,6 +41,29 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
         .filter(|t| t.state == State::Queued && !ctx.needs_you(t) && in_scope(t))
         .collect();
     let order = crate::blockers::QueueOrder::of(ctx.w);
+    // Diagnosis waits (#2744): a failed task retried when another lands. Read once per view.
+    let waits: HashMap<u64, (u64, String)> = ctx
+        .d
+        .store
+        .diagnosis_waits()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(task, blocker, then)| {
+            let then: serde_json::Value = then
+                .and_then(|x| serde_json::from_str(&x).ok())
+                .unwrap_or(serde_json::Value::Null);
+            (
+                task,
+                (
+                    blocker,
+                    format!(
+                        "waits for #{blocker} to land{}",
+                        crate::diagcause::then_words(&then)
+                    ),
+                ),
+            )
+        })
+        .collect();
     sort_queued(&mut queued, |t| order.key(t));
     let queue_pos: HashMap<TaskId, u64> = queued
         .iter()
@@ -89,10 +112,19 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             let waiting = is_waiting(t);
             // The file hold (s398) is read once, for both the words and the edge (#2253).
             let mut held_for = vec![];
+            let wait = if t.state == State::Failed {
+                waits.get(&t.id.0)
+            } else {
+                None
+            };
             let text = if !scoped {
                 String::new()
             } else if t.state == State::Failed {
-                one_line(t.failure.as_deref().unwrap_or("failed"))
+                let f = one_line(t.failure.as_deref().unwrap_or("failed"));
+                match wait {
+                    Some((_, w)) => format!("{f} ({w})"),
+                    None => f,
+                }
             } else if attention {
                 if t.state == State::NeedsAttention {
                     one_line(t.failure.as_deref().unwrap_or("needs your attention"))
@@ -139,6 +171,7 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
                 text,
                 step: t.step.clone(),
                 held_for,
+                waits_for: wait.map(|(b, _)| TaskId(*b)).into_iter().collect(),
             }
         })
         .collect();
@@ -152,7 +185,12 @@ pub fn task_graph(ctx: &Ctx, project: &str) -> TaskGraphView {
             let needs = t
                 .needed
                 .iter()
-                .chain(gt.held_for.iter().filter(|h| !t.needed.contains(*h)))
+                .chain(
+                    gt.held_for
+                        .iter()
+                        .chain(gt.waits_for.iter())
+                        .filter(|h| !t.needed.contains(*h)),
+                )
                 .map(|b| match ctx.w.tasks.get(b) {
                     None => GraphNeed {
                         id: b.0,

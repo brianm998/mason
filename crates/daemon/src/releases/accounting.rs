@@ -218,8 +218,39 @@ fn project_snap(
             .max_by_key(|r| r.id)
             .map(|r| r.tag.clone());
         let view_plan = super::version::plan_local(&facts, p, t, crate::daemon::now_ms());
-        let since_public = commits_since(p, public_tag.as_deref())?;
-        let since_build = commits_since(p, build_tag.as_deref())?;
+        let public_rec = records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.visibility,
+                    ReleaseVisibility::Public | ReleaseVisibility::Superseded
+                )
+            })
+            .max_by_key(|r| r.id);
+        let build_rec = records
+            .iter()
+            .filter(|r| {
+                !matches!(
+                    r.visibility,
+                    ReleaseVisibility::Discarded | ReleaseVisibility::Failed
+                )
+            })
+            .max_by_key(|r| r.id);
+        // A draft's tag does not exist until it is published: count from the commit the
+        // build was made from instead of from the start of history.
+        let public_start = match public_tag.as_deref() {
+            Some(t) if git::rev_parse(&p.path, t).is_ok() => Some(t.to_string()),
+            _ => public_rec.map(|r| r.base_sha.clone()),
+        };
+        let build_start = build_rec.map(|r| {
+            if git::rev_parse(&p.path, &r.tag).is_ok() {
+                r.tag.clone()
+            } else {
+                r.base_sha.clone()
+            }
+        });
+        let since_public = commits_since_strict(p, public_start.as_deref())?;
+        let since_build = commits_since_strict(p, build_start.as_deref())?;
         let account = acct::account(t, &since_public, &since_build, &preds, &waiters);
         out.trains.insert(
             t.name.clone(),
@@ -324,8 +355,15 @@ pub(super) fn local_tags(p: &ProjectCfg) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn commits_since(p: &ProjectCfg, tag: Option<&str>) -> Result<Vec<Commit>, String> {
-    commits_range(p, tag, &p.base_ref())
+/// Like `commits_range` up to the base ref, but a start that was given and does not resolve is
+/// an error, never "all of history".
+fn commits_since_strict(p: &ProjectCfg, start: Option<&str>) -> Result<Vec<Commit>, String> {
+    if let Some(s) = start {
+        if git::rev_parse(&p.path, s).is_err() {
+            return Err(format!("the start `{s}` is not in the repository"));
+        }
+    }
+    commits_range(p, start, &p.base_ref())
 }
 
 /// What `commits_range` and `release_membership` remember between passes, so a pass whose git
