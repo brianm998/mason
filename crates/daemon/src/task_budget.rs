@@ -84,6 +84,25 @@ pub fn limits(cfg: &TaskBudgetCfg, raises: u32) -> TaskBudgetCfg {
     }
 }
 
+/// The raise count after one more raise: at least `raises + 1`, and more until every limit in
+/// force is at least twice what `used` is, so a task far over its limit is not stopped again at
+/// once.
+pub fn raises_after(cfg: &TaskBudgetCfg, raises: u32, used: &Used) -> u32 {
+    let mut n = raises.saturating_add(1);
+    while n < 30 {
+        let l = limits(cfg, n);
+        let ok = |u: u64, lim: u64| lim == 0 || lim >= u.saturating_mul(2);
+        if ok(used.sessions, l.max_sessions)
+            && ok(used.fresh, l.max_fresh_tokens)
+            && ok(used.total, l.max_total_tokens)
+        {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
 /// The first limit `used` has reached: its name, the figure and the limit.
 pub fn reached(used: &Used, lim: &TaskBudgetCfg) -> Option<Hit> {
     [
@@ -307,7 +326,8 @@ pub fn pending(d: &Daemon, task: TaskId, key: &str) -> bool {
 /// The owner picked "raise": double the limits. Returns the category to resume in.
 pub fn raised(d: &Daemon, task: TaskId) -> Option<String> {
     let mut r = record(d, task);
-    r.raises += 1;
+    let rows = d.store.usage_runs_of_task(task.0).unwrap_or_default();
+    r.raises = raises_after(&d.cfg.task_budget, r.raises, &Used::of(&rows));
     let held = r.held.take();
     put(d, task, &r);
     held
@@ -433,6 +453,46 @@ mod tests {
         };
         assert_eq!(reached(&big, &cfg).map(|h| h.0), Some("fresh tokens"));
         assert_eq!(reached(&big, &limits(&cfg, 1)), None);
+    }
+
+    #[test]
+    fn one_raise_lifts_the_limit_past_twice_the_usage() {
+        let cfg = TaskBudgetCfg {
+            max_sessions: 0,
+            max_fresh_tokens: 5_000_000,
+            max_total_tokens: 0,
+        };
+        let used = Used {
+            sessions: 1,
+            fresh: 46_421_178,
+            total: 46_421_178,
+        };
+        let n = raises_after(&cfg, 0, &used);
+        let lim = limits(&cfg, n);
+        assert!(lim.max_fresh_tokens >= 2 * used.fresh);
+        assert_eq!(reached(&used, &lim), None);
+        // Under the limit: exactly one doubling.
+        assert_eq!(raises_after(&cfg, 0, &Used::default()), 1);
+    }
+
+    #[test]
+    fn a_raise_below_usage_is_never_left_in_force() {
+        let cfg = TaskBudgetCfg {
+            max_sessions: 3,
+            max_fresh_tokens: 100,
+            max_total_tokens: 1000,
+        };
+        for raises in 0..4 {
+            let used = Used {
+                sessions: 50,
+                fresh: 700,
+                total: 90_000,
+            };
+            let l = limits(&cfg, raises_after(&cfg, raises, &used));
+            assert!(l.max_sessions >= 100 && l.max_fresh_tokens >= 1400);
+            assert!(l.max_total_tokens >= 180_000);
+            assert_eq!(reached(&used, &l), None);
+        }
     }
 
     #[test]
