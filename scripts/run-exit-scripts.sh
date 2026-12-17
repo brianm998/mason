@@ -27,6 +27,9 @@
 #   MASON_EXIT_SELECTED           space-separated script paths (even empty, when set): plan over
 #                                 these only, not the whole directory (#1277). The changed-scripts
 #                                 runner uses it, so a shard's load is balanced on what it runs.
+#   MASON_CARGO_RUN_LOG=FILE      libtest lines of a cargo-workspace run on this very tree (decision
+#                                 2751): a covered marked script prints `PASS sNN (from cargo-workspace)`
+#                                 and does not run; the cargo shim answers covered `cargo test` calls.
 #   MASON_EXIT_REPEAT=N           read by the repetition scripts (s80, s99, s169, s170, s482,
 #                                 s497): how many times each runs its cargo test.
 set -uo pipefail
@@ -102,6 +105,18 @@ trap 'rm -f "$cpu" "$cpu.cfg"; rm -rf "$shimdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$(dirname "$0")/cargo-only.sh" shim "$shimdir"; then
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
+fi
+# MASON_CARGO_RUN_LOG (decision 2751): the libtest lines of a cargo-workspace run on this tree; see
+# scripts/run-changed-exit-scripts.sh. Read here, not passed on to the scripts.
+run_log=${MASON_CARGO_RUN_LOG:-}
+unset MASON_CARGO_RUN_LOG MASON_CARGO_SHIM_LOG MASON_CARGO_SHIM_COUNT
+shim_count=
+answered=0
+if [ -n "$run_log" ] && [ -s "$run_log" ]; then
+  shim_count=$(mktemp)
+  export MASON_CARGO_SHIM_LOG=$run_log MASON_CARGO_SHIM_COUNT=$shim_count
+else
+  run_log=
 fi
 
 # Ends whatever is left of a script's process group: TERM, a short grace period, then KILL.
@@ -182,6 +197,11 @@ while IFS= read -r -u 3 s; do
   [ -n "$s" ] || continue
   name=$(basename "$s" .sh)
   echo "== $s"
+  if [ -n "$run_log" ] && MASON_CARGO_RUN_LOG=$run_log bash "$(dirname "$0")/cargo-only.sh" covers "$s"; then
+    echo "PASS $name (from cargo-workspace)"
+    answered=$((answered + 1))
+    continue
+  fi
   start=$SECONDS
   log=$(mktemp)
   run_limited "$s" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
@@ -197,6 +217,16 @@ while IFS= read -r -u 3 s; do
   [ "$rc" -eq 0 ] || causes="$causes  cause $name: $(cause_of "$log")"$'\n'
   rm -f "$log"
 done 3< <(plan)
+if [ "$answered" -gt 0 ]; then
+  echo "exit-scripts: $answered script(s) answered from the cargo-workspace run"
+fi
+if [ -n "$shim_count" ]; then
+  shim_n=$(wc -l < "$shim_count" | tr -d ' ')
+  rm -f "$shim_count"
+  if [ "${shim_n:-0}" -gt 0 ]; then
+    echo "exit-scripts: $shim_n cargo line(s) answered from the cargo-workspace run by the shim"
+  fi
+fi
 [ "$fail" -eq 0 ] || printf '%s' "$causes" >&2
 [ "$fail" -eq 0 ] || echo "FAILED scripts:$failed" >&2
 exit $fail
