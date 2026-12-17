@@ -4,7 +4,6 @@
 //! changes alone: a fix-forward repair, a conflict resolution and the `submit_change` scan. The
 //! reviewer's reply is scripted ([`trustreview::script`]); state is polled, never timed.
 
-use crate::landing_fix_budget::{agent, batch, fixture_with, outcomes};
 use crate::support;
 use mason_core::*;
 use mason_daemon::trustreview;
@@ -70,16 +69,114 @@ fn scripted(dir: &std::path::Path, only: &'static str, verdict: &'static str) ->
 
 // ---- (a) fix-forward --------------------------------------------------------------------
 
+/// Red while `bad` is in the exit script (or `left` and `right` are both there) until a repair.
+const FIRST: &str = r#"
+echo '1..1'
+if [ ! -e repair ] && [ -e left ] && [ -e right ]; then
+    echo 'not ok 1 - first'
+    exit 1
+fi
+if grep -q bad scripts/exit/old.sh; then
+    echo 'not ok 1 - first'
+    exit 1
+fi
+echo 'ok 1 - first'
+"#;
+
+fn fixture_with(turns: Vec<Value>, project_extra: &str) -> W {
+    let scratch = Scratch::new("true", json!({"turns": turns}));
+    scratch.write_project("scratch", "true", project_extra);
+    let definition = r#"
+schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 5
+
+[suite.first]
+command = "sh first.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"first\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\n";
+    scratch.push_files(
+        &[
+            (".mason/mason.toml", definition),
+            (".mason/landing.toml", landing),
+            ("first.sh", FIRST),
+            ("scripts/exit/old.sh", "ok\n"),
+        ],
+        "fix-forward fixture",
+    );
+    retry_git(&scratch.repo, &["fetch", "-q", "origin"]);
+    let d = scratch.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = true;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    W { s: scratch, d }
+}
+
+/// A repair session that edits and commits.
+fn agent(edit: &str) -> Value {
+    json!([{"sh": format!(
+        "{edit} && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"
+    )}])
+}
+
+fn outcomes(w: &W) -> Vec<Value> {
+    std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn batch(w: &W) -> mason_store::BatchRow {
+    w.d.store
+        .batches(Some("scratch"), 20)
+        .unwrap()
+        .into_iter()
+        .rfind(|b| b.finished_at.is_some())
+        .or_else(|| w.d.store.batches(Some("scratch"), 20).unwrap().pop())
+        .unwrap()
+}
+
+/// Waits for a finished batch that holds every one of `tasks`.
+fn finished(w: &W, tasks: &[TaskId]) {
+    wait_for("the batch with both tasks to finish", 240, || {
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .iter()
+            .any(|b| {
+                b.finished_at.is_some()
+                    && tasks
+                        .iter()
+                        .all(|t| b.tasks.split(',').any(|x| x.trim() == t.0.to_string()))
+            })
+    });
+}
+
 fn broken_script_batch(w: &W) -> (TaskId, TaskId) {
     let a = w.task("breaks a script", &[("scripts/exit/old.sh", "bad\n")]);
     let b = w.task("other", &[("other", "1")]);
-    crate::landing_fix_budget::finished(w, &[a, b]);
+    finished(w, &[a, b]);
     (a, b)
 }
 
 #[test]
 fn an_approved_repair_of_a_protected_file_goes_on_to_verification() {
-    let w = fixture_with(vec![agent("echo ok > scripts/exit/old.sh")], "", SELF);
+    let w = fixture_with(vec![agent("echo ok > scripts/exit/old.sh")], SELF);
     let s = scripted(&w.d.cfg.config_dir, "fix-forward", "approve");
     let (a, b) = {
         let a = w.task("breaks a script", &[("scripts/exit/old.sh", "bad\n")]);
@@ -97,7 +194,7 @@ fn an_approved_repair_of_a_protected_file_goes_on_to_verification() {
 
 #[test]
 fn an_objection_sets_the_repair_aside_and_notes_why() {
-    let w = fixture_with(vec![agent("echo ok > scripts/exit/old.sh")], "", SELF);
+    let w = fixture_with(vec![agent("echo ok > scripts/exit/old.sh")], SELF);
     let _s = scripted(&w.d.cfg.config_dir, "fix-forward", "object");
     broken_script_batch(&w);
     let all = outcomes(&w);

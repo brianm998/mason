@@ -38,13 +38,8 @@ echo 'ok 1 - second'
 "#;
 
 pub(super) fn fixture(turns: Vec<Value>, on_red: &str) -> W {
-    fixture_with(turns, on_red, "")
-}
-
-/// [`fixture`] with more of the project file (a `[self]` section, say).
-pub(super) fn fixture_with(turns: Vec<Value>, on_red: &str, project_extra: &str) -> W {
     let scratch = Scratch::new("true", json!({"turns": turns}));
-    scratch.write_project("scratch", "true", project_extra);
+    scratch.write_project("scratch", "true", "");
     let definition = r#"
 schema = 1
 start = "develop"
@@ -99,7 +94,7 @@ level = "unit"
 }
 
 /// A session that edits and commits.
-pub(super) fn agent(edit: &str) -> Value {
+fn agent(edit: &str) -> Value {
     json!([{"sh": format!(
         "{edit} && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"
     )}])

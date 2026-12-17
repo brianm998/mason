@@ -32,7 +32,7 @@ pub(crate) fn instructions(repairable: &[String]) -> String {
     }
     format!(
         "{INSTRUCTIONS} These protected files were added by a task of this batch and nothing \
-         landed depends on them yet, so repairing them is the likeliest fix: {}.",
+         landed depends on them yet, so you may repair them: {}.",
         repairable.join(", ")
     )
 }
@@ -413,11 +413,18 @@ mod instructions_tests {
     fn repairable_files_are_named_as_the_exception() {
         let text = instructions(&["scripts/exit/s1.sh".into(), "scripts/exit/s2.sh".into()]);
         assert!(text.contains(
-            "or edit protected files, except these, which a task of this batch added and nothing \
-             landed depends on yet, so you may repair them: scripts/exit/s1.sh, scripts/exit/s2.sh."
+            "added by a task of this batch and nothing landed depends on them yet, so you may \
+             repair them: scripts/exit/s1.sh, scripts/exit/s2.sh."
         ));
-        assert!(!text.contains("or edit protected files. "));
         assert!(text.contains("Do not delete, skip, or weaken tests"));
+    }
+
+    #[test]
+    fn the_instructions_allow_protected_edits_and_say_a_reviewer_judges_them() {
+        let text = instructions(&[]);
+        assert!(text.contains("You may edit protected files"));
+        assert!(text.contains("a strong reviewing model judges every such change"));
+        assert!(!text.contains("or edit protected files."));
     }
 }
 
