@@ -1168,6 +1168,11 @@ mod tests {
     fn ci_local_reads_job_suites_and_rejects_malformed_tables() {
         let c = parse("[ci.local]\n\"unit (linux)\" = [\"alpha\", \"beta\"]\n").unwrap();
         assert_eq!(c.ci_local["unit (linux)"], ["alpha", "beta"]);
+        let c = parse("[ci.local]\nlint = [\"fmt\", \"clippy\"]\n\"test (linux)\" = [\"unit\"]\n")
+            .unwrap();
+        assert_eq!(c.ci_local["lint"], ["fmt", "clippy"]);
+        assert_eq!(c.ci_local["test (linux)"], ["unit"]);
+        assert_eq!(c.ci_local.len(), 2);
         for (text, want) in [
             (
                 "[ci.local]\njob = []\n",
@@ -1184,6 +1189,14 @@ mod tests {
             ("[ci]\nlocal = 1\n", "ci.local: write job"),
             ("[ci.remote]\n", "ci: only `local` is known"),
             ("ci = 1\n", "ci: write the table [ci.local]"),
+            ("ci = 3", "ci: write the table [ci.local]"),
+            ("[ci]\nother = 1\n", "only `local` is known"),
+            ("[ci]\nremote = {}", "only `local` is known"),
+            ("[ci]\nlocal = 3\n", "write job = [\"suite\"] pairs"),
+            ("[ci.local]\nlint = \"fmt\"\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = []\n", "ci.local.lint:"),
+            ("[ci.local]\nlint = [1]\n", "ci.local.lint:"),
+            ("[ci.local]\nlinux = []\n", "non-empty list of suite names"),
         ] {
             let e = parse(text).unwrap_err();
             assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
@@ -1309,26 +1322,6 @@ mod tests {
         assert!(!parse("[[tier]]\nname = \"batch\"\nsuites = [\"a\"]\n")
             .unwrap()
             .narrows());
-    }
-
-    #[test]
-    fn ci_local_reads_job_suite_lists_and_rejects_malformed_ones() {
-        let c = parse("[ci.local]\nlinux = [\"alpha\", \"beta\"]\n").unwrap();
-        assert_eq!(c.ci_local["linux"], ["alpha", "beta"]);
-        for (text, want) in [
-            ("ci = 1\n", "write the table [ci.local]"),
-            ("[ci]\nother = 1\n", "only `local` is known"),
-            ("[ci]\nlocal = 1\n", "write job = [\"suite\"] pairs"),
-            ("[ci.local]\nlinux = []\n", "non-empty list of suite names"),
-            ("[ci.local]\nlinux = [1]\n", "non-empty list of suite names"),
-            (
-                "[ci.local]\nlinux = \"alpha\"\n",
-                "non-empty list of suite names",
-            ),
-        ] {
-            let e = parse(text).unwrap_err();
-            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
-        }
     }
 
     #[test]
@@ -1515,30 +1508,6 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
     }
 
     #[test]
-    fn ci_local_maps_each_job_to_its_suites() {
-        let c = parse("[ci.local]\nlint = [\"fmt\", \"clippy\"]\n\"test (linux)\" = [\"unit\"]\n")
-            .unwrap();
-        assert_eq!(c.ci_local["lint"], ["fmt", "clippy"]);
-        assert_eq!(c.ci_local["test (linux)"], ["unit"]);
-        assert_eq!(c.ci_local.len(), 2);
-    }
-
-    #[test]
-    fn ci_local_mistakes_are_named() {
-        for (text, want) in [
-            ("ci = 3", "ci: write the table [ci.local]"),
-            ("[ci.remote]\nlint = [\"fmt\"]\n", "only `local` is known"),
-            ("[ci]\nlocal = 3\n", "write job = [\"suite\"] pairs"),
-            ("[ci.local]\nlint = \"fmt\"\n", "ci.local.lint:"),
-            ("[ci.local]\nlint = []\n", "ci.local.lint:"),
-            ("[ci.local]\nlint = [1]\n", "ci.local.lint:"),
-        ] {
-            let e = parse(text).unwrap_err();
-            assert!(e.iter().any(|x| x.contains(want)), "{text:?}: {e:?}");
-        }
-    }
-
-    #[test]
     fn every_mistake_is_named() {
         for (text, want) in [
             ("mode = \"yolo\"", "unknown `yolo`"),
@@ -1564,36 +1533,6 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
                 "defined twice",
             ),
             ("not toml [", "not valid TOML"),
-        ] {
-            let e = parse(text).unwrap_err();
-            assert!(
-                e.iter().any(|m| m.contains(want)),
-                "{text:?} wanted `{want}` in {e:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn ci_local_maps_jobs_to_suites_and_names_every_malformed_entry() {
-        let c = parse("[ci.local]\n\"static checks\" = [\"lint\", \"unit\"]\n").unwrap();
-        assert_eq!(c.ci_local["static checks"], ["lint", "unit"]);
-        assert_eq!(c.ci_local.len(), 1);
-        for (text, want) in [
-            ("ci = 3", "write the table [ci.local]"),
-            ("[ci]\nremote = {}", "only `local` is known"),
-            ("[ci]\nlocal = 3", "write job = [\"suite\"] pairs"),
-            (
-                "[ci.local]\nunit = \"unit\"",
-                "ci.local.unit: must be a non-empty list",
-            ),
-            (
-                "[ci.local]\nunit = []",
-                "ci.local.unit: must be a non-empty list",
-            ),
-            (
-                "[ci.local]\nunit = [1]",
-                "ci.local.unit: must be a non-empty list",
-            ),
         ] {
             let e = parse(text).unwrap_err();
             assert!(
