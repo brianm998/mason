@@ -434,6 +434,12 @@ pub struct Site {
     /// Told what a run in progress is doing ("on GitHub: running, 4 min"), whenever that text
     /// changes. For display only.
     pub on_phase: Option<PhaseFn>,
+    /// Told when a run waits to be granted runner units again (`Some(text)`, the broker's own
+    /// wait text) and when that wait ends (`None`), so the task records a capacity wait.
+    pub on_wait: Option<WaitFn>,
+    /// How long a run waits to be granted the units it needs again before it moves to a node or
+    /// ends as no result. `None`: the suite's own time limit.
+    pub grant_wait: Option<Duration>,
     /// Told each time a look at a run still going got an answer. For display only.
     pub on_poll: Option<PollFn>,
     /// This coordinator's tag, part of the name of every run ref it pushes (`mason/run/<project>/
@@ -458,7 +464,7 @@ pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
-const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
+pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
@@ -504,6 +510,9 @@ pub fn recent_pickup_s() -> Option<u64> {
 
 /// A sink for the text of a run's current phase.
 pub type PhaseFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// [`Site::on_wait`].
+pub type WaitFn = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// A sink for an answered poll: the run's id, its suite, its jobs as last read, and the
 /// milliseconds to the next look.
@@ -552,6 +561,8 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         poll_s: 10,
         env_retry: d.cfg.env_retry,
         on_phase: None,
+        on_wait: None,
+        grant_wait: None,
         on_poll: None,
         owner_tag: coordinator_tag(&d.cfg.data_dir),
     })
@@ -3670,6 +3681,7 @@ pub fn execute_sharded(
                 &resized
             }
             Waited::Stopped(w) => return Ok(Outcome::Stopped(w)),
+            Waited::Over(w) => return Err(Fail::Environmental(w)),
             Waited::NotNeeded => return Err(Fail::Environmental(why)),
         },
         None => spec,
@@ -4203,12 +4215,21 @@ impl Grant {
         units: std::collections::BTreeMap<String, u32>,
         stop: &dyn Fn() -> Option<StopWhy>,
     ) -> bool {
+        self.ask_again_noting(units, stop, &mut |_| {})
+    }
+    /// [`Grant::ask_again`], telling `on_wait` the broker's wait text while it waits.
+    pub fn ask_again_noting(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> Option<StopWhy>,
+        on_wait: &mut dyn FnMut(&str),
+    ) -> bool {
         let rest = self.units();
         self.give(&rest);
         let Some(giver) = self.lock().giver.clone() else {
             return true;
         };
-        match giver.ask_again(units.clone(), &|| stop().is_none(), &mut |_| {}) {
+        match giver.ask_again(units.clone(), &|| stop().is_none(), on_wait) {
             Ok(lease) => {
                 let mut g = self.lock();
                 g.given_up = false;
@@ -6483,6 +6504,7 @@ fn run_or_fallback_inner(
                 spec = *s;
             }
             Waited::Stopped(why) => return Ok(Some(Outcome::Stopped(why))),
+            Waited::Over(w) => return over_grant_wait(&w, &said, grant),
             Waited::NotNeeded => {}
         }
     }
@@ -6539,7 +6561,7 @@ fn barred_here(site: &Site) -> Option<String> {
 }
 
 /// What waiting for a bigger grant came to.
-enum Waited {
+pub enum Waited {
     /// Granted `want` runner units: the run split for them, and what to tell about it.
     Ready(Box<RunSpec>, String),
     /// Told to stop while it waited.
@@ -6547,6 +6569,9 @@ enum Waited {
     /// Nothing to wait for: the run may fall back to this machine (it can run it there), or the
     /// site has no way to split it again.
     NotNeeded,
+    /// The wait went past its bound: the run is to move to a node (`MOVED_TO_NODE`) or end as no
+    /// result (`NO_RESULT_INFRA`), as this reason says.
+    Over(String),
 }
 
 /// The text every grant-wait note carries; the health judge finds a step in that wait by it.
@@ -6557,7 +6582,7 @@ pub const GRANT_WAIT_MARK: &str = "waits on GitHub for at least";
 /// into a queue that never starts it. The units it holds go back first and nothing is held while
 /// it waits: the broker's queue grants `want` when they are free, at the lease's own rank and
 /// from when it first waited (#820). Then the run is split again for what it was given.
-fn wait_for_grant(
+pub fn wait_for_grant(
     site: &Site,
     spec: &RunSpec,
     want: u32,
@@ -6586,10 +6611,73 @@ fn wait_for_grant(
     if let Some(f) = &site.on_phase {
         f(&note);
     }
-    if !grant.ask_again(units_for(&spec.runs_on, want), stop) {
+    // The wait is bounded: past it the run moves to a node that can run it, or ends as no result
+    // (infrastructure), which spends no attempt and waits at its place again (#1222).
+    let bound = site.grant_wait.unwrap_or(spec.limit);
+    let began = site.clock.now_ms();
+    let over = std::cell::Cell::new(false);
+    let bounded = || {
+        if let Some(w) = stop() {
+            return Some(w);
+        }
+        if site.clock.now_ms().saturating_sub(began) >= bound.as_millis() as u64 {
+            over.set(true);
+            return Some(StopWhy::Gone);
+        }
+        None
+    };
+    let mut noted = false;
+    let granted = grant.ask_again_noting(units_for(&spec.runs_on, want), &bounded, &mut |text| {
+        noted = true;
+        if let Some(f) = &site.on_wait {
+            f(Some(text));
+        }
+    });
+    if noted {
+        if let Some(f) = &site.on_wait {
+            f(None);
+        }
+    }
+    if !granted {
+        if over.get() && stop().is_none() {
+            let waited = site.clock.now_ms().saturating_sub(began) / 1000;
+            let can_move = site
+                .node_move
+                .as_ref()
+                .is_some_and(|m| (m.room)().is_none());
+            let why = if can_move {
+                format!(
+                    "{MOVED_TO_NODE}waited {waited} s for {want} runner units on GitHub (the bound is {} s) and a node has room for it",
+                    bound.as_secs()
+                )
+            } else {
+                format!(
+                    "{NO_RESULT_INFRA}waited {waited} s for {want} runner units on GitHub (the bound is {} s) and no node has room for it",
+                    bound.as_secs()
+                )
+            };
+            return Waited::Over(why);
+        }
         return Waited::Stopped(stop().unwrap_or(StopWhy::Gone));
     }
     Waited::Ready(Box::new(resplit(spec.clone(), want)), note)
+}
+
+/// A grant wait that went past its bound: a run moved to a node comes back to the caller to
+/// place (`Ok(None)`); any other ends as no result (infrastructure). Its units go back.
+fn over_grant_wait(
+    why: &str,
+    said: &dyn Fn(&str),
+    grant: &Grant,
+) -> Result<Option<Outcome>, String> {
+    tracing::warn!("{why}");
+    said(why);
+    grant.give_back();
+    if why.starts_with(MOVED_TO_NODE) {
+        Ok(None)
+    } else {
+        Err(env_err(why))
+    }
 }
 
 /// Why a run ended without a result about the code (#873), or `None` when it gave one (green,
@@ -6716,6 +6804,7 @@ pub(crate) fn run_retrying_check(
                 notes.push(note);
             }
             Waited::Stopped(w) => return Ok((Some(Outcome::Stopped(w)), notes)),
+            Waited::Over(w) => return over_grant_wait(&w, said, grant).map(|o| (o, notes)),
             Waited::NotNeeded => return no_github_run(site, spec, why, said, grant, notes),
         }
     }
@@ -6789,6 +6878,7 @@ pub(crate) fn run_retrying_check(
                         continue;
                     }
                     Waited::Stopped(w) => return Ok((Some(Outcome::Stopped(w)), notes)),
+                    Waited::Over(w) => return over_grant_wait(&w, said, grant).map(|o| (o, notes)),
                     Waited::NotNeeded => {}
                 }
             }
@@ -7663,6 +7753,8 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_wait: None,
+            grant_wait: None,
             on_poll: None,
             owner_tag: String::new(),
         }
@@ -11656,6 +11748,8 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_wait: None,
+            grant_wait: None,
             on_poll: None,
             owner_tag: String::new(),
         };
