@@ -12,7 +12,7 @@ use mason_daemon::testing_pause;
 use support::lw::*;
 use support::*;
 
-const LANDING: &str = "mode = \"direct\"\nwindow = \"600s\"\nmax_size = 2\n";
+const LANDING: &str = "mode = \"direct\"\nwindow = \"15s\"\nmax_size = 2\n";
 
 const DEF: &str = r#"schema = 1
 start = "develop"
@@ -45,6 +45,9 @@ min_tests = 1
 level = "unit"
 "#;
 
+/// A batch of one, formed at once.
+const SOLO: &str = "mode = \"direct\"\nwindow = \"0s\"\n";
+
 const CHECKS: &str = "#!/bin/sh\necho 1..1\necho 'ok 1 - checks'\n";
 
 /// `DEF` with `github_only = true` after the line `after` (own lines apart, so git merges two
@@ -59,7 +62,7 @@ fn base() -> W {
 
 /// A world that forms a batch of one at once, for the tests that file a single task.
 fn solo() -> W {
-    world(SOLO_WINDOW, &[("checks.sh", CHECKS)])
+    world(SOLO, &[("checks.sh", CHECKS)])
 }
 
 /// What the world knows when a wait times out: each task's state and the batches.
