@@ -9,7 +9,6 @@
 //! asserted.
 
 use crate::support;
-use mason_core::*;
 use mason_daemon::update::{self, Request};
 use std::time::Duration;
 use support::lw::*;
@@ -56,7 +55,7 @@ fn a_newer_update_replaces_one_waiting_for_landing_and_one_takeover_runs_it() {
     let (w, src, h) = waiting(&[&[], &[]], 0);
     let said = update::accept_replacement(&w.d, sha_req(&src.shas[1])).unwrap();
     assert!(
-        said.contains("replaces the waiting update to") && said.contains(&src.shas[0]),
+        said.contains("replaces the waiting update to") && said.contains(&src.shas[0][..12]),
         "{said}"
     );
     // The replacement is built and tested while landing stays drained and the wait goes on.
