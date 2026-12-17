@@ -125,7 +125,7 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
                 let path = e.path();
-                let skip = ["git", "w", "covmap", "locks"];
+                let skip = ["git", ".git", "covmap", "locks"];
                 if skip.iter().any(|n| path.ends_with(n)) {
                     continue;
                 }
@@ -133,7 +133,14 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
                     Ok(t) if t.is_dir() => stack.push(path),
                     Ok(t) if t.is_file() => {
                         let text = std::fs::read_to_string(&path).unwrap_or_default();
-                        let n = text.len().saturating_sub(600);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let n = text.len().saturating_sub(if path.to_string_lossy().contains("/w/") { 0 } else { 600 });
+                        if path.to_string_lossy().contains("/w/") && !path.to_string_lossy().ends_with(".log") {
+                            let _ = writeln!(err, "FILE {}", path.display());
+                            continue;
+                        }
                         let tail = text.get(n..).unwrap_or("");
                         let _ = writeln!(err, "== {}\n{tail}", path.display());
                     }
