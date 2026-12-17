@@ -31,16 +31,4 @@ subprojects {
     tasks.withType<Test>().configureEach {
         outputs.upToDateWhen { false }
     }
-    // Kotlin 2.1 compiles for JVM targets up to 23 and cannot run on a newer JDK. Where Gradle
-    // itself runs on one (GitHub's ubuntu image defaults to JDK 25), compile with an installed
-    // JDK 21 instead, as the Android CI job does; on JDK 23 or older nothing changes.
-    if (JavaVersion.current() > JavaVersion.VERSION_23) {
-        listOf("org.jetbrains.kotlin.jvm", "org.jetbrains.kotlin.android").forEach { id ->
-            pluginManager.withPlugin(id) {
-                extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinProjectExtension>("kotlin") {
-                    jvmToolchain(21)
-                }
-            }
-        }
-    }
 }
