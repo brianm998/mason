@@ -1094,3 +1094,43 @@ fn an_impact_suite_nothing_runs_is_named() {
     let landing = "[[tier]]\nname = 't'\nsuites = ['b']\n";
     assert_eq!(unrun_impact_suites(def, landing), ["orphan", "orphan2"]);
 }
+
+#[test]
+fn impact_budget_takes_a_scalar_or_a_table_of_tiers() {
+    use std::time::Duration;
+    let scalar = parse(&with(
+        "min_tests = 10",
+        "min_tests = 10\nimpact_budget = \"20m\"",
+    ))
+    .unwrap();
+    let u = scalar.testing.suite("unit").unwrap();
+    assert_eq!(u.impact_budget, Some(Duration::from_secs(1200)));
+    assert!(u.impact_budget_tiers.is_empty());
+    let table = parse(&with(
+        "min_tests = 10",
+        "min_tests = 10\nimpact_budget = { c2 = \"5m\", c3 = \"2m\" }\nimpact_brake = { map_age = \"24h\", stale_pct = 20, no_green = \"36h\", debts = 60 }",
+    ))
+    .unwrap();
+    let u = table.testing.suite("unit").unwrap();
+    assert_eq!(u.impact_budget, None);
+    assert_eq!(u.impact_budget_tiers["c2"], Duration::from_secs(300));
+    assert_eq!(u.impact_budget_tiers["c3"], Duration::from_secs(120));
+    let b = u.impact_brake.unwrap();
+    assert_eq!(b.map_age, Some(Duration::from_secs(86400)));
+    assert_eq!((b.stale_pct, b.debts), (Some(20), Some(60)));
+    assert_eq!(b.no_green, Some(Duration::from_secs(36 * 3600)));
+}
+
+#[test]
+fn an_unknown_impact_budget_tier_or_brake_key_is_an_error() {
+    let p = problems(&with(
+        "min_tests = 10",
+        "min_tests = 10\nimpact_budget = { c0 = \"5m\" }",
+    ));
+    assert!(p.iter().any(|x| x.contains("unknown tier")), "{p:?}");
+    let p = problems(&with(
+        "min_tests = 10",
+        "min_tests = 10\nimpact_brake = { speed = 3 }",
+    ));
+    assert!(p.iter().any(|x| x.contains("unknown key")), "{p:?}");
+}

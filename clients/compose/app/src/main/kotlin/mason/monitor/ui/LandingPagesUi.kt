@@ -53,6 +53,8 @@ private fun BatchPage(model: MonitorModel, id: Long) {
         if (d.note.isNotEmpty()) Text(d.note, style = theme.body(color = theme.muted))
 
         BatchStepsSection(d.steps, model.daemonNow())
+        RedTestsSection(d.red_tests)
+        SuiteRunsSection(d.suite_runs)
 
         Section("Tasks") {
             val standing = d.members.ifEmpty { emptyList() }

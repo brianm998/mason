@@ -556,7 +556,9 @@ impl Daemon {
         } else {
             d.load_definitions();
             crate::targets::spawn(&d);
-            crate::update::spawn_checker(&d);
+            if !d.cfg.no_update_checker {
+                crate::update::spawn_checker(&d);
+            }
             d.progress_cleanup();
             // Before anything is claimed or launched, so every event of this run is exported.
             crate::telemetry::spawn(&d);
@@ -582,6 +584,8 @@ impl Daemon {
                     .join(mason_adapter_api::contract::TAKEOVER_MARKER),
             );
             crate::landing::abandon_left_behind(&d);
+            // The post-land hold and the post-land runs a restart cut off (#3012).
+            crate::landing::resume_post_land(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             crate::https_credentials::spawn_refresh(&d);

@@ -4,6 +4,8 @@ package mason.monitor
 import mason.v1.BatchLine
 import mason.v1.DebtLine
 import mason.v1.FreezeLine
+import mason.v1.Blocker
+import mason.v1.KeptApart
 import mason.v1.LandingView
 import mason.v1.PlannedGroup
 import mason.v1.ProjectLanding
@@ -154,5 +156,32 @@ class LandingCardsTest {
         val old = BatchLine(id = 1, members = (1L..3L).map { mason.v1.BatchMember(task = it) })
         assertEquals("3 tasks", LandingCards.batchSizeText(old))
         assertEquals("2 tasks", LandingCards.batchSizeText(BatchLine(id = 1), rows = 2))
+    }
+
+    @Test
+    fun plannedBadgesShowRankPriorityLaneAndKeptApart() {
+        val g = PlannedGroup(
+            ordinal = 2, tasks = listOf(3L), rank_text = "lands 2nd", priority = "high", lane = "clients", lane_text = "client-only",
+            kept_apart = listOf(KeptApart(task = 3, text = "#3: predicted conflict with #1 (batch #9)")),
+            waits_on = Blocker(kind = "cap", text = "1 of 1 Rust batch running"),
+        )
+        val b = LandingCards.plannedBadges(g)
+        assertEquals(listOf("lands 2nd", "high priority", "client-only"), b.chips)
+        assertEquals(listOf("#3: predicted conflict with #1 (batch #9)", "waits on: 1 of 1 Rust batch running"), b.lines)
+    }
+
+    @Test
+    fun runningBatchKeepsOutLine() {
+        val bt = BatchLine(id = 9, rank_text = "running 1st of 2 · high priority", priority = "high",
+            kept_apart = listOf(KeptApart(task = 3, text = "#3 predicted conflict"), KeptApart(task = 4, text = "#4 lane")))
+        val b = LandingCards.batchBadges(bt)
+        assertEquals(listOf("running 1st of 2 · high priority"), b.chips)
+        assertEquals(listOf("keeps out: #3 predicted conflict; #4 lane"), b.lines)
+    }
+
+    @Test
+    fun olderDaemonShowsNoBadges() {
+        assertTrue(LandingCards.plannedBadges(PlannedGroup(ordinal = 1, tasks = listOf(1L))).isEmpty)
+        assertTrue(LandingCards.batchBadges(BatchLine(id = 1)).isEmpty)
     }
 }
