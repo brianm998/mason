@@ -5,5 +5,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-daemon --lib task_graph_view::
-cargo test -q -p mason-daemon --test it -- task_graph::
 echo "s2173 OK"

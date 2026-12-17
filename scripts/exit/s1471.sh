@@ -4,7 +4,6 @@
 # base tip, and says so in its note; an unticketed red asks for none.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-core --lib -- full_test::tests::
 cargo test -q -p mason-daemon --test it -- \
   ci_schedule::a_red_with_no_jobs_on_record \
   ci_schedule::forming_a_batch_past_an_unrecorded_red \

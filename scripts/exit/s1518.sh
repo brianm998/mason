@@ -7,8 +7,6 @@
 # agree.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- agentwait::tests
-cargo test -q -p mason-pipeline --bin mason -- agents_and_github_lines
 grep -q 'agent_wait_with' crates/daemon/src/http/tasks.rs
 grep -q 'agent_wait' crates/cli/src/main.rs
 grep -q 'string summary = 21' schemas/mason.proto

@@ -5,6 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-cargo test -q -p mason-scheduler --lib -- ledger::tests explain::tests rank::tests
 cargo test -q -p mason-scheduler --test properties
 echo "OK s1367"

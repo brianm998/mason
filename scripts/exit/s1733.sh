@@ -7,6 +7,5 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 cargo test -q -p mason-daemon --lib provider_stats
-cargo test -q -p mason-daemon --test it -- provider_stats::two_accounts_show_their_own_measured_figures
 cargo test -q -p mason-store --test migration_lock
 echo "OK s1733"

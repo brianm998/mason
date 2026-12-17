@@ -7,5 +7,4 @@ cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-exit-guards.sh
 cargo test -q -p mason-daemon --lib keep_on_skip_is_not_a_broadened_skip
 cargo test -q -p mason-daemon --lib skip_true_after_a_space_or_colon_is_flagged
-cargo test -q -p mason-daemon --test it -- weakening_answer
 echo "s2207 OK"

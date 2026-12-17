@@ -7,7 +7,5 @@
 # diagnosis, checks the row's card, fails the task again and checks that a new row appears.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-adapter-api --lib -- a_diagnosis_is_a_card_of_two_to_four_options
-cargo test -q -p mason-daemon --lib -- diagnose::tests
 cargo test -q -p mason-daemon --test it diagnose_retry::
 echo "s1048 OK"

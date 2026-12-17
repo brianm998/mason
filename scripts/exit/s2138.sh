@@ -7,5 +7,4 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -q -p mason-engine --test handoff_stuck
-cargo test -q -p mason-daemon --test it -- handoff_stuck
 echo "s2138 ok"

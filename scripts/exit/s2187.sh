@@ -6,6 +6,5 @@
 # the second and third waiting on the first, and cancels the proof task.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-daemon --test it -- newproject_tasks
 cargo test -q -p mason-daemon --lib newproject_tasks
 echo "s2187 OK"

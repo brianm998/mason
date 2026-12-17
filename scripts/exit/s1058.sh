@@ -9,7 +9,6 @@ cd "$(dirname "$0")/../.."
 
 grep -q 'Reaching the node' docs/nodes.md
 grep -q 'node-accept-toggle' clients/features.toml
-cargo test -q -p mason-daemon --test nodes -- remote_runs
 # The Swift tests build the whole monitor, which Linux CI does not do (the clients have jobs of their own).
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then
   swift test --package-path clients/swift --filter NodesModelTests

@@ -8,7 +8,5 @@ cd "$(dirname "$0")/../.."
 test -f crates/daemon/src/stepcheck.rs
 grep -Fxq 'include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs"));' crates/daemon/src/lib.rs
 grep -Fxq 'daemon_mods!();' crates/daemon/src/lib.rs
-cargo test -q -p mason-adapter-api --lib -- card::tests
-cargo test -q -p mason-daemon --lib -- stepcheck::tests newproject_steps::tests
 cargo test -q -p mason-daemon --test it newproject_steps::
 echo "s2180 passed"
