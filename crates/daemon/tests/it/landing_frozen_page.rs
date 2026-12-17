@@ -22,6 +22,16 @@ fn live(d: &Arc<Daemon>) -> bool {
     d.store.alerts(true).unwrap().iter().any(|a| a.key == KEY)
 }
 
+/// The pushes of this alert kind the fake APNs has seen (the pause the test sets raises its own).
+fn pages(seen: &crate::apns::Seen) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, b)| serde_json::from_str::<Value>(b).ok())
+        .filter(|v| v["mason"]["kind"] == "landing_frozen")
+        .collect()
+}
+
 fn file_fix(d: &Arc<Daemon>) -> TaskId {
     let pid = d.project_id_by_name("scratch").unwrap();
     let a = d
@@ -76,7 +86,7 @@ fn a_freeze_younger_than_the_delay_pages_nobody() {
     assert!(!live(&d), "no alert before the delay");
     notify::tick_at(&d, now_ms());
     notify::tick_at(&d, now_ms() + 20 * MIN);
-    assert!(seen.lock().unwrap().is_empty(), "nothing was sent");
+    assert!(pages(&seen).is_empty(), "nothing was sent");
 }
 
 #[test]
@@ -93,10 +103,9 @@ fn a_freeze_older_than_the_delay_with_the_ladder_spent_pages_the_phone_once_and_
         notify::tick_at(&d, now);
     }
     {
-        let got = seen.lock().unwrap();
+        let got = pages(&seen);
         assert_eq!(got.len(), 1, "one delivery: {got:?}");
-        let v: Value = serde_json::from_str(&got[0].1).unwrap();
-        assert_eq!(v["mason"]["kind"], "landing_frozen");
+        let v = &got[0];
         let text = v["aps"]["alert"]["body"].as_str().unwrap().to_string();
         assert!(
             text.contains("smoke went red") && text.contains("no fix task"),
@@ -106,9 +115,9 @@ fn a_freeze_older_than_the_delay_with_the_ladder_spent_pages_the_phone_once_and_
     for _ in 0..3 {
         notify::tick_at(&d, now + 31 * MIN);
     }
-    assert_eq!(seen.lock().unwrap().len(), 2, "one reminder, once");
+    assert_eq!(pages(&seen).len(), 2, "one reminder, once");
     notify::tick_at(&d, now + 200 * MIN);
-    assert_eq!(seen.lock().unwrap().len(), 2, "no second reminder");
+    assert_eq!(pages(&seen).len(), 2, "no second reminder");
 }
 
 #[test]
