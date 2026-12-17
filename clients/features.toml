@@ -469,6 +469,15 @@ android = "todo"
 platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
 android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
 
+[feature.landing-batch-explain]
+description = "The batch page explains itself: a Red tests section (verdict chips real/flaky and green/red at base, suspects, outcome, first failure line, the split runs that reproduced it) and per suite its scope, placement and a wait-versus-run bar"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose monitor follows in its own task; the Android phone app has no batch page yet"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
 [feature.landing-eta]
 description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
