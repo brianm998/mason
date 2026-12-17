@@ -227,6 +227,7 @@ impl AgentAdapter for FakeAdapter {
             read_only_mode: true,
             model_on_resume: true,
             models: vec![],
+            ..Default::default()
         }
     }
 

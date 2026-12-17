@@ -2184,11 +2184,13 @@ pub fn make_remote(
     use crate::remote as rm;
     // `pass` already decided a run is due (staleness included): only the other causes are
     // checked again here, and a stale-entry run is let through once the map is past the floor.
-    if !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
+    let spec = rm::with_site_env(covmap_spec(want, project, limit, "ubuntu-latest"), site);
+    // A run an earlier daemon left going is collected whether or not a new one is due.
+    let out_already = rm::live_run_ids(log_dir, &spec.id).contains(&spec.id);
+    if !out_already && !due(want.old, want.now_secs, want.changed_src, want.forced, true) {
         return Ok(None);
     }
     clear_results(&site.cwd);
-    let spec = rm::with_site_env(covmap_spec(want, project, limit, "ubuntu-latest"), site);
     let out = match rm::execute_sharded(
         site,
         &spec,
@@ -2199,6 +2201,10 @@ pub fn make_remote(
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
     };
+    // The daemon stopped and the run goes on: the next start collects it. Not a failure.
+    if matches!(out, rm::Outcome::Stopped(rm::StopWhy::Detached)) {
+        return Ok(None);
+    }
     read_map(out, &site.cwd, want.tip, want.shards.max(1)).map(Some)
 }
 
@@ -2703,7 +2709,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         let Ok(tip) = git::run(&p.path, &["rev-parse", &p.base_ref()]) else {
             continue;
         };
-        let tip = tip.trim().to_string();
+        let mut tip = tip.trim().to_string();
+        // A map run a stopped daemon left going is waited for, not made again for a newer tip.
+        let adopted = adoptable_tip(&p.path, &dir.join("remote"));
+        if let Some(t) = &adopted {
+            tracing::info!(tip = %t, "coverage map: attaching to the run left going by an earlier daemon");
+            tip = t.clone();
+        }
         let old = std::fs::read_to_string(file_in(&dir))
             .ok()
             .and_then(|t| CoverageMap::decode(&t));
@@ -2725,17 +2737,22 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             .map_or(true, |o| !o.trim().is_empty())
         });
         let forced = request_file(&dir).exists();
+        let changed_src = changed_src || adopted.is_some();
         // Staleness is looked at only once the age floor has passed: it costs git calls.
         let stale_over = old.as_ref().is_some_and(|m| {
             now_secs().saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
                 && stale_estimate(&p.path, Some(m), &tip)
                     .is_some_and(|n| n > refresh_stale(&d.cfg.config_dir))
         });
-        if !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
+        if adopted.is_none() && !due(old.as_ref(), now_secs(), changed_src, forced, stale_over) {
             continue;
         }
-        // One run at a time, and not again at once after a failure (#1618).
-        if let Err(why) = load_state(&dir).may_start(now_secs()) {
+        // One run at a time, and not again at once after a failure (#1618). A run already out
+        // is attached to, not started, so the back-off does not hold it.
+        if let Err(why) = load_state(&dir)
+            .may_start(now_secs())
+            .or_else(|e| if adopted.is_some() { Ok(()) } else { Err(e) })
+        {
             tracing::debug!("coverage map: not started: {why}");
             continue;
         }
@@ -2840,6 +2857,25 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         d.broker.lease_close(id);
     }
+}
+
+/// Where the records of the map's GitHub runs are kept, once the job is on.
+pub fn remote_dir() -> Option<PathBuf> {
+    DIR.get().map(|d| d.join("remote"))
+}
+
+/// The commit of a map run an earlier daemon left going on GitHub: its record in `records` is
+/// not collected and not cancelled. The id names the commit by its first 12 characters, which
+/// `repo` expands. `None` when no run is out, or its commit is not known here.
+pub fn adoptable_tip(repo: &Path, records: &Path) -> Option<String> {
+    let id = crate::remote::live_run_ids(records, "covmap-").into_iter().next()?;
+    let short = id.strip_prefix("covmap-")?;
+    if short.is_empty() || !short.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    mason_landing::git::run(repo, &["rev-parse", "--verify", &format!("{short}^{{commit}}")])
+        .ok()
+        .map(|t| t.trim().to_string())
 }
 
 /// How many of the older map's tests no longer hold at `tip` (their functions or files changed):
@@ -3018,7 +3054,7 @@ fn make_away(
                     project,
                     &dir.join("remote"),
                     REMOTE_LIMIT,
-                    &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Gone),
+                    &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Detached),
                 )
             }
             None => Err("the project has no [remote_runs] section".into()),
