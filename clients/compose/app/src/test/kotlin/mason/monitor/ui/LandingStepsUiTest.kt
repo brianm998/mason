@@ -26,9 +26,9 @@ class LandingStepsUiTest {
         severity_reason = "lint made no progress for 31 min", stuck_step = "lint", last_progress_ms = 31 * 60_000L,
         current_step = BatchCurrentStep(id = "lint", name = "lint", index = 3, total = 5, entered_ms = t0 - 31 * 60_000L),
         steps = listOf(
-            BatchStep(id = "forming", name = "forming", state = "done", round = 1),
+            BatchStep(id = "forming", name = "forming", state = "done", entered_ms = t0 - 40 * 60_000L, left_ms = t0 - 39 * 60_000L, round = 1),
             BatchStep(id = "merging", name = "merging", state = "done", round = 1),
-            BatchStep(id = "lint", name = "lint", state = "current", round = 1),
+            BatchStep(id = "lint", name = "lint", state = "current", entered_ms = t0 - 31 * 60_000L, round = 1),
             BatchStep(id = "suites", name = "suites", state = "pending"),
             BatchStep(id = "promoting", name = "promoting", state = "pending"),
         ),
@@ -36,12 +36,22 @@ class LandingStepsUiTest {
 
     @Test fun aStuckBatchOnTheProjectCard() = runComposeUiTest {
         val model = MonitorModel(MemoryPreferences())
+        model.setCardWidth("web", 900.0)
         val card = ProjectLanding(project = "web", batches = listOf(stuck(3)))
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
-        onNodeWithTag("landing-step-strip:3").assertExists()
-        onNodeWithTag("landing-step:3:lint").assertExists()
-        onNodeWithTag("landing-step-line:3:0").assertTextContains("lint made no progress for 31 min", substring = true)
-        onNodeWithTag("landing:progress:3").assertTextContains("Nothing reported for 31 min", substring = true)
+        // The batch part of the card is clickable and merges its children, so look in the unmerged tree.
+        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertExists()
+        onNodeWithTag("landing-step:3:lint", useUnmergedTree = true).assertExists()
+        onNodeWithTag("landing-step-line:3:0", useUnmergedTree = true).assertTextContains("lint made no progress for 31 min", substring = true)
+        onNodeWithTag("landing:progress:3", useUnmergedTree = true).assertTextContains("Nothing reported for 31 min", substring = true)
+    }
+
+    @Test fun aNarrowCardFallsBackToStepIOfN() = runComposeUiTest {
+        val model = MonitorModel(MemoryPreferences())
+        model.setCardWidth("web", 300.0)
+        val card = ProjectLanding(project = "web", batches = listOf(stuck(3)))
+        setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
+        onNodeWithTag("landing-step-narrow:3", useUnmergedTree = true).assertTextContains("step 3 of 5 · lint", substring = true)
     }
 
     @Test fun twoLiveBatchesShowTwoStripsOnOneCard() = runComposeUiTest {
@@ -50,8 +60,8 @@ class LandingStepsUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
         onNodeWithTag("landing:batch-card:web").assertExists()
         onNodeWithTag("landing:batch-card:web:8").assertExists()
-        onNodeWithTag("landing-step-strip:3").assertExists()
-        onNodeWithTag("landing-step-strip:8").assertExists()
+        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertExists()
+        onNodeWithTag("landing-step-strip:8", useUnmergedTree = true).assertExists()
     }
 
     @Test fun anOldDaemonBatchKeepsTodaysCard() = runComposeUiTest {
@@ -59,7 +69,7 @@ class LandingStepsUiTest {
         val card = ProjectLanding(project = "web", batches = listOf(BatchLine(id = 3, running = true, phase = "running suites", phase_ms = 120_000)))
         setContent { CompositionLocalProvider(LocalTheme provides theme) { LandingCardRow(model, listOf(card)) } }
         onNodeWithTag("landing:batch-card:web").assertExists()
-        onNodeWithTag("landing-step-strip:3").assertDoesNotExist()
+        onNodeWithTag("landing-step-strip:3", useUnmergedTree = true).assertDoesNotExist()
     }
 
     @Test fun aStuckBatchInHomesLandingNowHeader() = runComposeUiTest {
