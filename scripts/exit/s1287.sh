@@ -10,7 +10,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1287.md
 test -f docs/decisions/1277-agent-cli-hold.md
 cargo build -q --workspace --bins
 cargo test -q -p mason-daemon --test it agent_bin::

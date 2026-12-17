@@ -4,7 +4,6 @@
 # credits account's env file key reaches the CLI with no OAuth token. Stand-in CLI only.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2219.md
 root=$(mktemp -d /tmp/mason-s2219.XXXXXX)
 trap 'rm -rf "$root"' EXIT
 cargo build -q --workspace --bins

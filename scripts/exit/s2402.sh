@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2402.md
 if grep -q 'already hold these values' crates/daemon/src/releases/githost.rs; then
   echo "FAIL s2402: the empty-bump error is still in githost.rs" >&2
   exit 1

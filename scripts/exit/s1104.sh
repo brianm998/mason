@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 t=clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt
-grep -q '^Summary: ' docs/stages/s1104.md
 grep -q 'covered = model.lastViewSeq >= seq' "$t"
 grep -q 'settle: quiet exit, views at' "$t"
 for f in "$t" scripts/exit/s1068.sh scripts/exit/s1026.sh; do

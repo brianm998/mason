@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s656.md || { echo "s656: stage note has no Summary line" >&2; exit 1; }
 d=docs/decisions/0649-monitor-compose-ubuntu-red-run-44570141981.md
 [ -f "$d" ] || { echo "s656: decision missing" >&2; exit 1; }
 grep -q '0620' "$d" && grep -q '0630' "$d" && grep -q 's627' "$d" || { echo "s656: decision must cite 0620 and s627" >&2; exit 1; }

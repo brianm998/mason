@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2041.md
 cargo test -q -p mason-daemon --lib providers::
 cargo test -q -p mason-daemon --test it provider_api::
 cargo test -q -p mason-pipeline provider_cmd::

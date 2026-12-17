@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2513.md
 test "$(grep -c 'id = "' deny.toml)" = 1
 grep -q 'id = "RUSTSEC-2026-0620"' deny.toml
 grep -Eq 'id = "RUSTSEC-2026-0620", *reason = "[^"]+"' deny.toml

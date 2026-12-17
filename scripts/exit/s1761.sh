@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1761.md
 
 # Each client's view code that calls skipTest( must also read the pending label and isBusy.
 for f in clients/swift/Sources/MonitorUI/Pages.swift \

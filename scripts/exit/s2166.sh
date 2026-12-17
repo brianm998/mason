@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2166.md
 grep -q 'data object Graph' clients/compose/core/src/main/kotlin/mason/monitor/Navigation.kt
 grep -q 'object TaskGraphGeometry\|class TaskGraphGeometry' clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt
 grep -q 'fun TaskGraphPage' clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt

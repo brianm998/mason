@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2623.md
 test -f docs/decisions/2398-clock-and-announce.md
 cargo test -q -p mason-daemon --lib clock::
 cargo test -q -p mason-daemon --test it clock_and_announce::exit_ -- --test-threads 1

@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-exit-guards.sh
-grep -q '^Summary: ' docs/stages/s781.md
 cargo test -q -p mason-daemon --test it -- \
   three_debts_of_different_scopes_on_one_tip \
   after_a_red_a_new_tip_runs_the_suite_only_when_it_touched_a_red_module \

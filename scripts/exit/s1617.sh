@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 1617 exit test: the owner chat's one message model. A daemon with the scripted agent opens
 # a session, a message is answered with partial text and then a stored agent message with a kind,
 # a tool row with meta and an edit row; a second turn is stopped and the session stays open.

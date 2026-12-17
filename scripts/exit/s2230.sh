@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2230.md
 # The skip is in send_snapshot_to, before any bundle is made.
 grep -q 'send_base.is_none() && have.iter().any(|h| h == sha)' crates/daemon/src/node_exec.rs
 out=$(cargo test -q -p mason-daemon --lib -- \

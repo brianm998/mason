@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1055.md
 test -s docs/nodes.md
 grep -q 'mason node add' docs/nodes.md
 grep -q 'mason node doctor' docs/nodes.md

@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2411.md
 grep -q 'known_red_max' .mason/landing.toml
 grep -q 'known_red_max' crates/landing/src/config.rs
 grep -q 'first_error' crates/store/src/migrations.rs

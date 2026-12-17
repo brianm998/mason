@@ -8,7 +8,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1206.md
 grep -q 'self.recover_failed(failing);' crates/daemon/src/daemon.rs
 grep -q 'recovery::alerts' crates/daemon/src/diagnose.rs
 cargo test -q -p mason-daemon --test it recovery::

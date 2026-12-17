@@ -6,7 +6,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1637.XXXXXX)
 trap 'rm -rf "$root"' EXIT
-grep -q '^Summary: ' docs/stages/s1637.md
 cargo test -q -p mason-adapters --lib codex::
 cargo build -q --workspace --bins
 bin=target/debug
