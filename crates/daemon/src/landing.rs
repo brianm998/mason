@@ -1263,6 +1263,9 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     if let Some(v) = check_markers(c) {
         return Some(v);
     }
+    if let Some(v) = check_definition(c) {
+        return Some(v);
+    }
     if let Some(v) = check_content(c) {
         return Some(v);
     }
@@ -1464,6 +1467,24 @@ fn check_markers(c: &Ctx) -> Option<Verdict> {
                 crate::markers::places(&found)
             ),
             feedback: crate::markers::refusal(&found),
+        }),
+    }
+}
+
+/// A task whose own `.mason/mason.toml` does not validate goes back before it joins the queue
+/// (task 3099); the batch re-checks the merged text.
+fn check_definition(c: &Ctx) -> Option<Verdict> {
+    let read = crate::jobs::wait_out_environment(
+        c,
+        "reading the task's definition change",
+        || crate::defcheck::check_branch(&c.d, &c.project, &c.branch),
+    );
+    match read {
+        Err(why) => Some(Verdict::Failed(why)),
+        Ok(None) => None,
+        Ok(Some(r)) => Some(Verdict::SentBack {
+            reason: r.reason,
+            feedback: r.feedback,
         }),
     }
 }
@@ -5916,6 +5937,29 @@ impl Runner {
                     }
                     active.clear();
                     break Ok(());
+                }
+            }
+
+            // The merged definition must validate before any suite runs (task 3099): each
+            // branch parsed alone, and the merge may not. Skipped only for the owner's force.
+            if !force {
+                let members: Vec<(u64, String)> =
+                    active.iter().map(|t| (t.id, t.head.clone())).collect();
+                if let Some(r) =
+                    crate::defcheck::check_batch(d, &p, &int_wt, &asm.base_tip, &members)
+                {
+                    self.say(&format!("batch #{batch_id}: {}", r.reason));
+                    for id in &r.blamed {
+                        parked.push(Parked {
+                            task: *id,
+                            reason: r.reason.clone(),
+                            feedback: r.feedback.clone(),
+                            conflict: false,
+                        });
+                    }
+                    active.retain(|t| !r.blamed.contains(&t.id));
+                    note = r.reason;
+                    continue 'outer;
                 }
             }
 
