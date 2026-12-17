@@ -446,9 +446,119 @@ pub fn fix_task_pass(d: &Arc<Daemon>, now: u64) {
     }
 }
 
+/// What the owner-page needs to know about a freeze's fix task (decision 2857).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FixView {
+    pub state: State,
+    /// Rounds back in develop the ladder has already made for it.
+    pub rounds: u32,
+    /// `[landing] fix_task_rounds`; 0 where the freeze has its own watch (CI).
+    pub max_rounds: u32,
+    /// Recovery handed it to the owner.
+    pub handed_off: bool,
+}
+
+/// Whether the recovery ladder has run out for a freeze: no fix task exists, or the one that does
+/// is not moving (canceled, handed to the owner, waiting on a decision, or failed with every round
+/// used). A fix task that is running, queued or about to land is still the ladder's to lift.
+pub fn ladder_spent(fix: Option<FixView>) -> bool {
+    let Some(f) = fix else { return true };
+    match f.state {
+        State::Landed => false,
+        State::Canceled | State::NeedsAttention => true,
+        State::Failed => f.handed_off || f.rounds >= f.max_rounds,
+        _ => false,
+    }
+}
+
+/// What the ladder tried for a fix task, in words, from its recovery rows.
+pub fn ladder_tried(rows: &[RecoveryRow]) -> String {
+    let count = |cause: &str| rows.iter().filter(|r| r.cause == cause).count();
+    let (rounds, replaced) = (count(FIX_ROUND_CAUSE), count(FIX_REPLACED_CAUSE));
+    let (tier, develop) = (count(TIER_CAUSE), count(DEVELOP_CAUSE));
+    let sessions = rows.iter().filter(|r| r.decision == "session").count();
+    let mut parts = vec![];
+    if sessions > 0 {
+        parts.push(format!("{sessions} diagnosis session(s)"));
+    }
+    if tier > 0 {
+        parts.push(format!("{tier} retry(ies) at another tier"));
+    }
+    if develop > 0 {
+        parts.push(format!("{develop} retry(ies) from develop"));
+    }
+    if rounds > 0 {
+        parts.push(format!("{rounds} fix round(s) back in develop"));
+    }
+    if replaced > 0 {
+        parts.push("a replacement fix task".to_string());
+    }
+    if rows.iter().any(|r| r.decision == "handoff") {
+        parts.push("a hand-off to you".to_string());
+    }
+    if parts.is_empty() {
+        "nothing yet".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// The ladder's state for one freeze: whether it has run out, the fix task's last failure line,
+/// and what was tried.
+pub fn freeze_ladder(
+    d: &Daemon,
+    w: &mason_engine::World,
+    f: &mason_store::FreezeRow,
+) -> (bool, Option<String>, String) {
+    let Some(task) = f.fix_task.and_then(|n| w.tasks.get(&TaskId(n))) else {
+        return (true, None, "no fix task exists".to_string());
+    };
+    let rows = d.store.recoveries(Some(task.id.0)).unwrap_or_default();
+    let max = if f.source == "post-land" {
+        crate::landing::load_config(d, task.project).map_or(
+            mason_landing::config::DEFAULT_FIX_TASK_ROUNDS,
+            |c| c.fix_task_rounds,
+        )
+    } else {
+        0
+    };
+    let view = FixView {
+        state: task.state,
+        rounds: rows.iter().filter(|r| r.cause == FIX_ROUND_CAUSE).count() as u32,
+        max_rounds: max,
+        handed_off: rows.iter().any(|r| r.decision == "handoff"),
+    };
+    let failure = task
+        .failure
+        .as_deref()
+        .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()))
+        .map(|l| l.trim().to_string());
+    (ladder_spent(Some(view)), failure, ladder_tried(&rows))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ladder_is_spent_when_no_fix_task_is_moving() {
+        let v = |state, rounds, handed_off| {
+            Some(FixView {
+                state,
+                rounds,
+                max_rounds: 3,
+                handed_off,
+            })
+        };
+        assert!(ladder_spent(None));
+        assert!(ladder_spent(v(State::Canceled, 0, false)));
+        assert!(ladder_spent(v(State::NeedsAttention, 0, false)));
+        assert!(ladder_spent(v(State::Failed, 3, false)));
+        assert!(ladder_spent(v(State::Failed, 0, true)));
+        assert!(!ladder_spent(v(State::Failed, 1, false)));
+        assert!(!ladder_spent(v(State::Developing, 0, false)));
+        assert!(!ladder_spent(v(State::Landed, 0, false)));
+    }
 
     fn row(cause: &str, decision: &str, failed_at: u64, at_ms: u64) -> RecoveryRow {
         RecoveryRow {

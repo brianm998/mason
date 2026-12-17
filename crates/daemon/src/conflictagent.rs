@@ -64,6 +64,7 @@ impl ConflictAgent for SessionResolver {
                 format!("p{}", p.id),
                 format!("conflict resolver for task #{}", req.task),
             )),
+            None,
         )
         .0
     }
@@ -94,7 +95,14 @@ pub fn for_project(d: &Arc<Daemon>, project: ProjectId, on: bool) -> Option<Sess
     on.then(|| SessionResolver::new(d.clone(), project))
 }
 
+/// Asks whether a running session should be stopped, and why.
+pub(crate) type StopCheck<'a> = dyn Fn() -> Option<String> + Sync + 'a;
+
+/// How often the stop function is asked while no event arrives.
+const STOP_POLL: Duration = Duration::from_millis(500);
+
 /// A bounded landing chat with write access to its worktree and no pipeline tools.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_session(
     d: &Daemon,
     p: &crate::config::ProjectCfg,
@@ -105,6 +113,8 @@ pub(crate) fn run_session(
     side: (String, crate::holds::SideKind, Option<u64>),
     // The live progress file's key and the kind it names (s2959); `None` keeps no progress.
     live: Option<(String, String)>,
+    // Asked on a short timer while the session runs: `Some(why)` stops it (`End::Stopped`).
+    stop: Option<&StopCheck<'_>>,
 ) -> (End, Vec<String>) {
     // One gate for every side session (task 2930): a held or paused account starts nothing, a
     // task's tokens count against its budget, and a limit holds the account.
@@ -161,6 +171,62 @@ pub(crate) fn run_session(
         }
     };
     let mut text = Vec::new();
+    let cancel = h.canceller();
+    let end = supervise(stop, cancel, STOP_POLL, || {
+        drive(d, p, &mut *h, &mut tracker, &mut text, &mut tokens, &sess, &key, started)
+    });
+    if let Some(t) = tracker {
+        t.finish();
+    }
+    (end, text)
+}
+
+/// Run `run` (a session's event loop) while `stop` is asked every `poll`. When it gives a
+/// reason, `cancel` ends the session, which makes `run` return, and the end is
+/// `End::Stopped(reason)` whatever `run` returned.
+fn supervise(
+    stop: Option<&StopCheck<'_>>,
+    cancel: mason_adapter_api::Canceller,
+    poll: Duration,
+    run: impl FnOnce() -> End,
+) -> End {
+    let stopped: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let result = std::thread::scope(|sc| {
+        if let Some(stop) = stop {
+            sc.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(why) = stop() {
+                        *stopped.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+                        cancel();
+                        return;
+                    }
+                    std::thread::sleep(poll);
+                }
+            });
+        }
+        let r = run();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    });
+    match stopped.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(why) => End::Stopped(why),
+        None => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    h: &mut dyn mason_adapter_api::SessionHandle,
+    tracker: &mut Option<crate::fixvisible::Tracker>,
+    text: &mut Vec<String>,
+    tokens: &mut mason_adapters::runner::TokenTotals,
+    sess: &crate::holds::SideSession,
+    key: &str,
+    started: std::time::Instant,
+) -> End {
     while let Some(ev) = h.next_event() {
         if let Some(t) = tracker.as_mut() {
             t.event(&ev);
@@ -183,31 +249,21 @@ pub(crate) fn run_session(
                 sess.record(
                     d,
                     &p.id,
-                    &key,
+                    key,
                     None,
                     started.elapsed().as_millis() as u64,
-                    &tokens,
+                    tokens,
                 );
-                let end = match end {
+                return match end {
                     AgentOutcome::Accepted | AgentOutcome::NoResult => End::Done,
                     AgentOutcome::Timeout => End::TimedOut,
                     other => End::Failed(format!("{other:?}")),
                 };
-                if let Some(t) = tracker {
-                    t.finish();
-                }
-                return (end, text);
             }
             _ => {}
         }
     }
-    if let Some(t) = tracker {
-        t.finish();
-    }
-    (
-        End::Failed("the session ended without a result".into()),
-        text,
-    )
+    End::Failed("the session ended without a result".into())
 }
 
 /// Where the resolver runs of each batch's assembly are kept, one JSON object per line
@@ -273,4 +329,43 @@ pub fn batch_runs(
 /// A forming batch's assembly progress in words and when it last moved, if it is assembling.
 pub fn forming_progress(d: &Daemon, batch: u64) -> Option<(String, u64)> {
     d.landing().forming_of(batch)
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn a_stop_function_returning_a_reason_ends_the_session_as_stopped() {
+        // A session that blocks until it is cancelled, then reports a failure as a killed one does.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let cancel: mason_adapter_api::Canceller =
+            Arc::new(move || flag.store(true, Ordering::SeqCst));
+        let stop = || Some("abandoned by the owner: test".to_string());
+        let end = supervise(Some(&stop), cancel, Duration::from_millis(1), || {
+            while !cancelled.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            End::Failed("killed".into())
+        });
+        assert_eq!(end, End::Stopped("abandoned by the owner: test".into()));
+        assert!(cancelled.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn no_stop_function_runs_the_session_to_its_end() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let cancel: mason_adapter_api::Canceller =
+            Arc::new(move || flag.store(true, Ordering::SeqCst));
+        let end = supervise(None, cancel.clone(), Duration::from_millis(1), || End::Done);
+        assert_eq!(end, End::Done);
+        // A stop function that never answers leaves the end alone too.
+        let never = || None;
+        let end = supervise(Some(&never), cancel, Duration::from_millis(1), || End::TimedOut);
+        assert_eq!(end, End::TimedOut);
+        assert!(!cancelled.load(Ordering::SeqCst));
+    }
 }

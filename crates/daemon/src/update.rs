@@ -69,6 +69,9 @@ pub const DEFAULT_MIN_GAP_S: u64 = 7200;
 /// #2360). Urgent and idle updates used to go at once, so two builds minutes apart took over twice.
 pub const DEFAULT_TAKEOVER_FLOOR_S: u64 = 900;
 
+/// Ten minutes: the successor's `Daemon::start` (recovery included) must reach serving by then.
+pub const DEFAULT_SERVE_DEADLINE_S: u64 = 600;
+
 /// `<config dir>/update.toml`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateCfg {
@@ -91,6 +94,9 @@ pub struct UpdateCfg {
     /// The floor between two automatic takeovers in every branch, urgent and idle ones included
     /// (`takeover_floor_s`, default 15 min; 0 turns it off). Not applied after a failed takeover.
     pub takeover_floor_s: u64,
+    /// How long a successor may take to log `reached-serving` before a watchdog kills it
+    /// (`serve_deadline_s`, default 600; 0 starts no watchdog).
+    pub serve_deadline_s: u64,
     /// Run in a clean copy of the source to build the Swift monitor (replaces the default).
     pub monitor_swift_build: Option<String>,
     /// The same for the Compose monitor.
@@ -186,6 +192,10 @@ impl UpdateCfg {
                 .get("takeover_floor_s")
                 .and_then(|v| v.as_integer())
                 .map_or(DEFAULT_TAKEOVER_FLOOR_S, |n| n.max(0) as u64),
+            serve_deadline_s: doc
+                .get("serve_deadline_s")
+                .and_then(|v| v.as_integer())
+                .map_or(DEFAULT_SERVE_DEADLINE_S, |n| n.max(0) as u64),
             monitor_swift_build: s("monitor_swift_build"),
             monitor_compose_build: s("monitor_compose_build"),
             update_wait_max_s: doc
@@ -2960,11 +2970,14 @@ fn live_batches(d: &Daemon) -> Vec<mason_store::BatchRow> {
 
 /// Pure: must a takeover that began waiting at `since_ms` wait for this batch? Not for one the
 /// new daemon reopens (#2033): forming, merged or in its first verification. It waits for one
-/// that a restart would lose work of: `promoting` (the push itself), `red` (the ladder), or in a
-/// later round. A batch that began after the wait did is not waited for either, so what the wait
-/// covers is what was running when it began and cannot grow.
+/// that a restart would lose work of: `promoting` (the push itself), `fixing`, or `verifying` in a
+/// later round. Not a `red` batch in any round: it is only searching for its culprit, and the
+/// new daemon reopens its split from the verdicts in `batch_runs` at its round (reopen.rs, #2089,
+/// #2970), so a takeover loses only the run in flight. A batch that began after the wait did is
+/// not waited for either, so what the wait covers is what was running when it began and cannot grow.
 pub fn takeover_waits_for(b: &mason_store::BatchRow, busy: &[String], since_ms: u64) -> bool {
-    let reopened = matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1;
+    let reopened = b.phase == "red"
+        || (matches!(b.phase.as_str(), "forming" | "merged" | "verifying") && b.round <= 1);
     b.finished_at.is_none() && busy.contains(&b.project) && b.at <= since_ms && !reopened
 }
 
@@ -3107,11 +3120,31 @@ pub fn drain_page_line(d: &Daemon) -> Option<(String, u64)> {
         l.push_str("; ");
         l.push_str(&wait_text(&checks, &batches));
     }
+    let reds: Vec<mason_store::BatchRow> = live_batches(d)
+        .into_iter()
+        .filter(|b| b.phase == "red" && (since_ms == 0 || b.at <= since_ms))
+        .collect();
+    let red_lines: Vec<String> = reds.iter().map(|b| batch_line(d, b)).collect();
+    if let Some(n) = red_split_note(&red_lines) {
+        l.push_str("; ");
+        l.push_str(&n);
+    }
     if !deadline.is_empty() {
         l.push_str(&format!("; it takes over at {deadline} regardless"));
     }
     l.push('.');
     Some((l, since_ms))
+}
+
+/// Pure: the drain page's note on red batches that are splitting and not waited for (#3084).
+pub fn red_split_note(lines: &[String]) -> Option<String> {
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "not waited for: {} (red, splitting; a takeover goes on without it)",
+        lines.join(", ")
+    ))
 }
 
 /// `waiting for 2 checks and 1 batch: <lines>` (#1329); a part with none is left out.
@@ -3592,10 +3625,88 @@ pub fn drain_and_take_over(d: &Arc<Daemon>, sha: &str, now: bool) -> String {
     r
 }
 
+/// The watchdog's script. It uses only `/bin/sh` builtins, `/bin/sleep`, `/bin/kill` and
+/// `/usr/bin/grep`, which are Apple's and need no `syspolicyd` scan, so it runs when a hung
+/// successor (stuck at `_dyld_start` or in `Daemon::start`) does not. Arguments: boots.log,
+/// runtime sha, pid, earliest `reached-serving` time in ms, deadline in seconds. It exits at
+/// once when that line is in, or the pid is gone; at the deadline it kills the pid with
+/// SIGKILL, which the start tracker counts as a crash.
+pub const WATCHDOG_SH: &str = r#"log=$1; sha=$2; pid=$3; since=$4; left=$5
+served() {
+  /usr/bin/grep " $sha reached-serving" "$log" 2>/dev/null | {
+    while read -r t s e r; do
+      [ "$t" -ge "$since" ] 2>/dev/null && exit 0
+    done
+    exit 1
+  }
+}
+while [ "$left" -gt 0 ]; do
+  served && exit 0
+  /bin/kill -0 "$pid" 2>/dev/null || exit 0
+  /bin/sleep 1
+  left=$((left - 1))
+done
+served && exit 0
+/bin/kill -9 "$pid" 2>/dev/null
+exit 0
+"#;
+
+/// Starts the watchdog for the successor that will keep this pid. `None` when the deadline is 0
+/// or the shell cannot start.
+#[cfg(unix)]
+fn start_watchdog(
+    boots_log: &Path,
+    sha: &str,
+    since_ms: u64,
+    deadline_s: u64,
+) -> Option<std::process::Child> {
+    use std::process::Stdio;
+    if deadline_s == 0 {
+        return None;
+    }
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(WATCHDOG_SH)
+        .arg("mason-watchdog")
+        .arg(boots_log)
+        .arg(sha)
+        .arg(std::process::id().to_string())
+        .arg(since_ms.to_string())
+        .arg(deadline_s.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+/// Why a takeover must wait: `syspolicyd` is held (down) or pegged, so a new non-Apple binary
+/// would hang at `_dyld_start`. Pure: `held` is the spawn hold, `reading` the broker's
+/// (busy %, limit %, since).
+pub fn syspolicyd_refusal(held: bool, reading: Option<(u32, u32, Option<u64>)>) -> Option<String> {
+    if held {
+        return Some("macOS's syspolicyd is not running".into());
+    }
+    match reading {
+        Some((busy, max, _)) if max > 0 && busy >= max => Some(format!(
+            "macOS's syspolicyd is busy ({busy}%, limit {max}%)"
+        )),
+        _ => None,
+    }
+}
+
 /// Replace this process with the new runtime, keeping its pid. The step hosts
 /// are other processes and do not notice; the new daemon finds them as it
 /// would after any restart. Only returns if the exec fails.
 pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
+    if let Some(why) =
+        syspolicyd_refusal(mason_platform::process::spawn_held(), d.broker.policy_hold())
+    {
+        return fail(
+            d,
+            format!("takeover waits: {why}, so the new runtime could hang at start; trying again later"),
+        );
+    }
     let rt = Runtimes::new(&d.cfg.data_dir);
     // The bundle is built and signed first (it takes a while), and swapped in only once nothing
     // more can start from the old one: just before the exec.
@@ -3603,7 +3714,8 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
     if let Err(e) = rt.set_current(sha) {
         return fail(d, format!("could not record the new runtime: {e}"));
     }
-    Boots::new(&rt).record(now_ms(), sha, "start");
+    let started_ms = now_ms();
+    Boots::new(&rt).record(started_ms, sha, "start");
     // Let an event being appended finish; nothing is half-written when we go.
     d.quiesce();
     crate::takeover_cost::exec(d, sha);
@@ -3630,11 +3742,24 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
         .data_dir
         .join(mason_adapter_api::contract::TAKEOVER_MARKER);
     let _ = std::fs::write(&marker, now_ms().to_string());
+    // A successor that hangs before it serves is killed after `serve_deadline_s`; the start
+    // then counts as a crash and the rollback rule applies.
+    #[cfg(unix)]
+    let mut watchdog = {
+        let deadline = UpdateCfg::load(&d.cfg.config_dir)
+            .map_or(DEFAULT_SERVE_DEADLINE_S, |c| c.serve_deadline_s);
+        start_watchdog(&rt.root.join("boots.log"), sha, started_ms, deadline)
+    };
     // Tell the monitors this is on purpose and how long it takes. Only a message, and a wait of
     // at most two seconds for the sessions to flush it; nothing about the update changes.
     crate::restart_notice::announce(d, "update", sha, crate::restart_notice::FLUSH_BOUND);
     let err = mason_platform::process::replace_process(Command::new(exe).args(&args));
     // Still here: the exec failed. Put things back.
+    #[cfg(unix)]
+    if let Some(w) = watchdog.as_mut() {
+        let _ = w.kill();
+        let _ = w.wait();
+    }
     let _ = std::fs::remove_file(&marker);
     if let Some(s) = &staged {
         s.revert();
@@ -3663,6 +3788,65 @@ mod tests {
         Runtimes::write_compat_within(&d, Duration::from_millis(500));
         assert!(!d.join("COMPAT").exists());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    fn run_watchdog(log: &str, pid: u32, since: u64, deadline: u64) -> std::process::ExitStatus {
+        Command::new("/bin/sh")
+            .arg("-c")
+            .arg(WATCHDOG_SH)
+            .arg("w")
+            .arg(log)
+            .arg("abc")
+            .arg(pid.to_string())
+            .arg(since.to_string())
+            .arg(deadline.to_string())
+            .status()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_watchdog_kills_a_successor_that_never_serves() {
+        let d = std::env::temp_dir().join(format!("mason-wd-kill-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("boots.log");
+        std::fs::write(&log, "100 abc start\n50 abc reached-serving\n").unwrap();
+        let mut dummy = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+        assert!(run_watchdog(log.to_str().unwrap(), dummy.id(), 100, 1).success());
+        // Killed by SIGKILL: no exit code.
+        assert!(dummy.wait().unwrap().code().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_watchdog_exits_and_spares_a_successor_that_serves() {
+        let d = std::env::temp_dir().join(format!("mason-wd-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("boots.log");
+        std::fs::write(&log, "100 abc start\n120 abc reached-serving\n").unwrap();
+        let mut dummy = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+        assert!(run_watchdog(log.to_str().unwrap(), dummy.id(), 100, 30).success());
+        assert!(dummy.try_wait().unwrap().is_none(), "still alive");
+        let _ = dummy.kill();
+        let _ = dummy.wait();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_held_or_pegged_syspolicyd_refuses_a_takeover() {
+        assert!(syspolicyd_refusal(true, None).is_some());
+        assert!(syspolicyd_refusal(false, Some((400, 300, Some(1)))).is_some());
+        assert!(syspolicyd_refusal(false, Some((20, 300, None))).is_none());
+        assert!(syspolicyd_refusal(false, None).is_none());
+    }
+
+    #[test]
+    fn a_killed_successor_counts_as_a_crash_for_rollback() {
+        // The watchdog's kill leaves a `start` with no `healthy`: three in five minutes roll back.
+        let log = crashed("new");
+        assert_eq!(crash_rule(&log, "new", 180_000), Some(Rule::Short));
     }
 
     #[cfg(unix)]
@@ -4775,7 +4959,9 @@ mod tests {
         // Lost by a restart: waited for.
         assert!(w(&brow("promoting", 1, 50)));
         assert!(w(&brow("verifying", 2, 50)));
-        assert!(w(&brow("red", 1, 50)));
+        // A red split is reopened from its recorded round, in any round (#3084).
+        assert!(!w(&brow("red", 1, 50)));
+        assert!(!w(&brow("red", 3, 50)));
         // One that began after the wait did never extends it.
         assert!(!w(&brow("promoting", 1, 150)));
         // A row a dead daemon left (its project runs nothing) is not waited for.

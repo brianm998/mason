@@ -1534,6 +1534,20 @@ const STEPS: &[&str] = &[
     // (#3021) Whether a batch went red in its first verification round, so the batch size can
     // follow the recent red rate across restarts. Additive.
     "ALTER TABLE batches ADD COLUMN went_red INTEGER NOT NULL DEFAULT 0;",
+    // (#3012) What `verify = "after"` keeps across a restart: the hold a red post-land run put on
+    // admitting new tasks (one row per project), and the landings still waiting for a post-land
+    // run (a row leaves when its run has finished). Additive.
+    "CREATE TABLE postland_holds (
+         project TEXT PRIMARY KEY,
+         reason  TEXT NOT NULL,
+         fix     INTEGER
+     );
+     CREATE TABLE postland_pending (
+         project TEXT NOT NULL,
+         batch   INTEGER NOT NULL,
+         commit_sha TEXT NOT NULL,
+         PRIMARY KEY (project, batch)
+     );",
     // (#2871) What each test of a daemon-run snapshot run did, per tree, suite definition and
     // host kind: passed names, names seen red on the tree (any host), and the total a run
     // that finished every shard executed. Additive.

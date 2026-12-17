@@ -1723,6 +1723,45 @@ fn freeze_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, St
         .collect()
 }
 
+/// The page for a landing that stays frozen: raised once a freeze is older than `delay_ms`
+/// (`[notify] frozen_page_after_min`) and the recovery ladder has run out for its fix task, or no
+/// fix task is moving. It names the freeze, the fix task, the last failure line and what the
+/// ladder tried, and clears with the freeze. `now` is passed in.
+pub fn frozen_page_alerts(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+    delay_ms: u64,
+) -> Vec<(String, String, String)> {
+    let mut out = vec![];
+    for f in d.store.freezes().unwrap_or_default() {
+        let age = now.saturating_sub(f.since);
+        if age <= delay_ms {
+            continue;
+        }
+        let (spent, failure, tried) = crate::fallback::freeze_ladder(d, w, &f);
+        if !spent {
+            continue;
+        }
+        let fix = match f.fix_task.and_then(|n| w.tasks.get(&TaskId(n)).map(|t| (n, t))) {
+            Some((n, t)) => format!("fix task #{n} is {}", format!("{:?}", t.state).to_lowercase()),
+            None => "there is no fix task".to_string(),
+        };
+        out.push((
+            format!("landing-frozen:{}", f.project),
+            "landing_frozen".into(),
+            format!(
+                "{}: landing has been frozen for {} min ({}); {fix}; last failure: {}; the ladder tried: {tried}",
+                f.project,
+                age / 60_000,
+                f.reason,
+                failure.as_deref().unwrap_or("none recorded"),
+            ),
+        ));
+    }
+    out
+}
+
 /// Whether recovery is acting on the failed task `t` and nothing is yet for the owner: its latest
 /// recovery row of this failure is `waiting` (an automatic retry), or `session` / `attached` with
 /// a diagnosis running or held now, and no card or hand-off exists (task 2103).
@@ -1889,6 +1928,13 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     crate::views::Ctx::new(d, &w).sweep_stuck();
     out.extend(d.landing().attention());
     out.extend(freeze_alerts(d, &w));
+    if d.store.freezes().is_ok_and(|f| !f.is_empty()) {
+        let delay = crate::notify::load(d).map_or(
+            crate::notify::DEFAULT_FROZEN_PAGE_MIN * 60_000,
+            |s| s.frozen_page_ms,
+        );
+        out.extend(frozen_page_alerts(d, &w, now_ms(), delay));
+    }
     out.extend(ceiling_alerts(d, &w));
     out.extend(wait_alerts(d));
     out.extend(
@@ -1924,6 +1970,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
         now_ms(),
     ));
     out.extend(stall_alert(d.last_big_stall(), now_ms()));
+    out.extend(crate::remote::gha_drift_alert());
     let threshold = d.cfg.launch_frozen.as_millis() as u64;
     if d.cfg.launch_frozen_alert {
         out.extend(launch_frozen_alert(

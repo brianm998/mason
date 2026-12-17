@@ -4147,6 +4147,90 @@ impl Store {
         })
     }
 
+    /// Keep the hold a red post-land run put on a project (#3012); one row per project.
+    pub fn put_postland_hold(
+        &self,
+        project: &str,
+        reason: &str,
+        fix: Option<u64>,
+    ) -> Result<(), StoreError> {
+        let (p, r) = (project.to_string(), reason.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix) VALUES (?1,?2,?3)",
+                params![p, r, fix.map(|f| f as i64)],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// End a project's post-land hold.
+    pub fn clear_postland_hold(&self, project: &str) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute("DELETE FROM postland_holds WHERE project = ?1", params![p])
+                .map(|_| ())
+        })
+    }
+
+    /// Every kept post-land hold: `(project, reason, fix task)`.
+    pub fn postland_holds(&self) -> Result<Vec<(String, String, Option<u64>)>, StoreError> {
+        self.read(|c| {
+            let mut q =
+                c.prepare("SELECT project, reason, fix FROM postland_holds ORDER BY project")?;
+            let rows = q.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, Option<i64>>(2)?.map(|f| f as u64),
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// A landing waits for its post-land run (#3012).
+    pub fn add_postland_pending(
+        &self,
+        project: &str,
+        batch: u64,
+        commit: &str,
+    ) -> Result<(), StoreError> {
+        let (p, c2) = (project.to_string(), commit.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO postland_pending(project, batch, commit_sha) VALUES (?1,?2,?3)",
+                params![p, batch as i64, c2],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The post-land run of a landing has finished: it is not owed any more.
+    pub fn done_postland_pending(&self, project: &str, batch: u64) -> Result<(), StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM postland_pending WHERE project = ?1 AND batch = ?2",
+                params![p, batch as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Landings still owed a post-land run: `(project, batch, commit)`, in landing order.
+    pub fn postland_pending(&self) -> Result<Vec<(String, u64, String)>, StoreError> {
+        self.read(|c| {
+            let mut q = c.prepare(
+                "SELECT project, batch, commit_sha FROM postland_pending ORDER BY project, batch",
+            )?;
+            let rows = q.query_map([], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// A task waits in its test step because the base is red the same way (one row per task).
     pub fn put_base_red(&self, w: &BaseRedWait) -> Result<(), StoreError> {
         let w = w.clone();
