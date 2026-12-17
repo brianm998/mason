@@ -962,7 +962,7 @@ pub(super) fn run_remote(
                 output: String::new(),
                 stop: match why {
                     rm::StopWhy::Skipped => Stop::Skipped,
-                    rm::StopWhy::Gone => Stop::Gone,
+                    rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
                 },
                 timed_out: false,
                 stalled: None,
@@ -1041,17 +1041,26 @@ pub(super) fn run_on_node(
     let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
     // Which group of a multi-group batch command runs (display only, #2258).
     let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+    let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
     // The build comes first in the job: its output counts the build (display only).
     let mut building = build
         .and(run)
         .zip(watch)
         .map(|(r, w)| crate::buildfeed::BuildFeed::of_suite(d, r, &w.name));
-    let mut on_output = |_: u64, b: &[u8]| {
+    let mut on_output = |off: u64, b: &[u8]| {
+        // Output the node streams back is output: it restarts the quiet clock like a local
+        // run's (a lint run's quiet build showed "no output for 5 min" with a fresh log).
+        if let Some(run) = run {
+            d.progress_observe(run, id, off, b);
+        }
         if let Some(bf) = building.as_mut() {
             bf.feed(b);
         }
         if let Some(g) = groups.as_mut() {
             g.feed(b);
+        }
+        if let Some(l) = lint.as_mut() {
+            l.feed(b);
         }
         if let (Some(run), Some(l)) = (run, live.as_mut()) {
             l.feed(b);
@@ -1130,7 +1139,7 @@ pub(super) fn run_on_node(
             output: String::new(),
             stop: match why {
                 rm::StopWhy::Skipped => Stop::Skipped,
-                rm::StopWhy::Gone => Stop::Gone,
+                rm::StopWhy::Gone | rm::StopWhy::Detached => Stop::Gone,
             },
             timed_out: false,
             stalled: None,
@@ -1335,6 +1344,7 @@ pub(super) fn run_hosted_once(
             let mut live = watch.and_then(|w| LiveCount::new(w.parser, w));
             // Which group of a multi-group batch command runs (display only, #2258).
             let mut groups = crate::batch_progress::GroupFeed::new(id, cmd);
+            let mut lint = crate::batch_progress::LintFeed::new(id, cmd);
             let name = watch.map(|w| w.name.clone()).unwrap_or_default();
             // A suite's build run: its output counts units compiled (display only).
             let mut building = crate::buildfeed::building_now()
@@ -1345,6 +1355,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(&old);
+                }
+                if let Some(l) = lint.as_mut() {
+                    l.feed(&old);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(&old);
@@ -1362,6 +1375,9 @@ pub(super) fn run_hosted_once(
                 }
                 if let Some(g) = groups.as_mut() {
                     g.feed(b);
+                }
+                if let Some(x) = lint.as_mut() {
+                    x.feed(b);
                 }
                 if let Some(l) = live.as_mut() {
                     l.feed(b);
@@ -2502,22 +2518,54 @@ pub(super) struct Phased {
     pub(super) notes: Vec<String>,
 }
 
+/// Which run of a round `run_phases` asks for.
+pub(super) enum Part<'a> {
+    /// The fail-first phase's own suite copy.
+    First(&'a Suite),
+    /// The round's pick. `Some(names)`: the fail-first phase ran these green already, so the
+    /// rest skips them (see [`skip_ran_names`]) when the suite can.
+    Rest(Option<&'a [String]>),
+}
+
+/// `suite` with `names` left out of its run, or `None` when it cannot: it has no `skip`
+/// template with `{skips}` (a `{tests}` template names tests another way), or no names. The
+/// copy keeps the template with the names baked in, so known-red skips add to them, and its
+/// minimum is lowered by the tests that already ran, so a rest run that skips everything is
+/// still held to the rest of the minimum.
+pub(super) fn skip_ran_names(suite: &Suite, names: &[String]) -> Option<Suite> {
+    let t = suite.skip.as_deref()?;
+    if names.is_empty() || !t.contains("{skips}") || t.contains("{tests}") {
+        return None;
+    }
+    let extra: String = names
+        .iter()
+        .map(|n| format!(" --skip {}", quote(n)))
+        .collect();
+    let baked = t.replace("{skips}", &format!("{{skips}}{extra}"));
+    let mut s = suite.clone();
+    // `skip_command` fills nothing for no tests, so the names are filled in by hand.
+    s.command = t.replace("{skips}", extra.trim_start());
+    s.skip = Some(baked);
+    s.min_tests = s.min_tests.saturating_sub(names.len() as u32);
+    Some(s)
+}
+
 /// Run `first`, then the rest unless the first ended the round. `run` runs the suite copy it
-/// is given, or with `None` the round's whole pick.
+/// is given, or the round's whole pick.
 pub(super) fn run_phases(
     first: Option<&FirstPhase>,
-    run: &mut dyn FnMut(Option<&Suite>) -> SuiteRun,
+    run: &mut dyn FnMut(Part<'_>) -> SuiteRun,
 ) -> Phased {
     let Some(f) = first else {
         return Phased {
-            ran: run(None),
+            ran: run(Part::Rest(None)),
             first_ms: None,
             red_first: false,
             notes: vec![],
         };
     };
     let started = std::time::Instant::now();
-    let r = run(Some(&f.suite));
+    let r = run(Part::First(&f.suite));
     let first_ms = Some(started.elapsed().as_millis() as u64);
     if first_phase_ends(&r, f.required) {
         let mut red_first = false;
@@ -2547,6 +2595,14 @@ pub(super) fn run_phases(
             notes: vec![],
         };
     }
+    // Tests that ran green are not run again; a run that matched none, or a skip, ran nothing.
+    let ran_green = matches!(
+        r,
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Flaky | SuiteOutcome::Excused | SuiteOutcome::Proven,
+            ..
+        }
+    );
     let mut notes = vec![format!(
         "{}: the fail-first phase of {} test(s) did not end the round",
         f.suite.name,
@@ -2561,7 +2617,7 @@ pub(super) fn run_phases(
         notes.extend(n);
     }
     Phased {
-        ran: run(None),
+        ran: run(Part::Rest(ran_green.then_some(f.names.as_slice()))),
         first_ms,
         red_first: false,
         notes,
@@ -3577,8 +3633,9 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 let mut run_cargo = || {
                     run_phases(first.as_ref(), &mut |part| {
                         let own;
+                        let rest_skipping;
                         let (as_who, part_suite) = match part {
-                            Some(p1) => {
+                            Part::First(p1) => {
                                 // Its own run ids, so neither phase takes the other's for its own.
                                 let mut w = who.clone();
                                 w.id_prefix.push('f');
@@ -3586,7 +3643,15 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                                 own = w;
                                 (&own, p1)
                             }
-                            None => (runner, run_suite_def),
+                            Part::Rest(ran) => {
+                                match ran.and_then(|n| skip_ran_names(run_suite_def, n)) {
+                                    Some(rest) => {
+                                        rest_skipping = rest;
+                                        (runner, &rest_skipping)
+                                    }
+                                    None => (runner, run_suite_def),
+                                }
+                            }
                         };
                         run_suite(
                             as_who,
@@ -5569,6 +5634,92 @@ mod attempts_tests {
         assert_ne!(a, run_key_for(d.path(), "cargo test -p x"));
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(a, run_key_for(d.path(), "cargo test"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_testing::ParserKind;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn skipping(min_tests: u32, skip: Option<&str>) -> Suite {
+        let mut s = Suite::new("cargo", "cargo test --workspace", ParserKind::Regex);
+        s.min_tests = min_tests;
+        s.skip = skip.map(String::from);
+        s
+    }
+
+    fn green() -> SuiteRun {
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Proven,
+            results: None,
+            notes: vec![],
+        }
+    }
+
+    #[test]
+    fn green_first_phase_names_are_skipped_in_the_rest() {
+        let s = skipping(0, Some("cargo test --workspace -- {skips}"));
+        let rest = skip_ran_names(&s, &names(&["a::b", "c::d"])).unwrap();
+        assert_eq!(
+            rest.command,
+            "cargo test --workspace -- --skip 'a::b' --skip 'c::d'"
+        );
+        // Known-red skips added later keep the names.
+        let t = rest.skip.as_deref().unwrap();
+        let both = crate::knownred::skip_command(t, &names(&["x::y"])).unwrap();
+        assert_eq!(
+            both,
+            "cargo test --workspace -- --skip 'x::y' --skip 'a::b' --skip 'c::d'"
+        );
+        // No template, a `{tests}` template, or no names: nothing to skip.
+        assert!(skip_ran_names(&skipping(0, None), &names(&["a"])).is_none());
+        assert!(skip_ran_names(&skipping(0, Some("x {tests}")), &names(&["a"])).is_none());
+        assert!(skip_ran_names(&s, &[]).is_none());
+    }
+
+    #[test]
+    fn red_first_phase_leaves_the_rest_unchanged() {
+        let s = skipping(0, Some("cargo test -- {skips}"));
+        let mut f = Suite::new("cargo", "x", ParserKind::Regex);
+        f.rerun = Some("cargo test -- {tests}".into());
+        let first = FirstPhase {
+            suite: f,
+            names: names(&["a"]),
+            required: false,
+        };
+        let vacuous = || SuiteRun::Product {
+            feedback: String::new(),
+            failing: vec![],
+            red: Some((RedKind::Vacuous, String::new())),
+        };
+        for (r, skips) in [(green as fn() -> SuiteRun, true), (vacuous, false)] {
+            let mut seen = None;
+            let mut calls = 0;
+            run_phases(Some(&first), &mut |part| match part {
+                Part::First(_) => r(),
+                Part::Rest(ran) => {
+                    calls += 1;
+                    seen = Some(ran.and_then(|n| skip_ran_names(&s, n)).is_some());
+                    green()
+                }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(seen, Some(skips));
+        }
+    }
+
+    #[test]
+    fn rest_skip_keeps_the_min_tests_check() {
+        let s = skipping(5, Some("cargo test -- {skips}"));
+        let rest = skip_ran_names(&s, &names(&["a", "b"])).unwrap();
+        assert_eq!(rest.min_tests, 3);
+        let rest = skip_ran_names(&s, &names(&["a", "b", "c", "d", "e", "f"])).unwrap();
+        assert_eq!(rest.min_tests, 0);
     }
 }
 

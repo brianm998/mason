@@ -16,10 +16,10 @@ struct SettingsPage: View {
         RestoringScroll(model: model, ready: model.settings != nil) {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 Text("Settings").font(theme.title())
-                if let n = model.settingsNotice {
-                    Text(n).font(theme.body()).foregroundStyle(theme.muted)
-                        .accessibilityIdentifier("settings:notice")
-                }
+                // Always drawn, so a save clearing and then setting the notice never moves what is below.
+                Text(model.settingsNotice ?? " ").font(theme.body()).foregroundStyle(theme.muted)
+                    .frame(minHeight: 20, alignment: .topLeading)
+                    .accessibilityIdentifier("settings:notice")
                 review()
                 if let s = model.settings {
                     proposals(s)
@@ -52,6 +52,13 @@ struct SettingsPage: View {
         }
     }
 
+    /// A number the daemon keeps: minus, plus and a number to click and type over (`NumberEntry`).
+    func number(_ before: String, _ after: String = "", unit: String = "", enabled: Bool = true, value: Int, range: ClosedRange<Int>,
+                step: Int = 1, id: String, set: @escaping (Int) -> Void) -> some View {
+        NumberEntry(before: before, after: after, unit: unit, value: value, range: range, step: step, id: id, enabled: enabled,
+                    answers: model.settingsAnswers, set: set)
+    }
+
     func choice(_ title: String, _ id: String, value: String, options: [String], _ pick: @escaping (String) -> Void) -> some View {
         Picker(title, selection: Binding(get: { value }, set: pick)) {
             ForEach(options, id: \.self) { Text($0).tag($0) }
@@ -73,10 +80,8 @@ struct SettingsPage: View {
                     model.changeProjectSetting(SettingsPayload.introspection(key: k, value: $0))
                 }
             }
-            Stepper("At most \(s.perTask) per task", value: Binding(get: { s.perTask }, set: { model.changeProjectSetting(SettingsPayload.cap(key: "per_task", value: max(1, $0))) }), in: 1...50)
-                .font(theme.body())
-            Stepper("At most \(s.perDay) per day", value: Binding(get: { s.perDay }, set: { model.changeProjectSetting(SettingsPayload.cap(key: "per_day", value: max(1, $0))) }), in: 1...500)
-                .font(theme.body())
+            number("At most", "per task", value: s.perTask, range: 1...50, id: "settings:per-task") { model.changeProjectSetting(SettingsPayload.cap(key: "per_task", value: $0)) }
+            number("At most", "per day", value: s.perDay, range: 1...500, id: "settings:per-day") { model.changeProjectSetting(SettingsPayload.cap(key: "per_day", value: $0)) }
         }
     }
 
@@ -92,8 +97,7 @@ struct SettingsPage: View {
     func tracker(_ s: SettingsSnapshot) -> some View {
         section("Issue tracker", theme: theme) {
             if let t = s.tracker {
-                Stepper("Look every \(t.intervalS) s", value: Binding(get: { t.intervalS }, set: { model.changeProjectSetting(SettingsPayload.tracker(key: "interval_s", value: max(1, $0))) }), in: 5...3600, step: 5)
-                    .font(theme.body())
+                number("Look every", unit: " s", value: t.intervalS, range: 5...3600, step: 5, id: "settings:tracker:interval") { model.changeProjectSetting(SettingsPayload.tracker(key: "interval_s", value: $0)) }
                 choice("import as", "settings:tracker:import_as", value: t.importAs, options: SettingsSnapshot.dispositions) {
                     model.changeProjectSetting(SettingsPayload.tracker(key: "import_as", value: $0))
                 }
@@ -130,10 +134,7 @@ struct SettingsPage: View {
                     .font(theme.body())
                     .accessibilityIdentifier("settings:in-flight:none")
                 if f.cap != nil {
-                    Stepper("At most \(n) tasks in flight", value: Binding(get: { n },
-                        set: { model.changeProjectSetting(SettingsPayload.inFlightCap(max(1, min(200, $0)))) }), in: 1...200)
-                        .font(theme.body())
-                        .accessibilityIdentifier("settings:in-flight:cap")
+                    number("At most", "tasks in flight", value: n, range: 1...200, id: "settings:in-flight:cap") { model.changeProjectSetting(SettingsPayload.inFlightCap($0)) }
                 }
                 Text(f.line).font(theme.body()).foregroundStyle(theme.muted)
                     .accessibilityIdentifier("settings:in-flight:line")
@@ -235,10 +236,8 @@ struct ReviewSectionBody: View {
                 .font(theme.body())
                 .disabled(!review.enabled)
                 .accessibilityIdentifier("settings:review:at")
-            Stepper(review.everyText, value: Binding(get: { review.everyDays }, set: { change(SettingsPayload.reviewEvery(days: min(30, max(1, $0)))) }), in: 1...30)
-                .font(theme.body())
-                .disabled(!review.enabled)
-                .accessibilityIdentifier("settings:review:every")
+            NumberEntry(before: "Every", after: review.everyDays == 1 ? "day" : "days", value: review.everyDays, range: 1...30,
+                        id: "settings:review:every", enabled: review.enabled, answers: model.settingsAnswers) { change(SettingsPayload.reviewEvery(days: $0)) }
             HStack(spacing: theme.spacing) {
                 ForEach(ReviewSettings.presets, id: \.days) { p in
                     Button(p.name) { change(SettingsPayload.reviewEvery(days: p.days)) }
