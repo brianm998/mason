@@ -1139,6 +1139,7 @@ s296.sh	e2e	-	Registered first with the running masond ;; Registered second with
 s2966.sh	e2e	-p mason-daemon --test it -- --exact doc_test_packages::doc_test_package_list_matches_the_sources ;; -p mason-daemon --test it -- --exact doc_test_packages::fence_rules_match_rustdoc	-	n	n	-	-
 s297.sh	cargo-manifest	-p mason-daemon --test it -- a_multi_select ;; -p mason-adapter-api --lib -- multi_select pick_many ;; -p mason-pipeline --bin mason -- a_list_of_options_is_one_answer	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s298.sh	dead	-	-	n	n	-	-
+s2981.sh	cargo+text	-p mason-daemon --lib batch_progress::	^Summary:  ;; lint step $k of 7:  ;; CARGO_TERM_PROGRESS_WHEN=always	n	n	-	mentions docs/stages
 s2985.sh	e2e	-	TestingPauseTests ;; MasonMonitorPackageTests.xctest ;; with 0 failures	n	n	-	-
 s299-real.sh	e2e	-	-	n	n	-	-
 s299.sh	e2e	-	$name ;; echo \ ;; device-sample/ios ;; device-sample/android	n	n	-	calls repo gate: bash scripts/check-spdx.sh
@@ -1147,6 +1148,11 @@ s3001.sh	cargo-manifest	-p mason-daemon --lib -- --exact suites::narrow::landing
 s3002.sh	e2e	-p mason-daemon --lib -- --exact suites::in_place_tests::a_pass_in_place_is_flaky_and_dispatches_nothing suites::in_plac	-	n	n	-	-
 s3003.sh	cargo-manifest	-p mason-daemon --lib -- --exact suites::run::light_beside_tests::light_beside_picks_the_suites_that_need_nothing_of_the ;; -p mason-daemon --test it -- --exact suites_beside::fmt_runs_beside_cargo_workspace_and_the_step_is_green_with_both suit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3005.sh	cargo-manifest	-p mason-store --test test_times -- --exact medians_by_host_keep_each_hosts_runs_and_fall_back_to_unknown the_slowest_li ;; -p mason-store --test migration_lock ;; -p mason-daemon --lib -- --exact suites::narrow::shard_weight_tests::shards_balance_on_github_times_not_a_nodes report::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3006.sh	cargo-manifest	-p mason-daemon --lib -- --exact suites::evidence::pay_queue_tests::owner_requests_go_first_in_the_order_made_after_the_ ;; -p mason-daemon --test it -- --exact debt_requests::owner_requests_are_queued_and_answered_at_once_then_paid_in_order ;; -p mason-pipeline --bin mason -- --exact debt_run_report_tests::queued_exits_zero_with_the_hint debt_run_report_tests::p	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3021.sh	cargo-manifest	-p mason-daemon --lib covmap:: -- --exact covmap::tests::ignored_pids_follow_build_tools_and_their_children ;; -p mason-daemon --lib covmap:: -- --exact covmap::tests::reads_by_build_tools_are_dropped_and_other_children_kept	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3027.sh	cargo-manifest	-p mason-daemon --test it -- --exact nested_cargo_env::removals_list_only_the_test_variables nested_cargo_env::stripping ;; -p mason-adapters --test smoke -- --exact nested_cargo_env_removals_list_only_the_test_variables	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3028.sh	cargo-manifest	-p mason-daemon --test it -- --exact crash_gates::the_gated_develop_script_waits_on_a_gate_and_has_no_fixed_sleep	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3029.sh	text-lint	-	$t ;; SessionStepper( ;; ^android = "done" ;; ^Summary:	n	n	-	mentions docs/stages
 s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3056.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_exit_map::map_picks_join_own_scripts landing_exit_map::no_map_or_stale_map_ ;; -p mason-daemon --lib -- --exact exitcov_job::tests::shard_push_uses_the_covmap_credentials	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s312.sh	cargo-manifest	-p mason-definition --lib -- worktree_setup_is_the_command_steps_before_the_first_agent_change ;; -p mason-daemon --test it -- paying_a_debt_runs_the_worktree_setup_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

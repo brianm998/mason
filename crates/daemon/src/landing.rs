@@ -2738,6 +2738,40 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .unwrap_or_default()
 }
 
+/// File in a task directory: the semantic findings of the last send-back and the head they were for.
+const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
+
+/// Is `findings` the very set the last semantic send-back of `task` gave, for the same head?
+fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) -> bool {
+    let Some(head) = head else { return false };
+    let Ok(text) = std::fs::read_to_string(d.task_dir(task).join(SEMANTIC_SENT_FILE)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v["head"].as_str() == Some(head)
+        && v["findings"].as_array().is_some_and(|a| {
+            a.iter().filter_map(|x| x.as_str()).eq(findings.iter().map(String::as_str))
+        })
+}
+
+/// Remember what a semantic send-back said, so a restart keeps it.
+fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
+    let Some(head) = head else { return };
+    let v = serde_json::json!({ "head": head, "findings": findings });
+    let _ = std::fs::create_dir_all(d.task_dir(task));
+    let _ = std::fs::write(d.task_dir(task).join(SEMANTIC_SENT_FILE), v.to_string());
+}
+
+/// What the task's submission said about itself (`change.json`), if anything.
+fn submission_summary(dir: &std::path::Path) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("change.json")).ok()?).ok()?;
+    let s = v["summary"].as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 /// What `task`'s change breaks in the base tip that no text conflict shows (#2926).
 fn semantic_base_of(d: &Daemon, pid: ProjectId, task: u64) -> Vec<String> {
     d.landing
@@ -3323,14 +3357,29 @@ fn form_and_start(
                 // batch tries it (#2926).
                 let broken = semantic_base_of(d, pid, w.task.0);
                 if !broken.is_empty() {
+                    let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     take(d, pid, w.task);
+                    if repeated_semantic(d, w.task, head.as_deref(), &broken) {
+                        let said = submission_summary(&d.task_dir(w.task));
+                        deliver(
+                            d,
+                            w.task,
+                            Verdict::Failed(format!(
+                                "the same semantic finding again with no change to the task: the finding may be false, the owner decides{}\n- {}",
+                                said.map(|s| format!(" (submission: {s})")).unwrap_or_default(),
+                                broken.join("\n- ")
+                            )),
+                        );
+                        continue;
+                    }
+                    record_semantic(d, w.task, head.as_deref(), &broken);
                     deliver(
                         d,
                         w.task,
                         Verdict::Conflict {
                             reason: format!("breaks code on the base: {}", broken[0]),
                             feedback: format!(
-                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again.",
+                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again. If you believe a finding is false, resubmit without changes and say why in the submission; the owner will see it.",
                                 broken.join("\n- ")
                             ),
                         },
@@ -4157,12 +4206,32 @@ fn task_is_open(s: mason_core::State) -> bool {
     )
 }
 
-/// Tasks (id, title, state) whose title names `test`.
+/// Whether `title` names the failing test `name` as a whole name: a full test path (it has
+/// `::`) or an exit-script id (`s` and digits), with no letter, digit or `_` next to it. A bare
+/// word that is no test path (`build`, `lint`, a suite name) names nothing, so it never covers
+/// a title that merely contains it.
+fn covers_name(title: &str, name: &str) -> bool {
+    let script = name.len() > 1
+        && name.starts_with('s')
+        && name[1..].bytes().all(|b| b.is_ascii_digit());
+    if !(name.contains("::") || script) {
+        return false;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = title.as_bytes();
+    title.match_indices(name).any(|(i, m)| {
+        let before = i == 0 || !word(bytes[i - 1]);
+        let after = bytes.get(i + m.len()).is_none_or(|b| !word(*b));
+        before && after
+    })
+}
+
+/// Tasks (id, title, state) whose title names `test` as a whole name.
 fn naming<'a>(
     tasks: &'a [(u64, String, mason_core::State)],
     test: &'a str,
 ) -> impl Iterator<Item = &'a (u64, String, mason_core::State)> {
-    tasks.iter().filter(move |t| t.1.contains(test))
+    tasks.iter().filter(move |t| covers_name(&t.1, test))
 }
 
 /// An open task whose title names every failing test: the fix already filed (none when no
@@ -12771,7 +12840,20 @@ impl Runner {
             log_dir,
             &open,
         );
-        let reason = format!("after batch #{batch_id} found the base red: {why}");
+        let globs: Vec<String> = self
+            .d
+            .current_def(self.pid)
+            .testing
+            .suites
+            .iter()
+            .filter(|s| vr.failed.contains(&s.name))
+            .flat_map(|s| s.ci_jobs.iter().cloned())
+            .collect();
+        let reason = crate::base_red_lift::with_trailer(
+            &format!("after batch #{batch_id} found the base red: {why}"),
+            &commit,
+            &globs,
+        );
         let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
         if !crate::base_red_once::record_confirmed(
             &self.d,
@@ -13640,16 +13722,28 @@ impl Runner {
         // lands while it goes on.
         let mut red = red;
         let mut red_pair = red_pair;
+        // A small batch on suites that run off this Mac: each member but the last alone, all
+        // at once, instead of halving (probe k of N, in the split progress). The runner takes
+        // three sets at a time, so a batch of four fits in one round.
+        let probe_members = side_by_side && ids.len() > 1 && ids.len() <= 4;
+        let mut red_probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+            let n = sets.len();
+            let mut out = red_many(sets);
+            out.resize(n, false);
+            out
+        };
         // Nothing lands early on this path: the sub-batch search above is the one that does.
         let mut passed = |_: &[u64]| {};
         let found = if let [one] = ids[..] {
             // One task blamed by impact: it is run before it is parked (#2397).
             plan::pin_single(one, &mut red, &mut shares)
         } else {
-            plan::pin_early_checked(
+            plan::pin_early_probed(
                 &ids,
                 guess,
                 &mut red,
+                probe_members
+                    .then_some(&mut red_probe as &mut dyn FnMut(&[Vec<u64>]) -> Vec<bool>),
                 side_by_side
                     .then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
                 &mut passed,
@@ -16566,14 +16660,59 @@ mod tests {
     fn an_open_task_naming_every_failing_test_is_the_fix() {
         use mason_core::State;
         let tasks = vec![
-            (1, "Fix t_one and t_two".to_string(), State::Testing),
-            (2, "Fix t_three".to_string(), State::Landed),
+            (1, "Fix a::t_one and a::t_two".to_string(), State::Testing),
+            (2, "Fix a::t_three".to_string(), State::Landed),
         ];
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_two"])), Some(1));
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_x"])), None);
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_three"])), None);
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["a::t_one", "a::t_two"])),
+            Some(1)
+        );
+        assert_eq!(open_fix_covering(&tasks, &n(&["a::t_one", "a::t_x"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["a::t_three"])), None);
         assert_eq!(open_fix_covering(&tasks, &[]), None);
+    }
+
+    #[test]
+    fn a_bare_word_failing_name_covers_no_task_title() {
+        use mason_core::State;
+        let tasks = vec![(
+            1,
+            "Landing: a landing config the build cannot read".to_string(),
+            State::Testing,
+        )];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_fix_covering(&tasks, &n(&["build"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["landing"])), None);
+    }
+
+    #[test]
+    fn a_full_test_path_in_a_title_still_covers_it() {
+        use mason_core::State;
+        let tasks = vec![(
+            7,
+            "Fix landing::tests::it_works (red)".to_string(),
+            State::Testing,
+        )];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["landing::tests::it_works"])),
+            Some(7)
+        );
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["landing::tests::it_work"])),
+            None
+        );
+    }
+
+    #[test]
+    fn an_exit_script_id_matches_only_as_a_whole_word() {
+        use mason_core::State;
+        let tasks = vec![(3, "Repair s123 and s45".to_string(), State::Testing)];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_fix_covering(&tasks, &n(&["s123"])), Some(3));
+        assert_eq!(open_fix_covering(&tasks, &n(&["s12"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["s45"])), Some(3));
     }
 
     #[test]
