@@ -36,8 +36,23 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
             return exe;
         }
     }
+    // A sharded run's build job shipped the binaries (`scripts/test-shard.py --prebuilt`) and
+    // names where they are: a nested build here would recompile the workspace per shard.
+    if let Some(dir) = std::env::var_os("MASON_PREBUILT_BINS") {
+        let exe = PathBuf::from(dir).join(name);
+        if exe.exists() {
+            return exe;
+        }
+    }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap();
+    // The suite's build step built every helper (#2891): use it, run no nested cargo.
+    let flagged = std::env::var_os("MASON_TEST_HELPERS_BUILT").is_some();
+    match helper_path(target, name, flagged) {
+        Ok(Some(path)) => return path,
+        Ok(None) => {}
+        Err(e) => panic!("{e}"),
+    }
     let mut built = BUILT.lock().unwrap();
     if !built.iter().any(|b| b == name) {
         let started = Instant::now();
@@ -62,6 +77,25 @@ pub fn bin(package: &str, name: &str) -> PathBuf {
         report_phase(&format!("bin:{name}"), started.elapsed().as_millis());
     }
     target.join(name)
+}
+
+/// Where a helper binary is when the suite's build step built it (`built`): the file under the
+/// profile's `target`, or an error naming that step when it is missing. `Ok(None)` when it was not
+/// built by the suite (a test run by hand): the caller builds it.
+pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<PathBuf>, String> {
+    if !built {
+        return Ok(None);
+    }
+    let path = target.join(name);
+    if path.exists() {
+        Ok(Some(path))
+    } else {
+        Err(format!(
+            "{} is missing: the helper binaries are built by the suite's build step; run \
+             `scripts/build-test-helpers.sh`",
+            path.display()
+        ))
+    }
 }
 
 /// The variables to drop from a nested `cargo`, given the names of the current environment.
@@ -749,6 +783,9 @@ impl Scratch {
         // (s1576). A short one keeps the retries and drops the clock; tests about the backoff
         // set their own.
         c.network_backoff = vec![Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3];
+        // A batch held for want of a network looks again after this long (15 s in production);
+        // tests that hold one would wait it out (#2890).
+        c.network_probe = Duration::from_millis(200);
         c
     }
 
@@ -1450,7 +1487,9 @@ impl Scratch {
             if let Ok(Some(st)) = m.child.try_wait() {
                 panic!("masond exited early: {st}");
             }
-            self.mason(&["status", "--json"]).status.success()
+            self.mason_within(&["status", "--json"], Duration::from_secs(20))
+                .map(|o| o.status.success())
+                .unwrap_or(false)
         });
     }
 
@@ -1518,7 +1557,12 @@ impl Scratch {
 
     pub fn wait_task(&self, id: u64, state: &str, secs: u64) {
         wait_for(&format!("task {id} to be {state}"), secs, || {
-            let o = self.mason(&["task", "show", &id.to_string(), "--json"]);
+            let Ok(o) = self.mason_within(
+                &["task", "show", &id.to_string(), "--json"],
+                Duration::from_secs(20),
+            ) else {
+                return false; // one slow call is "not yet"
+            };
             if !o.status.success() {
                 return false; // the daemon may be down or restarting
             }

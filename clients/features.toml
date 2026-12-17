@@ -229,11 +229,20 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.home-view]
-description = "On Swift and Compose desktop, Home shows status and version, a Needs you notice and standing approvals, tasks by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, and Compilation. Swift also shows Nodes and Hosts. The Swift phone uses the same order in a single column"
+description = "On Swift and Compose desktop, Home shows status and version, a Needs you notice and standing approvals, task cards by stage, Task graph, the queue hold and Landing preview, then placement, CPU and disk, and Compilation. Swift also shows Nodes and Hosts. The Swift phone uses the same order in a single column"
 swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.home-stage-cards]
+description = "Home's stage lists draw the shared task card, each list folds to its heading and has its own smaller/larger card buttons, kept per list"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "The Android phone Home lists stages as rows; its redesign is #2750"
+platform_reason = "Swift, iOS and Compose desktop draw Home's stage lists as cards; the Android phone still draws rows until its Home redesign lands"
 
 [feature.home-needs-you-button]
 description = "Home counts the questions that need the owner and opens the Needs you page with one button. The notice is hidden when there are no questions"
@@ -469,6 +478,15 @@ android = "todo"
 platform_reason = "The Android phone app has no batch page yet; the Swift, iOS and Compose monitors draw the steps"
 android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
 
+[feature.landing-batch-explain]
+description = "The batch page explains itself: a Red tests section (verdict chips real/flaky and green/red at base, suspects, outcome, first failure line, the split runs that reproduced it) and per suite its scope, placement and a wait-versus-run bar"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose monitor follows in its own task; the Android phone app has no batch page yet"
+android_reason = "Not in the Android phone app yet: it has no landing batch page for it"
+
 [feature.landing-eta]
 description = "A running batch shows when it lands if green and what each red round adds ('lands ~07:25 if green, +~40 min per red round'; while red it counts from the next round), and each planned group of the queue shows 'lands ~HH:MM'"
 swift = "done"
@@ -497,6 +515,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.landing-step-strip]
+description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour; the batch page lists every step and round"
+swift = "done"
+compose = "todo"
+ios = "done"
+android = "todo"
+platform_reason = "The Compose monitor draws the step strip in the follow-up task; the Swift and iOS monitors have it"
+android_reason = "The phone's Landing screen lists tasks as lines, with no batch block to hold a strip"
+
 [feature.landing-lint-step-bar]
 description = "A landing batch's lint run shows which of its seven checks is running and, for clippy, how many crates are built (\"step 6 of 7 (clippy), 120 of 253 crates\"); where a suite's activity reads \"step K of N\" a thin bar is drawn for K/N, with the crate fraction inside the step"
 swift = "done"
@@ -521,6 +548,14 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.landing-batch-badges]
+description = "Every landing batch and planned group shows its rank and priority, a client-only badge, and which batch or task it is kept apart from or waits on, with the reason (predicted conflict, overlap, lane, cap)"
+swift = "todo"
+ios = "todo"
+compose = "todo"
+android = "todo"
+android_reason = "The phone's own Landing screen lists tasks as lines, as for landing-task-cards"
+
 [feature.landing-land-now]
 description = "A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
 swift = "done"
@@ -531,10 +566,10 @@ android = "done"
 [feature.landing-testing-pause]
 description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards; while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first)"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "todo"
 android = "todo"
-platform_reason = "Owner-side landing control built on the Mac monitor first; the other clients follow in later tasks"
+platform_reason = "Owner-side landing control built on the desktop monitors first; the phone clients follow in later tasks"
 android_reason = "The Android monitor has no testing pause dialog yet; a later task adds it"
 
 [feature.landing-close-window]
@@ -869,6 +904,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.planned-restart-countdown]
+description = "When masond restarts on purpose (an update takeover, a restart or a stop) it tells every monitor first; the monitor shows 'masond restarting (update to <hash>) — back in ~N s' with a live countdown, tries once when the daemon is due back, and raises 'daemon down' (and speaks it) only after the due time plus half the downtime (at least 15 s) has passed, saying 'masond did not come back after the update'"
+swift = "done"
+compose = "done"
+ios = "done"
+platform_reason = "The phone app (Android) has no connection banner of this kind: it only says Connection lost, so it never reads the Restarting message"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): PhoneApp.kt only says Connection lost, with no daemon-restart state to count down"
+
 [feature.sidebar-resize]
 description = "The left panel is resized by dragging its divider (220 to 640 before text zoom, the main view keeps 360, the width is remembered per device), and Home and search are pinned above the scrolling list"
 swift = "done"
@@ -878,7 +922,7 @@ android = "n/a"
 android_reason = "A phone has no side panel to drag wider: the sidebar is its own screen"
 
 [feature.sidebar-toggle]
-description = "The left panel is hidden and shown again by a sidebar button at the leading edge of the top bar and by View > Hide Sidebar / Show Sidebar (Ctrl+Cmd+S on a Mac, Ctrl+B elsewhere); the choice and the panel width are remembered, and a tile click or search shows the panel first"
+description = "The left panel is hidden and shown again by a sidebar button (at the upper right of the left panel while it is shown, over the main view's upper left corner while it is hidden) and by View > Hide Sidebar / Show Sidebar (Ctrl+Cmd+S on a Mac, Ctrl+B elsewhere); the choice and the panel width are remembered, and a tile click or search shows the panel first"
 swift = "done"
 compose = "done"
 ios = "n/a"
@@ -1366,13 +1410,20 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.task-graph-wait-edges]
+description = "The task graph draws a diagnosis wait (a failed task that retries when another lands) as a dotted wait edge (GraphEdge.kind \"wait\")"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.task-graph-board]
 description = "Task graph board layout for large graphs: dependency clusters and per-project pools as labelled strips, and an Auto / Timeline / Board layout picker (Subscribe.graph_layout, TaskGraphView.groups)"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "The Compose desktop task (#2757) follows the Swift monitor's look"
+platform_reason = "The Android task (#2758) follows the Compose desktop one"
 android_reason = "The Android task (#2758) follows the Compose desktop one"
 
 [feature.task-graph-card-fit]
@@ -1397,6 +1448,15 @@ platform_reason = "The Android phone graph still draws its own card and scale; i
 compose = "done"
 android = "todo"
 android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
+
+[feature.task-card-waiting-fade]
+description = "A task card whose task waits (for another task to land, or for a resource) is drawn in its usual background colour at reduced saturation; its spoken label and hover panel say what it waits on (TaskRow.waiting_on)"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+platform_reason = "The Android phone graph still draws its own card; iOS and the desktop clients have the shared card"
+android_reason = "The phone graph still draws its own card; it moves to the shared card in a later task"
 
 [feature.task-graph-home-strip]
 description = "A scrollable miniature of the task graph on Home (same zones, headings, cards, edges, hold dashes and badges as the full page, at the smallest card size, in a fixed-height two-way scroll view that opens on the first running card); its '>' opens the full graph page"

@@ -89,8 +89,6 @@ struct Who {
     /// The reuse plan of the suite now running (s707): what it ran is recorded as green or red
     /// against its input keys.
     reuse: Option<Arc<crate::reuse::Plan>>,
-    /// This run is a suite's fail-first phase (s1462): it ran only some of each target's tests.
-    fail_first: bool,
     /// Raised when this run is no longer wanted: its check then says `Gone`. Set for the
     /// exit-scripts run that goes beside the cargo suite, when cargo ends red (#1582).
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -1056,11 +1054,10 @@ fn run_suite_observed(
                     Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
                 );
             }
-            let phase = if who.fail_first { "fail-first" } else { "run" };
             note_phase(
                 who,
                 &suite.name,
-                phase,
+                "run",
                 began,
                 end,
                 runner_counts(who, suite),
@@ -1105,10 +1102,7 @@ fn run_suite_observed(
             report_passes(report, suite, &j.results);
         }
         record_test_times(who, &suite.name, &ran.host, &j.results);
-        // A first phase's filtered executables say nothing of a target's time (s1462).
-        if !who.fail_first {
-            record_target_times(who, &suite.name, &j.output);
-        }
+        record_target_times(who, &suite.name, &j.output);
         record_target_counts(who, &suite.name, &j.output);
         let out = |extra: &str| {
             format!(
@@ -1157,7 +1151,7 @@ fn run_suite_observed(
                     );
                 }
                 // Each target this run built and ran is green on its input key (s707).
-                if let Some(plan) = who.reuse.as_ref().filter(|_| !who.fail_first) {
+                if let Some(plan) = who.reuse.as_ref() {
                     plan.record_green(
                         &d.store,
                         &j.output,

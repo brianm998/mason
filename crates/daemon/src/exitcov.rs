@@ -1119,7 +1119,7 @@ pub fn check_selection(own: &[String], red: &[String]) -> Selection {
 }
 
 /// A script's short name: `scripts/exit/s1719.sh` is `s1719`.
-fn script_id(p: &str) -> &str {
+pub fn script_id(p: &str) -> &str {
     let f = p.rsplit('/').next().unwrap_or(p);
     f.strip_suffix(".sh").unwrap_or(f)
 }
@@ -1283,6 +1283,121 @@ pub fn fits<'a>(
     budget_s: u64,
 ) -> bool {
     estimate_serial_s(ids, weights) <= budget_s
+}
+
+// ---- the landing tier's extra picks (decision 2809) ------------------------------------------
+
+/// The landing exit tier's limit, seconds (`timeout` of `exit-scripts-landing`).
+pub const LANDING_LIMIT_S: u64 = 1200;
+
+/// What the runner keeps back from its budget before it stops starting scripts
+/// (scripts/run-changed-exit-scripts.sh).
+pub const LANDING_MARGIN_S: u64 = 120;
+
+/// The seconds of serial script time the landing tier may spend.
+pub const LANDING_BUDGET_S: u64 = LANDING_LIMIT_S - LANDING_MARGIN_S;
+
+/// The scripts the map picks for a landing batch, beyond its own.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LandingPicks {
+    /// Added to the tier's list, as paths, sorted.
+    pub run: Vec<String>,
+    /// Picked but over the budget: left to the nightly, as paths, in priority order.
+    pub left: Vec<String>,
+}
+
+impl LandingPicks {
+    /// The batch note for these picks.
+    pub fn note(&self) -> String {
+        let mut s = format!("map picks: {} script(s) added", self.run.len());
+        if !self.left.is_empty() {
+            s.push_str(&format!(
+                "; left to the nightly: {} scripts ({})",
+                self.left.len(),
+                self.left
+                    .iter()
+                    .map(|p| script_id(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        s
+    }
+}
+
+/// Does the script text carry the `# mason: cargo-only` mark? Cargo credit answers such a script
+/// from the cargo suite's run, so the tier does not add it.
+pub fn is_cargo_only(text: &str) -> bool {
+    text.lines().any(|l| l.trim() == "# mason: cargo-only")
+}
+
+/// Per-script failure counts from the lines `sNN count` of `scripts/exit/failures.txt`, when the
+/// project keeps that file (none: every count is 0 and the order falls to the weights).
+pub fn failure_counts(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
+    let mut m = BTreeMap::new();
+    for l in read("scripts/exit/failures.txt").unwrap_or_default().lines() {
+        let mut it = l.split_whitespace();
+        if let (Some(n), Some(c)) = (it.next(), it.next().and_then(|c| c.parse().ok())) {
+            m.insert(n.to_string(), c);
+        }
+    }
+    m
+}
+
+/// The scripts of `sel` (a map selection over the batch's changed paths) to add to the tier's
+/// `have` list within `budget_s` seconds (the weights estimate of `have` is taken off first).
+/// Never picks: a selection that says "every script" (no map), a script picked only because the
+/// map does not hold it or it is new or edited (those are the batch's own, or unmeasured), one
+/// already in `have`, or one `cargo_only` answers. Highest failure count first, then the cheaper
+/// script; the first that does not fit ends the list, the rest are `left`.
+pub fn landing_picks(
+    sel: &Selection,
+    have: &[String],
+    cargo_only: &dyn Fn(&str) -> bool,
+    weights: &BTreeMap<String, u64>,
+    fails: &BTreeMap<String, u64>,
+    budget_s: u64,
+) -> LandingPicks {
+    if sel.all.is_some() {
+        return LandingPicks::default();
+    }
+    let mut cands: Vec<&String> = sel
+        .picked
+        .iter()
+        .filter(|(p, why)| {
+            !matches!(
+                why.as_str(),
+                "new" | "edited" | "not in the map" | "text changed since the map"
+            ) && !have.contains(p)
+                && !cargo_only(p)
+        })
+        .map(|(p, _)| p)
+        .collect();
+    let w = |p: &str| weights.get(script_id(p)).copied().unwrap_or(60);
+    let f = |p: &str| fails.get(script_id(p)).copied().unwrap_or(0);
+    cands.sort_by(|a, b| {
+        f(b).cmp(&f(a))
+            .then(w(a).cmp(&w(b)))
+            .then(a.cmp(b))
+    });
+    let mut left_s = budget_s.saturating_sub(estimate_serial_s(
+        have.iter().map(|p| script_id(p)),
+        weights,
+    ));
+    let mut out = LandingPicks::default();
+    let mut full = false;
+    for p in cands {
+        let c = w(p);
+        if !full && c <= left_s {
+            left_s -= c;
+            out.run.push(p.clone());
+        } else {
+            full = true;
+            out.left.push(p.clone());
+        }
+    }
+    out.run.sort();
+    out
 }
 
 // ---- tests ---------------------------------------------------------------------------------

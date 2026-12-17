@@ -38,6 +38,9 @@ public struct GraphEdgePath: Equatable, Sendable {
     /// A file hold: the waiting task holds back until the other lands, and the hold lapses by
     /// itself, so it is drawn dashed rather than as a dependency.
     public var isHold: Bool { kind == GraphEdgeKind.hold }
+
+    /// A diagnosis wait: the failed task retries by itself when the other lands; drawn dotted.
+    public var isWait: Bool { kind == GraphEdgeKind.wait }
 }
 
 /// The edge kinds the daemon sends in `GraphEdge.kind`.
@@ -46,6 +49,8 @@ public enum GraphEdgeKind {
     public static let blocker = ""
     /// A file hold: the waiting task waits for the other to land because both change a file.
     public static let hold = "hold"
+    /// A diagnosis wait: the failed task is retried when the other lands.
+    public static let wait = "wait"
 }
 
 /// The geometry of the task graph, from the daemon's `slot`, `lane` and `arc`: no layout decision

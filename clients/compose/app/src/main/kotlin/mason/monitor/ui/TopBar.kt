@@ -106,7 +106,6 @@ private fun TopBarRow(
         horizontalArrangement = Arrangement.spacedBy(theme.spacing),
         modifier = Modifier.padding(theme.spacing),
     ) {
-        SidebarToggle(model)
         TopBarMascot(model, mascot)
         // Home on top; back and forward in a row under it.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
@@ -405,9 +404,12 @@ fun BannersView(model: MonitorModel) {
         if (n > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(theme.border).testTag("row-divider:$n"))
     }
     Column {
-        if (model.announcer.daemonDown) banner(model, "Daemon down: MASON has lost its daemon. Check that masond is running.", "daemon-down", theme, "daemon_down", sep = sep)
+        if (model.announcer.daemonDown) banner(model, model.restarting?.let { "Daemon down: masond ${it.afterWhat}." } ?: "Daemon down: MASON has lost its daemon. Check that masond is running.", "daemon-down", theme, "daemon_down", sep = sep)
         if (model.refusedStatus != null) banner(model, mason.monitor.MonitorModel.REFUSED_TEXT, "monitor-refused", theme, "connection_lost", sep = sep)
-        else if (!model.connected) banner(model, if (model.reconnecting) "Daemon restarting, reconnecting…" else "Connection lost. Reconnecting…", "connection", theme, "connection_lost", sep = sep)
+        else if (!model.connected) {
+            val countdown = model.restartBannerText(model.clockMs)
+            banner(model, countdown ?: if (model.reconnecting) "Daemon restarting, reconnecting…" else "Connection lost. Reconnecting…", "connection", theme, if (countdown != null) "update" else "connection_lost", sep = sep)
+        }
         model.readOnlyReason?.let { banner(model, "Read-only: $it", "read-only", theme, "read_only", sep = sep) }
         if (model.daemonUpdateText.isNotEmpty() && !model.daemonUpdateIsInfo) {
             updateRow(model, model.daemonUpdateText, if (model.canUpdateDaemon) (if (model.downloadUrl.isEmpty()) model.daemonUpdateButton else "Download") else null, "daemon-update", theme, sep = sep, daemonUpdate = model.canUpdateDaemon && model.downloadUrl.isEmpty()) { if (model.downloadUrl.isEmpty()) model.pressUpdateDaemon() else model.openDownloadPage() }
@@ -943,7 +945,7 @@ private fun InfoStatus(model: MonitorModel) {
 
 /**
  * The sidebar toggle: the "sidebar" glyph (a rounded rectangle with a left panel line), drawn in the
- * same place whether the panel is shown or hidden. It never truncates.
+ * panel's upper right while it is shown, over the main view's upper left while it is hidden. It never truncates.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -961,7 +963,7 @@ internal fun SidebarToggle(model: MonitorModel) {
                 .clickable { model.toggleSidebar() }
                 .padding(5.dp)
                 .semantics { contentDescription = label }
-                .testTag("topbar:sidebar-toggle"),
+                .testTag("sidebar-toggle"),
         ) {
             val stroke = 1.5.dp.toPx()
             val r = 3.dp.toPx()

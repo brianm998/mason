@@ -232,6 +232,9 @@ pub struct LandingConfig {
     pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
+    /// How many times a failed base-fix task is sent back to development with the red logs
+    /// before a fresh fix task is filed in its place (#2922).
+    pub fix_task_rounds: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
     /// its mates before it is sent back to development (#2783).
     pub max_deferrals: u32,
@@ -326,6 +329,7 @@ impl Default for LandingConfig {
             resolve: Default::default(),
             resolve_parallel: 1,
             max_fold: 3,
+            fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
             max_deferrals: 2,
             ci_local: Default::default(),
             floor_where: None,
@@ -441,6 +445,9 @@ impl Default for TestingPauseHint {
     }
 }
 
+/// The default of `fix_task_rounds`.
+pub const DEFAULT_FIX_TASK_ROUNDS: u32 = 3;
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
 
@@ -462,6 +469,7 @@ pub const TOP: &[&str] = &[
     "json_union",
     "resolve",
     "max_fold",
+    "fix_task_rounds",
     "ci",
     "floor_where",
     "full_test_max_age",
@@ -531,6 +539,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "max_fold" => match v.as_integer() {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
                 _ => p.push("max_fold: must be a whole number from 1 to 20".into()),
+            },
+            "fix_task_rounds" => match v.as_integer() {
+                Some(n) if (1..=20).contains(&n) => c.fix_task_rounds = n as u32,
+                _ => p.push("fix_task_rounds: must be a whole number from 1 to 20".into()),
             },
             "verify" => match v.as_str() {
                 Some("before") => c.verify = Verify::Before,
@@ -636,6 +648,35 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "generated" {
+                            let list: Option<Vec<crate::resolve::Generated>> =
+                                rv.as_array().and_then(|a| {
+                                    a.iter()
+                                        .map(|x| {
+                                            let t = x.as_inline_table()?;
+                                            let get = |k: &str| {
+                                                t.get(k)
+                                                    .and_then(|v| v.as_str())
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .map(String::from)
+                                            };
+                                            Some(crate::resolve::Generated {
+                                                file: get("file")?,
+                                                command: get("command")?,
+                                            })
+                                        })
+                                        .collect()
+                                });
+                            match list {
+                                Some(l) => c.resolve.generated = l,
+                                None => p.push(
+                                    "resolve.generated: must be a list of { file, command } \
+                                     tables"
+                                        .into(),
+                                ),
+                            }
+                            continue;
+                        }
                         let globs: Option<Vec<String>> = rv.as_array().and_then(|a| {
                             a.iter()
                                 .map(|x| {
@@ -659,7 +700,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             other => unknown.push(format!(
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
-                                 sorted_lines, append_lines, sorted_rows, json_union, max_deferrals, \
+                                 sorted_lines, append_lines, sorted_rows, generated, json_union, max_deferrals, \
                                  parallel"
                             )),
                         }
@@ -1042,6 +1083,22 @@ pub fn whole_later_problems(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn resolve_generated_entries_parse() {
+        let text =
+            "[resolve]\ngenerated = [{ file = \"docs/c.tsv\", command = \"python3 -I g.py\" }]\n";
+        let c = super::parse(text).unwrap();
+        assert_eq!(
+            c.resolve.generated,
+            vec![crate::resolve::Generated {
+                file: "docs/c.tsv".into(),
+                command: "python3 -I g.py".into()
+            }]
+        );
+        assert!(super::parse("[resolve]\ngenerated = [{ file = \"x\" }]\n").is_err());
+        assert!(super::parse("[resolve]\ngenerated = [\"x\"]\n").is_err());
+    }
+
+    #[test]
     fn lenient_parse_skips_keys_a_newer_mason_wrote() {
         let text = "window = \"5m\"\nfuture_key = 1\n[[tier]]\nname = \"lint\"\nnext_thing = true\n\n[resolve]\nmigrations = [\"a\"]\nfancy = [\"b\"]\n";
         let c = parse_lenient(text).unwrap();
@@ -1345,6 +1402,19 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         }
         let err = parse("[on_red]\nladder = [\"fix\"]\nfix_attempts = \"3\"").unwrap_err();
         assert!(err.iter().any(|e| e.contains("must be 1 to 5")));
+    }
+
+    #[test]
+    fn fix_task_rounds_defaults_to_three_and_is_checked() {
+        assert_eq!(parse("mode = \"direct\"").unwrap().fix_task_rounds, 3);
+        assert_eq!(parse("fix_task_rounds = 5").unwrap().fix_task_rounds, 5);
+        for bad in ["0", "21", "\"3\""] {
+            let err = parse(&format!("fix_task_rounds = {bad}")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.contains("fix_task_rounds:")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

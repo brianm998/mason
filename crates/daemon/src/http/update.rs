@@ -55,9 +55,12 @@ async fn update_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 "advice": crate::update_plan::advice_now(&d2, &c).map(|a| json!({
                     "advice": a.advice, "headline": a.headline, "why": a.why, "next_cycle": a.next_cycle,
                 })),
+                "expected_downtime_ms": crate::takeover_cost::expected_downtime_ms(&d2.store.takeovers(10).unwrap_or_default()),
                 "phase": s.phase, "target": s.target, "error": s.error, "log": s.log,
                 // Where the build ran and how long it took (#1953).
                 "build_where": s.build_where, "build_secs": s.build_secs,
+                // A built update waiting for landing, and whether a replacement is building (#3033).
+                "holding": s.holding, "replacing": s.replacing,
                 // Where each paired node's update stands (`node_fleet`).
                 "nodes": crate::node_fleet::states_json(&d2),
             })
@@ -113,13 +116,7 @@ async fn update_start(
     Json(b): Json<Value>,
 ) -> Res {
     // `now` while an update is waiting for landing batches is the same as "Update now".
-    if b["now"].as_bool().unwrap_or(false)
-        && d.update_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .phase
-            == "waiting for landing"
-    {
+    if b["now"].as_bool().unwrap_or(false) && crate::update::is_waiting(&d) {
         crate::update::update_now(&d).map_err(|e| fail(StatusCode::CONFLICT, e))?;
         let who = who_of(&headers);
         let who = if who.is_empty() {
@@ -156,12 +153,25 @@ async fn update_start(
         auto: b["auto"].as_bool().unwrap_or(false),
         ..Default::default()
     };
+    let phase = d
+        .update_status
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .phase
+        .clone();
+    // A request while a built update waits for landing replaces it (#3033).
+    if crate::update::is_replaceable(&d) {
+        let d2 = d.clone();
+        let said = d
+            .pool
+            .run(move || crate::update::accept_replacement(&d2, req))
+            .await
+            .map_err(pool_err)?
+            .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+        return Ok(Json(json!({"started": false, "replaces": said})));
+    }
     if matches!(
-        d.update_status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .phase
-            .as_str(),
+        phase.as_str(),
         "fetching" | "building" | "testing" | "waiting for landing" | "taking over"
     ) {
         return Err(fail(

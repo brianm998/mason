@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import MasonProtocol
+import MasonTokens
 import MonitorCore
 import SwiftUI
 
 extension Theme {
     /// A card's colour by status: running green, waiting amber, problem red, done the muted neutral.
-    func graph(_ tone: GraphTone) -> Color {
+    func graph(_ tone: GraphTone) -> Color { graph(tone, waiting: false) }
+
+    /// The same, at reduced saturation for a card whose task waits (#3057): `CardFade` keeps the
+    /// hue and the lightness.
+    func graph(_ tone: GraphTone, waiting: Bool) -> Color {
+        let hex: String
         switch tone {
-        case .running: return ok
-        case .waiting: return slow
-        case .problem: return attention
-        case .done: return muted
+        case .running: hex = pick(MasonTokens.colorLightOk, MasonTokens.colorDarkOk)
+        case .waiting: hex = pick(MasonTokens.colorLightSlow, MasonTokens.colorDarkSlow)
+        case .problem: hex = pick(MasonTokens.colorLightAttention, MasonTokens.colorDarkAttention)
+        case .done: hex = pick(MasonTokens.colorLightTextMuted, MasonTokens.colorDarkTextMuted)
         }
+        return Color(hex: CardFade.hex(hex, waiting: waiting))
     }
 }
 
@@ -21,6 +28,8 @@ private func edgeColor(_ theme: Theme) -> Color { theme.text.opacity(0.55) }
 
 /// The dash of a file-hold edge on the graph page (#2254).
 let holdDash: [CGFloat] = [5, 3]
+/// The dots of a diagnosis-wait edge: a different pattern from the dashed hold.
+let waitDash: [CGFloat] = [1.5, 3.5]
 
 /// The bright 2 pt tip at the edge of a running segment's fill: flashes when the step updates and
 /// fades over its stale-after time. With Reduce Motion it does not flash; its opacity still follows
@@ -92,7 +101,10 @@ struct TaskGraphEdges: View {
                 // A file hold is dashed: same colour, width and arrowhead as a blocker, but it is
                 // a wait that lapses by itself, not a dependency.
                 let style = e.isHold
-                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash) : StrokeStyle(lineWidth: 1.5)
+                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash)
+                    : e.isWait
+                        ? StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
+                        : StrokeStyle(lineWidth: 1.5)
                 ctx.stroke(line, with: .color(color), style: style)
                 var head = Path()
                 head.move(to: e.end); head.addLine(to: e.wingA); head.addLine(to: e.wingB); head.closeSubpath()
@@ -139,7 +151,6 @@ struct TaskGraphHeadingCells: View {
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
     var openLanded: () -> Void = {}
-
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
@@ -282,6 +293,17 @@ struct TaskGraphCanvas: View {
     var labels = true
     var open: (UInt64) -> Void = { _ in }
     var openLanded: () -> Void = {}
+    /// The part of the canvas in view, in canvas coordinates; nil until measured (all cards build).
+    var visible: CGRect?
+
+    /// The cards to build for a visible rect: those whose frame meets it plus a margin. Pure.
+    static func cardsToBuild(_ nodes: [Mason_V1_GraphNode], geometry g: TaskGraphGeometry, visible: CGRect?) -> [Mason_V1_GraphNode] {
+        guard let v = visible else { return nodes }
+        let area = v.insetBy(dx: -cullMargin, dy: -cullMargin)
+        return nodes.filter { g.cardRect($0).intersects(area) }
+    }
+    /// How far past the viewport cards are still built, so a short scroll shows no blank.
+    static let cullMargin: CGFloat = 400
 
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: self.size)
@@ -315,9 +337,11 @@ struct TaskGraphCanvas: View {
                 }
             }
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
-            ForEach(graph.nodes, id: \.id) { n in
+            ForEach(Self.cardsToBuild(graph.nodes, geometry: g, visible: visible), id: \.id) { n in
                 let r = g.cardRect(n)
-                TaskCard(node: n, size: self.size, model: model, open: open)
+                EquatableGraphCard(value: GraphCardValue(node: n, cells: model?.restingCells(task: n.id) ?? [], size: self.size),
+                                   model: model, open: open)
+                    .equatable()
                     .offset(x: r.minX, y: r.minY)
             }
         }
@@ -439,6 +463,9 @@ struct GraphScroller: View {
     private static let space = "graph-scroll"
     @State private var placed = false
     @State private var nearOrigin: String?
+    /// The loaded window of the canvas: moves only when the viewport leaves it, so a scroll does
+    /// not rebuild the canvas on every frame.
+    @State private var loaded: CGRect?
     /// How far the graph is scrolled; the pinned labels follow it along their own length.
     @State private var scroll: CGPoint = .zero
 
@@ -447,10 +474,21 @@ struct GraphScroller: View {
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
-                                open: open, openLanded: openLanded)
+                                open: open, openLanded: openLanded, visible: loaded)
                     .background(GeometryReader { p in
                         Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
                     })
+                    .onGeometryChange(for: CGRect.self) { proxy in
+                        // The viewport in canvas coordinates.
+                        let content = proxy.frame(in: .scrollView)
+                        let view = proxy.bounds(of: .scrollView) ?? .zero
+                        return CGRect(x: view.minX - content.minX, y: view.minY - content.minY,
+                                      width: view.width, height: view.height)
+                    } action: { view in
+                        guard view.width > 0, view.height > 0 else { return }
+                        if let l = loaded, l.contains(view) { return }
+                        loaded = view.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+                    }
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
                         if vertical {

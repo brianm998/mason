@@ -173,6 +173,10 @@ pub struct Daemon {
     /// The live progress records of running steps, and their changes for the sockets.
     pub(crate) progress: crate::progress::Book,
     pub progress_bus: tokio::sync::broadcast::Sender<crate::progress::Update>,
+    /// A planned restart, for every socket to pass on (task 2987); each session that has sent
+    /// the frame counts itself in `restart_acks`.
+    pub restart_bus: tokio::sync::broadcast::Sender<Arc<crate::restart_notice::Notice>>,
+    pub restart_acks: std::sync::atomic::AtomicUsize,
     /// `--demo`: plays a scripted scenario; runs no work.
     pub demo: bool,
     pub(crate) demo_pos: Mutex<usize>,
@@ -184,6 +188,9 @@ pub struct Daemon {
     pub health_stuck: Mutex<std::collections::BTreeMap<u64, String>>,
     /// The owner chose "Update now" while a takeover waits for landing batches.
     pub update_now: AtomicBool,
+    /// A newer update request offered while a built update waits for landing batches: it
+    /// replaces the waiting one (#3033). Latest wins.
+    pub update_replace: Mutex<Option<crate::update::Request>>,
     /// What the last look at the update channel found.
     pub update_check: Mutex<crate::update::Check>,
     /// An automatic update held for the gap: `(waiting since, next window)`, both in ms.
@@ -494,6 +501,8 @@ impl Daemon {
             bus: tokio::sync::broadcast::channel(1024).0,
             progress: Default::default(),
             progress_bus: tokio::sync::broadcast::channel(1024).0,
+            restart_bus: tokio::sync::broadcast::channel(4).0,
+            restart_acks: std::sync::atomic::AtomicUsize::new(0),
             demo,
             demo_pos: Mutex::new(0),
             landing: Default::default(),
@@ -524,6 +533,7 @@ impl Daemon {
                 ..Default::default()
             }),
             update_now: AtomicBool::new(false),
+            update_replace: Mutex::new(None),
             paying: Mutex::new(()),
             idle_run: AtomicBool::new(false),
             debt_settle_wake: AtomicBool::new(false),
