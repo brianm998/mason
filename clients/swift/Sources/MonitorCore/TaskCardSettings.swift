@@ -37,6 +37,9 @@ public enum TaskCardGrid {
     /// The preference view key of a stage page ("cards.section.queued").
     public static func sectionView(_ name: String) -> String { "cards.section.\(name)" }
     public static let landedView = "cards.landed"
+    /// The preference view key of one of Home's stage lists ("cards.home.developing").
+    public static func homeView(_ state: String) -> String { "cards.home.\(state)" }
+    public static let homeDefault: TaskCardSize = .s
     public static let sectionDefault: TaskCardSize = .m
     public static let landedDefault: TaskCardSize = .s
 

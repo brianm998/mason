@@ -20,11 +20,9 @@ final class WindowsRenderTests: XCTestCase {
     }
 
     private func withHeader(_ m: MonitorModel) {
-        var h = Mason_V1_HeaderView()
+        var h = HeaderView()
         h.projects = ["a", "b"]
-        var v = Mason_V1_View()
-        v.body = .header(h)
-        m.apply(v)
+        m.header = h
     }
 
     func testTwoRootViewsOnTwoModelsShowDifferentPages() {

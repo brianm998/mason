@@ -119,6 +119,8 @@ pub struct Facts {
     pub suite_remote: bool,
     /// `github = false` on the suite rules GitHub out: a node or this machine only (#1993).
     pub suite_github: bool,
+    /// `github_only = true` on the suite: GitHub under every mode, never here or on a node.
+    pub suite_github_only: bool,
     pub suite_runs_on: Option<String>,
     /// Its environment leases a device, simulator or emulator.
     pub device: bool,
@@ -495,6 +497,7 @@ impl Facts {
             project_runs_on: Some("ubuntu-latest".into()),
             suite_remote: true,
             suite_github: true,
+            suite_github_only: false,
             suite_runs_on: None,
             device: false,
             exclusive: false,
@@ -923,6 +926,9 @@ pub fn touches_workflows(paths: &[String]) -> bool {
 }
 
 fn decide_base(f: &Facts) -> Place {
+    if f.suite_github_only {
+        return decide_github_only(f);
+    }
     let place = if f.coordinator_only {
         decide_off_mac(f)
     } else {
@@ -940,6 +946,22 @@ fn decide_base(f: &Facts) -> Place {
             },
         },
         other => other,
+    }
+}
+
+/// A `github_only` suite: GitHub whatever the mode. Without `[remote_runs]` there is no GitHub to
+/// send it to; it then stays here and says why (its command will refuse, loudly).
+fn decide_github_only(f: &Facts) -> Place {
+    let Some(project_runs_on) = &f.project_runs_on else {
+        return Place::Local {
+            why: "the suite is github_only but the project has no [remote_runs] section".into(),
+            from: Source::Suite,
+        };
+    };
+    Place::GitHub {
+        runs_on: f.suite_runs_on.clone().unwrap_or_else(|| project_runs_on.clone()),
+        from: Source::Suite,
+        why: "the suite runs only on GitHub (github_only)".into(),
     }
 }
 
@@ -1726,6 +1748,7 @@ pub fn facts_for(
             .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone())),
         suite_remote: suite.remote,
         suite_github: suite.github,
+        suite_github_only: suite.github_only,
         suite_runs_on: suite.runs_on.clone(),
         device,
         exclusive: suite.uses.get("exclusive").is_some_and(|n| *n > 0),
@@ -2184,6 +2207,36 @@ mod tests {
         Facts {
             host_os: crate::nodes::Os::Linux,
             ..Facts::plain(global)
+        }
+    }
+
+    /// #3062: a `github_only` suite goes to GitHub under every mode, never here or to a node;
+    /// without `[remote_runs]` it stays here and says why.
+    #[test]
+    fn a_github_only_suite_goes_to_github_in_every_mode() {
+        for mode in [
+            Mode::Local,
+            Mode::FavorLocal,
+            Mode::FavorRemote,
+            Mode::Remote,
+        ] {
+            let f = Facts {
+                suite_github_only: true,
+                suite_runs_on: Some("macos-latest".into()),
+                ..test_plain(mode)
+            };
+            match decide(&f) {
+                Place::GitHub { runs_on, .. } => assert_eq!(runs_on, "macos-latest", "{mode:?}"),
+                other => panic!("{mode:?}: {other:?}"),
+            }
+            let f = Facts {
+                project_runs_on: None,
+                ..f
+            };
+            match decide(&f) {
+                Place::Local { why, .. } => assert!(why.contains("github_only"), "{why}"),
+                other => panic!("{mode:?} without remote_runs: {other:?}"),
+            }
         }
     }
 

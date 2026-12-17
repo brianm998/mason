@@ -53,6 +53,7 @@ pub const SUITE_KEYS: &[&str] = &[
     "impact_budget",
     "remote",
     "github",
+    "github_only",
     "runs_on",
     "shards",
     "shard_command",
@@ -336,6 +337,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 },
                 "github" => match v.as_bool() {
                     Some(b) => s.github = b,
+                    None => out.push(Problem::new(&path, "must be true or false")),
+                },
+                "github_only" => match v.as_bool() {
+                    Some(b) => s.github_only = b,
                     None => out.push(Problem::new(&path, "must be true or false")),
                 },
                 "shards" => match v.as_integer() {

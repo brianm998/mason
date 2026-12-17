@@ -23,12 +23,19 @@ public struct RootView: View {
     let features: PlatformFeatures
     /// The desktop app routes `mason://` links itself, to the most recently focused window.
     let handlesURLs: Bool
+    /// Called with the frames of the top bar, the panes and the sidebar toggle (tests only).
+    var onProbe: (([String: CGRect]) -> Void)?
 
     /// `features` is what the platform offers: the Mac's everything, or the iPad's subset.
     public init(model: MonitorModel, features: PlatformFeatures = .mac, handlesURLs: Bool = true) {
         self.model = model
         self.features = features
         self.handlesURLs = handlesURLs
+    }
+
+    init(model: MonitorModel, features: PlatformFeatures = .mac, onProbe: @escaping ([String: CGRect]) -> Void) {
+        self.init(model: model, features: features)
+        self.onProbe = onProbe
     }
 
     public var body: some View {
@@ -53,7 +60,7 @@ public struct RootView: View {
 
     private var mainLayout: some View {
         VStack(spacing: 0) {
-            TopBar(model: model)
+            TopBar(model: model).paneProbe("top-bar")
             Divider()
             BannersView(model: model, windowHeight: windowHeight)
             GeometryReader { geo in
@@ -71,7 +78,12 @@ public struct RootView: View {
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { windowHeight = $0 }
+        .coordinateSpace(name: Self.windowSpace)
+        .onPreferenceChange(PaneProbe.self) { onProbe?($0) }
     }
+
+    /// The window's own coordinate space, for the frames `onProbe` reports.
+    static let windowSpace = "window-space"
 }
 
 /// What the start view says, from the connection alone (never an estimate of progress).
