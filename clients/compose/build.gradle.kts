@@ -32,19 +32,3 @@ subprojects {
         outputs.upToDateWhen { false }
     }
 }
-
-// Kotlin 2.1 cannot emit bytecode for the newest JDKs (a runner with JDK 25 made compileJava and
-// compileKotlin disagree), so the desktop modules pin both to the same target.
-subprojects {
-    if (name != "android") {
-        plugins.withId("org.jetbrains.kotlin.jvm") {
-            extensions.configure<org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension> {
-                compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
-            }
-            tasks.withType<JavaCompile>().configureEach {
-                sourceCompatibility = "17"
-                targetCompatibility = "17"
-            }
-        }
-    }
-}
