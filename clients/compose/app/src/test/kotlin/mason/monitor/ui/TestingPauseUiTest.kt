@@ -2,6 +2,9 @@
 package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
@@ -34,7 +37,7 @@ class TestingPauseUiTest {
     )
 
     @Test fun dialogShowsCountsAndChoicesChangeTheDialog() = runComposeUiTest {
-        var d = TestingPauseDialog("mason", options = options)
+        var d by mutableStateOf(TestingPauseDialog("mason", options = options))
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPauseDialogView(d) { d = it } } }
         onNodeWithTag("testing-pause:title").assertTextEquals("Pause testing for mason while its queue lands?")
         onNodeWithTag("testing-pause:count:waiting").assertTextEquals("31 tasks, 1 important")
