@@ -1924,6 +1924,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
         now_ms(),
     ));
     out.extend(stall_alert(d.last_big_stall(), now_ms()));
+    out.extend(crate::remote::gha_drift_alert());
     let threshold = d.cfg.launch_frozen.as_millis() as u64;
     if d.cfg.launch_frozen_alert {
         out.extend(launch_frozen_alert(

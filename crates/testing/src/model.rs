@@ -4,6 +4,23 @@ use crate::glob;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+/// When the tier budgets are off (`impact_brake`, decision 2806). A key left out is a condition
+/// not checked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImpactBrake {
+    /// The coverage map is older than this.
+    pub map_age: Option<Duration>,
+    /// More than this percent of the map's entries are stale.
+    pub stale_pct: Option<u32>,
+    /// No green full test and no whole batch for this long.
+    pub no_green: Option<Duration>,
+    /// More open debts than this.
+    pub debts: Option<u32>,
+}
+
+/// The tiers `impact_budget` may name.
+pub const IMPACT_BUDGET_TIERS: [&str; 2] = ["c2", "c3"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParserKind {
     Junit,
@@ -149,6 +166,13 @@ pub struct Suite {
     /// extra (impact-selected) tests may add; the rest wait for the landing batch (decision 1667).
     /// Without it every impact pick runs.
     pub impact_budget: Option<Duration>,
+    /// `impact_budget = { c2 = "5m", c3 = "2m" }` (decision 2806): the budget per tier of the
+    /// change, keyed `c2` or `c3`. Only a change whose every path is C2 or C3 is budgeted, by the
+    /// limit of its highest tier; a change with a C0 or C1 path, or no tier manifest, runs in full.
+    pub impact_budget_tiers: BTreeMap<String, Duration>,
+    /// `impact_brake = { map_age = "24h", stale_pct = 20, no_green = "36h", debts = 60 }`: while
+    /// a condition holds, no budget applies and every pick runs.
+    pub impact_brake: Option<ImpactBrake>,
     /// `remote = false` keeps the suite on this machine whatever the global switch says (#698).
     pub remote: bool,
     /// `github = false` rules GitHub Actions out and nothing else: a usable node may take the
@@ -306,6 +330,8 @@ impl Suite {
             whole_later: None,
             resume_after_loss: false,
             impact_budget: None,
+            impact_budget_tiers: BTreeMap::new(),
+            impact_brake: None,
             remote: true,
             github: true,
             github_only: false,
