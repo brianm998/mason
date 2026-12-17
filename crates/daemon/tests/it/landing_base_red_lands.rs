@@ -154,7 +154,16 @@ fn a_second_red_the_base_does_not_show_still_goes_down_the_ladder() {
                 out.push_str(&format!("batch {} phase {:?} note {:?}\n", b.id, b.phase, b.note));
             }
             let pid = d.project_id_by_name("scratch").unwrap();
-            out.push_str(&format!("queued {:?} collecting {:?} attention {:?} idle_ms {} wcp {} draining {} offline {} holds_batch {} freezes {:?} running {}\n", d.landing().queued(pid), d.landing().collecting(pid), d.landing().attention(), d.landing().idle_ms(pid), d.landing().window_close_pending(pid), d.landing().draining(), d.landing().offline(pid), d.landing().holds_batch_work(pid), d.store.freezes(), d.landing().running_batches(pid)));
+            let say = |m: String| { let _ = writeln!(std::io::stderr(), "TMPDIAG {m}"); };
+            say("start".into());
+            say(format!("queued {:?}", d.landing().queued(pid)));
+            say(format!("collecting {:?}", d.landing().collecting(pid)));
+            say(format!("attention {:?}", d.landing().attention()));
+            say(format!("idle {}", d.landing().idle_ms(pid)));
+            say(format!("draining {} offline {}", d.landing().draining(), d.landing().offline(pid)));
+            say(format!("holds {}", d.landing().holds_batch_work(pid)));
+            say(format!("running {}", d.landing().running_batches(pid)));
+            say(format!("freezes {:?}", d.store.freezes()));
             for t in [one, two] { out.push_str(&describe_task(&d, t)); }
             let _ = writeln!(std::io::stderr(), "TMPDIAG\n{out}");
             std::process::exit(3);
