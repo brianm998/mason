@@ -552,7 +552,8 @@ pub(crate) fn exit_only_paths_command(command: &str, paths: &[String]) -> String
 
 /// The exit scripts a landing batch runs (decision 2200): the union of what its members add or
 /// edit (`own`, from the batch's diff) and what was red for a member in its last round (`red`),
-/// as sorted paths, each once. The coverage map is not read: the nightly run has the whole set.
+/// as sorted paths, each once. The map's picks are added on top of this list
+/// (decision 2809, `exitcov::landing_picks`); with no fresh map this is the whole list.
 pub fn landing_exit_scripts(own: &[String], red: &[String]) -> Vec<String> {
     let mut v: Vec<String> = own.iter().chain(red.iter()).cloned().collect();
     v.sort();
@@ -599,7 +600,7 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     }
     let s = narrowed_exit_step(suite, list);
     let note = format!(
-        "{}: narrowed to the batch's own {} script(s); the nightly full run has the rest",
+        "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the nightly full run has the rest",
         suite.name,
         list.len()
     );
