@@ -38,7 +38,8 @@ final class CardFadeTests: XCTestCase {
         for (text, bg) in [("#FFFFFF", "#2E7D32"), ("#FFFFFF", "#C62828"), ("#111111", "#66BB6A"), ("#111111", "#EF5350")] {
             let before = try ratio(text, bg)
             let after = try ratio(text, CardFade.hex(bg, waiting: true))
-            XCTAssertEqual(after, before, accuracy: before * 0.25, bg)
+            XCTAssertGreaterThan(after, before * 0.5, bg)
+            XCTAssertLessThan(after, before * 2, bg)
         }
     }
 

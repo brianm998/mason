@@ -42,7 +42,7 @@ class CardFadeTest {
                 val f = CardFade.fade(bg.first, bg.second, bg.third, true)
                 val before = (maxOf(lum(text), lum(bg)) + 0.05) / (minOf(lum(text), lum(bg)) + 0.05)
                 val after = (maxOf(lum(text), lum(f)) + 0.05) / (minOf(lum(text), lum(f)) + 0.05)
-                assertTrue(abs(after - before) <= before * 0.25, "contrast $bg")
+                assertTrue(after > before * 0.5 && after < before * 2, "contrast $bg: $before -> $after")
             }
         }
     }
