@@ -101,8 +101,13 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let w = fixture(turns, &marker);
     let data = w.s.data_dir.clone();
     std::thread::spawn(move || {
+        use std::io::Write;
+        let mut err = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/stderr")
+            .unwrap();
         std::thread::sleep(Duration::from_secs(420));
-        eprintln!("WATCHDOG: the test is stuck; data dir {}", data.display());
+        let _ = writeln!(err, "WATCHDOG: the test is stuck; data dir {}", data.display());
         let mut stack = vec![data.join("t").join("batches")];
         while let Some(p) = stack.pop() {
             for e in std::fs::read_dir(&p).into_iter().flatten().flatten() {
@@ -113,14 +118,14 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
                         let text = std::fs::read_to_string(&path).unwrap_or_default();
                         let n = text.len().saturating_sub(1200);
                         let tail = text.get(n..).unwrap_or("");
-                        eprintln!("== {}\n{tail}", path.display());
+                        let _ = writeln!(err, "== {}\n{tail}", path.display());
                     }
                     _ => {}
                 }
             }
         }
         let _ = std::fs::read_to_string(data.join("landing-fix-runs.jsonl"))
-            .map(|t| eprintln!("fix runs: {t}"));
+            .map(|t| writeln!(err, "fix runs: {t}"));
         std::process::exit(1);
     });
     let a = w.task("left half", &[("left", "1")]);
