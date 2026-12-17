@@ -101,10 +101,10 @@ fn a_base_red_failure_is_not_retried_while_frozen_and_is_released_when_it_lifts(
 #[test]
 fn a_second_identical_failure_on_the_same_head_and_base_is_not_retried() {
     let (_s, d) = world();
-    let t = failed(&d, "landing failed: push refused", FailCause::LandingService);
+    let t = failed(&d, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 1);
-    fail_again(&d, t, "landing failed: push refused", FailCause::LandingService);
+    fail_again(&d, t, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 1, "nothing changed: no second retry");
     let task = task_of(&d, t);
@@ -118,11 +118,11 @@ fn a_second_identical_failure_on_the_same_head_and_base_is_not_retried() {
 #[test]
 fn a_failure_after_the_base_tip_moved_is_retried() {
     let (_s, d) = world();
-    let t = failed(&d, "landing failed: push refused", FailCause::LandingService);
+    let t = failed(&d, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 1);
     move_base(&d, t);
-    fail_again(&d, t, "landing failed: push refused", FailCause::LandingService);
+    fail_again(&d, t, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 2);
 }
