@@ -59,6 +59,9 @@ object LandingPages {
         return if (b.typical_ms > 0) "$t (typical ${Format.duration(b.typical_ms)})" else "$t (no typical time yet)"
     }
 
+    /** "lands ~07:25 if green, +~40 min per red round" (#3010); null while the daemon has no estimate. */
+    fun etaText(b: BatchLine): String? = b.eta_text.takeIf { it.isNotEmpty() }
+
     /** What the batch waits for and how long; null when it waits for nothing. */
     fun waitText(d: BatchDetail): String? =
         d.waiting_on.takeIf { it.isNotEmpty() }?.let { "Waiting for $it for ${Format.duration(d.waiting_ms)}" }
@@ -147,6 +150,17 @@ object LandingPages {
     /** Pay now is for a device that can act; Waive only for the owner on one that can act. */
     fun debtActions(owner: Boolean, readOnly: Boolean) = DebtActions(pay = owner && !readOnly, waive = owner && !readOnly)
 
+    /** What the debt list says after "Pay now": the daemon queues the payment and answers at once. */
+    fun payNotice(json: String): String {
+        val v = Codec.json(json) ?: return "Asked to pay."
+        val detail = v["detail"] as? String ?: ""
+        if (v["queued"] == true) {
+            if (v["running"] == true) return "Queued: being paid now."
+            return "Queued: ${(v["ahead"] as? Number)?.toLong() ?: 0} ahead."
+        }
+        return if (v["paid"] == true) "Paid. $detail".trim() else "Not paid: $detail".trim()
+    }
+
     fun waiveReasonOk(reason: String) = reason.isNotBlank()
     fun waiveConfirmText(x: DebtLine) = "Waive debt #${x.id} (${x.scope} for task #${x.task})? It is written off and never listed again."
 }
@@ -194,7 +208,7 @@ object LandingPageData {
                 } else m.debtError = r.error
             }
             r.id.startsWith("debt-pay:") -> {
-                m.debtNotice = if (!r.ok) r.error else payNotice(r.json)
+                m.debtNotice = if (!r.ok) r.error else LandingPages.payNotice(r.json)
                 m.loadDebts(m.debtProject)
             }
             r.id.startsWith("debt-waive:") -> {
@@ -203,12 +217,6 @@ object LandingPageData {
                 else m.debtNotice = r.error
             }
         }
-    }
-
-    private fun payNotice(json: String): String {
-        val v = Codec.json(json) ?: return "Asked to pay."
-        val detail = v["detail"] as? String ?: ""
-        return if (v["paid"] == true) "Paid. $detail".trim() else "Not paid: $detail".trim()
     }
 }
 

@@ -157,6 +157,54 @@ pub fn bsd_info(pid: u32) -> Option<Option<BsdInfo>> {
     }))
 }
 
+static SPAWN_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hold every new process outside the system directories (set while macOS's `syspolicyd` is
+/// down: a new non-Apple binary then hangs at `_dyld_start`). Running processes are left
+/// alone. Returns whether the hold was already on.
+pub fn set_spawn_hold(on: bool) -> bool {
+    SPAWN_HOLD.swap(on, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Is the spawn hold on?
+pub fn spawn_held() -> bool {
+    SPAWN_HOLD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Does a hold apply to `program`? Not to anything under `/usr/bin`, `/bin`, `/usr/sbin`,
+/// `/sbin` or `/System`. A bare name is looked up on `PATH`; one that is not found is held.
+pub fn hold_applies(program: &std::ffi::OsStr) -> bool {
+    let path = std::path::Path::new(program);
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else if path.components().count() == 1 {
+        let found = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(path))
+                .find(|c| c.is_file())
+        });
+        match found {
+            Some(f) => f,
+            None => return true,
+        }
+    } else {
+        return true;
+    };
+    !["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/System"]
+        .iter()
+        .any(|d| full.starts_with(d))
+}
+
+/// Block while the spawn hold is on and applies to `program`; returns at once otherwise.
+pub fn wait_while_spawn_held(program: &std::ffi::OsStr) {
+    if cfg!(windows) {
+        return;
+    }
+    while spawn_held() && hold_applies(program) {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 /// Start `cmd` as the leader of a new process tree that [`signal_group`] can
 /// stop as a whole. Unix: `process_group(0)` then spawn. Windows: spawn, then
 /// put the child in a Job Object named after its pid. The job does not kill on
@@ -167,6 +215,7 @@ pub fn bsd_info(pid: u32) -> Option<Option<BsdInfo>> {
 /// job assignment is not in the job. If the assignment fails the child still
 /// runs, and `signal_group` then terminates just that process.
 pub fn spawn_group(cmd: &mut Command) -> io::Result<std::process::Child> {
+    wait_while_spawn_held(cmd.get_program());
     group_leader(cmd);
     let child = cmd.spawn()?;
     #[cfg(windows)]

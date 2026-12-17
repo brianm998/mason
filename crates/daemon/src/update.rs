@@ -3162,6 +3162,18 @@ pub fn drain_within(d: &Arc<Daemon>, cap: Duration) {
             all.join(", ")
         };
         if d.update_now.swap(false, Ordering::SeqCst) {
+            // The batches named below are dropped for good: a restart must not reopen them.
+            for b in &blocking {
+                crate::reopen::mark_not_to_reopen(
+                    &d.store,
+                    b.id,
+                    &b.project,
+                    "abandoned by the owner's Update now",
+                );
+                let _ = d
+                    .store
+                    .append_batch_note(b.id, "abandoned by the owner's Update now");
+            }
             done(d);
             crate::takeover_cost::drain_end(false, true, &all);
             say(

@@ -515,6 +515,11 @@ impl Landing {
         self.lock().attention.remove(&(p, key.to_string()));
     }
 
+    /// Is an alert with this key standing for the project (#2659)?
+    pub fn alert_raised(&self, p: ProjectId, key: &str) -> bool {
+        self.lock().attention.contains_key(&(p, key.to_string()))
+    }
+
     /// `(key, kind, text)` of what is true now, for the alerts.
     pub fn attention(&self) -> Vec<(String, String, String)> {
         self.lock()
@@ -2645,8 +2650,19 @@ fn note_read(d: &Daemon, pid: ProjectId, unread: Option<&str>, after: Duration) 
     }
 }
 
+/// The recent batch outcomes of the project, oldest first (`true` went red), read from the
+/// store so a restart does not forget them (#3021).
+fn recent_outcomes(d: &Daemon, pid: ProjectId) -> Vec<bool> {
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    d.store
+        .recent_batch_outcomes(&p.id, plan::RECENT_BATCHES as u32)
+        .unwrap_or_default()
+}
+
 /// The size a batch is formed at now: the project's `max_size`, shrunk by the share of recent
-/// speculative batches that went red.
+/// batches that went red in their first round.
 fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize {
     // A testing pause (#2812) sets the size; landing.toml's value applies again when it ends.
     if cfg.mode != config::Mode::PrEach {
@@ -2654,15 +2670,30 @@ fn effective_max_size(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> usize 
             return p.batch_size as usize;
         }
     }
-    let speculate = if cfg.mode.uses_pr() { 0 } else { cfg.speculate };
     if cfg.mode == config::Mode::PrEach {
         1
-    } else if speculate > 0 {
-        let (_, recent) = d.landing.speculation(pid, speculate);
-        plan::batch_size(cfg.max_size, &recent)
     } else {
-        cfg.max_size
+        plan::batch_size(cfg.max_size, &recent_outcomes(d, pid))
     }
+}
+
+/// Why the batch size is what it is, when the red rate shrank it: "batch size 2 of 4: 10 of the
+/// last 20 batches went red".
+pub fn batch_size_note(d: &Daemon, pid: ProjectId, cfg: &LandingConfig) -> Option<String> {
+    if cfg.mode == config::Mode::PrEach {
+        return None;
+    }
+    let recent = recent_outcomes(d, pid);
+    let size = plan::batch_size(cfg.max_size, &recent);
+    if size >= cfg.max_size {
+        return None;
+    }
+    let red = recent.iter().filter(|r| **r).count();
+    Some(format!(
+        "batch size {size} of {}: {red} of the last {} batches went red",
+        cfg.max_size,
+        recent.len()
+    ))
 }
 
 /// The tasks `task` must not share a batch with, from conflicts that were resolved when a
@@ -2705,6 +2736,40 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .get(&pid)
         .map(|p| p.apart_of(task))
         .unwrap_or_default()
+}
+
+/// File in a task directory: the semantic findings of the last send-back and the head they were for.
+const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
+
+/// Is `findings` the very set the last semantic send-back of `task` gave, for the same head?
+fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) -> bool {
+    let Some(head) = head else { return false };
+    let Ok(text) = std::fs::read_to_string(d.task_dir(task).join(SEMANTIC_SENT_FILE)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v["head"].as_str() == Some(head)
+        && v["findings"].as_array().is_some_and(|a| {
+            a.iter().filter_map(|x| x.as_str()).eq(findings.iter().map(String::as_str))
+        })
+}
+
+/// Remember what a semantic send-back said, so a restart keeps it.
+fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
+    let Some(head) = head else { return };
+    let v = serde_json::json!({ "head": head, "findings": findings });
+    let _ = std::fs::create_dir_all(d.task_dir(task));
+    let _ = std::fs::write(d.task_dir(task).join(SEMANTIC_SENT_FILE), v.to_string());
+}
+
+/// What the task's submission said about itself (`change.json`), if anything.
+fn submission_summary(dir: &std::path::Path) -> Option<String> {
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("change.json")).ok()?).ok()?;
+    let s = v["summary"].as_str()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// What `task`'s change breaks in the base tip that no text conflict shows (#2926).
@@ -3292,14 +3357,29 @@ fn form_and_start(
                 // batch tries it (#2926).
                 let broken = semantic_base_of(d, pid, w.task.0);
                 if !broken.is_empty() {
+                    let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     take(d, pid, w.task);
+                    if repeated_semantic(d, w.task, head.as_deref(), &broken) {
+                        let said = submission_summary(&d.task_dir(w.task));
+                        deliver(
+                            d,
+                            w.task,
+                            Verdict::Failed(format!(
+                                "the same semantic finding again with no change to the task: the finding may be false, the owner decides{}\n- {}",
+                                said.map(|s| format!(" (submission: {s})")).unwrap_or_default(),
+                                broken.join("\n- ")
+                            )),
+                        );
+                        continue;
+                    }
+                    record_semantic(d, w.task, head.as_deref(), &broken);
                     deliver(
                         d,
                         w.task,
                         Verdict::Conflict {
                             reason: format!("breaks code on the base: {}", broken[0]),
                             feedback: format!(
-                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again.",
+                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again. If you believe a finding is false, resubmit without changes and say why in the submission; the owner will see it.",
                                 broken.join("\n- ")
                             ),
                         },
@@ -4126,12 +4206,32 @@ fn task_is_open(s: mason_core::State) -> bool {
     )
 }
 
-/// Tasks (id, title, state) whose title names `test`.
+/// Whether `title` names the failing test `name` as a whole name: a full test path (it has
+/// `::`) or an exit-script id (`s` and digits), with no letter, digit or `_` next to it. A bare
+/// word that is no test path (`build`, `lint`, a suite name) names nothing, so it never covers
+/// a title that merely contains it.
+fn covers_name(title: &str, name: &str) -> bool {
+    let script = name.len() > 1
+        && name.starts_with('s')
+        && name[1..].bytes().all(|b| b.is_ascii_digit());
+    if !(name.contains("::") || script) {
+        return false;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = title.as_bytes();
+    title.match_indices(name).any(|(i, m)| {
+        let before = i == 0 || !word(bytes[i - 1]);
+        let after = bytes.get(i + m.len()).is_none_or(|b| !word(*b));
+        before && after
+    })
+}
+
+/// Tasks (id, title, state) whose title names `test` as a whole name.
 fn naming<'a>(
     tasks: &'a [(u64, String, mason_core::State)],
     test: &'a str,
 ) -> impl Iterator<Item = &'a (u64, String, mason_core::State)> {
-    tasks.iter().filter(move |t| t.1.contains(test))
+    tasks.iter().filter(move |t| covers_name(&t.1, test))
 }
 
 /// An open task whose title names every failing test: the fix already filed (none when no
@@ -4302,6 +4402,7 @@ impl Runner {
                     g.current.map(|c| c.0),
                     Some(
                         StepId::FindingCause
+                            | StepId::Fixing
                             | StepId::WaitingAhead
                             | StepId::Promoting
                             | StepId::PostLand
@@ -4675,7 +4776,10 @@ impl Runner {
             "promoting" => self.step(StepId::Promoting),
             "landed" => self.steps_landed(),
             // The fix-forward rung is inside the finding-cause step: its message stays.
-            "fixing" => self.say("batch: fixing forward"),
+            "fixing" => {
+                self.say("batch: fixing forward");
+                self.step(StepId::Fixing);
+            }
             _ => {}
         }
         let note = match &*self.redispatched.lock().unwrap_or_else(|e| e.into_inner()) {
@@ -4990,6 +5094,14 @@ impl Runner {
                     note = format!("abandoned by the owner: {why}");
                     self.say(&format!(
                         "waiting to land again (batch #{batch_id} abandoned by the owner)"
+                    ));
+                } else if !self.land_now_split().is_empty() {
+                    // Land now on one member: it keeps its mark and lands alone (its suites
+                    // become its own debts); the rest are verified again without it.
+                    keep_now.extend(self.land_now_split().iter().map(|t| t.0));
+                    note = "Land now on a member by the owner: the batch stopped and its tasks are queued again; that task lands alone, the rest are verified in a smaller batch".to_string();
+                    self.say(&format!(
+                        "waiting to land again (batch #{batch_id} stopped: Land now on a member)"
                     ));
                 } else if self.forced() {
                     note = "a member was forced by the owner: the batch stopped and its tasks are queued again; the forced one lands alone".to_string();
@@ -5371,11 +5483,15 @@ impl Runner {
 
             tested = active.iter().map(|t| (t.id, t.head.clone())).collect();
             // -- verify the union once
-            let suites = if force {
+            let mut suites = if force {
                 vec![]
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
+            // A testing pause's batch runs the regression set after the build floor (decision 2756).
+            if all_immune && !force && def.testing.suite("regression").is_some() {
+                suites.push("regression".to_string());
+            }
             let definition_impact = self.definition_impact(
                 &int_wt,
                 definition_selection::paths_between(&int_wt, &asm.base_tip, &asm.head),
@@ -5586,8 +5702,12 @@ impl Runner {
                 self.link
                     .failed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                if self.cfg.speculate > 0 && !force && !went_red {
-                    d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                if !force && !went_red {
+                    let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = d.store.set_batch_went_red(batch);
+                    if self.cfg.speculate > 0 {
+                        d.landing.note_outcome(self.pid, self.cfg.speculate, true);
+                    }
                 }
                 went_red = true;
             }
@@ -5861,7 +5981,7 @@ impl Runner {
                                         continue 'outer;
                                     }
                                     Settled::Base(why) => {
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Settled::Inconclusive(why) => {
@@ -6262,7 +6382,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -6632,7 +6752,7 @@ impl Runner {
                                             );
                                             continue 'outer;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir);
+                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         break 'outer Err(why);
                                     }
                                     Ok(Some(false)) => {}
@@ -6658,6 +6778,11 @@ impl Runner {
                                     &def, &batch, &asm, &active, &suites, &vr, &log_dir, &prefix,
                                     batch_id,
                                 );
+                                // The fix attempt is over: back to finding the cause (a
+                                // new round enters its own steps).
+                                if repair.is_err() {
+                                    self.step(StepId::FindingCause);
+                                }
                                 let (outcome, detail) = match &repair {
                                     Ok(head) => ("fixed", head.as_str()),
                                     Err(failure) => failure.result(),
@@ -6972,7 +7097,7 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
-                                    self.raise_base(&why, &vr, batch_id, &log_dir);
+                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     break 'outer Err(why);
                                 }
                                 Settled::Inconclusive(why) => {
@@ -8777,7 +8902,11 @@ impl Runner {
             failed: BTreeSet::new(),
             notes: vec![format!(
                 "a member was forced by the owner: this batch stops and queues its tasks again; the forced one lands alone, the rest are verified in a new batch (tasks {:?})",
-                self.forced_members().iter().map(|t| t.0).collect::<Vec<_>>()
+                self.forced_members()
+                    .iter()
+                    .chain(self.land_now_split().iter())
+                    .map(|t| t.0)
+                    .collect::<Vec<_>>()
             )],
             failing: Default::default(),
             ..Default::default()
@@ -8790,7 +8919,23 @@ impl Runner {
     fn forced(&self) -> bool {
         // An abandoned batch stops the same way, whatever its kind.
         self.link.abandoned().is_some()
-            || (self.kind != "force" && !self.forced_members().is_empty())
+            || (self.kind != "force"
+                && (!self.forced_members().is_empty() || !self.land_now_split().is_empty()))
+    }
+
+    /// The members Land now takes out of this batch: marked while another member is not. The
+    /// batch stops at the next boundary and queues its tasks again; each marked one lands in
+    /// a batch of its own, and the rest are verified as a smaller batch.
+    fn land_now_split(&self) -> Vec<TaskId> {
+        if self.kind == "force" {
+            return vec![];
+        }
+        crate::suites::Members {
+            tasks: self.member_tasks.clone(),
+            project: self.project().id.clone(),
+            ..Default::default()
+        }
+        .land_now_split(&self.d)
     }
 
     fn verify(
@@ -10314,6 +10459,8 @@ impl Runner {
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.link.abandoned().is_some() {
             "abandoned by the owner: requeue"
+        } else if !self.land_now_split().is_empty() {
+            "land now by the owner on one member: it lands alone, the rest are verified again"
         } else if self.forced() {
             "force by the owner: requeue for separate verification"
         } else {
@@ -12611,7 +12758,14 @@ impl Runner {
         }
     }
 
-    fn raise_base(&self, why: &str, vr: &crate::suites::OverRun, batch_id: u64, log_dir: &Path) {
+    fn raise_base(
+        &self,
+        why: &str,
+        vr: &crate::suites::OverRun,
+        batch_id: u64,
+        log_dir: &Path,
+        members: &[BatchTask],
+    ) {
         self.d.landing.raise(
             self.pid,
             "redbase",
@@ -12644,8 +12798,35 @@ impl Runner {
             log_dir,
             &open,
         );
-        let reason = format!("after batch #{batch_id} found the base red: {why}");
-        self.freeze_base(&reason, &body, covering);
+        let globs: Vec<String> = self
+            .d
+            .current_def(self.pid)
+            .testing
+            .suites
+            .iter()
+            .filter(|s| vr.failed.contains(&s.name))
+            .flat_map(|s| s.ci_jobs.iter().cloned())
+            .collect();
+        let reason = crate::base_red_lift::with_trailer(
+            &format!("after batch #{batch_id} found the base red: {why}"),
+            &commit,
+            &globs,
+        );
+        let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
+        if !crate::base_red_once::record_confirmed(
+            &self.d,
+            self.pid,
+            &crate::base_red_once::Confirmed {
+                failing: &vr.failing,
+                members: &ids,
+                tip: &commit,
+                reason: &reason,
+                body: &body,
+                covering,
+            },
+        ) {
+            self.freeze_base(&reason, &body, covering);
+        }
         self.d.poke();
     }
 
@@ -16425,14 +16606,59 @@ mod tests {
     fn an_open_task_naming_every_failing_test_is_the_fix() {
         use mason_core::State;
         let tasks = vec![
-            (1, "Fix t_one and t_two".to_string(), State::Testing),
-            (2, "Fix t_three".to_string(), State::Landed),
+            (1, "Fix a::t_one and a::t_two".to_string(), State::Testing),
+            (2, "Fix a::t_three".to_string(), State::Landed),
         ];
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_two"])), Some(1));
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_one", "t_x"])), None);
-        assert_eq!(open_fix_covering(&tasks, &n(&["t_three"])), None);
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["a::t_one", "a::t_two"])),
+            Some(1)
+        );
+        assert_eq!(open_fix_covering(&tasks, &n(&["a::t_one", "a::t_x"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["a::t_three"])), None);
         assert_eq!(open_fix_covering(&tasks, &[]), None);
+    }
+
+    #[test]
+    fn a_bare_word_failing_name_covers_no_task_title() {
+        use mason_core::State;
+        let tasks = vec![(
+            1,
+            "Landing: a landing config the build cannot read".to_string(),
+            State::Testing,
+        )];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_fix_covering(&tasks, &n(&["build"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["landing"])), None);
+    }
+
+    #[test]
+    fn a_full_test_path_in_a_title_still_covers_it() {
+        use mason_core::State;
+        let tasks = vec![(
+            7,
+            "Fix landing::tests::it_works (red)".to_string(),
+            State::Testing,
+        )];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["landing::tests::it_works"])),
+            Some(7)
+        );
+        assert_eq!(
+            open_fix_covering(&tasks, &n(&["landing::tests::it_work"])),
+            None
+        );
+    }
+
+    #[test]
+    fn an_exit_script_id_matches_only_as_a_whole_word() {
+        use mason_core::State;
+        let tasks = vec![(3, "Repair s123 and s45".to_string(), State::Testing)];
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(open_fix_covering(&tasks, &n(&["s123"])), Some(3));
+        assert_eq!(open_fix_covering(&tasks, &n(&["s12"])), None);
+        assert_eq!(open_fix_covering(&tasks, &n(&["s45"])), Some(3));
     }
 
     #[test]

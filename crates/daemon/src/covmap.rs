@@ -972,6 +972,71 @@ pub fn executables(json_lines: &str) -> Vec<Exe> {
         .collect()
 }
 
+/// The pid prefix of a strace line (`1234 call(` or `[pid 1234] call(`) and the rest of the line.
+fn strace_pid(line: &str) -> (Option<u32>, &str) {
+    let t = line.trim_start();
+    if let Some(r) = t.strip_prefix("[pid") {
+        if let Some((n, rest)) = r.split_once(']') {
+            if let Ok(p) = n.trim().parse() {
+                return (Some(p), rest.trim_start());
+            }
+        }
+    }
+    if let Some((n, rest)) = t.split_once(' ') {
+        if let Ok(p) = n.parse() {
+            return (Some(p), rest);
+        }
+    }
+    (None, t)
+}
+
+/// The pids of build tools (`cargo`, `rustc`, `rustdoc`, `cc`, `ld`, `rust-lld`, `clang`) a test
+/// started, with all their descendants, from `strace -f -e trace=file,process` output. Their
+/// reads are the build's, not the test's. `git` is not listed: a test that runs it in the
+/// checkout reads tracked files through it.
+pub fn ignored_pids(out: &str) -> BTreeSet<u32> {
+    let mut roots = BTreeSet::new();
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for line in out.lines() {
+        let (Some(pid), rest) = strace_pid(line) else {
+            continue;
+        };
+        if let Some(args) = rest.strip_prefix("execve(\"") {
+            let Some(end) = args.find('"') else { continue };
+            let name = args[..end].rsplit('/').next().unwrap_or("");
+            if matches!(
+                name,
+                "cargo" | "rustc" | "rustdoc" | "cc" | "ld" | "rust-lld" | "clang"
+            ) {
+                roots.insert(pid);
+            }
+        } else if rest.contains("clone") || rest.contains("fork") {
+            let Some(at) = rest.rfind(") = ") else {
+                continue;
+            };
+            let num: String = rest[at + 4..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(child) = num.parse::<u32>() {
+                if child > 0 {
+                    children.entry(pid).or_default().push(child);
+                }
+            }
+        }
+    }
+    let mut all = roots.clone();
+    let mut todo: Vec<u32> = roots.into_iter().collect();
+    while let Some(p) = todo.pop() {
+        for c in children.get(&p).into_iter().flatten() {
+            if all.insert(*c) {
+                todo.push(*c);
+            }
+        }
+    }
+    all
+}
+
 /// The tracked paths a test opened, from `strace -f -e trace=file` output. A path under `root`
 /// (or relative, taken from `cwd`) that is tracked is kept as it is; a directory that holds
 /// tracked files, with a trailing slash. Calls that failed count: a test that looks for a file
@@ -982,9 +1047,15 @@ pub fn reads_from_strace(
     cwd: &Path,
     tracked: &BTreeSet<String>,
     dirs: &BTreeSet<String>,
+    ignored: &BTreeSet<u32>,
 ) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for line in out.lines() {
+        if let Some(pid) = strace_pid(line).0 {
+            if ignored.contains(&pid) {
+                continue;
+            }
+        }
         let Some(open) = line.find('(') else { continue };
         let head = line[..open].trim();
         let call = head.rsplit(' ').next().unwrap_or(head);
@@ -1639,7 +1710,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         // The run's own status does not matter: a red test still leaves its profile.
         let mut c = if strace {
             let mut c = Command::new("strace");
-            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=file", "-o"])
+            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=file,process", "-o"])
                 .arg(dir.join("strace.txt"))
                 .arg("--")
                 .arg(exe);
@@ -1673,7 +1744,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
                 .map(|t| {
-                    let mut r = reads_from_strace(&t, &root, cwd, &tracked, &dirs);
+                    let mut r = reads_from_strace(&t, &root, cwd, &tracked, &dirs, &ignored_pids(&t));
                     r.extend(execs_from_strace(&t, &exec_names));
                     r
                 })
@@ -3764,13 +3835,48 @@ mod tests {
 1235 read(3, \"/w/crates/c/tests/data/x.json\", 10) = 10\n\
 1235 +++ exited with 0 +++\n";
         assert_eq!(
-            reads_from_strace(out, root, cwd, &tracked, &dirs),
+            reads_from_strace(out, root, cwd, &tracked, &dirs, &BTreeSet::new()),
             set(&[
                 "crates/c/tests/data/x.json",
                 ".mason/mason.toml",
                 "crates/c/tests/data/"
             ])
         );
+    }
+
+    const BUILD_STRACE: &str = "\
+10 execve(\"/t/it\", [], 0x1) = 0\n\
+10 clone(child_stack=NULL, flags=SIGCHLD) = 11\n\
+11 execve(\"/usr/bin/cargo\", [], 0x1) = 0\n\
+11 clone(child_stack=NULL, flags=SIGCHLD) = 12\n\
+12 execve(\"/x/rustc\", [], 0x1) = 0\n\
+12 openat(AT_FDCWD, \"/w/crates/a/src/x.rs\", O_RDONLY) = 3\n\
+10 openat(AT_FDCWD, \"/w/data/y.txt\", O_RDONLY) = 4\n\
+10 clone(child_stack=NULL, flags=SIGCHLD) = 13\n\
+13 execve(\"/bin/bash\", [], 0x1) = 0\n\
+13 openat(AT_FDCWD, \"/w/data/z.txt\", O_RDONLY) = 5\n";
+
+    #[test]
+    fn ignored_pids_follow_build_tools_and_their_children() {
+        let ig = ignored_pids(BUILD_STRACE);
+        assert_eq!(ig, [11u32, 12].into_iter().collect());
+        let ig2 = ignored_pids("[pid 5] execve(\"/a/rustc\", [], 0) = 0\n");
+        assert!(ig2.contains(&5));
+    }
+
+    #[test]
+    fn reads_by_build_tools_are_dropped_and_other_children_kept() {
+        let tracked = set(&["crates/a/src/x.rs", "data/y.txt", "data/z.txt"]);
+        let dirs = BTreeSet::new();
+        let got = reads_from_strace(
+            BUILD_STRACE,
+            Path::new("/w"),
+            Path::new("/w"),
+            &tracked,
+            &dirs,
+            &ignored_pids(BUILD_STRACE),
+        );
+        assert_eq!(got, set(&["data/y.txt", "data/z.txt"]));
     }
 
     #[test]
