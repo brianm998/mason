@@ -139,11 +139,14 @@ fn pool(dir: &std::path::Path) -> (Arc<Broker>, Lease, Grant) {
 }
 
 fn until(what: &str, f: impl Fn() -> bool) {
-    let began = std::time::Instant::now();
-    while !f() {
-        assert!(began.elapsed().as_secs() < 120, "{what}");
+    // A generous number of looks, not a time: the wait ends as soon as the condition holds.
+    for _ in 0..12_000 {
+        if f() {
+            return;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+    panic!("{what}");
 }
 
 fn run_wait(
