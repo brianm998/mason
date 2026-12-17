@@ -975,7 +975,18 @@ pub(super) fn narrow_packages_for_step(
     .join("\n");
     // `impact_budget`: the map's extra picks run in rank order up to the budget; the rest wait
     // for the landing batch (decision 1667).
-    let budget = suite.impact_budget.map(|d| crate::affected::Budget {
+    // The table form budgets by the tier of the whole change, and the brake turns it off while the
+    // backstop is stale (decision 2806).
+    let eff = crate::impact_brake::effective(
+        &c.d,
+        &c.project.id,
+        crate::whole_every::schedule_of(&c.project).as_deref(),
+        suite,
+        &c.wt,
+        &all,
+        crate::daemon::now_ms(),
+    );
+    let budget = eff.limit.map(|d| crate::affected::Budget {
         limit_ms: d.as_millis() as u64,
         times: c
             .d
@@ -1023,6 +1034,13 @@ pub(super) fn narrow_packages_for_step(
     if let Some(db) = &suite.dev_build {
         s.build = Some(crate::scope::expand(db, &n, true));
     }
+    if let Some(len) = oversized_command(&s) {
+        eprintln!(
+            "suite {}: runs whole because the narrowed command is {len} bytes (limit {NARROWED_COMMAND_MAX_BYTES})",
+            suite.name
+        );
+        return Err(None);
+    }
     s.min_tests = 1;
     s.narrowed = true;
     s.selected_tests = selected;
@@ -1046,12 +1064,29 @@ pub(super) fn narrow_packages_for_step(
         eprintln!("suite {}: {w}", suite.name);
         note = format!("{note}; {w}");
     }
-    if let Some(b) = suite.impact_budget.filter(|_| !deferred.is_empty()) {
-        let line = deferred_line(deferred.len(), b);
+    if let Some(why) = &eff.braked {
+        let line = format!("tier budgets off: {why}; every impact pick runs");
         eprintln!("suite {}: {line}", suite.name);
         note = format!("{note}; {line}");
-        let file = c.task_dir().join("deferred-tests.txt");
-        let _ = std::fs::write(file, deferred.join("\n") + "\n");
+    }
+    if let Some(b) = eff.limit.filter(|_| !deferred.is_empty()) {
+        let file = c.task_dir().join(crate::impact_brake::NAMES_FILE);
+        let line = if eff.owed {
+            let debt = crate::impact_brake::owe_deferred(
+                &c.d,
+                &c.project.id,
+                c.task.0,
+                &deferred,
+                eff.tier,
+                crate::daemon::now_ms(),
+            );
+            crate::impact_brake::deferred_note(deferred.len(), debt, eff.tier)
+        } else {
+            let _ = std::fs::write(&file, deferred.join("\n") + "\n");
+            deferred_line(deferred.len(), b)
+        };
+        eprintln!("suite {}: {line}", suite.name);
+        note = format!("{note}; {line}");
     }
     let groups = match &n {
         crate::scope::Narrow::Targets(t) => Some(t.clone()),
@@ -1496,6 +1531,22 @@ pub(super) fn landing_tier(d: &Daemon, pid: ProjectId) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// One `sh -c` argument is capped at 128 KiB on Linux; a narrowed command over this runs whole.
+const NARROWED_COMMAND_MAX_BYTES: usize = 96 * 1024;
+
+/// The longest of a suite's command, build and shard command, when it is over the bound.
+fn oversized_command(s: &Suite) -> Option<usize> {
+    let lens = [
+        Some(s.command.len()),
+        s.build.as_ref().map(|b| b.len()),
+        s.dev_shard_command.as_ref().map(|b| b.len()),
+    ];
+    lens.into_iter()
+        .flatten()
+        .filter(|l| *l > NARROWED_COMMAND_MAX_BYTES)
+        .max()
+}
+
 #[cfg(test)]
 mod results_file_tests {
     use super::*;
@@ -1786,6 +1837,26 @@ mod narrow_batch_tests {
         let mut s = suite();
         s.dev_command = None;
         assert!(narrow_for_batch(&Definition::empty(), &s, d.path(), &b).is_err());
+    }
+
+    #[test]
+    fn narrowed_command_over_the_argument_limit_runs_whole() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES + 1);
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 1));
+        let mut s = suite();
+        s.build = Some("y".repeat(NARROWED_COMMAND_MAX_BYTES + 5));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 5));
+        let mut s = suite();
+        s.dev_shard_command = Some("z".repeat(NARROWED_COMMAND_MAX_BYTES + 9));
+        assert_eq!(oversized_command(&s), Some(NARROWED_COMMAND_MAX_BYTES + 9));
+    }
+
+    #[test]
+    fn narrowed_command_under_the_limit_is_unchanged() {
+        let mut s = suite();
+        s.command = "x".repeat(NARROWED_COMMAND_MAX_BYTES);
+        assert_eq!(oversized_command(&s), None);
     }
 
     #[test]
