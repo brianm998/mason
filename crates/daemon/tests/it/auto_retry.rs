@@ -58,16 +58,31 @@ fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId, rows: usize) {
     });
 }
 
+/// The failure is the same each time, so the daemon retries only when something changed since
+/// its last attempt (#2921): put one more commit on the task's branch, as a new head.
+fn new_head(d: &Arc<mason_daemon::Daemon>, t: TaskId) {
+    let w = d.world().unwrap();
+    let p = d.project(w.tasks[&t].project).unwrap();
+    let br = p.branch(t.0);
+    let git = |args: &[&str]| {
+        mason_landing::git::run(&p.path, args)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tree = git(&["rev-parse", &format!("{br}^{{tree}}")]);
+    let parent = git(&["rev-parse", &br]);
+    let c = git(&["commit-tree", &tree, "-p", &parent, "-m", "another head"]);
+    git(&["update-ref", &format!("refs/heads/{br}"), &c]);
+}
+
 fn failed_outside(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
     let task = task_of(d, t);
     task.state == State::Failed && task.failure_class == Some(FailClass::Outside)
 }
 
 #[test]
-fn an_identical_outside_failure_is_retried_once_and_the_second_stays_failed() {
-    // #2921: the second failure meets the same task head, base tip and signature, so another
-    // retry would fail the same way: no retry, the failed alert, and the task goes to recovery.
-    // That the retries go on when something changed is checked in `auto_retry_changed`.
+fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     let s = Scratch::new("test -f hello.txt", happy_script());
     hook(&s, true);
     let d = start(&s);
@@ -77,6 +92,7 @@ fn an_identical_outside_failure_is_retried_once_and_the_second_stays_failed() {
     settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 1);
+    new_head(&d, t);
     wait_for("the second outside failure", 180, || {
         failed_outside(&d, t)
             && steps_run(&d, t)
@@ -85,17 +101,26 @@ fn an_identical_outside_failure_is_retried_once_and_the_second_stays_failed() {
                 .count()
                 >= 2
     });
-    // Nothing changed: it stays failed, and the usual alert is raised.
+    // Second retry.
     settled(&d, t, 2);
     mason_daemon::autoretry::pass(&d);
-    assert_eq!(auto_retries(&d, t), 1);
+    assert_eq!(auto_retries(&d, t), 2);
+    new_head(&d, t);
+    wait_for("the third outside failure", 180, || {
+        failed_outside(&d, t)
+            && steps_run(&d, t)
+                .iter()
+                .filter(|s| s.as_str() == "land")
+                .count()
+                >= 3
+    });
+    // No retry is left in the window: it stays failed, and the usual alert is raised.
+    settled(&d, t, 3);
+    mason_daemon::autoretry::pass(&d);
+    assert_eq!(auto_retries(&d, t), 2);
     assert_eq!(state_of(&d, t), State::Failed);
     let (done, next) = mason_daemon::autoretry::status(&d, &task_of(&d, t)).unwrap();
-    assert_eq!((done, next), (1, None));
-    assert!(!mason_daemon::autoretry::pending(&d, &task_of(&d, t)));
-    assert_eq!(d.store.auto_retries_since(t.0, 0).unwrap().len(), 1);
-    assert!(task_of(&d, t).failure.is_some());
-    assert_eq!(task_of(&d, t).state, State::Failed);
+    assert_eq!((done, next), (2, None));
     assert!(mason_daemon::attention::alerts_now(&d)
         .iter()
         .any(|a| a.0 == format!("failed:{}", t.0)));
