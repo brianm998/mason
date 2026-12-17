@@ -3470,6 +3470,8 @@ pub fn env_build_reason(
 /// post-land run recorded on the batch it was run for. `mason report` counts both.
 pub const LANDED_ALONE: &str = "landed alone, verified after landing";
 pub const POST_LAND_RED: &str = "post-land red";
+/// The note of a post-land revert's batch (#3027); a landing whose note has it is never reverted.
+pub const POST_LAND_REVERT: &str = "revert of";
 
 /// Files whose change on the base means a task tested before it cannot be trusted without a
 /// full run, whatever else it touches: they change what everything builds against.
@@ -15281,7 +15283,9 @@ impl Runner {
         }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
+        let mut pinned = range.len() == 1;
         if range.len() > 1 && ladder.contains(&Rung::Bisect) {
+            pinned = true;
             let (mut lo, mut hi) = (0, range.len() - 1);
             while lo < hi {
                 let mid = (lo + hi) / 2;
@@ -15328,6 +15332,14 @@ impl Runner {
                     now_ms(),
                 );
             }
+        }
+        // The evidence is strong: back the landing out instead of filing a task (#3027).
+        if pinned
+            && self.cfg.post_land_revert
+            && self.post_land_revert(def, &suites, log_dir, (cb, &cc), &names, &r)
+        {
+            lift();
+            return;
         }
         // One task per hold: while the one filed is open, a further red files nothing.
         let held = d.landing.post_land_hold(self.pid);
@@ -15401,6 +15413,239 @@ impl Runner {
             .insert(self.pid, PostLandHold { reason, fix });
         d.landing.wake();
         d.poke();
+    }
+
+    /// `[on_red] post_land_revert` (#3027): the post-land bisect pinned landing `cb` (commit
+    /// `cc`). When the red reproduces on `cc` once more and `cc`'s parent is green, put a
+    /// `git revert` of it on the base, run it through the lint tier and the build floor, push it
+    /// as a batch of one, send the task back to development with the failing log, and lift the
+    /// hold (closing the "Fix or revert" task if one was filed). `false` in every other case: the
+    /// caller files "Fix or revert" as before. A fix task for a known red, and a revert, are
+    /// never reverted.
+    fn post_land_revert(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        log_dir: &Path,
+        (cb, cc): (u64, &str),
+        names: &str,
+        r: &crate::suites::OverRun,
+    ) -> bool {
+        let d = &self.d;
+        let p = self.project().clone();
+        let no = |why: &str| {
+            tracing::info!(project = %p.id, batch = cb, "post-land red not reverted: {why}");
+            false
+        };
+        if self.cfg.mode.uses_pr() {
+            return no("the project lands by pull request");
+        }
+        let Some(row) = d
+            .store
+            .batches(Some(&p.id), 500)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|b| b.id == cb))
+        else {
+            return no("the landing has no batch record");
+        };
+        if row.note.starts_with(POST_LAND_REVERT) {
+            return no("the landing is itself a revert");
+        }
+        let tasks: Vec<u64> = row
+            .landed
+            .split(',')
+            .filter_map(|t| t.trim().parse().ok())
+            .collect();
+        let [task] = tasks[..] else {
+            return no("the landing is not one task's");
+        };
+        // A fix task for a known red, or for this very hold, is never backed out.
+        let held_fix = d.landing.post_land_hold(self.pid).and_then(|h| h.fix);
+        let is_fix = held_fix == Some(task)
+            || freeze_fix_of(&d.store, &p.id) == Some(task)
+            || d.store
+                .ledger()
+                .map(|rows| rows.iter().any(|e| e.fix_task == Some(task)))
+                .unwrap_or(false)
+            || d.world().ok().is_some_and(|w| {
+                w.tasks
+                    .get(&TaskId(task))
+                    .is_some_and(|t| t.title.starts_with("Fix "))
+            });
+        if is_fix {
+            return no("the landing is a fix task");
+        }
+        // The red reproduces on the landing's own commit once more, and not on its parent.
+        match self.run_at(def, suites, cc, log_dir, &format!("b{cb}-postconfirm")) {
+            Some(again) if again.network.is_none() && !again.green => {}
+            _ => return no("the red did not reproduce on the landing's commit"),
+        }
+        let lock = d.repo_lock(self.pid);
+        let (parent, merge) = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let line = git::run(&p.path, &["rev-list", "--parents", "-n", "1", cc])
+                .unwrap_or_default();
+            let ids: Vec<&str> = line.split_whitespace().collect();
+            (ids.get(1).map(|s| s.to_string()), ids.len() > 2)
+        };
+        let Some(parent) = parent else {
+            return no("the landing has no parent");
+        };
+        match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
+            Some(at) if at.network.is_none() && at.green => {}
+            _ => return no("the landing's parent is not green"),
+        }
+        // The revert, on the base as it is now.
+        let remote = if self.cfg.mode.local_only() {
+            None
+        } else {
+            p.remote.as_deref()
+        };
+        let base_ref = remote.map_or_else(|| p.base.clone(), |r| format!("{r}/{}", p.base));
+        let wt = d
+            .cfg
+            .landing_dir()
+            .join(format!("{}-postland-revert", p.id));
+        let drop_wt = || {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::remove_worktree(&p.path, &wt);
+        };
+        let message = format!(
+            "Revert batch #{cb} (task #{task})\n\n{names} went red on {} after it landed.",
+            p.base
+        );
+        let made: Result<(String, String), String> = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (|| {
+                if let Some(rm) = remote {
+                    git::run(&p.path, &["fetch", "--prune", rm]).map_err(|e| e.to_string())?;
+                }
+                let tip = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
+                if !git::is_ancestor(&p.path, cc, &tip) {
+                    return Err(format!("{} no longer holds the landing", p.base));
+                }
+                git::remove_worktree(&p.path, &wt);
+                git::run(
+                    &p.path,
+                    &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+                )
+                .map_err(|e| e.to_string())?;
+                let mut args = vec!["revert", "--no-commit"];
+                if merge {
+                    args.extend(["-m", "1"]);
+                }
+                args.push(cc);
+                if let Err(e) = git::run(&wt, &args) {
+                    let _ = git::run(&wt, &["revert", "--abort"]);
+                    return Err(format!("the revert does not apply to {}: {e}", p.base));
+                }
+                git::run(&wt, &["commit", "--allow-empty", "-m", &message])
+                    .map_err(|e| e.to_string())?;
+                let commit = git::rev_parse(&wt, "HEAD").map_err(|e| e.to_string())?;
+                Ok((tip, commit))
+            })()
+        };
+        let (tip, commit) = match made {
+            Ok(x) => x,
+            Err(why) => {
+                drop_wt();
+                return no(&why);
+            }
+        };
+        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+            drop_wt();
+            return no(&format!("the revert's checkout could not be set up: {e}"));
+        }
+        let prefix = format!("b{cb}-revert");
+        let lint = self.lint_checks(def, &wt, log_dir, &prefix);
+        if !lint.green {
+            drop_wt();
+            return no("the revert is not green on the lint tier");
+        }
+        let floor = self.build_floor(def, &wt, &tip, log_dir, &prefix);
+        if !floor.green {
+            drop_wt();
+            return no("the revert is not green on the build floor");
+        }
+        let pushed = mason_landing::promote::promote(
+            &p.path,
+            &wt,
+            remote,
+            &p.base,
+            &base_ref,
+            &commit,
+            &d.cfg.network_backoff,
+        );
+        drop_wt();
+        if let Err(e) = pushed {
+            return no(&format!("the revert could not be pushed: {e:?}"));
+        }
+        // A batch of one, for `mason report`.
+        let note = format!("{POST_LAND_REVERT} #{cb}: {names} red after landing");
+        if let Ok(id) = d.store.add_batch(&p.id, "", now_ms()) {
+            let _ = d
+                .store
+                .set_batch(id, "landed", "", "", &note, &commit, true, now_ms());
+        }
+        tracing::warn!(project = %p.id, batch = cb, revert = %commit, "post-land red reverted: {names}");
+        // The task goes back to development, its branch restarted at the revert with its change
+        // applied again.
+        let applied = {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let branch = p.branch(task);
+            git::remove_worktree(&p.path, &p.worktree(&d.cfg, task));
+            git::run(&p.path, &["branch", "-f", &branch, &commit])
+                .map_err(|e| e.to_string())
+                .and_then(|_| {
+                    git::remove_worktree(&p.path, &wt);
+                    git::run(&p.path, &["worktree", "add", &wt.to_string_lossy(), &branch])
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|_| {
+                    let mut args = vec!["cherry-pick"];
+                    if merge {
+                        args.extend(["-m", "1"]);
+                    }
+                    args.push(cc);
+                    let picked = git::run(&wt, &args);
+                    if picked.is_err() {
+                        let _ = git::run(&wt, &["cherry-pick", "--abort"]);
+                    }
+                    picked.map(|_| ()).map_err(|e| format!("it does not apply: {e}"))
+                })
+        };
+        drop_wt();
+        let _ = d.store.clear_task_step_green(task);
+        let _ = d.store.clear_landing_flag(task);
+        let branch_text = match applied {
+            Ok(()) => "Your branch starts at the revert, with your change applied again. Fix it there.".to_string(),
+            Err(why) => format!(
+                "Your branch starts at the revert, without your change ({why}). Bring it back from {cc} and fix it."
+            ),
+        };
+        let reason = format!("reverted from {}: {names} red after landing", p.base);
+        let feedback = format!(
+            "Your change landed in batch #{cb} and {names} went red on the base after it \
+             (it reproduced there twice and is green on its parent), so it was reverted in \
+             {commit}.\n\n{branch_text}\n\n{}",
+            r.notes.join("\n")
+        );
+        crate::jobs::reopen(d, TaskId(task), &reason, &feedback);
+        // A "Fix or revert" task filed for this hold is not needed any more.
+        if let Some(fix) = held_fix {
+            let open = d
+                .world()
+                .ok()
+                .and_then(|w| w.tasks.get(&TaskId(fix)).map(|t| task_is_open(t.state)))
+                .unwrap_or(false);
+            if open {
+                let _ = d.emit(EventKind::Canceled {
+                    task: TaskId(fix),
+                    delete_branch: true,
+                });
+            }
+        }
+        true
     }
 
     /// The post-land tier: suites on the base after it moved. Red freezes
