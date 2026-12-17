@@ -7208,6 +7208,10 @@ public nonisolated struct Mason_V1_UsageWindow: Sendable {
   /// "" when not reported.
   public var zone: String = String()
 
+  /// Task 2989: not in the latest snapshot; drawn from the newest earlier reading. `age` then
+  /// reads "last reading 2 h 0 m ago".
+  public var lastKnown: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -20806,7 +20810,7 @@ nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".UsageWindow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0\u{1}zone\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}label\0\u{1}reported\0\u{3}has_percent\0\u{1}percent\0\u{3}has_reset\0\u{3}resets_at\0\u{3}resets_text\0\u{1}state\0\u{1}trend\0\u{1}age\0\u{3}short_text\0\u{3}has_runs_out_at\0\u{3}runs_out_at\0\u{3}runs_out_text\0\u{1}zone\0\u{3}last_known\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -20830,6 +20834,7 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
       case 14: try { try decoder.decodeSingularUInt64Field(value: &self.runsOutAt) }()
       case 15: try { try decoder.decodeSingularStringField(value: &self.runsOutText) }()
       case 16: try { try decoder.decodeSingularStringField(value: &self.zone) }()
+      case 17: try { try decoder.decodeSingularBoolField(value: &self.lastKnown) }()
       default: break
       }
     }
@@ -20884,6 +20889,9 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if !self.zone.isEmpty {
       try visitor.visitSingularStringField(value: self.zone, fieldNumber: 16)
     }
+    if self.lastKnown != false {
+      try visitor.visitSingularBoolField(value: self.lastKnown, fieldNumber: 17)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -20904,6 +20912,7 @@ nonisolated extension Mason_V1_UsageWindow: SwiftProtobuf.Message, SwiftProtobuf
     if lhs.runsOutAt != rhs.runsOutAt {return false}
     if lhs.runsOutText != rhs.runsOutText {return false}
     if lhs.zone != rhs.zone {return false}
+    if lhs.lastKnown != rhs.lastKnown {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

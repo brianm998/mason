@@ -15,6 +15,10 @@
 //! - **Diagnosis cards.** An option applies actions; only the ones in [`FAILURE_ACTIONS`] may be
 //!   chosen by triage ([`option_refusal`]).
 //!
+//! A question about a protected change is the trust reviewer's before it is anyone's (#2940): one
+//! about a change the reviewer approved is not asked at all, and one it objected to reaches the
+//! owner with the reviewer's words. Triage still never answers a trust question itself.
+//!
 //! The matching is deliberately broad: a refusal costs the owner one question they would have had
 //! anyway, a miss gives an answer the owner never saw.
 
