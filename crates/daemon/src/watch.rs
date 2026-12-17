@@ -70,6 +70,11 @@ impl State {
             last_cont: None,
         }
     }
+    /// A spawn hold (syspolicyd down) is on: the time is not silence, so the clock restarts.
+    pub fn hold(&mut self, now: u64) {
+        self.last_progress = now;
+        self.real_progress = now;
+    }
     /// Milliseconds with no progress, as of the last reading.
     pub fn silent_ms(&self, now: u64) -> u64 {
         now.saturating_sub(self.last_progress)
@@ -218,6 +223,10 @@ impl Watch {
                             Ok(i) if i.child_pid > 1 => i.child_pid,
                             _ => continue,
                         };
+                        if mason_platform::process::spawn_held() {
+                            st.hold(now_ms());
+                            continue;
+                        }
                         let procs = read_ps();
                         let bytes = std::fs::metadata(&log).map_or(0, |m| m.len());
                         let now = now_ms();
@@ -321,6 +330,21 @@ mod tests {
         cont_after_ms: 100,
         kill_after_ms: 300,
     };
+
+    #[test]
+    fn held_time_is_not_silence() {
+        let procs = [p(10, 1, 5, false)];
+        let mut st = State::new(0);
+        let none = HashSet::new();
+        assert_eq!(tick(&mut st, &TH, 0, &procs, 10, 0, &none), None);
+        st.hold(250); // a hold covered the silence
+        assert_eq!(tick(&mut st, &TH, 400, &procs, 10, 0, &none), None);
+        assert_eq!(
+            tick(&mut st, &TH, 550, &procs, 10, 0, &none),
+            Some(Action::Kill(300)),
+            "the full limit counts again from the end of the hold"
+        );
+    }
 
     #[test]
     fn a_stopped_descendant_is_continued_after_silence_and_not_before() {

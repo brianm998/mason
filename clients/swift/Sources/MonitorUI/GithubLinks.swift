@@ -18,11 +18,52 @@ struct SuiteLine: View {
     var font: Font? = nil
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
-            Text(LandingCardText.suite(suite)).font(font ?? theme.small()).foregroundStyle(theme.muted)
-            if let l = GithubLinks.suite(suite) { GithubWebLink(link: l, font: font ?? theme.small()) }
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
+                Text(LandingCardText.suite(suite)).font(font ?? theme.small()).foregroundStyle(theme.muted)
+                if let l = GithubLinks.suite(suite) { GithubWebLink(link: l, font: font ?? theme.small()) }
+            }
+            if let f = suiteStepFraction(suite.activity) {
+                StepBar(fraction: f).accessibilityIdentifier("suitestepbar")
+            }
         }
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// How far a suite's "step K of N (name)" activity has got, 0...1: the steps before K are done,
+/// and "A of B crates" says how much of step K is. `nil` for any other activity ("running").
+func suiteStepFraction(_ activity: String) -> Double? {
+    let ns = activity as NSString
+    let all = NSRange(location: 0, length: ns.length)
+    guard let step = try? NSRegularExpression(pattern: #"^step (\d+) of (\d+)"#),
+          let m = step.firstMatch(in: activity, range: all),
+          let k = Double(ns.substring(with: m.range(at: 1))),
+          let n = Double(ns.substring(with: m.range(at: 2))), n > 0, k >= 1, k <= n
+    else { return nil }
+    var inner = 0.0
+    if let units = try? NSRegularExpression(pattern: #", (\d+) of (\d+) crates"#),
+       let u = units.firstMatch(in: activity, range: all),
+       let a = Double(ns.substring(with: u.range(at: 1))),
+       let b = Double(ns.substring(with: u.range(at: 2))), b > 0 {
+        inner = min(a / b, 1)
+    }
+    return (k - 1 + inner) / n
+}
+
+/// A thin bar, filled to `fraction`.
+struct StepBar: View {
+    @Environment(\.theme) var theme
+    let fraction: Double
+
+    var body: some View {
+        GeometryReader { g in
+            ZStack(alignment: .leading) {
+                Capsule().fill(theme.muted.opacity(0.25))
+                Capsule().fill(theme.text).frame(width: g.size.width * fraction)
+            }
+        }
+        .frame(height: 3)
     }
 }
 

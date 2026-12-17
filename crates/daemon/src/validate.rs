@@ -238,16 +238,20 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(600));
     spec.run_key = Some(key);
-    let guard = crate::task_budget::Guard::for_task(&c.d, c.task);
-    {
-        let d = c.d.clone();
-        spec.on_tokens = Some(std::sync::Arc::new(move |stream, t| {
-            guard.watch(&d, stream, t)
-        }));
-    }
     // The review session is over: its slot goes back, and the validation waits for one like any
     // agent session.
     c.release_lease();
+    // The one gate for side sessions (task 2930), after the slot went back so a wait holds none.
+    let Ok(sess) = crate::holds::side_session(
+        &c.d,
+        &c.project.account,
+        Some(c.task.0),
+        crate::holds::SideKind::Validate,
+    ) else {
+        contract.shutdown();
+        return Outcome::Stands;
+    };
+    spec.on_tokens = sess.sink(&c.d);
     let Ok(slot) = crate::jobs::acquire_llm(c) else {
         contract.shutdown();
         return Outcome::Stands;
@@ -258,6 +262,9 @@ pub fn run(c: &Ctx, plan: Option<&Value>, submission: &Value) -> Outcome {
     drop(slot);
     contract.shutdown();
     crate::jobs::record_usage(c, &spec, &report);
+    if let StepEnd::Hold(reason) = &report.end {
+        sess.ended_hold(&c.d, reason);
+    }
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
         crate::agentbin::launch_failed(&c.d, c.project_id, said);
     }

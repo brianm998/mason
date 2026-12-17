@@ -13,7 +13,7 @@
 //! mason task retry <id> [--from exploring|developing|testing|review|landing]
 //! mason logs <id> [--follow]
 //! mason task skip <id> (--suite S | --step S | --all) [--reason R] [--deferred]
-//! mason debt list [--project P] | run <id> | waive <id> --reason R
+//! mason debt list [--project P] | run <id> (queues it) | waive <id> --reason R
 //! mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
 //! mason test parse <parser> <file> [--min N]
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
@@ -212,7 +212,7 @@ mason: command-line client for the MASON pipeline
                                       --all is a fast track: the task skips the suites, but run_check
                                       and the landing floor still build the change and run the tests it
                                       adds (new #[test] fns, new exit scripts); a red there still stops it
-  mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; run one on the base branch, or write it off (owner)
+  mason debt list | run <id> | waive <id> --reason R   what was skipped and not yet proven; queue one to run on the base branch, or write it off (owner)
   mason quarantine list | add <suite> <test> --owner O --days N [--reason R] | remove <suite> <test> | rerun --project P
   mason test parse <parser> <file> [--min N]   read a results file the way a suite would, and judge it
   mason prompts eval [--project P] [--step review|diagnose|explore] [--against REV] [--candidate REV]
@@ -3425,10 +3425,12 @@ fn main() {
                     // (`None` until the first answer; an inner `None` is a build directory.)
                     let mut first_running: Option<Option<String>> = None;
                     let mut target: Option<String> = None;
-                    let patience: u64 = std::env::var("MASON_UPDATE_WAIT_S")
+                    // The daemon's own estimate of a takeover's downtime (30 s until it tells);
+                    // the env override wins.
+                    let env_patience: Option<u64> = std::env::var("MASON_UPDATE_WAIT_S")
                         .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(30);
+                        .and_then(|v| v.parse().ok());
+                    let mut expected_s: u64 = 30;
                     let mut down_since: Option<std::time::Instant> = None;
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(7800);
                     loop {
@@ -3439,12 +3441,16 @@ fn main() {
                         let Ok(r) = d.call("GET", "/update", None) else {
                             seen_down = true; // the daemon is being replaced
                             let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                            let patience = env_patience.unwrap_or(expected_s + expected_s / 2);
                             if since.elapsed().as_secs() > patience {
                                 die("the daemon went away while taking over and has not come back. If the new build is crashing it is rolled back by itself after three crashes; `mason update status` shows where things stand once a daemon answers");
                             }
                             continue;
                         };
                         down_since = None;
+                        if let Some(ms) = r["expected_downtime_ms"].as_u64() {
+                            expected_s = ms.div_ceil(1000);
+                        }
                         if first_running.is_none() {
                             first_running = Some(r["running"].as_str().map(str::to_string));
                         }
@@ -4100,6 +4106,12 @@ fn main() {
                         },
                         x["reason"].as_str().unwrap_or("")
                     );
+                    if let Some(st) = x["state"].as_str().filter(|h| !h.is_empty()) {
+                        println!(
+                            "      {st}: {}",
+                            x["state_why"].as_str().unwrap_or_default()
+                        );
+                    }
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
                     }
@@ -4115,9 +4127,10 @@ fn main() {
                     .unwrap_or_else(|| die("which debt? give its number"));
                 finish(&a);
                 let r = or_die(d.call("POST", &format!("/debts/{id}/run"), None));
-                println!("{}", r["detail"].as_str().unwrap_or(""));
-                if r["paid"] != json!(true) {
-                    exit(1);
+                let (line, code) = debt_run_report(id, &r);
+                println!("{line}");
+                if code != 0 {
+                    exit(code);
                 }
             }
             Some("waive") => {
@@ -7017,6 +7030,22 @@ fn agents_line(s: &Value) -> Option<String> {
     ))
 }
 
+/// The line `mason debt run` prints for the route's answer, and its exit code: 0 when the debt
+/// was queued or is paid, 1 when the request was refused.
+fn debt_run_report(id: u64, r: &Value) -> (String, i32) {
+    let detail = r["detail"].as_str().unwrap_or("");
+    if r["queued"] == json!(true) {
+        let line = if r["running"] == json!(true) {
+            format!("debt #{id} is being paid now; `mason debt list` shows how it goes")
+        } else {
+            let ahead = r["ahead"].as_u64().unwrap_or(0);
+            format!("debt #{id} queued: {ahead} ahead of it; `mason debt list` shows how it goes")
+        };
+        return (line, 0);
+    }
+    (detail.to_string(), i32::from(r["paid"] != json!(true)))
+}
+
 /// "13 of 16 runners: 7 checks, 4 test steps, 2 debts" from the `remote` of `mason status
 /// --json`; `None` when nothing is out.
 fn github_line(r: &Value) -> Option<String> {
@@ -7224,6 +7253,33 @@ mod answer_tests {
             Some("13 of 16 runners: 7 checks, 4 test steps, 2 debts; macOS 2 of 4")
         );
         assert_eq!(super::github_line(&serde_json::Value::Null), None);
+    }
+}
+
+#[cfg(test)]
+mod debt_run_report_tests {
+    use super::debt_run_report;
+    use serde_json::json;
+
+    #[test]
+    fn queued_exits_zero_with_the_hint() {
+        let (line, code) = debt_run_report(
+            4,
+            &json!({"queued": true, "ahead": 2, "detail": "queued: 2 ahead of it"}),
+        );
+        assert_eq!(code, 0);
+        assert_eq!(
+            line,
+            "debt #4 queued: 2 ahead of it; `mason debt list` shows how it goes"
+        );
+    }
+
+    #[test]
+    fn paid_exits_zero_and_a_refusal_exits_one() {
+        let (line, code) = debt_run_report(4, &json!({"paid": true, "detail": "already paid"}));
+        assert_eq!((line.as_str(), code), ("already paid", 0));
+        let (line, code) = debt_run_report(9, &json!({"paid": false, "detail": "no such debt"}));
+        assert_eq!((line.as_str(), code), ("no such debt", 1));
     }
 }
 
