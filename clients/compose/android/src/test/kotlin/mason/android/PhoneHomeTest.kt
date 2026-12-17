@@ -30,8 +30,9 @@ class PhoneHomeTest {
         assertTrue("home:needs-you" in home && "home:open-landing" in home && "hosts:card:" in home)
         assertFalse("Active models" in src)
         assertFalse("home.attention" in home)
-        assertFalse("SessionStepper(" in home)
-        assertTrue("SessionStepper(" in src.substringAfter("private fun UsagePage"))
+        assertFalse("SessionTotalLine(" in home)
+        assertTrue("SessionTotalLine(" in src.substringAfter("private fun UsagePage"))
+        assertTrue("providers:sessions:decrease:" in src && "providers:sessions:increase:" in src)
     }
 
     @Test fun stagesComeBeforeTheMiniGraph() {

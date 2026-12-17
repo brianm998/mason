@@ -977,9 +977,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun diagnose(task: Long) = send(Command(diagnose = TaskRef(task = task)))
     fun addTask(project: String, title: String, body: String) =
         send(Command(add_task = AddTask(project = project, title = title, body = body)))
-    fun setSessionLimit(units: Int) {
-        val name = usage?.providers?.firstOrNull()?.name ?: "claude"
-        send(Command(set_limit = SetLimit(resource = "llm:$name", units = units)))
+    /** Sets one provider's own session limit (`llm:<name>`). */
+    fun setProviderSessionLimit(name: String, units: Int) =
+        send(Command(set_limit = SetLimit(resource = "llm:$name", units = maxOf(0, units))))
+    /** A provider card's minus (`by` -1) and plus (1): that provider's own limit moves by [by] and never goes below 0. */
+    fun stepProviderSessionLimit(name: String, by: Int) {
+        val limit = usage?.providers?.firstOrNull { it.name == name }?.sessions_limit?.toInt() ?: 0
+        setProviderSessionLimit(name, maxOf(0, limit + by))
     }
     /** How many compiles may run at once (the daemon refuses 0). */
     fun setCompileLimit(units: Int) =

@@ -260,16 +260,13 @@ fun HomePage(model: MonitorModel) {
     }
 }
 
-/** "Sessions: 3 of [-] 4 [+]": changes how many LLM sessions may be held. */
+/** "Sessions in use, all providers: 8 of 32": read-only. Each provider's limit is stepped on its card. */
 @Composable
-fun SessionStepper(model: MonitorModel) {
+fun SessionTotalLine(model: MonitorModel) {
     val theme = LocalTheme.current
     val used = model.home?.sessions_used ?: 0
     val limit = model.home?.sessions_limit ?: 0
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
-        modifier = Modifier.testTag("sessions")) {
-        NumberEntry(limit, 0..1000, "sessions", before = "Sessions (all projects): $used of") { model.setSessionLimit(it) }
-    }
+    Text("Sessions in use, all providers: $used of $limit", style = theme.body(), modifier = Modifier.testTag("sessions"))
 }
 
 /**
