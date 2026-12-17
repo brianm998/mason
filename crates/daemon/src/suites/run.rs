@@ -3302,7 +3302,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         let mut credit_env: Option<String> = None;
         if per_suite && ran_beside.is_none() {
             c.release_lease();
-            if fail_first && !sel.candidate {
+            if !sel.candidate {
                 let kind = match crate::place::place_of(
                     d,
                     &c.project.id,
@@ -3329,7 +3329,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     if let Some(run) = all_credited(&cr, &planned) {
                         reused_whole = Some(planned.len());
                         let note = format!(
-                            "{name}: every test already green on this tree (run {run}), not run again"
+                            "{name}: every test already green on this tree (run {run}), not run again, build included"
                         );
                         details.push(note.clone());
                         notes.push(note);
