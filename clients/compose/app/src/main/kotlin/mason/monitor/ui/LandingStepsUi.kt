@@ -30,32 +30,42 @@ internal fun stepRowWidth(chips: List<StepChip>): Int = chips.sumOf { it.name.le
  * its progress, pending ones dimmed, a stuck one in the alert colour. Draws nothing for a batch without
  * `steps` (an older daemon).
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun LandingStepStrip(batch: BatchLine, nowMs: Long, modifier: Modifier = Modifier) {
     val m = LandingSteps.model(batch, nowMs) ?: return
+    val tag = Modifier.fillMaxWidth().testTag("landing-step-strip:${batch.id}")
+    // The project card sits in an intrinsic-height row, which a BoxWithConstraints cannot be measured in:
+    // there the card's own inner width decides.
+    val inner = LocalLandingInnerWidth.current
+    if (inner != null) {
+        Box(modifier.then(tag)) { StepStripBody(batch, m, stepRowWidth(m.chips) > inner) }
+    } else {
+        BoxWithConstraints(modifier.then(tag)) { StepStripBody(batch, m, stepRowWidth(m.chips) > maxWidth.value) }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StepStripBody(batch: BatchLine, m: StepStripModel, narrow: Boolean) {
     val theme = LocalTheme.current
-    BoxWithConstraints(modifier.fillMaxWidth().testTag("landing-step-strip:${batch.id}")) {
-        val narrow = stepRowWidth(m.chips) > maxWidth.value
-        Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            if (narrow) {
-                val t = listOfNotNull(m.narrowText, m.currentName).joinToString(" · ")
-                Text(t, style = theme.small(FontWeight.SemiBold, stepStyleColor(m.style, theme)), modifier = Modifier.testTag("landing-step-narrow:${batch.id}"))
-            } else {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    m.chips.forEach { c -> StepChipView(batch.id, c) }
-                }
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+        if (narrow) {
+            val t = listOfNotNull(m.narrowText, m.currentName).joinToString(" · ")
+            Text(t, style = theme.small(FontWeight.SemiBold, stepStyleColor(m.style, theme)), modifier = Modifier.testTag("landing-step-narrow:${batch.id}"))
+        } else {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                m.chips.forEach { c -> StepChipView(batch.id, c) }
             }
-            m.progressText?.let { p ->
-                Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("landing-step-progress:${batch.id}")) {
-                    m.progressFraction?.let { Box(Modifier.width(120.dp)) { StepBar(it, theme) } }
-                    Text(p, style = theme.small(color = theme.muted))
-                }
+        }
+        m.progressText?.let { p ->
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("landing-step-progress:${batch.id}")) {
+                m.progressFraction?.let { Box(Modifier.width(120.dp)) { StepBar(it, theme) } }
+                Text(p, style = theme.small(color = theme.muted))
             }
-            m.lines.forEachIndexed { n, l ->
-                Text(l.text, style = theme.small(color = if (l.style == StepStyle.Normal) theme.muted else stepStyleColor(l.style, theme)),
-                    modifier = Modifier.testTag("landing-step-line:${batch.id}:$n"))
-            }
+        }
+        m.lines.forEachIndexed { n, l ->
+            Text(l.text, style = theme.small(color = if (l.style == StepStyle.Normal) theme.muted else stepStyleColor(l.style, theme)),
+                modifier = Modifier.testTag("landing-step-line:${batch.id}:$n"))
         }
     }
 }
