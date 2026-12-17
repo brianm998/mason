@@ -10846,6 +10846,16 @@ impl Runner {
                 ));
                 continue;
             }
+            // A whole run of the suite on this tree (the test step's, a check's, post-land's)
+            // built it (#3124).
+            if let Some(run) =
+                crate::suites::built_on_tree(&d.store, &self.project().id, def, suite, &tree)
+            {
+                out.notes.push(format!(
+                    "{name}: this exact tree was built by a whole run ({run}), not built again"
+                ));
+                continue;
+            }
             let build = match crate::suites::with_project_test(suite, project_test.as_deref()) {
                 Ok(s) => s.build,
                 // A definition that cannot say what to build is not a red of the tree: the batch

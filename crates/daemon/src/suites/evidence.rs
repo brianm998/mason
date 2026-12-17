@@ -1375,7 +1375,7 @@ pub(super) fn batch_reuse(
 /// What one daemon-run run of a suite says about its tests, for the store's `test_greens`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TestEvidence {
-    /// `github` or `node`.
+    /// Always [`GREEN_KIND`]: the host that ran it is not part of the key (#3124).
     pub kind: &'static str,
     pub greens: Vec<String>,
     pub reds: Vec<String>,
@@ -1392,15 +1392,6 @@ pub fn evidence_hash_of(def: &Definition, suite: &Suite) -> String {
 /// As [`evidence_hash_of`], for this module's callers.
 pub(super) fn evidence_hash(def: &Definition, suite: &Suite) -> String {
     suite_def_hash(def, def.testing.suite(&suite.name).unwrap_or(suite))
-}
-
-/// `github` or `node` for the host that ran this, `None` for a run in this Mac's own worktree.
-pub(super) fn host_kind_of(host: &str) -> Option<&'static str> {
-    match host {
-        "local" | "" => None,
-        h if h == crate::placetimes::GITHUB => Some("github"),
-        _ => Some("node"),
-    }
 }
 
 /// How many tests the shards of this output left out because they were credited.
@@ -1440,7 +1431,6 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
-    let kind = host_kind_of(&ran.host)?;
     if suite.name == "exit-scripts"
         && (env
             .iter()
@@ -1477,7 +1467,7 @@ pub(super) fn evidence_of(
         && reds.is_empty();
     let listing = complete.then(|| j.results.executed() + credited_not_run(&j.output));
     Some(TestEvidence {
-        kind,
+        kind: GREEN_KIND,
         greens,
         reds,
         listing,
@@ -1496,10 +1486,28 @@ pub(super) fn write_evidence(
     ev: &TestEvidence,
     now: u64,
 ) {
-    let _ = store.put_test_reds(project, def_hash, tree, &ev.reds, now);
-    let _ = store.put_test_greens(project, def_hash, tree, ev.kind, &ev.greens, task, now);
+    write_evidence_keyed(store, project, def_hash, def_hash, tree, task, run, ev, now);
+}
+
+/// [`write_evidence`] with the suite family's key for the per-test rows (`family`) apart from the
+/// suite's own key for the complete listing (`own`): a unit run's listing says nothing of what a
+/// workspace build holds, but its passes are the workspace's passes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_evidence_keyed(
+    store: &mason_store::Store,
+    project: &str,
+    own: &str,
+    family: &str,
+    tree: &str,
+    task: u64,
+    run: &str,
+    ev: &TestEvidence,
+    now: u64,
+) {
+    let _ = store.put_test_reds(project, family, tree, &ev.reds, now);
+    let _ = store.put_test_greens(project, family, tree, ev.kind, &ev.greens, task, now);
     if let Some(n) = ev.listing {
-        let _ = store.put_test_green_run(project, def_hash, tree, ev.kind, n, run, now);
+        let _ = store.put_test_green_run(project, own, tree, ev.kind, n, run, now);
     }
 }
 
@@ -1519,10 +1527,11 @@ pub(super) fn record_evidence(
     let Some(ev) = evidence_of(suite, &who.env, ran, j, known, whole) else {
         return;
     };
-    write_evidence(
+    write_evidence_keyed(
         &who.d.store,
         &who.project,
         &evidence_hash(def, suite),
+        &family_hash(def, suite),
         &tree.tree,
         who.task.map_or(0, |t| t.0 .0),
         run,
@@ -1552,6 +1561,10 @@ pub fn record_check_evidence(
     whole: bool,
     cwd: &Path,
 ) -> bool {
+    // A check run in the agent's own worktree runs uncommitted files: no tree to key it on.
+    if matches!(host, "local" | "") {
+        return false;
+    }
     let ran = Ran {
         code: if passed { 0 } else { 1 },
         signal: 0,
@@ -1570,10 +1583,11 @@ pub fn record_check_evidence(
     let Some(ev) = evidence_of(suite, env, &ran, &j, known, whole) else {
         return false;
     };
-    write_evidence(
+    write_evidence_keyed(
         store,
         project,
         &evidence_hash(def, suite),
+        &family_hash(def, suite),
         tree,
         task,
         run,
@@ -1599,12 +1613,19 @@ pub(super) fn credit_for(
     tree: &str,
     kind: &str,
 ) -> Option<Credit> {
-    let h = evidence_hash(def, suite);
-    let names = d.store.credited_all(project, &h, tree, kind).ok()?;
+    let _ = kind; // the host kind is not part of the key (#3124)
+    let names = d
+        .store
+        .credited_all(project, &family_hash(def, suite), tree, GREEN_KIND)
+        .ok()?;
     if names.is_empty() {
         return None;
     }
-    let listing = d.store.test_green_run(project, &h, tree, kind).ok().flatten();
+    let listing = d
+        .store
+        .test_green_run(project, &evidence_hash(def, suite), tree, GREEN_KIND)
+        .ok()
+        .flatten();
     Some(Credit { names, listing })
 }
 
@@ -2763,8 +2784,8 @@ mod credit_tests {
     fn credit_of(st: &mason_store::Store, tree: &str) -> Credit {
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
         Credit {
-            names: st.credited_all("p", &h, tree, "github").unwrap(),
-            listing: st.test_green_run("p", &h, tree, "github").unwrap(),
+            names: st.credited_all("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
+            listing: st.test_green_run("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
         }
     }
 
@@ -2782,7 +2803,7 @@ mod credit_tests {
         // A scoped run records its passes and no total.
         assert!(check_record(&st, "t3", "node-1", true, "test a ... ok\n", &[], false));
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
-        assert_eq!(st.test_green_run("p", &h, "t3", "node").unwrap(), None);
+        assert_eq!(st.test_green_run("p", &h, "t3", crate::suites::GREEN_KIND).unwrap(), None);
     }
 
     #[test]
@@ -2836,12 +2857,12 @@ mod credit_tests {
             "",
         );
         let ev = evidence_of(&s, &[], &ran("github", true), &j, &[], false).expect("recorded");
-        assert_eq!((ev.kind, ev.greens.clone()), ("github", names(&["a", "b"])));
+        assert_eq!((ev.kind, ev.greens.clone()), (GREEN_KIND, names(&["a", "b"])));
         assert_eq!(ev.reds, names(&["c"]));
         // A narrowed run gives no complete listing.
         assert_eq!(ev.listing, None);
         write_evidence(&st, "p", "h", "t", 1, "r1", &ev, 100);
-        let got = st.credited_all("p", "h", "t", "github").unwrap();
+        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["a", "b"]));
     }
 
@@ -2861,7 +2882,7 @@ mod credit_tests {
         );
         let ev = evidence_of(&s, &[], &ran("node-1", true), &j, &names(&["known"]), true)
             .expect("recorded");
-        assert_eq!(ev.kind, "node");
+        assert_eq!(ev.kind, GREEN_KIND);
         assert_eq!(ev.greens, names(&["ok"]));
         assert_eq!(ev.reds, names(&["flaky"]));
         write_evidence(&st, "p", "h", "t", 1, "r1", &ev, 100);
@@ -2869,7 +2890,7 @@ mod credit_tests {
         let later = judged(vec![Case::pass("flaky"), Case::pass("ok")], "");
         let ev2 = evidence_of(&s, &[], &ran("node-1", true), &later, &[], true).unwrap();
         write_evidence(&st, "p", "h", "t", 2, "r2", &ev2, 200);
-        let got = st.credited_all("p", "h", "t", "node").unwrap();
+        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["ok"]));
     }
 
@@ -2880,7 +2901,8 @@ mod credit_tests {
         assert!(evidence_of(&s, &[], &ran("local", false), &j, &[], true).is_none());
         // Even a host label with no `ran_on` is no snapshot run.
         assert!(evidence_of(&s, &[], &ran("github", false), &j, &[], true).is_none());
-        assert!(evidence_of(&s, &[], &ran("local", true), &j, &[], true).is_none());
+        // A snapshot run on this Mac is evidence too (#3124): the host kind is not a key.
+        assert!(evidence_of(&s, &[], &ran("local", true), &j, &[], true).is_some());
     }
 
     #[test]
@@ -2918,11 +2940,11 @@ mod credit_tests {
     #[test]
     fn a_retry_on_the_same_tree_skips_exactly_the_credited_names_and_a_new_tree_none() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "t1", "github", &names(&["a", "b"]), 1, 10)
+        st.put_test_greens("p", "h", "t1", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 10)
             .unwrap();
         st.put_test_reds("p", "h", "t1", &names(&["b"]), 10).unwrap();
         let skip_for = |tree: &str| {
-            let got = st.credited_all("p", "h", tree, "github").unwrap();
+            let got = st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap();
             let all: Vec<String> = got.into_iter().collect();
             let mut spec = crate::remote::spec_for(
                 "p",
@@ -3005,8 +3027,8 @@ mod landing_credit_tests {
 
     fn credit(st: &mason_store::Store, tree: &str) -> Credit {
         Credit {
-            names: st.credited_all("p", "h", tree, "github").unwrap(),
-            listing: st.test_green_run("p", "h", tree, "github").unwrap(),
+            names: st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
+            listing: st.test_green_run("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
         }
     }
 
@@ -3014,7 +3036,7 @@ mod landing_credit_tests {
     fn a_rerun_on_the_same_tree_leaves_out_the_passes_and_runs_the_one_that_failed() {
         let (_d, st) = store();
         // The batch's first verification of tree T: three passes, one red.
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b", "c"]), 1, 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b", "c"]), 1, 1).unwrap();
         st.put_test_reds("p", "h", "T", &names(&["c"]), 2).unwrap();
         let planned = names(&["a", "b", "c", "d"]);
         let plan = plan_from(&credit(&st, "T"), "github", &planned, &[]).unwrap();
@@ -3030,8 +3052,8 @@ mod landing_credit_tests {
     #[test]
     fn a_known_red_name_is_run_whatever_a_row_says() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "k"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", "github", 2, "run-1", 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "k"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-1", 1).unwrap();
         let known = names(&["k"]);
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "k"]), &known).unwrap();
         assert_eq!(plan.names, names(&["a"]));
@@ -3042,14 +3064,14 @@ mod landing_credit_tests {
     #[test]
     fn a_suite_whose_every_test_is_credited_is_not_run_and_says_so() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", "github", 2, "run-9", 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-9", 1).unwrap();
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "b"]), &[]).unwrap();
         assert_eq!(plan.whole_run.as_deref(), Some("run-9"));
         assert_eq!(plan.skip_env(), None);
         assert!(plan.note("s").contains("2 test(s) already green on this tree, not run again"));
         // A node run uses a credit only when nothing is left to run.
-        st.put_test_greens("p", "h", "T3", "github", &names(&["a"]), 1, 1).unwrap();
+        st.put_test_greens("p", "h", "T3", crate::suites::GREEN_KIND, &names(&["a"]), 1, 1).unwrap();
         assert_eq!(plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]), None);
     }
 }
