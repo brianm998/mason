@@ -393,6 +393,19 @@ impl Clock for SystemClock {
     }
 }
 
+impl Site {
+    /// A `github_only` suite's site: the run never comes back to this machine or moves to a node,
+    /// whatever the mode says. It waits on GitHub instead.
+    pub fn never_here(mut self) -> Site {
+        self.fallback_local = false;
+        self.spill_after = None;
+        self.local_room = None;
+        self.local_barred = None;
+        self.node_move = None;
+        self
+    }
+}
+
 /// Where and how a run is made.
 pub struct Site {
     /// The worktree the command would run in: the snapshot is taken of it and pushed from it.
@@ -9832,6 +9845,26 @@ mod tests {
         let s2 = site(&r2, gh2, clock(), true);
         let out = run_or_fallback(&s2, &spec("x7"), logs.path(), &|| None, &Grant::test()).unwrap();
         assert!(out.is_none());
+    }
+
+    /// A `github_only` run (its command refuses a Mac without CI) that no runner picks up is
+    /// never run here: not at the timeout, not as a favor-remote spill. It ends as an
+    /// environmental failure instead.
+    #[test]
+    fn a_github_only_run_is_never_taken_back_here() {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let mut s = site(&r, gh, clock(), true);
+        s.spill_after = Some(Duration::from_secs(30));
+        s.local_room = Some(Arc::new(|| None));
+        let s = s.never_here();
+        assert!(!s.fallback_local && s.local_room.is_none() && s.spill_after.is_none());
+        let logs = tempfile::tempdir().unwrap();
+        let out = run_or_fallback(&s, &spec("x7g"), logs.path(), &|| None, &Grant::test());
+        assert!(!matches!(out, Ok(None)), "a github_only run came back here");
     }
 
     /// A room function that says no (with a reason) for its first `no_for` asks and room after,
