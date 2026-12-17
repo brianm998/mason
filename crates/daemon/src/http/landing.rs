@@ -722,9 +722,15 @@ async fn abandon_batch(
                 "phase": row.phase,
                 "running": running,
                 "tasks": tasks,
-                "note": format!(
-                    "batch #{id} abandoned ({reason}): its runs are stopped and its tasks go back in the landing queue; the next batch forms on the current base"
-                ),
+                "note": if row.phase == "fixing" && running {
+                    format!(
+                        "batch #{id} abandoned ({reason}): its repair session is being stopped and its tasks go back in the landing queue; the next batch forms on the current base"
+                    )
+                } else {
+                    format!(
+                        "batch #{id} abandoned ({reason}): its runs are stopped and its tasks go back in the landing queue; the next batch forms on the current base"
+                    )
+                },
             }))
         })
         .await
