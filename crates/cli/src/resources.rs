@@ -915,6 +915,30 @@ pub fn github_api_line(g: &Value, _now: u64) -> Option<String> {
 
 /// The `gha` pool's split (#766, #819): `MASON 11, other 5 running, 2 queued (mason CI 5 running,
 /// star pr-gate 2 queued), ceiling 20; macOS: other 2 running, 0 queued, ceiling 5`, then what is not counted or how old the count is.
+/// "GitHub: 19 jobs running, 2 queued (MASON's runs); held 19; run 5 (#9 check): held 8, jobs 3"
+/// from the `github` object the daemon reads off GitHub's job list; `None` before its first
+/// look.
+pub fn github_jobs_text(gh: &Value) -> Option<String> {
+    if !gh.is_object() {
+        return None;
+    }
+    let mut line = format!(
+        "GitHub: {} jobs running, {} queued (MASON's runs); held {}",
+        gh["running"].as_u64().unwrap_or(0),
+        gh["queued"].as_u64().unwrap_or(0),
+        gh["held"].as_u64().unwrap_or(0)
+    );
+    for m in gh["mismatches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(gh["unowned"].as_array().into_iter().flatten())
+    {
+        line.push_str(&format!("; {}", m.as_str().unwrap_or("?")));
+    }
+    Some(line)
+}
+
 pub fn gha_line(g: &Value, now: u64) -> Option<String> {
     let mason = g["mason"].as_u64()?;
     let other = g["other"].as_u64().unwrap_or(0);
@@ -951,6 +975,9 @@ pub fn gha_line(g: &Value, now: u64) -> Option<String> {
         line.push_str(&format!(
             "; of MASON's runs {mq} queued at GitHub (counted), {mw} queued and waiting (not counted)"
         ));
+    }
+    if let Some(t) = github_jobs_text(&g["github"]) {
+        line.push_str(&format!("; {t}"));
     }
     for r in g["full_runs"].as_array().into_iter().flatten() {
         line.push_str(&format!(
