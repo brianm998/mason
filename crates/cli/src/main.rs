@@ -19,6 +19,7 @@
 //! mason task answer <id> <option number | 1,3 for a multi-select card | text> [--context TEXT] [--card HASH] [--as NAME]
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
+//! mason landing --conflicts
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
@@ -320,7 +321,8 @@ mason: command-line client for the MASON pipeline
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
-  mason landing                       batches, phases, freezes, and the landing queue
+  mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
+  mason landing --conflicts           the whole conflict graph of the waiting tasks: pairs, files, kind
   mason landing abandon <batch> --reason R   stop a running batch and queue its tasks again (owner only; no strike, debt or send-back)
   mason self                          MASON on its own repository: limits, and changes held for you
   mason proposals held [drop ID]     proposals a weekly cap refused, kept (seen N times)
@@ -3893,6 +3895,7 @@ fn main() {
         }
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");
+            let conflicts = a.flag("--conflicts");
             if close {
                 // Owner only: stop waiting for the batch window; the next group forms now and
                 // lands the normal way (suites, no override, no debt).
@@ -3921,6 +3924,14 @@ fn main() {
             let r = or_die(d.call("GET", "/landing", None));
             if json_out {
                 return println!("{r:#}");
+            }
+            if conflicts {
+                for p in r["projects"].as_array().into_iter().flatten() {
+                    for l in conflict_graph_lines(p) {
+                        println!("{l}");
+                    }
+                }
+                return;
             }
             if let Some(l) = r["drain"].as_str() {
                 println!("{l}");
@@ -3951,6 +3962,14 @@ fn main() {
 
                 for l in landing_queue_eta_lines(p) {
                     println!("  {l}");
+                }
+                // Why a waiting task waits: its conflicts and difficulty (#2826).
+                for c in p["conflict_lines"].as_array().into_iter().flatten() {
+                    println!(
+                        "  #{} waits: {}",
+                        c["task"],
+                        c["line"].as_str().unwrap_or("")
+                    );
                 }
                 let queued = p["queued"].as_array().map_or(0, Vec::len);
                 let moving: Vec<String> = p["collecting_for"]
@@ -3998,6 +4017,10 @@ fn main() {
                     b["parked"].as_str().unwrap_or(""),
                     b["note"].as_str().unwrap_or("")
                 );
+                // How the batch was chosen, and what it holds out (#2826).
+                if let Some(n) = b["plan_note"].as_str().filter(|n| !n.is_empty()) {
+                    println!("    plan: {n}");
+                }
                 // Land now pressed on a member: from the click until the batch lands or gives the
                 // task back (#2536). Times are UTC.
                 if let Some(at) = b["land_now_at"].as_u64() {
@@ -6698,6 +6721,41 @@ fn landing_eta_line(b: &Value) -> Option<String> {
 
 /// A project's queue estimates: per planned group `lands ~HH:MM` with its tasks, and how far
 /// off the recent first estimates were (#3010).
+/// The whole conflict graph of one project for `mason landing --conflicts` (#2826): one line
+/// per pair or base conflict with its kind and files, then each waiting task's own line.
+fn conflict_graph_lines(p: &Value) -> Vec<String> {
+    let name = p["project"].as_str().unwrap_or("?");
+    let edges = p["conflicts"].as_array().cloned().unwrap_or_default();
+    if edges.is_empty() {
+        return vec![format!("{name}: no conflicts among the waiting tasks")];
+    }
+    let mut out = vec![format!("{name}: {} conflict(s)", edges.len())];
+    for e in &edges {
+        let other = match &e["other"] {
+            Value::String(s) => s.clone(),
+            v => format!("#{v}"),
+        };
+        let files: Vec<&str> = e["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.push(format!(
+            "  #{} -- {other}  {}  {}  {}",
+            e["task"],
+            e["kind"].as_str().unwrap_or("?"),
+            if files.is_empty() {
+                "-".to_string()
+            } else {
+                files.join(", ")
+            },
+            e["evidence"].as_str().unwrap_or("")
+        ));
+    }
+    out
+}
+
 fn landing_queue_eta_lines(p: &Value) -> Vec<String> {
     let mut out = vec![];
     for g in p["queue_eta"].as_array().into_iter().flatten() {

@@ -394,6 +394,9 @@ struct State {
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
     /// Where each forming batch's assembly stands (task 2818): the words and when it last moved.
     forming: HashMap<u64, (String, u64)>,
+    /// How each recent batch was chosen (#2826): its tasks (sorted), the plan note and the
+    /// number of waiting tasks held out, as the conflict graph said when it formed.
+    plans: Vec<(Vec<u64>, String, u32)>,
     /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
     predict: HashMap<ProjectId, crate::conflictpredict::Predict>,
 }
@@ -650,6 +653,17 @@ impl Landing {
             .get(&p)
             .map(|v| v.iter().map(|w| w.task).collect())
             .unwrap_or_default()
+    }
+
+    /// The plan note recorded when the batch of `tasks` formed (#2826).
+    pub fn plan_of(&self, tasks: &[u64]) -> Option<(String, u32)> {
+        let mut key = tasks.to_vec();
+        key.sort_unstable();
+        self.lock()
+            .plans
+            .iter()
+            .find(|p| p.0 == key)
+            .map(|p| (p.1.clone(), p.2))
     }
 
     /// Where a forming batch's assembly stands: the words and when it last moved (task 2818).
@@ -3060,12 +3074,69 @@ pub fn wait_reasons(normal: &[Candidate]) -> Vec<QueueWait> {
     out
 }
 
+/// The conflict graph of the project's waiting tasks (#2826): predictions, semantic findings,
+/// conflicts resolved at assembly or ahead, and why a task is difficult. `with_ahead` also asks
+/// git whether a resolved merge is kept (one `rev-parse` per task with a base conflict).
+pub(crate) fn conflict_graph(
+    d: &Daemon,
+    pid: ProjectId,
+    cfg: Option<&LandingConfig>,
+    with_ahead: bool,
+) -> crate::conflict_view::Graph {
+    let waiting: Vec<Wait> = d.landing.lock().waiting.get(&pid).cloned().unwrap_or_default();
+    let mut i = {
+        let g = d.landing.lock();
+        let ids: Vec<u64> = waiting.iter().map(|w| w.task.0).collect();
+        let mut i = crate::conflict_view::Inputs::default();
+        if let Some(p) = g.predict.get(&pid) {
+            i.pairs = p.pairs().to_vec();
+            i.base = p.base_conflicts().clone();
+            i.sem_pairs = p.semantic_pairs().to_vec();
+            i.sem_base = p.semantic_bases().clone();
+        }
+        i.resolved = g
+            .apart
+            .get(&pid)
+            .into_iter()
+            .flatten()
+            .filter(|(a, b)| ids.contains(a) && ids.contains(b))
+            .copied()
+            .collect();
+        i
+    };
+    if let (true, Some(p)) = (with_ahead, d.project(pid)) {
+        for w in &waiting {
+            if i.base.contains_key(&w.task.0) && mason_landing::ahead::exists(&p.path, w.task.0, &w.head) {
+                let commit = git::rev_parse(&p.path, &mason_landing::batch::ahead_ref(w.task.0, &w.head))
+                    .unwrap_or_default();
+                i.ahead.insert(w.task.0, commit.chars().take(10).collect());
+            }
+        }
+    }
+    if let Some(cfg) = cfg {
+        for w in &waiting {
+            if let Some(why) = difficult_of(d, pid, w.task.0, &w.footprint.files, cfg) {
+                i.difficult.insert(w.task.0, why);
+            }
+        }
+    }
+    crate::conflict_view::Graph::build(&i)
+}
+
 /// Say on each later task of an overlapping pair that it overlaps an earlier one, so a
-/// duplicate is visible before it costs a round (#2493).
-fn note_overlaps(d: &Daemon, normal: &[Candidate], waiting: &[Wait]) {
+/// duplicate is visible before it costs a round (#2493). A task with a predicted or semantic
+/// conflict gets the conflict graph's words, the same the views and the CLI show (#2826).
+fn note_overlaps(d: &Daemon, pid: ProjectId, normal: &[Candidate], waiting: &[Wait]) {
+    let graph = conflict_graph(d, pid, None, false);
     for r in wait_reasons(normal) {
         if let Some(w) = waiting.iter().find(|w| w.task.0 == r.task) {
-            let text = format!("waits: {}", r.text);
+            let line = graph.line(r.task);
+            let overlap = r.text.starts_with("overlaps") || r.text.starts_with("predicted");
+            let text = if overlap && !line.is_empty() {
+                format!("waits: {line}")
+            } else {
+                format!("waits: {}", r.text)
+            };
             d.progress_report(w.run, |p, now| p.set_message(&text, now));
         }
     }
@@ -3807,7 +3878,7 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
-    note_overlaps(d, &normal, &waiting);
+    note_overlaps(d, pid, &normal, &waiting);
     note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
@@ -3879,6 +3950,24 @@ fn form_and_start(
                         None => break,
                     }
                 };
+                // How this batch was chosen, from the conflict graph as it stands now: after
+                // the tasks leave the queue the predictions about them are dropped.
+                {
+                    let graph = conflict_graph(d, pid, Some(&cfg), false);
+                    let rest: Vec<u64> = normal
+                        .iter()
+                        .map(|c| c.id)
+                        .filter(|i| !ids.contains(i))
+                        .collect();
+                    let (note, held) = graph.plan_note(&ids, &rest);
+                    let mut key = ids.clone();
+                    key.sort_unstable();
+                    let mut g = d.landing.lock();
+                    g.plans.retain(|p| p.0 != key);
+                    g.plans.push((key, note, held));
+                    let n = g.plans.len();
+                    g.plans.drain(..n.saturating_sub(200));
+                }
                 for w in &members {
                     take(d, pid, w.task);
                 }
