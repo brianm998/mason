@@ -63,6 +63,13 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Timeline -> TimelinePage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
+        // While the panel is hidden the toggle floats where the panel's edge would be.
+        if (model.sidebarHidden) {
+            Box(
+                Modifier.align(Alignment.TopStart).padding(theme.spacingSmall)
+                    .background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingSmall),
+            ) { SidebarToggle(model) }
+        }
     }
 }
 

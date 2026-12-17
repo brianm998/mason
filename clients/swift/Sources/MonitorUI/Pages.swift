@@ -40,9 +40,21 @@ struct MainPane: View {
         .id(model.history.visit)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(theme.background)
+        .paneProbe("main-pane")
         .overlay(alignment: .topTrailing) {
             if ios != nil { ConnectionPillView(model: model).padding(theme.spacing) }
         }
+        #if os(macOS)
+        // While the panel is hidden the toggle floats where the panel's edge would be.
+        .overlay(alignment: .topLeading) {
+            if model.sidebarHidden && ios == nil {
+                SidebarToggleButton(model: model)
+                    .padding(theme.spacingSmall)
+                    .background(theme.surface, in: RoundedRectangle(cornerRadius: theme.spacingSmall))
+                    .padding(theme.spacingSmall)
+            }
+        }
+        #endif
     }
 }
 
