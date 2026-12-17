@@ -48,3 +48,4 @@ request_full_test: obsolete and ignored since 9a8728e29, still parsed so old pro
 narrow_past_red: obsolete and ignored since 9a8728e29, still parsed so old project files load; MASON no longer sets it (#2388)
 ledger_rerun_grace: optional tuning (#2978); the 2 h default is right for every project, none sets it
 testing_pause_hint: the defaults (tasks 30, oldest_h 4, batch_min 60) are kept; a project sets it only to tune when the testing pause is offered (#2814)
+impact_brake: PENDING .mason/mason.toml line for cargo-workspace (impact_budget c2/c3 and the brake), left for the owner because the deployed parser rejects the table form (decision 2806)
