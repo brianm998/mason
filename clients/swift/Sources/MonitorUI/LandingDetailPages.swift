@@ -54,6 +54,8 @@ struct LandingBatchPage: View {
             LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
         }
         LandingBatchStepsSection(steps: Array(d.steps))
+        LandingRedTestsSection(tests: Array(d.redTests))
+        LandingSuiteRunsSection(runs: Array(d.suiteRuns))
         section("Tasks") {
             ForEach(d.members, id: \.task) { m in
                 TaskLink(title: LandingPages.memberText(m), font: theme.body()) { model.go(.task(m.task)) }
