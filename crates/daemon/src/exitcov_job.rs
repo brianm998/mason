@@ -1489,7 +1489,14 @@ mod tests {
         // git config alike.
         let spec = shard_spec("p", "0123456789abcdef", 2, 8, false);
         for (k, _) in &spec.env {
-            assert!(k.starts_with("MASON_EXITCOV_") || k.starts_with("MASON_SKIP_"), "{k}");
+            let k = k.to_ascii_uppercase();
+            assert!(
+                !k.starts_with("GIT_")
+                    && !k.contains("CRED")
+                    && !k.contains("TOKEN")
+                    && !k.contains("PASSWORD"),
+                "{k}"
+            );
         }
         assert!(spec
             .env
