@@ -1134,11 +1134,8 @@ fn diagnose(
                 None => Ok(()),
             }
         });
-        let contract = ContractHandle::with_validator(
-            StepKind::Diagnose,
-            Box::new(NoChecks),
-            Some(validator),
-        );
+        let v = Some(validator);
+        let contract = ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), v);
         crate::statetools::attach(&contract, d);
         let key = format!("t{}r{}diag{}{tag}", task.0, run.0, so_far);
         let sock = d.cfg.sockets_dir().join(format!("{key}.sock"));
