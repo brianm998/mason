@@ -204,6 +204,20 @@ pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
 pub enum StopWhy {
     Skipped,
     Gone,
+    /// The daemon is stopping, and the run is to outlive it: the record stays as it is (no
+    /// cancel), and a later start attaches to the run again. For a run no step waits on, such as
+    /// the coverage map's, which takes longer than the time between two daemon starts.
+    Detached,
+}
+
+impl StopWhy {
+    /// Who a cancel made for this stop is recorded as (`cancelled_by`).
+    fn by(self) -> &'static str {
+        match self {
+            StopWhy::Skipped => "owner",
+            StopWhy::Gone | StopWhy::Detached => "shutdown",
+        }
+    }
 }
 
 /// A run's result, as a step host would have given it.
@@ -420,6 +434,12 @@ pub struct Site {
     /// Told what a run in progress is doing ("on GitHub: running, 4 min"), whenever that text
     /// changes. For display only.
     pub on_phase: Option<PhaseFn>,
+    /// Told when a run waits to be granted runner units again (`Some(text)`, the broker's own
+    /// wait text) and when that wait ends (`None`), so the task records a capacity wait.
+    pub on_wait: Option<WaitFn>,
+    /// How long a run waits to be granted the units it needs again before it moves to a node or
+    /// ends as no result. `None`: the suite's own time limit.
+    pub grant_wait: Option<Duration>,
     /// Told each time a look at a run still going got an answer. For display only.
     pub on_poll: Option<PollFn>,
     /// This coordinator's tag, part of the name of every run ref it pushes (`mason/run/<project>/
@@ -444,7 +464,7 @@ pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
-const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
+pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
 /// The run made again for a grant of this many runner units.
 pub type ResplitFn = Arc<dyn Fn(RunSpec, u32) -> RunSpec + Send + Sync>;
@@ -490,6 +510,9 @@ pub fn recent_pickup_s() -> Option<u64> {
 
 /// A sink for the text of a run's current phase.
 pub type PhaseFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// [`Site::on_wait`].
+pub type WaitFn = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 /// A sink for an answered poll: the run's id, its suite, its jobs as last read, and the
 /// milliseconds to the next look.
@@ -538,6 +561,8 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         poll_s: 10,
         env_retry: d.cfg.env_retry,
         on_phase: None,
+        on_wait: None,
+        grant_wait: None,
         on_poll: None,
         owner_tag: coordinator_tag(&d.cfg.data_dir),
     })
@@ -1547,6 +1572,9 @@ struct State {
     /// had not yet listed it, so it could not be cancelled. The record and ref stay for the
     /// reaper, which cancels the run once it is listed ([`settle_pending`]).
     cancel_pending: bool,
+    /// Who made the cancel MASON sent for this run: "shutdown", "backstop", "limit", "owner" or
+    /// "pickup". Empty while none was sent. A cancelled run's message names it.
+    cancelled_by: String,
     code: i32,
     signal: i32,
     timed_out: bool,
@@ -1600,6 +1628,7 @@ impl State {
                 ("ref_deleted", (self.ref_deleted as u8).to_string()),
                 ("dispatched", (self.dispatched as u8).to_string()),
                 ("cancel_pending", (self.cancel_pending as u8).to_string()),
+                ("cancelled_by", self.cancelled_by.clone()),
                 ("code", self.code.to_string()),
                 ("signal", self.signal.to_string()),
                 ("timed_out", (self.timed_out as u8).to_string()),
@@ -1655,6 +1684,7 @@ impl State {
             ref_deleted: flag("ref_deleted"),
             dispatched: flag("dispatched"),
             cancel_pending: flag("cancel_pending"),
+            cancelled_by: s("cancelled_by"),
             code: s("code").parse().unwrap_or(0),
             signal: s("signal").parse().unwrap_or(0),
             timed_out: flag("timed_out"),
@@ -2107,6 +2137,21 @@ pub fn cancel_refused_as_over(detail: &str) -> bool {
 /// the reaper ([`settle_pending`]): a record is never dropped while a dispatch may have made a
 /// run nothing else would find.
 fn retire(site: &Site, st: &mut State, rec: &Path) {
+    retire_by(site, st, rec, "pickup")
+}
+
+/// [`retire`] for a stop: a detached stop leaves the run and its record alone.
+fn retire_for(site: &Site, st: &mut State, rec: &Path, why: StopWhy) {
+    if why == StopWhy::Detached {
+        return;
+    }
+    retire_by(site, st, rec, why.by())
+}
+
+/// [`retire`], recording `by` as who cancelled the run.
+fn retire_by(site: &Site, st: &mut State, rec: &Path, by: &str) {
+    st.cancelled_by = by.to_string();
+    st.save(rec);
     if !cancel(site, st) {
         st.cancel_pending = true;
         st.save(rec);
@@ -2118,6 +2163,29 @@ fn retire(site: &Site, st: &mut State, rec: &Path) {
     }
     delete_ref(site, st, rec);
     let _ = std::fs::remove_file(rec);
+}
+
+/// The ids of the runs recorded in `dir` (named `<prefix>...`) that a daemon left going: not
+/// collected, not cancelled, ref not deleted. Oldest record first. A later start attaches to
+/// them by running the same id again ([`execute`] finds the record).
+pub fn live_run_ids(dir: &Path, prefix: &str) -> Vec<String> {
+    let mut found: Vec<(u64, String)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let id = record_id(&p)?;
+            if !id.starts_with(prefix) || p.extension()? != "remote" {
+                return None;
+            }
+            let st = State::load(&p)?;
+            (!st.collected && !st.cancel_pending && !st.ref_deleted && !st.ref_name.is_empty())
+                .then_some((st.pushed_ms, id))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The id a run's ref is named from: `<tag>-<id>`, or just the id without a tag.
@@ -2520,6 +2588,7 @@ pub fn execute(
             );
             let mut old = old;
             if !old.collected {
+                old.cancelled_by = "superseded".into();
                 cancel(site, &old);
             }
             delete_ref(site, &mut old, &rec);
@@ -2595,7 +2664,7 @@ pub fn execute(
         }
         // The push can take minutes of retries: look again before the run is started.
         if let Some(why) = stop() {
-            retire(site, &mut st, &rec);
+            retire_for(site, &mut st, &rec, why);
             return Ok(Outcome::Stopped(why));
         }
         if let Err(e) = dispatch(site, spec, &mut st, &rec) {
@@ -2609,7 +2678,7 @@ pub fn execute(
         }
     } else if !st.dispatched && st.run_id.is_none() {
         if let Some(why) = stop() {
-            retire(site, &mut st, &rec);
+            retire_for(site, &mut st, &rec, why);
             return Ok(Outcome::Stopped(why));
         }
         // A daemon that died between the push and the dispatch: start the run, unless GitHub
@@ -2626,7 +2695,7 @@ pub fn execute(
             _ => {
                 let _ = push(site, &st);
                 if let Some(why) = stop() {
-                    retire(site, &mut st, &rec);
+                    retire_for(site, &mut st, &rec, why);
                     return Ok(Outcome::Stopped(why));
                 }
                 if let Err(e) = dispatch(site, spec, &mut st, &rec) {
@@ -2652,13 +2721,15 @@ pub fn execute(
     let scratch = dir.join(format!("{}.remote-artifact", spec.id));
     loop {
         if let Some(why) = stop() {
-            retire(site, &mut st, &rec);
+            retire_for(site, &mut st, &rec, why);
             return Ok(Outcome::Stopped(why));
         }
         let now = site.clock.now_ms();
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
             if now >= p.saturating_add(spec.limit.as_millis() as u64) {
+                st.cancelled_by = "limit".into();
+                st.save(&rec);
                 cancel(site, &st);
                 // The output so far (the workflow uploads it even for a cut-off run), then the
                 // cut-off line naming the tests that never finished.
@@ -3190,6 +3261,8 @@ fn poll(
                         .any(|j| is_run_job(&j.name) && j.status == s)
                 };
                 if of("queued") && !of("in_progress") {
+                    st.cancelled_by = "pickup".into();
+                    st.save(rec);
                     cancel(site, st);
                 }
             }
@@ -3275,9 +3348,8 @@ fn poll(
             return Ok(Step::Wait);
         }
         if got.is_empty() {
-            return Ok(Step::Fail(format!(
-                "run {} ended ({conclusion}) without a result artifact (the job failed in setup, before the `run` step, so the runner is at fault, not the tests)",
-                run.url
+            return Ok(Step::Fail(no_artifact_why(
+                site, live, st, run.id, &run.url, &conclusion, now,
             )));
         }
         return Ok(Step::Parts(got, absent));
@@ -3295,9 +3367,8 @@ fn poll(
         *misses += 1;
         // Artifacts can lag the run's end by a moment.
         if *misses >= 3 {
-            return Ok(Step::Fail(format!(
-                "run {} ended ({conclusion}) without a result artifact (the job failed in setup, before the `run` step, so the runner is at fault, not the tests)",
-                run.url
+            return Ok(Step::Fail(no_artifact_why(
+                site, live, st, run.id, &run.url, &conclusion, now,
             )));
         }
         poller.observe(secs, Observed::Changed { etag: None });
@@ -3494,6 +3565,58 @@ pub fn phase_text(
     }
 }
 
+/// Why a run that ended left no result artifact, from the conclusions of its jobs' steps: a run
+/// cancelled inside its `run` step is not a runner that failed in setup. `st.cancelled_by` says
+/// who cancelled when MASON did.
+fn no_artifact_why(
+    site: &Site,
+    live: &mut Live,
+    st: &State,
+    run_id: u64,
+    url: &str,
+    conclusion: &str,
+    now: u64,
+) -> String {
+    // The jobs were last read while the run was going: read them as they ended.
+    let _ = live.refresh(site, run_id, now);
+    no_artifact_message(&live.jobs, &st.cancelled_by, url, conclusion)
+}
+
+fn no_artifact_message(
+    jobs: &[mason_adapters::github::ActionJob],
+    cancelled_by: &str,
+    url: &str,
+    conclusion: &str,
+) -> String {
+    let in_run_step = |want: &dyn Fn(&str) -> bool| {
+        jobs.iter().filter(|j| is_run_job(&j.name)).any(|j| {
+            j.steps.iter().any(|s| {
+                s.name == "run"
+                    && s.started_at.is_some()
+                    && s.conclusion.as_deref().is_some_and(want)
+            })
+        })
+    };
+    if in_run_step(&|c| c == "cancelled") {
+        let by = if cancelled_by.is_empty() {
+            "not by MASON: it recorded no cancel of this run".to_string()
+        } else {
+            format!("by {cancelled_by}")
+        };
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (cancelled during the `run` step, {by}; the runner is not at fault)"
+        )
+    } else if in_run_step(&|c| c == "failure") {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the `run` step failed before it left one)"
+        )
+    } else {
+        format!(
+            "run {url} ended ({conclusion}) without a result artifact (the job failed in setup, before the `run` step, so the runner is at fault, not the tests)"
+        )
+    }
+}
+
 /// Is this job one that runs the command: `run`, or `run (3)` of a sharded run?
 pub(crate) fn is_run_job(name: &str) -> bool {
     name == RUN_JOB || name.strip_prefix("run (").is_some_and(|r| r.ends_with(')'))
@@ -3558,6 +3681,7 @@ pub fn execute_sharded(
                 &resized
             }
             Waited::Stopped(w) => return Ok(Outcome::Stopped(w)),
+            Waited::Over(w) => return Err(Fail::Environmental(w)),
             Waited::NotNeeded => return Err(Fail::Environmental(why)),
         },
         None => spec,
@@ -4091,12 +4215,21 @@ impl Grant {
         units: std::collections::BTreeMap<String, u32>,
         stop: &dyn Fn() -> Option<StopWhy>,
     ) -> bool {
+        self.ask_again_noting(units, stop, &mut |_| {})
+    }
+    /// [`Grant::ask_again`], telling `on_wait` the broker's wait text while it waits.
+    pub fn ask_again_noting(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> Option<StopWhy>,
+        on_wait: &mut dyn FnMut(&str),
+    ) -> bool {
         let rest = self.units();
         self.give(&rest);
         let Some(giver) = self.lock().giver.clone() else {
             return true;
         };
-        match giver.ask_again(units.clone(), &|| stop().is_none(), &mut |_| {}) {
+        match giver.ask_again(units.clone(), &|| stop().is_none(), on_wait) {
             Ok(lease) => {
                 let mut g = self.lock();
                 g.given_up = false;
@@ -4505,7 +4638,13 @@ fn fallback_lease_as(
             .acquire_beside(who, label, rank, needs, &alive, &mut |_| {}),
     }
     .map(Some)
-    .map_err(|_| format!("{label}: the wait for this machine's slots was ended"))
+    .map_err(|_| {
+        if d.broker.take_deadlock_failed(who) {
+            format!("{label}: {}", crate::sched::DEADLOCK_RETRY)
+        } else {
+            format!("{label}: the wait for this machine's slots was ended")
+        }
+    })
 }
 
 fn task_alive(d: &Daemon, task: Option<mason_core::TaskId>) -> bool {
@@ -5316,6 +5455,8 @@ fn orphan_after_ms(site: &Site) -> u64 {
 pub fn cancel_hold(site: &Site, holds: &Path, record: &Path) {
     let Some(id) = record_id(record) else { return };
     if let Some(mut st) = State::load(record) {
+        st.cancelled_by = "backstop".into();
+        st.save(record);
         cancel(site, &st);
         delete_ref(site, &mut st, record);
     }
@@ -5842,7 +5983,10 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
         static WALK: std::sync::LazyLock<Mutex<Backstop<std::collections::HashSet<String>>>> =
             std::sync::LazyLock::new(|| Mutex::new(Backstop::new(Default::default())));
         let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
-        let roots = record_roots(&d, now, full, vec![d.cfg.landing_dir()]);
+        // The coverage map's runs outlive a daemon stop: their records are recorded runs too.
+        let mut extra = vec![d.cfg.landing_dir()];
+        extra.extend(crate::covmap::remote_dir());
+        let roots = record_roots(&d, now, full, extra);
         let mut records = load_records(&roots);
         for (rec, st) in records.iter_mut() {
             if !st.cancel_pending {
@@ -6360,6 +6504,7 @@ fn run_or_fallback_inner(
                 spec = *s;
             }
             Waited::Stopped(why) => return Ok(Some(Outcome::Stopped(why))),
+            Waited::Over(w) => return over_grant_wait(&w, &said, grant),
             Waited::NotNeeded => {}
         }
     }
@@ -6416,7 +6561,7 @@ fn barred_here(site: &Site) -> Option<String> {
 }
 
 /// What waiting for a bigger grant came to.
-enum Waited {
+pub enum Waited {
     /// Granted `want` runner units: the run split for them, and what to tell about it.
     Ready(Box<RunSpec>, String),
     /// Told to stop while it waited.
@@ -6424,6 +6569,9 @@ enum Waited {
     /// Nothing to wait for: the run may fall back to this machine (it can run it there), or the
     /// site has no way to split it again.
     NotNeeded,
+    /// The wait went past its bound: the run is to move to a node (`MOVED_TO_NODE`) or end as no
+    /// result (`NO_RESULT_INFRA`), as this reason says.
+    Over(String),
 }
 
 /// The text every grant-wait note carries; the health judge finds a step in that wait by it.
@@ -6434,7 +6582,7 @@ pub const GRANT_WAIT_MARK: &str = "waits on GitHub for at least";
 /// into a queue that never starts it. The units it holds go back first and nothing is held while
 /// it waits: the broker's queue grants `want` when they are free, at the lease's own rank and
 /// from when it first waited (#820). Then the run is split again for what it was given.
-fn wait_for_grant(
+pub fn wait_for_grant(
     site: &Site,
     spec: &RunSpec,
     want: u32,
@@ -6463,10 +6611,73 @@ fn wait_for_grant(
     if let Some(f) = &site.on_phase {
         f(&note);
     }
-    if !grant.ask_again(units_for(&spec.runs_on, want), stop) {
+    // The wait is bounded: past it the run moves to a node that can run it, or ends as no result
+    // (infrastructure), which spends no attempt and waits at its place again (#1222).
+    let bound = site.grant_wait.unwrap_or(spec.limit);
+    let began = site.clock.now_ms();
+    let over = std::cell::Cell::new(false);
+    let bounded = || {
+        if let Some(w) = stop() {
+            return Some(w);
+        }
+        if site.clock.now_ms().saturating_sub(began) >= bound.as_millis() as u64 {
+            over.set(true);
+            return Some(StopWhy::Gone);
+        }
+        None
+    };
+    let mut noted = false;
+    let granted = grant.ask_again_noting(units_for(&spec.runs_on, want), &bounded, &mut |text| {
+        noted = true;
+        if let Some(f) = &site.on_wait {
+            f(Some(text));
+        }
+    });
+    if noted {
+        if let Some(f) = &site.on_wait {
+            f(None);
+        }
+    }
+    if !granted {
+        if over.get() && stop().is_none() {
+            let waited = site.clock.now_ms().saturating_sub(began) / 1000;
+            let can_move = site
+                .node_move
+                .as_ref()
+                .is_some_and(|m| (m.room)().is_none());
+            let why = if can_move {
+                format!(
+                    "{MOVED_TO_NODE}waited {waited} s for {want} runner units on GitHub (the bound is {} s) and a node has room for it",
+                    bound.as_secs()
+                )
+            } else {
+                format!(
+                    "{NO_RESULT_INFRA}waited {waited} s for {want} runner units on GitHub (the bound is {} s) and no node has room for it",
+                    bound.as_secs()
+                )
+            };
+            return Waited::Over(why);
+        }
         return Waited::Stopped(stop().unwrap_or(StopWhy::Gone));
     }
     Waited::Ready(Box::new(resplit(spec.clone(), want)), note)
+}
+
+/// A grant wait that went past its bound: a run moved to a node comes back to the caller to
+/// place (`Ok(None)`); any other ends as no result (infrastructure). Its units go back.
+fn over_grant_wait(
+    why: &str,
+    said: &dyn Fn(&str),
+    grant: &Grant,
+) -> Result<Option<Outcome>, String> {
+    tracing::warn!("{why}");
+    said(why);
+    grant.give_back();
+    if why.starts_with(MOVED_TO_NODE) {
+        Ok(None)
+    } else {
+        Err(env_err(why))
+    }
 }
 
 /// Why a run ended without a result about the code (#873), or `None` when it gave one (green,
@@ -6593,6 +6804,7 @@ pub(crate) fn run_retrying_check(
                 notes.push(note);
             }
             Waited::Stopped(w) => return Ok((Some(Outcome::Stopped(w)), notes)),
+            Waited::Over(w) => return over_grant_wait(&w, said, grant).map(|o| (o, notes)),
             Waited::NotNeeded => return no_github_run(site, spec, why, said, grant, notes),
         }
     }
@@ -6666,6 +6878,7 @@ pub(crate) fn run_retrying_check(
                         continue;
                     }
                     Waited::Stopped(w) => return Ok((Some(Outcome::Stopped(w)), notes)),
+                    Waited::Over(w) => return over_grant_wait(&w, said, grant).map(|o| (o, notes)),
                     Waited::NotNeeded => {}
                 }
             }
@@ -7540,6 +7753,8 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_wait: None,
+            grant_wait: None,
             on_poll: None,
             owner_tag: String::new(),
         }
@@ -11533,6 +11748,8 @@ mod tests {
             poll_s: 10,
             env_retry: Duration::from_secs(30),
             on_phase: None,
+            on_wait: None,
+            grant_wait: None,
             on_poll: None,
             owner_tag: String::new(),
         };
@@ -12915,5 +13132,130 @@ mod tests {
         let d = gh.dispatches.lock().unwrap();
         assert!(d[1].contains("[1,2]"), "{d:?}");
         assert_eq!(d.len(), 2);
+    }
+
+    /// #3016: a map run outlives a daemon stop, a restarted daemon collects it, and a cancel
+    /// says who made it. (Here, not in `tests/it`: the fake GitHub is private to these tests.)
+    mod covmap_restart {
+        use super::*;
+        use mason_adapters::github::{ActionJob, ActionStep};
+
+        const ID: &str = "covmap-0123456789ab";
+
+        fn job(name: &str, steps: Vec<(&str, Option<&str>)>) -> ActionJob {
+            ActionJob {
+                name: name.into(),
+                status: "completed".into(),
+                steps: steps
+                    .into_iter()
+                    .map(|(n, c)| ActionStep {
+                        name: n.into(),
+                        status: "completed".into(),
+                        started_at: Some("2026-12-16T15:30:00Z".into()),
+                        conclusion: c.map(String::from),
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn a_map_run_is_not_cancelled_when_the_daemon_stops() {
+            token();
+            let r = repo();
+            let t = tempfile::tempdir().unwrap();
+            let zip = artifact(t.path(), GREEN, 0, None);
+            let gh = FakeGh::new(&r, &zip, Mode::Hung);
+            let s = site(&r, gh.clone(), clock(), false);
+            let logs = tempfile::tempdir().unwrap();
+            let out = execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test())
+                .unwrap();
+            assert!(matches!(out, Outcome::Stopped(StopWhy::Detached)));
+            assert!(gh.cancels.lock().unwrap().is_empty(), "no cancel was sent");
+            assert!(!refs(&r.bare).is_empty(), "the ref stays for the run");
+            let st = State::load(&record_path(logs.path(), ID)).unwrap();
+            assert!(!st.collected && !st.cancel_pending && st.cancelled_by.is_empty());
+            assert_eq!(live_run_ids(logs.path(), "covmap-"), vec![ID.to_string()]);
+        }
+
+        fn stop_after_dispatch(gh: &Arc<FakeGh>) -> impl Fn() -> Option<StopWhy> + '_ {
+            move || {
+                (!gh.dispatches.lock().unwrap().is_empty() && *gh.looks.lock().unwrap() >= 1)
+                    .then_some(StopWhy::Detached)
+            }
+        }
+
+        #[test]
+        fn a_running_map_run_is_adopted_and_collected_after_a_start() {
+            token();
+            let r = repo();
+            let t = tempfile::tempdir().unwrap();
+            let zip = artifact(t.path(), GREEN, 0, None);
+            let gh = FakeGh::new(&r, &zip, Mode::Normal);
+            let s = site(&r, gh.clone(), clock(), false);
+            let logs = tempfile::tempdir().unwrap();
+            let out = execute(&s, &spec(ID), logs.path(), &stop_after_dispatch(&gh), &Grant::test())
+                .unwrap();
+            assert!(matches!(out, Outcome::Stopped(StopWhy::Detached)));
+            let pushes = gh.dispatches.lock().unwrap().len();
+            assert_eq!(live_run_ids(logs.path(), "covmap-"), vec![ID.to_string()]);
+            // The next start runs the same id: it finds the record and collects the run.
+            let out = execute(&s, &spec(ID), logs.path(), &|| None, &Grant::test()).unwrap();
+            let Outcome::Done(f) = out else {
+                panic!("not collected")
+            };
+            assert_eq!(f.output, GREEN);
+            assert_eq!(gh.dispatches.lock().unwrap().len(), pushes, "no second run");
+            assert!(gh.cancels.lock().unwrap().is_empty());
+            assert!(live_run_ids(logs.path(), "covmap-").is_empty());
+        }
+
+        #[test]
+        fn a_run_cancelled_inside_its_run_step_is_not_reported_as_a_setup_failure() {
+            let cancelled = vec![job(
+                "run (1)",
+                vec![("inputs match run.json", Some("success")), ("run", Some("cancelled"))],
+            )];
+            let m = no_artifact_message(&cancelled, "shutdown", "u", "cancelled");
+            assert!(m.contains("cancelled during the `run` step, by shutdown"), "{m}");
+            assert!(!m.contains("failed in setup"), "{m}");
+            let m = no_artifact_message(&cancelled, "", "u", "cancelled");
+            assert!(m.contains("not by MASON"), "{m}");
+            let setup = vec![job(
+                "run",
+                vec![("inputs match run.json", Some("failure")), ("run", Some("skipped"))],
+            )];
+            let m = no_artifact_message(&setup, "", "u", "failure");
+            assert!(m.contains("failed in setup"), "{m}");
+            let failed = vec![job("run", vec![("run", Some("failure"))])];
+            let m = no_artifact_message(&failed, "", "u", "failure");
+            assert!(m.contains("`run` step failed"), "{m}");
+        }
+
+        #[test]
+        fn every_cancel_records_who_cancelled_the_run() {
+            token();
+            for (why, by) in [
+                (StopWhy::Skipped, "owner"),
+                (StopWhy::Gone, "shutdown"),
+            ] {
+                let r = repo();
+                let t = tempfile::tempdir().unwrap();
+                let zip = artifact(t.path(), GREEN, 0, None);
+                let gh = FakeGh::new(&r, &zip, Mode::Hung);
+                // GitHub refuses the cancel, so the record stays with what was written to it.
+                gh.cancel_409.lock().unwrap().push(4242);
+                let s = site(&r, gh.clone(), clock(), false);
+                let logs = tempfile::tempdir().unwrap();
+                let stop = || {
+                    (!gh.dispatches.lock().unwrap().is_empty() && *gh.looks.lock().unwrap() >= 1)
+                        .then_some(why)
+                };
+                let out = execute(&s, &spec(ID), logs.path(), &stop, &Grant::test()).unwrap();
+                assert!(matches!(out, Outcome::Stopped(_)));
+                let st = State::load(&record_path(logs.path(), ID)).unwrap();
+                assert_eq!(st.cancelled_by, by);
+            }
+        }
     }
 }
