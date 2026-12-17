@@ -329,7 +329,6 @@ struct RowView: View, Equatable {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
         #endif
-        let badge = TaskBadgeStyle(row.hasBadge ? row.badge : nil)
         VStack(alignment: .leading, spacing: 0) {
             Button { go(.task(row.id)) } label: { cardLabel }
             .buttonStyle(.plain).touchTarget()
@@ -342,32 +341,7 @@ struct RowView: View, Equatable {
                     Button(item.title) { run(item) }
                 }
             }
-            if row.issue != 0 || !row.blockers.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    if row.issue != 0 {
-                        HStack(spacing: theme.spacing) {
-                            if let url = URL(string: row.issueURL), !row.issueURL.isEmpty {
-                                WebLink(title: "issue #\(row.issue)", url: url, font: theme.small())
-                                    .accessibilityIdentifier("issue:\(row.id)")
-                            } else {
-                                Text("issue #\(row.issue)").font(theme.small()).foregroundStyle(theme.muted)
-                            }
-                            if row.state == "proposed" && canAct && row.allowedActions.contains("approve") {
-                                Button { approve(row.id) } label: { Text(approving ?? "Approve").pill(prominent: true) }
-                                    .buttonStyle(.plain).touchTarget()
-                                    .disabled(busy)
-                                    .accessibilityIdentifier("row:\(row.id):approve")
-                            }
-                        }
-                    }
-                    if !row.blockers.isEmpty {
-                        BlockerLine(label: "blocked by", ids: row.blockers, font: theme.small(), limit: 3,
-                                    moreTask: row.id) { go(.task($0)) }
-                            .accessibilityIdentifier("row:\(row.id):blocked-by")
-                    }
-                }
-                .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
-            }
+            if row.issue != 0 || !row.blockers.isEmpty { issueBlock }
             if let waiting {
                 WaitingOnYou(label: waiting, task: row.id, reopen: reopen)
                     .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
@@ -375,10 +349,42 @@ struct RowView: View, Equatable {
         }
         .padding(.horizontal, theme.spacing).padding(.vertical, SidebarCardLook.gap / 2)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("\(row.key) \(row.title), \(row.project), \(row.state)"
-            + (row.waitingOn.isEmpty ? "" : ", " + CardFade.phrase(waitingOn: row.waitingOn))
-            + (badge.map { ", " + $0.spoken } ?? ""))
+        .accessibilityLabel(spokenLabel)
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
+    }
+
+    private var spokenLabel: String {
+        var label: String = "\(row.key) \(row.title), \(row.project), \(row.state)"
+        if !row.waitingOn.isEmpty { label += ", " + CardFade.phrase(waitingOn: row.waitingOn) }
+        if let badge = TaskBadgeStyle(row.hasBadge ? row.badge : nil) { label += ", " + badge.spoken }
+        return label
+    }
+
+    private var issueBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if row.issue != 0 {
+                HStack(spacing: theme.spacing) {
+                    if let url = URL(string: row.issueURL), !row.issueURL.isEmpty {
+                        WebLink(title: "issue #\(row.issue)", url: url, font: theme.small())
+                            .accessibilityIdentifier("issue:\(row.id)")
+                    } else {
+                        Text("issue #\(row.issue)").font(theme.small()).foregroundStyle(theme.muted)
+                    }
+                    if row.state == "proposed" && canAct && row.allowedActions.contains("approve") {
+                        Button { approve(row.id) } label: { Text(approving ?? "Approve").pill(prominent: true) }
+                            .buttonStyle(.plain).touchTarget()
+                            .disabled(busy)
+                            .accessibilityIdentifier("row:\(row.id):approve")
+                    }
+                }
+            }
+            if !row.blockers.isEmpty {
+                BlockerLine(label: "blocked by", ids: row.blockers, font: theme.small(), limit: 3,
+                            moreTask: row.id) { go(.task($0)) }
+                    .accessibilityIdentifier("row:\(row.id):blocked-by")
+            }
+        }
+        .padding(.horizontal, TaskCardLayout.leftPad).padding(.top, 3)
     }
 
     private var cardLabel: some View {
