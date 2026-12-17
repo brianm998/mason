@@ -65,23 +65,7 @@ level = "unit"
             ("lint.sh", &lint_script(marker)),
             (
                 "tests/batch.rs",
-                "/// On a failing run, say what the batches and the fix runs recorded.
-struct Diag<'a>(&'a W);
-
-impl Drop for Diag<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            let rows = self.0.d.store.batches(Some("scratch"), 20).unwrap_or_default();
-            for r in rows {
-                eprintln!("batch {}: {}", r.id, r.note);
-            }
-            let runs = std::fs::read_to_string(self.0.s.data_dir.join("landing-fix-runs.jsonl"));
-            eprintln!("fix runs: {}", runs.unwrap_or_default());
-        }
-    }
-}
-
-#[test]\nfn batch() { assert_eq!(1, 1); }\n",
+                "#[test]\nfn batch() { assert_eq!(1, 1); }\n",
             ),
         ],
         "fix lint signature fixture",
@@ -99,6 +83,22 @@ fn agent(edit: &str) -> Value {
     json!([{"sh": format!(
         "{edit} && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'"
     )}])
+}
+
+/// On a failing run, say what the batches and the fix runs recorded.
+struct Diag<'a>(&'a W);
+
+impl Drop for Diag<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let rows = self.0.d.store.batches(Some("scratch"), 20).unwrap_or_default();
+            for r in rows {
+                eprintln!("batch {}: {}", r.id, r.note);
+            }
+            let runs = std::fs::read_to_string(self.0.s.data_dir.join("landing-fix-runs.jsonl"));
+            eprintln!("fix runs: {}", runs.unwrap_or_default());
+        }
+    }
 }
 
 #[test]
