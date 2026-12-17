@@ -434,7 +434,7 @@ class TaskGraphPageTest {
         val sent = mutableListOf<mason.v1.ClientMessage>()
         model.subscribe = { sent += MonitorConnection.subscribeMessage(model) }
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskGraphPage(model) } }
-        assertEquals("", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
+        assertEquals("auto", MonitorConnection.subscribeMessage(model).subscribe!!.graph_layout)
         onNodeWithTag("graph:layout").performClick()
         onNodeWithTag("graph:layout:board").performClick()
         assertEquals("board", sent.last().subscribe!!.graph_layout)
