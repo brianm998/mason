@@ -42,10 +42,11 @@ struct LandingBatchPage: View {
         let color = batchSeverityColor(b.severity, theme)
         VStack(alignment: .leading, spacing: theme.spacing) {
             Text(LandingPages.headline(d)).font(theme.title()).foregroundStyle(color)
-            if !b.severityReason.isEmpty && b.severity != "ok" {
+            if b.steps.isEmpty && !b.severityReason.isEmpty && b.severity != "ok" {
                 Text("\(b.severity): \(b.severityReason)").font(theme.body()).foregroundStyle(color)
             }
-            if b.running { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
+            if b.running && b.steps.isEmpty { Text(LandingCardText.timing(b)).font(theme.body()).foregroundStyle(theme.muted) }
+            if b.running { LandingStepStripView(batch: b, compact: compact) }
             if b.lastProgressMs > 0 {
                 Text("Nothing reported for \(LandingCardText.duration(b.lastProgressMs))").font(theme.small()).foregroundStyle(theme.muted)
             }
