@@ -153,8 +153,14 @@ fn a_true_base_red_still_freezes_with_the_run_and_the_error_in_the_reason() {
         "{}",
         f[0].reason
     );
+    // #3020: the red is the base's own, so the members are not blamed and the batch lands.
     assert!(w.sent_back(t1).is_none() && w.sent_back(t2).is_none());
-    assert!(!w.landed(t1) && !w.landed(t2));
+    wait_for_reporting(
+        "both to land",
+        240,
+        || w.landed(t1) && w.landed(t2),
+        || stuck(&w, &[t1, t2]),
+    );
     wait_for("the batch note", 30, || {
         notes(&w)
             .iter()

@@ -5777,6 +5777,7 @@ impl Runner {
                 break Err(e);
             }
             let mut round_fix = None;
+            let mut base_excused = false;
             if !vr.green {
                 self.link
                     .failed
@@ -6063,7 +6064,8 @@ impl Runner {
                                         self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         // The red is the base's own: the base fix is filed, and the batch goes on
                                         // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr);
+                                        note = base_excused_note(batch_id, &vr, &why);
+ base_excused = true;
                                         vr.green = true;
                                         resolved = true;
                                         break;
@@ -6469,7 +6471,8 @@ impl Runner {
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     // The red is the base's own: the base fix is filed, and the batch goes on
                                     // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr);
+                                    note = base_excused_note(batch_id, &vr, &why);
+ base_excused = true;
                                     vr.green = true;
                                     resolved = true;
                                     break;
@@ -6844,7 +6847,8 @@ impl Runner {
                                         self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                         // The red is the base's own: the base fix is filed, and the batch goes on
                                         // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr);
+                                        note = base_excused_note(batch_id, &vr, &why);
+ base_excused = true;
                                         vr.green = true;
                                         resolved = true;
                                         break;
@@ -7194,7 +7198,8 @@ impl Runner {
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
                                     // The red is the base's own: the base fix is filed, and the batch goes on
                                     // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr);
+                                    note = base_excused_note(batch_id, &vr, &why);
+ base_excused = true;
                                     vr.green = true;
                                     resolved = true;
                                     break;
@@ -7359,8 +7364,11 @@ impl Runner {
             }
             self.point("batch_verified");
             // A union that builds shows the base builds: an alert about it is over.
-            self.d.landing.clear(self.pid, "redbase");
-            let _ = self.d.store.clear_freeze(&self.project().id);
+            // A red excused as the base's own was just raised: its alert and freeze stay.
+            if !base_excused {
+                self.d.landing.clear(self.pid, "redbase");
+                let _ = self.d.store.clear_freeze(&self.project().id);
+            }
 
             // -- promote
             {
@@ -17156,9 +17164,9 @@ fn base_red_why(batch_id: u64, vr: &crate::suites::OverRun, evidence: &str) -> S
 
 /// The failing checks of a red run as `suite/test`, plus any failed suite with no named test.
 /// The batch note when the failing checks are the base's own and the batch goes on (#3020).
-fn base_excused_note(batch_id: u64, vr: &crate::suites::OverRun) -> String {
+fn base_excused_note(batch_id: u64, vr: &crate::suites::OverRun, why: &str) -> String {
     format!(
-        "batch #{batch_id}: {} excused as the base's own (the same failure on the base alone); the base fix is filed",
+        "batch #{batch_id}: {} excused as the base's own (the same failure on the base alone); the base fix is filed; {why}",
         red_check_names(vr)
     )
 }
