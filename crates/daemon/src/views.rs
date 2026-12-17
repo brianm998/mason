@@ -2686,6 +2686,7 @@ impl<'a> Ctx<'a> {
             eta_red_round_ms: estimate.as_ref().and_then(|e| e.red_round_ms).unwrap_or(0),
             fix_line: String::new(),
             rung_line: String::new(),
+            ..Default::default()
         };
         let line = {
             let mut line = line;
