@@ -101,6 +101,10 @@ fn a_predicted_conflict_shows_on_both_batches() {
     mark("predicted");
     let world = w.d.world().unwrap();
     mark("world read");
+    let groups = mason_daemon::landing::planned_groups(&w.d, pid);
+    mark("planned_groups done");
+    let x = mason_daemon::landing::plan_extras(&w.d, pid, &groups);
+    mark(&format!("plan_extras done {:?}", x.from_running));
     let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
     mark("view built");
     let card = view
