@@ -76,7 +76,40 @@ pub struct Candidate {
     pub lane: Lane,
     /// How many batches formed without it because it conflicted with a task they took (#2824).
     pub passed_over: u32,
+    /// Hard to merge (#3052): predicted to conflict with the base or with two or more waiting
+    /// tasks, a semantic overlap, or a change to a hotspot file. Never in a batch of more than
+    /// `difficult_max` tasks.
+    pub difficult: bool,
 }
+
+/// Why a waiting task is difficult to merge (#3052), or None for a clean one. `base` are the
+/// files a trial merge predicted a conflict over with the base tip, `semantic` says a semantic
+/// overlap was found (#2823), `conflicting` counts the waiting tasks it is predicted to conflict
+/// with, `files` is what its diff touches and `hotspots` the `[plan] hotspots` globs.
+pub fn difficult_reason(
+    base: Option<&[String]>,
+    semantic: bool,
+    conflicting: usize,
+    files: &BTreeSet<String>,
+    hotspots: &[String],
+) -> Option<String> {
+    if let Some(b) = base.filter(|b| !b.is_empty()) {
+        return Some(format!("conflicts with the base in {}", b.join(", ")));
+    }
+    if semantic {
+        return Some("overlaps another change in meaning".into());
+    }
+    if conflicting >= 2 {
+        return Some(format!("conflicts with {conflicting} waiting tasks"));
+    }
+    let hit = files
+        .iter()
+        .find(|f| hotspots.iter().any(|g| crate::jsonunion::glob_match(g, f)))?;
+    Some(format!("edits the hotspot {hit}"))
+}
+
+/// The default of `[plan] difficult_max`: the most tasks in a batch with a difficult one.
+pub const DEFAULT_DIFFICULT_MAX: usize = crate::config::DEFAULT_DIFFICULT_MAX;
 
 /// A task passed over this many times is taken first in the next batch (`max_passed_over`).
 pub const MAX_PASSED_OVER: u32 = 3;
@@ -224,6 +257,26 @@ pub fn form_batch(
     max_size: usize,
     moving: usize,
 ) -> Formation {
+    form_batch_d(
+        waiting,
+        now,
+        window,
+        max_size,
+        moving,
+        DEFAULT_DIFFICULT_MAX,
+    )
+}
+
+/// [`form_batch`] with `[plan] difficult_max`: a batch that holds a difficult task has at most
+/// that many tasks, and a batch led by a clean task takes no difficult one (#3052).
+pub fn form_batch_d(
+    waiting: &[Candidate],
+    now: u64,
+    window: Duration,
+    max_size: usize,
+    moving: usize,
+    difficult_max: usize,
+) -> Formation {
     if waiting.is_empty() {
         return Formation::Empty;
     }
@@ -233,7 +286,7 @@ pub fn form_batch(
     if !full && moving > 0 && now < due {
         return Formation::Wait(Duration::from_secs(due - now));
     }
-    Formation::Form(select(waiting, max_size))
+    Formation::Form(select(waiting, max_size, difficult_max))
 }
 
 /// Why two tasks must not share a batch.
@@ -319,7 +372,7 @@ fn apart(a: &Candidate, b: &Candidate) -> bool {
 /// top-ranked one, or one passed over [`MAX_PASSED_OVER`] times, so the queue drains and nothing
 /// starves. The rest: greedy by fewest conflicts among the candidates (ties by rank), then one
 /// improvement pass that swaps one task out when that lets two in.
-fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
+fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u64> {
     let mut v: Vec<&Candidate> = waiting.iter().collect();
     v.sort_by_key(|c| (c.rank, c.id));
     let Some(first) = v
@@ -330,11 +383,20 @@ fn select(waiting: &[Candidate], max_size: usize) -> Vec<u64> {
     else {
         return vec![];
     };
-    let cap = if max_size == 0 { usize::MAX } else { max_size };
+    let mut cap = if max_size == 0 { usize::MAX } else { max_size };
+    if first.difficult {
+        // A small batch for a difficult task (#3052); a clean batch never takes one.
+        cap = cap.min(difficult_max.max(1));
+    }
     let pool: Vec<&Candidate> = v
         .iter()
         .copied()
-        .filter(|c| c.id != first.id && c.lane == first.lane && !apart(first, c))
+        .filter(|c| {
+            c.id != first.id
+                && c.lane == first.lane
+                && (first.difficult || !c.difficult)
+                && !apart(first, c)
+        })
         .collect();
     let degree: Vec<usize> = pool
         .iter()
@@ -498,15 +560,34 @@ pub fn plan_groups(
     max_size: usize,
     moving: usize,
 ) -> Vec<PlannedGroup> {
+    plan_groups_d(
+        waiting,
+        now,
+        window,
+        max_size,
+        moving,
+        DEFAULT_DIFFICULT_MAX,
+    )
+}
+
+/// [`plan_groups`] with `[plan] difficult_max` (#3052).
+pub fn plan_groups_d(
+    waiting: &[Candidate],
+    now: u64,
+    window: Duration,
+    max_size: usize,
+    moving: usize,
+    difficult_max: usize,
+) -> Vec<PlannedGroup> {
     let mut left: Vec<Candidate> = waiting.to_vec();
     let mut out: Vec<PlannedGroup> = vec![];
     // The candidates left before each group formed.
     let mut pools: Vec<Vec<Candidate>> = vec![];
     // One group takes at least one task, so this ends.
     while !left.is_empty() {
-        let (tasks, end) = match form_batch(&left, now, window, max_size, moving) {
+        let (tasks, end) = match form_batch_d(&left, now, window, max_size, moving, difficult_max) {
             Formation::Empty => break,
-            Formation::Wait(t) => (select(&left, max_size), GroupEnd::Window(t)),
+            Formation::Wait(t) => (select(&left, max_size, difficult_max), GroupEnd::Window(t)),
             Formation::Form(ids) => {
                 let end = if max_size > 0 && ids.len() >= max_size {
                     GroupEnd::MaxSize
@@ -1422,6 +1503,7 @@ mod tests {
             predicted_apart: BTreeSet::new(),
             lane: Lane::Rust,
             passed_over: 0,
+            difficult: false,
         }
     }
 
@@ -1440,30 +1522,30 @@ mod tests {
 
     #[test]
     fn a_star_graph_ranked_at_a_leaf_takes_every_leaf() {
-        assert_eq!(select(&star(2), 0), vec![2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(select(&star(2), 0, 3), vec![2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
     fn a_star_graph_ranked_at_the_centre_takes_the_centre_alone() {
-        assert_eq!(select(&star(1), 0), vec![1]);
+        assert_eq!(select(&star(1), 0, 3), vec![1]);
     }
 
     #[test]
     fn select_always_holds_the_top_ranked_task_and_keeps_max_size_and_lanes() {
         let mut w = star(5);
-        assert!(select(&w, 3).contains(&5));
-        assert_eq!(select(&w, 3).len(), 3);
+        assert!(select(&w, 3, 3).contains(&5));
+        assert_eq!(select(&w, 3, 3).len(), 3);
         w[6].lane = Lane::Clients;
-        assert!(!select(&w, 0).contains(&7));
+        assert!(!select(&w, 0, 3).contains(&7));
     }
 
     #[test]
     fn a_task_passed_over_three_times_is_taken_first() {
         let mut w = star(2);
         w[0].passed_over = MAX_PASSED_OVER;
-        assert_eq!(select(&w, 0), vec![1]);
+        assert_eq!(select(&w, 0, 3), vec![1]);
         w[0].passed_over = MAX_PASSED_OVER - 1;
-        assert_eq!(select(&w, 0).len(), 8);
+        assert_eq!(select(&w, 0, 3).len(), 8);
         assert_eq!(passed_over_by(&w, &[2, 3]), vec![1]);
     }
 
@@ -1473,7 +1555,70 @@ mod tests {
         // take 2 only if it had the fewest conflicts; the result must hold 3 and 4.
         let mut w: Vec<Candidate> = (1..=4).map(|i| cand(i, i, 0)).collect();
         w[1].apart_from.extend([3, 4]);
-        assert_eq!(select(&w, 0), vec![1, 3, 4]);
+        assert_eq!(select(&w, 0, 3), vec![1, 3, 4]);
+    }
+
+    fn hard(id: u64) -> Candidate {
+        Candidate {
+            difficult: true,
+            ..cand(id, id, 0)
+        }
+    }
+
+    #[test]
+    fn a_difficult_task_is_batched_with_at_most_difficult_max_minus_one_others() {
+        let mut w: Vec<Candidate> = vec![hard(1)];
+        w.extend((2..=9).map(|i| cand(i, i, 0)));
+        assert_eq!(select(&w, 32, 3), vec![1, 2, 3]);
+        assert_eq!(select(&w, 32, 1), vec![1]);
+        // The cap never exceeds max_size.
+        assert_eq!(select(&w, 2, 5).len(), 2);
+    }
+
+    #[test]
+    fn two_difficult_tasks_that_conflict_never_share_a_batch() {
+        let mut w = vec![hard(1), hard(2), cand(3, 3, 0)];
+        w[0].predicted_apart.insert(2);
+        w[1].predicted_apart.insert(1);
+        let first = select(&w, 32, 3);
+        assert!(first.contains(&1) && !first.contains(&2));
+        let rest: Vec<Candidate> = w.into_iter().filter(|c| !first.contains(&c.id)).collect();
+        assert_eq!(select(&rest, 32, 3), vec![2]);
+    }
+
+    #[test]
+    fn clean_tasks_still_fill_a_batch_to_max_size_without_the_difficult_one() {
+        let mut w: Vec<Candidate> = (1..=6).map(|i| cand(i, i, 0)).collect();
+        w.push(hard(7));
+        // Clean tasks rank first: the difficult one is left for its own small batch.
+        assert_eq!(select(&w, 4, 3), vec![1, 2, 3, 4]);
+        let rest: Vec<Candidate> = w.into_iter().filter(|c| c.id > 4).collect();
+        let g: Vec<Vec<u64>> = plan_groups_d(&rest, 0, Duration::ZERO, 4, 0, 3)
+            .into_iter()
+            .map(|g| g.tasks)
+            .collect();
+        assert_eq!(g, vec![vec![5, 6], vec![7]]);
+    }
+
+    #[test]
+    fn difficulty_comes_from_the_base_overlap_many_conflicts_or_a_hotspot() {
+        let none = BTreeSet::new();
+        let files: BTreeSet<String> = ["crates/daemon/src/landing.rs".to_string()].into();
+        let hot = vec![
+            "crates/daemon/src/landing.rs".to_string(),
+            "crates/core/src/**".into(),
+        ];
+        let r = difficult_reason(Some(&["a.rs".to_string()]), false, 0, &none, &[]).unwrap();
+        assert_eq!(r, "conflicts with the base in a.rs");
+        assert!(difficult_reason(None, true, 0, &none, &[]).is_some());
+        assert!(difficult_reason(None, false, 2, &none, &[]).is_some());
+        assert!(difficult_reason(None, false, 1, &none, &[]).is_none());
+        assert!(difficult_reason(None, false, 0, &files, &[]).is_none());
+        assert!(difficult_reason(None, false, 0, &files, &hot)
+            .unwrap()
+            .contains("hotspot"));
+        let deep: BTreeSet<String> = ["crates/core/src/a/b.rs".to_string()].into();
+        assert!(difficult_reason(None, false, 0, &deep, &hot).is_some());
     }
 
     fn listed(id: u64, files: &[&str], solo: bool) -> Candidate {
@@ -1492,10 +1637,10 @@ mod tests {
             listed(3, &[], false),
         ];
         // The solo task is left out of a batch that has others, and takes none in.
-        assert_eq!(select(&w, 0), vec![1, 3]);
+        assert_eq!(select(&w, 0, 3), vec![1, 3]);
         let mut first = [w[1].clone(), w[0].clone(), w[2].clone()];
         first[0].rank = 0;
-        assert_eq!(select(&first, 0), vec![2]);
+        assert_eq!(select(&first, 0, 3), vec![2]);
         assert!(Footprint::default().union(&w[1].footprint).solo);
     }
 
@@ -1506,7 +1651,7 @@ mod tests {
             listed(2, &["lib.rs"], false),
             listed(3, &["main.rs"], false),
         ];
-        assert_eq!(select(&w, 0), vec![1, 3]);
+        assert_eq!(select(&w, 0, 3), vec![1, 3]);
     }
 
     fn laned(id: u64, lane: Lane) -> Candidate {
@@ -1656,6 +1801,7 @@ mod tests {
                 predicted_apart: BTreeSet::new(),
                 lane: Lane::Rust,
                 passed_over: 0,
+                difficult: false,
             })
             .collect()
     }
