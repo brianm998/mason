@@ -183,6 +183,18 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_mapping_may_name_ultra() {
+        let d = dir_with(Some((
+            "codex.toml",
+            "[deep]\nhigh = { model = \"gpt-6.3-astra\", effort = \"ultra\" }\nlow = { model = \"gpt-6-luna\" }\n",
+        )));
+        let e = effective(d.path(), Provider::Codex, "");
+        assert!(e.problems.is_empty(), "{:?}", e.problems);
+        let (hi, _) = e.mapping.get(Tier::Deep, Level::High).unwrap();
+        assert_eq!(hi.effort.as_deref(), Some("ultra"));
+    }
+
+    #[test]
     fn a_bad_provider_file_is_reported_and_ignored_whole() {
         let d = dir_with(Some((
             "claude.toml",

@@ -89,6 +89,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var settings by mutableStateOf<SettingsSnapshot?>(null)
     var notifySettings by mutableStateOf<NotifySettings?>(null)
     var settingsNotice by mutableStateOf<String?>(null)
+    /** Counts the answers to settings saves, so a control showing a pending number drops it when its save is refused. */
+    var settingsAnswers by mutableStateOf(0)
     /** The release settings sheet (the gear on a configured project, #1703) is showing. */
     var releaseSettingsOpen by mutableStateOf(false)
     /** The preview of the trigger change the sheet asked for (a unified diff), and the answer to a confirmed one. */
@@ -127,6 +129,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         else -> "other"
     }
     var connected by mutableStateOf(false)
+    /** masond said it is restarting on purpose (task 2987); null otherwise. */
+    var restarting by mutableStateOf<RestartNotice?>(null)
+        private set
+    /** This monitor's clock as of the last `pulse`, which the restart countdown reads. */
+    var clockMs by mutableStateOf(System.currentTimeMillis())
+        private set
     /** Down and being retried: the daemon is restarting or has not answered. Shown as "reconnecting", never as an error. */
     var reconnecting by mutableStateOf(false)
 
@@ -716,6 +724,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
      * claim to speak, whose answer carries what the daemon wants said.
      */
     fun pulse(nowMs: Long = System.currentTimeMillis()) {
+        if (clockMs != nowMs) clockMs = nowMs
         announcer.check(nowMs)
         expireUnanswered(nowMs)
         if (connected && nowMs - lastClaim >= CLAIM_EVERY_MS) {
@@ -1796,7 +1805,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun apply(m: ServerMessage) {
         m.step_progress?.let { enqueue(it); return }
         flushProgress()
+        m.restarting?.let { noteRestarting(it); return }
         m.welcome?.let { w ->
+            // Serving again: a restart announced before is over.
+            clearRestarting()
             connected = true; refusedStatus = null
             reconnecting = false
             announcer.connectionRestored()
@@ -1886,6 +1898,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             if (r.id == "review" && r.ok) reviewSettings = ReviewSettings.parse(r.json)
             // The answer to a change is the review as it stands; a refusal asks for it again.
             if (r.id == "review-save") {
+                settingsAnswers++
                 if (r.ok) reviewSettings = ReviewSettings.parse(r.json) else raw("GET", "/review", id = "review")
             }
             if (r.id == "review-run" && r.ok) raw("GET", "/review", id = "review")
@@ -1904,6 +1917,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             }
             if (r.id in SETTINGS_RESULTS) {
                 settingsNotice = if (r.ok) SettingsPayload.done(r.id) else r.error
+                settingsAnswers++
                 if (r.ok && (r.id == "settings-save" || r.id == "notify-save")) loadSettings()
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
@@ -1992,6 +2006,38 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         refusedStatus = status
         markPendingNotSent()
         announcer.connectionRestored()
+    }
+
+    /**
+     * masond announced a planned restart: remember when it is due back, and hold off the
+     * daemon-down state and its speech until that time plus a margin has passed.
+     */
+    fun noteRestarting(r: Restarting, nowMs: Long = System.currentTimeMillis()) {
+        val n = RestartNotice(r.reason, r.to, maxOf(r.planned_downtime_ms, 0L), nowMs)
+        restarting = n
+        announcer.holdDaemonDown(n.graceEndsMs, n.afterWhat)
+    }
+
+    /** A daemon is serving again (or the restart never happened): nothing is awaited. */
+    fun clearRestarting() {
+        restarting = null
+        announcer.holdDaemonDown(null, "")
+    }
+
+    /** How long until the one try right when the daemon is due back; null when none is pending. */
+    fun restartRetryWaitMs(nowMs: Long): Long? {
+        val n = restarting ?: return null
+        if (connected) return null
+        val wait = n.expectedBackMs - nowMs
+        return if (wait > 0) wait else null
+    }
+
+    /** The connection banner's line while a planned restart is awaited, or null. */
+    fun restartBannerText(nowMs: Long): String? {
+        val n = restarting ?: return null
+        if (connected || nowMs >= n.graceEndsMs) return null
+        val left = (n.expectedBackMs - nowMs + 999) / 1000
+        return if (left > 0) "${n.what} — back in ~$left s" else "${n.what} — taking longer than expected"
     }
 
     fun disconnected(nowMs: Long = System.currentTimeMillis()) {
@@ -2090,3 +2136,27 @@ data class SearchState(
 
 /** How long the task has been in its state at daemon time [now] (ms): from `state_since_ms`, or the daemon's own `in_state_ms` when it sent none. */
 fun TaskRow.inState(now: Long): Long = if (state_since_ms == 0L) in_state_ms else maxOf(0L, now - state_since_ms)
+
+/** masond's announcement that it is restarting on purpose, as the monitor keeps it. */
+data class RestartNotice(
+    /** `update`, `restart` or `stop`. */
+    val reason: String,
+    /** The new build's hash for an update; may be empty. */
+    val to: String,
+    val plannedMs: Long,
+    val receivedMs: Long,
+) {
+    /** When the daemon is due back, by this monitor's clock (the daemon's may differ). */
+    val expectedBackMs: Long get() = receivedMs + plannedMs
+    /** The margin after the due time: half the planned downtime, at least 15 s. */
+    val graceMs: Long get() = maxOf(15_000L, plannedMs / 2)
+    val graceEndsMs: Long get() = expectedBackMs + graceMs
+
+    /** "masond restarting (update to 1a2b3c4)". */
+    val what: String
+        get() = if (reason != "update") "masond restarting"
+        else if (to.isEmpty()) "masond restarting (update)" else "masond restarting (update to ${to.take(7)})"
+
+    /** "did not come back after the update" (or "the restart"). */
+    val afterWhat: String get() = "did not come back after the ${if (reason == "update") "update" else "restart"}"
+}

@@ -245,3 +245,20 @@ fn record_writes_the_scrubbed_stream_and_keep_leaves_the_scratch_repository() {
         serde_json::from_str::<serde_json::Value>(l).unwrap();
     }
 }
+
+#[test]
+fn nested_cargo_env_removals_list_only_the_test_variables() {
+    let dropped = [
+        "CARGO_MANIFEST_DIR",
+        "CARGO_PKG_NAME",
+        "CARGO_PKG_VERSION",
+        "CARGO_BIN_EXE_masond",
+        "CARGO_CRATE_NAME",
+        "CARGO_PRIMARY_PACKAGE",
+        "CARGO_TARGET_TMPDIR",
+        "RUSTC_BOOTSTRAP",
+    ];
+    let mut names = dropped.to_vec();
+    names.extend(["CARGO", "CARGO_HOME", "CARGO_TARGET_DIR", "PATH"]);
+    assert_eq!(common::nested_cargo_env_removals(names), dropped.to_vec());
+}

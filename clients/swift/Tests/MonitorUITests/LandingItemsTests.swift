@@ -79,6 +79,18 @@ final class LandingItemsTests: XCTestCase {
         XCTAssertEqual(batchSuiteCount(gh), "")
     }
 
+    func testLintStepActivityDrawsAStepBar() {
+        let a = "step 6 of 7 (clippy), 120 of 253 crates"
+        let want = (5.0 + 120.0 / 253.0) / 7.0
+        XCTAssertEqual(suiteStepFraction(a) ?? -1, want, accuracy: 1e-9)
+        XCTAssertEqual(suiteStepFraction("step 7 of 7 (conformance)") ?? -1, 6.0 / 7.0, accuracy: 1e-9)
+        XCTAssertNil(suiteStepFraction("running"))
+        XCTAssertNil(suiteStepFraction("group 2 of 2"))
+        var lint = Mason_V1_BatchSuiteProgress()
+        lint.name = "lint"; lint.place = "marmot"; lint.activity = a
+        XCTAssertEqual(LandingCardText.suite(lint), "lint on marmot · \(a)")
+    }
+
     private final class Sent { var commands: [Mason_V1_Command] = [] }
 
     // ---- Land now (pure model: nothing rendered) ----
