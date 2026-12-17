@@ -3427,10 +3427,12 @@ fn main() {
                     // (`None` until the first answer; an inner `None` is a build directory.)
                     let mut first_running: Option<Option<String>> = None;
                     let mut target: Option<String> = None;
-                    let patience: u64 = std::env::var("MASON_UPDATE_WAIT_S")
+                    // The daemon's own estimate of a takeover's downtime (30 s until it tells);
+                    // the env override wins.
+                    let env_patience: Option<u64> = std::env::var("MASON_UPDATE_WAIT_S")
                         .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(30);
+                        .and_then(|v| v.parse().ok());
+                    let mut expected_s: u64 = 30;
                     let mut down_since: Option<std::time::Instant> = None;
                     let end = std::time::Instant::now() + std::time::Duration::from_secs(7800);
                     loop {
@@ -3441,12 +3443,16 @@ fn main() {
                         let Ok(r) = d.call("GET", "/update", None) else {
                             seen_down = true; // the daemon is being replaced
                             let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                            let patience = env_patience.unwrap_or(expected_s + expected_s / 2);
                             if since.elapsed().as_secs() > patience {
                                 die("the daemon went away while taking over and has not come back. If the new build is crashing it is rolled back by itself after three crashes; `mason update status` shows where things stand once a daemon answers");
                             }
                             continue;
                         };
                         down_since = None;
+                        if let Some(ms) = r["expected_downtime_ms"].as_u64() {
+                            expected_s = ms.div_ceil(1000);
+                        }
                         if first_running.is_none() {
                             first_running = Some(r["running"].as_str().map(str::to_string));
                         }
