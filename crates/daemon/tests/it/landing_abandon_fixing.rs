@@ -66,7 +66,13 @@ fn runs(w: &support::lw::W) -> Vec<Value> {
 fn an_abandon_while_the_fix_agent_runs_stops_the_session_and_ends_the_batch_abandoned() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let w = super::landing_fix_rung::fixture(blocking_agent(&pidfile), false, false);
+    let w = super::landing_fix_rung::fixture_with(
+        blocking_agent(&pidfile),
+        false,
+        false,
+        // A session that ignored the stop would end here and fail the test, not hang it.
+        "fix_timeout = \"60s\"",
+    );
     let (id, a, b, pid) = abandon_fixing(&w, &pidfile);
     wait_for("the batch to end as abandoned", 90, || {
         w.d.store
@@ -88,7 +94,13 @@ fn an_abandon_while_the_fix_agent_runs_stops_the_session_and_ends_the_batch_aban
 fn a_stopped_repair_is_recorded_as_stopped_not_still_red() {
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let w = super::landing_fix_rung::fixture(blocking_agent(&pidfile), false, false);
+    let w = super::landing_fix_rung::fixture_with(
+        blocking_agent(&pidfile),
+        false,
+        false,
+        // A session that ignored the stop would end here and fail the test, not hang it.
+        "fix_timeout = \"60s\"",
+    );
     let (id, _a, _b, _pid) = abandon_fixing(&w, &pidfile);
     wait_for("the batch to end as abandoned", 90, || {
         w.d.store
