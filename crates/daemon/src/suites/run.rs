@@ -861,6 +861,11 @@ pub(super) fn run_remote(
         &site,
     );
     spec.tree_key = run_key_for(cwd, cmd);
+    // The task's own reds go in `run.json`, not in the runner's environment.
+    if let Some(at) = spec.env.iter().position(|(k, _)| k == rm::FIRST_TESTS_ENV) {
+        let (_, v) = spec.env.remove(at);
+        spec.first = v.lines().map(str::to_string).collect();
+    }
     // The whole command of a suite that has shards is split across runners (#701); a narrowed
     // run, a run without the known-red tests and the like are not the whole suite and run on one.
     let sharded = watch.and_then(|s| Some((s, rm::shard_command(s, cmd)?)));
@@ -2182,7 +2187,6 @@ pub fn run_alone(
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),
@@ -2438,213 +2442,6 @@ pub(super) fn lease(c: &Ctx, needs: Needs) -> bool {
     }
 }
 
-/// What the first phase of a suite's round runs.
-pub(super) struct FirstPhase {
-    /// The copy of the suite that runs only [`FirstPhase::names`].
-    pub(super) suite: Suite,
-    pub(super) names: Vec<String>,
-    /// These failed in this task since its last green step, so any red of this phase ends the
-    /// round: the narrowed pick after it may not run them.
-    pub(super) required: bool,
-}
-
-/// The first phase for `suite` as this round runs it (`groups`: its narrowed target groups),
-/// or `None` to run it in one go. The task's own `reds` run by name with the suite's `rerun`
-/// template, wherever they are. Without them, the `history` tests run within the pick: the
-/// pick's targets filtered to those names, or by name when the suite runs whole.
-pub(super) fn first_phase(
-    suite: &Suite,
-    groups: Option<&[String]>,
-    reds: &[String],
-    history: &std::collections::BTreeMap<String, u32>,
-    quarantined: &[String],
-) -> Option<FirstPhase> {
-    suite.rerun.as_ref()?;
-    let own: Vec<String> = reds
-        .iter()
-        .filter(|t| !quarantined.contains(t))
-        .cloned()
-        .collect();
-    let required = reds_fit_first_phase(&own);
-    let names = if required {
-        own
-    } else {
-        rank_by_risk(history, quarantined)
-    };
-    if names.is_empty() {
-        return None;
-    }
-    let command = match (groups, suite.dev_command.as_deref()) {
-        (Some(groups), Some(dc)) if !required => {
-            let exact: Vec<String> = names.iter().map(|n| quote(n)).collect();
-            let mut picked: Vec<String> = vec![];
-            for g in groups {
-                // The group's targets without its own module filter.
-                let cargo = g.split(" -- ").next().unwrap_or(g).trim_end();
-                let cargo = cargo.strip_suffix(" --").unwrap_or(cargo);
-                let g = format!("{cargo} -- --exact {}", exact.join(" "));
-                if !picked.contains(&g) {
-                    picked.push(g);
-                }
-            }
-            if picked.is_empty() {
-                return None;
-            }
-            crate::scope::expand(dc, &crate::scope::Narrow::Targets(picked), false)
-        }
-        // A narrowed pick this cannot filter: nothing outside the pick is run for history.
-        _ if !required && suite.narrowed => return None,
-        _ => rerun_command(suite, &names, false),
-    };
-    let mut s = suite.clone();
-    s.command = command;
-    s.build = None;
-    s.min_tests = 1;
-    // Part of the suite: it records no evidence, no suite green and no suite time.
-    s.narrowed = true;
-    s.skip = None;
-    s.shard_command = None;
-    s.dev_shard_command = None;
-    s.resume_after_loss = false;
-    Some(FirstPhase {
-        suite: s,
-        names,
-        required,
-    })
-}
-
-/// Whether the first phase's result is the round's: its red, or a skip, a lost task or no
-/// network. A green, a flake or an excused red goes on to the rest of the pick, and so does a
-/// run that matched no test.
-pub(super) fn first_phase_ends(r: &SuiteRun, required: bool) -> bool {
-    match r {
-        SuiteRun::Product { failing, red, .. } => {
-            !failing.is_empty() || (required && !matches!(red, Some((RedKind::Vacuous, _))))
-        }
-        SuiteRun::Done { outcome, .. } => {
-            matches!(outcome, SuiteOutcome::Skipped | SuiteOutcome::Reused)
-        }
-        SuiteRun::Network { .. } | SuiteRun::Gone => true,
-    }
-}
-
-/// A suite's round in its phases.
-pub(super) struct Phased {
-    pub(super) ran: SuiteRun,
-    /// The first phase's time, when there was one.
-    pub(super) first_ms: Option<u64>,
-    /// The round ended red in the first phase: the rest was not run.
-    pub(super) red_first: bool,
-    /// What a first phase that did not end the round said.
-    pub(super) notes: Vec<String>,
-}
-
-/// Which run of a round `run_phases` asks for.
-pub(super) enum Part<'a> {
-    /// The fail-first phase's own suite copy.
-    First(&'a Suite),
-    /// The round's pick. `Some(names)`: the fail-first phase ran these green already, so the
-    /// rest skips them (see [`skip_ran_names`]) when the suite can.
-    Rest(Option<&'a [String]>),
-}
-
-/// `suite` with `names` left out of its run, or `None` when it cannot: it has no `skip`
-/// template with `{skips}` (a `{tests}` template names tests another way), or no names. The
-/// copy keeps the template with the names baked in, so known-red skips add to them, and its
-/// minimum is lowered by the tests that already ran, so a rest run that skips everything is
-/// still held to the rest of the minimum.
-pub(super) fn skip_ran_names(suite: &Suite, names: &[String]) -> Option<Suite> {
-    let t = suite.skip.as_deref()?;
-    if names.is_empty() || !t.contains("{skips}") || t.contains("{tests}") {
-        return None;
-    }
-    let extra: String = names
-        .iter()
-        .map(|n| format!(" --skip {}", quote(n)))
-        .collect();
-    let baked = t.replace("{skips}", &format!("{{skips}}{extra}"));
-    let mut s = suite.clone();
-    // `skip_command` fills nothing for no tests, so the names are filled in by hand.
-    s.command = t.replace("{skips}", extra.trim_start());
-    s.skip = Some(baked);
-    s.min_tests = s.min_tests.saturating_sub(names.len() as u32);
-    Some(s)
-}
-
-/// Run `first`, then the rest unless the first ended the round. `run` runs the suite copy it
-/// is given, or the round's whole pick.
-pub(super) fn run_phases(
-    first: Option<&FirstPhase>,
-    run: &mut dyn FnMut(Part<'_>) -> SuiteRun,
-) -> Phased {
-    let Some(f) = first else {
-        return Phased {
-            ran: run(Part::Rest(None)),
-            first_ms: None,
-            red_first: false,
-            notes: vec![],
-        };
-    };
-    let started = std::time::Instant::now();
-    let r = run(Part::First(&f.suite));
-    let first_ms = Some(started.elapsed().as_millis() as u64);
-    if first_phase_ends(&r, f.required) {
-        let mut red_first = false;
-        let ran = match r {
-            SuiteRun::Product {
-                feedback,
-                failing,
-                red,
-            } => {
-                red_first = true;
-                SuiteRun::Product {
-                    feedback: format!(
-                        "(fail-first phase: {} test(s) likely to fail ran first and this is their red; the rest of `{}` was not run)\n{feedback}",
-                        f.names.len(),
-                        f.suite.name
-                    ),
-                    failing,
-                    red,
-                }
-            }
-            other => other,
-        };
-        return Phased {
-            ran,
-            first_ms,
-            red_first,
-            notes: vec![],
-        };
-    }
-    // Tests that ran green are not run again; a run that matched none, or a skip, ran nothing.
-    let ran_green = matches!(
-        r,
-        SuiteRun::Done {
-            outcome: SuiteOutcome::Flaky | SuiteOutcome::Excused | SuiteOutcome::Proven,
-            ..
-        }
-    );
-    let mut notes = vec![format!(
-        "{}: the fail-first phase of {} test(s) did not end the round",
-        f.suite.name,
-        f.names.len()
-    )];
-    if let SuiteRun::Done {
-        outcome: SuiteOutcome::Flaky | SuiteOutcome::Excused,
-        notes: n,
-        ..
-    } = r
-    {
-        notes.extend(n);
-    }
-    Phased {
-        ran: run(Part::Rest(ran_green.then_some(f.names.as_slice()))),
-        first_ms,
-        red_first: false,
-        notes,
-    }
-}
-
 /// The suites that go beside the cargo suite as it starts (#2893): selected, not whole-only, no
 /// `build`, no `rerun`, not proven for this tree, and either holding nothing (`fmt`) or only
 /// `compile` (`clippy`). None of them needs a result of the cargo suite. Empty when the cargo
@@ -2717,7 +2514,7 @@ pub(super) fn exit_beside(
             return None;
         }
     }
-    let suite = match narrow_step(c, &suite, since, reds.get(name), false, None) {
+    let suite = match narrow_step(c, &suite, since, reds.get(name), None) {
         StepNarrow::Whole => suite,
         StepNarrow::Run(narrowed, _, None) => *narrowed,
         StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => return None,
@@ -3049,7 +2846,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         candidate: false,
         members: Members::default(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),
@@ -3286,7 +3082,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         }
         // The last round before the task fails runs in one go, as every round did before
         // (s1462).
-        let fail_first = !sel.whole && suite.rerun.is_some() && !crate::exhausted::is_last_round(c);
+        let fail_first = !sel.whole && !crate::exhausted::is_last_round(c);
         let own_reds: &[String] = reds.get(&name).map_or(&[], Vec::as_slice);
         // Reds run by name first: they are not left to a reused target or the small lane.
         let reds_first = fail_first && reds_fit_first_phase(own_reds);
@@ -3302,7 +3098,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .change()
                 .filter(|_| !paths.whole(&name))
                 .and(paths.paths.as_deref());
-            narrow_step(c, &suite, since.as_ref(), red_names, fail_first, ordinary)
+            narrow_step(c, &suite, since.as_ref(), red_names, ordinary)
         };
         let (suite, groups) = match pick {
             StepNarrow::Run(narrowed, note, groups) => {
@@ -3610,20 +3406,39 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             &suite
         };
         let runs_here = ran_beside.is_none() && reused_whole.is_none();
-        let first = (fail_first && runs_here && !proven(d, &tree, &name))
-            .then(|| {
-                let known: Vec<String> = crate::knownred::known_for(&d.store, &name)
-                    .into_iter()
-                    .map(|k| k.test)
-                    .collect();
-                let history = fail_history(&d.store, &name, now_ms());
-                first_phase(&suite, groups.as_deref(), own_reds, &history, &known)
-            })
-            .flatten();
+        // The task's own reds run first in each shard of the main run (decision 2752). The last
+        // round runs in one go, so the base check sees a complete run.
+        let first_names: Vec<String> = if fail_first && runs_here {
+            let known: Vec<String> = crate::knownred::known_for(&d.store, &name)
+                .into_iter()
+                .map(|k| k.test)
+                .collect();
+            first_list(own_reds, &known)
+        } else {
+            vec![]
+        };
+        let first_runner;
+        // A run with no shard command has no first mechanism: it runs the pick in one go and
+        // its runner is not given the list (decision 2752).
+        let main_runner = if first_names.is_empty()
+            || crate::remote::shard_command(&suite, &suite.command).is_none()
+        {
+            runner
+        } else {
+            let mut w = runner.clone();
+            w.env
+                .push((crate::remote::FIRST_TESTS_ENV.into(), first_names.join("\n")));
+            let note = format!(
+                "{name}: fail-first: {} own red(s) run first in each shard",
+                first_names.len()
+            );
+            details.push(note.clone());
+            notes.push(note);
+            first_runner = w;
+            &first_runner
+        };
         let round_started = std::time::Instant::now();
         let mut whole_again = false;
-        let mut first_ms = None;
-        let mut red_first = false;
         let ran = match ran_beside {
             Some(r) => r,
             None if reused_whole.is_some() => SuiteRun::Done {
@@ -3652,39 +3467,16 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 .flatten();
                 let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let mut run_cargo = || {
-                    run_phases(first.as_ref(), &mut |part| {
-                        let own;
-                        let rest_skipping;
-                        let (as_who, part_suite) = match part {
-                            Part::First(p1) => {
-                                // Its own run ids, so neither phase takes the other's for its own.
-                                let mut w = who.clone();
-                                w.id_prefix.push('f');
-                                w.fail_first = true;
-                                own = w;
-                                (&own, p1)
-                            }
-                            Part::Rest(ran) => {
-                                match ran.and_then(|n| skip_ran_names(run_suite_def, n)) {
-                                    Some(rest) => {
-                                        rest_skipping = rest;
-                                        (runner, &rest_skipping)
-                                    }
-                                    None => (runner, run_suite_def),
-                                }
-                            }
-                        };
-                        run_suite(
-                            as_who,
-                            &c.project.path,
-                            &lock,
-                            &c.def,
-                            part_suite,
-                            &c.wt,
-                            &tree,
-                            &mut on_wait,
-                        )
-                    })
+                    run_suite(
+                        main_runner,
+                        &c.project.path,
+                        &lock,
+                        &c.def,
+                        run_suite_def,
+                        &c.wt,
+                        &tree,
+                        &mut on_wait,
+                    )
                 };
                 let lights: Vec<Suite> = if !sel.whole && suite.name == CARGO_SUITE && per_suite {
                     light_beside(
@@ -3706,7 +3498,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                         !keeps
                     })
                     .filter_map(|l| {
-                        match narrow_step(c, &l, since.as_ref(), reds.get(&l.name), false, None) {
+                        match narrow_step(c, &l, since.as_ref(), reds.get(&l.name), None) {
                             StepNarrow::Whole => Some(l),
                             StepNarrow::Run(narrowed, _, None) => Some(*narrowed),
                             StepNarrow::Run(_, _, Some(_)) | StepNarrow::NotRun(_) => None,
@@ -3716,13 +3508,13 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                 } else {
                     vec![]
                 };
-                let phased = if beside.is_none() && lights.is_empty() {
+                let mut ran = if beside.is_none() && lights.is_empty() {
                     run_cargo()
                 } else {
                     let (phased, others) = run_beside(
                         &stop,
                         run_cargo,
-                        |p| !matches!(p.ran, SuiteRun::Done { .. }),
+                        |p| !matches!(p, SuiteRun::Done { .. }),
                         || {
                             std::thread::scope(|sc| {
                                 let exit = beside.as_ref().map(|es| {
@@ -3757,11 +3549,6 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     side.extend(others);
                     phased
                 };
-                first_ms = phased.first_ms;
-                red_first = phased.red_first;
-                details.extend(phased.notes.iter().cloned());
-                notes.extend(phased.notes);
-                let mut ran = phased.ran;
                 // A narrowed run that executed no tests (the pick was a base class, say) says
                 // nothing about the change: run the suite whole once instead of going red.
                 if suite.narrowed
@@ -3829,26 +3616,18 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
             }
         }
         let red = matches!(ran, SuiteRun::Product { .. });
-        if runs_here && (first_ms.is_some() || red) {
-            // The slot time not spent on the rest: its expected time, when that is known.
-            let saved = match (red_first, groups.as_deref()) {
-                (false, _) => None,
-                (true, Some(g)) => d
-                    .store
-                    .target_medians(&c.project.id, &name)
-                    .ok()
-                    .and_then(|m| crate::targettimes::estimate_ms(g, &m)),
-                (true, None) => estimate(&who, &name, "run"),
-            };
+        if runs_here && red {
+            // The separate fail-first phase is gone (decision 2752): `phase1_ms` stays null so
+            // the report reads old and new rows alike.
             let _ = d.store.put_round_phase(&mason_store::RoundPhase {
                 project: c.project.id.clone(),
                 task: c.task.0,
                 suite: name.clone(),
                 round: c.run.0,
-                phase1_ms: first_ms,
-                red_first,
-                saved_ms: saved,
-                first_red_ms: red.then(|| round_started.elapsed().as_millis() as u64),
+                phase1_ms: None,
+                red_first: false,
+                saved_ms: None,
+                first_red_ms: Some(round_started.elapsed().as_millis() as u64),
                 at_ms: now_ms(),
             });
         }
@@ -4774,7 +4553,6 @@ pub(crate) fn run_over(
         candidate: false,
         members: members.clone(),
         reuse: None,
-        fail_first: false,
         stop: None,
         own_files: vec![],
         cover: Cover::default(),
@@ -5655,92 +5433,6 @@ mod attempts_tests {
         assert_ne!(a, run_key_for(d.path(), "cargo test -p x"));
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(a, run_key_for(d.path(), "cargo test"));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use mason_testing::ParserKind;
-
-    fn names(v: &[&str]) -> Vec<String> {
-        v.iter().map(|x| x.to_string()).collect()
-    }
-
-    fn skipping(min_tests: u32, skip: Option<&str>) -> Suite {
-        let mut s = Suite::new("cargo", "cargo test --workspace", ParserKind::Regex);
-        s.min_tests = min_tests;
-        s.skip = skip.map(String::from);
-        s
-    }
-
-    fn green() -> SuiteRun {
-        SuiteRun::Done {
-            outcome: SuiteOutcome::Proven,
-            results: None,
-            notes: vec![],
-        }
-    }
-
-    #[test]
-    fn green_first_phase_names_are_skipped_in_the_rest() {
-        let s = skipping(0, Some("cargo test --workspace -- {skips}"));
-        let rest = skip_ran_names(&s, &names(&["a::b", "c::d"])).unwrap();
-        assert_eq!(
-            rest.command,
-            "cargo test --workspace -- --skip 'a::b' --skip 'c::d'"
-        );
-        // Known-red skips added later keep the names.
-        let t = rest.skip.as_deref().unwrap();
-        let both = crate::knownred::skip_command(t, &names(&["x::y"])).unwrap();
-        assert_eq!(
-            both,
-            "cargo test --workspace -- --skip 'x::y' --skip 'a::b' --skip 'c::d'"
-        );
-        // No template, a `{tests}` template, or no names: nothing to skip.
-        assert!(skip_ran_names(&skipping(0, None), &names(&["a"])).is_none());
-        assert!(skip_ran_names(&skipping(0, Some("x {tests}")), &names(&["a"])).is_none());
-        assert!(skip_ran_names(&s, &[]).is_none());
-    }
-
-    #[test]
-    fn red_first_phase_leaves_the_rest_unchanged() {
-        let s = skipping(0, Some("cargo test -- {skips}"));
-        let mut f = Suite::new("cargo", "x", ParserKind::Regex);
-        f.rerun = Some("cargo test -- {tests}".into());
-        let first = FirstPhase {
-            suite: f,
-            names: names(&["a"]),
-            required: false,
-        };
-        let vacuous = || SuiteRun::Product {
-            feedback: String::new(),
-            failing: vec![],
-            red: Some((RedKind::Vacuous, String::new())),
-        };
-        for (r, skips) in [(green as fn() -> SuiteRun, true), (vacuous, false)] {
-            let mut seen = None;
-            let mut calls = 0;
-            run_phases(Some(&first), &mut |part| match part {
-                Part::First(_) => r(),
-                Part::Rest(ran) => {
-                    calls += 1;
-                    seen = Some(ran.and_then(|n| skip_ran_names(&s, n)).is_some());
-                    green()
-                }
-            });
-            assert_eq!(calls, 1);
-            assert_eq!(seen, Some(skips));
-        }
-    }
-
-    #[test]
-    fn rest_skip_keeps_the_min_tests_check() {
-        let s = skipping(5, Some("cargo test -- {skips}"));
-        let rest = skip_ran_names(&s, &names(&["a", "b"])).unwrap();
-        assert_eq!(rest.min_tests, 3);
-        let rest = skip_ran_names(&s, &names(&["a", "b", "c", "d", "e", "f"])).unwrap();
-        assert_eq!(rest.min_tests, 0);
     }
 }
 
