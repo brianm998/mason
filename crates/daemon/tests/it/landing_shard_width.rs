@@ -9,7 +9,7 @@
 use crate::support::*;
 use mason_daemon::remote::{jobs_of, shard_command, spec_for, units_for, Grant};
 use mason_daemon::scope::Narrow;
-use mason_daemon::shard_width::{waves, width, width_now};
+use mason_daemon::shard_width::{waves, width_now};
 use mason_daemon::suites::dev_shard_noted;
 use std::time::Duration;
 

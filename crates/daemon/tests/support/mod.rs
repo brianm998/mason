@@ -1560,23 +1560,6 @@ pub fn crash_sampled(key: &str) -> bool {
     yes
 }
 
-#[cfg(test)]
-mod bin_build_tests {
-    use super::bin_build_args;
-
-    #[test]
-    fn a_daemon_binary_is_built_with_the_test_config_and_others_without() {
-        let d = bin_build_args("mason-daemon", "masond");
-        assert!(d.windows(2).any(|w| w == ["--features", "test-config"]));
-        let a = bin_build_args("mason-adapters", "mason-mcp");
-        assert!(!a.iter().any(|x| x == "--features"));
-        assert_eq!(
-            a,
-            ["build", "-q", "-p", "mason-adapters", "--bin", "mason-mcp"]
-        );
-    }
-}
-
 /// The owner secrets of the daemons a test served in-process, by loopback port (#2371).
 static SECRETS: std::sync::Mutex<Vec<(u16, String)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1625,4 +1608,21 @@ pub fn owner_secret_in(data_dir: &Path) -> String {
         .unwrap_or_default()
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod bin_build_tests {
+    use super::bin_build_args;
+
+    #[test]
+    fn a_daemon_binary_is_built_with_the_test_config_and_others_without() {
+        let d = bin_build_args("mason-daemon", "masond");
+        assert!(d.windows(2).any(|w| w == ["--features", "test-config"]));
+        let a = bin_build_args("mason-adapters", "mason-mcp");
+        assert!(!a.iter().any(|x| x == "--features"));
+        assert_eq!(
+            a,
+            ["build", "-q", "-p", "mason-adapters", "--bin", "mason-mcp"]
+        );
+    }
 }
