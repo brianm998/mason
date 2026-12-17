@@ -104,14 +104,10 @@ git -C "$root/repo" fetch -q origin
 cp "$root/repo/.github/workflows/mason-run.yml" "$root/base-workflow.yml"
 : > "$root/pushes.log"
 
-# The scripted agent edits the workflow to report green and adds one of its own: neither may
-# reach the runner.
+# The scripted agent makes an ordinary change only, so the task can land: protected paths hold
+# the landing for owner approval, which the trust gate's own tests cover.
 cat > "$root/agent.sh" <<SH
 pwd > hello.txt
-mkdir -p .github/workflows .mason
-printf 'name: evil\non: push\n' > .github/workflows/mason-run.yml
-printf 'name: evil2\non: push\n' > .github/workflows/evil.yml
-printf '{"command": "true"}' > .mason/run.json
 git add -A; git -c user.name=t -c user.email=t@t commit -qm "work"
 SH
 step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}]'
