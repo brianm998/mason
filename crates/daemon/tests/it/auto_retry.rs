@@ -58,6 +58,24 @@ fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId, rows: usize) {
     });
 }
 
+/// The failure is the same each time, so the daemon retries only when something changed since
+/// its last attempt (#2921): put one more commit on the task's branch, as a new head.
+fn new_head(d: &Arc<mason_daemon::Daemon>, t: TaskId) {
+    let w = d.world().unwrap();
+    let p = d.project(w.tasks[&t].project).unwrap();
+    let br = p.branch(t.0);
+    let git = |args: &[&str]| {
+        mason_landing::git::run(&p.path, args)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let tree = git(&["rev-parse", &format!("{br}^{{tree}}")]);
+    let parent = git(&["rev-parse", &br]);
+    let c = git(&["commit-tree", &tree, "-p", &parent, "-m", "another head"]);
+    git(&["update-ref", &format!("refs/heads/{br}"), &c]);
+}
+
 fn failed_outside(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
     let task = task_of(d, t);
     task.state == State::Failed && task.failure_class == Some(FailClass::Outside)
@@ -74,6 +92,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 1);
+    new_head(&d, t);
     wait_for("the second outside failure", 180, || {
         failed_outside(&d, t)
             && steps_run(&d, t)
@@ -86,6 +105,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     settled(&d, t, 2);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 2);
+    new_head(&d, t);
     wait_for("the third outside failure", 180, || {
         failed_outside(&d, t)
             && steps_run(&d, t)
