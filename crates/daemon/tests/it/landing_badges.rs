@@ -52,67 +52,31 @@ fn now() -> u64 {
 
 #[test]
 fn a_predicted_conflict_shows_on_both_batches() {
-    body(true)
-}
-
-#[test]
-fn zz_plain_variant() {
-    body(false)
-}
-
-fn body(defn: bool) {
-    use std::io::Write;
-    let mark = |m: &str| {
-        let _ = writeln!(std::io::stderr(), "BADGES-MARK defn={defn} {m}");
-    };
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(300));
-        let _ = writeln!(std::io::stderr(), "BADGES-MARK watchdog fired");
-        std::process::exit(1);
-    });
-    mark("start");
     let toml = "mode = \"direct\"\nwindow = \"600s\"\nmax_size = 5\n\
                 [[tier]]\nname = \"batch\"\nsuites = [\"cargo-workspace\", \"swift-clients\"]\n";
-    let w = if defn {
-        world(toml, &[(".mason/mason.toml", DEFINITION)])
-    } else {
-        world(toml, &[])
-    };
-    mark("world up");
+    let w = world(toml, &[(".mason/mason.toml", DEFINITION)]);
     let pid = w.d.project_id_by_name("scratch").unwrap();
     // Hold new batches back while the queue builds.
     w.d.landing().set_draining(true);
     let one = w.task("one", &[("crates/a/src/lib.rs", "// a\n")]);
     let two = w.task("two", &[("crates/b/src/lib.rs", "// b\n")]);
-    let swift = if defn {
-        w.task(
-            "swift",
-            &[
-                ("clients/swift/App.swift", "// app\n"),
-                ("docs/stages/s9001.md", "stage\n"),
-                ("scripts/exit/s9001.sh", "true\n"),
-            ],
-        )
-    } else {
-        w.task("three", &[("crates/c/src/lib.rs", "// c\n")])
-    };
-    mark("tasks filed");
+    let swift = w.task(
+        "swift",
+        &[
+            ("clients/swift/App.swift", "// app\n"),
+            ("docs/stages/s9001.md", "stage\n"),
+            ("scripts/exit/s9001.sh", "true\n"),
+        ],
+    );
     wait_for("three queued", 60, || w.d.landing().queued(pid).len() == 3);
 
     // A batch that is running holds task 9999; both Rust tasks are predicted to conflict with it.
-    mark("queued");
-    mark(&format!("waits {:?}", mason_daemon::landing::queue_waits(&w.d, pid)));
-    let _ = mason_daemon::landing::planned_groups(&w.d, pid);
-    mark("planned before batch");
     let at = now();
     let batch = w.d.store.add_batch("scratch", "9999", at).unwrap();
     w.d.store
         .set_batch(batch, "merged", "", "", "", "", false, at)
         .unwrap();
     w.d.store.add_batch_step(batch, "suites", 1, at).unwrap();
-    mark("batch added");
-    let _ = mason_daemon::landing::planned_groups(&w.d, pid);
-    mark("planned after batch");
     mason_daemon::landing::with_predict(&w.d, pid, |p| {
         p.note_pair(one.0, 9999, vec!["x.rs".into()]);
         p.note_pair(two.0, 9999, vec!["y.rs".into()]);
@@ -121,15 +85,8 @@ fn body(defn: bool) {
     // The checks run in a closure so the cleanup below always runs: a daemon that is still
     // draining with a queue does not shut down.
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    mark("predicted");
     let world = w.d.world().unwrap();
-    mark("world read");
-    let groups = mason_daemon::landing::planned_groups(&w.d, pid);
-    mark("planned_groups done");
-    let x = mason_daemon::landing::plan_extras(&w.d, pid, &groups);
-    mark(&format!("plan_extras done {:?}", x.from_running));
     let view = mason_daemon::views::Ctx::new(&w.d, &world).landing("");
-    mark("view built");
     let card = view
         .cards
         .iter()

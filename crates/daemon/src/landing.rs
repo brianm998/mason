@@ -3188,6 +3188,9 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         {
             continue;
         }
+        // Read before the literal: its guard would live to the end of the statement, and
+        // `difficult_of` takes the same lock.
+        let passed_over = d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0);
         normal.push(Candidate {
             id: w.task.0,
             rank: w.rank,
@@ -3196,7 +3199,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             apart_from: apart_of(d, pid, w.task.0),
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
-            passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+            passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
     }
@@ -3610,6 +3613,7 @@ fn form_and_start(
                         }
                     }
                 }
+                let passed_over = d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0);
                 normal.push(Candidate {
                     id: w.task.0,
                     rank: w.rank,
@@ -3618,7 +3622,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
-                    passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+                    passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
             }
