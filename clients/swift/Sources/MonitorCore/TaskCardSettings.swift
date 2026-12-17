@@ -78,26 +78,26 @@ public enum TaskCardGrid {
     public static let autoName = "auto"
 
     /// How many rows of `size` fit `height` points with the gap between them (at least 1).
-    public static func rows(height: CGFloat, size: TaskCardSize) -> Int {
+    public static func rows(height: CGFloat, size: TaskCardSize, zoom: Double = 1) -> Int {
         guard height.isFinite, height > 0 else { return 1 }
-        return max(1, Int(((height + gap) / (size.box.height + gap)).rounded(.down)))
+        return max(1, Int(((height + gap) / (size.box(zoom: zoom).height + gap)).rounded(.down)))
     }
 
     /// Task #2990: the largest size whose columns (for `width`) times rows (for `height`) hold `count` cards;
     /// XS when even that does not fit (the list then scrolls). `minRows` is the least rows the list is given
     /// (Home's stage lists never get less than two rows of the chosen size).
-    public static func autoSize(count: Int, width: CGFloat, height: CGFloat, minRows: Int = 1) -> TaskCardSize {
+    public static func autoSize(count: Int, width: CGFloat, height: CGFloat, minRows: Int = 1, zoom: Double = 1) -> TaskCardSize {
         for size in TaskCardSize.allCases.reversed() {
-            let rows = max(minRows, Self.rows(height: height, size: size))
-            if columns(width: width, size: size) * rows >= count { return size }
+            let rows = max(minRows, Self.rows(height: height, size: size, zoom: zoom))
+            if columns(width: width, size: size, zoom: zoom) * rows >= count { return size }
         }
         return .xs
     }
 
     /// How many cards of `size` fit a row of `width` points with the gap between them (at least 1).
-    public static func columns(width: CGFloat, size: TaskCardSize) -> Int {
+    public static func columns(width: CGFloat, size: TaskCardSize, zoom: Double = 1) -> Int {
         guard width.isFinite, width > 0 else { return 1 }
-        return max(1, Int(((width + gap) / (size.box.width + gap)).rounded(.down)))
+        return max(1, Int(((width + gap) / (size.box(zoom: zoom).width + gap)).rounded(.down)))
     }
 }
 

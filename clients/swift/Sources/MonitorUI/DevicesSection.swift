@@ -87,7 +87,7 @@ struct PairSheet: View {
                     Image(decorative: img, scale: 1).interpolation(.none).resizable().frame(width: 240, height: 240)
                         .accessibilityIdentifier("devices:qr")
                 }
-                Text(o.grouped).font(.system(size: 40, weight: .bold, design: .monospaced))
+                Text(o.grouped).font(theme.display())
                     .accessibilityIdentifier("devices:code")
                 Button("Copy code") { copyToPasteboard(o.code) }.accessibilityIdentifier("devices:copy")
                 Text(o.hosts.joined(separator: ", ")).font(theme.small()).foregroundStyle(theme.muted)

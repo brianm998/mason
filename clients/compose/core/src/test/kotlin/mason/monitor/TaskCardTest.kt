@@ -24,9 +24,27 @@ class TaskCardTest {
         testImmune = true, diagnosis = "ready",
     )
 
+    /** Task #2835: the box grows with the text zoom; what a size shows does not change. */
+    @Test fun theBoxGrowsWithTheZoomAndTheLinesDoNot() {
+        for (size in TaskCardSize.entries) {
+            assertEquals(size.width, size.width(1.0))
+            assertEquals(size.width * 1.5, size.width(1.5), 0.001, size.name)
+            assertEquals(size.height * 1.5, size.height(1.5), 0.001, size.name)
+            val c = full().copy(countText = "3 of 9")
+            val one = TaskCardLayout.fit(c, size, size.width, 1.0)
+            for (z in listOf(1.5, 2.0)) {
+                val f = TaskCardLayout.fit(c, size, size.width(z), z)
+                assertEquals(one.lines, f.lines, "${size.name} zoom $z")
+                assertEquals(one.titleLines, f.titleLines)
+                assertEquals(one.height * z, f.height, 0.001)
+                assertTrue(f.height <= size.height(z) + 0.001)
+            }
+        }
+    }
+
     @Test fun theSixBoxes() {
         assertEquals(
-            listOf(listOf(64.0, 28.0), listOf(96.0, 44.0), listOf(144.0, 64.0), listOf(192.0, 92.0), listOf(240.0, 124.0), listOf(288.0, 176.0)),
+            listOf(listOf(88.0, 40.0), listOf(128.0, 56.0), listOf(192.0, 92.0), listOf(256.0, 128.0), listOf(320.0, 180.0), listOf(384.0, 254.0)),
             TaskCardSize.entries.map { listOf(it.width, it.height) },
         )
         assertEquals(listOf("XS", "S", "M", "L", "XL", "XXL"), TaskCardSize.entries.map { it.name })
@@ -143,7 +161,7 @@ class TaskCardTest {
 
     @Test fun aFluidWidthWrapsTheTitleByItsWidth() {
         val c = full().copy(title = "x".repeat(60))
-        val wide = TaskCardLayout.fit(c, TaskCardSize.M, 400.0)
+        val wide = TaskCardLayout.fit(c, TaskCardSize.M, 600.0)
         val narrow = TaskCardLayout.fit(c, TaskCardSize.M, 100.0)
         assertEquals(1, wide.titleLines)
         assertEquals(2, narrow.titleLines)

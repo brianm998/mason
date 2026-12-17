@@ -1431,15 +1431,16 @@ internal fun StageCardGrid(
 ) {
     if (rows.isEmpty()) return
     val gap = TaskCardGrid.GAP.dp
+    val theme = LocalTheme.current
     val pageHeight = LocalCardPageHeight.current
     val hold = remember(view) { TaskCardAutoHold() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = maxWidth.value.toDouble()
         val size = if (model.taskCardIsAuto(view, autoDefault = true)) {
             val room = if (minRows > 1 || share > 1) max(0.0, pageHeight - TaskCardGrid.HOME_FIXED_RESERVE) / max(1, share) else pageHeight
-            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows), rows.size).also { model.reportTaskCardAutoSize(view, it) }
+            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows, theme.scale), rows.size).also { model.reportTaskCardAutoSize(view, it) }
         } else model.taskCardSize(view, fallback = fallback)
-        val cols = TaskCardGrid.columns(width, size)
+        val cols = TaskCardGrid.columns(width, size, theme.scale)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             rows.chunked(cols).forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Top) {

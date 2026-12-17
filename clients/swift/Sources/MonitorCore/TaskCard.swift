@@ -5,23 +5,30 @@ import Foundation
 import MasonProtocol
 
 /// Task #2216: the six sizes of the shared task card, XS to XXL. A size is a box in points at text
-/// zoom 1; text never scales with the card, only with the text zoom. Each size shows everything
+/// zoom 1, sized for the theme's body text (task #2835); the box and every line metric grow with
+/// the text zoom, and the text itself uses the theme's styles, so a size only picks how much shows. Each size shows everything
 /// the one before it shows (`TaskCardLayout.fit` decides which lines fit the box).
 public enum TaskCardSize: Int, CaseIterable, Equatable, Sendable, Comparable {
     case xs, s, m, l, xl, xxl
 
     public static func < (a: TaskCardSize, b: TaskCardSize) -> Bool { a.rawValue < b.rawValue }
 
-    /// The card's box: 64x28, 96x44, 144x64, 192x92, 240x124, 288x176.
+    /// The card's box at text zoom 1: 88x40, 128x56, 192x92, 256x128, 320x180, 384x254.
     public var box: CGSize {
         switch self {
-        case .xs: return CGSize(width: 64, height: 28)
-        case .s: return CGSize(width: 96, height: 44)
-        case .m: return CGSize(width: 144, height: 64)
-        case .l: return CGSize(width: 192, height: 92)
-        case .xl: return CGSize(width: 240, height: 124)
-        case .xxl: return CGSize(width: 288, height: 176)
+        case .xs: return CGSize(width: 88, height: 40)
+        case .s: return CGSize(width: 128, height: 56)
+        case .m: return CGSize(width: 192, height: 92)
+        case .l: return CGSize(width: 256, height: 128)
+        case .xl: return CGSize(width: 320, height: 180)
+        case .xxl: return CGSize(width: 384, height: 254)
         }
+    }
+
+    /// The box at a text zoom: the zoom-1 box times the zoom.
+    public func box(zoom: Double) -> CGSize {
+        let z = TaskCardLayout.clampZoom(zoom)
+        return CGSize(width: box.width * z, height: box.height * z)
     }
 
     /// How many text lines the box holds under the key line, with no count line above the bar.
@@ -219,18 +226,23 @@ public struct TaskCardContent: Equatable, Sendable {
 
 /// Which lines a card shows, from its content, its size and its width.
 public enum TaskCardLayout {
-    public static let topPad: CGFloat = 4
-    public static let keyLine: CGFloat = 13
-    public static let textLine: CGFloat = 12
-    public static let approveLine: CGFloat = 20
-    public static let countLine: CGFloat = 12
+    // Task #2835: the metrics at text zoom 1, for the theme's body (14 pt) and small (12 pt) text:
+    // a body line is about 17 pt tall. Every one grows with the text zoom (`zoom:` parameters).
+    public static let topPad: CGFloat = 6
+    public static let keyLine: CGFloat = 20
+    public static let textLine: CGFloat = 18
+    public static let approveLine: CGFloat = 26
+    public static let countLine: CGFloat = 16
     public static let barHeight: CGFloat = 4
-    public static let bottomPad: CGFloat = 5
-    public static let leftPad: CGFloat = 6
+    public static let bottomPad: CGFloat = 6
+    public static let leftPad: CGFloat = 8
     /// Room kept at the right for the health badge.
-    public static let rightPad: CGFloat = 14
-    /// About 5.3 pt a character at the title's font.
-    public static let charWidth: CGFloat = 5.3
+    public static let rightPad: CGFloat = 16
+    /// About 7.3 pt a character at the body font.
+    public static let charWidth: CGFloat = 7.3
+
+    /// The zoom a card honours: the theme's text zoom, kept finite and at least 0.5.
+    public static func clampZoom(_ z: Double) -> CGFloat { z.isFinite ? CGFloat(max(z, 0.5)) : 1 }
 
     public static func barBlock(hasCount: Bool) -> CGFloat { (hasCount ? countLine : 0) + barHeight + bottomPad }
 
@@ -293,13 +305,18 @@ public enum TaskCardLayout {
     }
 
     /// Lines a text needs at `width` (estimated by character count).
-    public static func wrapLines(_ text: String, width: CGFloat) -> Int {
-        let perLine = max(1, Int((width - leftPad - rightPad) / charWidth))
+    /// `width` is in points at the text zoom `zoom`.
+    public static func wrapLines(_ text: String, width: CGFloat, zoom: Double = 1) -> Int {
+        let z = clampZoom(zoom)
+        let perLine = max(1, Int((width / z - leftPad - rightPad) / charWidth))
         return max(1, (text.count + perLine - 1) / perLine)
     }
 
-    public static func fit(content c: TaskCardContent, size: TaskCardSize, width: CGFloat? = nil) -> Fit {
-        let w = width ?? size.box.width
+    /// `width` and the returned height are in points at the text zoom `zoom`; the line choice is the
+    /// same at every zoom (the box and the metrics scale together).
+    public static func fit(content c: TaskCardContent, size: TaskCardSize, width: CGFloat? = nil, zoom: Double = 1) -> Fit {
+        let z = clampZoom(zoom)
+        let w = (width ?? size.box.width * z) / z
         let showCount = size >= .m && !c.countText.isEmpty
         let room = size.box.height - topPad - keyLine - barBlock(hasCount: showCount)
         var shown = Line.allCases.filter { $0 != .summary && $0.from <= size && present($0, c) }
@@ -334,6 +351,6 @@ public enum TaskCardLayout {
         shown.sort { order.firstIndex(of: $0)! < order.firstIndex(of: $1)! }
         let text = base + textLine * CGFloat(summaryLines)
         return Fit(lines: shown, titleLines: titleLines, summaryLines: summaryLines, showCount: showCount,
-                   height: topPad + keyLine + text + barBlock(hasCount: showCount))
+                   height: (topPad + keyLine + text + barBlock(hasCount: showCount)) * z)
     }
 }

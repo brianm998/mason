@@ -90,6 +90,7 @@ public enum MasonTokens {
     public static let sizeTextSmall = 12
     public static let sizeTextTitle = 18
     public static let sizeTextCount = 24
+    public static let sizeTextDisplay = 40
     public static let sizeProgressCell = 14
     public static let sizeMascotIconSmall = 20
     public static let sizeMascotIcon = 24

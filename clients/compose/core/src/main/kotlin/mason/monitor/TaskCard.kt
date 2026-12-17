@@ -11,11 +11,18 @@ import kotlin.math.min
 
 /**
  * Task #2217 (mirror of the Swift `TaskCard.swift`, #2216): the six sizes of the shared task card, XS to
- * XXL. A size is a box in dp at text zoom 1; text never scales with the card, only with the text zoom.
- * Each size shows everything the one before it shows ([TaskCardLayout.fit] decides which lines fit).
+ * XXL. A size is a box in dp at text zoom 1, sized for the theme's body text (task #2835); the box and every
+ * line metric grow with the text zoom and the text uses the theme's styles, so a size only picks how much
+ * shows. Each size shows everything the one before it shows ([TaskCardLayout.fit] decides which lines fit).
  */
 enum class TaskCardSize(val width: Double, val height: Double) {
-    XS(64.0, 28.0), S(96.0, 44.0), M(144.0, 64.0), L(192.0, 92.0), XL(240.0, 124.0), XXL(288.0, 176.0);
+    XS(88.0, 40.0), S(128.0, 56.0), M(192.0, 92.0), L(256.0, 128.0), XL(320.0, 180.0), XXL(384.0, 254.0);
+
+    /** The box's width at a text zoom: the zoom-1 width times the zoom. */
+    fun width(zoom: Double): Double = width * TaskCardLayout.clampZoom(zoom)
+
+    /** The box's height at a text zoom: the zoom-1 height times the zoom. */
+    fun height(zoom: Double): Double = height * TaskCardLayout.clampZoom(zoom)
 
     /** How many text lines the box holds under the key line, with no count line above the bar. */
     val lineBudget: Int
@@ -180,18 +187,23 @@ data class TaskCardContent(
 
 /** Which lines a card shows, from its content, its size and its width. */
 object TaskCardLayout {
-    const val TOP_PAD = 4.0
-    const val KEY_LINE = 13.0
-    const val TEXT_LINE = 12.0
-    const val APPROVE_LINE = 20.0
-    const val COUNT_LINE = 12.0
+    // Task #2835: the metrics at text zoom 1, for the theme's body (14) and small (12) text: a body line is
+    // about 17 dp tall. Every one grows with the text zoom (the `zoom` parameters).
+    const val TOP_PAD = 6.0
+    const val KEY_LINE = 20.0
+    const val TEXT_LINE = 18.0
+    const val APPROVE_LINE = 26.0
+    const val COUNT_LINE = 16.0
     const val BAR_HEIGHT = 4.0
-    const val BOTTOM_PAD = 5.0
-    const val LEFT_PAD = 6.0
+    const val BOTTOM_PAD = 6.0
+    const val LEFT_PAD = 8.0
     /** Room kept at the right for the health badge. */
-    const val RIGHT_PAD = 14.0
-    /** About 5.3 dp a character at the title's font. */
-    const val CHAR_WIDTH = 5.3
+    const val RIGHT_PAD = 16.0
+    /** About 7.3 dp a character at the body font. */
+    const val CHAR_WIDTH = 7.3
+
+    /** The zoom a card honours: the theme's text zoom, kept finite and at least 0.5. */
+    fun clampZoom(z: Double): Double = if (z.isFinite()) max(z, 0.5) else 1.0
 
     fun barBlock(hasCount: Boolean): Double = (if (hasCount) COUNT_LINE else 0.0) + BAR_HEIGHT + BOTTOM_PAD
 
@@ -239,14 +251,16 @@ object TaskCardLayout {
     }
 
     /** Lines a text needs at [width] (estimated by character count). */
-    fun wrapLines(text: String, width: Double): Int {
-        val perLine = max(1, ((width - LEFT_PAD - RIGHT_PAD) / CHAR_WIDTH).toInt())
+    fun wrapLines(text: String, width: Double, zoom: Double = 1.0): Int {
+        val perLine = max(1, ((width / clampZoom(zoom) - LEFT_PAD - RIGHT_PAD) / CHAR_WIDTH).toInt())
         return max(1, (text.length + perLine - 1) / perLine)
     }
 
-    fun fit(content: TaskCardContent, size: TaskCardSize, width: Double? = null): Fit {
+    /** [width] and the returned height are in dp at the text zoom [zoom]; the line choice is the same at every zoom. */
+    fun fit(content: TaskCardContent, size: TaskCardSize, width: Double? = null, zoom: Double = 1.0): Fit {
         val c = content
-        val w = width ?: size.width
+        val z = clampZoom(zoom)
+        val w = (width ?: (size.width * z)) / z
         val showCount = size >= TaskCardSize.M && c.countText.isNotEmpty()
         val room = size.height - TOP_PAD - KEY_LINE - barBlock(showCount)
         val shown = Line.entries.filter { it != Line.SUMMARY && it.from <= size && present(it, c) }.toMutableList()
@@ -275,6 +289,6 @@ object TaskCardLayout {
         }
         shown.sortBy { it.ordinal }
         val text = base + TEXT_LINE * summaryLines
-        return Fit(shown, titleLines, summaryLines, showCount, TOP_PAD + KEY_LINE + text + barBlock(showCount))
+        return Fit(shown, titleLines, summaryLines, showCount, (TOP_PAD + KEY_LINE + text + barBlock(showCount)) * z)
     }
 }

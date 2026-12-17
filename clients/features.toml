@@ -1464,13 +1464,13 @@ compose = "done"
 android = "done"
 
 [feature.task-card-sizes]
-description = "One shared task card with six sizes XS-XXL, larger sizes show more of the task; the task graph uses it"
+description = "One shared task card with six sizes XS-XXL, larger sizes show more of the task; the task graph uses it. Its text uses the theme's text styles and grows with the text zoom at every size (no hard-coded font sizes), and its box and line metrics grow with it"
 swift = "done"
 ios = "done"
 platform_reason = "The Android phone graph still draws its own card and scale; iOS and the desktop clients have the shared card"
 compose = "done"
 android = "todo"
-android_reason = "The phone graph still draws its own card and scale; it moves to the shared card in a later task"
+android_reason = "The phone graph still draws its own card and scale and its own six sizes' controls; its text now uses the theme's typography and follows the system text size, and the rest moves to the shared card in a later task"
 
 [feature.task-card-waiting-fade]
 description = "A task card whose task waits (for another task to land, or for a resource) is drawn in its usual background colour at reduced saturation; its spoken label and hover panel say what it waits on (TaskRow.waiting_on)"

@@ -10,15 +10,24 @@ import XCTest
 final class SectionCardGridTests: XCTestCase {
     func testColumnsForAPageWidthAndSize() {
         // n cards and n-1 gaps of 12 fit in n*w + (n-1)*12.
-        XCTAssertEqual(TaskCardGrid.columns(width: 64, size: .xs), 1)
-        XCTAssertEqual(TaskCardGrid.columns(width: 64 * 2 + 12 - 1, size: .xs), 1)
-        XCTAssertEqual(TaskCardGrid.columns(width: 64 * 2 + 12, size: .xs), 2)
-        XCTAssertEqual(TaskCardGrid.columns(width: 900, size: .m), 5)
-        XCTAssertEqual(TaskCardGrid.columns(width: 900, size: .xxl), 3)
+        XCTAssertEqual(TaskCardGrid.columns(width: 88, size: .xs), 1)
+        XCTAssertEqual(TaskCardGrid.columns(width: 88 * 2 + 12 - 1, size: .xs), 1)
+        XCTAssertEqual(TaskCardGrid.columns(width: 88 * 2 + 12, size: .xs), 2)
+        XCTAssertEqual(TaskCardGrid.columns(width: 900, size: .m), 4)
+        XCTAssertEqual(TaskCardGrid.columns(width: 900, size: .xxl), 2)
         XCTAssertEqual(TaskCardGrid.columns(width: 10, size: .xxl), 1)
         XCTAssertEqual(TaskCardGrid.columns(width: 0, size: .s), 1)
         XCTAssertEqual(TaskCardGrid.columns(width: .nan, size: .s), 1)
         XCTAssertEqual(TaskCardGrid.gap, 12)
+    }
+
+    /// Task #2835: wider cards (a larger text zoom) reflow into fewer columns.
+    func testColumnsShrinkWithTheTextZoom() {
+        for size in TaskCardSize.allCases {
+            XCTAssertLessThanOrEqual(TaskCardGrid.columns(width: 1400, size: size, zoom: 1.5), TaskCardGrid.columns(width: 1400, size: size, zoom: 1), size.name)
+        }
+        XCTAssertLessThan(TaskCardGrid.columns(width: 1400, size: .m, zoom: 1.5), TaskCardGrid.columns(width: 1400, size: .m, zoom: 1))
+        XCTAssertLessThan(TaskCardGrid.rows(height: 900, size: .m, zoom: 1.5), TaskCardGrid.rows(height: 900, size: .m, zoom: 1))
     }
 
     func testSizeIsKeptPerPageWithItsOwnDefault() {

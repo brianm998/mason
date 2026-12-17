@@ -104,6 +104,7 @@ text_body = 14
 text_small = 12
 text_title = 18
 text_count = 24
+text_display = 40
 progress_cell = 14
 # The mascot art ships at these sizes (clients/mascot.toml); views scale them with the text zoom.
 mascot_icon_small = 20

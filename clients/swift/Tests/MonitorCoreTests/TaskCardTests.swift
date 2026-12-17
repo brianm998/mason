@@ -27,7 +27,7 @@ final class TaskCardTests: XCTestCase {
 
     func testTheSixBoxes() {
         XCTAssertEqual(TaskCardSize.allCases.map { [$0.box.width, $0.box.height] },
-                       [[64, 28], [96, 44], [144, 64], [192, 92], [240, 124], [288, 176]])
+                       [[88, 40], [128, 56], [192, 92], [256, 128], [320, 180], [384, 254]])
         XCTAssertEqual(TaskCardSize.allCases.map(\.name), ["XS", "S", "M", "L", "XL", "XXL"])
         XCTAssertEqual(TaskCardSize(name: "XL"), .xl)
         XCTAssertNil(TaskCardSize(name: "huge"))
@@ -35,6 +35,25 @@ final class TaskCardTests: XCTestCase {
         let budgets = TaskCardSize.allCases.map(\.lineBudget)
         XCTAssertEqual(budgets, budgets.sorted())
         XCTAssertEqual(budgets.first, 0)
+    }
+
+    /// Task #2835: the box grows with the text zoom; what a size shows does not change.
+    func testTheBoxGrowsWithTheZoomAndTheLinesDoNot() {
+        for size in TaskCardSize.allCases {
+            XCTAssertEqual(size.box(zoom: 1), size.box)
+            XCTAssertEqual(size.box(zoom: 1.5).width, size.box.width * 1.5, accuracy: 0.001, size.name)
+            XCTAssertEqual(size.box(zoom: 1.5).height, size.box.height * 1.5, accuracy: 0.001, size.name)
+            var c = full()
+            c.countText = "3 of 9"
+            let one = TaskCardLayout.fit(content: c, size: size, width: size.box.width, zoom: 1)
+            for z in [1.5, 2.0] {
+                let f = TaskCardLayout.fit(content: c, size: size, width: size.box(zoom: z).width, zoom: z)
+                XCTAssertEqual(f.lines, one.lines, "\(size.name) zoom \(z)")
+                XCTAssertEqual(f.titleLines, one.titleLines)
+                XCTAssertEqual(f.height, one.height * CGFloat(z), accuracy: 0.001)
+                XCTAssertLessThanOrEqual(f.height, size.box(zoom: z).height + 0.001)
+            }
+        }
     }
 
     func testOldScalePreferencesMapToSizes() {
@@ -164,7 +183,7 @@ final class TaskCardTests: XCTestCase {
     func testAFluidWidthWrapsTheTitleByItsWidth() {
         var c = full()
         c.title = String(repeating: "x", count: 60)
-        let wide = TaskCardLayout.fit(content: c, size: .m, width: 400)
+        let wide = TaskCardLayout.fit(content: c, size: .m, width: 600)
         let narrow = TaskCardLayout.fit(content: c, size: .m, width: 100)
         XCTAssertEqual(wide.titleLines, 1)
         XCTAssertEqual(narrow.titleLines, 2)

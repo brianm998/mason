@@ -38,6 +38,21 @@ final class TaskCardRenderTests: XCTestCase {
         }
     }
 
+    /// Task #2835: at a larger text zoom the card's box grows by the zoom and its lines still fit it.
+    func testTheCardGrowsWithTheTextZoomAndKeepsItsTitleInside() throws {
+        for zoom in [1.0, 1.5, 2.0] {
+            let z = Theme(dark: false, scale: zoom)
+            let r = ImageRenderer(content: TaskCard(content: content(status: "running"), size: .m).environment(\.theme, z))
+            r.scale = 1
+            let rep = NSBitmapImageRep(cgImage: try XCTUnwrap(r.cgImage))
+            XCTAssertEqual(CGFloat(rep.pixelsWide), TaskCardSize.m.box(zoom: zoom).width.rounded(), "width at \(zoom)", accuracy: 1)
+            XCTAssertEqual(CGFloat(rep.pixelsHigh), TaskCardSize.m.box(zoom: zoom).height.rounded(), "height at \(zoom)", accuracy: 1)
+            let fit = TaskCardLayout.fit(content: content(status: "running"), size: .m, width: TaskCardSize.m.box(zoom: zoom).width, zoom: zoom)
+            XCTAssertGreaterThan(fit.titleLines, 0, "the title shows at \(zoom)")
+            XCTAssertLessThanOrEqual(fit.height, TaskCardSize.m.box(zoom: zoom).height + 0.001, "the lines fit the box at \(zoom)")
+        }
+    }
+
     func testTheCardIsFilledWithTheStatusColour() throws {
         func sample(_ status: String) throws -> [CGFloat] {
             let rep = try XCTUnwrap(render(TaskCard(content: content(status: status), size: .xxl)))

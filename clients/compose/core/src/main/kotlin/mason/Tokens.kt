@@ -92,6 +92,7 @@ object MasonTokens {
     const val sizeTextSmall = 12
     const val sizeTextTitle = 18
     const val sizeTextCount = 24
+    const val sizeTextDisplay = 40
     const val sizeProgressCell = 14
     const val sizeMascotIconSmall = 20
     const val sizeMascotIcon = 24
