@@ -6173,6 +6173,7 @@ impl Runner {
                 break Err(e);
             }
             let mut round_fix = None;
+            let mut base_excused = false;
             if !vr.green {
                 self.link
                     .failed
@@ -6463,7 +6464,13 @@ impl Runner {
                                             continue;
                                         }
                                         self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        break 'outer Err(why);
+                                        // The red is the base's own: the base fix is filed, and the batch goes on
+                                        // without those checks (the freeze, if raised, still holds promotion).
+                                        note = base_excused_note(batch_id, &vr, &why);
+                                        base_excused = true;
+                                        vr.green = true;
+                                        resolved = true;
+                                        break;
                                     }
                                     Settled::Inconclusive(why) => {
                                         self.say(&why);
@@ -6875,7 +6882,13 @@ impl Runner {
                                         continue;
                                     }
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    break 'outer Err(why);
+                                    // The red is the base's own: the base fix is filed, and the batch goes on
+                                    // without those checks (the freeze, if raised, still holds promotion).
+                                    note = base_excused_note(batch_id, &vr, &why);
+                                    base_excused = true;
+                                    vr.green = true;
+                                    resolved = true;
+                                    break;
                                 }
                                 Settled::Inconclusive(why) => {
                                     self.say(&why);
@@ -7246,7 +7259,13 @@ impl Runner {
                                             continue 'outer;
                                         }
                                         self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        break 'outer Err(why);
+                                        // The red is the base's own: the base fix is filed, and the batch goes on
+                                        // without those checks (the freeze, if raised, still holds promotion).
+                                        note = base_excused_note(batch_id, &vr, &why);
+                                        base_excused = true;
+                                        vr.green = true;
+                                        resolved = true;
+                                        break;
                                     }
                                     Ok(Some(false)) => {}
                                     Ok(None) => continue,
@@ -7595,7 +7614,13 @@ impl Runner {
                                         continue;
                                     }
                                     self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    break 'outer Err(why);
+                                    // The red is the base's own: the base fix is filed, and the batch goes on
+                                    // without those checks (the freeze, if raised, still holds promotion).
+                                    note = base_excused_note(batch_id, &vr, &why);
+                                    base_excused = true;
+                                    vr.green = true;
+                                    resolved = true;
+                                    break;
                                 }
                                 Settled::Inconclusive(why) => {
                                     self.say(&why);
@@ -7757,8 +7782,27 @@ impl Runner {
             }
             self.point("batch_verified");
             // A union that builds shows the base builds: an alert about it is over.
-            self.d.landing.clear(self.pid, "redbase");
-            let _ = self.d.store.clear_freeze(&self.project().id);
+            // A red excused as the base's own was just raised: its alert and freeze stay.
+            if !base_excused {
+                self.d.landing.clear(self.pid, "redbase");
+                let _ = self.d.store.clear_freeze(&self.project().id);
+            } else {
+                // The ladder's runs left the integration worktree on a sub-batch: put it back on
+                // the assembled union that is about to be promoted.
+                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let wt = batch.int_wt;
+                let _ = git::run(wt, &["merge", "--abort"]);
+                if git::run(
+                    wt,
+                    &["checkout", "--force", "-B", batch.int_branch, &asm.head],
+                )
+                .is_err()
+                    || git::run(wt, &["reset", "--hard", "--quiet", &asm.head]).is_err()
+                {
+                    break 'outer Err("could not put the integration worktree back on the verified union".to_string());
+                }
+                let _ = git::run(wt, &["clean", "-fd", "--quiet"]);
+            }
 
             // -- promote
             {
@@ -17712,6 +17756,14 @@ fn base_red_why(batch_id: u64, vr: &crate::suites::OverRun, evidence: &str) -> S
 }
 
 /// The failing checks of a red run as `suite/test`, plus any failed suite with no named test.
+/// The batch note when the failing checks are the base's own and the batch goes on (#3020).
+fn base_excused_note(batch_id: u64, vr: &crate::suites::OverRun, why: &str) -> String {
+    format!(
+        "batch #{batch_id}: {} excused as the base's own (the same failure on the base alone); the base fix is filed; {why}",
+        red_check_names(vr)
+    )
+}
+
 fn red_check_names(vr: &crate::suites::OverRun) -> String {
     let mut v: Vec<String> = vr
         .failing
