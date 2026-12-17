@@ -329,6 +329,8 @@ public final class MonitorModel {
     public var notificationDetailKey: String?
     /// The Land now the owner pressed and has not yet confirmed (the landing queue's one-line confirm).
     public var landNowAsk: LandNowTarget?
+    /// The Express dialog (#2820); nil when closed.
+    public var expressAsk: ExpressDialog?
     /// The Testing pause dialog (#2815); nil when closed. Its options come from `TESTING_PAUSE_OPTIONS`.
     public var testingPauseAsk: TestingPauseDialog?
     public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
@@ -860,6 +862,8 @@ public final class MonitorModel {
     }
     /// Bumped when a preference the views read through a method (not a property) changes.
     public internal(set) var prefsRevision = 0
+    /// Task #2990: the size each Auto card list shows now, kept by its grid so - and + start from it (not a preference).
+    @ObservationIgnored var taskCardAutoShown: [String: TaskCardSize] = [:]
     /// Bumped when the announcer's settings (kept in the announcer, not here) change.
     public private(set) var announcerRevision = 0
     public func announcerSettingsChanged() { announcerRevision &+= 1 }
@@ -1209,6 +1213,21 @@ public final class MonitorModel {
     /// Approve a held self-change: the exact diff the owner was shown.
     public func approveHold(_ task: UInt64, diffHash: String) {
         command { $0.approveHold = .with { $0.task = task; $0.diffHash = diffHash } }
+    }
+
+    /// "Send back" on a reviewer's objection: the task goes round again with the reviewer's
+    /// concerns as the feedback (#2941).
+    public func sendBack(_ task: UInt64, _ a: Mason_V1_Approval) {
+        let message = MonitorModel.sendBackMessage(a.review)
+        command { $0.retry = .with { $0.task = task; $0.message = message } }
+    }
+
+    /// The feedback a send-back carries: what the reviewer objects to and what it recommends.
+    nonisolated public static func sendBackMessage(_ r: Mason_V1_ReviewView) -> String {
+        var lines = ["The trust reviewer did not approve this change: \(r.summary)"]
+        lines.append(contentsOf: r.concerns.map { "- \($0)" })
+        if !r.recommendation.isEmpty { lines.append("It recommends: \(r.recommendation)") }
+        return lines.joined(separator: "\n")
     }
 
     /// What Approve sends for an approval: the held diff's hash when there is one, else a plain approve.

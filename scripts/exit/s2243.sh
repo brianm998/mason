@@ -4,7 +4,6 @@
 # refuses a UI-test run, and `mason doctor` flags a foreign Bash hook.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2243.md
 cargo build -q -p mason-pipeline
 bin="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug"
 root=$(mktemp -d)

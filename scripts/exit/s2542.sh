@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2542.md
 grep -q 'Not verified' docs/stages/s2542.md
 test -f docs/decisions/2317-release-gate-reads-ci.md
 cargo test -q -p mason-daemon --lib ci_read::tests

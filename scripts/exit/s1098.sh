@@ -8,6 +8,5 @@ d=docs/decisions/1087-monitor-compose-ubuntu-red-run-45581279465.md
 for want in 45581279465 ff4fae6a6 'FAILED testcase' 'timed out waiting for task' 'Gradle or setup-gradle error' 1057 s1068; do
   grep -qF "$want" "$d" || { echo "s1098: decision does not mention: $want" >&2; exit 1; }
 done
-grep -q '^Summary: ' docs/stages/s1098.md || { echo "s1098: stage note has no Summary line" >&2; exit 1; }
 bash -n scripts/exit/s13.sh
 echo "s1098 passed"

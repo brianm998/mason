@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2497 exit test (task 2378, decision 2272): the daemon derives the caller's principal. Against
 # a daemon served on loopback and the LAN router: a run token never approves, forces, lands,
 # skips, quarantines, answers or raises a budget whatever name it writes; an agent's filing is

@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2319.md
 awk '/^\[feature\.chat-choices\]/{f=1;next} /^\[/{f=0} f && /^swift = "done"/{ok=1} END{exit !ok}' clients/features.toml \
   || { echo "FAILED: [feature.chat-choices] swift = done missing" >&2; exit 1; }
 

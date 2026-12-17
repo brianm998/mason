@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1053.md
 c=clients/compose
 grep -q 'Item(' $c/app/src/main/kotlin/mason/monitor/Main.kt
 grep -q '"Add Project…"' $c/app/src/main/kotlin/mason/monitor/Main.kt

@@ -214,16 +214,10 @@ private fun HomeHosts(model: MonitorModel, home: HomeView, open: (Page) -> Unit)
     }
 }
 
-/** The session limit: how many LLM sessions are held and may be, with − and +. Only the owner changes it. */
+/** "Sessions in use, all providers: 8 of 32": read-only. Each provider's limit is stepped on its own card. */
 @Composable
-private fun SessionStepper(model: MonitorModel, home: HomeView) {
-    val limit = home.sessions_limit.toInt()
-    Heading("LLM sessions")
-    Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        OutlinedButton(onClick = { model.setSessionLimit(maxOf(0, limit - 1)) }, enabled = model.canAct && limit > 0) { Text("−") }
-        Text("${home.sessions_used} of $limit", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
-        OutlinedButton(onClick = { model.setSessionLimit(limit + 1) }, enabled = model.canAct) { Text("+") }
-    }
+private fun SessionTotalLine(home: HomeView) {
+    Text("Sessions in use, all providers: ${home.sessions_used} of ${home.sessions_limit}", Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("sessions"), style = MaterialTheme.typography.bodyMedium)
 }
 
 @Composable
@@ -337,13 +331,19 @@ private fun ReleasesPage(model: MonitorModel) {
 
 @Composable
 private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
-    model.home?.let { SessionStepper(model, it) }
+    model.home?.let { SessionTotalLine(it) }
     val u = model.usage
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
     for (p in u.providers) {
         Heading(mason.monitor.ProviderUsage.heading(p))
         Text("${p.sessions_used} of ${p.sessions_limit} sessions  ·  ${p.status}", Modifier.padding(horizontal = 16.dp))
+        Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            val limit = p.sessions_limit.toInt()
+            OutlinedButton(onClick = { model.stepProviderSessionLimit(p.name, -1) }, Modifier.testTag("providers:sessions:decrease:${p.name}"), enabled = model.canAct && limit > 0) { Text("−") }
+            Text("$limit", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium)
+            OutlinedButton(onClick = { model.stepProviderSessionLimit(p.name, 1) }, Modifier.testTag("providers:sessions:increase:${p.name}"), enabled = model.canAct) { Text("+") }
+        }
         // The tasks it serves now; each opens its task, those waiting at the gate muted (task 2181).
         mason.monitor.ProviderServing.heading(p)?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.labelMedium) }
         for (l in mason.monitor.ProviderServing.lines(p, model.daemonNow())) {

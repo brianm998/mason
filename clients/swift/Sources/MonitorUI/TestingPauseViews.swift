@@ -65,6 +65,14 @@ struct TestingPauseHost: ViewModifier {
                     dialog: Binding(get: { model.testingPauseAsk ?? TestingPauseDialog(project: "") }, set: { model.testingPauseAsk = $0 }),
                     confirm: { model.confirmTestingPause() }, cancel: { model.cancelTestingPause() })
             }
+            .sheet(isPresented: Binding(get: { model.expressAsk != nil }, set: { if !$0 { model.cancelExpress() } })) {
+                if let a = model.expressAsk {
+                    ExpressDialogView(
+                        dialog: Binding(get: { model.expressAsk ?? a }, set: { model.expressAsk = $0 }),
+                        pause: { model.expressChooseTestingPause() }, end: { model.expressChooseEndPause() },
+                        confirm: { model.confirmExpress() }, cancel: { model.cancelExpress() })
+                }
+            }
             .alert(TestingPauseText.endConfirm, isPresented: Binding(get: { model.endTestingPauseAsk != nil }, set: { if !$0 { model.cancelEndTestingPause() } })) {
                 Button("End the testing pause") { model.confirmEndTestingPause() }
                 Button("Cancel", role: .cancel) { model.cancelEndTestingPause() }

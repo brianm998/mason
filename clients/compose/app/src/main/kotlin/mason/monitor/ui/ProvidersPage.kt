@@ -85,7 +85,7 @@ fun ProvidersPage(model: MonitorModel) {
         if (cards.isEmpty()) Text("No providers yet. Press + to add one.", style = theme.body(color = theme.muted))
         model.providerNotice?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("providers:notice")) }
         model.usage?.note?.let { Text(it, style = theme.body(color = theme.muted)) }
-        SessionStepper(model)
+        SessionTotalLine(model)
     }
     model.addProvider?.let { AddProviderDialog(model, it) }
 }
@@ -477,7 +477,13 @@ private fun ProviderCardView(
             Text("${card.adapterModel} · ${card.priceCategory}", style = theme.small())
             Text(card.tierSpeed, style = theme.small(color = theme.muted))
             if (card.measured.isNotEmpty()) Text("measured: ${card.measured}", style = theme.small(color = theme.muted))
-            Text(card.sessions, style = theme.small(color = theme.muted))
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Text(card.sessions, style = theme.small(color = theme.muted))
+                val limit = model.usage?.providers?.firstOrNull { it.name == card.name }?.sessions_limit?.toInt() ?: 0
+                Pill("−", enabled = model.canAct && limit > 0, modifier = Modifier.testTag("providers:sessions:decrease:${card.name}")) { model.stepProviderSessionLimit(card.name, -1) }
+                Text("$limit", style = theme.body(), modifier = Modifier.testTag("providers:sessions:${card.name}"))
+                Pill("+", enabled = model.canAct, modifier = Modifier.testTag("providers:sessions:increase:${card.name}")) { model.stepProviderSessionLimit(card.name, 1) }
+            }
             if (status != null) ServingList(model, card.name, status)
             if (status != null) {
                 Pill(if (expanded) "Hide usage details" else "Usage details", modifier = Modifier.testTag("providers:details:${card.name}")) { expanded = !expanded }

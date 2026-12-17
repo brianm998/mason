@@ -893,11 +893,28 @@ fn made_at_of(cache: &crate::statcache::StatCache<Option<u64>>, file: &Path) -> 
         .and_then(|v| *v)
 }
 
+/// What the alert says of the failure: the error and when it happened, or, for a refresh a
+/// restart cut off (`out_since` with no live record), that.
+pub fn error_text(st: &crate::covmap::RunState, live_record: bool) -> String {
+    if st.out_since > 0 && !live_record {
+        return "the last refresh was cut off by a restart".to_string();
+    }
+    if st.last_fail == 0 {
+        return st.last_error.clone();
+    }
+    format!(
+        "{} at {}",
+        st.last_error,
+        mason_core::introspect::utc_minute(st.last_fail * 1000)
+    )
+}
+
 /// The alert, if map runs keep failing: (key, kind, text).
 pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
     let dir = d.cfg.data_dir.join("exitcov");
     let st = load_state(&dir);
-    if st.failures < ALERT_AFTER {
+    let waiting = st.waiting_text(now_secs());
+    if st.failures < ALERT_AFTER && waiting.is_none() {
         return vec![];
     }
     let made = made_at_of(&MADE_AT, &file_in(&dir));
@@ -908,6 +925,17 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         ),
         None => "there is no map on disk".to_string(),
     };
+    if let Some(w) = waiting {
+        return vec![(
+            "exitcov".to_string(),
+            "exitcov".to_string(),
+            format!(
+                "The exit-script coverage map is {w}; {age}, so every task runs {} exit scripts \
+                 the map has no answer for.",
+                if made.is_some() { "the" } else { "all" },
+            ),
+        )];
+    }
     vec![(
         "exitcov".to_string(),
         "exitcov".to_string(),
@@ -915,7 +943,7 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
             "The exit-script coverage map could not be made {} times in a row ({}); {age}, so \
              every task runs {} exit scripts the map has no answer for. The next try is in {} s.",
             st.failures,
-            st.last_error,
+            error_text(&st, !crate::remote::live_run_ids(&dir.join("remote"), "exitcov-").is_empty()),
             if made.is_some() { "the" } else { "all" },
             (st.last_fail + st.backoff_secs()).saturating_sub(now_secs())
         ),
@@ -925,6 +953,8 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
 /// Look every few seconds for a request, and once an hour (`debt_interval`) whether a map is due
 /// on each project's base branch.
 pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
+    // A wait saved by an earlier daemon is over: nothing is queued after a start.
+    crate::covmap::clear_wait(&d.cfg.data_dir.join("exitcov"));
     let every = d.cfg.debt_interval;
     if every.is_zero() {
         return;
@@ -1035,8 +1065,12 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
         if !due(old.as_ref(), now, changed || grown_old, asked, incomplete) {
             continue;
         }
-        if let Err(why) = load_state(&dir).may_start(if asked { u64::MAX / 2 } else { now_secs() })
-        {
+        let mut state = load_state(&dir);
+        if load_plan(&dir, &tip).is_some() {
+            // A pass a restart cut off: its shards are taken up again, not waited out.
+            state.out_since = 0;
+        }
+        if let Err(why) = state.may_start(if asked { u64::MAX / 2 } else { now_secs() }) {
             tracing::debug!("exit-script coverage map: not started: {why}");
             continue;
         }
@@ -1077,13 +1111,6 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             if github { "gha" } else { "test-suite" }.to_string(),
             WAVE as u32,
         );
-        if github
-            && d.broker
-                .limit("gha")
-                .is_some_and(|l| d.broker.used("gha") + WAVE as u32 > l)
-        {
-            return;
-        }
         let id = d.broker.lease_open_as(
             "exit-script coverage map",
             &uses,
@@ -1093,18 +1120,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 started_at: 1,
             }),
         );
-        let granted = loop {
-            if d.is_shutting_down() {
-                break false;
-            }
-            match d.broker.lease_poll(id) {
-                crate::sched::LeaseState::Granted { .. } => break true,
-                crate::sched::LeaseState::Gone => break false,
-                crate::sched::LeaseState::Waiting { .. } => {
-                    std::thread::sleep(Duration::from_secs(2))
-                }
-            }
-        };
+        // Full `gha` pool: the lease (WAVE units, not flexible) waits in the broker's queue and
+        // keeps its place; after a bounded wait it ranks ahead of task work.
+        let granted = crate::covmap::await_runners(d, id, &dir, "exit-script coverage map", WAVE as u32, &|| {
+            git::run(&p.path, &["rev-parse", &p.base_ref()])
+                .map(|t| t.trim() != tip)
+                .unwrap_or(false)
+        });
         if granted {
             let mut st = load_state(&dir);
             st.started(now_secs());
@@ -1120,7 +1142,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 node.as_deref(),
             );
             let mut st = load_state(&dir);
-            if st.out_since > 0 {
+            if st.out_since > 0 && !d.is_shutting_down() {
                 st.out_since = 0;
                 save_state(&dir, &st);
             }
@@ -1162,6 +1184,11 @@ fn make_away(
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
     }
+    if matches!(&result, Err(e) if e == STOPPED) {
+        // The shard runs outlive this daemon; the next start goes on from the saved plan.
+        return;
+    }
+    clear_plan(dir);
     match result {
         Ok((map, failed)) => {
             store(dir, &map);
@@ -1217,6 +1244,15 @@ fn plan_and_run(
     node: Option<&str>,
 ) -> Result<(ExitMap, Option<String>), String> {
     let run = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(repo, args, stdin);
+    // A pass a restart cut off goes on from its saved plan: the same shards over the same scripts
+    // against the map the pass began with (#3091).
+    let saved = load_plan(dir, tip);
+    let resumed = saved.is_some();
+    let old_saved = saved.as_ref().map(|p| p.old.clone());
+    let old: Option<&ExitMap> = match &old_saved {
+        Some(o) => o.as_ref(),
+        None => old,
+    };
     // What the old map no longer answers for, by the rules a selection uses, from the commit each
     // entry stands at to the tip; and what it has no entry for.
     let asm = assess(&run, old, tip, now_secs())?;
@@ -1225,32 +1261,61 @@ fn plan_and_run(
         write_status(dir, &map, asm.hashes.len());
         return Ok((map, None));
     }
-    let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
-    let mut known: BTreeMap<String, u64> = BTreeMap::new();
-    if let Some(m) = old {
-        known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
-        known.extend(m.skipped.iter().map(|(p, k)| (p.clone(), k.secs)));
-    }
-    let (n, lines) = plan(&asm.todo, &w, &known);
-    let count = |why: Why| asm.todo.values().filter(|w| **w == why).count();
-    tracing::info!(
-        "exit-script coverage map: measuring {} of {} scripts on {n} runners ({} unmapped, {} \
-         edited, {} affected, {} old, {} retried; {} held back as not measurable)",
-        asm.todo.len(),
-        asm.hashes.len(),
-        count(Why::Unmapped),
-        count(Why::Edited),
-        count(Why::Affected),
-        count(Why::Aged),
-        count(Why::Retry),
-        asm.held.len()
-    );
-    let text: String = lines.iter().map(|(i, p)| format!("{i} {p}\n")).collect();
-    std::fs::write(wt.join(TODO), text).map_err(|e| e.to_string())?;
-    let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Gone);
+    let (n, text) = match saved {
+        Some(p) => (p.n, p.todo),
+        None => {
+            let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
+            let mut known: BTreeMap<String, u64> = BTreeMap::new();
+            if let Some(m) = old {
+                known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
+                known.extend(m.skipped.iter().map(|(p, k)| (p.clone(), k.secs)));
+            }
+            let (n, lines) = plan(&asm.todo, &w, &known);
+            let count = |why: Why| asm.todo.values().filter(|w| **w == why).count();
+            tracing::info!(
+                "exit-script coverage map: measuring {} of {} scripts on {n} runners ({} unmapped, \
+                 {} edited, {} affected, {} old, {} retried; {} held back as not measurable)",
+                asm.todo.len(),
+                asm.hashes.len(),
+                count(Why::Unmapped),
+                count(Why::Edited),
+                count(Why::Affected),
+                count(Why::Aged),
+                count(Why::Retry),
+                asm.held.len()
+            );
+            let text: String = lines.iter().map(|(i, p)| format!("{i} {p}\n")).collect();
+            save_plan(dir, tip, n, &text, old);
+            (n, text)
+        }
+    };
+    std::fs::write(wt.join(TODO), &text).map_err(|e| e.to_string())?;
+    // A stop leaves the shard runs going: a later start attaches to them (#3091).
+    let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Detached);
     let mut maps: Vec<ExitMap> = vec![];
     let mut errors = vec![];
-    let shards: Vec<usize> = (1..=n).collect();
+    let finished = finished_shards(dir, tip, n);
+    for i in &finished {
+        if let Some(m) = load_shard(dir, *i) {
+            maps.push(m);
+        }
+    }
+    let live = if resumed {
+        crate::remote::live_run_ids(&dir.join("remote"), &shard_prefix(tip))
+    } else {
+        vec![]
+    };
+    let left = resume(tip, n, &finished, &live);
+    if resumed {
+        tracing::info!(
+            "exit-script coverage map: goes on after a restart: {} shards done, {} still running, \
+             {} to start",
+            left.collected.len(),
+            left.attach.len(),
+            left.fresh.len()
+        );
+    }
+    let shards: Vec<usize> = left.attach.iter().chain(&left.fresh).copied().collect();
     for wave in shards.chunks(WAVE) {
         let results: std::sync::Mutex<Vec<(usize, Result<ExitMap, String>)>> =
             std::sync::Mutex::new(vec![]);
@@ -1259,6 +1324,9 @@ fn plan_and_run(
                 let (results, stop) = (&results, &stop);
                 sc.spawn(move || {
                     let r = run_shard(d, project, base, wt, dir, tip, i, n, node, stop);
+                    if let Ok(m) = &r {
+                        save_shard(dir, i, m);
+                    }
                     results
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -1271,15 +1339,19 @@ fn plan_and_run(
         for (i, r) in done {
             match r {
                 Ok(m) => maps.push(m),
+                Err(_) if d.is_shutting_down() => {}
                 Err(e) => errors.push(format!("shard {i}/{n}: {e}")),
             }
         }
         if d.is_shutting_down() {
-            return Err("stopped".into());
+            return Err(STOPPED.into());
         }
         if !maps.is_empty() {
-            // Keep what the waves so far measured.
+            // Keep what the waves so far measured; a stored wave is progress.
             store(dir, &merge(tip, now_secs(), old, &asm, &maps));
+            let mut st = load_state(dir);
+            wave_stored(&mut st);
+            save_state(dir, &st);
         }
     }
     if maps.is_empty() {
@@ -1288,6 +1360,124 @@ fn plan_and_run(
     let map = merge(tip, now_secs(), old, &asm, &maps);
     write_status(dir, &map, asm.hashes.len());
     Ok((map, (!errors.is_empty()).then(|| errors.join("; "))))
+}
+
+/// The failure text of a pass a stop cut off: not a failure.
+const STOPPED: &str = "stopped by a daemon stop";
+
+/// A wave stored entries: a partial map is a success, so the failures in a row and the error they
+/// left are over.
+pub fn wave_stored(st: &mut crate::covmap::RunState) {
+    st.failures = 0;
+    st.last_error.clear();
+}
+
+fn shard_prefix(tip: &str) -> String {
+    format!("exitcov-{}-", &tip[..tip.len().min(12)])
+}
+
+/// What a pass that starts again over a saved plan does with each shard.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// Shards whose map is already kept: collected, not run again.
+    pub collected: Vec<usize>,
+    /// Shards whose run is still going (a record left by the stopped daemon): waited on.
+    pub attach: Vec<usize>,
+    /// Shards with neither: started now.
+    pub fresh: Vec<usize>,
+}
+
+/// Sort the shards `1..=n` of `tip` by what a restart left of them. `finished`: shards whose map
+/// was kept; `live`: ids of runs still recorded as going. Pure.
+pub fn resume(
+    tip: &str,
+    n: usize,
+    finished: &std::collections::BTreeSet<usize>,
+    live: &[String],
+) -> Resume {
+    let prefix = shard_prefix(tip);
+    let mut r = Resume::default();
+    for i in 1..=n {
+        if finished.contains(&i) {
+            r.collected.push(i);
+        } else if live.iter().any(|id| *id == format!("{prefix}{i}")) {
+            r.attach.push(i);
+        } else {
+            r.fresh.push(i);
+        }
+    }
+    r
+}
+
+// What a pass in progress keeps in `plan/`, so a restart does not lose it: the tip, the shard
+// count, the scripts of each shard, the map the pass began with and each finished shard's map.
+
+struct Saved {
+    n: usize,
+    todo: String,
+    old: Option<ExitMap>,
+}
+
+fn plan_dir(dir: &Path) -> PathBuf {
+    dir.join("plan")
+}
+
+fn save_plan(dir: &Path, tip: &str, n: usize, todo: &str, old: Option<&ExitMap>) {
+    let p = plan_dir(dir);
+    let _ = std::fs::remove_dir_all(&p);
+    let _ = std::fs::create_dir_all(&p);
+    let _ = std::fs::write(p.join("todo"), todo);
+    if let Some(m) = old {
+        let _ = std::fs::write(p.join("old.kv"), m.encode());
+    }
+    // Written last: a plan without it is not one.
+    let _ = std::fs::write(p.join("plan.kv"), format!("tip={tip}\nn={n}\n"));
+}
+
+fn load_plan(dir: &Path, tip: &str) -> Option<Saved> {
+    let p = plan_dir(dir);
+    let head = std::fs::read_to_string(p.join("plan.kv")).ok()?;
+    let mut t = "";
+    let mut n = 0usize;
+    for l in head.lines() {
+        match l.split_once('=') {
+            Some(("tip", v)) => t = v,
+            Some(("n", v)) => n = v.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    if t != tip || n == 0 {
+        return None;
+    }
+    let todo = std::fs::read_to_string(p.join("todo")).ok()?;
+    let old = std::fs::read_to_string(p.join("old.kv"))
+        .ok()
+        .and_then(|t| ExitMap::decode(&t));
+    Some(Saved { n, todo, old })
+}
+
+fn shard_file(dir: &Path, i: usize) -> PathBuf {
+    plan_dir(dir).join(format!("shard-{i}.kv"))
+}
+
+fn save_shard(dir: &Path, i: usize, m: &ExitMap) {
+    let _ = std::fs::write(shard_file(dir, i), m.encode());
+}
+
+fn load_shard(dir: &Path, i: usize) -> Option<ExitMap> {
+    std::fs::read_to_string(shard_file(dir, i))
+        .ok()
+        .and_then(|t| ExitMap::decode(&t))
+}
+
+fn finished_shards(dir: &Path, tip: &str, n: usize) -> std::collections::BTreeSet<usize> {
+    (1..=n)
+        .filter(|i| load_shard(dir, *i).is_some_and(|m| m.commit == tip))
+        .collect()
+}
+
+fn clear_plan(dir: &Path) {
+    let _ = std::fs::remove_dir_all(plan_dir(dir));
 }
 
 /// Write `status.txt` next to the map: what [`status_text`] says of it.
@@ -1480,6 +1670,86 @@ fn run_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A broker whose `gha` pool (`n` units) is all held.
+    fn full_pool(dir: &Path, n: u32) -> (std::sync::Arc<crate::sched::Broker>, u64) {
+        let b = crate::sched::tests::runner_broker(dir, n, 1, 0);
+        b.set_landing_units(0);
+        let held = b.lease_open("holder", &BTreeMap::from([("gha".to_string(), n)]));
+        assert!(matches!(
+            b.lease_poll(held),
+            crate::sched::LeaseState::Granted { .. }
+        ));
+        (b, held)
+    }
+
+    #[test]
+    fn a_due_map_queues_for_runners_when_the_pool_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, held) = full_pool(dir.path(), WAVE as u32);
+        let uses = BTreeMap::from([("gha".to_string(), WAVE as u32)]);
+        let id = b.lease_open_as(
+            "exit-script coverage map",
+            &uses,
+            Some(crate::sched::Standing {
+                steps_remaining: 100,
+                priority: 3,
+                started_at: 1,
+            }),
+        );
+        let mut promoted = false;
+        let r = crate::covmap::poll_runners(
+            &b,
+            id,
+            dir.path(),
+            "exit-script coverage map",
+            WAVE as u32,
+            5000,
+            &mut promoted,
+        );
+        assert_eq!(r, crate::covmap::RunnerWait::Waiting);
+        let st = load_state(dir.path());
+        assert_eq!((st.waiting_since, st.waiting_units), (5000, WAVE as u32));
+        // The whole wave is one request: it is granted only when all its units are free.
+        b.lease_close(held);
+        assert_eq!(
+            crate::covmap::poll_runners(
+                &b,
+                id,
+                dir.path(),
+                "exit-script coverage map",
+                WAVE as u32,
+                5001,
+                &mut promoted
+            ),
+            crate::covmap::RunnerWait::Granted
+        );
+        b.lease_close(id);
+    }
+
+    #[test]
+    fn the_alert_says_the_map_waits_for_runners() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = crate::covmap::RunState::default();
+        st.ended(1, Err("push failed".into()));
+        st.ended(2, Err("push failed".into()));
+        st.waiting_since = 1000;
+        st.waiting_units = WAVE as u32;
+        save_state(dir.path(), &st);
+        let back = load_state(dir.path());
+        assert_eq!((back.waiting_since, back.waiting_units), (1000, WAVE as u32));
+        let text = back.waiting_text(1000 + 3600).unwrap();
+        assert!(
+            text.contains(&format!("waiting for {WAVE} runner units since")),
+            "{text}"
+        );
+        assert!(!text.contains("push failed"), "{text}");
+        // A short wait is the normal queue, not an alert.
+        assert_eq!(back.waiting_text(1010), None);
+        // The covmap's own alert names the wait too, and not the stale error.
+        let a = back.alert("mason", Some(0), 1000 + 3600).unwrap();
+        assert!(a.contains("waiting for") && !a.contains("push failed"), "{a}");
+    }
 
     #[test]
     fn shard_push_uses_the_covmap_credentials() {
@@ -1832,5 +2102,49 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         assert_eq!(request_main(t.path()), 0);
         assert!(request_file(&t.path().join("exitcov")).exists());
+    }
+
+    #[test]
+    fn live_shard_records_of_the_tip_are_adopted_after_a_restart() {
+        let tip = "0123456789abcdef0123";
+        let finished: std::collections::BTreeSet<usize> = [1, 2].into();
+        let live = vec![
+            "exitcov-0123456789ab-3".to_string(),
+            "exitcov-0123456789ab-4".to_string(),
+            // another tip's run is not ours
+            "exitcov-ffffffffffff-5".to_string(),
+        ];
+        let r = resume(tip, 6, &finished, &live);
+        assert_eq!(r.collected, vec![1, 2]);
+        assert_eq!(r.attach, vec![3, 4]);
+        assert_eq!(r.fresh, vec![5, 6]);
+    }
+
+    #[test]
+    fn a_stored_wave_clears_the_failure_count() {
+        let mut st = crate::covmap::RunState {
+            failures: 3,
+            last_fail: 100,
+            last_error: "push failed".into(),
+            ..Default::default()
+        };
+        wave_stored(&mut st);
+        assert_eq!(st.failures, 0);
+        assert!(st.last_error.is_empty());
+    }
+
+    #[test]
+    fn the_alert_names_when_its_error_happened() {
+        let mut st = crate::covmap::RunState {
+            failures: 3,
+            last_fail: 1_797_077_820, // 2026-12-12 12:17 UTC
+            last_error: "could not push".into(),
+            ..Default::default()
+        };
+        let t = error_text(&st, false);
+        assert!(t.starts_with("could not push at 2026-12-12 12:17"), "{t}");
+        st.out_since = 1_765_900_000;
+        assert!(error_text(&st, false).contains("cut off by a restart"));
+        assert!(error_text(&st, true).contains("could not push"));
     }
 }

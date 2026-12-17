@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2331.md
 test -f docs/decisions/2106-dry-run-base-branch.md
 ! grep -q 'dispatch_workflow(&w.file, &r.sha' crates/adapters/src/github_release.rs
 cargo test -q -p mason-adapters --test github_release

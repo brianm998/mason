@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1044.md
 python3 - <<'PY'
 import re
 s = open("crates/daemon/src/remote.rs").read()

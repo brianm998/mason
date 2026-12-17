@@ -2342,7 +2342,17 @@ pub struct RunState {
     /// Unix seconds a run was started, 0 when none is out.
     pub out_since: u64,
     pub last_error: String,
+    /// Unix seconds the pass queued for runner units and is still waiting, 0 when it is not.
+    pub waiting_since: u64,
+    /// How many runner units it waits for.
+    pub waiting_units: u32,
 }
+
+/// A map that has waited this long for runner units ranks ahead of ordinary task work.
+pub const MAP_PROMOTE_AFTER_S: u64 = 600;
+
+/// A wait this long is shown in the alert (a short wait is the normal queue).
+pub const WAIT_ALERT_AFTER_S: u64 = 300;
 
 /// Failures in a row that raise an alert.
 pub const ALERT_AFTER: u32 = 2;
@@ -2350,11 +2360,14 @@ pub const ALERT_AFTER: u32 = 2;
 impl RunState {
     pub fn encode(&self) -> String {
         format!(
-            "failures={}\nlast_fail={}\nout_since={}\nlast_error={}\n",
+            "failures={}\nlast_fail={}\nout_since={}\nlast_error={}\nwaiting_since={}\n\
+             waiting_units={}\n",
             self.failures,
             self.last_fail,
             self.out_since,
-            self.last_error.replace('\n', " ")
+            self.last_error.replace('\n', " "),
+            self.waiting_since,
+            self.waiting_units
         )
     }
 
@@ -2366,6 +2379,8 @@ impl RunState {
                 Some(("last_fail", v)) => s.last_fail = v.parse().unwrap_or(0),
                 Some(("out_since", v)) => s.out_since = v.parse().unwrap_or(0),
                 Some(("last_error", v)) => s.last_error = v.into(),
+                Some(("waiting_since", v)) => s.waiting_since = v.parse().unwrap_or(0),
+                Some(("waiting_units", v)) => s.waiting_units = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -2396,11 +2411,15 @@ impl RunState {
 
     pub fn started(&mut self, now: u64) {
         self.out_since = now;
+        self.waiting_since = 0;
+        self.waiting_units = 0;
     }
 
     /// A run ended: `Ok` (a whole or partial map) clears the failures; `Err` counts one.
     pub fn ended(&mut self, now: u64, r: Result<(), String>) {
         self.out_since = 0;
+        self.waiting_since = 0;
+        self.waiting_units = 0;
         match r {
             Ok(()) => {
                 self.failures = 0;
@@ -2414,12 +2433,21 @@ impl RunState {
         }
     }
 
+    /// "waiting for N runner units since T", once the wait is long enough to matter.
+    pub fn waiting_text(&self, now: u64) -> Option<String> {
+        (self.waiting_since > 0 && now.saturating_sub(self.waiting_since) >= WAIT_ALERT_AFTER_S)
+            .then(|| {
+                format!(
+                    "waiting for {} runner units since {} UTC",
+                    self.waiting_units,
+                    mason_core::introspect::utc_minute(self.waiting_since * 1000)
+                )
+            })
+    }
+
     /// The alert text once [`ALERT_AFTER`] runs failed in a row; `made_at` is the age base of the
     /// map on disk.
     pub fn alert(&self, project: &str, made_at: Option<u64>, now: u64) -> Option<String> {
-        if self.failures < ALERT_AFTER {
-            return None;
-        }
         let age = match made_at {
             Some(t) => format!(
                 "the map on disk is {} old",
@@ -2427,6 +2455,16 @@ impl RunState {
             ),
             None => "there is no map on disk".to_string(),
         };
+        // A map that waits for runners says so, in place of an old failure's text.
+        if let Some(w) = self.waiting_text(now) {
+            return Some(format!(
+                "The coverage map of project {project} is {w}; {age}, so test selection runs \
+                 whole every test binary the map does not cover."
+            ));
+        }
+        if self.failures < ALERT_AFTER {
+            return None;
+        }
         Some(format!(
             "The coverage map of project {project} could not be made {} times in a row ({}); {age}, \
              so test selection runs whole every test binary the map does not cover. The next try \
@@ -2435,6 +2473,90 @@ impl RunState {
             self.last_error,
             (self.last_fail + self.backoff_secs()).saturating_sub(now)
         ))
+    }
+}
+
+/// Where a queued map lease stands after one look.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunnerWait {
+    Granted,
+    Gone,
+    Waiting,
+}
+
+/// One look at a map's lease for `units` runner units. While it waits, the first look records
+/// `waiting_since`/`waiting_units` in `dir`'s state and logs once; after
+/// [`MAP_PROMOTE_AFTER_S`] the lease is promoted to the holding rank, once (`promoted`). The
+/// caller loops on its own background thread, and calls [`clear_wait`] when it stops waiting.
+pub fn poll_runners(
+    broker: &crate::sched::Broker,
+    id: u64,
+    dir: &Path,
+    what: &str,
+    units: u32,
+    now: u64,
+    promoted: &mut bool,
+) -> RunnerWait {
+    match broker.lease_poll(id) {
+        crate::sched::LeaseState::Granted { .. } => RunnerWait::Granted,
+        crate::sched::LeaseState::Gone => {
+            clear_wait(dir);
+            RunnerWait::Gone
+        }
+        crate::sched::LeaseState::Waiting { .. } => {
+            let mut st = load_state(dir);
+            if st.waiting_since == 0 {
+                st.waiting_since = now;
+                st.waiting_units = units;
+                save_state(dir, &st);
+                tracing::info!(
+                    "{what}: queued for {units} runner units; waiting for the pool"
+                );
+            }
+            if !*promoted && now.saturating_sub(st.waiting_since) >= MAP_PROMOTE_AFTER_S {
+                *promoted = broker.lease_promote(id);
+                tracing::info!("{what}: waited {MAP_PROMOTE_AFTER_S} s for runners; ranked ahead of task work");
+            }
+            RunnerWait::Waiting
+        }
+    }
+}
+
+/// The pass stopped waiting (shutdown, a newer tip, a restart): forget the wait.
+pub fn clear_wait(dir: &Path) {
+    let mut st = load_state(dir);
+    if st.waiting_since > 0 || st.waiting_units > 0 {
+        st.waiting_since = 0;
+        st.waiting_units = 0;
+        save_state(dir, &st);
+    }
+}
+
+/// Wait for lease `id` until it is granted. `true` when granted. A shutdown, or `moved` (the
+/// base tip is no longer the one queued for), ends the wait: the lease is closed and the wait
+/// forgotten.
+pub fn await_runners(
+    d: &crate::daemon::Daemon,
+    id: u64,
+    dir: &Path,
+    what: &str,
+    units: u32,
+    moved: &dyn Fn() -> bool,
+) -> bool {
+    let mut promoted = false;
+    let mut polls = 0u32;
+    loop {
+        if d.is_shutting_down() || (polls % 30 == 29 && moved()) {
+            clear_wait(dir);
+            d.broker.lease_close(id);
+            return false;
+        }
+        polls += 1;
+        match poll_runners(&d.broker, id, dir, what, units, now_secs(), &mut promoted) {
+            RunnerWait::Granted => return true,
+            RunnerWait::Gone => return false,
+            RunnerWait::Waiting => std::thread::sleep(std::time::Duration::from_secs(2)),
+        }
     }
 }
 
@@ -2448,7 +2570,7 @@ pub fn load_state(dir: &Path) -> RunState {
         .unwrap_or_default()
 }
 
-fn save_state(dir: &Path, s: &RunState) {
+pub(crate) fn save_state(dir: &Path, s: &RunState) {
     let _ = std::fs::create_dir_all(dir);
     let tmp = dir.join("state.kv.tmp");
     let _ = std::fs::write(&tmp, s.encode()).and_then(|()| std::fs::rename(&tmp, state_file(dir)));
@@ -2649,6 +2771,8 @@ static SAID_NO_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// Look once an hour (`debt_interval`, the idle pass's interval; zero turns it off) whether a
 /// map is due on each project's base branch.
 pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
+    // A wait saved by an earlier daemon is over: nothing is queued after a start.
+    clear_wait(&d.cfg.data_dir.join("covmap"));
     let every = d.cfg.debt_interval;
     if every.is_zero() {
         return;
@@ -2807,14 +2931,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             continue;
         }
         let c = d.broker.compilation();
-        if remote {
-            if d.broker
-                .limit("gha")
-                .is_some_and(|l| d.broker.used("gha") >= l)
-            {
-                return;
-            }
-        } else if !forced && (!c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit)) {
+        if !remote && !forced && (!c.pending.is_empty() || (c.limit > 0 && c.used >= c.limit)) {
             // A requested map (the owner's, or a landing's) is not idle-only.
             return;
         }
@@ -2829,18 +2946,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                 started_at: 1,
             }),
         );
-        let granted = loop {
-            if d.is_shutting_down() {
-                break false;
-            }
-            match d.broker.lease_poll(id) {
-                crate::sched::LeaseState::Granted { .. } => break true,
-                crate::sched::LeaseState::Gone => break false,
-                crate::sched::LeaseState::Waiting { .. } => {
-                    std::thread::sleep(std::time::Duration::from_secs(2))
-                }
-            }
-        };
+        // Full `gha` pool: the lease waits in the broker's queue, and is promoted after a
+        // bounded wait (this runs on the job's own thread).
+        let granted = await_runners(d, id, &dir, "coverage map", 1, &|| {
+            tip_of(&p.path, &p.base_ref()) != tip
+        });
         if granted {
             let mut st = load_state(&dir);
             st.started(now_secs());
@@ -3196,6 +3306,63 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+
+    /// A broker whose `gha` pool (`n` units) is all held.
+    fn full_pool(dir: &Path, n: u32) -> (std::sync::Arc<crate::sched::Broker>, u64) {
+        let b = crate::sched::tests::runner_broker(dir, n, 1, 0);
+        b.set_landing_units(0);
+        let held = b.lease_open("holder", &BTreeMap::from([("gha".to_string(), n)]));
+        assert!(matches!(
+            b.lease_poll(held),
+            crate::sched::LeaseState::Granted { .. }
+        ));
+        (b, held)
+    }
+
+    #[test]
+    fn a_due_map_queues_for_runners_when_the_pool_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b, held) = full_pool(dir.path(), 2);
+        let uses = BTreeMap::from([("gha".to_string(), 1u32)]);
+        let id = b.lease_open_as(
+            "coverage map",
+            &uses,
+            Some(crate::sched::Standing {
+                steps_remaining: 100,
+                priority: 3,
+                started_at: 1,
+            }),
+        );
+        let mut promoted = false;
+        let now = 1_000_000;
+        let r = poll_runners(&b, id, dir.path(), "coverage map", 1, now, &mut promoted);
+        assert_eq!(r, RunnerWait::Waiting);
+        let st = load_state(dir.path());
+        assert_eq!((st.waiting_since, st.waiting_units), (now, 1));
+        assert!(!promoted, "not promoted before the bounded wait");
+        // Past the bounded wait it is promoted, once.
+        let r = poll_runners(
+            &b,
+            id,
+            dir.path(),
+            "coverage map",
+            1,
+            now + MAP_PROMOTE_AFTER_S,
+            &mut promoted,
+        );
+        assert_eq!(r, RunnerWait::Waiting);
+        assert!(promoted);
+        // The pool frees up: the queued lease is granted and the start clears the wait.
+        b.lease_close(held);
+        assert_eq!(
+            poll_runners(&b, id, dir.path(), "coverage map", 1, now, &mut promoted),
+            RunnerWait::Granted
+        );
+        let mut st = load_state(dir.path());
+        st.started(now);
+        assert_eq!((st.waiting_since, st.waiting_units), (0, 0));
+        b.lease_close(id);
+    }
     #[test]
     fn a_yielded_map_run_is_not_a_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -3204,6 +3371,7 @@ mod tests {
             last_fail: 77,
             out_since: 5,
             last_error: "old".into(),
+            ..RunState::default()
         };
         save_state(dir.path(), &before);
         let e = "run https://x ended (cancelled) without a result artifact (cancelled during the `run` step, by yield to #7; the runner is not at fault)";

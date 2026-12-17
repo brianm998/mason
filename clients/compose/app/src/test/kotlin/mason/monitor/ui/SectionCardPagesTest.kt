@@ -27,7 +27,8 @@ class SectionCardPagesTest {
         TaskRow(id = id, key = "#$id", project = "mason", title = "Task number $id with a title", state = state, allowed_actions = actions)
 
     private fun model(state: String, actions: List<String> = emptyList(), n: Int = 6): MonitorModel {
-        val m = MonitorModel(MemoryPreferences())
+        // Auto is the default (task #2990); these cases are about fixed sizes, so the page starts at M.
+        val m = MonitorModel(MemoryPreferences().also { it.setString("taskCard.size.${TaskCardGrid.sectionView(state)}", "M") })
         m.connected = true
         m.isOwner = true
         m.sidebar = SidebarView(sections = listOf(SidebarSection(state = state, rows = (1..n).map { row(it.toLong(), state, actions) })))

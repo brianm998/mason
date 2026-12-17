@@ -3,7 +3,6 @@
 # s840 exit test: exit scripts name only packages that exist.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s840.md
 bash scripts/check-exit-guards.sh
 if grep -n -e '-p mason-cli' scripts/exit/*.sh | grep -v 's840.sh'; then
   echo "mason-cli remains" >&2

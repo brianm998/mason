@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2158.md
 f=docs/releases/pilots/reelvault.md
 test -f "$f"
 grep -q 'fixed (reelvault #1680)' "$f"

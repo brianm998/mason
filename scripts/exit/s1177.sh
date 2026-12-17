@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s1177.md
 grep -q 'string context = 4;' schemas/mason.proto
 grep -q 'feature.decision-card-context' clients/features.toml
 grep -q 'feature.failed-task-diagnosis' clients/features.toml

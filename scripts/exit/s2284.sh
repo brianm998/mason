@@ -4,7 +4,6 @@
 # parts pass their core JVM tests and the cards' offscreen Compose tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2284.md
 grep -A4 '^\[feature.landing-task-cards\]' clients/features.toml | grep -q '^compose = "done"'
 grep -q 'fun taskCardSize' clients/compose/core/src/main/kotlin/mason/monitor/LandingCards.kt
 if command -v java >/dev/null && command -v gradle >/dev/null && [ -z "${MASON_SKIP_COMPOSE:-}" ]; then

@@ -828,6 +828,44 @@ struct StandingRow: View {
     }
 }
 
+/// The reviewer's words on a protected change: what it does, what it objects to, what it
+/// recommends (#2941).
+struct ReviewCardText: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+    let task: UInt64
+    let review: Mason_V1_ReviewView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            LinkedText(model: model, text: review.summary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("approval:\(task):summary")
+            ForEach(Array(review.concerns.enumerated()), id: \.offset) { _, c in
+                LinkedText(model: model, text: "• \(c)")
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !review.recommendation.isEmpty {
+                LinkedText(model: model, text: "Recommends: \(review.recommendation)", font: theme.body(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// The quiet line for a protected change the reviewer approved: shown, never asked about.
+struct ReviewLine: View {
+    @Environment(\.theme) var theme
+    let task: UInt64
+    let review: Mason_V1_ReviewView
+
+    var body: some View {
+        Text(review.quietLine).font(theme.body()).foregroundStyle(theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("review:\(task)")
+    }
+}
+
 /// What a task waiting for the owner's approval waits on, in full, with Approve and Reject.
 struct ApprovalView: View {
     @Environment(\.theme) var theme
@@ -841,29 +879,42 @@ struct ApprovalView: View {
     @State private var rejecting = false
     @State private var priority = MonitorModel.defaultApprovalPriority
 
+    /// The raw path list, hash, branch and diff command: what a person who reads the diff needs.
+    @ViewBuilder private var approvalDetails: some View {
+        ForEach(Array(approval.lines.enumerated()), id: \.offset) { _, l in
+            LinkedText(model: model, text: "• \(l)")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !approval.diffHash.isEmpty {
+            Text("Diff \(approval.diffHash)").font(theme.mono()).foregroundStyle(theme.muted)
+                .textSelection(.enabled)
+        }
+        if !approval.branch.isEmpty {
+            Text("Branch \(approval.branch)").font(theme.mono()).foregroundStyle(theme.muted)
+                .textSelection(.enabled)
+        }
+        if !approval.diffCommand.isEmpty {
+            HStack {
+                Text(approval.diffCommand).font(theme.mono()).foregroundStyle(theme.muted)
+                    .textSelection(.enabled)
+                Button("Copy") { copyToPasteboard(approval.diffCommand) }
+                    .accessibilityIdentifier("approval:\(task):copy-diff")
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
             LinkedText(model: model, text: approval.waitingFor, font: theme.title())
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(Array(approval.lines.enumerated()), id: \.offset) { _, l in
-                LinkedText(model: model, text: "• \(l)")
-                    .fixedSize(horizontal: false, vertical: true)
+            if approval.hasReview {
+                ReviewCardText(model: model, task: task, review: approval.review)
             }
-            if !approval.diffHash.isEmpty {
-                Text("Diff \(approval.diffHash)").font(theme.mono()).foregroundStyle(theme.muted)
-                    .textSelection(.enabled)
-            }
-            if !approval.branch.isEmpty {
-                Text("Branch \(approval.branch)").font(theme.mono()).foregroundStyle(theme.muted)
-                    .textSelection(.enabled)
-            }
-            if !approval.diffCommand.isEmpty {
-                HStack {
-                    Text(approval.diffCommand).font(theme.mono()).foregroundStyle(theme.muted)
-                        .textSelection(.enabled)
-                    Button("Copy") { copyToPasteboard(approval.diffCommand) }
-                        .accessibilityIdentifier("approval:\(task):copy-diff")
-                }
+            if approval.hasReview {
+                DisclosureGroup("Details") { approvalDetails }
+                    .accessibilityIdentifier("approval:\(task):details")
+            } else {
+                approvalDetails
             }
             if model.canAct {
                 HStack(spacing: theme.spacing) {
@@ -881,6 +932,12 @@ struct ApprovalView: View {
                             .buttonStyle(.plain)
                             .disabled(model.isBusy(task: task))
                             .accessibilityIdentifier("approval:\(task):defer")
+                    }
+                    if approval.hasReview {
+                        Button { model.sendBack(task, approval) } label: { PendingLabel(text: "Send back", pending: model.pendingCommand(task: task, action: "retry")) }
+                            .buttonStyle(.plain)
+                            .disabled(model.isBusy(task: task))
+                            .accessibilityIdentifier("approval:\(task):send-back")
                     }
                     Button { rejecting.toggle() } label: { PendingLabel(text: "Reject", pending: model.pendingCommand(task: task, action: "reject")) }
                         .buttonStyle(.plain)
@@ -1351,7 +1408,7 @@ struct ReviewTab: View {
             Text("Review the pipeline").font(theme.title())
             Text("Starts a chat in which the agent reviews MASON and proposes tickets. Nothing is sent until you press Start.")
                 .font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
-            if let open = p.openSession {
+            if p.openSession != nil {
                 HStack {
                     Text("A review chat is already open.")
                     Button("Open it") { model.openReviewChat(); isPresented = false }

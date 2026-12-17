@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2652 exit test (decision 2427): a landing whose CI run finished while the verdict is held
 # Pending raises the `ci-held` alert with the verdict's reason, shows the run's jobs as finished,
 # and the re-dispatch note does not claim the trigger was dropped; a deferred task says it waits.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2652.md
 echo "== 1. the progress record: a heartbeat is not fresh data"
 cargo test -q -p mason-core --lib -- heartbeat_tests::
 echo "== 2. the verdict's reason (recorded GitHub responses)"

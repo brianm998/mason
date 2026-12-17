@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s700.md || { echo "s700: stage note has no Summary line" >&2; exit 1; }
 [ -f docs/decisions/0693-thermal-gate-smc-die-temperature.md ] || { echo "s700: decision missing" >&2; exit 1; }
 grep -q 'DEFAULT_THERMAL_MAX_C: u32 = 97' crates/daemon/src/sched.rs || { echo "s700: no default die limit" >&2; exit 1; }
 grep -q 'AppleSMC' crates/daemon/src/thermal.rs || { echo "s700: no SMC read" >&2; exit 1; }

@@ -9,7 +9,10 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cargo build --workspace
 [ -f LICENSE ] && [ -f LICENSE-ADDITIONAL-PERMISSION ] && [ -f docs/DESIGN.md ]
 [ -f rust-toolchain.toml ] && [ -f Cargo.lock ]
-! grep -rq 'pull_request_target' .github/workflows || { echo "pull_request_target is forbidden" >&2; exit 1; }
+# pull_request_target is allowed only in dependabot-issues.yml, which checks out nothing and runs only
+# develop's copy of itself (360b495fd2); it must stay that way.
+! grep -rlq --exclude=dependabot-issues.yml 'pull_request_target' .github/workflows || { echo "pull_request_target is forbidden" >&2; exit 1; }
+! grep -q 'actions/checkout' .github/workflows/dependabot-issues.yml || { echo "dependabot-issues.yml must not check out code" >&2; exit 1; }
 ! grep -rq 'self-hosted' .github/workflows || { echo "self-hosted runners are forbidden" >&2; exit 1; }
 
 # SPDX: good sample passes, bad sample fails.

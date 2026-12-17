@@ -310,6 +310,9 @@ message Retry {
   uint64 seen = 3;
   // Restart a step that is running (without `seen`). Additive.
   bool restart = 4;
+  // A note for the next round's prompt, shown once: "Send back" on a reviewer's objection
+  // carries the reviewer's concerns here (#2941). Additive.
+  string message = 5;
 }
 
 message Reject {
@@ -1379,6 +1382,23 @@ message Approval {
   string branch = 5;
   // A command that shows the diff.
   string diff_command = 6;
+  // The trust reviewer's verdict on the held change, when it was reviewed (#2941). With it
+  // `kind` is "review-objection", "review-unsure" or "review-failed", and `lines`,
+  // `diff_hash` and `diff_command` are the details. Additive.
+  ReviewView review = 7;
+}
+
+// What the trust reviewer said about a protected change (#2941).
+message ReviewView {
+  // "approve", "object", "unsure" or "failed" (no answer could be had).
+  string verdict = 1;
+  string model = 2;
+  // What the change does, in plain words.
+  string summary = 3;
+  repeated string concerns = 4;
+  string recommendation = 5;
+  // When it was said (epoch ms).
+  uint64 at = 6;
 }
 
 message AttentionItem {
@@ -1890,6 +1910,9 @@ message TaskDetailView {
   // The daemon would accept a priority change now: false once the task landed (it keeps the
   // priority it had) and for a canceled task (#2585). Additive; an older daemon sends false.
   bool can_set_priority = 34;
+  // The trust reviewer's latest verdict on this task's protected change (#2941). Unset when it
+  // was not reviewed. An approved one shows as a quiet line, never as a need. Additive.
+  ReviewView review = 35;
 }
 
 // One item of an owner-action task's checklist (#2249). Names only: an item never carries a
@@ -2111,6 +2134,12 @@ message BatchLine {
   string rank_text = 38;
   repeated KeptApart kept_apart = 39;
   optional Blocker waits_on = 40;
+  // #2826: how the batch was chosen ("32 tasks with no conflict between them; 5 waiting: #2611
+  // conflicts with #2751 in landing.rs; ..."), from the same conflict graph as the waiting tasks'
+  // `conflicts`, and how many waiting tasks it holds out. Empty / 0 once the batch has ended or
+  // from an older daemon. (41-42: after #2958's 35-40.)
+  string plan_note = 41;
+  uint32 held_out = 42;
 }
 
 // #2958: a queued task kept out of a batch (or group), and by what.
@@ -2626,6 +2655,21 @@ message TaskLanding {
   // (forming, merging, lint, ...) for a member. Empty from an older daemon.
   string step_id = 17;
   string step_name = 18;
+  // #2826: what a queued task conflicts with (predicted by a trial merge, semantic, or resolved
+  // already), why it is difficult to merge, and the merge commit it was resolved ahead in.
+  repeated ConflictInfo conflicts = 19;
+  string difficult = 20;
+  string resolved_ahead = 21;
+}
+
+// One conflict of a waiting task (#2826).
+message ConflictInfo {
+  // "#2751" for another task, "base" for the base branch.
+  string with = 1;
+  repeated string files = 2;
+  // "predicted" | "semantic" | "resolved"
+  string kind = 3;
+  string evidence = 4;
 }
 
 message ProviderStatus {

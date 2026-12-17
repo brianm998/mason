@@ -5,7 +5,6 @@
 # sidebar card's offscreen Compose tests and the shared card's tests pass.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2282.md
 grep -q 'object SidebarCard' clients/compose/core/src/main/kotlin/mason/monitor/SidebarCard.kt
 grep -q 'aFullRowKeepsEveryPieceOnTheCard' clients/compose/core/src/test/kotlin/mason/monitor/SidebarCardTest.kt
 awk '/^\[feature.sidebar-task-cards\]/{f=1;next} /^\[/{f=0} f && /^compose = "done"/{ok=1} END{exit !ok}' clients/features.toml

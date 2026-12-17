@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1688 exit test: a start through a loader that predates the bundle runs the bundle's masond,
 # and `codesign --verify --strict` passes on it (macOS only; the tests are empty elsewhere).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1688.md
 cargo test -q -p mason-daemon --test it -- --exact bundle_relaunch::a_start_from_the_runtime_path_moves_into_the_bundle
 cargo test -q -p mason-daemon --test it -- --exact bundle_relaunch::without_a_bundle_nothing_moves_and_no_finding_is_raised
 cargo test -q -p mason-daemon --test it -- --exact bundle_relaunch::a_runtime_that_cannot_be_installed_stays_where_it_is

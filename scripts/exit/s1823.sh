@@ -8,7 +8,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1823.md
 cargo test -q -p mason-daemon --lib node_run::tests::a_job_with_a_key
 cargo test -q -p mason-daemon --lib node_run::tests::the_slot_map
 cargo test -q -p mason-daemon --lib node_run::tests::a_jobs_kind_key

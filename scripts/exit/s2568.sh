@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2568 exit test: in a project without [self], .mason/** and .github/workflows/** wait for the owner.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
