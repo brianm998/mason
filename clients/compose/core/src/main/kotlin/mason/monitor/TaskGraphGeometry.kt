@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.GraphBand
+import mason.v1.GraphGroup
 import mason.v1.GraphNode
 import mason.v1.TaskGraphView
 import kotlin.math.max
@@ -86,6 +87,11 @@ data class TaskGraphGeometry(
     val textZoom: Double = 1.0,
     /** The shared task card's size (#2217); when given, the card's box comes from it and [scale] is ignored for the card. */
     val size: TaskCardSize? = null,
+    /**
+     * The board layout's gutter for group labels (#2757): the column at the left (horizontal) or the row above the
+     * strips (vertical); 0 in the timeline layout, whose band labels sit in the gap above each band.
+     */
+    val groupGutter: Double = 0.0,
 ) {
     companion object {
         const val CARD_WIDTH = 96.0
@@ -110,6 +116,9 @@ data class TaskGraphGeometry(
         const val ARROW_HALF_WIDTH = 4.0
         const val BAND_LABEL_HEIGHT = 14.0
         const val BAND_LABEL_WIDTH = 120.0
+        /** The board layout's group gutter: a column (horizontal) or a row (vertical), the Swift monitor's sizes. */
+        const val GROUP_GUTTER_WIDTH = 132.0
+        const val GROUP_HEADER_HEIGHT = 44.0
 
         /** The card's inner layout (#2173), equal to the Swift TaskGraphGeometry: text column above the bar block. */
         const val CARD_TOP_PAD = 4.0
@@ -160,7 +169,11 @@ data class TaskGraphGeometry(
             var lanes = 0
             for (n in view.nodes) { slots = max(slots, n.slot + 1); lanes = max(lanes, n.lane + 1) }
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
-            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom, size)
+            for (b in view.bands) lanes = max(lanes, b.last_lane + 1)
+            for (g in view.groups) lanes = max(lanes, g.last_lane + 1)
+            val board = view.groups.isNotEmpty() && view.bands.isEmpty()
+            val gutter = if (!board) 0.0 else if (vertical) GROUP_HEADER_HEIGHT else GROUP_GUTTER_WIDTH
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom, size, gutter)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -206,7 +219,8 @@ data class TaskGraphGeometry(
     private val laneOrigin get() =
         if (vertical) MARGIN + headingColumnWidth + ARC_RISE else MARGIN + headingBlockHeight + ARC_RISE
     /** Where the slots start along the slot axis: the margin, or under the band labels when vertical. */
-    private val slotOrigin get() = if (vertical) MARGIN + BAND_LABEL_HEIGHT else MARGIN
+    private val slotOrigin get() =
+        if (vertical) MARGIN + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else MARGIN + groupGutter
 
     /** The position along the slot axis of a slot's card (x when horizontal, y when vertical). */
     fun slotOffset(slot: Int) = slotOrigin + slot * slotPitch
@@ -231,13 +245,26 @@ data class TaskGraphGeometry(
         return GRect(MARGIN, y, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
     }
 
+    /** The label cell of a board group: its lanes' extent, in the gutter at the left (the row above its columns when vertical). */
+    fun groupLabelRect(grp: GraphGroup): GRect {
+        val a = cardRect(0, grp.first_lane)
+        val b = cardRect(0, grp.last_lane)
+        return if (vertical) GRect(a.minX, MARGIN, b.maxX - a.minX, groupGutter - SLOT_GAP / 2)
+        else GRect(MARGIN, a.minY, groupGutter - SLOT_GAP / 2, b.maxY - a.minY)
+    }
+
+    /** The rule above (or, vertical, left of) a board group, drawn for every group but the first. */
+    fun groupRule(grp: GraphGroup): GRect = ruleBeforeLane(grp.first_lane)
+
     /** The y of the separator above a band (drawn for every band but the first); horizontal only. */
     fun bandSeparatorY(b: GraphBand): Double = cardRect(0, b.first_lane).minY - LANE_GAP + 2
 
     /** The one-pixel rule above (or, vertical, left of) a band, drawn for every band but the first. */
-    fun bandRule(b: GraphBand): GRect =
-        if (vertical) GRect(cardRect(0, b.first_lane).minX - LANE_GAP + 2, MARGIN, 1.0, canvasHeight - 2 * MARGIN)
-        else GRect(MARGIN, bandSeparatorY(b), canvasWidth - 2 * MARGIN, 1.0)
+    fun bandRule(b: GraphBand): GRect = ruleBeforeLane(b.first_lane)
+
+    private fun ruleBeforeLane(first: Int): GRect =
+        if (vertical) GRect(cardRect(0, first).minX - LANE_GAP + 2, MARGIN, 1.0, canvasHeight - 2 * MARGIN)
+        else GRect(MARGIN, cardRect(0, first).minY - LANE_GAP + 2, canvasWidth - 2 * MARGIN, 1.0)
 
     private val slotExtent: Double
         get() {
@@ -250,7 +277,7 @@ data class TaskGraphGeometry(
     private val laneExtent get() = if (laneCount == 0) 0.0 else laneCount * lanePitch - LANE_GAP
 
     val canvasWidth: Double
-        get() = if (vertical) laneOrigin + laneExtent + MARGIN else MARGIN * 2 + slotExtent
+        get() = if (vertical) laneOrigin + laneExtent + MARGIN else MARGIN * 2 + groupGutter + slotExtent
     val canvasHeight: Double
         get() = if (vertical) slotOrigin + slotExtent + MARGIN else laneOrigin + laneExtent + MARGIN
 
@@ -262,7 +289,7 @@ data class TaskGraphGeometry(
      * margin. Zero in the horizontal layout, whose labels sit in the gap above each band's first lane
      * and are pinned one by one, each with its own background.
      */
-    val bandStripExtent: Double get() = if (vertical) MARGIN + BAND_LABEL_HEIGHT else 0.0
+    val bandStripExtent: Double get() = if (vertical) MARGIN + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else 0.0
 
     /**
      * Where the pinned state labels' first cell sits in canvas coordinates when the graph is scrolled by
@@ -348,4 +375,14 @@ fun TaskGraphView.openingSlot(): Int? {
         nodes.filter { it.slot > q.last_slot }.minByOrNull { it.slot }?.let { return it.slot }
     }
     return nodes.minOfOrNull { it.slot }
+}
+
+/** The layout picker's values; [wire] is what `Subscribe.graph_layout` carries (empty is auto). */
+enum class GraphLayoutChoice(val wire: String, val title: String) {
+    Auto("auto", "Auto"), Timeline("timeline", "Timeline"), Board("board", "Board");
+
+    companion object {
+        /** The kept value; auto when none was kept or it is unknown. */
+        fun of(wire: String?): GraphLayoutChoice = values().firstOrNull { it.wire == wire } ?: Auto
+    }
 }

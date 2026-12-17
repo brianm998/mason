@@ -1370,9 +1370,9 @@ android = "done"
 description = "Task graph board layout for large graphs: dependency clusters and per-project pools as labelled strips, and an Auto / Timeline / Board layout picker (Subscribe.graph_layout, TaskGraphView.groups)"
 swift = "done"
 ios = "done"
-compose = "todo"
+compose = "done"
 android = "todo"
-platform_reason = "The Compose desktop task (#2757) follows the Swift monitor's look"
+platform_reason = "The Android task (#2758) follows the Compose desktop one"
 android_reason = "The Android task (#2758) follows the Compose desktop one"
 
 [feature.task-graph-card-fit]

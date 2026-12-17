@@ -178,7 +178,7 @@ class MonitorConnection(
         // The sidebar's Releases block needs the releases (of the selected project, or of all) on every page: its row
         // is the way onto the Releases page, so asking only from that page left it unreachable.
         if (ViewKind.RELEASES !in views) views += ViewKind.RELEASES
-        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L))
+        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L, graph_layout = if (model.page == Page.Graph) model.graphLayout.wire else ""))
     }
     }
 

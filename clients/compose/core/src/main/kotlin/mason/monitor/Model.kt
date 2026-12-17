@@ -383,6 +383,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         private set
     var graphVertical by mutableStateOf(prefs.bool(KEY_GRAPH_VERTICAL) ?: false)
         private set
+    /** The task graph's layout choice (#2757), kept in the preferences: `auto`, `timeline` or `board`. */
+    var graphLayout by mutableStateOf(GraphLayoutChoice.of(prefs.string(KEY_GRAPH_LAYOUT)))
+        private set
     /** The Timeline page's span (24 h unless the kept value is one of the offered) and hidden states (#2622). */
     var timelineSpanMs by mutableStateOf(
         (prefs.double(KEY_TIMELINE_SPAN)?.toLong() ?: 0L).takeIf { v -> TimelineRules.spans.any { it.ms == v } } ?: TimelineRules.DEFAULT_SPAN_MS)
@@ -685,6 +688,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     /** The task graph's card size (S when none was kept; an old `graphScale` maps to the nearest size). */
     val graphSize: TaskCardSize get() = taskCardSize("graph", KEY_GRAPH_SCALE)
+    /** Keeps the choice and sends the subscription again, so the daemon lays the graph out anew. */
+    fun setGraphLayout(choice: GraphLayoutChoice) {
+        if (choice == graphLayout) return
+        graphLayout = choice
+        prefs.setString(KEY_GRAPH_LAYOUT, choice.wire)
+        subscribe?.invoke()
+    }
     fun toggleGraphOrientation() {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
@@ -2042,6 +2052,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_MUTE = "muted"
         const val KEY_GRAPH_SCALE = "graphScale"
         const val KEY_GRAPH_VERTICAL = "graphVertical"
+        const val KEY_GRAPH_LAYOUT = "taskGraph.layout"
         const val KEY_TIMELINE_SPAN = "timeline.spanMs"
         const val KEY_TIMELINE_HIDDEN = "timeline.hidden"
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
