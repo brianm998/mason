@@ -1670,13 +1670,13 @@ mod tests {
     #[test]
     fn select_puts_an_untested_task_in_a_batch_of_its_own() {
         let w = [untested(1, 1), cand(2, 2, 0), cand(3, 3, 0)];
-        assert_eq!(select(&w, 0), vec![1]);
+        assert_eq!(select(&w, 0, 3), vec![1]);
     }
 
     #[test]
     fn select_skips_an_untested_task_behind_a_tested_one_and_takes_the_rest() {
         let w = [cand(1, 1, 0), untested(2, 2), cand(3, 3, 0), untested(4, 4)];
-        assert_eq!(select(&w, 0), vec![1, 3]);
+        assert_eq!(select(&w, 0, 3), vec![1, 3]);
     }
 
     #[test]
