@@ -1803,6 +1803,13 @@ fn normalize_error(line: &str) -> String {
         .join(" ")
 }
 
+/// A line MASON writes itself about which tests a suite ran, not output of the suite.
+fn is_selection_note(line: &str) -> bool {
+    ["narrowed to", "the filtered pick", "skipped by", "not run,", "not selected"]
+        .iter()
+        .any(|p| line.starts_with(p))
+}
+
 /// The first error line of `suite`'s part of a run's notes (`<suite>: <output>`): the first line
 /// that states an error, else the last line of its output, with the lint tier's own header
 /// ("the batch is not lint clean ...") left out. `None` when the notes say nothing of the suite.
@@ -1812,8 +1819,13 @@ fn suite_error(notes: &[String], suite: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("the batch is not lint clean"))
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with("the batch is not lint clean") && !is_selection_note(l)
+        })
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
     lines
         .iter()
         .find(|l| looks_like_error(l))
@@ -1845,6 +1857,10 @@ fn matches_batch_red(batch: &RedShape, other: &RedShape) -> Result<String, Strin
                 ));
             }
             None => match (batch.errors.get(s), other.errors.get(s)) {
+                // A batch red with no failing test and no error line is unknown, not different.
+                (None, _) => {
+                    return Err(format!("the batch's red names no test or error in {s}"))
+                }
                 (Some(a), Some(b)) if a == b => {
                     matched.push(format!("{s}: the same first error `{a}`"))
                 }
@@ -18325,6 +18341,42 @@ mod base_red_verdict_tests {
             suite_error(&lint_note(green), "lint").as_deref(),
             Some("the clients are in parity")
         );
+    }
+
+    const NOTE: &str = "narrowed to 28 test groups (-p mason-daemon --test daemon_threads) over the batch's 8 changed file(s); the filtered pick is split across runners: estimated 37 min, over 15";
+
+    #[test]
+    fn suite_error_skips_the_selection_note_and_finds_no_error() {
+        let notes = vec![format!("cargo-workspace: {NOTE}")];
+        assert_eq!(suite_error(&notes, "cargo-workspace"), None);
+        let notes = vec![format!(
+            "cargo-workspace: {NOTE}\nerror[E0425]: cannot find value"
+        )];
+        assert!(suite_error(&notes, "cargo-workspace")
+            .unwrap()
+            .starts_with("error[E0425]"));
+    }
+
+    #[test]
+    fn a_batch_red_with_only_a_selection_note_is_not_a_different_first_error() {
+        let suite = "cargo-workspace".to_string();
+        let notes = vec![format!("{suite}: {NOTE}")];
+        let batch = RedShape {
+            failed: BTreeSet::from([suite.clone()]),
+            failing: BTreeMap::new(),
+            errors: suite_error(&notes, &suite)
+                .map(|e| (suite.clone(), e))
+                .into_iter()
+                .collect(),
+        };
+        let base = RedShape {
+            failed: BTreeSet::from([suite.clone()]),
+            failing: BTreeMap::new(),
+            errors: BTreeMap::from([(suite.clone(), "error: boom".to_string())]),
+        };
+        let why = matches_batch_red(&batch, &base).unwrap_err();
+        assert!(!why.contains("different first error"), "{why}");
+        assert!(why.contains("names no test or error"), "{why}");
     }
 
     #[test]
