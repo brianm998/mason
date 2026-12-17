@@ -46,6 +46,12 @@ pub struct Site {
     pub added: bool,
     /// Unqualified, in a file that declares its own struct of this name: it builds that one.
     pub local: bool,
+    /// The lowercase module segment written right before the name (`run` in `suites::run::Ran {`).
+    pub qualifier: Option<String>,
+    /// The module segment of each `use` in the file that imports this name.
+    pub imports: Vec<String>,
+    /// The module segment of each glob `use` in the file.
+    pub globs: Vec<String>,
 }
 
 /// What a diff changes, in the terms above.
@@ -348,6 +354,7 @@ pub fn scan_literals(
         text.push('\n');
     }
     let declared = declared_structs(lines);
+    let uses = use_paths(&text);
     let b = text.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -377,9 +384,28 @@ pub fn scan_literals(
             .rsplit(|c: char| !is_ident(c))
             .next()
             .unwrap_or_default();
-        if NOT_A_LITERAL.contains(&prev_word) || before.ends_with("->") || before.ends_with('>') {
+        if NOT_A_LITERAL.contains(&prev_word)
+            || before.ends_with("->")
+            || before.ends_with('>')
+            || returns_a_reference(before)
+        {
             i = j;
             continue;
+        }
+        let mut qualifier = None;
+        if let Some(head) = before.strip_suffix("::") {
+            let seg = head
+                .rsplit(|c: char| !is_ident(c))
+                .next()
+                .unwrap_or_default();
+            // `End::Ran {` and `Self::Ran {` are enum variants or associated items, not structs.
+            if seg.starts_with(|c: char| c.is_ascii_uppercase()) {
+                i = j;
+                continue;
+            }
+            if !seg.is_empty() {
+                qualifier = Some(seg.to_string());
+            }
         }
         let Some(close) = matching(&text, k) else {
             i = j;
@@ -396,10 +422,87 @@ pub fn scan_literals(
             fields: body_fields(body),
             added,
             local: declared.contains(name) && !before.ends_with("::"),
+            qualifier,
+            imports: module_of_uses(&uses, name),
+            globs: module_of_uses(&uses, "*"),
         });
         i = j;
     }
     out
+}
+
+/// `-> &Node {`, `-> &mut Node {`, `-> &'a Node {`: a return type, not a literal.
+fn returns_a_reference(before: &str) -> bool {
+    let mut t = before;
+    if let Some(w) = t.rsplit(|c: char| !is_ident(c)).next() {
+        let head = &t[..t.len() - w.len()];
+        if w == "mut" || head.ends_with('\'') {
+            t = head.trim_end().trim_end_matches('\'');
+        }
+    }
+    t.trim_end()
+        .strip_suffix('&')
+        .is_some_and(|r| r.trim_end().ends_with("->"))
+}
+
+/// The full path of every item the `use` statements in `text` import.
+fn use_paths(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut stmt = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if stmt.is_empty() {
+            let t = t
+                .strip_prefix("pub ")
+                .or_else(|| t.strip_prefix("pub(crate) "))
+                .unwrap_or(t);
+            match t.strip_prefix("use ") {
+                Some(r) => stmt.push_str(r),
+                None => continue,
+            }
+        } else {
+            stmt.push_str(t);
+        }
+        if stmt.contains(';') {
+            let body = stmt.split(';').next().unwrap_or_default().to_string();
+            flatten_use("", &body, &mut out);
+            stmt.clear();
+        }
+    }
+    out
+}
+
+fn flatten_use(prefix: &str, tree: &str, out: &mut Vec<String>) {
+    let tree = tree.trim();
+    if let Some(open) = tree.find('{') {
+        let head = format!("{prefix}{}", &tree[..open]);
+        let close = tree.rfind('}').unwrap_or(tree.len());
+        for part in top_level_parts(&tree[open + 1..close]) {
+            if !part.trim().is_empty() {
+                flatten_use(&head, part, out);
+            }
+        }
+    } else {
+        let path = tree.split(" as ").next().unwrap_or(tree).trim();
+        out.push(format!("{prefix}{path}"));
+    }
+}
+
+/// The module segment of each import whose last segment is `name` (`*` for globs).
+fn module_of_uses(uses: &[String], name: &str) -> Vec<String> {
+    uses.iter()
+        .filter_map(|p| {
+            let mut segs: Vec<&str> = p.split("::").map(str::trim).collect();
+            if segs.last() == Some(&"self") {
+                segs.pop();
+                return None;
+            }
+            if segs.pop()? != name {
+                return None;
+            }
+            Some(segs.pop().unwrap_or_default().to_string())
+        })
+        .collect()
 }
 
 /// The index of the `}` closing the `{` at `open`.
@@ -651,18 +754,29 @@ impl Symbols {
 
 /// (a) against code already in a tree: the `sites` that break under the struct changes in `sym`.
 pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
+    against_sites_warned(sym, sites).0
+}
+
+/// [`against_sites`], and the `path:line` of each site that matches by name, would break, and
+/// cannot be told from another struct of that name (a glob import of some other module).
+pub fn against_sites_warned(sym: &Symbols, sites: &[Site]) -> (Vec<Finding>, Vec<String>) {
     let mut out = vec![];
+    let mut warnings = vec![];
     for (name, change) in &sym.structs {
-        let hits: Vec<String> = sites
+        let mut hits = vec![];
+        for s in sites
             .iter()
-            .filter(|s| &s.name == name && !other_struct(s, change) && breaks(s, change))
-            .map(|s| {
-                format!(
+            .filter(|s| &s.name == name && breaks(s, change))
+        {
+            match resolve(s, change) {
+                Some(true) => hits.push(format!(
                     "`{}:{}` builds or destructures `{name}` exhaustively",
                     s.path, s.line
-                )
-            })
-            .collect();
+                )),
+                Some(false) => {}
+                None => warnings.push(format!("{}:{}", s.path, s.line)),
+            }
+        }
         if !hits.is_empty() {
             out.push(Finding {
                 kind: Kind::Literal,
@@ -671,12 +785,74 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
             });
         }
     }
+    (out, warnings)
+}
+
+/// The names a file's module answers to in a path: its stem (its directory for `mod.rs` and
+/// `lib.rs`) and its crate, with and without the `mason_` prefix.
+fn module_names(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut out = vec![];
+    if let Some(file) = parts.last() {
+        let stem = file.strip_suffix(".rs").unwrap_or(file);
+        if matches!(stem, "mod" | "lib" | "main") {
+            if parts.len() >= 2 {
+                out.push(parts[parts.len() - 2].to_string());
+            }
+        } else {
+            out.push(stem.to_string());
+        }
+    }
+    if let Some(i) = parts.iter().position(|p| *p == "crates") {
+        if let Some(c) = parts.get(i + 1) {
+            let c = c.replace('-', "_");
+            out.push(format!("mason_{c}"));
+            out.push(c);
+        }
+    }
     out
 }
 
-/// The site builds a struct of the same name declared in its own file, not the changed one.
-fn other_struct(site: &Site, change: &FieldChange) -> bool {
-    site.local && !change.defined_in.is_empty() && !change.defined_in.contains(&site.path)
+/// Is the site a use of the changed struct? `Some(true)` yes, `Some(false)` another struct of
+/// the same name, `None` cannot tell. A struct re-exported under its name elsewhere is not followed.
+fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
+    if change.defined_in.is_empty() || change.defined_in.contains(&site.path) {
+        return Some(true);
+    }
+    let names: Vec<String> = change
+        .defined_in
+        .iter()
+        .flat_map(|p| module_names(p))
+        .collect();
+    let is_defining = |m: &str| names.iter().any(|n| n == m);
+    let relative = |m: &str| matches!(m, "crate" | "super" | "self" | "Self" | "");
+    if let Some(q) = &site.qualifier {
+        return if relative(q) {
+            None
+        } else {
+            Some(is_defining(q))
+        };
+    }
+    if site.local {
+        return Some(false);
+    }
+    if !site.imports.is_empty() {
+        if site.imports.iter().any(|m| is_defining(m)) {
+            return Some(true);
+        }
+        return if site.imports.iter().any(|m| relative(m)) {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    if site.globs.iter().any(|m| is_defining(m)) {
+        return Some(true);
+    }
+    if !site.globs.is_empty() {
+        return None;
+    }
+    Some(true)
 }
 
 /// Semantic overlaps of two waiting tasks, either way round.
