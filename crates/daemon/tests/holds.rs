@@ -460,51 +460,6 @@ fn usage_of(s: &Scratch, account: &str) -> Value {
         .clone()
 }
 
-/// The thread stacks of each daemon in `ps` lines, when a debugger can be had (a stuck daemon
-/// answers nothing, so its stacks are the only way to see where it waits).
-fn stacks_of_daemons(ps: &[&str]) -> String {
-    let have = |t: &str| {
-        std::process::Command::new("sh")
-            .args(["-c", &format!("command -v {t}")])
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
-    if !have("gdb") {
-        let _ = std::process::Command::new("sh")
-            .args([
-                "-c",
-                "(sudo -n apt-get update -qq && sudo -n apt-get install -y -qq gdb) >/tmp/gdb-install.log 2>&1",
-            ])
-            .status();
-    }
-    if !have("gdb") {
-        let why = std::fs::read_to_string("/tmp/gdb-install.log").unwrap_or_default();
-        return format!("(no gdb) {}", why.chars().take(1500).collect::<String>());
-    }
-    let mut out = String::new();
-    for l in ps.iter().filter(|l| l.contains("/masond ")) {
-        let Some(pid) = l.split_whitespace().next() else {
-            continue;
-        };
-        let o = std::process::Command::new("sudo")
-            .args([
-                "-n",
-                "gdb",
-                "-p",
-                pid,
-                "-batch",
-                "-ex",
-                "thread apply all bt 30",
-            ])
-            .output();
-        if let Ok(o) = o {
-            out.push_str(&String::from_utf8_lossy(&o.stdout));
-            out.push_str(&String::from_utf8_lossy(&o.stderr));
-        }
-    }
-    out
-}
-
 /// A bounded wait that, on giving up, prints the usage status and the tail of the daemon logs.
 fn wait_or_report(
     s: &Scratch,
@@ -533,20 +488,11 @@ fn wait_or_report(
             .mason_within(&["task", "show", "0", "--json"], Duration::from_secs(20))
             .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
             .unwrap_or_else(|e| format!("(task show unavailable: {e})"));
-        let ps = std::process::Command::new("ps")
-            .args(["-eo", "pid,ppid,stat,pcpu,etime,args"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        let dir = s.data_dir.display().to_string();
-        let ps: Vec<&str> = ps
-            .lines()
-            .filter(|l| l.contains(&dir) || l.contains("masond"))
-            .collect();
-        let stacks = stacks_of_daemons(&ps);
         panic!(
-            "gave up waiting for {what}: {e}\nusage: {usage}\ntask 0: {show}\nprocesses:\n{}\nstacks:\n{stacks}\n{tails}",
-            ps.join("\n")
+            "gave up waiting for {what}: {e}
+usage: {usage}
+task 0: {show}
+{tails}"
         );
     }
 }
@@ -617,13 +563,7 @@ fn a_real_daemon_keeps_a_hold_across_a_kill_and_the_cli_holds_and_releases() {
     }
     drop(store);
 
-    let mut m2 = s.masond(
-        &[],
-        &[
-            ("MASON_TEST_STDERR", log2.to_str().unwrap()),
-            ("RUST_LOG", "mason_daemon=debug,info"),
-        ],
-    );
+    let mut m2 = s.masond(&[], &[("MASON_TEST_STDERR", log2.to_str().unwrap())]);
     s.wait_daemon(&mut m2);
     assert_eq!(
         usage_of(&s, "claude")["status"],

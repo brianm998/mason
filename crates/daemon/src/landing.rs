@@ -3487,6 +3487,15 @@ fn form_and_start(
                         }
                     }
                 }
+                // Read in its own statement: a guard taken inside the literal below lives to the
+                // end of the `push`, and `difficult_of` takes the same lock (a self-deadlock).
+                let passed_over = d
+                    .landing
+                    .lock()
+                    .passed_over
+                    .get(&w.task.0)
+                    .copied()
+                    .unwrap_or(0);
                 normal.push(Candidate {
                     id: w.task.0,
                     rank: w.rank,
@@ -3495,7 +3504,7 @@ fn form_and_start(
                     apart_from: apart_of(d, pid, w.task.0),
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
-                    passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+                    passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
             }
