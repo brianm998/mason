@@ -486,8 +486,16 @@ fn stacks_of_daemons(ps: &[&str]) -> String {
         let Some(pid) = l.split_whitespace().next() else {
             continue;
         };
-        let o = std::process::Command::new("gdb")
-            .args(["-p", pid, "-batch", "-ex", "thread apply all bt 30"])
+        let o = std::process::Command::new("sudo")
+            .args([
+                "-n",
+                "gdb",
+                "-p",
+                pid,
+                "-batch",
+                "-ex",
+                "thread apply all bt 30",
+            ])
             .output();
         if let Ok(o) = o {
             out.push_str(&String::from_utf8_lossy(&o.stdout));
