@@ -3767,6 +3767,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     fn run_watchdog(log: &str, pid: u32, since: u64, deadline: u64) -> std::process::ExitStatus {
         Command::new("/bin/sh")
             .arg("-c")
