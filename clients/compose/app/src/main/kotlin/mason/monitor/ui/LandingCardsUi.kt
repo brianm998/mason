@@ -103,23 +103,28 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                 }
             }
             LandingCards.holdLines(c).forEach { Text("Held: $it", style = theme.small(color = theme.attention)) }
-            val cur = LandingCards.current(c)
-            if (cur != null) {
+            val live = LandingCards.liveBatches(c)
+            live.forEach { cur -> key(cur.id) {
                 // A click on the batch part of the card opens the batch page; the buttons inside keep their own (#2988).
                 Column(
-                    Modifier.clickable { model.go(LandingCards.batchRoute(cur.id)) }.testTag("landing:batch-card:${c.project}"),
+                    Modifier.clickable { model.go(LandingCards.batchRoute(cur.id)) }.testTag(if (cur.id == live.first().id) "landing:batch-card:${c.project}" else "landing:batch-card:${c.project}:${cur.id}"),
                     verticalArrangement = Arrangement.spacedBy(theme.spacing),
                 ) {
                     val group = LandingBatchGroup(cur.id, cur, c.items.filter { it.batch == cur.id })
+                    val hasSteps = cur.steps.isNotEmpty()
                     val color = batchSeverityColor(cur.severity, theme)
                     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                        Text(batchHeaderText(group), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
+                        Text(batchHeaderText(group, withTime = !hasSteps), style = theme.body(FontWeight.SemiBold, color = color), modifier = Modifier.weight(1f, fill = false))
                         GithubHeaderLink(cur, "landing:github")
                         LandNowButton(model, LandNowTarget.Batch(cur.id), model.canLandNow(cur))
                     }
-                    BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}")
-                    batchStepBar(group)?.let { StepBar(it, theme) }
-                    if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
+                    BadgeRows(model, LandingCards.batchBadges(cur), "landing:badges:${c.project}:${cur.id}")
+                    if (hasSteps) LandingStepStrip(cur, model.daemonNow())
+                    else {
+                        batchStepBar(group)?.let { StepBar(it, theme) }
+                        if (cur.severity_reason.isNotEmpty() && cur.severity != "ok") Text(cur.severity_reason, style = theme.body(color = color))
+                    }
+                    LandingSteps.nothingReported(cur)?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("landing:progress:${cur.id}")) }
                     cur.ci?.let { ci ->
                         Text(batchCiText(ci), style = theme.body(color = if (batchCiFailed(ci)) theme.attention else theme.muted))
                     }
@@ -138,11 +143,10 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
                             }
                         }
                     }
-                    Pill("Batch view", modifier = Modifier.testTag("landing:batch:${c.project}")) { model.go(LandingCards.batchRoute(cur.id)) }
+                    Pill("Batch view", modifier = Modifier.testTag(if (cur.id == live.first().id) "landing:batch:${c.project}" else "landing:batch:${c.project}:${cur.id}")) { model.go(LandingCards.batchRoute(cur.id)) }
                 }
-            } else {
-                Text("No batch is running.", style = theme.body(color = theme.muted))
-            }
+            } }
+            if (live.isEmpty()) Text("No batch is running.", style = theme.body(color = theme.muted))
             val planned = LandingCards.plannedOrdered(c)
             if (planned.isNotEmpty()) {
                 Text("Waiting to land", style = theme.body(FontWeight.SemiBold))
