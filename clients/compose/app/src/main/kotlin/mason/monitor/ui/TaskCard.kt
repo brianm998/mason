@@ -19,7 +19,9 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
@@ -209,19 +211,32 @@ private fun CardLinks(label: String, links: List<TaskCardLink>, open: (Long) -> 
 
 /**
  * "-" and "+" (smaller and larger cards) for a view's card size, kept in the preferences under a key per
- * view ([fallback] when none was kept). Each is disabled at its end. The buttons are tagged "<idPrefix>:smaller" and "<idPrefix>:bigger".
+ * view ([fallback] when none was kept), and "A" (Auto, task #2990) for the lists that size themselves
+ * ([autoDefault]). "-" and "+" are disabled at their end. The buttons are tagged "<idPrefix>:smaller",
+ * "<idPrefix>:bigger" and "<idPrefix>:auto".
  */
 @Composable
-internal fun TaskCardSizeControls(model: MonitorModel, view: String, legacyScaleKey: String? = null, idPrefix: String = "cards", fallback: TaskCardSize = TaskCardSize.S) {
+internal fun TaskCardSizeControls(
+    model: MonitorModel, view: String, legacyScaleKey: String? = null, idPrefix: String = "cards",
+    fallback: TaskCardSize = TaskCardSize.S, autoDefault: Boolean = false,
+) {
     val theme = LocalTheme.current
+    val isAuto = autoDefault && model.taskCardIsAuto(view, legacyScaleKey, true)
     Row(verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = { model.stepTaskCardSize(view, false, legacyScaleKey, fallback) }, enabled = model.canStepTaskCardSize(view, false, legacyScaleKey, fallback),
+        IconButton(onClick = { model.stepTaskCardSize(view, false, legacyScaleKey, fallback, autoDefault) }, enabled = model.canStepTaskCardSize(view, false, legacyScaleKey, fallback, autoDefault),
             modifier = Modifier.testTag("$idPrefix:smaller").semantics { contentDescription = "Smaller cards" }) {
             Text("−", style = theme.title())
         }
-        IconButton(onClick = { model.stepTaskCardSize(view, true, legacyScaleKey, fallback) }, enabled = model.canStepTaskCardSize(view, true, legacyScaleKey, fallback),
+        IconButton(onClick = { model.stepTaskCardSize(view, true, legacyScaleKey, fallback, autoDefault) }, enabled = model.canStepTaskCardSize(view, true, legacyScaleKey, fallback, autoDefault),
             modifier = Modifier.testTag("$idPrefix:bigger").semantics { contentDescription = "Larger cards" }) {
             Text("+", style = theme.title())
+        }
+        if (autoDefault) {
+            IconButton(onClick = { model.setTaskCardAuto(view) },
+                modifier = Modifier.testTag("$idPrefix:auto").background(if (isAuto) theme.accent.copy(alpha = 0.35f) else Color.Transparent)
+                    .semantics { contentDescription = "Automatic card size"; selected = isAuto }) {
+                Text("A", style = theme.title())
+            }
         }
     }
 }

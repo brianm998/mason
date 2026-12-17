@@ -518,10 +518,9 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 [feature.landing-step-strip]
 description = "Each running batch shows the canonical landing steps with the current one's progress, time in step against its usual time, and a stuck step in the alert colour; the batch page lists every step and round"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "done"
 android = "todo"
-platform_reason = "The Compose monitor draws the step strip in the follow-up task; the Swift and iOS monitors have it"
 android_reason = "The phone's Landing screen lists tasks as lines, with no batch block to hold a strip"
 
 [feature.landing-lint-step-bar]
@@ -557,7 +556,7 @@ android = "todo"
 android_reason = "The phone's own Landing screen lists tasks as lines, as for landing-task-cards"
 
 [feature.landing-land-now]
-description = "A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
+description = "Moved into Express (landing-express): the per-item, per-batch and Land now for all buttons are gone from the desktop monitors, which land from the Express dialog; the phones keep the buttons described here until a follow-up. A Land now button on each landing item and each running batch (Home's landing queue, the Landing page and the Landing stage view, which also has Land now for all: one land_now_batch per running batch, one land_now per other queued task), on owner devices where the daemon offers land_now: a one-line confirm, then the pending states; the batch lands past its remaining tests, which run on the base after the merge as debts"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -571,6 +570,15 @@ ios = "todo"
 android = "todo"
 platform_reason = "Owner-side landing control built on the desktop monitors first; the phone clients follow in later tasks"
 android_reason = "The Android monitor has no testing pause dialog yet; a later task adds it"
+
+[feature.landing-express]
+description = "One Express button per project landing card (Home's landing queue, the Landing page, the Landing stage view) for owners, replacing the per-item and per-batch Land now buttons, Land now for all and the separate Testing pause button: a dialog asks whether to land some of the current batch now (a checkbox list of the running batch and the queued tasks with Check all and each task's outcome; one land_now_batch when the whole batch is checked, else one land_now per task) or to pause testing (the testing pause dialog); emphasised where the queue looks stuck, it shows the pause banner state while a pause is on, and the dialog offers End the testing pause; a task's own page keeps a Land now that opens the list with only that task checked"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+platform_reason = "The desktop monitors move to Express first; the iOS Land now buttons stay until a mobile follow-up"
+android_reason = "The Android monitor keeps its Land now buttons until a mobile follow-up"
 
 [feature.landing-close-window]
 description = "A Close window button on the Landing page's next planned group while it waits out the batch window, on owner devices where the daemon offers it (can_close_window): a one-line confirm, then the pending states; the group forms at once and lands the normal way, with its tests, no override and no debt (unlike Land now)"
@@ -765,6 +773,14 @@ android_reason = "Not in the first Android phone app (stage 469): the Android mo
 
 [feature.approval-view]
 description = "A task waiting on a proposal, an approval step or a self-hosting hold shows what it waits on in full, with Approve (the diff hash shown) and Reject with a reason, for the owner only"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.trust-review-card]
+description = "A protected change the trust reviewer objected to, was unsure of or could not judge shows a card with the reviewer's summary, its concerns as a list and its recommendation, with Approve, Send back (the task goes round again with the concerns as feedback) and Reject for the owner only; the raw path list, diff hash and diff command sit under Details. A change the reviewer approved shows only as a quiet line on the task page, never as something that needs the owner (#2941)"
 swift = "done"
 compose = "done"
 ios = "done"
@@ -1217,6 +1233,15 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no stage pages yet"
 platform_reason = "The Android phone app has no stage pages; iOS and the desktop clients show the card grid"
 
+[feature.task-card-auto-size]
+description = "Task cards size themselves: Auto is the default size of Home's stage lists and the stage pages, the largest size whose columns and rows hold the number of cards in the space the list has (XS and a scroll when none does; a size change waits for two layout passes unless the count changed). - and + switch a list to a fixed size, starting from the size Auto shows; an A button next to them (highlighted while Auto is on) returns to Auto. A kept fixed size stays. The Landed page and the landing project cards keep their own sizing"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "The Android Home redesign is #2750; the phone app has no card lists yet"
+platform_reason = "The Android phone app has no task-card lists; the desktop and iOS clients size them automatically"
+
 [feature.queue-hold-banner]
 description = "One line at the top of home when most waiting work is held by one thing: an exclusive request (named, with where it came from and how long it has waited, and what it waits for), one gate (CPU, syspolicyd, the build disk, memory, the disk floor), or a test that is red on the base for many tasks; with the number of tasks behind it (s527)"
 swift = "done"
@@ -1431,9 +1456,7 @@ description = "Task graph board layout for large graphs: dependency clusters and
 swift = "done"
 ios = "done"
 compose = "done"
-android = "todo"
-platform_reason = "The Android task (#2758) follows the Compose desktop one"
-android_reason = "The Android task (#2758) follows the Compose desktop one"
+android = "done"
 
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"

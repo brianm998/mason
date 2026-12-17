@@ -13,6 +13,7 @@ static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Res
     generated_lists: Vec::new(),
     append_lines: Vec::new(),
     sorted_rows: Vec::new(),
+    token_lines: Vec::new(),
     generated: Vec::new(),
 };
 

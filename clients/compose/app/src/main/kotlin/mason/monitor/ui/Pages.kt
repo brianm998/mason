@@ -34,6 +34,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
+import kotlin.math.max
 import mason.monitor.*
 import mason.v1.AttentionItem
 import mason.v1.OwnerActionNeed
@@ -47,7 +48,8 @@ import mason.v1.TaskRow
 @Composable
 fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
     val theme = LocalTheme.current
-    Box(modifier.background(theme.background)) {
+    BoxWithConstraints(modifier.background(theme.background)) {
+      CompositionLocalProvider(LocalCardPageHeight provides maxHeight.value.toDouble()) {
         when (val p = model.page) {
             Page.Home -> HomePage(model)
             is Page.Task -> TaskDetailPage(model, p.id)
@@ -64,6 +66,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Timeline -> TimelinePage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
+      }
         // While the panel is hidden the toggle floats where the panel's edge would be.
         if (model.sidebarHidden) {
             Box(
@@ -245,15 +248,15 @@ fun HomePage(model: MonitorModel) {
             }
         }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
+        val openLists = max(1, h?.stages?.count { model.isHomeSectionExpanded(it.state) } ?: 0)
         h?.stages?.forEach { st ->
             val open = model.isHomeSectionExpanded(st.state)
             val view = TaskCardGrid.homeView(st.state)
-            val size = model.taskCardSize(view, fallback = TaskCardGrid.HOME_DEFAULT)
             Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
-                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT) } } else null,
+                trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT, autoDefault = true) } } else null,
                 expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
                 modifier = Modifier.testTag("home:stage:${st.state}")) {
-                if (open) StageCardGrid(st.rows, size) { r ->
+                if (open) StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = openLists, minRows = 2) { r, size ->
                     Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
                         TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
                     }
@@ -276,16 +279,13 @@ fun HomePage(model: MonitorModel) {
     }
 }
 
-/** "Sessions: 3 of [-] 4 [+]": changes how many LLM sessions may be held. */
+/** "Sessions in use, all providers: 8 of 32": read-only. Each provider's limit is stepped on its card. */
 @Composable
-fun SessionStepper(model: MonitorModel) {
+fun SessionTotalLine(model: MonitorModel) {
     val theme = LocalTheme.current
     val used = model.home?.sessions_used ?: 0
     val limit = model.home?.sessions_limit ?: 0
-    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing),
-        modifier = Modifier.testTag("sessions")) {
-        NumberEntry(limit, 0..1000, "sessions", before = "Sessions (all projects): $used of") { model.setSessionLimit(it) }
-    }
+    Text("Sessions in use, all providers: $used of $limit", style = theme.body(), modifier = Modifier.testTag("sessions"))
 }
 
 /**
@@ -406,6 +406,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
         val known = if (model.connected) model.sidebarRow(id) else null
         if (known != null) {
             Scrolling(model) { TaskDetail(model, TaskDetailView(row = known), loading = true) }
+            TestingPauseHost(model)
             return
         }
         Text(if (model.connected) "Loading task #$id…" else "Not connected", style = theme.body(color = theme.muted),
@@ -413,6 +414,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
         return
     }
     Scrolling(model) { TaskDetail(model, d) }
+    TestingPauseHost(model)
 }
 
 @Composable
@@ -524,6 +526,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
     }
     d.card?.let { DecisionCardView(model, r.id, it) }
     d.approval?.let { ApprovalView(model, r.id, it, r.project) }
+    d.review?.let { if (it.verdict == "approve" && d.approval == null) ReviewLine(r.id, it) }
     if (d.holds == "owner" && model.canAct) ProtectedApprovalToggle(model, r.id, d.protected_approval)
     d.proposal?.let { ProposalView(model, r, it) }
     if (d.failure.isNotEmpty()) LinkedText(model, "Failed: ${d.failure}", theme.body(color = theme.attention), Modifier.testTag("detail:failure"))
@@ -620,7 +623,6 @@ fun LandingPage(model: MonitorModel) {
                 l.batches.forEach { b ->
                     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
                         LinkedText(model, batchText(b), theme.body())
-                        LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
                     }
                     b.ci?.let { ci ->
                         Text(
@@ -843,14 +845,18 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
         layout.groups.forEach { grp ->
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), modifier = Modifier.testTag("batchheader:${grp.batch}")) {
                 Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
-                    LinkedText(model, batchHeaderText(grp), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
+                    LinkedText(model, batchHeaderText(grp, withTime = grp.header?.steps.isNullOrEmpty()), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
                     grp.header?.let { GithubHeaderLink(it) }
                 }
-                grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
-            batchStepBar(grp)?.let { StepBar(it, theme) }
+            val hasSteps = !grp.header?.steps.isNullOrEmpty()
+            if (hasSteps) {
+                grp.header?.let { LandingStepStrip(it, model.daemonNow()) }
+                grp.header?.let { mason.monitor.LandingSteps.nothingReported(it) }?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("batchheader:progress:${grp.batch}")) }
+            } else batchStepBar(grp)?.let { StepBar(it, theme) }
             val why = grp.header?.severity_reason.orEmpty()
-            if (why.isNotEmpty() && grp.header?.severity != "ok") {
+            // With steps the stuck reason is the first line of the strip.
+            if (!hasSteps && why.isNotEmpty() && grp.header?.severity != "ok") {
                 Text(why, style = theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
             }
             grp.members.forEach { i ->
@@ -987,7 +993,7 @@ fun landingLayout(items: List<mason.v1.TaskLanding>, batches: List<mason.v1.Batc
  * "Batch #494 · 10 tasks · running suites · 17 min (usually ~6 min)", or with the suites in flight
  * "Batch #1010 · 6 tasks · running suites · cargo-workspace on GitHub · step 4 of 7 (cargo test) · 19 min".
  */
-fun batchHeaderText(g: LandingBatchGroup): String {
+fun batchHeaderText(g: LandingBatchGroup, withTime: Boolean = true): String {
     val parts = mutableListOf("Batch #${g.batch}")
     parts += mason.monitor.LandingCards.batchSizeText(g.header, g.members.size)
     val b = g.header ?: return parts.joinToString(" · ")
@@ -1002,9 +1008,8 @@ fun batchHeaderText(g: LandingBatchGroup): String {
             if (tests.isNotEmpty()) parts += tests
         }
     }
-    var time = "${b.phase_ms / 60000} min"
-    if (b.typical_ms > 0) time += " (usually ~${maxOf(1L, b.typical_ms / 60000)} min)"
-    parts += time
+    // With steps the time in step is a line of the strip (#2661).
+    if (withTime) parts += mason.monitor.LandingSteps.phaseTiming(b)
     return parts.joinToString(" · ")
 }
 
@@ -1385,11 +1390,9 @@ fun NeedsYouList(model: MonitorModel) {
 private fun StageRows(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
     val rows = model.sectionRows(name)
-    var askAll by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val view = TaskCardGrid.sectionView(name)
-    val size = model.taskCardSize(view, fallback = TaskCardGrid.SECTION_DEFAULT)
     Section(SectionPages.title(name), name, trailing = {
-        TaskCardSizeControls(model, view, idPrefix = "cards:$name", fallback = TaskCardGrid.SECTION_DEFAULT)
+        TaskCardSizeControls(model, view, idPrefix = "cards:$name", fallback = TaskCardGrid.SECTION_DEFAULT, autoDefault = true)
     }) {
         if (name == "testing" && rows.isNotEmpty()) {
             Pill(model.skipAllLabel(rows) ?: "Skip testing for all", modifier = Modifier.testTag("testing:skip-all"),
@@ -1399,36 +1402,48 @@ private fun StageRows(model: MonitorModel, name: String) {
             }
         }
         if (name == "landing" && rows.isNotEmpty()) {
-            Pill("Land now for all", modifier = Modifier.testTag("landing:land-all")) { askAll = true }
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                rows.map { it.project }.distinct().sorted().forEach { ExpressButton(model, it) }
+            }
             (model.landDisabledReason ?: model.landNotice ?: model.lastResult)?.let {
                 Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:land-notice"))
-            }
-            if (askAll) {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { askAll = false },
-                    text = { Text("Land ${model.landableRows(rows).size} tasks now? Their remaining tests run after the merge; a red result raises an alert.") },
-                    confirmButton = { androidx.compose.material3.Button(onClick = { askAll = false; model.landAllNow(rows) }) { Text("Land now") } },
-                    dismissButton = { androidx.compose.material3.Button(onClick = { askAll = false }) { Text("Cancel") } },
-                )
             }
         }
         model.sectionCountText(name)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:$name")) }
         if (rows.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
-        StageCardGrid(rows, size) { r -> StageCard(model, name, r, size) }
+        StageCardGrid(rows, model, view, TaskCardGrid.SECTION_DEFAULT) { r, size -> StageCard(model, name, r, size) }
     }
+    TestingPauseHost(model)
 }
 
-/** Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. */
+/** Task #2990: the visible height of the main pane in dp, for the card lists that size themselves (0 when unknown). */
+internal val LocalCardPageHeight = compositionLocalOf { 0.0 }
+
+/**
+ * Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. The size is the view's fixed
+ * size, or when it is on Auto (the default) the one [TaskCardGrid.autoSize] picks from this width, the page's
+ * height (an equal share of it among [share] lists, less Home's fixed sections, when [minRows] > 1) and the count.
+ */
 @Composable
-internal fun StageCardGrid(rows: List<TaskRow>, size: TaskCardSize, card: @Composable (TaskRow) -> Unit) {
+internal fun StageCardGrid(
+    rows: List<TaskRow>, model: MonitorModel, view: String, fallback: TaskCardSize,
+    share: Int = 1, minRows: Int = 1, card: @Composable (TaskRow, TaskCardSize) -> Unit,
+) {
     if (rows.isEmpty()) return
     val gap = TaskCardGrid.GAP.dp
+    val pageHeight = LocalCardPageHeight.current
+    val hold = remember(view) { TaskCardAutoHold() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val cols = TaskCardGrid.columns(maxWidth.value.toDouble(), size)
+        val width = maxWidth.value.toDouble()
+        val size = if (model.taskCardIsAuto(view, autoDefault = true)) {
+            val room = if (minRows > 1 || share > 1) max(0.0, pageHeight - TaskCardGrid.HOME_FIXED_RESERVE) / max(1, share) else pageHeight
+            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows), rows.size).also { model.reportTaskCardAutoSize(view, it) }
+        } else model.taskCardSize(view, fallback = fallback)
+        val cols = TaskCardGrid.columns(width, size)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             rows.chunked(cols).forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Top) {
-                    line.forEach { key(it.id) { card(it) } }
+                    line.forEach { key(it.id) { card(it, size) } }
                 }
             }
         }
@@ -1451,8 +1466,7 @@ private fun StageCard(model: MonitorModel, name: String, r: TaskRow, size: TaskC
 internal fun stageCardAccessory(model: MonitorModel, name: String, r: TaskRow): (@Composable () -> Unit)? {
     val approve = name == "proposed" && model.canAct && "approve" in r.allowed_actions
     val skip = name == "testing" && model.canAct && "skip_test" in r.allowed_actions
-    val land = name == "landing" && model.canAct && "land_now" in r.allowed_actions
-    if (!skip && !land && !approve) return null
+    if (!skip && !approve) return null
     return {
         val theme = LocalTheme.current
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -1460,7 +1474,6 @@ internal fun stageCardAccessory(model: MonitorModel, name: String, r: TaskRow): 
                 PendingPill(model, r.id, "skip_test", "Skip testing", modifier = Modifier.testTag("testing:skip:${r.id}")) { model.skipTest(r.id, r.step) }
                 model.actionError(r.id)?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("testing:skip-error:${r.id}")) }
             }
-            if (land) LandNowButton(model, LandNowTarget.Task(r.id), true)
             if (approve) {
                 PendingPill(model, r.id, "approve", "Approve", prominent = true, modifier = Modifier.testTag("row:${r.id}:approve")) { model.approve(r.id, MonitorModel.DEFAULT_APPROVAL_PRIORITY) }
             }

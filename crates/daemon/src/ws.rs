@@ -1049,6 +1049,9 @@ fn call_for(c: &Command) -> Result<Call, String> {
                 if r.restart {
                     b["restart"] = json!(true);
                 }
+                if !r.message.is_empty() {
+                    b["message"] = json!(r.message);
+                }
                 b
             }),
             Some((r.task, "retry")),

@@ -1548,6 +1548,40 @@ const STEPS: &[&str] = &[
          commit_sha TEXT NOT NULL,
          PRIMARY KEY (project, batch)
      );",
+    // (#2871) What each test of a daemon-run snapshot run did, per tree, suite definition and
+    // host kind: passed names, names seen red on the tree (any host), and the total a run
+    // that finished every shard executed. Additive.
+    "CREATE TABLE test_greens (
+         project   TEXT NOT NULL,
+         def_hash  TEXT NOT NULL,
+         tree      TEXT NOT NULL,
+         host_kind TEXT NOT NULL,
+         test      TEXT NOT NULL,
+         task      INTEGER NOT NULL DEFAULT 0,
+         at_ms     INTEGER NOT NULL,
+         PRIMARY KEY (project, def_hash, tree, host_kind, test)
+     );
+     CREATE INDEX test_greens_at ON test_greens(at_ms);
+     CREATE TABLE test_reds (
+         project  TEXT NOT NULL,
+         def_hash TEXT NOT NULL,
+         tree     TEXT NOT NULL,
+         test     TEXT NOT NULL,
+         at_ms    INTEGER NOT NULL,
+         PRIMARY KEY (project, def_hash, tree, test)
+     );
+     CREATE INDEX test_reds_at ON test_reds(at_ms);
+     CREATE TABLE test_green_runs (
+         project   TEXT NOT NULL,
+         def_hash  TEXT NOT NULL,
+         tree      TEXT NOT NULL,
+         host_kind TEXT NOT NULL,
+         executed  INTEGER NOT NULL,
+         run       TEXT NOT NULL DEFAULT '',
+         at_ms     INTEGER NOT NULL,
+         PRIMARY KEY (project, def_hash, tree, host_kind)
+     );
+     CREATE INDEX test_green_runs_at ON test_green_runs(at_ms);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

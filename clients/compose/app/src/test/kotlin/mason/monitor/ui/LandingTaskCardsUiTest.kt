@@ -79,7 +79,7 @@ class LandingTaskCardsUiTest {
         }
     }
 
-    @Test fun homesLandingListUsesSmallCardsAndKeepsLandNow() = runComposeUiTest {
+    @Test fun homesLandingListUsesSmallCardsAndHasNoPerItemLandNow() = runComposeUiTest {
         val model = MonitorModel(MemoryPreferences())
         model.connected = true
         model.isOwner = true
@@ -92,7 +92,7 @@ class LandingTaskCardsUiTest {
         onNodeWithTag("batchheader:3").assertExists()
         val s = onNodeWithTag("graph:card:1").fetchSemanticsNode().size
         assertTrue(s.height <= TaskCardSize.S.height.toInt() + 1, "an S card: ${s.height}")
-        onNodeWithTag("landnow:1").assertExists()
+        onNodeWithTag("landnow:1").assertDoesNotExist()
         onNodeWithTag("graph:card:4").assertExists()
     }
 }
