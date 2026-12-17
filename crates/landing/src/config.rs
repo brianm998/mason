@@ -232,6 +232,9 @@ pub struct LandingConfig {
     pub resolve_parallel: usize,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
+    /// How many times a failed base-fix task is sent back to development with the red logs
+    /// before a fresh fix task is filed in its place (#2922).
+    pub fix_task_rounds: u32,
     /// `[resolve] max_deferrals`: batches in a row a task may be deferred for a conflict with
     /// its mates before it is sent back to development (#2783).
     pub max_deferrals: u32,
@@ -326,6 +329,7 @@ impl Default for LandingConfig {
             resolve: Default::default(),
             resolve_parallel: 1,
             max_fold: 3,
+            fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
             max_deferrals: 2,
             ci_local: Default::default(),
             floor_where: None,
@@ -441,6 +445,9 @@ impl Default for TestingPauseHint {
     }
 }
 
+/// The default of `fix_task_rounds`.
+pub const DEFAULT_FIX_TASK_ROUNDS: u32 = 3;
+
 /// The default of `[plan] predict_jobs`.
 pub const DEFAULT_PREDICT_JOBS: usize = 4;
 
@@ -462,6 +469,7 @@ pub const TOP: &[&str] = &[
     "json_union",
     "resolve",
     "max_fold",
+    "fix_task_rounds",
     "ci",
     "floor_where",
     "full_test_max_age",
@@ -531,6 +539,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
             "max_fold" => match v.as_integer() {
                 Some(n) if (1..=20).contains(&n) => c.max_fold = n as u32,
                 _ => p.push("max_fold: must be a whole number from 1 to 20".into()),
+            },
+            "fix_task_rounds" => match v.as_integer() {
+                Some(n) if (1..=20).contains(&n) => c.fix_task_rounds = n as u32,
+                _ => p.push("fix_task_rounds: must be a whole number from 1 to 20".into()),
             },
             "verify" => match v.as_str() {
                 Some("before") => c.verify = Verify::Before,
@@ -1383,6 +1395,19 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         }
         let err = parse("[on_red]\nladder = [\"fix\"]\nfix_attempts = \"3\"").unwrap_err();
         assert!(err.iter().any(|e| e.contains("must be 1 to 5")));
+    }
+
+    #[test]
+    fn fix_task_rounds_defaults_to_three_and_is_checked() {
+        assert_eq!(parse("mode = \"direct\"").unwrap().fix_task_rounds, 3);
+        assert_eq!(parse("fix_task_rounds = 5").unwrap().fix_task_rounds, 5);
+        for bad in ["0", "21", "\"3\""] {
+            let err = parse(&format!("fix_task_rounds = {bad}")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.contains("fix_task_rounds:")),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]
