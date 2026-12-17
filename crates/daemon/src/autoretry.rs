@@ -350,14 +350,18 @@ pub fn pass(d: &Arc<Daemon>) {
             continue;
         }
         // A diagnosis of the cause is running or its card is open: it decides what happens next.
-        if crate::diagcause::held(d, f.task) {
-            continue;
-        }
         let done = d
             .store
             .auto_retries_since(f.task, since)
             .unwrap_or_default()
             .len();
+        // A moved head or base tip is a new attempt, not a repeat: the diagnosis a repeat of the
+        // old signature started does not hold it back (#2921).
+        if crate::diagcause::held(d, f.task)
+            && (done == 0 || unchanged(d, f.project, f.task, &f.reason, since))
+        {
+            continue;
+        }
         match due(&d.cfg.auto_retry_delays, done, f.at_ms, now) {
             Due::Now => {}
             // The retries are used up: the task stays failed, and an agent looks at it (task 1111).

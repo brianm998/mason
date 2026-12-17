@@ -1027,6 +1027,10 @@ struct ProjectLandingCard: View {
             let color = batchSeverityColor(b.severity, theme)
             Text("Batch #\(b.id) · \(LandingCardText.batchSizeText(b))").font(theme.body(.semibold)).foregroundStyle(color)
             Text(b.stateText.isEmpty ? b.phase : b.stateText).font(theme.body()).foregroundStyle(color)
+            BadgeRow(model: model, chips: batchChips(LandingCards.batchBadges(b)),
+                     lines: LandingCards.batchBadges(b).keepsOut.map { "keeps out: \($0)" }
+                        + (LandingCards.batchBadges(b).waitsOn.isEmpty ? [] : ["waits on: \(LandingCards.batchBadges(b).waitsOn)"]),
+                     rankText: LandingCards.batchBadges(b).rankText)
             if b.steps.isEmpty {
                 Text(LandingCardText.timing(b)).font(theme.small()).foregroundStyle(theme.muted)
             } else {
@@ -1094,6 +1098,9 @@ struct ProjectLandingCard: View {
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
                 Text("\(g.heading) · \(g.size) · \(g.why)").font(theme.body(.semibold))
                 CloseWindowButton(model: model, project: card.project, tasks: g.tasks.count, shown: model.canCloseWindow(g))
+                BadgeRow(model: model, chips: groupChips(g),
+                         lines: g.keptApart + (g.waitsOn.isEmpty || g.waitsOn == g.starts ? [] : ["waits on: \(g.waitsOn)"]),
+                         rankText: g.rankText)
                 if !g.starts.isEmpty { Text("Starts: \(g.starts)").font(theme.small()).foregroundStyle(theme.muted) }
                 ForEach(g.tasks, id: \.self) { t in
                     LandingTaskCard(model: model, item: item(t))
@@ -1105,6 +1112,50 @@ struct ProjectLandingCard: View {
             Text("Queued").font(theme.body(.semibold))
             ForEach(rest, id: \.task) { i in
                 LandingTaskCard(model: model, item: i)
+            }
+        }
+    }
+}
+
+/// Chips for a planned group: rank, priority (the word), client-only. Nothing from an older daemon.
+func groupChips(_ g: LandingCards.PlannedGroupRows) -> [String] {
+    guard !(g.rankText.isEmpty && g.priority.isEmpty && !g.clientOnly && g.keptApart.isEmpty && g.waitsOn.isEmpty) else { return [] }
+    var c = [g.rank]
+    if !g.priority.isEmpty { c.append(g.priority) }
+    if g.clientOnly { c.append("client-only") }
+    return c
+}
+
+func batchChips(_ b: LandingCards.BatchBadges) -> [String] {
+    var c: [String] = []
+    if !b.priority.isEmpty { c.append(b.priority) }
+    if b.clientOnly { c.append("client-only") }
+    return c
+}
+
+/// Chips, the daemon's rank words and one linked line per reason (#2959); draws nothing when empty.
+struct BadgeRow: View {
+    let model: MonitorModel
+    let chips: [String]
+    let lines: [String]
+    let rankText: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        if !chips.isEmpty || !lines.isEmpty || !rankText.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                if !chips.isEmpty || !rankText.isEmpty {
+                    HStack(spacing: theme.spacingSmall) {
+                        ForEach(chips, id: \.self) { c in
+                            Text(c).font(theme.small(.semibold)).padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(Capsule().strokeBorder(theme.muted))
+                        }
+                        if !rankText.isEmpty { Text(rankText).font(theme.small()).foregroundStyle(theme.muted) }
+                    }
+                }
+                ForEach(lines, id: \.self) { l in
+                    LinkedText(model: model, text: l, font: theme.small(), color: theme.muted)
+                }
             }
         }
     }

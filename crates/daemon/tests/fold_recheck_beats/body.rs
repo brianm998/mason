@@ -13,8 +13,19 @@ use crate::support;
 use mason_core::progress::Progress;
 use mason_core::*;
 use std::process::{Child, Command};
+use std::time::Instant;
 use support::lw::*;
-use support::{bin, wait_for};
+use support::{bin, wait_for, wait_for_exact};
+
+/// The whole body's wait budget. Each wait below takes what is left of it, so four waits that
+/// each stall cannot add up to the runner's 3600 s limit (#3087).
+const BUDGET_S: u64 = 900;
+
+/// As `wait_for_exact`, with whatever is left of the body's one deadline.
+fn wait_within(start: Instant, what: &str, mut f: impl FnMut() -> bool) {
+    let left = BUDGET_S.saturating_sub(start.elapsed().as_secs()).max(1);
+    wait_for_exact(what, left, 50, &mut f);
+}
 
 const WORKFLOW: &str = "name: mason-run\non:\n  workflow_dispatch:\n";
 
@@ -114,6 +125,7 @@ fn members_in(w: &W, phase: &str) -> Vec<(TaskId, Progress)> {
 
 #[test]
 fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
+    let start = Instant::now();
     let fake = Fake::start();
     fake.artifact();
     // Round 1 stays out until the base has moved.
@@ -136,7 +148,7 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
     let b = w.task("two", &[("x/two.txt", "1")]);
 
     // Round 1 is out on GitHub: every member says what it is doing (s1444, #2183).
-    wait_for("round 1's run to show on every member", 240, || {
+    wait_within(start, "round 1's run to show on every member", || {
         let m = members_in(&w, "verifying");
         !m.is_empty()
             && m.iter()
@@ -149,7 +161,7 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
         .iter()
         .map(|(t, p)| (*t, p.alive_ms()))
         .collect();
-    wait_for("another answered poll of round 1's run", 240, || {
+    wait_within(start, "another answered poll of round 1's run", || {
         let m = members_in(&w, "verifying");
         !m.is_empty()
             && m.iter()
@@ -174,7 +186,7 @@ fn a_fold_re_check_on_github_shows_on_every_member_and_is_no_stall() {
     // checked by lint and build only (P4): no second GitHub run of the suites, which are owed.
     w.s.push_files(&[("other.txt", "o")], "develop moves");
     fake.remove("run-running");
-    wait_for("both to land", 240, || w.landed(a) && w.landed(b));
+    wait_within(start, "both to land", || w.landed(a) && w.landed(b));
     assert!(w.on_main("other.txt") && w.on_main("x/one.txt") && w.on_main("x/two.txt"));
     // The suites the fold did not run again are owed by the landed tasks.
     let owed = [a, b]
