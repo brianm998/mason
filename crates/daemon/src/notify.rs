@@ -236,7 +236,13 @@ pub struct Settings {
     /// `[speech] summarize_from`: this many or more announcements with speech, taken together,
     /// are read as one summary line. 0 turns folding off.
     pub summarize_from: usize,
+    /// `[notify] frozen_page_after_min`: a landing freeze is paged only after this long, so the
+    /// recovery ladder gets its chance first. 0 pages as soon as the ladder has run out.
+    pub frozen_page_ms: u64,
 }
+
+/// The default `[notify] frozen_page_after_min`, in minutes.
+pub const DEFAULT_FROZEN_PAGE_MIN: u64 = 60;
 
 /// The default `[speech] summarize_from`.
 pub const DEFAULT_SUMMARIZE_FROM: usize = 3;
@@ -266,11 +272,17 @@ impl Default for Settings {
             apns_has_device: false,
             long_wait_ms: DEFAULT_LONG_WAIT_MS,
             summarize_from: DEFAULT_SUMMARIZE_FROM,
+            frozen_page_ms: DEFAULT_FROZEN_PAGE_MIN * n::MINUTE_MS,
         }
     }
 }
 
 impl Settings {
+    /// Whether a phone channel (push through ntfy, or APNs with a registered device) is set up.
+    pub fn reaches_phone(&self) -> bool {
+        self.ntfy.is_some() || (self.apns.is_some() && self.apns_has_device)
+    }
+
     /// Whether an alert can reach the owner with no monitor open: push, email or a webhook is
     /// set up, or the daemon speaks with a command to speak with.
     pub fn reaches_without_monitor(&self) -> bool {
@@ -476,6 +488,20 @@ pub fn parse(src: &str) -> Result<Settings, String> {
                     viewers: t.get("viewers").and_then(|v| v.as_bool()).unwrap_or(false),
                     endpoint: text(t, "endpoint"),
                 });
+            }
+            "notify" => {
+                for (k, v) in t.iter() {
+                    match k {
+                        "frozen_page_after_min" => {
+                            s.frozen_page_ms = v
+                                .as_integer()
+                                .and_then(|i| u64::try_from(i).ok())
+                                .and_then(|m| m.checked_mul(n::MINUTE_MS))
+                                .ok_or("notify.frozen_page_after_min: a whole number of minutes, 0 or more")?;
+                        }
+                        other => return Err(format!("notify.toml: unknown setting notify.{other}")),
+                    }
+                }
             }
             "stall" => {
                 for (k, v) in t.iter() {
@@ -931,6 +957,18 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
                 these.contains(&Channel::Sound),
                 these.contains(&Channel::Speech),
             );
+            // A freeze nobody is lifting, with no phone to page: the daemon itself speaks, whether
+            // or not a monitor is open, and the monitors are not also told to speak it.
+            let direct = speech
+                && a.kind == "landing_frozen"
+                && !settings.reaches_phone()
+                && settings.daemon_speech
+                && !settings.speech_command.is_empty();
+            let speech = speech && !direct;
+            if direct {
+                speak_direct(d, &settings, &line);
+                record(d, &a.key, a.since, Channel::Speech, delivery, Ok(()), now);
+            }
             if sound || speech {
                 let key = format!(
                     "alert:{}:{}:{}:{}{}",
@@ -981,6 +1019,21 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
     crate::testing_pause::speak(d, now);
     announce_landed(d, &settings, now);
     daemon_speech(d, &settings, now);
+}
+
+/// Say one line with the configured speech command at once, off the dispatcher's thread. Nothing
+/// is said when no command is set.
+fn speak_direct(d: &Daemon, s: &Settings, line: &str) {
+    let Some((program, args)) = s.speech_command.split_first() else {
+        return;
+    };
+    let (program, args, line) = (program.clone(), args.to_vec(), line.to_string());
+    let limit = d.cfg.speech_timeout;
+    let _ = std::thread::Builder::new()
+        .name("speech-direct".into())
+        .spawn(move || {
+            run_audio_command(Command::new(program).args(args).arg(line), limit);
+        });
 }
 
 /// A monitor has claimed. An alert that is live, unacknowledged and never heard (its

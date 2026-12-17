@@ -85,6 +85,13 @@ pub fn choose(
     picked
 }
 
+/// Is a hold of this kind stopped for waiting work? Debt payments are; the coverage map's run
+/// (`map`) is not: it saves more runner time than it uses, so stopping it costs more than it
+/// frees.
+pub fn yieldable(kind: &str) -> bool {
+    kind == "debt"
+}
+
 /// One pass: stop the debt runs that waiting work is blocked on. Returns how many it stopped.
 pub fn yield_debts(d: &Arc<Daemon>) -> usize {
     let (waiters, free) = d.broker.runner_waiters();
@@ -92,7 +99,7 @@ pub fn yield_debts(d: &Arc<Daemon>) -> usize {
         return 0;
     }
     let holds = crate::remote::running_holds(&crate::remote::holds_dir(&d.cfg.hosts_dir()));
-    let debts: Vec<_> = holds.into_iter().filter(|h| h.kind == "debt").collect();
+    let debts: Vec<_> = holds.into_iter().filter(|h| yieldable(&h.kind)).collect();
     let runs: Vec<DebtRun> = debts
         .iter()
         .map(|h| DebtRun {
@@ -113,7 +120,7 @@ pub fn yield_debts(d: &Arc<Daemon>) -> usize {
         // A run this daemon is waiting on stops through its own check; one adopted after a
         // restart has no waiter, so its GitHub run is cancelled here and its units freed.
         if !crate::suites::yield_run(&h.key, &to) {
-            if crate::remote::cancel_record(d, &h.record) {
+            if crate::remote::cancel_record(d, &h.record, &format!("yield to {to}")) {
                 d.broker.take_over_remote(&h.key);
             } else {
                 continue;
@@ -176,6 +183,24 @@ mod tests {
         };
         assert!(choose(std::slice::from_ref(&flex), &free(1), &runs).is_empty());
         assert_eq!(choose(&[flex], &free(0), &runs).len(), 1);
+    }
+
+    #[test]
+    fn a_map_run_is_never_stopped_for_waiting_work() {
+        let all = [("map", run("map", 10, 50)), ("debt", run("debt", 10, 10))];
+        let runs: Vec<DebtRun> = all
+            .into_iter()
+            .filter(|(k, _)| yieldable(k))
+            .map(|(_, r)| r)
+            .collect();
+        let p = choose(&[waiter("#1 check", 10)], &free(0), &runs);
+        assert_eq!(keys(&runs, &p), ["debt"]);
+        let only_map: Vec<DebtRun> = [("map", run("map", 10, 50))]
+            .into_iter()
+            .filter(|(k, _)| yieldable(k))
+            .map(|(_, r)| r)
+            .collect();
+        assert!(choose(&[waiter("#1 check", 10)], &free(0), &only_map).is_empty());
     }
 
     #[test]
