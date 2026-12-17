@@ -20,6 +20,14 @@ pub fn short_tempdir() -> std::io::Result<tempfile::TempDir> {
 /// The `step-host` binary. It belongs to another package, so cargo only builds
 /// it for `cargo test --workspace`; build it on demand otherwise.
 pub fn step_host_bin() -> PathBuf {
+    // A sharded run's build job shipped the binaries (`scripts/test-shard.py --prebuilt`) and
+    // names where they are: a nested build here would recompile the workspace.
+    if let Some(dir) = std::env::var_os("MASON_PREBUILT_BINS") {
+        let bin = PathBuf::from(dir).join("step-host");
+        if bin.exists() {
+            return bin;
+        }
+    }
     let exe = std::env::current_exe().unwrap();
     let target = exe.parent().unwrap().parent().unwrap(); // target/debug
     let bin = target.join("step-host");

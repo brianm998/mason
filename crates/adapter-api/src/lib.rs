@@ -583,6 +583,21 @@ pub struct AgentCaps {
     pub model_on_resume: bool,
     /// Model names worth offering (aliases the CLI takes); any other name may still be typed.
     pub models: Vec<String>,
+    /// What the CLI itself says about each of its models (Codex's own catalogue): the
+    /// efforts each takes and its default. Empty when the adapter has no such source.
+    pub model_efforts: Vec<ModelInfo>,
+}
+
+/// One model in a CLI's own catalogue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub slug: String,
+    pub display_name: String,
+    /// The CLI lists it for choosing (a hidden model is known but not offered).
+    pub offered: bool,
+    /// The efforts this model takes, weakest first as the catalogue gives them.
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
 }
 
 #[derive(Debug)]

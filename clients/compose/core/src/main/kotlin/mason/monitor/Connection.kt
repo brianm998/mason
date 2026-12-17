@@ -77,7 +77,10 @@ class MonitorConnection(
                 else ui.execute { model.disconnected() }
             }
             if (!running) break
-            Thread.sleep((policy.nextPauseSeconds() * 1000).toLong().coerceAtLeast(1))
+            var pauseMs = (policy.nextPauseSeconds() * 1000).toLong().coerceAtLeast(1)
+            // A planned restart: try once right when the daemon is due back.
+            model.restartRetryWaitMs(System.currentTimeMillis())?.let { if (it < pauseMs) pauseMs = it.coerceAtLeast(1) }
+            Thread.sleep(pauseMs)
         }
     }
 
