@@ -695,6 +695,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
     }
+    /** Take the stored, app-wide mute choice (a window that becomes the primary); nothing is written. */
+    fun adoptMute(v: Boolean) { muted = v }
     fun toggleMute() {
         muted = !muted
         prefs.setBool(KEY_MUTE, muted)
@@ -718,6 +720,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** This monitor's name when it asks to speak; one per launch. */
     val clientId: String = java.util.UUID.randomUUID().toString()
     private var lastClaim = 0L
+    /** False for a secondary window (task 3058): only the primary asks to speak, so the daemon
+     *  never picks a silent window as the speaker. */
+    var claimsToSpeak = true
+
+    /** A new window opens where [other] is (its page and project filter) and goes its own way from there. */
+    fun adoptPlace(other: MonitorModel) {
+        if (project != other.project) project = other.project
+        if (other.page != Page.Home) go(other.page)
+    }
 
     /**
      * Called about once a second by the app: the lost-connection clock, and every few seconds a
@@ -727,7 +738,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (clockMs != nowMs) clockMs = nowMs
         announcer.check(nowMs)
         expireUnanswered(nowMs)
-        if (connected && nowMs - lastClaim >= CLAIM_EVERY_MS) {
+        if (connected && claimsToSpeak && nowMs - lastClaim >= CLAIM_EVERY_MS) {
             lastClaim = nowMs
             raw("POST", "/announce/claim", id = "announce", json = announcer.claimBody(clientId))
         }
@@ -2089,6 +2100,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
         const val KEY_SIDEBAR_HIDDEN = "sidebarHidden"
+        /** What one window keeps for itself (see [WindowPreferences]); everything else is shared. */
+        fun isPerWindow(key: String) = key == KEY_SIDEBAR || key == KEY_SIDEBAR_HIDDEN ||
+            key.startsWith(LandingCards.WIDTH_KEY_PREFIX) || key.startsWith("taskCard.size.")
         /** Text zoom stops scaling the panel here, as before. */
         const val SIDEBAR_SCALE_CAP = 1.5
         fun clampSidebar(w: Double): Double =

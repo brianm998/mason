@@ -895,6 +895,15 @@ android = "n/a"
 platform_reason = "The iPad's NavigationSplitView already has the system sidebar button and the iPhone has no sidebar"
 android_reason = "A phone has no side panel: the sidebar is its own screen"
 
+[feature.independent-windows]
+description = "File > New Window (Cmd+N on a Mac, Ctrl+N elsewhere) opens an independent desktop window with its own page, history, project filter, sidebar state and subscription; only the first window speaks; View, Go and Add Project act on the focused window"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "n/a"
+platform_reason = "iPad multi-window scenes are a follow-up; the desktop apps are done"
+android_reason = "A phone shows one window"
+
 [feature.phone-tab-layout]
 description = "On an iPhone the app is a tab bar (Home, Tasks, Landing, More) with search and an attention badge on the tab"
 swift = "n/a"

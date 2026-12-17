@@ -21,11 +21,14 @@ public struct RootView: View {
     #endif
 
     let features: PlatformFeatures
+    /// The desktop app routes `mason://` links itself, to the most recently focused window.
+    let handlesURLs: Bool
 
     /// `features` is what the platform offers: the Mac's everything, or the iPad's subset.
-    public init(model: MonitorModel, features: PlatformFeatures = .mac) {
+    public init(model: MonitorModel, features: PlatformFeatures = .mac, handlesURLs: Bool = true) {
         self.model = model
         self.features = features
+        self.handlesURLs = handlesURLs
     }
 
     public var body: some View {
@@ -41,7 +44,7 @@ public struct RootView: View {
         .environment(\.features, features)
         .foregroundStyle(theme.text)
         .background(theme.background)
-        .onOpenURL { model.open(url: $0) }
+        .onOpenURL { if handlesURLs { model.open(url: $0) } }
         .onAppear { SharedTick.shared.model = model }
         #if !canImport(AppKit)
         .onChange(of: scenePhase, initial: true) { _, phase in SharedTick.shared.setVisible(phase == .active) }

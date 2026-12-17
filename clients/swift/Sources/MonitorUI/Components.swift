@@ -1735,7 +1735,7 @@ final class SharedTick: ObservableObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 let v = NSApp.occlusionState.contains(.visible)
-                self?.model?.visible = v
+                self?.setModelsVisible(v)
                 self?.visible = v
                 self?.update()
             }
@@ -1745,10 +1745,25 @@ final class SharedTick: ObservableObject {
 
     /// iOS: the root view reports the scene phase here (active means visible).
     /// The model that is told the same thing (task #973): one notion of "visible".
-    weak var model: MonitorModel?
+    /// Every window of the desktop monitor registers its own model (task 3058); the last one
+    /// registered is `model`.
+    var model: MonitorModel? {
+        get { models.last?.value }
+        set {
+            models.removeAll { $0.value == nil || $0.value === newValue }
+            if let m = newValue { models.append(WeakModel(value: m)) }
+        }
+    }
+    private struct WeakModel { weak var value: MonitorModel? }
+    private var models: [WeakModel] = []
+
+    private func setModelsVisible(_ v: Bool) {
+        models.removeAll { $0.value == nil }
+        for m in models { m.value?.visible = v }
+    }
 
     func setVisible(_ v: Bool) {
-        model?.visible = v
+        setModelsVisible(v)
         guard visible != v else { return }
         visible = v
         update()

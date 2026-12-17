@@ -82,7 +82,8 @@ object LandingCards {
     /** The width after dragging an edge by [dx] (right is positive): the right edge moves with the pointer, the left against it. */
     fun dragged(width: Double, dx: Double, leftEdge: Boolean): Double = clampWidth(if (leftEdge) width - dx else width + dx)
 
-    fun widthKey(project: String) = "landing.card.width.$project"
+    const val WIDTH_KEY_PREFIX = "landing.card.width."
+    fun widthKey(project: String) = WIDTH_KEY_PREFIX + project
 
     // ---- task cards (#2223, the Compose port of #2220) ----
     /** The width of a project card's drag strip, each side. */

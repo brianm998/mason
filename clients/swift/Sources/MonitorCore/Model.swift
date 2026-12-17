@@ -593,6 +593,10 @@ public final class MonitorModel {
         static let mute = "muted"
         static let sidebarWidth = "sidebarWidth"
         static let sidebarHidden = "sidebarHidden"
+        /// What one window keeps for itself (see WindowPreferences); everything else is shared.
+        public static func isPerWindow(_ key: String) -> Bool {
+            key == sidebarWidth || key == sidebarHidden || key.hasPrefix(LandingCards.widthKeyPrefix)
+        }
         static func section(_ s: String) -> String { "section.\(s).expanded" }
         static func pause(project: String, mode: String) -> String { "paused:\(project):\(mode)" }
         static let pauseIndex = "paused.collapsed.keys"
@@ -626,7 +630,7 @@ public final class MonitorModel {
         announcer.check(now: now)
         expireUnanswered(now: now)
         if daemonDown != announcer.daemonDown { daemonDown = announcer.daemonDown }
-        if connected, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
+        if connected, claimsToSpeak, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
             lastClaim = now
             raw("POST", "/announce/claim", json: announcer.claimBody(client: clientId))
         }
@@ -635,6 +639,9 @@ public final class MonitorModel {
             refreshStandingApprovals()
         }
     }
+    /// False for a secondary window (task 3058): only the primary asks to speak, so the daemon
+    /// never picks a silent window as the speaker.
+    @ObservationIgnored public var claimsToSpeak = true
     @ObservationIgnored private var lastClaim = Date.distantPast
     static let claimEvery: TimeInterval = 3
 
@@ -705,6 +712,12 @@ public final class MonitorModel {
     /// and is saved into the history only when the page is left.
     @ObservationIgnored public private(set) var liveScroll: Double = 0
     public func reportScroll(_ y: Double) { liveScroll = max(0, y) }
+
+    /// A new window opens where `other` is (its page and project filter) and goes its own way from there.
+    public func adoptPlace(of other: MonitorModel) {
+        if project != other.project { project = other.project }
+        if other.page != .home { go(other.page) }
+    }
 
     private func navigate(_ f: (inout NavHistory, Double) -> Void) {
         let before = history.visit
