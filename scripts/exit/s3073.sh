@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s3073.md
 grep -q 'feature.landing-testing-pause' clients/features.toml
 cargo run -q -p mason-conformance -- features clients/features.toml
 

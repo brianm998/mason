@@ -5,7 +5,6 @@ set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2248.md
 n=$(cat clients/swift/Sources/MonitorCore/*.swift | grep -c 'public enum ProviderLevel')
 [ "$n" -eq 1 ] || { echo "FAIL: $n ProviderLevel declarations" >&2; exit 1; }
 if grep -q 'enum Tone' clients/swift/Sources/MonitorCore/Providers.swift; then

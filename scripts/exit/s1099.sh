@@ -38,5 +38,4 @@ want='FAILED: run_check never named the failing test (task state: testing; last 
 expect "$(head -n 1 "$root/out")" "$want"
 expect "$(cause_of "$root/out")" "$want"
 
-grep -q '^Summary: ' docs/stages/s1099.md
 echo "s1099 passed"

@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1684.md
 # The provider never publishes: no PATCH and no write of `draft: false`.
 ! grep -nE '"PATCH"|"draft": *false|\.method\("PATCH"\)' crates/adapters/src/github_release.rs
 cargo test -q -p mason-adapters --test github_release

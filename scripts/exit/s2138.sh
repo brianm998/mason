@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2138 exit test: the handoff stuck paths (task 2097): an answer enters the step's own state,
 # explore returns are capped, a reviewer's question fails its step, recovery starts again after
 # "no session started", and each wait_for dead end reaches recovery.

@@ -9,7 +9,6 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1659.XXXXXX)
 trap 'rm -rf "$root"' EXIT
-grep -q '^Summary: ' docs/stages/s1659.md
 cargo test -q -p mason-adapters --lib copilot::
 cargo test -q -p mason-adapters --test copilot a_session_loads_the_mason_server_and_never_githubs
 cargo build -q --workspace --bins

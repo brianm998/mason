@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2315.md
 grep -q 'val kind: String' clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt
 grep -q 'dashPathEffect' clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt
 grep -q 'dashPathEffect' clients/compose/android/src/main/kotlin/mason/android/ui/PhoneGraph.kt

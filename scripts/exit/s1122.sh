@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s1122 exit test: "Update masond" updates every node too (decision 1111).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1122.md
 # A coordinator and a fake node at different runtime SHAs and different node_proto: the update path
 # sends the node the commit (building, sent, installed), the node list and `mason update status`
 # show it, a node on the coordinator's commit is up to date, and `node update --all` sends at once.

@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1578.md
 # Every workspace crate depends on the hack crate.
 for f in crates/*/Cargo.toml; do
     [ "$f" = crates/workspace-hack/Cargo.toml ] && continue

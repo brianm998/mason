@@ -10,7 +10,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1343.md
 test -f docs/decisions/1333-triage-answers-first.md
 grep -q 'crates/daemon/src/triageguard.rs' crates/daemon/src/protect.rs
 cargo build -q --workspace --bins

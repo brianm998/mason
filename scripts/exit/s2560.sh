@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2560 exit test (task #2389): an import swap, a `mod` line, a macro or a new source file no
 # longer selects nothing: the package runs whole with its dependents' test targets.
 set -euo pipefail

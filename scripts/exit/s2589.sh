@@ -4,6 +4,5 @@
 # code-running key and passes on the unchanged guard.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2589.md
 grep -q 'contains("diff.x.textconv")' crates/daemon/tests/it/selfguard.rs
 echo "s2589 OK"

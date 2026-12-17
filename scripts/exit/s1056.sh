@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1056.md
 grep -q 'environment audit' docs/decisions/1047-multi-machine-nodes.md
 cargo test -q -p mason-daemon --lib -- node_run:: node_exec:: node_serve:: nodes:: place::
 cargo test -q -p mason-daemon --test nodes

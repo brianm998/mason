@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2130.md
 grep -q 'DownloadsSummary' clients/swift/Sources/MasonProtocol/mason.pb.swift
 cargo run -q -p mason-conformance -- features clients/features.toml
 

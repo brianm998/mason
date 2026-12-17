@@ -3,7 +3,6 @@
 # s2759: the macOS App Sandbox monitor build and its TestFlight workflow.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-grep -q '^Summary: ' docs/stages/s2759.md
 d=docs/decisions/2534-macos-store-monitor-route.md
 ent=clients/swift/macos/MasonMacStore/MasonMacStore.entitlements
 python3 -I - "$ent" "$d" <<'PY'

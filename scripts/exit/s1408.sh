@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1408.md
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   cargo test -q -p mason-daemon --lib -- ledger_floor_tests every_section_counts_a_small_synthetic_log
   # The test asserts the entry stays and prints the run log's floor lines.

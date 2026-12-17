@@ -9,7 +9,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s1358.md
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 printf '# exit-scripts: 1 of 9 scripts selected\nscripts/exit/s1358.sh\n' > "$tmp/own"

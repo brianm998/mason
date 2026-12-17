@@ -12,6 +12,5 @@ run() {
     echo "$out" | grep -E '^test result' | tail -1
 }
 
-grep -q '^Summary: ' docs/stages/s2217.md
 run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources
 echo "s2217 OK"

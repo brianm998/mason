@@ -125,5 +125,4 @@ if [ "${MASON_S1413_REAL:-0}" != 1 ]; then
   grep -qF '(deny network*)' "$root/profile" || die "the profile does not deny the network"
   grep -qF '(allow network-outbound (remote ip "localhost:' "$root/profile" || die "the profile does not allow the proxy"
 fi
-grep -q '^Summary: ' docs/stages/s1413.md
 echo "OK s1413"

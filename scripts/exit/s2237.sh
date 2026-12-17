@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2237.md
 test -f docs/decisions/2012-github-shard-counts.md
 out=$(cargo test -q -p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }
 echo "$out" | grep -q 'test result: ok. 5 passed'

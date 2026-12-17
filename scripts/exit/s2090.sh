@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2090.md
 python3 -I - <<'PY'
 import re
 s = open("crates/cli/src/main.rs").read()

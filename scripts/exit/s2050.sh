@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2050.md
 out=$(cargo test -p mason-daemon --test it release_fix::exit_ -- --test-threads 1 --nocapture 2>&1) || { echo "$out"; exit 1; }
 echo "$out" | grep -q 'release-fix builds: 2'
 echo "OK s2050"

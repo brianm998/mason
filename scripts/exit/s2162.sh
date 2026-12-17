@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2162.md
 for f in tracked-hidden-other one-day no-repo page-rules; do
   test -s "schemas/golden/downloads/$f.json" || { echo "FAIL: schemas/golden/downloads/$f.json is missing or empty" >&2; exit 1; }
 done

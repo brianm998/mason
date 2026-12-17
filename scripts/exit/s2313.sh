@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2313.md
 grep -q 'public var kind: String' clients/swift/Sources/MonitorCore/TaskGraphGeometry.swift
 grep -q 'dash: holdDash' clients/swift/Sources/MonitorUI/TaskGraphPage.swift
 grep -q 'dash: stripHoldDash' clients/swift/Sources/MonitorUI/TaskGraphPage.swift

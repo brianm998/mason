@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # Stage 2527 exit test: a batch's suites run on the node whatever the host's load or disk.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

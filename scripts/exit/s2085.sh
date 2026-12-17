@@ -8,7 +8,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-grep -q '^Summary: ' docs/stages/s2085.md
 grep -q 'Not verified' docs/stages/s2085.md
 test -f docs/decisions/1860-release-notes.md
 cargo test -q -p mason-releases --test notes

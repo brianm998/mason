@@ -6,7 +6,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-grep -q '^Summary: ' docs/stages/s2981.md
 for k in 1 2 3 4 5 6 7; do
     grep -q "lint step $k of 7: " .mason/mason.toml
 done

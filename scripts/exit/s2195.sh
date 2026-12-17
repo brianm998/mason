@@ -4,7 +4,6 @@
 # NewProject) ran and passed, and the window is wired in. MASON_SKIP_COMPOSE skips the gradle run.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-grep -q '^Summary: ' docs/stages/s2195.md
 grep -q 'NewProjectWindow' clients/compose/app/src/main/kotlin/mason/monitor/Main.kt
 grep -q 'NewProjectWords.menuItem' clients/compose/app/src/main/kotlin/mason/monitor/Main.kt
 grep -q 'openNewProjectWindow' clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt

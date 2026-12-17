@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: cargo-only
 # s2810 exit test: a lint compile error is blamed by its cause, and a blame the next round
 # disproves is dropped.
 set -euo pipefail
