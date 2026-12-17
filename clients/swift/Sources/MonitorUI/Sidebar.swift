@@ -329,64 +329,9 @@ struct RowView: View, Equatable {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
         #endif
-        let status = TaskCardContent.status(forState: row.state)
-        let tone = GraphTone(status: status)
         let badge = TaskBadgeStyle(row.hasBadge ? row.badge : nil)
-        let shape = RoundedRectangle(cornerRadius: SidebarCardLook.radius)
         VStack(alignment: .leading, spacing: 0) {
-            Button { go(.task(row.id)) } label: {
-                VStack(alignment: .leading, spacing: 0) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
-                            Text(row.key).font(theme.body(.semibold)).underline().fixedSize()
-                            Text(row.title).font(theme.body()).underline().lineLimit(2)
-                        }
-                        Text("\(row.project), \(activity)")
-                            .font(theme.small()).opacity(0.9).lineLimit(2)
-                        if let mark = MonitorModel.runOnMarker(row) {
-                            Text(mark).font(theme.small()).opacity(0.9)
-                                .accessibilityIdentifier("row:\(row.id):run-on")
-                        }
-                        if let account {
-                            Text(account).font(theme.small()).opacity(0.9).lineLimit(1)
-                                .accessibilityIdentifier("row:\(row.id):account")
-                        }
-                        if !row.proposal.isEmpty {
-                            Text(row.proposal).font(theme.small()).opacity(0.9)
-                                .accessibilityIdentifier("row:\(row.id):proposal")
-                        }
-                        if showMarks, let marks = TaskCardContent(row: row).marks {
-                            Text(marks).font(theme.small()).opacity(0.9)
-                                .accessibilityIdentifier("row:\(row.id):marks")
-                        }
-                        metaLine
-                        LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
-                            if let c = cells.running { ProgressLine(clock: clock, cell: c, tint: theme.background) }
-                        }
-                    }
-                    .padding(.leading, TaskCardLayout.leftPad).padding(.top, TaskCardLayout.topPad)
-                    .padding(.trailing, TaskCardLayout.rightPad).padding(.bottom, 4)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
-                        if let bar = GraphProgressBar(cells: cells, status: status) {
-                            CardBarView(bar: bar, showCount: false, theme: theme)
-                        } else {
-                            Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false))
-                        }
-                    }
-                }
-                .foregroundStyle(theme.background)
-                .background(shape.fill(theme.graph(tone, waiting: !row.waitingOn.isEmpty)))
-                .clipShape(shape)
-                .overlay(alignment: .topTrailing) {
-                    if let badge {
-                        TaskBadgeView(style: badge, diameter: 14).padding(3)
-                            .accessibilityIdentifier("row:\(row.id):badge")
-                    }
-                }
-                .overlay { if selected { shape.strokeBorder(theme.accent, lineWidth: SidebarCardLook.ring) } }
-                .contentShape(Rectangle())
-            }
+            Button { go(.task(row.id)) } label: { cardLabel }
             .buttonStyle(.plain).touchTarget()
             .pointingHand()
             #if !canImport(AppKit)
@@ -434,6 +379,64 @@ struct RowView: View, Equatable {
             + (row.waitingOn.isEmpty ? "" : ", " + CardFade.phrase(waitingOn: row.waitingOn))
             + (badge.map { ", " + $0.spoken } ?? ""))
         .accessibilityIdentifier("row:\(row.state):\(row.id)")
+    }
+
+    private var cardLabel: some View {
+        let status = TaskCardContent.status(forState: row.state)
+        let tone = GraphTone(status: status)
+        let badge = TaskBadgeStyle(row.hasBadge ? row.badge : nil)
+        let shape = RoundedRectangle(cornerRadius: SidebarCardLook.radius)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: theme.spacingSmall) {
+                    Text(row.key).font(theme.body(.semibold)).underline().fixedSize()
+                    Text(row.title).font(theme.body()).underline().lineLimit(2)
+                }
+                Text("\(row.project), \(activity)")
+                    .font(theme.small()).opacity(0.9).lineLimit(2)
+                if let mark = MonitorModel.runOnMarker(row) {
+                    Text(mark).font(theme.small()).opacity(0.9)
+                        .accessibilityIdentifier("row:\(row.id):run-on")
+                }
+                if let account {
+                    Text(account).font(theme.small()).opacity(0.9).lineLimit(1)
+                        .accessibilityIdentifier("row:\(row.id):account")
+                }
+                if !row.proposal.isEmpty {
+                    Text(row.proposal).font(theme.small()).opacity(0.9)
+                        .accessibilityIdentifier("row:\(row.id):proposal")
+                }
+                if showMarks, let marks = TaskCardContent(row: row).marks {
+                    Text(marks).font(theme.small()).opacity(0.9)
+                        .accessibilityIdentifier("row:\(row.id):marks")
+                }
+                metaLine
+                LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
+                    if let c = cells.running { ProgressLine(clock: clock, cell: c, tint: theme.background) }
+                }
+            }
+            .padding(.leading, TaskCardLayout.leftPad).padding(.top, TaskCardLayout.topPad)
+            .padding(.trailing, TaskCardLayout.rightPad).padding(.bottom, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            LiveProgress(live: store.entry(row.id), fallback: row.progress) { cells in
+                if let bar = GraphProgressBar(cells: cells, status: status) {
+                    CardBarView(bar: bar, showCount: false, theme: theme)
+                } else {
+                    Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false))
+                }
+            }
+        }
+        .foregroundStyle(theme.background)
+        .background(shape.fill(theme.graph(tone, waiting: !row.waitingOn.isEmpty)))
+        .clipShape(shape)
+        .overlay(alignment: .topTrailing) {
+            if let badge {
+                TaskBadgeView(style: badge, diameter: 14).padding(3)
+                    .accessibilityIdentifier("row:\(row.id):badge")
+            }
+        }
+        .overlay { if selected { shape.strokeBorder(theme.accent, lineWidth: SidebarCardLook.ring) } }
+        .contentShape(Rectangle())
     }
 
     /// The time / typical / cells / model / icon line, in one `MetaLayout` (one measurement per
