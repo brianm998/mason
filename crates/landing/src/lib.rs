@@ -8,6 +8,7 @@
 //! all remote git work; agents never fetch or push.
 
 pub mod agent;
+pub mod ahead;
 pub mod appendonly;
 pub mod audit;
 pub mod batch;

@@ -127,12 +127,30 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
 @Composable
 private fun Heading(text: String) = Text(text, Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 4.dp), style = MaterialTheme.typography.titleMedium)
 
+/** What Home's Needs you line says: "1 question needs you" / "N questions need you"; null with none. */
+fun phoneNeedsYouLine(home: HomeView?): String? {
+    val n = home?.attention?.size ?: 0
+    if (n == 0) return null
+    return if (n == 1) "1 question needs you" else "$n questions need you"
+}
+
 @Composable
 private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
     val home = model.home
     Text(home?.status ?: model.header?.status.orEmpty(), Modifier.padding(16.dp), style = MaterialTheme.typography.titleLarge)
+    if (home == null) { MiniTaskGraph(model, open); return }
+    phoneNeedsYouLine(home)?.let { line ->
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+            Text(line, Modifier.testTag("home:question-count"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyLarge)
+            OutlinedButton(onClick = { open(Page.Section("needs_attention")) }, Modifier.testTag("home:needs-you")) { Text("Open Needs you") }
+        }
+    }
+    Heading("Stages")
+    for (s in home.stages) {
+        val p = Page.sectionPage(s.state)
+        NavRow("${s.title.ifEmpty { s.state }} (${s.count})") { p?.let(open) }
+    }
     MiniTaskGraph(model, open)
-    if (home == null) return
     home.queue_hold?.let { h ->
         Text(h.summary, Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
@@ -140,20 +158,59 @@ private fun HomePage(model: MonitorModel, open: (Page) -> Unit) {
             Text(mason.monitor.QueueWait.lease(it, model.daemonNow()), Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
         }
     }
-    if (home.attention.isNotEmpty()) {
-        Heading("Needs you")
-        for (a in home.attention) a.task?.let { TaskRowItem(it, model.accountCount) { open(Page.Task(it.id)) } }
-    }
-    if (home.active.isNotEmpty()) {
-        Heading("Active models")
-        for (m in home.active) Text("${m.display.ifEmpty { m.model }}  ·  #${m.task}", Modifier.padding(horizontal = 24.dp, vertical = 4.dp))
-    }
+    HomeLanding(model, open)
+    HomeHosts(model, home, open)
     model.placementText(PlacementScope.Global)?.let { Text("Runs on: $it", Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall) }
-    SessionStepper(model, home)
-    Heading("Stages")
-    for (s in home.stages) {
-        val p = Page.sectionPage(s.state)
-        NavRow("${s.title.ifEmpty { s.state }} (${s.count})") { p?.let(open) }
+}
+
+/** The Landing preview: a heading that opens Landing, a block per busy project, then the button. The LANDING view is subscribed while Home shows (Connection.kt). */
+@Composable
+private fun HomeLanding(model: MonitorModel, open: (Page) -> Unit) {
+    val cards = model.landing?.cards.orEmpty()
+    val preview = remember(cards) { LandingPreview(cards) }
+    Row(Modifier.fillMaxWidth().clickable { open(Page.Landing) }) { Heading("Landing") }
+    if (preview.isEmpty) {
+        Text("Nothing is landing.", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium)
+    }
+    for (p in preview.projects) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("home:landing-project:${p.name}")) {
+            Text(p.name, style = MaterialTheme.typography.titleSmall)
+            p.batchSummaries.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+            Text("${p.queuedCount} queued", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            p.attentionLines.forEach { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            p.tasks.forEach { t ->
+                model.sectionRows("landing").firstOrNull { it.id == t.task }?.let { r -> TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) } }
+                    ?: Text("${t.key} ${t.title}".trim(), Modifier.clickable { open(Page.Task(t.task)) }.padding(horizontal = 24.dp, vertical = 4.dp))
+            }
+            if (p.moreTasks > 0) Text("+${p.moreTasks}", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (preview.moreProjects > 0) Text("+${preview.moreProjects} more projects", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+    preview.waitingLine?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodyMedium) }
+    OutlinedButton(onClick = { open(Page.Landing) }, Modifier.padding(horizontal = 16.dp).testTag("home:open-landing")) { Text("Open landing queue") }
+}
+
+/** One host as a card: its title and status, a row per task running there with its run lines, plain lines for other runs, "idle". */
+@Composable
+private fun HomeHosts(model: MonitorModel, home: HomeView, open: (Page) -> Unit) {
+    val hosts = Hosts.visible(home) ?: return
+    Heading("Hosts")
+    val now = model.daemonNow()
+    for (h in hosts) {
+        Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("hosts:${h.kind}:${h.name}")) {
+            Column(Modifier.padding(vertical = 8.dp)) {
+                Text(Hosts.title(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleSmall)
+                Text(Hosts.count(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                val cards = Hosts.cards(h)
+                for (c in cards.tasks) {
+                    Column(Modifier.testTag("hosts:card:${h.name.ifEmpty { h.kind }}:${c.row.id}")) {
+                        TaskRowItem(c.row, model.accountCount) { open(Page.Task(c.row.id)) }
+                        for (r in c.runs) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 32.dp), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                for (r in cards.other) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
@@ -280,6 +337,7 @@ private fun ReleasesPage(model: MonitorModel) {
 
 @Composable
 private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
+    model.home?.let { SessionStepper(model, it) }
     val u = model.usage
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)
