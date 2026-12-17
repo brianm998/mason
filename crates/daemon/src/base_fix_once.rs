@@ -14,9 +14,10 @@ fn short(tip: &str) -> &str {
 }
 
 /// The check a red base names: the first failed suite, or `landing` when none is named.
-pub fn check_name(failed: &[String]) -> String {
+pub fn check_name(failed: &std::collections::BTreeSet<String>) -> String {
     failed
-        .first()
+        .iter()
+        .next()
         .cloned()
         .unwrap_or_else(|| "landing".to_string())
 }
@@ -30,7 +31,7 @@ pub fn first_error(notes: &[String]) -> String {
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let key = |l: &&str| {
+    let key = |l: &&&str| {
         let low = l.to_lowercase();
         ["error", "panicked", "assert", "has no ", "failed", "missing"]
             .iter()
