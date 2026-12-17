@@ -79,6 +79,8 @@ pub(crate) enum Failure {
     Refused(String),
     TimedOut,
     Unrepaired(String),
+    /// The owner stopped the batch (abandon, Force, Land now) while the repair ran.
+    Stopped(String),
 }
 
 impl Failure {
@@ -87,10 +89,12 @@ impl Failure {
             Self::Refused(why) => ("refused by gate", why),
             Self::TimedOut => ("timed out", "the repair exceeded its time limit"),
             Self::Unrepaired(why) => ("still red", why),
+            Self::Stopped(why) => ("stopped", why),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn session(
     d: &Daemon,
     p: &ProjectCfg,
@@ -99,6 +103,7 @@ pub(crate) fn session(
     context: &str,
     repairable: &[String],
     time_left: Duration,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<(), Failure> {
     let prompt = format!("{}\n\n{context}", instructions(repairable));
     let before = git::rev_parse(wt, "HEAD").ok();
@@ -114,6 +119,7 @@ pub(crate) fn session(
             None,
         ),
         Some((format!("b{batch}"), "repair session".to_string())),
+        stop,
     );
     // What the session left, kept for the result the ladder records next (s2959).
     let after = git::rev_parse(wt, "HEAD").ok();
@@ -138,6 +144,7 @@ pub(crate) fn session(
     match end {
         End::TimedOut => return Err(Failure::TimedOut),
         End::Failed(why) => return Err(Failure::Unrepaired(why)),
+        End::Stopped(why) => return Err(Failure::Stopped(why)),
         End::Done => {}
     }
     if let Some(decision) = text
@@ -156,8 +163,12 @@ pub(crate) fn mechanical(
     commands: &[&str],
     began: Instant,
     timeout: Duration,
+    stop: Option<&crate::conflictagent::StopCheck<'_>>,
 ) -> Result<bool, Failure> {
     for command in commands {
+        if let Some(why) = stop.and_then(|f| f()) {
+            return Err(Failure::Stopped(why));
+        }
         let limit = remaining(began, timeout)?;
         let mut shell =
             mason_platform::shell::shell_command(command).map_err(Failure::Unrepaired)?;
@@ -266,9 +277,12 @@ pub(crate) struct Record<'a> {
 /// What a red is, for remembering that an attempt failed on it: the sorted failing suites and,
 /// under each, its sorted failing test names. Nothing else (notes, timings) goes in, so the
 /// same red reads the same in every round.
-pub(crate) fn signature(
+/// Like `signature`, plus `detail`: what the output of a red with no failing tests says (a lint
+/// red's error signature and places), so a different error is a different red.
+pub(crate) fn signature_with(
     failed: &std::collections::BTreeSet<String>,
     failing: &std::collections::BTreeMap<String, Vec<String>>,
+    detail: &str,
 ) -> String {
     let mut parts: Vec<String> = failed.iter().cloned().collect();
     for (suite, tests) in failing {
@@ -279,6 +293,10 @@ pub(crate) fn signature(
     }
     parts.sort();
     parts.dedup();
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !detail.is_empty() {
+        parts.push(format!("[{detail}]"));
+    }
     parts
         .join(",")
         .split_whitespace()
@@ -370,6 +388,7 @@ pub(crate) fn counts(d: &Daemon, project: Option<&str>, from: u64, to: u64) -> s
         ("fixed", 0u64),
         ("refused by gate", 0),
         ("still red", 0),
+        ("stopped", 0),
         ("timed out", 0),
     ]);
     if let Ok(f) = std::fs::File::open(d.cfg.data_dir.join(RUNS_FILE)) {
@@ -432,6 +451,26 @@ mod instructions_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lint_red(detail: &str) -> String {
+        let failed = std::iter::once("lint".to_string()).collect();
+        signature_with(&failed, &Default::default(), detail)
+    }
+
+    #[test]
+    fn two_different_lint_reds_have_different_signatures() {
+        let a = lint_red("E0063|missing field|a.rs:2 (at a.rs:2)");
+        let b = lint_red("E0063|missing field|b.rs:9 (at b.rs:9)");
+        assert_ne!(a, b);
+        assert_ne!(a, lint_red(""));
+    }
+
+    #[test]
+    fn the_same_lint_red_in_two_rounds_has_one_signature() {
+        let d = "E0063|missing field|a.rs:2 (at a.rs:2)";
+        assert_eq!(lint_red(d), lint_red(d));
+        assert_eq!(lint_red(d), lint_red(&format!("{d}\n")));
+    }
 
     #[test]
     fn the_instructions_say_an_exit_script_check_line_is_never_removed() {

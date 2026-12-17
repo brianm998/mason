@@ -146,6 +146,51 @@ public enum LandingCards {
         public let starts: String
         /// The daemon offers Close window on this group (the first, still in its window).
         public let canCloseWindow: Bool
+        /// "1st", "2nd": the group's place among the planned ones (the daemon's ordinal).
+        public let rank: String
+        /// The daemon's words for the rank ("lands 2nd · high priority"); empty from an older daemon.
+        public let rankText: String
+        /// "urgent" | "high" | "normal" | "low", or empty.
+        public let priority: String
+        /// The group holds only client work (lane "clients").
+        public let clientOnly: Bool
+        /// One line per task kept out of an earlier batch or group, with the reason.
+        public let keptApart: [String]
+        /// What the group waits on to start, or empty.
+        public let waitsOn: String
+    }
+
+    /// "1st", "2nd", "3rd", "4th", "11th".
+    public static func ordinalWord(_ n: UInt32) -> String {
+        let suffix: String
+        switch (n % 100, n % 10) {
+        case (11...13, _): suffix = "th"
+        case (_, 1): suffix = "st"
+        case (_, 2): suffix = "nd"
+        case (_, 3): suffix = "rd"
+        default: suffix = "th"
+        }
+        return "\(n)\(suffix)"
+    }
+
+    /// The badges on a running batch (#2959): priority, client-only, the rank words, and the
+    /// "keeps out" lines. All empty from an older daemon.
+    public struct BatchBadges: Equatable {
+        public let rankText: String
+        public let priority: String
+        public let clientOnly: Bool
+        public let keepsOut: [String]
+        public let waitsOn: String
+        public var isEmpty: Bool {
+            rankText.isEmpty && priority.isEmpty && !clientOnly && keepsOut.isEmpty && waitsOn.isEmpty
+        }
+    }
+
+    public static func batchBadges(_ b: Mason_V1_BatchLine) -> BatchBadges {
+        BatchBadges(
+            rankText: b.rankText, priority: b.priority, clientOnly: b.lane == "clients",
+            keepsOut: b.keptApart.map(\.text).filter { !$0.isEmpty },
+            waitsOn: b.hasWaitsOn ? b.waitsOn.text : "")
     }
 
     /// "Next batch" for the first group, "Then" for the rest.
@@ -160,7 +205,11 @@ public enum LandingCards {
                 heading: i == 0 ? "Next batch" : "Then", ordinal: g.ordinal, tasks: g.tasks,
                 size: "\(n) task\(n == 1 ? "" : "s")",
                 why: [g.endsText.isEmpty ? g.ends : g.endsText, g.landsText].filter { !$0.isEmpty }.joined(separator: " · "),
-                starts: i == 0 ? g.starts : "", canCloseWindow: g.canCloseWindow)
+                starts: g.starts.isEmpty ? "" : g.starts, canCloseWindow: g.canCloseWindow,
+                rank: g.ordinal > 0 ? ordinalWord(g.ordinal) : ordinalWord(UInt32(i + 1)),
+                rankText: g.rankText, priority: g.priority, clientOnly: g.lane == "clients",
+                keptApart: g.keptApart.map(\.text).filter { !$0.isEmpty },
+                waitsOn: g.hasWaitsOn ? g.waitsOn.text : "")
         }
     }
 
