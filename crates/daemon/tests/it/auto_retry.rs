@@ -92,6 +92,10 @@ fn an_identical_outside_failure_is_retried_once_and_the_second_stays_failed() {
     assert_eq!(state_of(&d, t), State::Failed);
     let (done, next) = mason_daemon::autoretry::status(&d, &task_of(&d, t)).unwrap();
     assert_eq!((done, next), (1, None));
+    assert!(!mason_daemon::autoretry::pending(&d, &task_of(&d, t)));
+    assert_eq!(d.store.auto_retries_since(t.0, 0).unwrap().len(), 1);
+    assert!(task_of(&d, t).failure.is_some());
+    assert_eq!(task_of(&d, t).state, State::Failed);
     assert!(mason_daemon::attention::alerts_now(&d)
         .iter()
         .any(|a| a.0 == format!("failed:{}", t.0)));
