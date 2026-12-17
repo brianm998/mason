@@ -95,7 +95,7 @@ fn every_test_running_command_sets_the_flag() {
     let def = mason_definition::parse(&text).unwrap_or_else(|p| panic!("{p:?}"));
     let s = def.testing.suite("cargo-workspace").expect("the suite");
     let get = |k: &str| match k {
-        "command" => s.command.clone(),
+        "command" => Some(s.command.clone()),
         "rerun" => s.rerun.clone(),
         "fast_command" => s.fast_command.clone(),
         "shard_command" => s.shard_command.clone(),
