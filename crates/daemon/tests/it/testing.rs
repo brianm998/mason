@@ -1899,7 +1899,6 @@ fn a_stale_known_red_entry_without_a_fix_files_nothing_for_want_of_output_and_sa
 #[test]
 fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
     let log = s_counter().with_extension("phases");
-    eprintln!("DBG 1");
     // Logs what each run was asked for; with names it runs only `mine`.
     let checks = CHECKS.replace(
         "[ -f skip.flag ]",
@@ -1908,7 +1907,6 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
             log = log.display()
         ),
     );
-    eprintln!("DBG 2");
     let s = Scratch::new(
         "false",
         json!({"steps": {"develop": [
@@ -1916,27 +1914,21 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
             commit("git rm -q mine.broken && echo y > u2-$(basename \"$PWD\").txt", "fix mine"),
         ]}}),
     );
-    eprintln!("DBG 3");
     s.push_files(
         &[(".mason/mason.toml", &rerun_def()), ("checks.sh", &checks)],
         "setup",
     );
-    eprintln!("DBG 4");
     let d = start(&s);
-    eprintln!("DBG 5");
     // Another task's check saw `mine` red lately: it no longer picks a phase.
     d.store
         .put_red_sightings(9999, "checks", &["mine".to_string()], now_wall_ms())
         .unwrap();
     let t = file_it(&d, "Fragile");
-    eprintln!("DBG 6");
     wait_state(&d, t, State::Landed, 90);
-    eprintln!("DBG 7");
     assert_eq!(
         steps_run(&d, t),
         vec!["develop", "test", "develop", "test", "land"]
     );
-    eprintln!("DBG 8");
     let rows: Vec<_> = d
         .store
         .round_phases_since(0)
@@ -1946,30 +1938,19 @@ fn a_red_round_runs_the_suite_once_and_records_no_first_phase() {
         .collect();
     // Only the red round has a row, and it has no first phase.
     assert_eq!(rows.len(), 1, "{rows:?}");
-    eprintln!("DBG 9");
     assert!(rows[0].first_red_ms.is_some(), "{rows:?}");
-    eprintln!("DBG 10");
     assert!(!rows[0].red_first && rows[0].phase1_ms.is_none(), "{rows:?}");
-    eprintln!("DBG 11");
     let runs = std::fs::read_to_string(&log).unwrap();
-    eprintln!("DBG 12");
     // Each round ran the whole suite itself, never a pick of history names first.
     let whole = runs.lines().filter(|r| *r == "run:").count();
-    eprintln!("DBG 13");
     assert!(whole >= 2, "{runs}");
-    eprintln!("DBG 14");
     // No run is a pick of history names: any run by name names the red itself.
     assert!(
         runs.lines().all(|r| r == "run:" || r.contains("mine")),
         "{runs}"
     );
-    eprintln!("DBG 15");
     assert_eq!(rows[0].project, rows[0].project.trim(), "{rows:?}");
-    eprintln!("DBG 16");
     assert!(rows[0].saved_ms.is_none(), "{rows:?}");
-    eprintln!("DBG 17");
     assert!(rows[0].task == t.0 && rows[0].round > 0, "{rows:?}");
-    eprintln!("DBG 18");
     assert!(!runs.is_empty(), "the suite never ran");
-    eprintln!("DBG 19");
 }
