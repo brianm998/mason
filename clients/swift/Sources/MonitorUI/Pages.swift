@@ -439,6 +439,7 @@ struct TaskDetailPage: View {
             }
         }
         .releasePlanSheet(model)
+        .testingPauseHost(model)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if compact, let d = barDetail { phoneBar(d) }
         }
@@ -937,7 +938,6 @@ struct LandingTaskCard: View {
                         open: { model.go(.task($0)) },
                         accessory: AnyView(VStack(alignment: .leading, spacing: theme.spacingSmall) {
                             if !extra.isEmpty { Text(extra).font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true) }
-                            LandNowButton(model: model, target: .task(item.task), shown: model.canLandNow(item))
                         }))
     }
 }
@@ -1007,7 +1007,7 @@ struct ProjectLandingCard: View {
             }
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
-            TestingPauseButton(model: model, project: card.project, always: true)
+            ExpressButton(model: model, project: card.project)
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
             if !card.debts.isEmpty {
@@ -1066,8 +1066,6 @@ struct ProjectLandingCard: View {
             } else if GithubLinks.pullRequest(b) != nil {
                 BatchGithubLinks(batch: b)
             }
-            LandNowButton(model: model, target: .batch(b.id), shown: model.canLandNow(batch: b))
-            TestingPauseButton(model: model, project: card.project)
             let split = LandingCards.splitBranches(b)
             if split.isEmpty {
                 ForEach(b.members, id: \.task) { m in
@@ -1773,7 +1771,6 @@ struct StageRows: View {
     let model: MonitorModel
     let name: String
     var compact = false
-    @State private var askAll = false
 
     var body: some View {
         let rows = model.sectionRows(name)
@@ -1793,15 +1790,11 @@ struct StageRows: View {
                 }
             }
             if name == "landing", !rows.isEmpty {
-                Button("Land now for all") { askAll = true }
-                    .buttonStyle(.bordered).accessibilityIdentifier("landing:land-all")
-                    .disabled(model.landDisabledReason != nil)
-                    .help(model.landDisabledReason ?? "Land every task here that allows it")
-                    .alert("Land \(model.landableRows(rows).count) tasks now? Their remaining tests run after the merge; a red result raises an alert.",
-                           isPresented: $askAll) {
-                        Button("Land now") { model.landAllNow(rows) }
-                        Button("Cancel", role: .cancel) {}
+                HStack {
+                    ForEach(Array(Set(rows.map { $0.project })).sorted(), id: \.self) { p in
+                        ExpressButton(model: model, project: p)
                     }
+                }
                 if let n = model.landNotice ?? model.lastResult {
                     Text(n).font(theme.body()).foregroundStyle(theme.attention)
                         .accessibilityIdentifier("landing:land-notice")
@@ -1814,6 +1807,7 @@ struct StageRows: View {
             if rows.isEmpty { Text("Nothing here.").font(theme.body()).foregroundStyle(theme.muted) }
             cards(rows, size: size)
         }
+        .testingPauseHost(model)
     }
 
     /// The cards: a grid of the size's width on a Mac, one fluid column of the screen's width on a phone.
@@ -1832,8 +1826,7 @@ struct StageRows: View {
 
     func accessory(_ r: TaskRow) -> AnyView? {
         let skip = name == "testing" && model.canAct && r.allowedActions.contains("skip_test")
-        let land = name == "landing"
-        guard skip || land else { return nil }
+        guard skip else { return nil }
         return AnyView(VStack(alignment: .leading, spacing: 2) {
             if skip {
                 Button(model.pendingLabel(task: r.id, action: "skip_test") ?? "Skip testing") { model.skipTest(r.id, step: r.step) }
@@ -1843,9 +1836,6 @@ struct StageRows: View {
                     Text(e).font(theme.small()).foregroundStyle(theme.attention)
                         .accessibilityIdentifier("testing:skip-error:\(r.id)")
                 }
-            }
-            if land {
-                LandNowButton(model: model, target: .task(r.id), shown: model.canAct && r.allowedActions.contains("land_now"))
             }
         })
     }

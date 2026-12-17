@@ -70,7 +70,7 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
         }
         project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
-        TestingPauseButton(model, project.name)
+        ExpressButton(model, project.name)
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth

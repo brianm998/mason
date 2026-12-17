@@ -406,6 +406,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
         val known = if (model.connected) model.sidebarRow(id) else null
         if (known != null) {
             Scrolling(model) { TaskDetail(model, TaskDetailView(row = known), loading = true) }
+            TestingPauseHost(model)
             return
         }
         Text(if (model.connected) "Loading task #$id…" else "Not connected", style = theme.body(color = theme.muted),
@@ -413,6 +414,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
         return
     }
     Scrolling(model) { TaskDetail(model, d) }
+    TestingPauseHost(model)
 }
 
 @Composable
@@ -620,7 +622,6 @@ fun LandingPage(model: MonitorModel) {
                 l.batches.forEach { b ->
                     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
                         LinkedText(model, batchText(b), theme.body())
-                        LandNowButton(model, LandNowTarget.Batch(b.id), model.canLandNow(b))
                     }
                     b.ci?.let { ci ->
                         Text(
@@ -846,7 +847,6 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
                     LinkedText(model, batchHeaderText(grp, withTime = grp.header?.steps.isNullOrEmpty()), theme.body(color = batchSeverityColor(grp.header?.severity ?: "", theme)))
                     grp.header?.let { GithubHeaderLink(it) }
                 }
-                grp.header?.let { LandNowButton(model, LandNowTarget.Batch(it.id), model.canLandNow(it)) }
             }
             val hasSteps = !grp.header?.steps.isNullOrEmpty()
             if (hasSteps) {
@@ -1389,7 +1389,6 @@ fun NeedsYouList(model: MonitorModel) {
 private fun StageRows(model: MonitorModel, name: String) {
     val theme = LocalTheme.current
     val rows = model.sectionRows(name)
-    var askAll by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val view = TaskCardGrid.sectionView(name)
     val size = model.taskCardSize(view, fallback = TaskCardGrid.SECTION_DEFAULT)
     Section(SectionPages.title(name), name, trailing = {
@@ -1403,23 +1402,18 @@ private fun StageRows(model: MonitorModel, name: String) {
             }
         }
         if (name == "landing" && rows.isNotEmpty()) {
-            Pill("Land now for all", modifier = Modifier.testTag("landing:land-all")) { askAll = true }
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                rows.map { it.project }.distinct().sorted().forEach { ExpressButton(model, it) }
+            }
             (model.landDisabledReason ?: model.landNotice ?: model.lastResult)?.let {
                 Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:land-notice"))
-            }
-            if (askAll) {
-                androidx.compose.material3.AlertDialog(
-                    onDismissRequest = { askAll = false },
-                    text = { Text("Land ${model.landableRows(rows).size} tasks now? Their remaining tests run after the merge; a red result raises an alert.") },
-                    confirmButton = { androidx.compose.material3.Button(onClick = { askAll = false; model.landAllNow(rows) }) { Text("Land now") } },
-                    dismissButton = { androidx.compose.material3.Button(onClick = { askAll = false }) { Text("Cancel") } },
-                )
             }
         }
         model.sectionCountText(name)?.let { Text(it, style = theme.body(color = theme.muted), modifier = Modifier.testTag("section-count:$name")) }
         if (rows.isEmpty()) Text("Nothing here.", style = theme.body(color = theme.muted))
         StageCardGrid(rows, size) { r -> StageCard(model, name, r, size) }
     }
+    TestingPauseHost(model)
 }
 
 /** Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. */
@@ -1455,8 +1449,7 @@ private fun StageCard(model: MonitorModel, name: String, r: TaskRow, size: TaskC
 internal fun stageCardAccessory(model: MonitorModel, name: String, r: TaskRow): (@Composable () -> Unit)? {
     val approve = name == "proposed" && model.canAct && "approve" in r.allowed_actions
     val skip = name == "testing" && model.canAct && "skip_test" in r.allowed_actions
-    val land = name == "landing" && model.canAct && "land_now" in r.allowed_actions
-    if (!skip && !land && !approve) return null
+    if (!skip && !approve) return null
     return {
         val theme = LocalTheme.current
         Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -1464,7 +1457,6 @@ internal fun stageCardAccessory(model: MonitorModel, name: String, r: TaskRow): 
                 PendingPill(model, r.id, "skip_test", "Skip testing", modifier = Modifier.testTag("testing:skip:${r.id}")) { model.skipTest(r.id, r.step) }
                 model.actionError(r.id)?.let { Text(it, style = theme.small(color = theme.attention), modifier = Modifier.testTag("testing:skip-error:${r.id}")) }
             }
-            if (land) LandNowButton(model, LandNowTarget.Task(r.id), true)
             if (approve) {
                 PendingPill(model, r.id, "approve", "Approve", prominent = true, modifier = Modifier.testTag("row:${r.id}:approve")) { model.approve(r.id, MonitorModel.DEFAULT_APPROVAL_PRIORITY) }
             }

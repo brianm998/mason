@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.AnswerRequest
+import mason.monitor.askLandNowFromTask
 import mason.monitor.CellFill
 import mason.monitor.FailedPage
 import mason.monitor.Format
@@ -868,7 +869,7 @@ private fun run(model: MonitorModel, row: TaskRow, a: String) {
         "defer" -> model.deferTask(row.id)
         "undefer" -> model.undefer(row.id)
         "explore_anyway" -> model.exploreAnyway(row.id)
-        "land_now" -> model.landNow(row.id)
+        "land_now" -> model.askLandNowFromTask(row.id)
         "force" -> model.force(row.id)
         "skip_test" -> model.skipTest(row.id, row.step)
         "skip_all_tests" -> model.makeTestImmune(row.id)

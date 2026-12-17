@@ -50,6 +50,7 @@ internal fun TestingPauseBannerView(text: String, project: String, canEnd: Boole
 /** Presents the dialog and the end confirm; put it once on a page. */
 @Composable
 internal fun TestingPauseHost(model: MonitorModel) {
+    ExpressHost(model)
     val ask = model.testingPauseAsk
     if (ask != null) {
         AlertDialog(
