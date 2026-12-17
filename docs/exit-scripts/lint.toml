@@ -43,13 +43,13 @@ reason = "the thermal gate reads the die temperature from the SMC"
 
 [[row]]
 id = "landing_fast_tier_not_ignored"
-glob = "crates/daemon/tests/landing_fast_tier.rs"
+glob = "crates/daemon/tests/it/landing_fast_tier.rs"
 must_not_contain = "#[ignore"
 reason = "the landing fast-tier tests must run, never be ignored"
 
 [[row]]
 id = "landing_fast_tier_no_2s_window"
-glob = "crates/daemon/tests/landing_fast_tier.rs"
+glob = "crates/daemon/tests/it/landing_fast_tier.rs"
 must_not_contain = 'window = \"2s\"'
 reason = "the fast-tier tests must not use a 2 s window (timing-dependent)"
 
