@@ -1,4 +1,3 @@
-<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # 2908: A project accepts every configured adapter by default
 
 Status: accepted (task 3111).
