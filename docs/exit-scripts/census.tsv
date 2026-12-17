@@ -1157,6 +1157,7 @@ s3029.sh	text-lint	-	$t ;; SessionStepper( ;; ^android = "done" ;; ^Summary:	n	n
 s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3056.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_exit_map::map_picks_join_own_scripts landing_exit_map::no_map_or_stale_map_ ;; -p mason-daemon --lib -- --exact exitcov_job::tests::shard_push_uses_the_covmap_credentials	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3064.sh	cargo-manifest	-p mason-daemon --test it -- --exact test_helpers_built::a_built_helper_that_exists_is_returned test_helpers_built::a_bu	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3061.sh	cargo-manifest	-p mason-daemon --lib -- --exact protect::tests::test_selection_files_are_protected_by_exact_path ;; -p mason-daemon --lib -- --exact protect::tests::every_test_selection_entry_names_an_existing_file ;; -p mason-daemon --lib -- --exact protect::tests::a_diff_touching_affected_rs_is_not_clean	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3065.sh	e2e	-p mason-daemon --test it -- --exact shard_build_once::the_run_job_needs_the_build_job shard_build_once::the_run_job_dow	-	n	n	-	-
 s3070.sh	text-lint	-	graph.groups ;; graph:layout ;; graph:group:	n	n	-	-
 s3073.sh	e2e	-	^Summary:  ;; feature.landing-testing-pause	n	n	-	mentions docs/stages
