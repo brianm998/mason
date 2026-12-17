@@ -3036,7 +3036,7 @@ mod landing_credit_tests {
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "k"]), &known).unwrap();
         assert_eq!(plan.names, names(&["a"]));
         assert_eq!(plan.whole_run, None, "a known-red name keeps the suite from counting as covered");
-        assert_eq!(plan_from(&credit(&st, "T"), "github", &names(&["k"]), &known), None);
+        assert_eq!(plan_from(&credit(&st, "T"), "github", &names(&["k"]), &names(&["a", "k"])), None);
     }
 
     #[test]
