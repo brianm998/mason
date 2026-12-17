@@ -2137,7 +2137,8 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
 /// with the first entry, and any later entry whose adapter lacks the command guard hook (a
 /// Claude step runs under MASON's guard, such a step only under its sandbox) without the
 /// acknowledgement `<adapter>-without-guard-hook`.
-type ParsedAgents = (Vec<Provider>, Vec<String>, bool, Vec<(Provider, String)>);
+type Skipped = Vec<(Provider, String)>;
+type ParsedAgents = (Vec<Provider>, Vec<String>, bool, Skipped);
 
 fn parse_agents(
     id: &str,
@@ -2227,7 +2228,7 @@ fn default_agents(
     doc: &DocumentMut,
     pool: &[(String, Provider)],
     ack: &[String],
-) -> Option<(Vec<Provider>, Vec<(Provider, String)>)> {
+) -> Option<(Vec<Provider>, Skipped)> {
     let narrow: Vec<&str> = doc
         .get("accounts")
         .and_then(|v| v.as_array())
