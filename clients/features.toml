@@ -1375,6 +1375,13 @@ compose = "done"
 ios = "done"
 android = "done"
 
+[feature.task-graph-wait-edges]
+description = "The task graph draws a diagnosis wait (a failed task that retries when another lands) as a dotted wait edge (GraphEdge.kind \"wait\")"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.task-graph-board]
 description = "Task graph board layout for large graphs: dependency clusters and per-project pools as labelled strips, and an Auto / Timeline / Board layout picker (Subscribe.graph_layout, TaskGraphView.groups)"
 swift = "done"

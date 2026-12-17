@@ -62,6 +62,8 @@ data class GraphEdgePath(
     val kind: String = "",
 ) {
     val isHold: Boolean get() = kind == "hold"
+    /** A diagnosis wait: the failed task retries by itself when the other lands; drawn dotted. */
+    val isWait: Boolean get() = kind == "wait"
 }
 
 /** How much text a card of a given size holds: title lines, then status text lines, then a project line. */

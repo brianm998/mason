@@ -78,7 +78,11 @@ internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, m
                 else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
             }
             drawPath(line, color, style = Stroke(width = 1.5f * d,
-                    pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
+                    pathEffect = when {
+                        e.isHold -> PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d))
+                        e.isWait -> PathEffect.dashPathEffect(floatArrayOf(1.5f * d, 3.5f * d))
+                        else -> null
+                    }))
             val head = Path().apply {
                 moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)

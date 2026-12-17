@@ -29,6 +29,13 @@ class TaskGraphGeometryTest {
         assertEquals(listOf(false, true), paths.map { it.isHold })
     }
 
+    @Test fun waitEdgeReadsAsAWait() {
+        val v = fixture().copy(edges = listOf(GraphEdge(from = 1, to = 3, kind = "wait")))
+        val p = TaskGraphGeometry.of(v).edges(v).single()
+        assertEquals(true, p.isWait)
+        assertEquals(false, p.isHold)
+    }
+
     @Test fun pageRoundTripsThroughItsAddress() {
         assertEquals("mason://graph", Page.Graph.url)
         assertEquals(Page.Graph, Page.from(Page.Graph.url))
