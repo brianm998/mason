@@ -120,6 +120,8 @@ where  = "github"
 [resolve]
 migrations   = ["crates/store/src/migrations.rs", "crates/store/migrations.lock"]
 sorted_rows  = ["docs/exit-scripts/census.tsv"]
+# Rewritten from the merged tree, never merged row by row (task 2968).
+generated    = [{ file = "docs/config/census.tsv", command = "python3 -I docs/config/config-census.py" }]
 generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # Resolver sessions of independent conflicts (disjoint files) run this many at once while a batch
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
