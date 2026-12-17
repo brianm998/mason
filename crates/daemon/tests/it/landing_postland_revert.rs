@@ -73,8 +73,9 @@ fn a_pinned_reproduced_culprit_is_reverted_and_sent_back() {
 
 #[test]
 fn a_red_that_does_not_reproduce_files_fix_or_revert() {
-    // `integration` is red on its first two runs (the post-land run and its rerun) and green on
-    // the third (the confirmation on the landing's own commit).
+    // `integration` is red on its first four invocations (the post-land run and its rerun, each
+    // of which the suite judge repeats once when it is red) and green after (the confirmation
+    // on the landing's own commit).
     let counter = std::env::temp_dir().join(format!(
         "postland-revert-{}-{}",
         std::process::id(),
@@ -85,7 +86,7 @@ fn a_red_that_does_not_reproduce_files_fix_or_revert() {
     ));
     let flaky = format!(
         "#!/bin/sh\nc='{}'\nn=$(cat \"$c\" 2>/dev/null || echo 0)\necho $((n + 1)) > \"$c\"\n\
-         echo 1..1\nif [ \"$n\" -lt 2 ]; then echo 'not ok 1 - integration (flaky)'; exit 1; fi\n\
+         echo 1..1\nif [ \"$n\" -lt 4 ]; then echo 'not ok 1 - integration (flaky)'; exit 1; fi\n\
          echo 'ok 1 - integration'\n",
         counter.display()
     );
