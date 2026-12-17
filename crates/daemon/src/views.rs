@@ -2878,7 +2878,12 @@ impl<'a> Ctx<'a> {
                 .tasks
                 .get(&TaskId(x.task))
                 .is_some_and(|t| t.state == State::Landed);
-        let (state, state_why) = debt_state(x, crate::suites::debt_running(x.id), landed);
+        let (state, state_why) = debt_state_at(
+            x,
+            crate::suites::debt_running(x.id),
+            landed,
+            self.d.debt_pay_queue.position(x.id),
+        );
         DebtLine {
             id: x.id,
             task: x.task,
@@ -3853,12 +3858,28 @@ pub fn split_tree(rows: &[mason_store::BatchSplitRow]) -> Vec<SplitNode> {
 /// `owed` for a task that has not landed, and `queued for a runner` once the task landed and no
 /// run has had it yet. Empty once it is paid or waived.
 pub fn debt_state(x: &mason_store::DebtRow, running: bool, task_landed: bool) -> (String, String) {
+    debt_state_at(x, running, task_landed, None)
+}
+
+/// [`debt_state`] with the debt's place in the debt-pay queue (`ahead`: payments before it), if
+/// it is in the queue: a queued debt that is not running reads `queued to pay`.
+pub fn debt_state_at(
+    x: &mason_store::DebtRow,
+    running: bool,
+    task_landed: bool,
+    ahead: Option<usize>,
+) -> (String, String) {
     if x.status != "open" {
         return (String::new(), String::new());
     }
     let yielded = crate::suites::debt_yielded(x.id);
     let (state, why) = if running {
         ("running", "a run is paying it on the base now".to_string())
+    } else if let Some(n) = ahead {
+        (
+            "queued to pay",
+            format!("{n} ahead of it in the debt-pay queue"),
+        )
     } else if let Some(to) = yielded {
         (
             "queued for a runner",
@@ -5338,6 +5359,7 @@ mod batch_state_tests {
             expected: &|_| Some(3635),
             whole: &|_| Some(3635),
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         })
@@ -5499,6 +5521,7 @@ mod batch_state_tests {
             expected: &|_| None,
             whole: &|_| None,
             groups: &[],
+            lint: &[],
             web_base: "",
             pool: (0, 0),
         });
@@ -5725,6 +5748,19 @@ mod landing_card_tests {
         y.attempts = 1;
         y.last_result = "red".into();
         assert_eq!(debt_state(&y, true, true).0, "running");
+    }
+
+    #[test]
+    fn a_queued_debt_reads_queued_to_pay_with_its_position() {
+        let x = debt("open");
+        let (s, why) = debt_state_at(&x, false, true, Some(2));
+        assert_eq!(s, "queued to pay");
+        assert!(why.contains("2 ahead of it in the debt-pay queue"), "{why}");
+        assert_eq!(debt_state_at(&x, true, true, Some(0)).0, "running");
+        assert_eq!(
+            debt_state_at(&debt("paid"), false, true, Some(1)),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
