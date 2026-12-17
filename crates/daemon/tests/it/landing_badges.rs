@@ -52,9 +52,18 @@ fn now() -> u64 {
 
 #[test]
 fn a_predicted_conflict_shows_on_both_batches() {
+    body(true)
+}
+
+#[test]
+fn zz_plain_variant() {
+    body(false)
+}
+
+fn body(defn: bool) {
     use std::io::Write;
     let mark = |m: &str| {
-        let _ = writeln!(std::io::stderr(), "BADGES-MARK {m}");
+        let _ = writeln!(std::io::stderr(), "BADGES-MARK defn={defn} {m}");
     };
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(300));
@@ -64,21 +73,29 @@ fn a_predicted_conflict_shows_on_both_batches() {
     mark("start");
     let toml = "mode = \"direct\"\nwindow = \"600s\"\nmax_size = 5\n\
                 [[tier]]\nname = \"batch\"\nsuites = [\"cargo-workspace\", \"swift-clients\"]\n";
-    let w = world(toml, &[(".mason/mason.toml", DEFINITION)]);
+    let w = if defn {
+        world(toml, &[(".mason/mason.toml", DEFINITION)])
+    } else {
+        world(toml, &[])
+    };
     mark("world up");
     let pid = w.d.project_id_by_name("scratch").unwrap();
     // Hold new batches back while the queue builds.
     w.d.landing().set_draining(true);
     let one = w.task("one", &[("crates/a/src/lib.rs", "// a\n")]);
     let two = w.task("two", &[("crates/b/src/lib.rs", "// b\n")]);
-    let swift = w.task(
-        "swift",
-        &[
-            ("clients/swift/App.swift", "// app\n"),
-            ("docs/stages/s9001.md", "stage\n"),
-            ("scripts/exit/s9001.sh", "true\n"),
-        ],
-    );
+    let swift = if defn {
+        w.task(
+            "swift",
+            &[
+                ("clients/swift/App.swift", "// app\n"),
+                ("docs/stages/s9001.md", "stage\n"),
+                ("scripts/exit/s9001.sh", "true\n"),
+            ],
+        )
+    } else {
+        w.task("three", &[("crates/c/src/lib.rs", "// c\n")])
+    };
     mark("tasks filed");
     wait_for("three queued", 60, || w.d.landing().queued(pid).len() == 3);
 
@@ -157,8 +174,10 @@ fn a_predicted_conflict_shows_on_both_batches() {
         .iter()
         .find(|g| g.tasks.contains(&swift.0))
         .expect("the client-only group");
-    assert_eq!(client.lane, "clients");
-    assert_eq!(client.lane_text, "client-only");
+    if defn {
+            assert_eq!(client.lane, "clients");
+            assert_eq!(client.lane_text, "client-only");
+        }
     }));
     // Leave nothing open for the daemon's shutdown to wait on: end the recorded batch, let the
     // queue land.
