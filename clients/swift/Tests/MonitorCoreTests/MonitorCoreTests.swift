@@ -1210,7 +1210,7 @@ final class MonitorCoreTests: XCTestCase {
     func testAReviewObjectionCardShowsTheSummaryConcernsAndRecommendationAndOffersSendBack() {
         let it = reviewObjection().item(task: 3)
         XCTAssertEqual(Array(it.texts[1...4]), ["It lowers the weakening scan's threshold.", "The threshold drops from 3 to 1", "No test covers it", "Send it back and keep the threshold."])
-        XCTAssertEqual(it.actions, ["approve", "send_back", "reject"])
+        XCTAssertEqual(it.actions, ["approve", "reject", "send_back"])
         XCTAssertEqual(reviewObjection().item(task: 3, owner: false).actions, [])
         XCTAssertEqual(approval(hold: true).item(task: 3).actions, ["approve", "reject"])
     }
