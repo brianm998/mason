@@ -58,6 +58,11 @@ pub enum Verdict {
     Conflict { reason: String, feedback: String },
     /// Could not land and retrying will not help.
     Failed(String),
+    /// The base is red (or the environment differs): nobody is blamed and the task waits behind
+    /// the freeze. Never retried by itself (#2921).
+    BaseRed(String),
+    /// A suite changed the checkout under the batch: the owner looks. Never retried by itself.
+    Tampered(String),
     /// The host refused our credentials: nothing is wrong with the change. Landing is held for
     /// the project; the task stays in landing and submits again when the hold lifts.
     Held,
@@ -2322,7 +2327,7 @@ fn flag_of(d: &Daemon, w: &Wait) -> Option<String> {
     flag
 }
 
-fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
+pub(crate) fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
     if matches!(v, Verdict::Landed | Verdict::FixedForward(_)) {
         let _ = crate::proposals::file_follow_up(d, task);
     }
@@ -2738,6 +2743,81 @@ fn predicted_of(d: &Daemon, pid: ProjectId, task: u64) -> std::collections::BTre
         .unwrap_or_default()
 }
 
+/// Why `task` is difficult to merge (#3052), or None: a conflict with the base, a semantic
+/// overlap, conflicts with two or more waiting tasks, or a change to a `[plan] hotspots` file.
+fn difficult_of(
+    d: &Daemon,
+    pid: ProjectId,
+    task: u64,
+    files: &std::collections::BTreeSet<String>,
+    cfg: &LandingConfig,
+) -> Option<String> {
+    let (base, semantic, conflicting) = {
+        let g = d.landing.lock();
+        match g.predict.get(&pid) {
+            Some(p) => (
+                p.base_conflict(task).cloned(),
+                !p.semantic_base(task).is_empty()
+                    || p.semantic_pairs()
+                        .iter()
+                        .any(|(a, b, _)| *a == task || *b == task),
+                p.apart_of(task).len(),
+            ),
+            None => (None, false, 0),
+        }
+    };
+    plan::difficult_reason(base.as_deref(), semantic, conflicting, files, &cfg.hotspots)
+}
+
+/// Say on each difficult waiting task why it is, and whether its conflict with the base is
+/// already resolved (#3052).
+fn note_difficult(d: &Daemon, pid: ProjectId, cfg: &LandingConfig, normal: &[Candidate], waiting: &[Wait]) {
+    let Some(p) = d.project(pid) else { return };
+    for c in normal.iter().filter(|c| c.difficult) {
+        let Some(w) = waiting.iter().find(|w| w.task.0 == c.id) else {
+            continue;
+        };
+        let Some(why) = difficult_of(d, pid, c.id, &w.footprint.files, cfg) else {
+            continue;
+        };
+        let ahead = if mason_landing::ahead::exists(&p.path, c.id, &w.head) {
+            ", resolved ahead"
+        } else {
+            ""
+        };
+        let text = format!("difficult: {why}{ahead}");
+        d.progress_report(w.run, |p, now| p.set_message(&text, now));
+    }
+}
+
+/// A conflict with the base that could not be resolved ahead (#3052) sends the task back to
+/// development before any batch. False when the task is no longer waiting at that head (a batch
+/// took it): then nothing is sent and assembly decides as before.
+pub(crate) fn send_back_unresolved(d: &Arc<Daemon>, pid: ProjectId, task: u64, head: &str, files: &str) -> bool {
+    let waiting = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .is_some_and(|q| q.iter().any(|w| w.task.0 == task && w.head == head));
+    if !waiting {
+        return false;
+    }
+    let files = files.trim().replace('\n', ", ");
+    take(d, pid, TaskId(task));
+    deliver(
+        d,
+        TaskId(task),
+        Verdict::Conflict {
+            reason: format!("conflicts with the base in {files}; resolving it ahead was refused"),
+            feedback: format!(
+                "Your change conflicts with the base branch in: {files}. Resolving it while the task waited to land did not produce a merge that keeps what both sides meant. Bring in the latest base branch and resolve it."
+            ),
+        },
+    );
+    true
+}
+
 /// File in a task directory: the semantic findings of the last send-back and the head they were for.
 const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
 
@@ -2932,12 +3012,13 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
     } else {
         moving.len()
     };
-    plan::plan_groups(
+    plan::plan_groups_d(
         &normal,
         landing_clock(d),
         cfg.window,
         effective_max_size(d, pid, &cfg),
         others,
+        cfg.difficult_max,
     )
 }
 
@@ -2993,6 +3074,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             predicted_apart: predicted_of(d, pid, w.task.0),
             lane: w.footprint.lane,
             passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+            difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
         });
     }
     Some((normal, cfg))
@@ -3414,6 +3496,7 @@ fn form_and_start(
                     predicted_apart: predicted_of(d, pid, w.task.0),
                     lane: w.footprint.lane,
                     passed_over: d.landing.lock().passed_over.get(&w.task.0).copied().unwrap_or(0),
+                    difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                 });
             }
         }
@@ -3431,6 +3514,7 @@ fn form_and_start(
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
     note_overlaps(d, &normal, &waiting);
+    note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
     let moving = moving_tasks(d, pid);
     // `moving.len()` is what the plan sees; the setting makes the window always count.
@@ -3451,7 +3535,7 @@ fn form_and_start(
         guard += 1;
         let max_size = effective_max_size(d, pid, &cfg);
         let window = if closing { Duration::ZERO } else { cfg.window };
-        match plan::form_batch(&normal, now, window, max_size, others) {
+        match plan::form_batch_d(&normal, now, window, max_size, others, cfg.difficult_max) {
             Formation::Empty => {
                 if closing {
                     d.landing.lock().close_window.remove(&pid);
@@ -3669,7 +3753,7 @@ fn moving_tasks(d: &Daemon, pid: ProjectId) -> Vec<u64> {
     v
 }
 
-fn take(d: &Daemon, pid: ProjectId, task: TaskId) {
+pub(crate) fn take(d: &Daemon, pid: ProjectId, task: TaskId) {
     if let Some(q) = d.landing.lock().waiting.get_mut(&pid) {
         q.retain(|w| w.task != task);
     }
@@ -5117,6 +5201,8 @@ impl Runner {
                 break $l Ok(());
             }};
         }
+        // The typed kind of a failure that is not a plain landing service failure (#2921).
+        let mut typed_fail: Option<bool> = None; // Some(true): base red, Some(false): tampered
         let outcome: Result<(), String> = 'outer: loop {
             if d.is_shutting_down() {
                 return;
@@ -5787,6 +5873,7 @@ impl Runner {
                                 &format!("{}: {why}", self.project().id),
                             );
                             self.d.poke();
+                            typed_fail = Some(true);
                             break 'outer Err(why);
                         }
                         Ok(None) => {}
@@ -5938,6 +6025,7 @@ impl Runner {
                                         &format!("{}: {why}", self.project().id),
                                     );
                                     self.d.poke();
+                                    typed_fail = Some(true);
                                     break 'outer Err(why);
                                 }
                                 if active.len() == 1 {
@@ -7609,6 +7697,7 @@ impl Runner {
                     dirty,
                 })) => {
                     // A suite did it, not necessarily a task: nobody is blamed, the owner sees it.
+                    typed_fail = Some(false);
                     break Err(tampered_note(&expected, &found, &dirty));
                 }
                 Ok(Ok(Finish::LocalBaseCheckedOut(path))) => {
@@ -7901,7 +7990,12 @@ impl Runner {
                     } else if refused {
                         deliver(d, TaskId(*id), Verdict::Held);
                     } else {
-                        deliver(d, TaskId(*id), Verdict::Failed(why.clone()));
+                        let v = match typed_fail {
+                            Some(true) => Verdict::BaseRed(why.clone()),
+                            Some(false) => Verdict::Tampered(why.clone()),
+                            None => Verdict::Failed(why.clone()),
+                        };
+                        deliver(d, TaskId(*id), v);
                     }
                 }
             }
@@ -8401,7 +8495,21 @@ impl Runner {
             red_names.extend(crate::greenreuse::check_exit_red(&self.d.task_dir(*t)));
         }
         let red = crate::greenreuse::exit_paths_of(wt, &red_names);
-        let list = crate::suites::landing_exit_scripts(&own, &red);
+        let mut list = crate::suites::landing_exit_scripts(&own, &red);
+        // Decision 2809: add what the exit-coverage map picks for the batch's changed files, while
+        // the tier's budget allows. No fresh map, or no way to read the diff: the list stays as it
+        // is, never "every script".
+        if !list.is_empty() || !paths.is_empty() {
+            match Self::map_picks(wt, base, &paths, &list) {
+                Ok(p) => {
+                    list.extend(p.run.iter().cloned());
+                    list.sort();
+                    list.dedup();
+                    notes.push(format!("exit scripts: {}", p.note()));
+                }
+                Err(why) => notes.push(format!("exit scripts: own scripts only ({why})")),
+            }
+        }
         let mut out = def.clone();
         let mut any = false;
         for name in names {
@@ -8425,6 +8533,34 @@ impl Runner {
         }
         // A suite left out counts as a change too, so the run does not reuse a whole-suite green.
         any.then_some(out)
+    }
+
+    /// The exit-coverage map's extra picks for a batch (decision 2809): `have` is the list of own
+    /// and red scripts. `Err` says why the tier stays own-only.
+    fn map_picks(
+        wt: &Path,
+        base: &str,
+        paths: &[String],
+        have: &[String],
+    ) -> Result<crate::exitcov::LandingPicks, String> {
+        let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())
+            .ok_or("no exit-coverage map newer than 7 days")?;
+        let git = |args: &[&str], stdin: Option<&[u8]>| {
+            crate::exitcov::git_in_dir(wt, args, stdin)
+        };
+        let (sel, _) = crate::exitcov::decide(&git, Some(&map), base, "HEAD", Some(paths))?;
+        let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
+        let weights = crate::exitcov_job::weights(&|p| read(p));
+        let fails = crate::exitcov::failure_counts(&|p| read(p));
+        let cargo_only = |p: &str| read(p).is_some_and(|t| crate::exitcov::is_cargo_only(&t));
+        Ok(crate::exitcov::landing_picks(
+            &sel,
+            have,
+            &cargo_only,
+            &weights,
+            &fails,
+            crate::exitcov::LANDING_BUDGET_S,
+        ))
     }
 
     /// The batch landed at `commit`: if its tier ran whole because `whole_every` was due, record
@@ -13680,16 +13816,28 @@ impl Runner {
         // lands while it goes on.
         let mut red = red;
         let mut red_pair = red_pair;
+        // A small batch on suites that run off this Mac: each member but the last alone, all
+        // at once, instead of halving (probe k of N, in the split progress). The runner takes
+        // three sets at a time, so a batch of four fits in one round.
+        let probe_members = side_by_side && ids.len() > 1 && ids.len() <= 4;
+        let mut red_probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+            let n = sets.len();
+            let mut out = red_many(sets);
+            out.resize(n, false);
+            out
+        };
         // Nothing lands early on this path: the sub-batch search above is the one that does.
         let mut passed = |_: &[u64]| {};
         let found = if let [one] = ids[..] {
             // One task blamed by impact: it is run before it is parked (#2397).
             plan::pin_single(one, &mut red, &mut shares)
         } else {
-            plan::pin_early_checked(
+            plan::pin_early_probed(
                 &ids,
                 guess,
                 &mut red,
+                probe_members
+                    .then_some(&mut red_probe as &mut dyn FnMut(&[Vec<u64>]) -> Vec<bool>),
                 side_by_side
                     .then_some(&mut red_pair as &mut dyn FnMut(&[u64], &[u64]) -> (bool, bool)),
                 &mut passed,
@@ -16202,6 +16350,7 @@ mod tests {
             predicted_apart: Default::default(),
             lane: plan::Lane::Rust,
             passed_over: 0,
+            difficult: false,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -16822,6 +16971,7 @@ mod tests {
             predicted_apart: Default::default(),
             lane: Default::default(),
             passed_over: 0,
+            difficult: false,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
