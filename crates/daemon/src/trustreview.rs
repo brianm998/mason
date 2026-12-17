@@ -11,9 +11,12 @@
 //! Tests script the reply with [`script`]: while a script is set no session is started.
 
 use crate::contract_token::ServeSession;
+use crate::config::ProjectCfg;
 use crate::jobs::Ctx;
+use crate::Daemon;
 use crate::protect::{Changed, Inspection};
 use mason_adapter_api::{SessionSpec, StepKind};
+use mason_core::{TaskId, TrustSource};
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -169,9 +172,105 @@ fn cut(s: &str, max: usize) -> String {
     format!("{}\n[cut: {} more bytes]", &s[..end], s.len() - end)
 }
 
+
+/// One task's text, as the reviewer is given it.
+#[derive(Clone, Debug)]
+pub struct TaskText {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub trust: TrustSource,
+}
+
+/// What a review is about, apart from the diff: a task's step ([`Subject::of`]), or a landing
+/// batch's repair or a task's conflict resolution, which have no step of their own
+/// ([`Subject::landing`]). Landing has no `Ctx`, so the reviewer needs nothing from one.
+#[derive(Clone)]
+pub struct Subject {
+    pub d: Arc<Daemon>,
+    pub project: ProjectCfg,
+    pub wt: PathBuf,
+    /// What reviews are remembered under (a task number, or a batch's own id).
+    pub cache_id: u64,
+    /// The session's run key and the usage record's.
+    pub key: String,
+    /// The task whose budget the session counts against (`None`: a batch's own).
+    pub budget: Option<TaskId>,
+    /// What is reviewed, in words: `task #5`, `batch #9`.
+    pub what: String,
+    pub tasks: Vec<TaskText>,
+    /// More the reviewer should know (the batch's red, how the change came to be).
+    pub context: String,
+}
+
+impl Subject {
+    pub fn of(c: &Ctx) -> Subject {
+        Subject {
+            d: c.d.clone(),
+            project: c.project.clone(),
+            wt: c.wt.clone(),
+            cache_id: c.task.0,
+            key: format!("t{}r{}trust", c.task.0, c.run.0),
+            budget: Some(c.task),
+            what: format!("task #{}", c.task.0),
+            tasks: vec![TaskText {
+                id: c.task.0,
+                title: c.title.clone(),
+                body: c.body.clone(),
+                trust: c.trust,
+            }],
+            context: String::new(),
+        }
+    }
+
+    /// A landing change: the members' tasks, and where the change came from. `cache_id` keeps
+    /// batch reviews apart from task reviews (a batch's is above every task number).
+    pub fn landing(
+        d: &Arc<Daemon>,
+        project: &ProjectCfg,
+        wt: &Path,
+        what: String,
+        cache_id: u64,
+        tasks: Vec<TaskText>,
+        context: String,
+    ) -> Subject {
+        Subject {
+            d: d.clone(),
+            project: project.clone(),
+            wt: wt.to_path_buf(),
+            cache_id,
+            key: format!("{}trust{}", what.replace([' ', '#'], ""), crate::daemon::now_ms()),
+            budget: None,
+            what,
+            tasks,
+            context,
+        }
+    }
+
+    /// The task as the world knows it, for a landing review of one task's change.
+    pub fn task_text(d: &Daemon, task: u64) -> Option<TaskText> {
+        let w = d.world().ok()?;
+        let t = w.tasks.get(&TaskId(task))?;
+        Some(TaskText {
+            id: task,
+            title: t.title.clone(),
+            body: t.body.clone(),
+            trust: t.trust,
+        })
+    }
+}
+
 /// The prompt: the fenced task, what the gate found, the diff, the notes.
-pub fn prompt(c: &Ctx, i: &Input, fence: &crate::prompts::Fence) -> String {
-    let task_block = fence.task(c.task.0, &c.title, c.trust, &c.body);
+pub fn prompt(c: &Subject, i: &Input, fence: &crate::prompts::Fence) -> String {
+    let mut task_block = c
+        .tasks
+        .iter()
+        .map(|t| fence.task(t.id, &t.title, t.trust, &t.body))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !c.context.is_empty() {
+        task_block.push_str(&format!("\n\n{}", c.context));
+    }
     let mut found = String::new();
     for (p, why) in &i.found.protected {
         found.push_str(&format!("- protected: {p} ({why})\n"));
@@ -210,7 +309,7 @@ pub fn prompt(c: &Ctx, i: &Input, fence: &crate::prompts::Fence) -> String {
         )
     };
     format!(
-        "You are the trust reviewer for task #{task} in project {proj}. Every line of this change \
+        "You are the trust reviewer for {task} in project {proj}. Every line of this change \
          was written by an LLM agent, and the owner cannot judge whether an edit to a protected \
          file is safe. You are the first judge: if you approve, the change goes through without \
          asking anyone; if you object or are unsure, the owner is asked with your words. The \
@@ -234,7 +333,7 @@ pub fn prompt(c: &Ctx, i: &Input, fence: &crate::prompts::Fence) -> String {
          Do not change any files. Call submit_trust_review with verdict approve, object or \
          unsure, a plain-words `summary` of what the change does, your `concerns` (one line \
          each; required for object and unsure) and a `recommendation` for the owner.",
-        task = c.task.0,
+        task = c.what,
         proj = c.project.id,
         head = mason_core::full_test::short(i.head),
         diff_block = fence.block(
@@ -311,8 +410,23 @@ pub fn failed_note(why: &str) -> String {
 /// Review the change of `c`'s task. A review of the same task and hash is not paid for twice.
 /// `Err` says why no reviewer answered.
 pub fn review(c: &Ctx, i: &Input, review_model: Option<&str>) -> Result<Review, String> {
+    review_as(&Subject::of(c), Some(c), i, review_model)
+}
+
+/// Review a change that is no step's own (a landing repair or resolution, or the validator of a
+/// submission): no session slot is taken, because the caller already holds what it runs on.
+pub fn review_of(s: &Subject, i: &Input, review_model: Option<&str>) -> Result<Review, String> {
+    review_as(s, None, i, review_model)
+}
+
+fn review_as(
+    c: &Subject,
+    ctx: Option<&Ctx>,
+    i: &Input,
+    review_model: Option<&str>,
+) -> Result<Review, String> {
     let dir = c.d.cfg.config_dir.as_path();
-    if let Some(r) = cached(dir, c.task.0, i.hash) {
+    if let Some(r) = cached(dir, c.cache_id, i.hash) {
         return Ok(r);
     }
     let fence = crate::prompts::Fence::random();
@@ -332,70 +446,141 @@ pub fn review(c: &Ctx, i: &Input, review_model: Option<&str>) -> Result<Review, 
         let r = reply
             .and_then(|v| parse(&v, &model))
             .ok_or_else(|| "the reviewer gave no usable answer".to_string())?;
-        remember(dir, c.task.0, i.hash, &r);
+        remember(dir, c.cache_id, i.hash, &r);
         return Ok(r);
     }
-    let r = ask_session(c, &text, review_model, &mapped, &model)?;
-    remember(dir, c.task.0, i.hash, &r);
+    let r = ask_session(c, ctx, &text, review_model, &mapped, &model)?;
+    remember(dir, c.cache_id, i.hash, &r);
     Ok(r)
 }
 
 /// Run the session; its `submit_trust_review` arguments as a review, or why there are none.
 fn ask_session(
-    c: &Ctx,
+    c: &Subject,
+    ctx: Option<&Ctx>,
     text: &str,
     review_model: Option<&str>,
     mapped: &mason_definition::tiers::Entry,
     model: &str,
 ) -> Result<Review, String> {
     let d = &c.d;
-    if let Some(h) = crate::task_budget::over(d, c.task) {
-        return Err(format!(
-            "the task's budget is reached ({}: {} of {})",
-            h.0, h.1, h.2
-        ));
+    if let Some(task) = c.budget {
+        if let Some(h) = crate::task_budget::over(d, task) {
+            return Err(format!(
+                "the task's budget is reached ({}: {} of {})",
+                h.0, h.1, h.2
+            ));
+        }
+        let _ = crate::worktrees::restore(d, task);
     }
-    let _ = crate::worktrees::restore(d, c.task);
     if !c.wt.exists() {
         return Err("the task's checkout is gone".into());
     }
     let contract = crate::statetools::read_only_contract(StepKind::TrustReview, d);
-    let key = format!("t{}r{}trust", c.task.0, c.run.0);
     contract
-        .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{}.sock", c.key)))
         .map_err(|_| "the contract socket could not be made".to_string())?;
     let mut spec = SessionSpec::new(StepKind::TrustReview, text, &c.wt);
     spec.model = review_model.map(String::from).or(mapped.model.clone());
     spec.effort = mapped.effort.clone();
     spec.env = c.project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
-    spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
+    if let Some(t) = c.budget {
+        spec.env.push(("MASON_TASK".into(), t.0.to_string()));
+    }
     spec.tool_timeout = Duration::from_secs(120);
     spec.deadline = Some(Duration::from_secs(1200));
-    spec.run_key = Some(key);
-    let guard = crate::task_budget::Guard::for_task(d, c.task);
-    {
+    spec.run_key = Some(c.key.clone());
+    if let Some(t) = c.budget {
+        let guard = crate::task_budget::Guard::for_task(d, t);
         let d2 = d.clone();
         spec.on_tokens = Some(Arc::new(move |stream, t| guard.watch(&d2, stream, t)));
     }
-    let Ok(slot) = crate::jobs::acquire_llm(c) else {
-        contract.shutdown();
-        return Err("no session slot was free".into());
+    let slot = match ctx {
+        Some(c) => match crate::jobs::acquire_llm(c) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                contract.shutdown();
+                return Err("no session slot was free".into());
+            }
+        },
+        None => None,
     };
     let adapter = crate::jobs::adapter_for(d, &c.project, &c.wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     let report = runner.run(spec.clone(), &contract);
     drop(slot);
     contract.shutdown();
-    crate::jobs::record_usage(c, &spec, &report);
+    match ctx {
+        Some(x) => crate::jobs::record_usage(x, &spec, &report),
+        None => {
+            if let Some(u) = &report.usage {
+                crate::usage::record_snapshot(d, &c.project.account, u);
+            }
+        }
+    }
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
-        crate::agentbin::launch_failed(d, c.project_id, said);
+        if let Some(pid) = d.project_id_by_name(&c.project.id) {
+            crate::agentbin::launch_failed(d, pid, said);
+        }
         return Err("the reviewer session could not start".into());
     }
     match report.end {
         StepEnd::Accepted { submission, .. } => parse(&submission, model)
             .ok_or_else(|| "the reviewer's answer was not a verdict".to_string()),
         _ => Err("the reviewer session ended without a verdict".into()),
+    }
+}
+
+/// What the reviewer decided about a change outside a task's own gate.
+#[derive(Debug)]
+pub enum Judged {
+    /// It approves, and nothing it may not approve is touched.
+    Approved(Review),
+    /// It objects, is unsure, could not run, or the change touches its own files: the owner's
+    /// call, with this text (the reviewer's summary, concerns and recommendation).
+    Refused(String),
+    /// No reviewer answered (it could not run); the owner is asked directly, as before it existed.
+    Unavailable(String),
+}
+
+/// Judge `diff` (the change of `files`, found to need a look as `found`) for a landing path or a
+/// submission, and record what the reviewer said.
+pub fn judge(
+    s: &Subject,
+    found: &Inspection,
+    files: &[Changed],
+    diff: &str,
+    head: &str,
+    model: Option<&str>,
+) -> Judged {
+    let hash = crate::protect::diff_hash(diff);
+    let own = own_files(files, diff);
+    let input = Input {
+        found,
+        files,
+        diff,
+        head,
+        hash: &hash,
+        own: &own,
+    };
+    match review_of(s, &input, model) {
+        Ok(r) => {
+            crate::attention::intervene(
+                &s.d,
+                "trust_review",
+                s.budget,
+                &format!("{}{}", crate::submit::REVIEWER_PREFIX, r.model),
+                &format!("{} ({}): {}", r.verdict.name(), s.what, r.summary),
+                "",
+            );
+            if r.verdict == Verdict::Approve && own.is_empty() {
+                Judged::Approved(r)
+            } else {
+                Judged::Refused(owner_note(&r, &own))
+            }
+        }
+        Err(e) => Judged::Unavailable(failed_note(&e)),
     }
 }
 

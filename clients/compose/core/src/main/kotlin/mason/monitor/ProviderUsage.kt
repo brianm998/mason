@@ -99,7 +99,7 @@ data class CardPoint(val x: Float, val y: Float)
 data class StripState(val highlighted: Boolean, val text: String?)
 
 /** One window of a card: a small bar, the percentages, the reset and the run-out estimate. */
-data class WindowLine(val id: String, val label: String, val fraction: Float?, val used: String, val left: String, val reset: String, val runsOut: String, val tone: ProviderTone = ProviderTone.GREY)
+data class WindowLine(val id: String, val label: String, val fraction: Float?, val used: String, val left: String, val reset: String, val runsOut: String, val tone: ProviderTone = ProviderTone.GREY, val lastKnown: Boolean = false, val age: String = "")
 
 /** The usage a card shows without a disclosure, as plain text lines. */
 object ProviderUsage {
@@ -138,6 +138,9 @@ object ProviderUsage {
 
     fun window(w: UsageWindow, now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): WindowLine {
         if (!w.reported) return WindowLine(w.id, w.label, null, "not reported yet", "", "", "")
+        if (w.last_known && !w.has_percent) {
+            return WindowLine(w.id, w.label, null, w.resets_text, "", "", "", lastKnown = true, age = w.age)
+        }
         val frac = if (w.has_percent) (w.percent / 100).toFloat().coerceIn(0f, 1f) else null
         return WindowLine(
             w.id, w.label, frac,
@@ -146,6 +149,8 @@ object ProviderUsage {
             resetText(w, now, zone),
             w.runs_out_text,
             zoneTone(w.zone),
+            w.last_known,
+            if (w.last_known) w.age else "",
         )
     }
 
