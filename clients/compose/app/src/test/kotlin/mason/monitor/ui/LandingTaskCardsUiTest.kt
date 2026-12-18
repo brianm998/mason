@@ -54,7 +54,10 @@ class LandingTaskCardsUiTest {
         waitForIdle()
         val wide = onNodeWithTag("graph:card:1").fetchSemanticsNode().size
         assertEquals(460, wide.width)
-        assertTrue(wide.height >= narrow.height, "XXL shows at least what M does: ${wide.height} vs ${narrow.height}")
+        // The wider card wraps its title less, so compare what shows, not the heights.
+        val c = LandingCards.taskContent(item(1, 3))
+        assertTrue(TaskCardLayout.fit(c, TaskCardSize.XXL, 460.0).lines.containsAll(TaskCardLayout.fit(c, TaskCardSize.M, 200.0).lines),
+            "XXL shows at least what M does")
     }
 
     @Test fun aProjectCardsTaskCardsFillItsInnerWidthAtItsNarrowestAndWidest() = runComposeUiTest {

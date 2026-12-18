@@ -52,24 +52,24 @@ final class GraphCardBarTests: XCTestCase {
     func testBarDrawsInTheBottomInsetWithAQuarterFilled() throws {
         let m = model(cellsFor: [1])
         let rep = try XCTUnwrap(render(TaskCard(node: node(1), model: m)))
-        let y = Int(TaskGraphGeometry.cardHeight) - 7
-        let card = rgb(rep, x: 48, y: 10)
-        let filled = rgb(rep, x: 6 + 10, y: y), track = rgb(rep, x: 6 + 60, y: y)
+        let y = Int(TaskCardSize.s.box.height) - 8
+        let card = rgb(rep, x: 110, y: 34)
+        let filled = rgb(rep, x: 8 + 10, y: y), track = rgb(rep, x: 8 + 60, y: y)
         XCTAssertTrue(differs(filled, card), "filled part")
         XCTAssertTrue(differs(track, card), "track")
         XCTAssertTrue(differs(filled, track), "filled differs from track")
-        // 84 pt wide: the filled part ends near 21 pt.
-        XCTAssertTrue(differs(rgb(rep, x: 6 + 17, y: y), rgb(rep, x: 6 + 26, y: y)))
-        XCTAssertFalse(differs(rgb(rep, x: 6 + 17, y: y), filled))
-        XCTAssertFalse(differs(rgb(rep, x: 6 + 26, y: y), track))
+        // 112 pt wide: the filled part ends near 28 pt.
+        XCTAssertTrue(differs(rgb(rep, x: 8 + 22, y: y), rgb(rep, x: 8 + 34, y: y)))
+        XCTAssertFalse(differs(rgb(rep, x: 8 + 22, y: y), filled))
+        XCTAssertFalse(differs(rgb(rep, x: 8 + 34, y: y), track))
     }
 
     func testACardWithoutCellsHasNoBar() throws {
         let m = model(cellsFor: [])
         let rep = try XCTUnwrap(render(TaskCard(node: node(1), model: m)))
-        let y = Int(TaskGraphGeometry.cardHeight) - 7
-        XCTAssertFalse(differs(rgb(rep, x: 16, y: y), rgb(rep, x: 48, y: 10)))
-        XCTAssertFalse(differs(rgb(rep, x: 66, y: y), rgb(rep, x: 48, y: 10)))
+        let y = Int(TaskCardSize.s.box.height) - 8
+        XCTAssertFalse(differs(rgb(rep, x: 18, y: y), rgb(rep, x: 110, y: 34)))
+        XCTAssertFalse(differs(rgb(rep, x: 68, y: y), rgb(rep, x: 110, y: 34)))
     }
 
     func testAProgressMessageEvaluatesOnlyItsCardsBar() {

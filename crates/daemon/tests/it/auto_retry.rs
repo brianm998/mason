@@ -86,7 +86,7 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     let s = Scratch::new("test -f hello.txt", happy_script());
     hook(&s, true);
     let d = start(&s);
-    let t = file_task(&d, "Push is rejected");
+    let t = file_task_ladder_spent(&d, "Push is rejected");
     wait_for("the first outside failure", 180, || failed_outside(&d, t));
     // First retry.
     settled(&d, t, 1);

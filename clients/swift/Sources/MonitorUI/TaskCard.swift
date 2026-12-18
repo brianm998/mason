@@ -36,7 +36,8 @@ struct TaskCard: View {
     }
 
     private var style: TaskBadgeStyle? { TaskBadgeStyle(content.badge) }
-    private var boxWidth: CGFloat { width ?? size.box.width }
+    private var zoom: CGFloat { CGFloat(theme.scale) }
+    private var boxWidth: CGFloat { width ?? size.box(zoom: theme.scale).width }
 
     var body: some View {
         // One lookup per render: the bar and the spoken label share it (task #2845).
@@ -79,7 +80,7 @@ struct TaskCard: View {
         let tone = GraphTone(status: content.status)
         return VStack(alignment: .leading, spacing: 0) {
             inner(resting: resting)
-                .frame(width: boxWidth, height: width == nil ? size.box.height : nil, alignment: .topLeading)
+                .frame(width: boxWidth, height: width == nil ? size.box(zoom: theme.scale).height : nil, alignment: .topLeading)
                 .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting)))
                 .overlay(alignment: .topTrailing) {
                     if style == nil {
@@ -120,29 +121,29 @@ struct TaskCard: View {
     private func column(bar: GraphProgressBar?) -> some View {
         var c = content
         c.countText = bar?.countText ?? ""
-        let fit = TaskCardLayout.fit(content: c, size: size, width: boxWidth)
+        let fit = TaskCardLayout.fit(content: c, size: size, width: boxWidth, zoom: theme.scale)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                keyLine.frame(height: TaskCardLayout.keyLine, alignment: .topLeading)
+                keyLine.frame(height: (TaskCardLayout.keyLine * zoom), alignment: .topLeading)
                 lines(c, fit)
             }
-            .padding(.leading, TaskCardLayout.leftPad).padding(.top, TaskCardLayout.topPad)
-            .padding(.trailing, TaskCardLayout.rightPad)
+            .padding(.leading, (TaskCardLayout.leftPad * zoom)).padding(.top, (TaskCardLayout.topPad * zoom))
+            .padding(.trailing, (TaskCardLayout.rightPad * zoom))
             .frame(maxWidth: .infinity, maxHeight: width == nil ? .infinity : nil, alignment: .topLeading)
             .clipped()
             .foregroundStyle(theme.background)
             if let bar {
                 CardBarView(bar: bar, showCount: fit.showCount, theme: theme)
             } else {
-                Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false))
+                Color.clear.frame(height: TaskCardLayout.barBlock(hasCount: false) * zoom)
             }
         }
     }
 
     private var keyLine: some View {
         HStack(spacing: 4) {
-            Text(content.key).font(.system(size: 11, weight: .semibold)).lineLimit(1).layoutPriority(1)
-            Text(content.project).font(.system(size: 9)).lineLimit(1).truncationMode(.tail).opacity(0.85)
+            Text(content.key).font(theme.body(.semibold)).lineLimit(1).layoutPriority(1)
+            Text(content.project).font(theme.body()).lineLimit(1).truncationMode(.tail).opacity(0.85)
             if let g = content.github.first {
                 Spacer(minLength: 0)
                 GithubChip(link: g)
@@ -151,18 +152,18 @@ struct TaskCard: View {
     }
 
     private func small(_ s: String, lines n: Int = 1, opacity: Double = 0.9) -> some View {
-        Text(s).font(.system(size: 9)).lineLimit(n).truncationMode(.tail).opacity(opacity)
-            .frame(maxWidth: .infinity, minHeight: TaskCardLayout.textLine * CGFloat(n),
-                   maxHeight: TaskCardLayout.textLine * CGFloat(n), alignment: .topLeading)
+        Text(s).font(theme.body()).lineLimit(n).truncationMode(.tail).opacity(opacity)
+            .frame(maxWidth: .infinity, minHeight: (TaskCardLayout.textLine * zoom) * CGFloat(n),
+                   maxHeight: (TaskCardLayout.textLine * zoom) * CGFloat(n), alignment: .topLeading)
     }
 
     @ViewBuilder private func lines(_ c: TaskCardContent, _ fit: TaskCardLayout.Fit) -> some View {
         ForEach(fit.lines, id: \.self) { line in
             switch line {
             case .title:
-                Text(c.title).font(.system(size: 10)).lineLimit(fit.titleLines).truncationMode(.tail)
-                    .frame(maxWidth: .infinity, minHeight: TaskCardLayout.textLine * CGFloat(fit.titleLines),
-                           maxHeight: TaskCardLayout.textLine * CGFloat(fit.titleLines), alignment: .topLeading)
+                Text(c.title).font(theme.body()).lineLimit(fit.titleLines).truncationMode(.tail)
+                    .frame(maxWidth: .infinity, minHeight: (TaskCardLayout.textLine * zoom) * CGFloat(fit.titleLines),
+                           maxHeight: (TaskCardLayout.textLine * zoom) * CGFloat(fit.titleLines), alignment: .topLeading)
             case .activity: small(c.activity)
             case .time: CardTimeLine(content: c, model: model)
             case .model: small(c.model)
@@ -174,9 +175,9 @@ struct TaskCard: View {
             case .blockers: CardLinksLine(label: "blocked by", links: c.blockers, open: open)
             case .issue: CardIssueLine(content: c)
             case .approve:
-                Button { approve?(c.id) } label: { Text("Approve").font(.system(size: 9, weight: .semibold)).underline() }
+                Button { approve?(c.id) } label: { Text("Approve").font(theme.body(.semibold)).underline() }
                     .buttonStyle(.plain).disabled(approve == nil)
-                    .frame(height: TaskCardLayout.approveLine, alignment: .leading)
+                    .frame(height: (TaskCardLayout.approveLine * zoom), alignment: .leading)
                     .accessibilityIdentifier("card:\(c.id):approve")
             case .summary: small(c.summary, lines: fit.summaryLines, opacity: 0.85)
             case .blocks: CardLinksLine(label: "blocks", links: c.blocks, open: open)
@@ -189,14 +190,16 @@ struct TaskCard: View {
 
 /// The time in state and the usual time, on the shared one-second tick.
 private struct CardTimeLine: View {
+    @Environment(\.theme) private var theme
+    private var zoom: CGFloat { CGFloat(theme.scale) }
     let content: TaskCardContent
     let model: MonitorModel?
     @ObservedObject private var ticker = SharedTick.shared
 
     var body: some View {
         let now = model.map { $0.live.daemonNow(ticker.now) } ?? 0
-        Text(content.timeText(now: now) ?? "").font(.system(size: 9)).lineLimit(1).opacity(0.9)
-            .frame(maxWidth: .infinity, minHeight: TaskCardLayout.textLine, maxHeight: TaskCardLayout.textLine, alignment: .topLeading)
+        Text(content.timeText(now: now) ?? "").font(theme.body()).lineLimit(1).opacity(0.9)
+            .frame(maxWidth: .infinity, minHeight: (TaskCardLayout.textLine * zoom), maxHeight: (TaskCardLayout.textLine * zoom), alignment: .topLeading)
             .onAppear { SharedTick.shared.join() }
             .onDisappear { SharedTick.shared.leave() }
     }
@@ -204,27 +207,31 @@ private struct CardTimeLine: View {
 
 /// "blocked by #1 (landed) #2": each task a link to its page.
 private struct CardLinksLine: View {
+    @Environment(\.theme) private var theme
+    private var zoom: CGFloat { CGFloat(theme.scale) }
     let label: String
     let links: [TaskCardLink]
     let open: (UInt64) -> Void
 
     var body: some View {
         HStack(spacing: 4) {
-            Text(label).font(.system(size: 9)).opacity(0.9).lineLimit(1).fixedSize()
+            Text(label).font(theme.body()).opacity(0.9).lineLimit(1).fixedSize()
             ForEach(links.prefix(6), id: \.id) { l in
-                Button { open(l.id) } label: { Text(l.text).font(.system(size: 9)).underline().lineLimit(1).fixedSize() }
+                Button { open(l.id) } label: { Text(l.text).font(theme.body()).underline().lineLimit(1).fixedSize() }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("card:link:\(l.id)")
             }
             Spacer(minLength: 0)
         }
-        .frame(height: TaskCardLayout.textLine, alignment: .topLeading)
+        .frame(height: (TaskCardLayout.textLine * zoom), alignment: .topLeading)
         .clipped()
     }
 }
 
 /// "issue #12", a link when the tracker has a page.
 private struct CardIssueLine: View {
+    @Environment(\.theme) private var theme
+    private var zoom: CGFloat { CGFloat(theme.scale) }
     @Environment(\.openURL) private var openURL
     let content: TaskCardContent
 
@@ -237,8 +244,8 @@ private struct CardIssueLine: View {
                 Text("issue #\(content.issue)")
             }
         }
-        .font(.system(size: 9)).lineLimit(1)
-        .frame(maxWidth: .infinity, minHeight: TaskCardLayout.textLine, maxHeight: TaskCardLayout.textLine, alignment: .topLeading)
+        .font(theme.body()).lineLimit(1)
+        .frame(maxWidth: .infinity, minHeight: (TaskCardLayout.textLine * zoom), maxHeight: (TaskCardLayout.textLine * zoom), alignment: .topLeading)
         .accessibilityIdentifier("card:\(content.id):issue")
     }
 }
@@ -250,12 +257,13 @@ struct CardBarView: View {
     let bar: GraphProgressBar
     let showCount: Bool
     let theme: Theme
+    private var zoom: CGFloat { CGFloat(theme.scale) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showCount {
-                Text(bar.countText).font(.system(size: 9)).lineLimit(1).foregroundStyle(theme.background)
-                    .frame(height: TaskCardLayout.countLine, alignment: .topLeading)
+                Text(bar.countText).font(theme.small()).lineLimit(1).foregroundStyle(theme.background)
+                    .frame(height: (TaskCardLayout.countLine * zoom), alignment: .topLeading)
             }
             HStack(spacing: GraphProgressBar.gap) {
                 ForEach(Array(bar.segments.enumerated()), id: \.offset) { _, seg in
@@ -277,9 +285,9 @@ struct CardBarView: View {
                     }
                 }
             }
-            .frame(height: TaskCardLayout.barHeight)
+            .frame(height: (TaskCardLayout.barHeight * zoom))
         }
-        .padding(.horizontal, TaskCardLayout.leftPad).padding(.bottom, TaskCardLayout.bottomPad)
+        .padding(.horizontal, (TaskCardLayout.leftPad * zoom)).padding(.bottom, (TaskCardLayout.bottomPad * zoom))
         .accessibilityIdentifier("graph:bar")
     }
 }

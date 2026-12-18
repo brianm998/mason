@@ -170,7 +170,7 @@ fn a_recommended_repair_commits_the_change_and_runs_the_task_on_from_the_test_st
 #[test]
 fn a_second_failure_with_the_same_signature_may_not_repair_again() {
     let (_s, d) = start(DEF, json!({"develop": [develop("one")]}));
-    let t = file_task(&d, "Fails twice");
+    let t = file_task_ladder_spent(&d, "Fails twice");
     wait_state(&d, t, State::Failed, 600);
     wait_session_over(&d, t);
     let failure = task_of(&d, t).failure.unwrap();
@@ -207,7 +207,7 @@ fn a_session_with_no_verdict_hands_off_with_a_brief_and_an_alert() {
         DEF,
         json!({"develop": [develop("one")], "diagnose": [[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]}),
     );
-    let t = file_task(&d, "No verdict");
+    let t = file_task_ladder_spent(&d, "No verdict");
     wait_state(&d, t, State::Failed, 600);
     wait_for("the hand-off", 600, || has_decision(&d, t, "handoff"));
     let (brief, _) = d.store.recovery_brief(t.0).unwrap().expect("a brief");
@@ -246,7 +246,7 @@ fn a_session_with_no_verdict_hands_off_with_a_brief_and_an_alert() {
 #[test]
 fn a_spent_budget_goes_straight_to_a_handoff() {
     let (_s, d) = start(DEF, json!({"develop": [develop("one")]}));
-    let t = file_task(&d, "Budget");
+    let t = file_task_ladder_spent(&d, "Budget");
     wait_state(&d, t, State::Failed, 600);
     wait_session_over(&d, t);
     // Fill the per-task budget with rows of other failures.

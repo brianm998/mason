@@ -885,6 +885,32 @@ pub(crate) fn named_keys(
     named
 }
 
+/// The open ticket the CI watch filed for the run at `run_url`, if any.
+pub fn task_of_run(d: &Daemon, pid: ProjectId, run_url: &str) -> Option<u64> {
+    let w = d.world().ok()?;
+    let marker = format!("Run: {run_url}\n");
+    w.tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal())
+        .filter(|t| t.body.contains("Found by the base-branch CI watch.") && t.body.contains(&marker))
+        .map(|t| t.id.0)
+        .min()
+}
+
+/// List a red job on the open ticket of its run (`a.ticket` is ignored): one red CI run is one
+/// task. Returns that ticket, or `None` when the run has none yet and the job files its own.
+pub fn attach_to_run(d: &Arc<Daemon>, pid: ProjectId, a: &rules::Attached) -> Option<u64> {
+    let ticket = task_of_run(d, pid, &a.at.url)?;
+    annotate_attached(
+        d,
+        &rules::Attached {
+            ticket,
+            ..a.clone()
+        },
+    );
+    Some(ticket)
+}
+
 fn file_task(
     d: &Arc<Daemon>,
     pid: ProjectId,
@@ -903,6 +929,19 @@ fn file_task(
         Why::LongRed => "it has stayed red past the long-red threshold".to_string(),
         Why::Timeout => String::new(),
     };
+    // One red run is one task (task 3117): a job of a run that already has an open ticket is
+    // listed on it, whatever its error.
+    let attached = rules::Attached {
+        ticket: 0,
+        workflow: f.workflow.clone(),
+        job: f.job.clone(),
+        at: f.at.clone(),
+        urgent: f.urgent,
+        signatures: f.signatures.clone(),
+    };
+    if let Some(t) = attach_to_run(d, pid, &attached) {
+        return Ok(Some(t));
+    }
     let (heading, tail) = failure_text(src, f.at.job);
     // The same failure as an open ticket of this run: attach, file nothing (task 1577).
     if f.signatures.is_empty() {

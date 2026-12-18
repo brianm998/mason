@@ -77,7 +77,7 @@ fn a_limit_is_a_wait_with_the_reset_and_a_move_restarts_it_on_the_other_account(
         "{line}"
     );
     assert_eq!(moves::offered(&d, t.0).as_deref(), Some("b"));
-    assert_eq!(moves::request(&d, t.0, None).as_deref(), Ok("b"));
+    assert_eq!(moves::request(&d, t.0, None, false).as_deref(), Ok("b"));
     wait_state(&d, t, State::Landed, 90);
     assert_eq!(d.chosen_account(t).as_deref(), Some("b"));
     assert!(d.provider_waits.get(t.0).is_none());
@@ -98,15 +98,15 @@ fn a_move_is_refused_while_no_other_account_accepts() {
     let t = file_task(&d, "limited");
     waits_at_limit(&d, t);
     assert_eq!(moves::offered(&d, t.0), None);
-    let e = moves::request(&d, t.0, None).unwrap_err();
+    let e = moves::request(&d, t.0, None, false).unwrap_err();
     assert!(
         e.contains("no other account") && e.contains("b: held"),
         "{e}"
     );
-    assert!(moves::request(&d, t.0, Some("a")).is_err());
-    assert!(moves::request(&d, 9999, None).is_err());
+    assert!(moves::request(&d, t.0, Some("a"), false).is_err());
+    assert!(moves::request(&d, 9999, None, false).is_err());
     mason_daemon::holds::release(&d, "b", "test").unwrap();
-    assert_eq!(moves::request(&d, t.0, Some("b")).as_deref(), Ok("b"));
+    assert_eq!(moves::request(&d, t.0, Some("b"), false).as_deref(), Ok("b"));
     wait_state(&d, t, State::Landed, 90);
 }
 

@@ -169,6 +169,7 @@ class MonitorConnection(
             Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY; views += ViewKind.TASK_GRAPH }
             Page.Graph -> views += ViewKind.TASK_GRAPH
             Page.Timeline -> views += ViewKind.TIMELINE
+            Page.Projects -> { views += ViewKind.PROJECTS; views += ViewKind.LANDING }
             Page.Pipeline -> views += ViewKind.EDITOR
             Page.Health -> {
                 model.raw("GET", "/resources", id = "health")
