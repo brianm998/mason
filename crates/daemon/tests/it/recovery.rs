@@ -455,11 +455,15 @@ fn brief_poll(state: &str, why: &str) -> Poll {
 #[test]
 fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prints() {
     let (s, _m) = panicking_daemon(json!([[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]));
-    wait_for("the failure", 240, || s.task_json(0)["state"] == "failed");
-    // Ceiling 300 s: the three sessions need seconds. The wait ends at the pause, or at once if
-    // recovery reaches a final state without it.
-    let r = try_wait("the pause", 300, 50, || {
-        let rec = &s.task_json(0)["recovery"];
+    // One wait for the whole path, no 900 s floor: the panic, the failure and the three sessions
+    // need seconds, so the ceiling is 240 s. It ends at the pause, or at once if recovery reaches
+    // a final state without it.
+    let r = try_wait("the pause", 240, 50, || {
+        let t = s.task_json(0);
+        if t["state"] != "failed" {
+            return Poll::Pending;
+        }
+        let rec = &t["recovery"];
         brief_poll(
             rec["state"].as_str().unwrap_or(""),
             rec["why"].as_str().unwrap_or(""),
