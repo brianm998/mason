@@ -64,6 +64,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Settings -> SettingsPage(model)
             Page.Graph -> TaskGraphPage(model)
             Page.Timeline -> TimelinePage(model)
+            Page.Projects -> ProjectsPage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
       }

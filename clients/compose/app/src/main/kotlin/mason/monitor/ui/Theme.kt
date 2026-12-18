@@ -41,6 +41,10 @@ class Theme(val dark: Boolean, val scale: Double) {
     val attentionTint get() = c(T.colorLightAttentionTint, T.colorDarkAttentionTint)
     val slow get() = c(T.colorLightSlow, T.colorDarkSlow)
     val ok get() = c(T.colorLightOk, T.colorDarkOk)
+    val projectOk get() = c(T.colorLightProjectOk, T.colorDarkProjectOk)
+    val projectWarn get() = c(T.colorLightProjectWarn, T.colorDarkProjectWarn)
+    val projectError get() = c(T.colorLightProjectError, T.colorDarkProjectError)
+    val projectInactive get() = c(T.colorLightProjectInactive, T.colorDarkProjectInactive)
     val border get() = c(T.colorLightBorder, T.colorDarkBorder)
 
     /** A CPU share's colour by `CpuRow.color`: "1".."10" for tasks, or "masond", "monitor", "sccache", "other". */

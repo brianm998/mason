@@ -24,6 +24,8 @@ sealed class Page {
     data object Graph : Page()
     /** Each selected task's state history as bars over time (TIMELINE, #2622). */
     data object Timeline : Page()
+    /** Every project as a card, with its counts, releases, health and controls (decision 2889). */
+    data object Projects : Page()
     /** A detail page for one section of home: see [sectionNames]. */
     data class Section(val name: String) : Page()
 
@@ -43,6 +45,7 @@ sealed class Page {
             Settings -> "mason://settings"
             Graph -> "mason://graph"
             Timeline -> "mason://timeline"
+            Projects -> "mason://projects"
             is Section -> "mason://section/$name"
         }
 
@@ -79,6 +82,7 @@ sealed class Page {
                 "settings" -> if (rest.isEmpty()) Settings else null
                 "graph" -> if (rest.isEmpty()) Graph else null
                 "timeline" -> if (rest.isEmpty()) Timeline else null
+                "projects" -> if (rest.isEmpty()) Projects else null
                 "section" -> rest.singleOrNull()?.let(::sectionPage)
                 else -> null
             }

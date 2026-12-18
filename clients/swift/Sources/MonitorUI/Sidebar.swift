@@ -155,6 +155,7 @@ struct SidebarPane: View {
         case .landing: return "arrow.down.to.line"
         case .releases: return "shippingbox"
         case .timeline: return "chart.bar.xaxis"
+        case .projects: return "square.grid.2x2"
         case .usage: return "gauge"
         case .pipeline: return "point.3.connected.trianglepath.dotted"
         case .settings: return "gearshape"

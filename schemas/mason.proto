@@ -80,6 +80,8 @@ enum ViewKind {
   // What a testing pause would cover for one project, per set kind (#2814); `Subscribe.project`
   // (or the only selected project) picks it. Asked for only while the pause dialog is open.
   TESTING_PAUSE_OPTIONS = 16;
+  // One card per registered project (decision 2889), whatever `Subscribe.project` says.
+  PROJECTS = 17;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -558,6 +560,7 @@ message View {
     LandedView landed = 14;
     TimelineView timeline = 15;
     TestingPauseOptionsView testing_pause_options = 16;
+    ProjectsView projects = 17;
   }
 }
 
@@ -2367,6 +2370,53 @@ message TestingPauseState {
   // Why it was started, and how it ended when it is not active.
   string reason = 11;
   string end_reason = 12;
+}
+
+// The Project view: one card per registered project, the self project first (decision 2889).
+message ProjectsView {
+  repeated ProjectCard cards = 1;
+}
+
+message ProjectCard {
+  string project = 1;
+  // MASON's own repository.
+  bool is_self = 2;
+  // A pause is in force for this project (or for everything).
+  bool paused = 3;
+  // The modes of the pauses in force.
+  repeated string pause_modes = 4;
+  // False when paused, or when no task is in flight and no release is in progress.
+  bool active = 5;
+  // One per state, zeros left out.
+  repeated StateCount counts = 6;
+  ProjectReleaseCard release = 7;
+  Placement placement = 8;
+  ProjectHealth health = 9;
+  // What the Express button needs, as in `ProjectLanding`.
+  bool offer_testing_pause = 10;
+  string offer_reason = 11;
+  TestingPauseState testing_pause = 12;
+}
+
+message ProjectReleaseCard {
+  bool configured = 1;
+  bool in_progress = 2;
+  string train = 3;
+  string version = 4;
+  // The step a running build is at.
+  string step = 5;
+  // The latest result in words ("1.2.0 build 4", "failed"); empty: none.
+  string latest = 6;
+  bool failed = 7;
+}
+
+message ProjectHealth {
+  // `ok`, `warn` or `error`.
+  string level = 1;
+  // One sentence naming the worst thing; empty when ok.
+  string line = 2;
+  // A `mason://` address that opens it; empty when ok.
+  string open = 3;
 }
 
 // What the testing pause dialog shows for one project (#2814).

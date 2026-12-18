@@ -146,6 +146,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_split_recheck.rs", BATCHING),
     ("landing_subbatches.rs", BATCHING),
     ("lint_blame_by_cause.rs", BATCHING),
+    ("projects_view.rs", LAND_NOW),
     ("regression_set.rs", BATCHING),
     ("release_accounting.rs", NOT_LANDING),
     ("release_accounting_draft_tag.rs", NOT_LANDING),
