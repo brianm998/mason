@@ -117,6 +117,22 @@ fn a_second_identical_failure_on_the_same_head_and_base_is_not_retried() {
     );
 }
 
+/// The retry starts the step that makes the task's branch at the base tip, which may happen
+/// between two passes: that is not a change, whatever the speed of the machine.
+#[test]
+fn a_branch_the_retry_itself_made_at_the_base_is_not_a_change() {
+    let (_s, d) = world();
+    let t = failed(&d, "something went sideways", FailCause::LandingService);
+    pass(&d);
+    assert_eq!(retries(&d, t), 1);
+    let w = d.world().unwrap();
+    let p = d.project(w.tasks[&t].project).unwrap();
+    mason_landing::git::run(&p.path, &["branch", &p.branch(t.0), &p.base]).unwrap();
+    fail_again(&d, t, "something went sideways", FailCause::LandingService);
+    pass(&d);
+    assert_eq!(retries(&d, t), 1, "the branch is at the base: nothing changed");
+}
+
 #[test]
 fn a_failure_after_the_base_tip_moved_is_retried() {
     let (_s, d) = world();

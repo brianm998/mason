@@ -4028,8 +4028,17 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
         return 0;
     };
     let mut n = 0;
+    // The members of a dead daemon's batch that may be reopened are left to it: it waits for them
+    // to rejoin the queue, and a member marked landed here would never rejoin (it would be
+    // dropped after its grace, and its mates re-formed without it).
+    let offered: Vec<u64> = d
+        .landing
+        .offers(pid)
+        .iter()
+        .flat_map(|o| o.tasks.iter().map(|(t, _)| *t))
+        .collect();
     for w in &waiting {
-        if !git::is_ancestor(&p.path, &w.head, &tip) {
+        if offered.contains(&w.task.0) || !git::is_ancestor(&p.path, &w.head, &tip) {
             continue;
         }
         // Still queued (a batch may have taken it since the list was read)?

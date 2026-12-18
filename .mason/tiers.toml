@@ -311,6 +311,12 @@ paths = [
 reason = "PROTECTED update/rollback; selftest; signed runtimes"
 
 
+[[rule]]
+tier = "C0"
+paths = ["crates/daemon/tests/it/exit_lint.rs", "docs/exit-scripts/lint.toml"]
+reason = "gates: the exit-test lint table and its test (PROTECTED in protect.rs); every PROTECTED path is C0"
+
+
 # C1: flow
 [[rule]]
 tier = "C0"

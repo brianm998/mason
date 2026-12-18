@@ -97,3 +97,108 @@ regression, not an outdated test: `remote = false` keeps a suite on this machine
 suite must stay (`shared_stay`), only a runner the suite names itself (`suite_runs_on`) counts for
 the OS rule. New unit test `a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner`
 (host OS given as a fact, so it holds on any machine). No assertion changed.
+
+### Red 2 of three (2026-12-18)
+
+`nodes::a_replay_takes_a_check_finished_on_a_node_and_attaches_to_the_one_still_there` (and every
+test using `takeover_pair`) never finished on a Mac: it hung, it was not slow. Cause: the fixture's
+project runner was `ubuntu-latest`; since decision 2632 (merge 3adc67b1cd, 2026-12-15) a suite of
+another OS than the host is placed on GitHub and no node of the host's OS covers it. On a Mac the
+first check therefore went to GitHub, which the test does not have, got "no result", and waited
+again for runner units in `remote::wait_again` with its backoff, for ever. On GitHub's Linux
+runner host and runner agree, so it passed there (178 s, mostly the node round trips). The test
+was out of date, not the code: 2632 is intended. Fix: `takeover_pair` takes the runner that
+matches the machine the tests run on (`spill_runs()`: `macos-latest` on a Mac, ubuntu on Linux).
+No assertion changed. Run alone on marmot it passes in 5.5 s.
+
+### Red 4 (2026-12-18): `auto_retry_changed::a_second_identical_failure_on_the_same_head_and_base_is_not_retried`
+
+Passed alone on marmot, failed on GitHub's runner inside batch trees (2 retries instead of 1).
+Cause: the attempt's fingerprint (`autoretry::fingerprint`, #2921) read the head of the task's
+branch, which is empty while the task has no branch yet. The retry itself starts the develop
+step, which makes the branch at the base tip; whether that happened before the next pass depends
+on how fast the machine is. When it had, the head read `<base sha>` instead of empty, the
+fingerprint differed, and the failure counted as changed: a second retry. Not a lock or a second
+pass: the retry count is right once the fingerprints agree. Fix: a task with no branch is at the
+base (the empty head reads as the base tip). New test
+`a_branch_the_retry_itself_made_at_the_base_is_not_a_change` makes the branch between the passes:
+it fails before the fix and passes after it, on any machine. No assertion changed.
+
+### Red 3 (2026-12-18): `landing_fix_lint_signature::a_second_different_lint_red_gets_its_own_fix_attempt`
+
+Not a code regression: the test never matched the flow it shipped with. It arrived with #3009
+(merge eb1eaac99c, 2026-12-17; its stage note says the round flow was "only checked by
+run_check"), was red at once, and at the branch tip it does not even reach the first attempt on
+marmot. The flow in `landing.rs` around the ladder (fix, then blame, then bisect) is the same at
+eb1eaac99c and now. In it, the fix attempt does come before the split, as the test expects:
+attempt 1 is refused by the gate. What the test could not get is a second attempt. The batch of
+two is red in lint only with both halves, so the split finds each half green alone; the clean half
+(#0) lands early, and the other (#1) is run again on top of it ("the base moved since its probe",
+#1396 and the early-landing rules), is red, and goes back to its task. That blame is the right
+answer for a red that needs both halves, and nothing is left of the batch to repair, so no second
+attempt can follow. A red that the split cannot reproduce is the only way a batch is repaired
+twice; the fixture's red is, by construction, reproduced.
+The change of #3009 itself (a different lint error is a different red, so `signature_with` keeps
+the fix rung from skipping it) is pinned by its two `fixagent` unit tests, which pass. The
+integration test now checks the order the code has, as tightly as the old one checked its own:
+exactly one fix attempt recorded and refused by the gate, the clean half landed, the other sent
+back, no second attempt. The test is renamed to say so
+(`a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_without_a_second_attempt`),
+which replaces `a_second_different_lint_red_gets_its_own_fix_attempt`; the old test's two final
+assertions (both tasks landed, two attempts) could never hold with the code that shipped with it.
+
+## 2026-12-18 part A
+
+`git_spawn::only_git_rs_spawns_git_directly` was red because 8ebc77fc9c added `tests_gone` to
+`crates/daemon/src/suites/debts.rs` with a direct `Command::new("git")`. The rule (only the git
+module spawns git) exists so every call gets the same environment and the local-config check; the
+call is the code's mistake, not the test's. Fixed in code: the call goes through
+`git::command_in`, with the same arguments and the same exit-code test. The test is unchanged.
+
+`land_now_one_member::land_now_batch_still_skips_the_suites_for_every_member` (added by 3e37cdf5e8,
+#3028) failed with `every member owes the stopped suites: [] / []` in some runs and passed in
+others, with no merge changing the behaviour it checks. A suite is owed after Land now only when the
+stop caught it running (`SuiteRun::Skipped`, then `note_stopped`); the test wrote the `go` file right
+after pressing, so a run whose stop poll came second finished green and stopped nothing. The test,
+not the code, was racing: the fixture script now traps TERM and writes `stopped`, and the test waits
+for that file before it writes `go`. No assertion is loosened or removed; the wait is a condition,
+not a duration.
+
+## 2026-12-18 part B
+
+### Red 5: `landing_crash::killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_repeats_nothing`
+
+Merge: #3176 (4df02d1185, "Mark a queued task landed when its head is already on the base").
+Only the points after the clean task was pushed failed (`batch_after_promote`, `land_before_event`):
+the log showed the dead batch #1 unfinished and one task queued for the full 180 s of the test's
+wait, which is `reopen::REJOIN_GRACE_MS`. Cause: after the restart the dead batch of `[0, 1]` is
+offered for reopening and `decide` waits for both members to rejoin the queue. `form_and_start` now
+calls `mark_queued_in_base` first; task 0's head is on the base, so it was marked landed with no
+batch and never rejoined. The offer waited out its grace, then was dropped, and the batch row
+that records "landed [0] parked [1]" never came. The code was wrong, not the test: #3176's note
+says members of a forming or running batch are left to it, and an offered batch is the same case.
+Fix: `mark_queued_in_base` skips tasks that are members of an offer of the project. Before it the
+test failed in 2 runs of 2; after it, it passes in 3 runs together with red 6 and 2 alone. No
+assertion changed.
+
+### Red 5b: `landing_crash::ci_at::{pr_batch,host_queue}_batch_after_promote`
+
+Merge: #3176 again. Not on the brief's list; found by running `landing_crash::` whole. A batch
+that was promoting when the daemon died is not reopened (it may already be on the base), so its
+tasks are queued again; the clean one is on the base, and #3176 marks it landed from the queue
+with no batch. The test waited for the batch to show `landed [0]`, which the new path never
+writes: the status says `1 marked landed: already on the base`. That is the merge's stated
+purpose, so the check now accepts either line. Everything else the test asserts is unchanged
+(the clean commit once on the remote, the culprit never landed and parked, nothing left on the
+host, the clean task recorded as merged). The module passes whole, twice.
+
+### Red 6: `landing_postland_revert::a_red_that_does_not_reproduce_files_fix_or_revert`
+
+Merge: #3132 (3050dfd3fa, post-land run runs only what the landed range touched). The test lands
+`a/x.txt` and expects the post-land run to run its flaky `integration` suite. Since #3132 the run
+is the impact pick of the landed range, and the landing world's impact map maps `a/**` to `alpha`
+only, so `integration` was not picked, the run was green with nothing run and no "Fix or revert"
+task was filed (900 s wait). The behaviour change was the merge's stated purpose, so the test is
+updated: its definition tweak maps `a/**` to `alpha` and `integration`, as `postland_narrow.rs`
+does for its control case. The assertions are unchanged (landed, one fix task, nothing reverted,
+no reopen).

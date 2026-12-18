@@ -13,15 +13,47 @@ public let NewProjectWindowID = "new-project"
 public struct NewProjectWindow: View {
     @Environment(\.colorScheme) private var scheme
     let model: MonitorModel
+    /// The model that installs monitor updates (the primary window's); a held restart is asked
+    /// about here too, so the owner sees it in the window they are working in.
+    let restartModel: MonitorModel?
 
-    public init(model: MonitorModel) { self.model = model }
+    public init(model: MonitorModel, restartModel: MonitorModel? = nil) {
+        self.model = model
+        self.restartModel = restartModel
+    }
 
     public var body: some View {
         let theme = Theme(dark: scheme == .dark, scale: model.textScale)
-        NewProjectRoot(model: model)
-            .environment(\.theme, theme)
-            .foregroundStyle(theme.text)
-            .background(theme.background)
+        let updater = restartModel ?? model
+        VStack(spacing: 0) {
+            NewProjectRestartBanner(model: updater)
+            NewProjectRoot(model: model)
+        }
+        .monitorRestartAlert(model: updater)
+        .environment(\.theme, theme)
+        .foregroundStyle(theme.text)
+        .background(theme.background)
+    }
+}
+
+/// A held monitor restart, shown at the top of the New Project window while the owner said Later.
+struct NewProjectRestartBanner: View {
+    @Environment(\.theme) var theme
+    let model: MonitorModel
+
+    var body: some View {
+        if let p = model.pendingRestart, !p.asking {
+            HStack(spacing: theme.spacingSmall) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                Text("The new monitor is ready; restart to use it.").font(theme.small())
+                Spacer()
+                Button("Restart to update") { model.askRestart() }
+                    .accessibilityIdentifier("new-project-restart")
+            }
+            .padding(.horizontal, theme.spacingSmall).padding(.vertical, 6)
+            .background(theme.slow.opacity(0.15))
+            .accessibilityIdentifier("new-project-restart-banner")
+        }
     }
 }
 
@@ -220,11 +252,12 @@ struct BriefSection: View {
                     Text(f.label).font(theme.small(.semibold)).foregroundStyle(theme.muted).frame(width: 96, alignment: .leading)
                     Text(f.value.isEmpty ? "—" : f.value).font(theme.body()).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    // A field changes only by asking in the chat.
-                    Button { model.chatComposer.draft = NewProjectWords.change(f.label.lowercased()) } label: {
-                        Image(systemName: "pencil")
+                    // The daemon has no direct setter: a field changes by asking the agent, so the pencil
+                    // writes the request into the chat composer and focuses it.
+                    Button { model.editNewProjectField(f) } label: {
+                        Image(systemName: "pencil").padding(4).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain).help("Ask the agent to change this")
+                    .buttonStyle(.plain).help("Edit \(f.label.lowercased()): puts a message for the agent in the chat box")
                     .accessibilityIdentifier("new-project-brief:\(f.key):edit")
                 }
             }

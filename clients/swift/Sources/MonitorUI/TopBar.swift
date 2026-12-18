@@ -315,6 +315,16 @@ extension View {
         }
     }
 
+    /// The held monitor restart's question (a restart would interrupt something).
+    func monitorRestartAlert(model: MonitorModel) -> some View {
+        alert("Restart the monitor?", isPresented: Binding(get: { model.pendingRestart?.asking == true }, set: { if !$0 { model.restartLater() } })) {
+            Button("Restart Now") { model.restartNow() }
+            Button("Later", role: .cancel) { model.restartLater() }
+        } message: {
+            Text(model.restartPromptText ?? "")
+        }
+    }
+
     /// The masond update's confirmation, shared by the desktop bar and the phone bar.
     func daemonUpdateAlert(model: MonitorModel) -> some View {
         alert("Update masond now?", isPresented: Binding(get: { model.confirmingDaemonUpdate }, set: { if !$0 { model.cancelDaemonUpdate() } })) {
@@ -354,6 +364,7 @@ struct BannersView: View {
                     if let row = detailRow { detailSheet(row) }
                 }
                 .daemonUpdateAlert(model: model)
+                .monitorRestartAlert(model: model)
         }
     }
 
@@ -721,7 +732,7 @@ struct BannersView: View {
             } else if row.clientID == "daemon-update" {
                 if model.downloadURL.isEmpty { model.pressUpdateDaemon() } else { model.openDownloadPage() }
             } else if row.clientID == "monitor-update" {
-                if model.canCancelMonitorUpdate { model.cancelMonitorUpdate() } else { model.updateMonitor() }
+                if model.pendingRestart != nil { model.askRestart() } else if model.canCancelMonitorUpdate { model.cancelMonitorUpdate() } else { model.updateMonitor() }
             }
         }
     }
