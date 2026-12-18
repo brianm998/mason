@@ -117,10 +117,11 @@ struct GithubHeaderLink: View {
 struct GithubChip: View {
     @Environment(\.openURL) private var openURL
     let link: GithubLink
+    @Environment(\.theme) private var theme
 
     var body: some View {
         Button { openURL(link.url) } label: {
-            Text("GitHub \(link.title)").font(.system(size: 9, weight: .semibold)).underline().lineLimit(1)
+            Text("GitHub \(link.title)").font(theme.small(.semibold)).underline().lineLimit(1)
         }
         .buttonStyle(.plain)
         .fixedSize()

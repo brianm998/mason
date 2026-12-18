@@ -41,6 +41,12 @@ pub struct Rows {
     pub diagnoses: Vec<CauseRow>,
     /// The post-landing re-runs of known-red tests in the window (task 1380).
     pub ledger_runs: Vec<mason_store::LedgerRun>,
+    /// (project, tasks in it) of each landing batch that began in the window (F2).
+    pub batch_sizes: Vec<(String, u64)>,
+    /// (project, at) of each debt made in the window (F2).
+    pub debts_made: Vec<(String, u64)>,
+    /// (project, paid at) of each debt paid in the window (F2).
+    pub debts_paid: Vec<(String, u64)>,
 }
 
 /// One diagnosis as the per-cause counts read it.
@@ -120,6 +126,8 @@ pub struct Collector {
     projects: BTreeMap<u64, String>,
     /// The step runs whose work a send-back rejected.
     sent_back_runs: BTreeSet<u64>,
+    /// (project, class, stage) -> each step run's time inside the window, in ms (F2).
+    runs_ms: BTreeMap<(String, String, String), Vec<u64>>,
 }
 
 impl Collector {
@@ -207,6 +215,18 @@ impl Collector {
             _ => {}
         }
         if let Ok((next, _)) = reduce(&self.w, event) {
+            let ended: Vec<_> = self
+                .w
+                .open_runs()
+                .iter()
+                .filter(|(t, r)| next.open_run(**t) != Some(**r))
+                .map(|(t, r)| (*t, *r))
+                .collect();
+            for (t, r) in ended {
+                if let Some(run) = self.w.step_runs.get(&r).cloned() {
+                    self.note_run(&t, &run, at);
+                }
+            }
             let ended: Vec<mason_core::Wait> = self
                 .w
                 .waits
@@ -226,6 +246,19 @@ impl Collector {
         }
     }
 
+    /// A step run's time inside the window, for the runner hours (F2).
+    fn note_run(&mut self, task: &TaskId, run: &mason_core::StepRun, end: u64) {
+        let (lo, hi) = (run.started_at.0.max(self.from), end.min(self.to));
+        if hi > lo {
+            let key = (
+                self.project_of(task),
+                format!("{:?}", run.step).to_lowercase(),
+                run.name.clone(),
+            );
+            self.runs_ms.entry(key).or_default().push(hi - lo);
+        }
+    }
+
     fn note_wait(&mut self, wait: &mason_core::Wait, end: u64) {
         let (lo, hi) = (wait.since.0.max(self.from), end.min(self.to));
         if hi > lo {
@@ -242,6 +275,15 @@ impl Collector {
         let to = self.to;
         for wait in &open {
             self.note_wait(wait, to);
+        }
+        let open_runs: Vec<_> = self
+            .w
+            .open_runs()
+            .iter()
+            .filter_map(|(t, r)| self.w.step_runs.get(r).map(|run| (*t, run.clone())))
+            .collect();
+        for (t, run) in &open_runs {
+            self.note_run(t, run, to);
         }
         let in_p = |p: &str| project.is_none_or(|x| x == p);
         let per_day = |m: &BTreeMap<(String, String), u64>| -> Value {
@@ -314,7 +356,22 @@ impl Collector {
                        "median_ms": t.median_ms, "runs": t.runs, "share_percent": share})
             })
             .collect();
+        let (runner_hours, stage_times) = runner_times(&self.runs_ms, project);
+        let debt_in = |v: &[(String, u64)]| v.iter().filter(|(p, _)| in_p(p)).count();
+        let sizes: Vec<u64> = rows
+            .batch_sizes
+            .iter()
+            .filter(|(p, _)| in_p(p))
+            .map(|(_, n)| *n)
+            .collect();
+        let open_n = rows.open_debts.iter().filter(|(p, _)| in_p(p)).count();
         json!({
+            "runner_hours": runner_hours,
+            "stage_times": stage_times,
+            "batch_size": {"batches": sizes.len(), "tasks": sizes.iter().sum::<u64>(),
+                           "median": median(sizes.clone()), "max": sizes.iter().max()},
+            "debts": {"made": debt_in(&rows.debts_made), "paid": debt_in(&rows.debts_paid),
+                      "open": open_n, "repay_tasks_open": open_n},
             "slowest_tests": slowest,
             "from": self.from, "to": self.to, "project": project,
             "landed": {"total": total(&self.landed), "per_day": per_day(&self.landed)},
@@ -338,6 +395,41 @@ impl Collector {
             ),
         })
     }
+}
+
+/// Runner time by class and by stage, and the time each stage's runs took (F2). `runner_hours`
+/// sums the step runs' wall time; `stage_times` is the lead time per stage.
+fn runner_times(
+    runs: &BTreeMap<(String, String, String), Vec<u64>>,
+    project: Option<&str>,
+) -> (Value, Value) {
+    let mut by_stage: BTreeMap<(&str, &str), Vec<u64>> = BTreeMap::new();
+    for ((p, c, s), v) in runs.iter().filter(|((p, _, _), _)| project.is_none_or(|x| x == p)) {
+        let _ = p;
+        by_stage.entry((c, s)).or_default().extend(v);
+    }
+    let hours = |ms: u64| (ms as f64 / 36_000.0).round() / 100.0;
+    let mut by_class: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let mut stages: Vec<Value> = vec![];
+    for ((c, s), v) in &by_stage {
+        let total: u64 = v.iter().sum();
+        let e = by_class.entry(c).or_default();
+        e.0 += v.len() as u64;
+        e.1 += total;
+        stages.push(json!({"class": c, "stage": s, "runs": v.len(), "total_ms": total,
+                           "hours": hours(total), "median_ms": median(v.clone()),
+                           "p90_ms": p90(v.clone())}));
+    }
+    stages.sort_by_key(|v| std::cmp::Reverse(v["total_ms"].as_u64()));
+    let classes: Vec<Value> = by_class
+        .iter()
+        .map(|(c, (n, t))| json!({"class": c, "runs": n, "total_ms": t, "hours": hours(*t)}))
+        .collect();
+    let total: u64 = by_class.values().map(|(_, t)| t).sum();
+    (
+        json!({"total_ms": total, "hours": hours(total), "by_class": classes, "by_stage": stages}),
+        json!(stages),
+    )
 }
 
 /// `YYYY-MM-DD` (UTC) of a millisecond time.
@@ -469,6 +561,82 @@ fn ledger_times(runs: &[mason_store::LedgerRun], project: Option<&str>) -> Value
     json!(out)
 }
 
+/// Answers kept for `mason report` and `mason digest` (F2). The raw rows take longer to read than
+/// the CLI waits, so a request never reads them: it is answered from the last answer made, and a
+/// stale or missing one is made on a thread of its own, not on the request pool.
+#[derive(Default)]
+pub struct Rollup {
+    inner: std::sync::Mutex<RollupInner>,
+}
+
+#[derive(Default)]
+struct RollupInner {
+    /// key -> (made at, answer)
+    done: BTreeMap<String, (u64, Value)>,
+    running: BTreeSet<String>,
+}
+
+/// How long an answer stands before the next request makes a new one.
+const ROLLUP_TTL_MS: u64 = 60_000;
+
+impl Rollup {
+    /// Make the answer for `key` now, on this thread, and keep it.
+    pub fn refresh(&self, key: &str, make: impl FnOnce() -> Value) -> Value {
+        let v = make();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.done.insert(key.to_string(), (now_ms(), v.clone()));
+        g.running.remove(key);
+        v
+    }
+
+    /// The kept answer for `key`, marked with when it was made. A missing or stale one starts a
+    /// refresh on its own thread (once at a time per key); with none kept the reply says it is
+    /// `computing` and the caller asks again.
+    pub fn answer(
+        self: &std::sync::Arc<Self>,
+        key: &str,
+        make: impl FnOnce() -> Value + Send + 'static,
+    ) -> Value {
+        let me = self.clone();
+        let now = now_ms();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = g.done.get(key).cloned();
+        let stale = kept.as_ref().is_none_or(|(at, _)| now.saturating_sub(*at) >= ROLLUP_TTL_MS);
+        if stale && g.running.insert(key.to_string()) {
+            let key = key.to_string();
+            let spawned = std::thread::Builder::new()
+                .name("report-rollup".into())
+                .spawn({
+                    let key = key.clone();
+                    move || {
+                        me.refresh(&key, make);
+                    }
+                });
+            if spawned.is_err() {
+                g.running.remove(&key);
+            }
+        }
+        match kept {
+            Some((at, mut v)) => {
+                v["as_of"] = json!(at);
+                v["source"] = json!("rollup");
+                v
+            }
+            None => json!({"computing": true, "source": "rollup"}),
+        }
+    }
+}
+
+/// `GET /report` and `GET /digest`: [`Rollup::answer`] for a key made of the route and its query.
+pub fn cached(
+    d: &std::sync::Arc<Daemon>,
+    key: String,
+    make: impl FnOnce(&Daemon) -> Value + Send + 'static,
+) -> Value {
+    let d2 = d.clone();
+    d.report_rollup.answer(&key, move || make(&d2))
+}
+
 /// The report for the last `days` days, read once.
 pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let to = now_ms();
@@ -492,6 +660,14 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
         .filter(|r| r.at_ms >= from && r.at_ms < to)
         .filter_map(|r| CauseRow::of(r, c.project_of(&TaskId(r.task))))
         .collect();
+    let batch_rows: Vec<_> = d
+        .store
+        .batches(project, 2000)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.at >= from && b.at < to)
+        .collect();
+    let all_debts = d.store.debts(None, false).unwrap_or_default();
     let rows = Rows {
         diagnoses,
         interventions: d
@@ -544,13 +720,28 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
             .into_iter()
             .filter(|r| r.at_ms < to)
             .collect(),
-        batches: d
-            .store
-            .batches(project, 2000)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|b| b.at >= from && b.at < to)
-            .map(|b| (b.phase, b.note))
+        batches: batch_rows
+            .iter()
+            .map(|b| (b.phase.clone(), b.note.clone()))
+            .collect(),
+        batch_sizes: batch_rows
+            .iter()
+            .map(|b| {
+                (
+                    b.project.clone(),
+                    b.tasks.split(',').filter(|t| !t.trim().is_empty()).count() as u64,
+                )
+            })
+            .collect(),
+        debts_made: all_debts
+            .iter()
+            .filter(|x| x.at >= from && x.at < to)
+            .map(|x| (x.project.clone(), x.at))
+            .collect(),
+        debts_paid: all_debts
+            .iter()
+            .filter(|x| x.status == "paid" && x.paid_at >= from && x.paid_at < to)
+            .map(|x| (x.project.clone(), x.paid_at))
             .collect(),
     };
     let mut report = c.finish(&rows, project);
@@ -921,6 +1112,7 @@ mod tests {
                     suite_total_ms: 10_000,
                 })
                 .collect(),
+            ..Default::default()
         };
         let v = c.finish(&rows, None);
         assert_eq!(v["landed"]["total"], 2, "{v:#}");

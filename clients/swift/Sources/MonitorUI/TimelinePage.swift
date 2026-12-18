@@ -293,7 +293,7 @@ struct TimelineBody: View {
     private func axis(_ layout: TimelineGeometry.Layout, width: CGFloat) -> some View {
         ZStack(alignment: .topLeading) {
             ForEach(layout.ticks, id: \.ms) { t in
-                Text(TimelineRules.axisLabel(t)).font(.system(size: 10 * CGFloat(theme.scale)))
+                Text(TimelineRules.axisLabel(t)).font(theme.small())
                     .foregroundStyle(theme.muted).fixedSize()
                     .offset(x: CGFloat(t.x) * width + 2)
                 Rectangle().fill(theme.border).frame(width: 1, height: TimelineRules.axisHeight)
@@ -335,7 +335,7 @@ struct TimelineBody: View {
             .fill(theme.stateColor(s.state))
             .overlay(alignment: .leading) {
                 if s.first, TimelineRules.keyFits(key: s.key, width: w, scale: theme.scale) {
-                    Text(s.key).font(.system(size: 11 * CGFloat(theme.scale), weight: .semibold)).foregroundStyle(.white)
+                    Text(s.key).font(theme.small(.semibold)).foregroundStyle(.white)
                         .shadow(color: .black.opacity(0.5), radius: 1).padding(.leading, 4).allowsHitTesting(false)
                 }
             }

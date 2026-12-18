@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
 import mason.monitor.NewProjectWords
+import mason.monitor.ProjectCardContent
 import mason.monitor.ReviewPopup
 import mason.monitor.canStartNewProject
 import mason.monitor.openNewProjectWindow
@@ -137,6 +138,7 @@ private fun TopBarRow(
                 NavButton(NewProjectWords.addExistingButton, "add-project", true) { model.openAddProject() }
                 NavButton(NewProjectWords.newProjectButton, "new-project", model.canStartNewProject) { model.openNewProjectWindow() }
             }
+            ProjectViewButton(model)
         }
 
         TopBarProviders(
@@ -973,6 +975,37 @@ internal fun SidebarToggle(model: MonitorModel) {
             )
             val x = size.width * 0.38f
             drawLine(color, androidx.compose.ui.geometry.Offset(x, 0f), androidx.compose.ui.geometry.Offset(x, size.height), stroke)
+        }
+    }
+}
+
+/** Opens the Project view: a drawn 2x2 grid of squares, the counterpart of the SF Symbol `square.grid.2x2`. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ProjectViewButton(model: MonitorModel) {
+    val theme = LocalTheme.current
+    val color = theme.text
+    TooltipArea(tooltip = {
+        Text(ProjectCardContent.BUTTON_HINT, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+    }) {
+        androidx.compose.foundation.Canvas(
+            Modifier
+                .size(28.dp)
+                .clickable { model.go(Page.Projects) }
+                .padding(5.dp)
+                .semantics { contentDescription = ProjectCardContent.BUTTON_HINT }
+                .testTag(ProjectCardContent.BUTTON_TAG),
+        ) {
+            val gap = 2.dp.toPx()
+            val cell = (size.width - gap) / 2f
+            val r = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            for (i in 0..1) for (j in 0..1) {
+                drawRoundRect(
+                    color, topLeft = androidx.compose.ui.geometry.Offset(i * (cell + gap), j * (cell + gap)),
+                    size = androidx.compose.ui.geometry.Size(cell, cell), cornerRadius = r,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+                )
+            }
         }
     }
 }

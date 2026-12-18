@@ -1004,6 +1004,27 @@ pub fn file_task(d: &Arc<Daemon>, title: &str) -> TaskId {
         .unwrap()
 }
 
+/// File a task whose recovery ladder has no retry from develop left (decision 2842): a session
+/// that ends with no verdict then goes straight to the hand-off, where it would otherwise send
+/// the task back to develop first (up to `MAX_DEVELOP_RETRIES` times). For a test of what the
+/// hand-off, the brief and the alert say; the ladder's own steps are tested in `fallback_ladder`.
+pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
+    let t = file_task(d, title);
+    for _ in 0..mason_daemon::fallback::MAX_DEVELOP_RETRIES {
+        d.store
+            .add_recovery(
+                t.0,
+                mason_daemon::fallback::DEVELOP_CAUSE,
+                mason_daemon::fallback::DECISION,
+                "spent by the test",
+                0,
+                1,
+            )
+            .unwrap();
+    }
+    t
+}
+
 /// File a task with a body and an explicit explored claim and trust.
 pub fn file_task_as(
     d: &Arc<Daemon>,

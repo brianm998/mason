@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,11 +104,23 @@ private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
         color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
 }
 
+/** The phone graph card's text styles: all from the theme's typography, none with a size of their own. */
+internal class PhoneCardStyles(val key: TextStyle, val project: TextStyle, val title: TextStyle, val status: TextStyle)
+
+internal fun phoneCardStyles(t: Typography): PhoneCardStyles {
+    val body = t.bodyMedium
+    return PhoneCardStyles(key = body.copy(fontWeight = FontWeight.SemiBold), project = body, title = body, status = body)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val ink = Color.White
-    val layout = TaskGraphGeometry.cardLayout(geo.scale, TaskGraphGeometry.titleLinesNeeded(n.title, geo.scale), n.status_text.isNotEmpty(), false)
+    // Task #2835: the text uses the theme's styles (sp, so it follows the system text size) and the box and
+    // line metrics grow with that same zoom.
+    val zoom = LocalDensity.current.fontScale.toDouble()
+    val fit = TaskCardLayout.fit(TaskCardContent.of(n), geo.size ?: TaskCardSize.S, geo.cardWidth, zoom)
+    val styles = phoneCardStyles(MaterialTheme.typography)
     var panel by remember { mutableStateOf(false) }
     val badge = TaskBadgeStyle.of(n.badge)
     Box {
@@ -115,16 +129,16 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
             .clip(RoundedCornerShape(6.dp)).background(tone(n.status))
             .combinedClickable(onLongClick = { panel = true }) { openGraphCard(n.id, onOpen) }
             .clipToBounds()
-            .padding(start = 6.dp, top = 4.dp, end = 6.dp)
+            .padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp, end = (TaskCardLayout.RIGHT_PAD * zoom).dp)
             .testTag("graph:card:${n.id}")
             .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") },
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(n.key, color = ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-            Text(n.project, color = ink, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+        Row(Modifier.height((TaskCardLayout.KEY_LINE * zoom).dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(n.key, color = ink, style = styles.key, maxLines = 1)
+            Text(n.project, color = ink, style = styles.project, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
         }
-        if (layout.titleLines > 0) Text(n.title, color = ink, fontSize = 10.sp, maxLines = layout.titleLines, overflow = TextOverflow.Ellipsis)
-        if (layout.showStatus) Text(n.status_text, color = ink, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (fit.titleLines > 0) Text(n.title, color = ink, style = styles.title, maxLines = fit.titleLines, overflow = TextOverflow.Ellipsis)
+        if (fit.shows(TaskCardLayout.Line.ACTIVITY)) Text(n.status_text, color = ink, style = styles.status, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     if (badge != null) {
         val d = (TaskBadgeStyle.DIAMETER * geo.scale).dp
@@ -167,7 +181,7 @@ internal fun phoneGroupTitle(g: mason.v1.GraphGroup): String =
 /** The group labels a view draws (board layout only). */
 internal fun phoneGroupLabels(g: TaskGraphView): List<String> = g.groups.map(::phoneGroupTitle)
 
-/** The priority band labels a view draws (timeline layout only; the board has none). */
+/** The priority band labels a view draws (the board's band labels sit outside its group labels). */
 internal fun phoneBandLabels(g: TaskGraphView): List<String> =
     g.bands.map { "${it.priority.replaceFirstChar { c -> c.uppercase() }} ${it.count}" }
 
@@ -226,7 +240,7 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
         g.zones.forEachIndexed { i, z ->
             val r = geo.zoneRect(z.first_slot, z.last_slot)
             Text("${z.title} ${z.count}", Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp),
-                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (i > 0) {
                 val rule = geo.zoneRule(z.first_slot)
@@ -236,18 +250,19 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
         g.bands.forEachIndexed { i, b ->
             val r = geo.bandLabelRect(b)
             Text(phoneBandLabels(g)[i], Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:band:${b.priority}"),
-                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (i > 0) {
                 val rule = geo.bandRule(b)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp)
+                    .background(if (geo.bandGutter > 0) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f) else sep))
             }
         }
         g.groups.forEachIndexed { i, grp ->
             val r = geo.groupLabelRect(grp)
             Text(phoneGroupTitle(grp), Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).testTag("graph:group:$i"),
-                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = if (geo.vertical) 3 else 6,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = if (geo.vertical) 3 else 6,
                 overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (i > 0) {
+            if (i > 0 && g.bands.none { it.first_lane == grp.first_lane }) {
                 val rule = geo.groupRule(grp)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep).testTag("graph:group-rule:$i"))
             }
@@ -284,6 +299,7 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
 fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val g = model.taskGraph
     val density = LocalDensity.current.density
+    val fontScale0 = LocalDensity.current.fontScale.toDouble()
     val scroll = remember { ScrollState(0) }
     val vertical = model.graphVertical
     val scale = model.graphScale
@@ -295,13 +311,14 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         if (vertical || placed) return@LaunchedEffect
         placed = true
         val slot = g.openingSlot() ?: return@LaunchedEffect
-        scroll.scrollTo((TaskGraphGeometry.of(g, scale, false).slotOffset(slot) * density).toInt())
+        scroll.scrollTo((TaskGraphGeometry.of(g, scale, false, fontScale0, TaskCardSize.fromLegacyScale(scale)).slotOffset(slot) * density).toInt())
     }
     if (g == null || g.nodes.isEmpty()) {
         Text("Nothing to show", Modifier.padding(16.dp).testTag("graph:empty"), color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
     }
-    val geo = remember(g, scale, vertical) { TaskGraphGeometry.of(g, scale, vertical) }
+    val fontScale = LocalDensity.current.fontScale.toDouble()
+    val geo = remember(g, scale, vertical, fontScale) { TaskGraphGeometry.of(g, scale, vertical, fontScale, TaskCardSize.fromLegacyScale(scale)) }
     GraphControls(model)
     GraphCanvas(g, geo, onOpen, Modifier.horizontalScroll(scroll))
     if (g.hidden_history > 0) {
@@ -329,7 +346,8 @@ fun MiniTaskGraph(model: MonitorModel, onOpen: (Page) -> Unit) {
             Text("Task graph: nothing to show", Modifier.weight(1f).testTag("home:graph-strip"),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            val geo = remember(g) { TaskGraphGeometry.of(g, 0.75, false, 1.0, TaskCardSize.XS) }
+            val fontScale = LocalDensity.current.fontScale.toDouble()
+            val geo = remember(g, fontScale) { TaskGraphGeometry.of(g, 0.75, false, fontScale, TaskCardSize.XS) }
             LaunchedEffect(g.openingSlot()) {
                 val slot = g.openingSlot() ?: return@LaunchedEffect
                 val x = geo.slotOffset(slot) * density

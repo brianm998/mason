@@ -372,6 +372,8 @@ struct State {
     /// Per task, how many batches formed while it waited and was left out because of a conflict
     /// (#2824): at the limit it is taken first.
     passed_over: HashMap<u64, u32>,
+    /// The (task, head) pairs whose "not landed alone" line was already logged (#3130).
+    not_alone_said: HashSet<(u64, String)>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -3050,6 +3052,40 @@ fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[S
         })
 }
 
+/// File in a task directory: the findings of the pre-check that were not acted on because the
+/// task changes the scanner itself.
+const SEMANTIC_NOTE_FILE: &str = "semantic-note.txt";
+
+/// The semantic scanner source a task may change.
+const SCANNER_SOURCE: &str = "crates/landing/src/semantic.rs";
+
+/// Does the head's diff against the base touch the semantic scanner?
+fn changes_scanner(d: &Daemon, pid: ProjectId, head: &str) -> bool {
+    let Some(p) = d.project(pid) else { return false };
+    mason_landing::git::run(
+        &p.path,
+        &["diff", "--no-renames", "--name-only", &format!("{}...{head}", p.base_ref())],
+    )
+    .is_ok_and(|o| o.lines().any(|l| l.trim() == SCANNER_SOURCE))
+}
+
+/// Keep the findings of a scanner-changing task as a note on the task (once per distinct set).
+fn note_semantic(d: &Daemon, task: TaskId, findings: &[String]) {
+    let text = format!(
+        "The pre-check found the following, but this change edits the scanner itself, so the old scanner does not judge it; the batch's checks do:\n- {}",
+        findings.join("\n- ")
+    );
+    let path = d.task_dir(task).join(SEMANTIC_NOTE_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(d.task_dir(task));
+    let _ = std::fs::write(&path, &text);
+    let _ = d
+        .store
+        .set_progress_message(&[task.0], &format!("semantic pre-check findings kept as a note: {}", findings[0]));
+}
+
 /// Remember what a semantic send-back said, so a restart keeps it.
 fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
     let Some(head) = head else { return };
@@ -3692,7 +3728,25 @@ fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
         .steps
         .iter()
         .find(|s| s.kind == mason_definition::StepType::Test)?;
-    crate::suites::skip_for(d, task, "", &step.name)
+    let id = crate::suites::skip_for(d, task, "", &step.name)?;
+    // A landing-only testing pause skips tests in landing, but the task's own test step ran or
+    // will run: it is not untested (#3130).
+    let landing_only = d
+        .store
+        .open_debt_snapshot()
+        .ok()
+        .and_then(|s| s.reasons.get(&id).map(|r| crate::testing_pause::landing_only_reason(r)))
+        .unwrap_or(false);
+    (!landing_only).then_some(id)
+}
+
+/// Whether the "not landed alone" line for this task and head is new: true once per pair, so a
+/// task that waits does not log it every tick (#3130).
+pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
+    d.landing
+        .lock()
+        .not_alone_said
+        .insert((task, head.to_string()))
 }
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
@@ -3924,7 +3978,13 @@ fn form_and_start(
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
                 // batch tries it (#2926).
-                let broken = semantic_base_of(d, pid, w.task.0);
+                let mut broken = semantic_base_of(d, pid, w.task.0);
+                // A task that changes the scanner is not judged by the old scanner: its
+                // findings stay a note and the batch's checks decide (#3158).
+                if !broken.is_empty() && changes_scanner(d, pid, &w.head) {
+                    note_semantic(d, w.task, &broken);
+                    broken.clear();
+                }
                 if !broken.is_empty() {
                     let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     take(d, pid, w.task);
@@ -3970,7 +4030,9 @@ fn form_and_start(
                             continue;
                         }
                         Err(why) => {
-                            tracing::info!(task = w.task.0, "not landed alone: {why}");
+                            if not_alone_first(d, w.task.0, &w.head) {
+                                tracing::info!(task = w.task.0, "not landed alone: {why}");
+                            }
                         }
                     }
                 }
@@ -10865,6 +10927,16 @@ impl Runner {
                 ));
                 continue;
             }
+            // A whole run of the suite on this tree (the test step's, a check's, post-land's)
+            // built it (#3124).
+            if let Some(run) =
+                crate::suites::built_on_tree(&d.store, &self.project().id, def, suite, &tree)
+            {
+                out.notes.push(format!(
+                    "{name}: this exact tree was built by a whole run ({run}), not built again"
+                ));
+                continue;
+            }
             let build = match crate::suites::with_project_test(suite, project_test.as_deref()) {
                 Ok(s) => s.build,
                 // A definition that cannot say what to build is not a red of the tree: the batch
@@ -13782,7 +13854,11 @@ impl Runner {
                 covering,
             },
         ) {
-            self.freeze_base(&reason, &body, covering);
+            let sig = (
+                crate::base_fix_once::check_name(&vr.failed),
+                crate::base_fix_once::first_error(&vr.notes),
+            );
+            self.freeze_base(&reason, &body, covering, &sig, batch_id, &commit);
         }
         self.d.poke();
     }
@@ -13791,7 +13867,15 @@ impl Runner {
     /// next batches do not each re-verify the same red and fail their tasks' land step with
     /// the same reason. A freeze already in force (CI's or post-land's) is left alone. A green
     /// union later lifts it.
-    fn freeze_base(&self, why: &str, body: &str, covering: Option<u64>) {
+    fn freeze_base(
+        &self,
+        why: &str,
+        body: &str,
+        covering: Option<u64>,
+        sig: &(String, String),
+        batch_id: u64,
+        tip: &str,
+    ) {
         let d = &self.d;
         let p = self.project();
         let held = d
@@ -13800,27 +13884,30 @@ impl Runner {
             .ok()
             .is_some_and(|v| v.iter().any(|f| f.project == p.id));
         if held {
+            // A red already known keeps its one task: this batch's evidence goes onto it.
+            let open: Vec<(u64, String, mason_core::State)> = d
+                .world()
+                .map(|w| {
+                    w.tasks
+                        .values()
+                        .filter(|t| t.project == self.pid)
+                        .map(|t| (t.id.0, t.title.clone(), t.state))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(t) = crate::base_fix_once::open_for(&open, &sig.0, &sig.1) {
+                crate::base_fix_once::add_evidence(
+                    d,
+                    t,
+                    &crate::base_fix_once::evidence(batch_id, tip, why),
+                );
+            }
             return;
         }
         let fix = covering.or_else(|| {
-            d.emit(EventKind::TaskFiled {
-                project: self.pid,
-                title: "Fix the base: it is red on its own".to_string(),
-                body: body.to_string(),
-                priority: Priority::Urgent,
-                trust: TrustSource::Owner,
-                explored: false,
-                proposed: false,
-                blockers: vec![],
-                not_before: None,
-            })
-            .ok()
-            .and_then(|a| {
-                a.effects.iter().find_map(|e| match e {
-                    Effect::TaskCreated { task } => Some(task.0),
-                    _ => None,
-                })
-            })
+            crate::base_fix_once::file_or_join(
+                d, self.pid, &sig.0, &sig.1, tip, batch_id, why, body,
+            )
         });
         let _ = d.store.set_freeze(&p.id, why, fix, now_ms());
     }
@@ -14711,7 +14798,14 @@ impl Runner {
         a: &Assembled,
         failed: &[String],
     ) -> Vec<String> {
-        let all = self.suites_for(def, batch, a);
+        let mut all = self.suites_for(def, batch, a);
+        // An immune batch's regression set is added to its verification by the batch itself, not
+        // by the pick (decision 2756): a probe of a half must run it too, or every half reads
+        // green and the red task lands (regression_set).
+        let reg = "regression".to_string();
+        if failed.contains(&reg) && def.testing.suite(&reg).is_some() && !all.contains(&reg) {
+            all.push(reg);
+        }
         let red: Vec<String> = all.iter().filter(|n| failed.contains(n)).cloned().collect();
         if red.is_empty() {
             all

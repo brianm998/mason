@@ -24,11 +24,11 @@ class TaskCardAutoSizeRenderTest {
         val m = MonitorModel(MemoryPreferences())
         val rows = (1..6L).map { TaskRow(id = it, key = "#$it", title = "Task $it", state = "queued") }
         val view = TaskCardGrid.sectionView("queued")
-        val expected = TaskCardGrid.autoSize(rows.size, 700.0, 400.0)
+        val expected = TaskCardGrid.autoSize(rows.size, 900.0, 500.0)
         assertTrue(expected > TaskCardGrid.SECTION_DEFAULT)
         setContent {
-            CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0), LocalCardPageHeight provides 400.0) {
-                Box(Modifier.width(700.dp)) {
+            CompositionLocalProvider(LocalTheme provides Theme(dark = false, scale = 1.0), LocalCardPageHeight provides 500.0) {
+                Box(Modifier.width(900.dp)) {
                     StageCardGrid(rows, m, view, TaskCardGrid.SECTION_DEFAULT) { r, size ->
                         Box(Modifier.testTag("auto:${r.id}")) { Text("#${r.id} ${size.name}") }
                     }

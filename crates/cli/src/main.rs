@@ -2991,7 +2991,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -3013,7 +3021,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -6154,6 +6170,41 @@ fn print_report(r: &serde_json::Value) {
         ms(&l["p90"]),
         l["samples"]
     );
+    if !r["runner_hours"].is_null() {
+        println!("runner hours: {}", r["runner_hours"]["hours"]);
+        for c in r["runner_hours"]["by_class"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "  {:<16} {:>8} h  {} run(s)",
+                c["class"].as_str().unwrap_or(""),
+                c["hours"],
+                c["runs"]
+            );
+        }
+        for st in r["stage_times"].as_array().into_iter().flatten().take(12) {
+            println!(
+                "  stage {}/{}: {} run(s)  median {}  p90 {}",
+                st["class"].as_str().unwrap_or(""),
+                st["stage"].as_str().unwrap_or(""),
+                st["runs"],
+                ms(&st["median_ms"]),
+                ms(&st["p90_ms"])
+            );
+        }
+        println!(
+            "batch size: median {}  max {}  ({} batches)   debts made {}  paid {}  open {} (repay tasks open {})",
+            r["batch_size"]["median"],
+            r["batch_size"]["max"],
+            r["batch_size"]["batches"],
+            r["debts"]["made"],
+            r["debts"]["paid"],
+            r["debts"]["open"],
+            r["debts"]["repay_tasks_open"]
+        );
+    }
     println!("send-backs: {}", r["send_backs"]["total"]);
     for (k, v) in r["send_backs"]["by_reason"]
         .as_object()
@@ -6457,7 +6508,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for o in r["open"].as_array().into_iter().flatten() {
         out.push(format!(
             "task #{:<4} REVIEWER {} ({}): {}",
-            o["task"],
+            o["task"].to_string(),
             plain(&o["verdict"]).to_uppercase(),
             plain(&o["model"]),
             plain(&o["summary"])
@@ -6474,7 +6525,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for a in approved {
         out.push(format!(
             "task #{:<4} approved by reviewer ({}): {}",
-            a["task"],
+            a["task"].to_string(),
             plain(&a["model"]),
             plain(&a["summary"])
         ));
@@ -7216,6 +7267,14 @@ fn agents_line(s: &Value) -> Option<String> {
 /// was queued or is paid, 1 when the request was refused.
 fn debt_run_report(id: u64, r: &Value) -> (String, i32) {
     let detail = r["detail"].as_str().unwrap_or("");
+    if let Some(t) = r["repay_task"].as_u64() {
+        let line = if r["filed"] == json!(true) {
+            format!("debt #{id}: filed repay task #{t}; it runs at the test step like any task (`mason task show {t}`)")
+        } else {
+            format!("debt #{id}: repay task #{t} is already open (`mason task show {t}`)")
+        };
+        return (line, 0);
+    }
     if r["queued"] == json!(true) {
         let line = if r["running"] == json!(true) {
             format!("debt #{id} is being paid now; `mason debt list` shows how it goes")
@@ -7509,6 +7568,15 @@ mod debt_run_report_tests {
             line,
             "debt #4 queued: 2 ahead of it; `mason debt list` shows how it goes"
         );
+    }
+
+    #[test]
+    fn a_repay_task_is_named_filed_or_open() {
+        let (line, code) = debt_run_report(4, &json!({"repay_task": 9, "filed": true}));
+        assert_eq!(code, 0);
+        assert!(line.contains("filed repay task #9"), "{line}");
+        let (line, _) = debt_run_report(4, &json!({"repay_task": 9, "filed": false}));
+        assert!(line.contains("repay task #9 is already open"), "{line}");
     }
 
     #[test]

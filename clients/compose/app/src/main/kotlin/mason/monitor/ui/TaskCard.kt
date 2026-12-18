@@ -75,8 +75,9 @@ internal fun TaskCard(
     }
     val segments = GraphProgress.segments(cells, content.state)
     val c = content.copy(countText = if (segments.isEmpty()) "" else cells.running?.countText ?: "")
-    val boxWidth = width?.value?.toDouble() ?: size.width
-    val fit = TaskCardLayout.fit(c, size, boxWidth)
+    val zoom = theme.scale
+    val boxWidth = width?.value?.toDouble() ?: size.width(zoom)
+    val fit = TaskCardLayout.fit(c, size, boxWidth, zoom)
     val badge = TaskBadgeStyle.of(c.badge)
     var overCard by remember { mutableStateOf(false) }
     var overPanel by remember { mutableStateOf(false) }
@@ -85,13 +86,13 @@ internal fun TaskCard(
         if (overCard || overPanel) shown = true else { delay(150); shown = false }
     }
     val density = LocalDensity.current.density
-    val boxHeight = if (width == null) size.height else fit.height
+    val boxHeight = if (width == null) size.height(zoom) else fit.height
     val shape = RoundedCornerShape(6.dp)
     val tag = tagPrefix ?: "graph:card:$id"
     Column {
         Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
             Column(
-                (if (width == null) Modifier.size(size.width.dp, size.height.dp) else Modifier.width(width))
+                (if (width == null) Modifier.size(size.width(zoom).dp, size.height(zoom).dp) else Modifier.width(width))
                     .clip(shape)
                     .background(theme.graph(GraphTone.of(c.status), c.isWaiting))
                     .let { if (selected) it.border(SidebarCard.RING.dp, theme.accent, shape) else it }
@@ -100,20 +101,20 @@ internal fun TaskCard(
                     .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (if (c.isWaiting) " ${c.waitingPhrase}." else "") + (badge?.let { " ${it.spoken}." } ?: "")) },
             ) {
                 val textModifier = (if (width == null) Modifier.weight(1f) else Modifier).fillMaxWidth().clipToBounds()
-                    .padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp, end = TaskCardLayout.RIGHT_PAD.dp)
+                    .padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp, end = (TaskCardLayout.RIGHT_PAD * zoom).dp)
                 if (body != null) {
-                    Column(Modifier.fillMaxWidth().padding(start = TaskCardLayout.LEFT_PAD.dp, top = TaskCardLayout.TOP_PAD.dp,
-                        end = TaskCardLayout.RIGHT_PAD.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = body)
+                    Column(Modifier.fillMaxWidth().padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp,
+                        end = (TaskCardLayout.RIGHT_PAD * zoom).dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = body)
                 } else Column(textModifier) {
                     KeyLine(c)
                     for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
                 }
                 if (fit.showCount) {
                     Text(c.countText, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = TaskCardLayout.LEFT_PAD.dp).height(TaskCardLayout.COUNT_LINE.dp).testTag("graph:card:$id:count"))
+                        modifier = Modifier.padding(horizontal = (TaskCardLayout.LEFT_PAD * zoom).dp).height((TaskCardLayout.COUNT_LINE * zoom).dp).testTag("graph:card:$id:count"))
                 }
                 if (segments.isNotEmpty()) GraphProgressBar(segments, theme.background, id)
-                else Spacer(Modifier.height(TaskCardLayout.barBlock(false).dp))
+                else Spacer(Modifier.height((TaskCardLayout.barBlock(false) * zoom).dp))
             }
             if (badge != null) {
                 // The sidebar's badge keeps its 14 dp.
@@ -135,14 +136,14 @@ internal fun TaskCard(
 @Composable
 private fun KeyLine(c: TaskCardContent) {
     val theme = LocalTheme.current
-    Row(Modifier.height(TaskCardLayout.KEY_LINE.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(c.key, style = theme.small(FontWeight.SemiBold, theme.background), maxLines = 1)
-        Text(c.project, style = theme.small(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
+    Row(Modifier.height((TaskCardLayout.KEY_LINE * theme.scale).dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(c.key, style = theme.body(FontWeight.SemiBold, theme.background), maxLines = 1)
+        Text(c.project, style = theme.body(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${c.id}:project"))
         // A chip has its own click, so it opens GitHub and not the task page.
         val uri = LocalUriHandler.current
         for (g in c.github.take(3)) {
-            Text(g.title, style = theme.small(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
+            Text(g.title, style = theme.body(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
                 modifier = Modifier.clickable { runCatching { uri.openUri(g.url) } }.semantics { contentDescription = "GitHub ${g.title}" }
                     .testTag("card:${c.id}:github:${g.kind}"))
         }
@@ -152,8 +153,8 @@ private fun KeyLine(c: TaskCardContent) {
 @Composable
 private fun CardText(text: String, lines: Int = 1, tag: String? = null) {
     val theme = LocalTheme.current
-    Text(text, style = theme.small(color = theme.background), maxLines = lines, overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.fillMaxWidth().height((TaskCardLayout.TEXT_LINE * lines).dp).let { if (tag != null) it.testTag(tag) else it })
+    Text(text, style = theme.body(color = theme.background), maxLines = lines, overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().height((TaskCardLayout.TEXT_LINE * lines * theme.scale).dp).let { if (tag != null) it.testTag(tag) else it })
 }
 
 @Composable
@@ -177,15 +178,15 @@ private fun CardLine(line: TaskCardLayout.Line, c: TaskCardContent, fit: TaskCar
         TaskCardLayout.Line.ISSUE -> {
             val uri = LocalUriHandler.current
             val text = "issue #${c.issue}"
-            Text(text, style = theme.small(color = theme.background).let { if (c.issueUrl.isNotEmpty()) it.copy(textDecoration = TextDecoration.Underline) else it },
+            Text(text, style = theme.body(color = theme.background).let { if (c.issueUrl.isNotEmpty()) it.copy(textDecoration = TextDecoration.Underline) else it },
                 maxLines = 1, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.fillMaxWidth().height(TaskCardLayout.TEXT_LINE.dp)
+                modifier = Modifier.fillMaxWidth().height((TaskCardLayout.TEXT_LINE * theme.scale).dp)
                     .let { if (c.issueUrl.isNotEmpty()) it.clickable { runCatching { uri.openUri(c.issueUrl) } } else it }
                     .testTag(tag("issue")))
         }
         TaskCardLayout.Line.APPROVE -> {
-            Box(Modifier.height(TaskCardLayout.APPROVE_LINE.dp), contentAlignment = Alignment.CenterStart) {
-                Text("Approve", style = theme.small(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline),
+            Box(Modifier.height((TaskCardLayout.APPROVE_LINE * theme.scale).dp), contentAlignment = Alignment.CenterStart) {
+                Text("Approve", style = theme.body(FontWeight.SemiBold, theme.background).copy(textDecoration = TextDecoration.Underline),
                     modifier = Modifier.let { if (approve != null) it.clickable { approve(c.id) } else it }.testTag(tag("approve")))
             }
         }
@@ -200,10 +201,10 @@ private fun CardLine(line: TaskCardLayout.Line, c: TaskCardContent, fit: TaskCar
 @Composable
 private fun CardLinks(label: String, links: List<TaskCardLink>, open: (Long) -> Unit, tag: String) {
     val theme = LocalTheme.current
-    Row(Modifier.height(TaskCardLayout.TEXT_LINE.dp).clipToBounds().testTag(tag), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(label, style = theme.small(color = theme.background), maxLines = 1, softWrap = false)
+    Row(Modifier.height((TaskCardLayout.TEXT_LINE * theme.scale).dp).clipToBounds().testTag(tag), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(label, style = theme.body(color = theme.background), maxLines = 1, softWrap = false)
         for (l in links.take(6)) {
-            Text(l.text, style = theme.small(color = theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
+            Text(l.text, style = theme.body(color = theme.background).copy(textDecoration = TextDecoration.Underline), maxLines = 1, softWrap = false,
                 modifier = Modifier.clickable { open(l.id) }.testTag("card:link:${l.id}"))
         }
     }
