@@ -28,7 +28,7 @@ fn a_symlink_refusal_outranks_an_ask_and_an_exploration_request() {
         "scratch",
         "true",
         &format!(
-            "provider = \"codex\"\ncodex_bin = \"{}\"\nauto_retry = false\n[triage]\nanswer = true\n",
+            "provider = \"codex\"\nagents = [\"codex\"]\ncodex_bin = \"{}\"\nauto_retry = false\n[triage]\nanswer = true\n",
             bin("mason-adapters", "fake-codex").display()
         ),
     );

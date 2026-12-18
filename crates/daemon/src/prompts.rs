@@ -1120,6 +1120,7 @@ mod tests {
             protect_minimal: true,
             account: "claude".into(),
             config_dir: PathBuf::new(),
+            skipped_adapters: vec![],
         }
     }
 
