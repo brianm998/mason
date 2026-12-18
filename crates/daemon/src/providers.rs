@@ -1034,6 +1034,27 @@ pub fn resolve_account(
     }
 }
 
+fn adapter_has_account(accounts: &[Account], agent: &crate::config::AgentCfg, p: Provider) -> bool {
+    accounts.iter().any(|a| {
+        a.adapter == p && (agent.accounts.is_empty() || agent.accounts.contains(&a.name))
+    })
+}
+
+/// The adapters of the project's default set that no account serves, so the project skips them
+/// (task 3150). Empty for an explicit `agents` list, where such an adapter is an error. The
+/// preferred adapter is never skipped: it needs an account.
+pub fn skipped_adapters(accounts: &[Account], agent: &crate::config::AgentCfg) -> Vec<Provider> {
+    if agent.agents_explicit {
+        return vec![];
+    }
+    agent
+        .adapters()
+        .into_iter()
+        .skip(1)
+        .filter(|p| agent.account.is_some() || !adapter_has_account(accounts, agent, *p))
+        .collect()
+}
+
 /// The account a project starts from, and a check of its `accounts` list (task 1641): the
 /// pin when `account` is given (it must be in the list, if there is one), else the first of
 /// the list whose adapter is the project's provider, else as [`resolve_account`]. The proxy
@@ -1054,15 +1075,18 @@ pub fn resolve_project_account(
     // would keep the proxy from ever using it.
     let listed = agent.adapters();
     for p in &listed[1..] {
+        if !agent.agents_explicit {
+            // The default set: an adapter with no account is skipped (task 3150), and a pin
+            // simply keeps the project on its one account.
+            continue;
+        }
         if agent.account.is_some() {
             return Err(format!(
                 "`agents` lists {} but `account` pins the project to one account; drop `account` (use `accounts` to narrow the choice)",
                 adapter_name(*p)
             ));
         }
-        let has = accounts.iter().any(|a| {
-            a.adapter == *p && (agent.accounts.is_empty() || agent.accounts.contains(&a.name))
-        });
+        let has = adapter_has_account(accounts, agent, *p);
         if !has {
             return Err(format!(
                 "`agents` lists {0} but no account{1} uses the {0} adapter: add `[provider.<name>]` with adapter = {2:?} to providers.toml",
@@ -1418,6 +1442,41 @@ mod tests {
         assert!(resolve_project_account(&v, &agent(&["a"], Some("b"))).is_err());
         assert!(resolve_project_account(&v, &agent(&["nope"], None)).is_err());
         assert!(resolve_project_account(&v, &agent(&["x"], None)).is_err());
+    }
+
+    #[test]
+    fn adapter_without_account_is_skipped_by_default() {
+        let v = vec![Account::plain("a", Provider::Claude, Billing::Subscription)];
+        let agent = crate::config::AgentCfg {
+            agents: vec![Provider::Claude, Provider::Codex],
+            ..Default::default()
+        };
+        assert_eq!(resolve_project_account(&v, &agent).unwrap(), "a");
+        assert_eq!(skipped_adapters(&v, &agent), vec![Provider::Codex]);
+        // A later account makes it available with no project edit.
+        let mut v2 = v.clone();
+        v2.push(Account::plain("x", Provider::Codex, Billing::Subscription));
+        assert!(resolve_project_account(&v2, &agent).is_ok());
+        assert!(skipped_adapters(&v2, &agent).is_empty());
+        // A pin does not turn the default set into an error.
+        let pinned = crate::config::AgentCfg {
+            account: Some("a".into()),
+            ..agent
+        };
+        assert_eq!(resolve_project_account(&v, &pinned).unwrap(), "a");
+    }
+
+    #[test]
+    fn explicit_agents_entry_without_account_still_errors() {
+        let v = vec![Account::plain("a", Provider::Claude, Billing::Subscription)];
+        let agent = crate::config::AgentCfg {
+            agents: vec![Provider::Claude, Provider::Codex],
+            agents_explicit: true,
+            ..Default::default()
+        };
+        let e = resolve_project_account(&v, &agent).unwrap_err();
+        assert!(e.contains("codex") && e.contains("no account"), "{e}");
+        assert!(skipped_adapters(&v, &agent).is_empty());
     }
 
     #[test]
