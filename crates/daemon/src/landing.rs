@@ -420,6 +420,101 @@ pub struct PostLandHold {
     pub fix: Option<u64>,
 }
 
+/// The suites the post-land run of `range` runs (#3132): the tiers' suites that the impact of
+/// the folded range's diff picks, plus the suites that open debts of tasks in the range owe,
+/// minus the suites already proved whole on the tip's tree. The second value lists the debts the
+/// run pays. A range whose diff cannot be read runs every suite, as before. The whole run is the
+/// nightly's.
+pub fn post_land_selection(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    pid: ProjectId,
+    cfg: &LandingConfig,
+    def: &mason_definition::Definition,
+    range: &[(u64, String)],
+) -> (Vec<String>, Vec<u64>) {
+    let mut all: Vec<String> = vec![];
+    for t in ["batch", "clients", "exit", "post-land"] {
+        if let Some(t) = cfg.tier(t) {
+            for n in &t.suites {
+                if !all.contains(n) && def.testing.suite(n).is_some() {
+                    all.push(n.clone());
+                }
+            }
+        }
+    }
+    let tip = range.last().map(|(_, c)| c.clone()).unwrap_or_default();
+    let first = range.first().map(|(_, c)| c.clone()).unwrap_or_default();
+    let Ok(parent) = git::run(&p.path, &["rev-parse", &format!("{first}^1")]) else {
+        return (all, vec![]);
+    };
+    let parent = parent.trim().to_string();
+    let paths = definition_selection::paths_between(&p.path, &parent, &tip);
+    let impact = if definition_selection::has_definition(paths.as_deref()) {
+        let mut i = Impact::between(&p.path, paths.clone(), &parent, &tip, &d.caps_for(p));
+        i.require_approval(|change| change.reasons.is_empty());
+        i
+    } else {
+        Impact::paths(paths.clone())
+    };
+    let exit = cfg.exit_suites().unwrap_or_default();
+    let tiered: Vec<String> = all.iter().filter(|s| !exit.contains(s)).cloned().collect();
+    let mut picked = impact.names(&def.testing.impact, tiered);
+    let exit_paths =
+        paths.unwrap_or_else(|| vec![mason_definition::definition_change::PATH.to_owned()]);
+    crate::suites::add_exit_tier(&mut picked, exit, &exit_paths, |n| {
+        def.testing.suite(n).is_some()
+    });
+    picked.retain(|n| all.contains(n));
+    // The open debts of tasks this range landed.
+    let anc = |a: &str, b: &str| git::run(&p.path, &["merge-base", "--is-ancestor", a, b]).is_ok();
+    let in_range = |c: &str| !c.is_empty() && anc(c, &tip) && !anc(c, &parent);
+    let mut owed = vec![];
+    for row in d
+        .store
+        .debts(None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.project == p.id)
+    {
+        let landed = if row.landed.is_empty() {
+            git::run(&p.path, &["rev-parse", &p.branch(row.task)])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            row.landed.clone()
+        };
+        if !in_range(&landed) {
+            continue;
+        }
+        let mut names = crate::suites::debt_suite_names(d, pid, &row.scope);
+        for line in row.owed.lines() {
+            if let Some(n) = line.strip_prefix("suite:") {
+                names.push(n.to_string());
+            }
+        }
+        names.retain(|n| def.testing.suite(n).is_some());
+        if names.is_empty() {
+            continue;
+        }
+        owed.push(row.id);
+        for n in names {
+            if !picked.contains(&n) {
+                picked.push(n);
+            }
+        }
+    }
+    // A suite already proved whole on the tip's tree has nothing left to say.
+    if let Ok(tree) = git::run(&p.path, &["rev-parse", &format!("{tip}^{{tree}}")]) {
+        let tree = tree.trim();
+        picked.retain(|n| {
+            crate::suites::proved_whole(&d.store, &p.id, def, std::slice::from_ref(n), tree)
+                .is_none()
+        });
+    }
+    (picked, owed)
+}
+
 /// A green post-land run: the tests it passed are no longer red on the base.
 fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
     for (suite, passed) in &r.passed {
@@ -15573,21 +15668,14 @@ impl Runner {
         self.d.poke();
     }
 
-    /// The suites a post-land run of a `verify = "after"` landing runs: what the landing did
-    /// not run before the push (the `batch`, `clients` and `exit` tiers) and the `post-land`
-    /// tier's.
-    fn after_suites(&self, def: &mason_definition::Definition) -> Vec<String> {
-        let mut v: Vec<String> = vec![];
-        for t in ["batch", "clients", "exit", "post-land"] {
-            if let Some(t) = self.cfg.tier(t) {
-                for n in &t.suites {
-                    if !v.contains(n) && def.testing.suite(n).is_some() {
-                        v.push(n.clone());
-                    }
-                }
-            }
-        }
-        v
+    /// The suites the post-land run of `range` runs and the debts it pays (#3132); see
+    /// [`post_land_selection`].
+    fn post_land_selection(
+        &self,
+        def: &mason_definition::Definition,
+        range: &[(u64, String)],
+    ) -> (Vec<String>, Vec<u64>) {
+        post_land_selection(&self.d, self.project(), self.pid, &self.cfg, def, range)
     }
 
     /// Run `suites` on a checkout of `commit`; `None` when it could not be run at all.
@@ -15686,8 +15774,8 @@ impl Runner {
     ) {
         let d = &self.d;
         let p = self.project().clone();
-        let suites = self.after_suites(def);
         let (last_batch, tip) = range.last().cloned().expect("a range has a landing");
+        let (suites, owed) = self.post_land_selection(def, range);
         let label = |what: &str| format!("b{last_batch}-post{what}");
         let lift = || {
             if d.landing.lift_post_land_hold(self.pid) {
@@ -15712,6 +15800,10 @@ impl Runner {
         if r.green {
             lift_red_entries(d, &r);
             lift();
+            // The greens are recorded for the tip: the debts of the range close on them (#3132).
+            if !owed.is_empty() {
+                crate::suites::request_settle(d);
+            }
             return;
         }
         let ladder = &self.cfg.ladder;
