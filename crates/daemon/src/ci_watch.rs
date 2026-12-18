@@ -91,6 +91,12 @@ impl Source for OnceLog<'_> {
     fn annotations(&self, job: u64) -> Option<String> {
         self.inner.annotations(job)
     }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        self.inner.commit_runs(sha)
+    }
+    fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
+        self.inner.red_jobs(run, workflow)
+    }
     fn log_long(&self, job: u64) -> Option<String> {
         self.logs
             .borrow_mut()
