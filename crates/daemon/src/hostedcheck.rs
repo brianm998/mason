@@ -847,7 +847,14 @@ pub fn stop_unwanted(d: &Arc<Daemon>) -> usize {
 /// Where `spec` runs, in words for the agent's result: "on GitHub Actions" or "on this Mac".
 pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     use crate::remote as rm;
-    let local = || "on this Mac".to_string();
+    // A coordinator runs nothing itself: never "this Mac" (#3155).
+    let local = || {
+        if crate::place::coordinator_only(d) {
+            "on a node or GitHub Actions (this Mac only coordinates)".to_string()
+        } else {
+            "on this Mac".to_string()
+        }
+    };
     if !may_leave(d) {
         return local();
     }
@@ -1110,6 +1117,13 @@ fn remote_check(
     if place.is_some_and(|(_, s)| s.github_only) {
         site = site.never_here();
     }
+    // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
+    site.node_move = crate::nodes::queued_check_move(
+        d,
+        &project,
+        place.and_then(|(t, _)| t).map(|t| t.0),
+        place.map(|(_, s)| s),
+    );
     if let Some(left) = pickup_left {
         site.pickup_timeout = site.pickup_timeout.min(left);
     }
@@ -1764,11 +1778,12 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
+    let mut site = if ps.github_only {
         site.never_here()
     } else {
         site
     };
+    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),

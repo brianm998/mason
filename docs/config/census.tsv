@@ -58,6 +58,7 @@ DaemonConfig.owner_names	config	crates/daemon/src/config.rs	daemon flag, test or
 DaemonConfig.idle_end_h	config	crates/daemon/src/config.rs	owner config	typed default	display	An owner session with no message for this many hours ends by itself (`[sessions] idle_end_h` in `daemon.toml`; 0: never).	keep
 DaemonConfig.filer_storm_limit	config	crates/daemon/src/config.rs	daemon flag, test or typed default	typed default	budget	More automatic known-red filings than this from one filer at one base within an hour become one task (default 5).; checked by hand (no TOML key)	keep
 DaemonConfig.health	config	crates/daemon/src/config.rs	owner config	typed default	display	The pipeline health check (`[health]` in `daemon.toml`, s432).	keep
+DaemonConfig.flow	config	crates/daemon/src/config.rs	owner config	typed default	display	How loaded the pipeline must be before a test step defers its indirect tests (`[flow]` in `daemon.toml`, #3139).	keep
 DaemonConfig.task_budget	config	crates/daemon/src/config.rs	owner config	typed default	budget	The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).	keep
 DaemonConfig.second_stage	config	crates/daemon/src/config.rs	owner config	typed default	display	Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery] second_stage` in `daemon.toml`, task 1713). Off until the owner approves decision 1660.	keep
 DaemonConfig.move_after_ms	config	crates/daemon/src/config.rs	daemon flag, test or typed default	typed default	budget	`[llm] move_after` in `daemon.toml` (task 1645): a session waiting at a provider limit for this long is moved to another account that is accepting; when the provider gave no reset time, after 5 minutes at most. `None`: never by itself.; checked by hand (no TOML key)	keep
@@ -122,6 +123,7 @@ NodesCfg.slower_max_pct	config	crates/daemon/src/config.rs	unknown (no key liter
 NodesCfg.stale_hold_grace_s	config	crates/daemon/src/config.rs	unknown (no key literal)	STALE_HOLD_GRACE_S	budget	`stale_hold_grace = 180`: how long a node has fewer running jobs than the units the broker holds for it before the surplus units are released as held by no job (#2523).	keep
 NodesCfg.queued_move_after_s	config	crates/daemon/src/config.rs	unknown (no key literal)	QUEUED_MOVE_AFTER_S	budget	`queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this long moves to a node that has room for it (#2523). 0 turns the move off.	keep
 NodesCfg.node_prefer_pct	config	crates/daemon/src/config.rs	owner config	NODE_PREFER_PCT	display	`[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's expected finish is within this many percent of GitHub's (#3127).	keep
+NodesCfg.home_wait_s	config	crates/daemon/src/config.rs	unknown (no key literal)	HOME_WAIT_S	path	`home_wait = 300`: how long a step's home node may stay full before the step moves its home (to another node, else GitHub) for the rest of the step (#3155).	keep
 TargetsCfg.fake	config	crates/daemon/src/config.rs	owner config	false	display	none found	keep
 TargetsCfg.fake_file	config	crates/daemon/src/config.rs	owner config	None	path	none found	keep
 TargetsCfg.fake_log	config	crates/daemon/src/config.rs	owner config	None	display	none found	keep
@@ -131,6 +133,8 @@ NewProjectCfg.model	config	crates/daemon/src/config.rs	owner config	None	display
 NewProjectCfg.effort	config	crates/daemon/src/config.rs	owner config	"medium".into()	display	Used only where the account's adapter offers it.	keep
 NewProjectCfg.account	config	crates/daemon/src/config.rs	owner config	None	display	`None`: the chat default (a Claude account that can run it).	keep
 NewProjectCfg.github_api	config	crates/daemon/src/config.rs	owner config	"https://api.github.com".into()	display	The GitHub API Create calls. Only this file sets it: the session's brief never does, so the agent cannot send a token anywhere else.	keep
+FlowCfg.runners_waiting	config	crates/daemon/src/config.rs	owner config	typed default	display	Requests waiting for GitHub runner units, task work only; at or over this the step defers.	keep
+FlowCfg.tasks_waiting	config	crates/daemon/src/config.rs	owner config	typed default	display	Requests of any kind waiting for a slot; at or over this the step defers.	keep
 HealthCfg.interval_m	config	crates/daemon/src/config.rs	owner config	30	display	Minutes between checks; 0 turns the loop off (`mason health` still works).	keep
 HealthCfg.limits	config	crates/daemon/src/config.rs	unknown (no key literal)	Default::default()	budget	none found	keep
 HealthCfg.needs_owner_ttl_m	config	crates/daemon/src/config.rs	owner config	120	display	A health session waiting for the owner this long is ended as timed out (s1175).	keep
@@ -423,6 +427,7 @@ MASON_NO_GUI	env-read	scripts/exit/s12.sh, scripts/exit/s13.sh, scripts/exit/s63
 MASON_NO_MDNS	env-read	crates/daemon/src/lan.rs, crates/daemon/src/lan_doctor.rs, crates/daemon/src/node_run.rs, crates/daemon/tests/it/main.rs, crates/daemon/tests/it/standalone_targets.rs	tests only + the daemon for a child	unset	path	A daemon that a job's tests start stays off the owner's network: no Bonjour advertisement and no browsing (`lan::mdns_off`).	keep
 MASON_NO_OPEN	env-read	crates/cli/src/init.rs	tests only	unset	test hook	stops `init` opening the monitor; set by tests and an exit script only; checked by hand	make test-only
 MASON_NO_SUCH_TOKEN	env-read	crates/daemon/tests/it/intake.rs, crates/daemon/tests/it/intake_split.rs, crates/daemon/tests/it/refine.rs, crates/daemon/tests/it/replies.rs, crates/daemon/tests/it/token_sink_budget.rs, crates/daemon/tests/it/tracker.rs, crates/daemon/tests/it/tracker_pin.rs	not set in the tree	unset	path	none found	keep
+MASON_NO_UNHELD_PUSH_TOKEN	env-read	crates/daemon/tests/it/gha_no_unheld_push.rs	not set in the tree	unset	path	none found	keep
 MASON_OWNER_SECRET	env-read	crates/daemon/src/runenv.rs	not set in the tree	unset	trust	names the owner's secret, which must never be copied into a step's environment (runenv.rs); checked by hand	keep
 MASON_OWNER_SECRET_FILE	env-read	scripts/exit/fixtures/s24/fake_client.py, scripts/exit/fixtures/s45/wsclient.py, scripts/exit/fixtures/s49/wsclient.py, scripts/exit/fixtures/s71/wsclient.py	tests only	unset	path	none found	keep
 MASON_PACKAGE_NO_BUILD	env-read	scripts/package/lib.sh	scripts + tests only	unset	path	Build the four binaries for TARGET, strip them and put them in DEST. On macOS every copied Mach-O is signed afterwards (stripping invalidates the signature): ad hoc unless	keep
