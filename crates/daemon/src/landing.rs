@@ -392,6 +392,11 @@ struct State {
     passed_over: HashMap<u64, u32>,
     /// The (task, head) pairs whose "not landed alone" line was already logged (#3130).
     not_alone_said: HashSet<(u64, String)>,
+    /// Queued tasks marked landed because their head was already on the base, per project, since
+    /// the daemon started (#3176).
+    in_base_marked: HashMap<ProjectId, u64>,
+    /// When the base was last fetched for the in-base look, so a pass does not fetch every second.
+    in_base_fetched: HashMap<ProjectId, Instant>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -3975,11 +3980,84 @@ fn qualifies_alone(
     Ok(())
 }
 
+/// How long the fetched base is trusted by the in-base look before it is fetched again.
+const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(5);
+
+/// Queued tasks (not in a batch: members of a forming or running batch are left to it) whose
+/// recorded head is already an ancestor of the base tip are marked landed with no batch, whether
+/// landing is paused or not. Their open debts stay as they are (#3176). Returns how many.
+pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> usize {
+    let waiting: Vec<Wait> = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return 0;
+    }
+    let Some(p) = d.project(pid) else { return 0 };
+    let due = fetch_now
+        || d.landing
+        .lock()
+        .in_base_fetched
+        .get(&pid)
+        .is_none_or(|t| t.elapsed() >= IN_BASE_FETCH_EVERY);
+    if due {
+        d.landing.lock().in_base_fetched.insert(pid, Instant::now());
+        let _ = d.fetch_remote(pid);
+    }
+    let base_ref = match &p.remote {
+        Some(r) => format!("{r}/{}", p.base),
+        None => p.base.clone(),
+    };
+    let Ok(tip) = git::rev_parse(&p.path, &base_ref) else {
+        return 0;
+    };
+    let mut n = 0;
+    for w in &waiting {
+        if !git::is_ancestor(&p.path, &w.head, &tip) {
+            continue;
+        }
+        // Still queued (a batch may have taken it since the list was read)?
+        let still = d
+            .landing
+            .lock()
+            .waiting
+            .get(&pid)
+            .is_some_and(|q| q.iter().any(|x| x.task == w.task && x.head == w.head));
+        if !still {
+            continue;
+        }
+        take(d, pid, w.task);
+        let short: String = tip.chars().take(10).collect();
+        d.progress_message(
+            w.run,
+            &format!("already on {} at {short}: marked landed", p.base),
+        );
+        deliver(d, w.task, Verdict::Landed);
+        n += 1;
+    }
+    if n > 0 {
+        *d.landing.lock().in_base_marked.entry(pid).or_default() += n as u64;
+    }
+    n
+}
+
+impl Landing {
+    /// Queued tasks marked landed because they were already on the base, since the daemon started.
+    pub fn in_base_marked(&self, p: ProjectId) -> u64 {
+        self.lock().in_base_marked.get(&p).copied().unwrap_or(0)
+    }
+}
+
 fn form_and_start(
     d: &Arc<Daemon>,
     pid: ProjectId,
     last: &mut Instant,
 ) -> (usize, Option<Duration>) {
+    mark_queued_in_base(d, pid, false);
     let waiting: Vec<Wait> = d
         .landing
         .lock()
