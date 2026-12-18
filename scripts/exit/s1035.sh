@@ -23,6 +23,7 @@ for n in 22 244 728; do
             echo "FAILED: s1035: scripts/exit/s$n.sh exit $rc: $(tail -n 6 "$log" | tr "\n" "|" | cut -c1-400)"
             # a timed-out wait prints the daemon log after its message, which the tail would cut off
             grep -aE 'panicked at|FAILED|timed out' "$log" | head -n 5 | cut -c1-200
+            [ -s "$log" ] || echo "s$n printed nothing at all before it exited $rc"
             echo "== s$n exit $rc, last 12 lines:"
             tail -n 12 "$log" | cut -c1-200
         } >&2
