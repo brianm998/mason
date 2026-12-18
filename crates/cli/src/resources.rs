@@ -649,6 +649,16 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
     }
     let now = v["now_ms"].as_u64().unwrap_or(0);
     println!("Resources");
+    for f in v["flow"].as_array().into_iter().flatten() {
+        println!(
+            "  flow gate {}: {} waiting downstream, {} runner request(s) for {} slot(s): {}",
+            f["project"].as_str().unwrap_or("?"),
+            f["waiting"],
+            f["demand"],
+            f["pool"],
+            f["held"].as_str().unwrap_or("admitting")
+        );
+    }
     for r in v["resources"].as_array().into_iter().flatten() {
         println!(
             "  {:<18} {:<8} {}/{} in use",
