@@ -101,6 +101,10 @@ pub struct ResourceCfg {
     /// How long a waiting runner-pool request sets its units aside before smaller requests that
     /// fit may pass it (0: no bound), `[order] pool_reserve_max_s` (#1960).
     pub pool_reserve_max_s: u64,
+    /// The order of the work classes, `[order] classes` (#3121).
+    pub class_order: mason_scheduler::ClassOrder,
+    /// Runner units maintenance work is guaranteed, `[order] maintenance_min` (default 1).
+    pub maintenance_min: Option<u32>,
     /// Origins (`[order] exclusive_origins`) that may take the whole machine with `--exclusive`
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
@@ -264,6 +268,8 @@ impl Default for ResourceCfg {
             from_file: Default::default(),
             exclusive_max_wait_s: DEFAULT_EXCLUSIVE_MAX_WAIT_S,
             pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
+            class_order: Default::default(),
+            maintenance_min: None,
             exclusive_origins: vec![],
             task_run_hold_max_s: DEFAULT_TASK_RUN_HOLD_MAX_S,
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
@@ -294,6 +300,27 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
                 c.task_run_hold_max_s = v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.task_run_hold_max_s must be a whole number".to_string()
                 })? as u64;
+                continue;
+            }
+            if key == "order" && name == "classes" {
+                let names = v
+                    .as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .map(|x| x.as_str().map(str::to_string))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| {
+                        "resources.toml: order.classes must be a list of class names".to_string()
+                    })?;
+                c.class_order = mason_scheduler::ClassOrder::from_names(&names)
+                    .map_err(|e| format!("resources.toml: order.classes: {e}"))?;
+                continue;
+            }
+            if key == "order" && name == "maintenance_min" {
+                c.maintenance_min = Some(v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
+                    "resources.toml: order.maintenance_min must be a whole number".to_string()
+                })? as u32);
                 continue;
             }
             if key == "order" && name == "pool_reserve_max_s" {
@@ -1457,6 +1484,10 @@ impl Broker {
         }
         if cfg.exclusive_max_wait_s > 0 {
             ledger.set_exclusive_max_wait(Some(cfg.exclusive_max_wait_s.saturating_mul(1000)));
+        }
+        ledger.set_class_order(cfg.class_order);
+        if let Some(n) = cfg.maintenance_min {
+            ledger.set_maintenance_min(n);
         }
         if cfg.pool_reserve_max_s > 0 {
             ledger.set_pool_reserve_max(Some(cfg.pool_reserve_max_s.saturating_mul(1000)));
@@ -4537,7 +4568,7 @@ impl Broker {
             // A develop step's ad-hoc run ranks after test steps and landings that want the
             // same units, whatever its task's age (#1955).
             if standing.is_some() && origin == Some(TASK_ORIGIN) {
-                rank.debt()
+                rank.debt().check()
             } else {
                 rank
             }
@@ -4704,6 +4735,24 @@ impl Broker {
         let mut st = lock(&self.st);
         st.wait_credit.remove(&task);
         st.kept_places.remove(&task);
+    }
+
+    /// Put waiting request `id` in work class `class` (#3121). `false` when it is not waiting.
+    pub fn lease_set_class(&self, id: u64, class: mason_scheduler::Class) -> bool {
+        let mut st = lock(&self.st);
+        let moved = match st.ledger.rank_of(id) {
+            Some(r) if st.ledger.is_waiting(id) => {
+                st.ledger.rerank(id, r.with_class(class));
+                true
+            }
+            _ => false,
+        };
+        if moved {
+            st = self.pass(st);
+            drop(st);
+            self.cv.notify_all();
+        }
+        moved
     }
 
     pub fn lease_set_task(&self, id: u64, task: TaskId) {
@@ -5571,6 +5620,7 @@ impl Broker {
                 serde_json::json!({
                     "label": mason_scheduler::label_parts(&h.label).0,
                     "kind": gha_kind(&h.label),
+                    "class": h.class.name(),
                     "held_ms": now.saturating_sub(h.since),
                 })
             }).collect::<Vec<_>>(),
@@ -5579,6 +5629,7 @@ impl Broker {
                     "position": i + 1,
                     "label": mason_scheduler::label_parts(&r.label).0,
                     "kind": if r.rank.is_landing() { "landing" } else { gha_kind(&r.label) },
+                    "class": r.rank.class().name(),
                     "waited_ms": now.saturating_sub(r.since),
                 })
             }).collect::<Vec<_>>(),
@@ -5653,6 +5704,7 @@ impl Broker {
                     "label": label,
                     "command": command,
                     "pipeline": pipeline_of(&st, h.id),
+                    "class": h.class.name(),
                     "since_ms": h.since,
                     "uses": h.needs.amounts,
                     "exclusive": h.needs.exclusive,
@@ -5679,6 +5731,7 @@ impl Broker {
                     "pipeline": pipeline,
                     "since_ms": r.since,
                     "interactive": r.rank.interactive(),
+                    "class": r.rank.class().name(),
                     "steps_remaining": r.rank.steps(),
                     "task": task_of.get(&r.id),
                     "priority": (!r.rank.interactive()).then(|| r.rank.priority()),
