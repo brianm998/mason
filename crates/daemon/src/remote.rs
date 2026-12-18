@@ -135,6 +135,17 @@ pub fn executor_global(d: &Daemon, project: &str) -> Executor {
     Executor::of_place(crate::place::global_place(d, project))
 }
 
+/// Where a landing check of batch `batch` goes: its home node first (#3169), else as
+/// [`executor_global`].
+pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
+    if forced_for_tests() {
+        if let Some(r) = remote_cfg(d, project) {
+            return Executor::GitHub { runs_on: r.runs_on };
+        }
+    }
+    Executor::of_place(crate::place::batch_place(d, project, batch))
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {
