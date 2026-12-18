@@ -433,6 +433,11 @@ pub fn spawn(d: &Arc<Daemon>) {
         }
         let mut every = 20;
         for (pid, p) in &d.projects() {
+            // A freeze on suites no CI job covers (lint) lifts when they are green on a newer
+            // base (task 3178).
+            if let Ok(base) = mason_landing::git::run(&p.path, &["rev-parse", &p.base]) {
+                crate::base_red_lift::spawn_suite_lift(&d, *pid, base.trim());
+            }
             // Suites the CI jobs cover are recorded green from its runs, at most every five
             // minutes (#774); it needs no `[watch.ci]`.
             if d.current_def(*pid)
