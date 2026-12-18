@@ -385,6 +385,14 @@ impl Daemon {
         )?;
         // The runner units kept for landing, before anything is adopted or granted.
         broker.set_landing_units(landing_units_of(projects.values()));
+        {
+            let n = crate::config::load_nodes(&cfg.config_dir).unwrap_or_default();
+            broker.set_reserve_policy(crate::sched::ReservePolicy {
+                cap: n.reserve_max_units,
+                landing_ms: n.landing_lookahead_s * 1000,
+                release_ms: n.release_lookahead_s * 1000,
+            });
+        }
         // Lease ids carry this boot's number, so a client of an earlier daemon can neither
         // release nor collide with a lease of this one (decision 2570).
         let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
