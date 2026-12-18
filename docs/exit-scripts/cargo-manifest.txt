@@ -79,7 +79,6 @@ s559 mason-daemon --lib taskcache::tests
 s594 mason-step-host --test host launch
 s644 mason-daemon --lib sched::tests
 s666 mason-daemon --test it a_scoped_run_check an_unscoped_run_check after_a_red_full_run
-s681 mason-scheduler --test properties converted_request a_person_s_exclusive an_exclusive_request_gives_up
 s746 mason-daemon --lib iso_times_and_ref_names a_skip_while_queued_or_running a_second_task_changing_only_crate_b
 s746 mason-daemon --test it a_pr_wait_shows_the_hosts_checks a_draining_update_stops_a_red_batch a_hot_die_holds_further_machine_work
 s746 mason-pipeline --bin mason no_tracked_file_but_the_definition_is_unmapped a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names
@@ -166,3 +165,4 @@ s527 mason-daemon --lib sched::tests::ten_compiles_behind_a_waiting_exclusive_le
 s527 mason-daemon --lib waitview
 s527 mason-pipeline - the_hook_wraps_builds_and_leaves_everything_else
 s552 mason-scheduler --test properties the_0922 holders_that_overran an_exclusive_request_gives_up
+s681 mason-scheduler --test properties converted_request a_person_s_exclusive an_exclusive_request_gives_up
