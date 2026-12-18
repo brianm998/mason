@@ -155,11 +155,11 @@ parallel     = 4
 # A task that is hard to merge (#3052): predicted to conflict with the base or with two or more
 # waiting tasks, a semantic overlap, or a change to a hotspot file. It is never in a batch of more
 # than `difficult_max` tasks; clean tasks form large batches. A predicted conflict with the base is
-# resolved while the task waits, and assembly merges that resolution.
+# resolved while the task waits, and assembly merges that resolution. The landing code is Iffy
+# (see risk_of), not a hotspot, so it is not both (#3135).
 [plan]
 difficult_max = 3
 hotspots = [
-  "crates/daemon/src/landing.rs",
   "schemas/mason.proto",
   "crates/core/src/**",
   "crates/store/src/migrations.rs",

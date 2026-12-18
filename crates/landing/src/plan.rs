@@ -294,7 +294,7 @@ pub fn form_batch(
 }
 
 /// [`form_batch`] with `[plan] difficult_max`: a batch that holds a difficult task has at most
-/// that many tasks, and a batch led by a clean task takes no difficult one (#3052).
+/// that many tasks, and a batch led by a clean task takes at most one difficult one (#3052, #3135).
 pub fn form_batch_d(
     waiting: &[Candidate],
     now: u64,
@@ -435,31 +435,33 @@ fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u
     };
     let mut cap = if max_size == 0 { usize::MAX } else { max_size };
     if first.difficult {
-        // A small batch for a difficult task (#3052); a clean batch never takes one.
+        // A small batch for a difficult task (#3052). A clean-led batch may take one (#3135).
         cap = cap.min(difficult_max.max(1));
     }
+    // The most difficult tasks the others may add: a difficult-led batch takes any number of
+    // them that fit its small cap; a clean-led one takes one.
+    let hard_room = if first.difficult { usize::MAX } else { 1 };
     let pool: Vec<&Candidate> = v
         .iter()
         .copied()
-        .filter(|c| {
-            c.id != first.id
-                && c.lane == first.lane
-                && (first.difficult || !c.difficult)
-                && !apart(first, c)
-        })
+        .filter(|c| c.id != first.id && c.lane == first.lane && !apart(first, c))
         .collect();
     let degree: Vec<usize> = pool
         .iter()
         .map(|c| pool.iter().filter(|o| o.id != c.id && apart(c, o)).count())
         .collect();
     let mut order: Vec<usize> = (0..pool.len()).collect();
-    order.sort_by_key(|&i| (degree[i], pool[i].rank, pool[i].id));
+    // Clean tasks fill the batch first: a difficult one only takes what is left.
+    order.sort_by_key(|&i| (pool[i].difficult, degree[i], pool[i].rank, pool[i].id));
+    let hard_in = |set: &[usize]| set.iter().filter(|&&j| pool[j].difficult).count();
     let mut chosen: Vec<usize> = vec![];
     for i in order {
         if 1 + chosen.len() >= cap {
             break;
         }
-        if chosen.iter().all(|&j| !apart(pool[i], pool[j])) {
+        if chosen.iter().all(|&j| !apart(pool[i], pool[j]))
+            && hard_in(&chosen) + usize::from(pool[i].difficult) <= hard_room
+        {
             chosen.push(i);
         }
     }
@@ -478,7 +480,12 @@ fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u
                 .collect();
             for (x, &a) in free.iter().enumerate() {
                 for &b in &free[x + 1..] {
-                    if !apart(pool[a], pool[b]) {
+                    if !apart(pool[a], pool[b])
+                        && hard_in(&rest)
+                            + usize::from(pool[a].difficult)
+                            + usize::from(pool[b].difficult)
+                            <= hard_room
+                    {
                         chosen = rest;
                         chosen.push(a);
                         chosen.push(b);
@@ -1676,7 +1683,14 @@ mod tests {
             .into_iter()
             .map(|g| g.tasks)
             .collect();
-        assert_eq!(g, vec![vec![5, 6], vec![7]]);
+        // A clean-led batch takes the one difficult task that is left (#3135).
+        assert_eq!(g, vec![vec![5, 6, 7]]);
+    }
+
+    #[test]
+    fn a_clean_led_batch_takes_at_most_one_difficult_task() {
+        let w = vec![cand(1, 1, 0), hard(2), hard(3), cand(4, 4, 0)];
+        assert_eq!(select(&w, 32, 3), vec![1, 2, 4]);
     }
 
     #[test]

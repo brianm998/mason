@@ -3770,6 +3770,23 @@ pub fn touches_landing(files: &std::collections::BTreeSet<String>) -> bool {
     })
 }
 
+/// Whether a batch parked the task at the head it waits with now (#3135). A park at an older head
+/// says nothing about the new one. A batch that kept no heads (stacked, forced, old) counts, as
+/// does a task whose current head is unknown.
+fn parked_at_head(d: &Daemon, batch: u64, task: u64, now_head: Option<&str>) -> bool {
+    let Some(now) = now_head else { return true };
+    let heads = d
+        .store
+        .batch_resume(batch)
+        .ok()
+        .flatten()
+        .and_then(|r| crate::reopen::parse_heads(&r.heads));
+    match heads.and_then(|h| h.into_iter().find(|(t, _)| *t == task)) {
+        Some((_, h)) => h == now,
+        None => true,
+    }
+}
+
 /// The task's risk class (#3025): never when its test step was skipped (#3011's check), iffy when
 /// a batch sent it back before, a resolver resolved its conflict, or it changes the landing code.
 pub fn risk_of(
@@ -3782,12 +3799,15 @@ pub fn risk_of(
         return plan::Risk::Never;
     }
     let id = task.0.to_string();
+    let now_head = submitted_head(d, task);
     let sent_back = d
         .project(pid)
         .and_then(|p| d.store.batches(Some(&p.id), 200).ok())
         .is_some_and(|rows| {
-            rows.iter()
-                .any(|b| b.parked.split(',').any(|t| t == id))
+            rows.iter().any(|b| {
+                b.parked.split(',').any(|t| t == id)
+                    && parked_at_head(d, b.id, task.0, now_head.as_deref())
+            })
         });
     if sent_back || d.landing.lock().resolved.contains(&task.0) || touches_landing(files) {
         plan::Risk::Iffy
