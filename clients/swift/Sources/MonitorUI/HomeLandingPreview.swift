@@ -50,6 +50,7 @@ private struct HomeLandingProject: View {
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right").font(theme.small()).foregroundStyle(theme.muted)
                     }
+                    TestingPausedPill(model: model, project: project.name)
                     Text("\(project.queuedCount) queued").font(theme.small()).foregroundStyle(theme.muted)
                     ForEach(Array(project.attentionLines.enumerated()), id: \.offset) { _, line in
                         Text(line).font(theme.small()).foregroundStyle(theme.attention)

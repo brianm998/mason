@@ -77,7 +77,7 @@ data class ProjectCardContent(
                 releaseLatest = r?.latest.orEmpty(),
                 setUpReleases = !(r?.configured ?: false),
                 showExpress = canAct,
-                expressLabel = if (pause != null) "Testing paused: ${pause.landed} of ${pause.set_size} landed" else "Express",
+                expressLabel = if (pause != null) TestingPauseText.RESUME_BUTTON else "Express",
                 showPause = canAct,
                 pauseLabel = if (c.paused) "Resume" else "Pause",
                 paused = c.paused,

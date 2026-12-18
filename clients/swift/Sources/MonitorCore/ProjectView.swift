@@ -73,7 +73,7 @@ public struct ProjectCardContent: Equatable, Sendable {
         setUpReleases = !r.configured
         showExpress = canAct
         if c.hasTestingPause && c.testingPause.active {
-            expressLabel = "Testing paused: \(c.testingPause.landed) of \(c.testingPause.setSize) landed"
+            expressLabel = TestingPauseText.resumeButtonLabel
         } else {
             expressLabel = "Express"
         }

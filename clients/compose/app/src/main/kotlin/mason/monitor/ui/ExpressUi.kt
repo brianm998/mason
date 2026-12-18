@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -12,11 +13,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import mason.monitor.*
 
 /**
- * The one Express button of a project's landing card (#2820): owner devices only. It says "Testing paused: 31 of 84
- * landed" while a pause is on, and is emphasised where the queue looks stuck.
+ * The one Express button of a project's landing card (#2820): owner devices only. It says "Resume testing"
+ * while a pause is on, and is emphasised where the queue looks stuck.
  */
 @Composable
 internal fun ExpressButton(model: MonitorModel, project: String) {
@@ -24,6 +26,10 @@ internal fun ExpressButton(model: MonitorModel, project: String) {
     if ("express" !in model.landingCardActions(c)) return
     val label = model.expressLabel(c)
     val tag = Modifier.testTag("express:$project")
+    if (model.activeTestingPause(c) != null) {
+        OutlinedButton(onClick = { model.askResumeTesting(project) }, modifier = tag) { Text(label) }
+        return
+    }
     if (model.expressEmphasised(c)) Button(onClick = { model.askExpress(project) }, modifier = tag) { Text(label) }
     else OutlinedButton(onClick = { model.askExpress(project) }, modifier = tag) { Text(label) }
 }
@@ -95,4 +101,44 @@ private fun ExpressCheck(label: String, on: Boolean, tag: String, set: (Boolean)
         Checkbox(checked = on, onCheckedChange = set, modifier = Modifier.testTag(tag))
         Text(label, style = LocalTheme.current.body())
     }
+}
+
+/** The yellow "Testing paused" label of a paused project's landing card. */
+@Composable
+internal fun TestingPausedPill(model: MonitorModel, project: String) {
+    val c = model.landingCard(project) ?: return
+    if (model.activeTestingPause(c) == null) return
+    val theme = LocalTheme.current
+    Text(
+        TestingPauseText.PAUSED_LABEL, style = theme.small(color = theme.attention).copy(fontWeight = FontWeight.Bold),
+        modifier = Modifier.background(theme.attentionTint, androidx.compose.foundation.shape.RoundedCornerShape(50))
+            .padding(horizontal = 8.dp, vertical = 2.dp).testTag("testing-paused:$project"),
+    )
+}
+
+/** Resume testing's own confirmation: the pause's progress and what resuming does. */
+@Composable
+internal fun ResumeTestingDialogView(d: ResumeTestingDialog) {
+    val theme = LocalTheme.current
+    Column(Modifier.testTag("resume-testing:dialog"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        Text(d.title, style = theme.title())
+        Text(d.progress, style = theme.body(FontWeight.SemiBold))
+        d.consequences.forEach { Text(it, style = theme.body()) }
+    }
+}
+
+/** Presents the Resume testing dialog. */
+@Composable
+internal fun ResumeTestingHost(model: MonitorModel) {
+    val ask = model.resumeTestingAsk ?: return
+    AlertDialog(
+        onDismissRequest = { model.cancelResumeTesting() },
+        text = { ResumeTestingDialogView(ask) },
+        confirmButton = {
+            Button(onClick = { model.confirmResumeTesting() }, modifier = Modifier.testTag("resume-testing:confirm")) { Text(ResumeTestingDialog.CONFIRM) }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = { model.cancelResumeTesting() }, modifier = Modifier.testTag("resume-testing:cancel")) { Text(ResumeTestingDialog.CANCEL) }
+        },
+    )
 }

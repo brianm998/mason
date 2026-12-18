@@ -156,7 +156,9 @@ struct ProjectCardView: View {
         HStack(spacing: theme.spacing) {
             if content.showExpress {
                 Button(content.expressLabel) {
-                    if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
+                    if model.landingCard(content.project).flatMap({ model.activeTestingPause($0) }) != nil {
+                        model.askResumeTesting(project: content.project)
+                    } else if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
                 }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("express:\(content.project)")

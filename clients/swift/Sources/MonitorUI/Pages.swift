@@ -1044,6 +1044,7 @@ struct ProjectLandingCard: View {
             if !card.mode.isEmpty && card.mode != "default" {
                 Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
             }
+            TestingPausedPill(model: model, project: card.project)
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
             ExpressButton(model: model, project: card.project)

@@ -73,6 +73,11 @@ struct TestingPauseHost: ViewModifier {
                         confirm: { model.confirmExpress() }, cancel: { model.cancelExpress() })
                 }
             }
+            .sheet(isPresented: Binding(get: { model.resumeTestingAsk != nil }, set: { if !$0 { model.cancelResumeTesting() } })) {
+                if let a = model.resumeTestingAsk {
+                    ResumeTestingDialogView(dialog: a, confirm: { model.confirmResumeTesting() }, cancel: { model.cancelResumeTesting() })
+                }
+            }
             .alert(TestingPauseText.endConfirm, isPresented: Binding(get: { model.endTestingPauseAsk != nil }, set: { if !$0 { model.cancelEndTestingPause() } })) {
                 Button("End the testing pause") { model.confirmEndTestingPause() }
                 Button("Cancel", role: .cancel) { model.cancelEndTestingPause() }

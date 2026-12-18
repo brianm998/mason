@@ -33,4 +33,32 @@ final class TestingPauseSnapshotTests: XCTestCase {
         XCTAssertNotEqual(loading, loaded, "the counts did not change the dialog")
         XCTAssertNotNil(render(TestingPauseBanner(text: "Testing paused: 31 of 84 landed", project: "mason", canEnd: true, end: {}).frame(width: 600, height: 80)))
     }
+
+    private func pausedModel(_ paused: Bool) -> MonitorModel {
+        let m = MonitorModel()
+        m.connected = true
+        m.isOwner = true
+        var c = Mason_V1_ProjectLanding()
+        c.project = "mason"
+        if paused { c.testingPause = .with { $0.active = true; $0.landed = 31; $0.setSize = 84 } }
+        var l = LandingView()
+        l.cards = [c]
+        m.landing = l
+        return m
+    }
+
+    func testPausedCardDrawsTheLabelAndResumeButtonAndAnUnpausedOneDoesNot() {
+        let paused = pausedModel(true)
+        XCTAssertNotNil(render(TestingPausedPill(model: paused, project: "mason").frame(width: 200, height: 60)))
+        XCTAssertNil(render(TestingPausedPill(model: pausedModel(false), project: "mason")))
+        XCTAssertEqual(paused.expressLabel(paused.landingCard("mason")!), "Resume testing")
+        XCTAssertNotNil(render(ExpressButton(model: paused, project: "mason").frame(width: 200, height: 60)))
+    }
+
+    func testResumeDialogDrawsItsButtons() {
+        let d = ResumeTestingDialog(project: "mason", landed: 31, setSize: 84, scope: "all")
+        XCTAssertNotNil(render(ResumeTestingDialogView(dialog: d, confirm: {}, cancel: {})))
+        XCTAssertEqual(ResumeTestingDialog.confirmLabel, "Resume testing")
+        XCTAssertEqual(ResumeTestingDialog.cancelLabel, "Keep paused")
+    }
 }

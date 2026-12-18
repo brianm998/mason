@@ -69,6 +69,7 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
                 .testTag("home:landing-batch:$id"))
         }
         project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
+        TestingPausedPill(model, project.name)
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
         ExpressButton(model, project.name)
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
