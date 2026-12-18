@@ -438,18 +438,49 @@ fn a_job_panic_is_charged_to_the_pipeline_and_gets_a_recovery_row_and_a_session(
     assert_eq!(shown["recovery"]["state"], "card", "{shown:#}");
 }
 
+/// One look at the wait for the brief: found, over without one (the recovery reached its
+/// hand-off and the brief still lacks the retry line, so it never will), or not yet.
+fn brief_poll(has_brief: bool, handed_off: bool) -> Poll {
+    if has_brief {
+        Poll::Done
+    } else if handed_off {
+        Poll::Never("the recovery handed off and left no brief".into())
+    } else {
+        Poll::Pending
+    }
+}
+
+fn brief_has_retry(s: &Scratch) -> bool {
+    s.mason_ok(&["task", "brief", "0"])
+        .contains("mason task retry 0 --from")
+}
+
 #[test]
 fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prints() {
     let (s, _m) = panicking_daemon(json!([[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]));
     wait_for("the failure", 240, || s.task_json(0)["state"] == "failed");
-    wait_for("the brief", 480, || {
-        s.mason_ok(&["task", "brief", "0"])
-            .contains("mason task retry 0 --from")
+    // The brief is written before the hand-off is recorded, so look at it again after seeing
+    // the hand-off: only then is "no brief" final. Ceiling 300 s: the passing case needs seconds.
+    let r = try_wait("the brief", 300, 50, || {
+        if brief_has_retry(&s) {
+            return Poll::Done;
+        }
+        let handed_off = s.task_json(0)["recovery"]["state"] == "handoff";
+        brief_poll(handed_off && brief_has_retry(&s), handed_off)
     });
+    assert!(r.is_ok(), "{}", r.unwrap_err());
     let brief = s.mason_ok(&["task", "brief", "0"]);
     assert!(brief.contains("worktree "), "{brief}");
     assert!(brief.contains("job panicked"), "{brief}");
     wait_for("the hand-off alert", 60, || {
         s.mason_ok(&["alerts"]).contains("needs you")
     });
+}
+
+#[test]
+fn a_session_without_a_brief_ends_the_wait_at_once() {
+    assert_eq!(brief_poll(true, true), Poll::Done);
+    assert_eq!(brief_poll(true, false), Poll::Done);
+    assert!(matches!(brief_poll(false, true), Poll::Never(_)));
+    assert_eq!(brief_poll(false, false), Poll::Pending);
 }

@@ -81,29 +81,72 @@ fn a_skipped_batch_whose_unit_tests_pass_lands_and_a_batch_with_testing_does_not
     assert!(w.on_main("x/red.fast"));
 }
 
+/// What one look at a landing wait found: both landed, either was sent back (it never lands
+/// now, so the wait ends), or neither yet.
+fn landing_poll(w: &W, tasks: &[TaskId]) -> Poll {
+    if tasks.iter().all(|t| w.landed(*t)) {
+        return Poll::Done;
+    }
+    for t in tasks {
+        if let Some(why) = w.sent_back(*t) {
+            return Poll::Never(format!("task {t} was sent back: {why}"));
+        }
+    }
+    Poll::Pending
+}
+
+fn immune(w: &W, t: TaskId) {
+    mason_daemon::suites::skip(
+        &w.d,
+        t,
+        mason_daemon::suites::ALL_TESTS,
+        "fast track",
+        "brian",
+        false,
+    )
+    .unwrap();
+}
+
 #[test]
 fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_parked() {
-    // The same pair as above, red together in the fast tier; both made immune to testing (a
-    // fast track whose testing happens later), so no tier runs and the floor's build lands them.
+    // A pair red together in the fast tier only (not in the build floor); both made immune to
+    // testing (a fast track whose testing happens later), so no tier runs and the floor's build
+    // lands them. The ceiling is 300 s: landing needs seconds; the wait also ends at once if
+    // either task is sent back.
     let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
-    let immune = |w: &W, t: TaskId| {
-        mason_daemon::suites::skip(
-            &w.d,
-            t,
-            mason_daemon::suites::ALL_TESTS,
-            "fast track",
-            "brian",
-            false,
-        )
-        .unwrap();
-    };
-    let left = w.task_with("left", &[("x/joint.a", "1")], immune);
-    let right = w.task_with("right", &[("x/joint.b", "1")], immune);
-    wait_for("both to land", 120, || w.landed(left) && w.landed(right));
-    assert!(w.on_main("x/joint.a") && w.on_main("x/joint.b"));
+    let left = w.task_with("left", &[("x/pair.a", "1")], immune);
+    let right = w.task_with("right", &[("x/pair.b", "1")], immune);
+    let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
+    assert!(
+        r.is_ok(),
+        "{}\n{}\n{}\n{}",
+        r.unwrap_err(),
+        describe_task(&w.d, left),
+        describe_task(&w.d, right),
+        w.fast_tier_logs()
+    );
+    assert!(w.on_main("x/pair.a") && w.on_main("x/pair.b"));
     // The full run is still owed.
     for t in [left, right] {
         let debts = w.d.store.debts(Some(t.0), false).unwrap();
         assert!(debts.iter().any(|x| x.scope == "tests:all"), "{debts:?}");
     }
+}
+
+#[test]
+fn a_parked_batch_ends_the_wait_at_once() {
+    // The build floor is red for one task (`red.build.alpha`), so the batch is parked: the wait must say so
+    // instead of sitting out its ceiling.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
+    let left = w.task_with("left", &[("x/red.build.alpha", "1")], immune);
+    let right = w.task_with("right", &[("x/other.txt", "1")], immune);
+    let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
+    let err = r.expect_err("a parked batch does not land");
+    let err = format!(
+        "{err}\n{}\n{}",
+        describe_task(&w.d, left),
+        describe_task(&w.d, right)
+    );
+    assert!(err.contains("gave up waiting"), "{err}");
+    assert!(!err.contains("timed out"), "{err}");
 }
