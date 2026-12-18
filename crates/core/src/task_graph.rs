@@ -814,9 +814,9 @@ fn place_board(
     }
 
     // The pool: per project, per zone.
-    let mut pool: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
+    let mut pool: BTreeMap<(u8, String), Vec<TaskId>> = BTreeMap::new();
     for c in &loose {
-        pool.entry(by_id[&c[0]].project.clone())
+        pool.entry((prank(by_id[&c[0]]), by_id[&c[0]].project.clone()))
             .or_default()
             .push(c[0]);
     }
@@ -828,7 +828,7 @@ fn place_board(
     let mut folds: Vec<Fold> = vec![];
     let mut folded_cluster = vec![false; clusters.len()];
     // Per project and zone: how many of the cell's first cards are shown (the rest fold).
-    let mut cell_fold: BTreeMap<(String, usize), usize> = BTreeMap::new();
+    let mut cell_fold: BTreeMap<(u8, String, usize), usize> = BTreeMap::new();
     if let Some(open) = expanded {
         let is_open = |k: TaskId| open.contains(&k);
         for (ci, c) in clusters.iter().enumerate() {
@@ -851,7 +851,7 @@ fn place_board(
                 open,
             });
         }
-        for (project, ids) in &pool {
+        for ((pr, project), ids) in &pool {
             let mut per_zone: [Vec<TaskId>; 7] = Default::default();
             for id in ids {
                 per_zone[zone(*id)].push(*id);
@@ -864,7 +864,7 @@ fn place_board(
                 let key = members[0];
                 let open = is_open(key);
                 if !open {
-                    cell_fold.insert((project.clone(), z), POOL_SHOWN);
+                    cell_fold.insert((*pr, project.clone(), z), POOL_SHOWN);
                 }
                 folds.push(Fold {
                     key,
@@ -888,13 +888,13 @@ fn place_board(
             width[z] = width[z].max(level[id] + 1);
         }
     }
-    for (project, v) in &pool {
+    for ((pr, project), v) in &pool {
         let mut per = [0u32; 7];
         for id in v {
             per[zone(*id)] += 1;
         }
         for (z, n) in per.iter_mut().enumerate() {
-            if cell_fold.contains_key(&(project.clone(), z)) {
+            if cell_fold.contains_key(&(*pr, project.clone(), z)) {
                 *n = POOL_SHOWN as u32 + 1;
             }
         }
@@ -914,91 +914,116 @@ fn place_board(
     let mut groups: Vec<Group> = vec![];
     let mut next_lane = 0u32;
 
-    // Cluster strips: highest priority, then furthest-along zone, then lowest id.
+    // Bands by priority, Urgent first. In a band: the cluster strips, largest first, then
+    // furthest-along zone, then lowest id; then the band's pool strips, one per project.
+    let ctop = |c: &Vec<TaskId>| c.iter().map(|id| prank(by_id[id])).min().unwrap_or(3);
     clusters.sort_by_key(|c| {
-        let top = c.iter().map(|id| prank(by_id[id])).min().unwrap_or(3);
         let far = c.iter().map(|id| zone(*id)).max().unwrap_or(0);
-        (top, std::cmp::Reverse(far), c.iter().min().copied())
+        (
+            ctop(c),
+            std::cmp::Reverse(c.len()),
+            std::cmp::Reverse(far),
+            c.iter().min().copied(),
+        )
     });
-    for c in &clusters {
-        if let Some(f) = folds
-            .iter()
-            .find(|f| !f.open && f.kind == FoldKind::Stack && c.contains(&f.key))
-        {
-            slot.insert(f.key, first[0] + width[0] - 1);
-            lane_of.insert(f.key, next_lane);
+    let mut bands: Vec<Band> = vec![];
+    for band_rank in 0..4u8 {
+        let band_start = next_lane;
+        for c in clusters.iter().filter(|c| ctop(c) == band_rank) {
+            if let Some(f) = folds
+                .iter()
+                .find(|f| !f.open && f.kind == FoldKind::Stack && c.contains(&f.key))
+            {
+                slot.insert(f.key, first[0] + width[0] - 1);
+                lane_of.insert(f.key, next_lane);
+                let low = c.iter().min().map_or(0, |i| i.0);
+                let projects: BTreeSet<String> =
+                    c.iter().map(|id| by_id[id].project.clone()).collect();
+                groups.push(Group {
+                    label: format!("#{low} · {}", c.len()),
+                    first_lane: next_lane,
+                    last_lane: next_lane,
+                    count: c.len() as u32,
+                    projects: projects.into_iter().collect(),
+                    kind: GroupKind::Cluster,
+                });
+                next_lane += 1;
+                continue;
+            }
+            let mut cells: BTreeMap<(usize, u32), Vec<TaskId>> = BTreeMap::new();
+            for id in c {
+                cells.entry((zone(*id), level[id])).or_default().push(*id);
+            }
+            let mut height = 1u32;
+            for ((z, lv), ids) in cells.iter_mut() {
+                ids.sort_by_key(|id| cell_key(by_id[id]));
+                height = height.max(ids.len() as u32);
+                for (i, id) in ids.iter().enumerate() {
+                    slot.insert(*id, first[*z] + (width[*z] - 1 - *lv));
+                    lane_of.insert(*id, next_lane + i as u32);
+                }
+            }
             let low = c.iter().min().map_or(0, |i| i.0);
             let projects: BTreeSet<String> = c.iter().map(|id| by_id[id].project.clone()).collect();
             groups.push(Group {
                 label: format!("#{low} · {}", c.len()),
                 first_lane: next_lane,
-                last_lane: next_lane,
+                last_lane: next_lane + height - 1,
                 count: c.len() as u32,
                 projects: projects.into_iter().collect(),
                 kind: GroupKind::Cluster,
             });
-            next_lane += 1;
-            continue;
+            next_lane += height;
         }
-        let mut cells: BTreeMap<(usize, u32), Vec<TaskId>> = BTreeMap::new();
-        for id in c {
-            cells.entry((zone(*id), level[id])).or_default().push(*id);
-        }
-        let mut height = 1u32;
-        for ((z, lv), ids) in cells.iter_mut() {
-            ids.sort_by_key(|id| cell_key(by_id[id]));
-            height = height.max(ids.len() as u32);
-            for (i, id) in ids.iter().enumerate() {
-                slot.insert(*id, first[*z] + (width[*z] - 1 - *lv));
-                lane_of.insert(*id, next_lane + i as u32);
-            }
-        }
-        let low = c.iter().min().map_or(0, |i| i.0);
-        let projects: BTreeSet<String> = c.iter().map(|id| by_id[id].project.clone()).collect();
-        groups.push(Group {
-            label: format!("#{low} · {}", c.len()),
-            first_lane: next_lane,
-            last_lane: next_lane + height - 1,
-            count: c.len() as u32,
-            projects: projects.into_iter().collect(),
-            kind: GroupKind::Cluster,
-        });
-        next_lane += height;
-    }
 
-    // Pool strips, one per project.
-    for (project, ids) in &pool {
-        let mut per_zone: [Vec<TaskId>; 7] = Default::default();
-        for id in ids {
-            per_zone[zone(*id)].push(*id);
-        }
-        let mut height = 1u32;
-        for (z, zs) in per_zone.iter().enumerate() {
-            if zs.is_empty() {
-                continue;
+        // Pool strips, one per project, holding that band's loose tasks.
+        for ((pr, project), ids) in pool.iter().filter(|((pr, _), _)| *pr == band_rank) {
+            let mut per_zone: [Vec<TaskId>; 7] = Default::default();
+            for id in ids {
+                per_zone[zone(*id)].push(*id);
             }
-            // A folded cell shows its first cards and the fold's card, which takes the key.
-            let shown: Vec<TaskId> = match cell_fold.get(&(project.clone(), z)) {
-                Some(n) => zs[..*n].iter().copied().chain([zs[*n]]).collect(),
-                None => zs.clone(),
+            let mut height = 1u32;
+            for (z, zs) in per_zone.iter().enumerate() {
+                if zs.is_empty() {
+                    continue;
+                }
+                // A folded cell shows its first cards and the fold's card, which takes the key.
+                let shown: Vec<TaskId> = match cell_fold.get(&(*pr, project.clone(), z)) {
+                    Some(n) => zs[..*n].iter().copied().chain([zs[*n]]).collect(),
+                    None => zs.clone(),
+                };
+                let rows = (shown.len() as u32).div_ceil(width[z]);
+                height = height.max(rows);
+                for (i, id) in shown.iter().enumerate() {
+                    let i = i as u32;
+                    slot.insert(*id, first[z] + i / rows);
+                    lane_of.insert(*id, next_lane + i % rows);
+                }
+            }
+            groups.push(Group {
+                label: project.clone(),
+                first_lane: next_lane,
+                last_lane: next_lane + height - 1,
+                count: ids.len() as u32,
+                projects: vec![project.clone()],
+                kind: GroupKind::Pool,
+            });
+            next_lane += height;
+        }
+        if next_lane > band_start {
+            let priority = match band_rank {
+                0 => Priority::Urgent,
+                1 => Priority::High,
+                2 => Priority::Normal,
+                _ => Priority::Low,
             };
-            let rows = (shown.len() as u32).div_ceil(width[z]);
-            height = height.max(rows);
-            for (i, id) in shown.iter().enumerate() {
-                let i = i as u32;
-                slot.insert(*id, first[z] + i / rows);
-                lane_of.insert(*id, next_lane + i % rows);
-            }
+            bands.push(Band {
+                priority,
+                first_lane: band_start,
+                last_lane: next_lane - 1,
+                count: order.iter().filter(|t| t.priority == priority).count() as u32,
+            });
         }
-        groups.push(Group {
-            label: project.clone(),
-            first_lane: next_lane,
-            last_lane: next_lane + height - 1,
-            count: ids.len() as u32,
-            projects: vec![project.clone()],
-            kind: GroupKind::Pool,
-        });
-        next_lane += height;
     }
 
     let mut zones: Vec<Zone> = vec![];
@@ -1017,7 +1042,7 @@ fn place_board(
     Placed {
         slot,
         lane_of,
-        bands: vec![],
+        bands,
         zones,
         groups,
         folds,
@@ -1676,7 +1701,7 @@ mod tests {
         let g = board(&ts);
         assert_eq!(g.layout, Layout::Board);
         assert_eq!(g.nodes.len(), 131);
-        assert!(g.bands.is_empty());
+        assert!(!g.bands.is_empty());
         let slots = g.zones.last().unwrap().last_slot + 1;
         let lanes = g.groups.last().unwrap().last_lane + 1;
         assert!(slots <= 16, "{slots} slots");
@@ -1775,5 +1800,107 @@ mod tests {
         // Below the threshold the output is the timeline's, as `layout` gives it.
         let ts = many(20);
         assert_eq!(auto(&ts), layout(&ts, &[], NOW, WINDOW_MS));
+    }
+
+    fn pt(id: u64, p: Priority, project: &str, by: &[u64]) -> GraphTask {
+        let mut x = t(id, State::Queued);
+        x.priority = p;
+        x.project = project.into();
+        x.order = id;
+        x.blockers = by.iter().map(|b| TaskId(*b)).collect();
+        x
+    }
+
+    fn strip_of(g: &Graph, id: u64) -> &Group {
+        let l = node(g, id).lane;
+        g.groups
+            .iter()
+            .find(|x| x.first_lane <= l && l <= x.last_lane)
+            .unwrap()
+    }
+
+    #[test]
+    fn board_bands_run_urgent_to_low_and_cover_their_strips() {
+        use Priority::*;
+        let ts = vec![
+            pt(1, Low, "p", &[]),
+            pt(2, Low, "p", &[1]),
+            pt(3, Urgent, "p", &[]),
+            pt(4, Urgent, "p", &[3]),
+            pt(5, Urgent, "p", &[]),
+            pt(6, Normal, "p", &[]),
+            pt(7, Normal, "p", &[]),
+            pt(8, Normal, "p", &[7]),
+        ];
+        let g = board(&ts);
+        let order: Vec<Priority> = g.bands.iter().map(|b| b.priority).collect();
+        assert_eq!(order, vec![Urgent, Normal, Low]);
+        let mut next = 0;
+        for b in &g.bands {
+            assert_eq!(b.first_lane, next);
+            next = b.last_lane + 1;
+            let strips: Vec<&Group> = g
+                .groups
+                .iter()
+                .filter(|x| b.first_lane <= x.first_lane && x.last_lane <= b.last_lane)
+                .collect();
+            assert_eq!(strips.first().unwrap().first_lane, b.first_lane);
+            assert_eq!(strips.last().unwrap().last_lane, b.last_lane);
+        }
+        assert_eq!(next, lanes(&g));
+        assert_eq!(g.bands.iter().map(|b| b.count).sum::<u32>(), 8);
+    }
+
+    #[test]
+    fn board_clusters_in_a_band_run_largest_first() {
+        use Priority::*;
+        let ts = vec![
+            pt(1, Normal, "p", &[]),
+            pt(2, Normal, "p", &[1]),
+            pt(10, Normal, "p", &[]),
+            pt(11, Normal, "p", &[10]),
+            pt(12, Normal, "p", &[11]),
+            pt(13, Normal, "p", &[12]),
+            pt(14, Normal, "p", &[13]),
+            pt(20, Normal, "p", &[]),
+            pt(21, Normal, "p", &[20]),
+        ];
+        let g = board(&ts);
+        let clusters: Vec<&Group> = g
+            .groups
+            .iter()
+            .filter(|x| x.kind == GroupKind::Cluster)
+            .collect();
+        let labels: Vec<&str> = clusters.iter().map(|x| x.label.as_str()).collect();
+        // Five tasks first; the two pairs tie on size and zone, so the lowest id wins.
+        assert_eq!(labels, vec!["#10 · 5", "#1 · 2", "#20 · 2"]);
+        assert!(strip_of(&g, 10).first_lane < strip_of(&g, 1).first_lane);
+    }
+
+    #[test]
+    fn board_pools_split_by_priority() {
+        use Priority::*;
+        let ts = vec![
+            pt(1, High, "p", &[]),
+            pt(2, High, "p", &[1]),
+            pt(3, High, "p", &[]),
+            pt(4, Low, "p", &[]),
+            pt(5, Low, "p", &[]),
+        ];
+        let g = board(&ts);
+        let pools: Vec<&Group> = g
+            .groups
+            .iter()
+            .filter(|x| x.kind == GroupKind::Pool)
+            .collect();
+        assert_eq!(pools.len(), 2);
+        assert_eq!((pools[0].count, pools[1].count), (1, 2));
+        let high = g.bands.iter().find(|b| b.priority == High).unwrap();
+        let low = g.bands.iter().find(|b| b.priority == Low).unwrap();
+        let cluster = strip_of(&g, 1);
+        assert!(cluster.last_lane < pools[0].first_lane);
+        assert!(pools[0].last_lane <= high.last_lane);
+        assert!(low.first_lane <= pools[1].first_lane && pools[1].last_lane <= low.last_lane);
+        assert_eq!(high.last_lane + 1, low.first_lane);
     }
 }

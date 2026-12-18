@@ -55,7 +55,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             message: Some(REASON.into()),
             ..Default::default()
         };
-        match crate::http::retry_task(d, t.id.0, ask) {
+        match crate::http::retry_task_at(d, t.id.0, ask, now) {
             Ok((to, step)) => {
                 let _ = d.store.record_auto_retry(t.id.0, now, REASON);
                 tracing::info!(task = t.id.0, ?to, %step, "restarted a test step whose GitHub run was never polled");
@@ -102,6 +102,22 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         let facts = crate::restartguard::facts_at(d, w, t, now);
         if facts.live.is_some() || facts.waiting.is_some() {
             continue;
+        }
+        // Say what the step was waiting for, before it starts again.
+        let suite = d
+            .progress_of_task(t.id)
+            .into_iter()
+            .map(|p| p.step)
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "test".into());
+        let quiet_min = now.saturating_sub(run.started_at.0) / 60_000;
+        if let Some(id) = w.open_run(t.id) {
+            d.progress_report(id, |p, at| {
+                p.set_message(
+                    &format!("no job running for {suite}; step open {quiet_min} min"),
+                    at,
+                )
+            });
         }
         let ask = crate::http::RetryAsk {
             to: Some("test".into()),

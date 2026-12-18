@@ -74,6 +74,55 @@ final class TaskGraphBoardTests: XCTestCase {
         }
     }
 
+    /// The board with two priority bands over its three strips.
+    private func bandedBoard() -> TaskGraphView {
+        var v = board()
+        var a = Mason_V1_GraphBand(); a.priority = "high"; a.firstLane = 0; a.lastLane = 6; a.count = 25
+        var b = Mason_V1_GraphBand(); b.priority = "normal"; b.firstLane = 7; b.lastLane = 14; b.count = 32
+        v.bands = [a, b]
+        return v
+    }
+
+    func testBandLabelsSitOutsideGroupLabels() {
+        let v = bandedBoard()
+        for vertical in [false, true] {
+            let g = TaskGraphGeometry(v, vertical: vertical)
+            XCTAssertGreaterThan(g.gutter, g.groupLabelExtent)
+            for b in v.bands {
+                let br = g.bandLabelRect(firstLane: Int(b.firstLane), lastLane: Int(b.lastLane))
+                for grp in v.groups where grp.firstLane >= b.firstLane && grp.lastLane <= b.lastLane {
+                    let gr = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
+                    if vertical {
+                        XCTAssertLessThanOrEqual(br.maxY, gr.minY)
+                    } else {
+                        XCTAssertLessThanOrEqual(br.maxX, gr.minX)
+                    }
+                }
+            }
+        }
+    }
+
+    func testBandRulesSpanTheGutterAndGroupRulesDoNot() {
+        let v = bandedBoard()
+        for vertical in [false, true] {
+            let g = TaskGraphGeometry(v, vertical: vertical)
+            let band = g.bandRuleRect(firstLane: 7)
+            let group = g.groupRuleRect(firstLane: 4)
+            XCTAssertGreaterThan(g.bandRuleRect(firstLane: 7).width * g.bandRuleRect(firstLane: 7).height, 0)
+            if vertical {
+                XCTAssertEqual(band.minY, TaskGraphGeometry.margin)
+                XCTAssertGreaterThan(group.minY, band.minY)
+                XCTAssertLessThan(group.height, band.height)
+                XCTAssertGreaterThan(band.width, group.width)
+            } else {
+                XCTAssertEqual(band.minX, TaskGraphGeometry.margin)
+                XCTAssertGreaterThan(group.minX, band.minX)
+                XCTAssertLessThan(group.width, band.width)
+                XCTAssertGreaterThan(band.height, group.height)
+            }
+        }
+    }
+
     func testTimelineGeometryIsUnchanged() {
         var v = TaskGraphView()
         var n = Mason_V1_GraphNode(); n.id = 1; n.slot = 2; n.lane = 1

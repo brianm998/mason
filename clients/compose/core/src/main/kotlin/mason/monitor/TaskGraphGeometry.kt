@@ -94,6 +94,11 @@ data class TaskGraphGeometry(
      * strips (vertical); 0 in the timeline layout, whose band labels sit in the gap above each band.
      */
     val groupGutter: Double = 0.0,
+    /**
+     * The board layout's own column (horizontal) or row (vertical) for priority band labels, outside the group
+     * labels' (#3082); 0 when the view has no bands, and in the timeline, whose band labels sit in the gap above each band.
+     */
+    val bandGutter: Double = 0.0,
 ) {
     companion object {
         const val CARD_WIDTH = 96.0
@@ -120,6 +125,11 @@ data class TaskGraphGeometry(
         const val BAND_LABEL_WIDTH = 120.0
         /** The board layout's group gutter: a column (horizontal) or a row (vertical), the Swift monitor's sizes. */
         const val GROUP_GUTTER_WIDTH = 132.0
+        /** The board's band label column (horizontal) and row (vertical), outside the group labels'. */
+        const val BOARD_BAND_GUTTER_WIDTH = 72.0
+        const val BOARD_BAND_HEADER_HEIGHT = 18.0
+        /** The thickness of a board band rule, against the group rules' 1. */
+        const val BAND_RULE_THICKNESS = 2.0
         const val GROUP_HEADER_HEIGHT = 44.0
 
         /** The card's inner layout (#2173), equal to the Swift TaskGraphGeometry: text column above the bar block. */
@@ -173,9 +183,10 @@ data class TaskGraphGeometry(
             for (z in view.zones) slots = max(slots, z.last_slot + 1)
             for (b in view.bands) lanes = max(lanes, b.last_lane + 1)
             for (g in view.groups) lanes = max(lanes, g.last_lane + 1)
-            val board = view.groups.isNotEmpty() && view.bands.isEmpty()
+            val board = view.groups.isNotEmpty()
             val gutter = if (!board) 0.0 else if (vertical) GROUP_HEADER_HEIGHT else GROUP_GUTTER_WIDTH
-            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom, size, gutter)
+            val bandGutter = if (!board || view.bands.isEmpty()) 0.0 else if (vertical) BOARD_BAND_HEADER_HEIGHT else BOARD_BAND_GUTTER_WIDTH
+            return TaskGraphGeometry(slots, lanes, view.landed_count > 0, scale, vertical, textZoom, size, gutter, bandGutter)
         }
 
         private fun arrow(start: GPoint, end: GPoint, control: GPoint?, hx: Double, hy: Double): GraphEdgePath {
@@ -197,8 +208,8 @@ data class TaskGraphGeometry(
         private fun GRect.flip() = GRect(y, x, height, width)
     }
 
-    val cardWidth get() = size?.width ?: (CARD_WIDTH * scale)
-    val cardHeight get() = size?.height ?: (CARD_HEIGHT * scale)
+    val cardWidth get() = size?.width(textZoom) ?: (CARD_WIDTH * scale)
+    val cardHeight get() = size?.height(textZoom) ?: (CARD_HEIGHT * scale)
 
     /** What a card of this size shows: bigger cards show more title lines, then status text, then the project. */
     val cardText: GraphCardText
@@ -222,7 +233,7 @@ data class TaskGraphGeometry(
         if (vertical) MARGIN + headingColumnWidth + ARC_RISE else MARGIN + headingBlockHeight + ARC_RISE
     /** Where the slots start along the slot axis: the margin, or under the band labels when vertical. */
     private val slotOrigin get() =
-        if (vertical) MARGIN + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else MARGIN + groupGutter
+        if (vertical) MARGIN + bandGutter + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else MARGIN + bandGutter + groupGutter
 
     /** The position along the slot axis of a slot's card (x when horizontal, y when vertical). */
     fun slotOffset(slot: Int) = slotOrigin + slot * slotPitch
@@ -242,6 +253,13 @@ data class TaskGraphGeometry(
 
     /** The band's label: above its first lane, in the gap, at the left edge (at the top of its column when vertical). */
     fun bandLabelRect(b: GraphBand): GRect {
+        if (bandGutter > 0) {
+            // On a board: its own label column (row), spanning the band's lanes, outside the group labels'.
+            val a = cardRect(0, b.first_lane)
+            val z = cardRect(0, b.last_lane)
+            return if (vertical) GRect(a.minX, MARGIN, z.maxX - a.minX, bandGutter - 1)
+            else GRect(MARGIN, a.minY, bandGutter - SLOT_GAP / 2, z.maxY - a.minY)
+        }
         if (vertical) return GRect(cardRect(0, b.first_lane).minX, MARGIN, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
         val y = cardRect(0, b.first_lane).minY - BAND_LABEL_HEIGHT
         return GRect(MARGIN, y, BAND_LABEL_WIDTH, BAND_LABEL_HEIGHT - 1)
@@ -251,18 +269,29 @@ data class TaskGraphGeometry(
     fun groupLabelRect(grp: GraphGroup): GRect {
         val a = cardRect(0, grp.first_lane)
         val b = cardRect(0, grp.last_lane)
-        return if (vertical) GRect(a.minX, MARGIN, b.maxX - a.minX, groupGutter - SLOT_GAP / 2)
-        else GRect(MARGIN, a.minY, groupGutter - SLOT_GAP / 2, b.maxY - a.minY)
+        return if (vertical) GRect(a.minX, MARGIN + bandGutter, b.maxX - a.minX, groupGutter - SLOT_GAP / 2)
+        else GRect(MARGIN + bandGutter, a.minY, groupGutter - SLOT_GAP / 2, b.maxY - a.minY)
     }
 
     /** The rule above (or, vertical, left of) a board group, drawn for every group but the first. */
-    fun groupRule(grp: GraphGroup): GRect = ruleBeforeLane(grp.first_lane)
+    fun groupRule(grp: GraphGroup): GRect {
+        val full = ruleBeforeLane(grp.first_lane)
+        // It starts at the group label column, after the band labels'.
+        return if (vertical) full.copy(y = full.y + bandGutter, height = full.height - bandGutter)
+        else full.copy(x = full.x + bandGutter, width = full.width - bandGutter)
+    }
 
     /** The y of the separator above a band (drawn for every band but the first); horizontal only. */
     fun bandSeparatorY(b: GraphBand): Double = cardRect(0, b.first_lane).minY - LANE_GAP + 2
 
     /** The one-pixel rule above (or, vertical, left of) a band, drawn for every band but the first. */
-    fun bandRule(b: GraphBand): GRect = ruleBeforeLane(b.first_lane)
+    fun bandRule(b: GraphBand): GRect {
+        val full = ruleBeforeLane(b.first_lane)
+        if (bandGutter <= 0) return full
+        // On a board: thicker, in the middle of the gap, and across both label columns.
+        return if (vertical) full.copy(x = full.x - BAND_RULE_THICKNESS / 2 + 0.5, width = BAND_RULE_THICKNESS)
+        else full.copy(y = full.y - BAND_RULE_THICKNESS / 2 + 0.5, height = BAND_RULE_THICKNESS)
+    }
 
     private fun ruleBeforeLane(first: Int): GRect =
         if (vertical) GRect(cardRect(0, first).minX - LANE_GAP + 2, MARGIN, 1.0, canvasHeight - 2 * MARGIN)
@@ -279,7 +308,7 @@ data class TaskGraphGeometry(
     private val laneExtent get() = if (laneCount == 0) 0.0 else laneCount * lanePitch - LANE_GAP
 
     val canvasWidth: Double
-        get() = if (vertical) laneOrigin + laneExtent + MARGIN else MARGIN * 2 + groupGutter + slotExtent
+        get() = if (vertical) laneOrigin + laneExtent + MARGIN else MARGIN * 2 + bandGutter + groupGutter + slotExtent
     val canvasHeight: Double
         get() = if (vertical) slotOrigin + slotExtent + MARGIN else laneOrigin + laneExtent + MARGIN
 
@@ -291,7 +320,7 @@ data class TaskGraphGeometry(
      * margin. Zero in the horizontal layout, whose labels sit in the gap above each band's first lane
      * and are pinned one by one, each with its own background.
      */
-    val bandStripExtent: Double get() = if (vertical) MARGIN + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else 0.0
+    val bandStripExtent: Double get() = if (vertical) MARGIN + bandGutter + (if (groupGutter > 0) groupGutter else BAND_LABEL_HEIGHT) else 0.0
 
     /**
      * Where the pinned state labels' first cell sits in canvas coordinates when the graph is scrolled by

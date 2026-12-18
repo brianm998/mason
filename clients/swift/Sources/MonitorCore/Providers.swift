@@ -138,6 +138,15 @@ public struct ProviderWaitRow: Equatable, Sendable, Identifiable {
     public var account: String
     /// The daemon's own sentence: "waiting for claude limit, expected about ... (in 2 h)".
     public var text: String
+    /// The account the daemon would start the task on now (`TaskRow.move_offered`); "" when it offers no move.
+    public var offered = ""
+    /// Why the daemon offers none (`TaskRow.move_refusal`).
+    public var refusal = ""
+
+    /// The Move button is enabled only when the daemon names an account.
+    public var canMove: Bool { !offered.isEmpty }
+    /// The button's label: "Move to codex", else the plain words (the button is then disabled).
+    public var moveLabel: String { canMove ? "Move to \(offered)" : "Move to another provider" }
 }
 
 public enum ProviderCards {
@@ -175,7 +184,8 @@ public enum ProviderCards {
             let w = r.whyWaiting
             guard w.hasPrefix("waiting for "), let end = w.range(of: " limit") else { return nil }
             let account = String(w[w.index(w.startIndex, offsetBy: "waiting for ".count)..<end.lowerBound])
-            return ProviderWaitRow(task: r.id, title: r.title, account: account, text: w)
+            return ProviderWaitRow(task: r.id, title: r.title, account: account, text: w,
+                                   offered: r.moveOffered, refusal: r.moveRefusal)
         }
     }
 

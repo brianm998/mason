@@ -1488,7 +1488,7 @@ pub(crate) fn execute_on_node(
     let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
     let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
     let split = match (split, holds_node) {
-        (Some((jobs, width)), true) => {
+        (Some((jobs, width, sc)), true) => {
             let owner = spec
                 .place
                 .as_ref()
@@ -1507,18 +1507,30 @@ pub(crate) fn execute_on_node(
             Some((
                 jobs,
                 crate::node_split::units_width(width, 1 + extra_held(&extra, &res)),
+                sc,
             ))
         }
         (split, _) => split,
     };
-    let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
-    // One limit for the whole split check (#2031), counted from here.
-    let budget = crate::node_split::Budget::new(spec.limit);
+    let ways = split.as_ref().map_or(1, |(jobs, _, _)| jobs.len() as u32);
+    // One limit for the whole split check (#2031), counted from here. A suite that builds once
+    // has the build's own allowance beside it (decision 2925).
+    let builds_once = split
+        .as_ref()
+        .is_some_and(|(_, _, sc)| crate::node_split::builds_once(sc));
+    let budget = if builds_once {
+        crate::node_split::Budget::with_build(
+            spec.limit,
+            crate::node_split::build_allowance(recorded_build(d, project, &rs.suite, nid)),
+        )
+    } else {
+        crate::node_split::Budget::new(spec.limit)
+    };
     let github = split
         .as_ref()
         .and_then(|_| github_for_split(d, spec, project));
     let outcome = match (&split, github) {
-        (Some((jobs, width)), Some(runs_on)) => {
+        (Some((jobs, width, sc)), Some(runs_on)) => {
             // Only as many shards go to GitHub as it has runner units free now (#2596): a shard
             // sent there to wait would sit behind other work while the node has room.
             let plan =
@@ -1571,20 +1583,30 @@ pub(crate) fn execute_on_node(
                         .iter()
                         .map(|n| jobs[*n as usize - 1].clone())
                         .collect();
-                    crate::node_split::execute_split(
-                        d,
-                        nid,
+                    crate::node_split::run_node_share(
                         &mine,
                         *width,
-                        &spec.cwd,
-                        base_ref,
-                        &spec.log_dir,
+                        jobs.len() as u32,
+                        sc,
                         &budget,
-                        true,
-                        stop,
-                        &mut |n, b| {
-                            let mut f = feed.borrow_mut();
-                            f(n, b)
+                        &|js: &[rm::RunSpec], w: usize| {
+                            crate::node_split::execute_split(
+                                d,
+                                nid,
+                                js,
+                                w,
+                                &spec.cwd,
+                                base_ref,
+                                &spec.log_dir,
+                                &budget,
+                                true,
+                                stop,
+                                &mut |n, b| {
+                                    budget.note_output(b);
+                                    let mut f = feed.borrow_mut();
+                                    f(n, b)
+                                },
+                            )
                         },
                     )
                 },
@@ -1595,20 +1617,36 @@ pub(crate) fn execute_on_node(
                 Some(&seat),
             )
         }
-        (Some((jobs, width)), None) => crate::node_split::execute_split(
-            d,
-            nid,
-            jobs,
-            *width,
-            &spec.cwd,
-            base_ref,
-            &spec.log_dir,
-            &budget,
-            false,
-            stop,
-            live,
-        )
-        .map(|r| r.outcome),
+        (Some((jobs, width, sc)), None) => {
+            let feed = std::cell::RefCell::new(live);
+            crate::node_split::run_node_share(
+                jobs,
+                *width,
+                jobs.len() as u32,
+                sc,
+                &budget,
+                &|js: &[rm::RunSpec], w: usize| {
+                    crate::node_split::execute_split(
+                        d,
+                        nid,
+                        js,
+                        w,
+                        &spec.cwd,
+                        base_ref,
+                        &spec.log_dir,
+                        &budget,
+                        false,
+                        stop,
+                        &mut |n, b| {
+                            budget.note_output(b);
+                            let mut f = feed.borrow_mut();
+                            f(n, b)
+                        },
+                    )
+                },
+            )
+            .map(|r| r.outcome)
+        }
         (None, _) => crate::node_exec::execute(
             d,
             Some(nid),
@@ -1620,6 +1658,10 @@ pub(crate) fn execute_on_node(
             live,
         ),
     };
+    // How long the build took here, for the allowance of the next run.
+    if let Some(took) = budget.build_elapsed().filter(|_| builds_once) {
+        record_build(d, project, &rs.suite, nid, took);
+    }
     (outcome, ways)
 }
 
@@ -1826,6 +1868,27 @@ fn gha_free(d: &Arc<Daemon>, runs_on: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
+/// Where the last build time of a node's share of a suite is kept (decision 2925).
+fn build_time_file(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str) -> std::path::PathBuf {
+    d.cfg
+        .data_dir
+        .join("node-build-s")
+        .join(format!("{project}-{suite}-{nid}.txt"))
+}
+
+fn recorded_build(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str) -> Option<Duration> {
+    let t = std::fs::read_to_string(build_time_file(d, project, suite, nid)).ok()?;
+    Some(Duration::from_secs(t.trim().parse().ok()?))
+}
+
+fn record_build(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str, took: Duration) {
+    let f = build_time_file(d, project, suite, nid);
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(f, format!("{}\n", took.as_secs()));
+}
+
 /// The jobs a suite with shards is split into on node `nid`, and how many run at once: `None`
 /// when the check is not the suite's own sharded command.
 fn node_split_plan(
@@ -1834,7 +1897,7 @@ fn node_split_plan(
     project: &str,
     rs: &crate::remote::RunSpec,
     nid: &str,
-) -> Option<(Vec<crate::remote::RunSpec>, usize)> {
+) -> Option<(Vec<crate::remote::RunSpec>, usize, String)> {
     let (_, ps) = spec.place.as_ref()?;
     if ps.shards <= 1 || spec.cmd != ps.command {
         return None;
@@ -1852,7 +1915,11 @@ fn node_split_plan(
         crate::suites::shard_lists(d, project, ps, ps.shards),
         crate::suites::lists_partial(ps),
     );
-    Some((jobs, crate::node_split::width(ps.shards, max, running)))
+    Some((
+        jobs,
+        crate::node_split::width(ps.shards, max, running),
+        sc.to_string(),
+    ))
 }
 
 /// What an error from [`run`] starts with when GitHub, not the code, kept the check from running.

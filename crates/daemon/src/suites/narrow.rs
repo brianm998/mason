@@ -704,6 +704,28 @@ pub(super) fn narrow_step(
     if let Some(own) = exit_own_step(c, suite, reds) {
         return own;
     }
+    // A base-fix task that changes only docs has nothing for a cargo suite to prove (task 3117):
+    // the red check runs (lint), the cargo tests do not, and the landing batch runs them whole.
+    if suite.narrow_packages {
+        let title = c
+            .d
+            .world()
+            .ok()
+            .and_then(|w| w.tasks.get(&c.task).map(|t| t.title.clone()));
+        if let Some(title) = title.filter(|t| crate::base_fix_once::is_fix_title(t)) {
+            let all = match (paths, since) {
+                (Some(p), _) => Some(p.to_vec()),
+                (None, Some(s)) => Some(s.paths.clone()),
+                _ => worktree_paths(&c.wt, &c.project.base_ref()),
+            };
+            if all.is_some_and(|a| crate::base_fix_once::docs_only_fix(&title, &a)) {
+                return StepNarrow::NotRun(format!(
+                    "{}: not run, this base-fix change touches only docs; the red check ran and the landing batch runs the tests whole",
+                    suite.name
+                ));
+            }
+        }
+    }
     // A landing split blamed this task for the suite alone: it runs whole once (decision 2502).
     if crate::blamed_whole::batch_of(&c.task_dir(), &suite.name).is_some() {
         return StepNarrow::Whole;
