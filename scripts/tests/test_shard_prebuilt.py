@@ -4,6 +4,7 @@ built executables without calling cargo."""
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -48,7 +49,7 @@ class Fixture:
     def env(self):
         e = dict(os.environ)
         e.update(PATH=self.bindir + os.pathsep + e["PATH"], FAKE_CARGO_LOG=self.log,
-                 FAKE_TARGET=self.target, FAKE_PKG=self.pkg)
+                 FAKE_TARGET=self.target, FAKE_PKG=self.pkg, CARGO_TARGET_DIR=self.target)
         e.pop("MASON_PREBUILT", None)
         e.pop("MASON_EMIT_MANIFEST", None)
         return e
@@ -100,6 +101,47 @@ class PrebuiltTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn(gone, r.stderr)
         self.assertEqual(fx.cargo_calls(), [])
+
+    def _load(self):
+        spec = importlib.util.spec_from_file_location("test_shard", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_emit_records_the_target_root(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        man = json.load(open(os.path.join(fx.out, "manifest.json")))
+        self.assertEqual(man["root"], fx.target)
+
+    def test_load_places_files_at_their_original_absolute_paths(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        # The shard runner: the build job's target directory is empty, the artifact is elsewhere.
+        shutil.rmtree(fx.target)
+        mod = self._load()
+        items, _ = mod.load_prebuilt(fx.out, own=fx.target)
+        helper = os.path.join(fx.target, "debug", "helper")
+        self.assertTrue(os.access(helper, os.X_OK))
+        for i in items:
+            orig = os.path.join(fx.target, os.path.relpath(i["exe"], fx.out))
+            self.assertTrue(os.access(orig, os.X_OK), orig)
+        # A test executable that names a helper by absolute path (as env!("CARGO_BIN_EXE_x") does).
+        probe = os.path.join(fx.target, "debug", "deps", "probe-1")
+        with open(probe, "w") as f:
+            f.write("#!/bin/sh\nexec %s\n" % helper)
+        os.chmod(probe, 0o755)
+        self.assertEqual(subprocess.run([probe]).returncode, 0)
+
+    def test_load_refuses_a_target_root_that_is_not_its_own(self):
+        fx = Fixture()
+        self.assertEqual(fx.sh("--emit-manifest", fx.out).returncode, 0)
+        other = os.path.join(fx.tmp.name, "elsewhere")
+        mod = self._load()
+        with self.assertRaises(SystemExit) as cm:
+            mod.load_prebuilt(fx.out, own=other)
+        self.assertIn("refusing to place files outside", str(cm.exception))
+        self.assertFalse(os.path.exists(other))
 
 
 if __name__ == "__main__":
