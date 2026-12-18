@@ -70,13 +70,19 @@ pub struct Pick {
 /// ([`wanted`], a bare name on the project's `agent_env` PATH). Projects of the account's
 /// adapter are tried pinned to it (`account`), then listing it (`accounts`), then the rest, each
 /// group by project name; one whose binary cannot be found is skipped.
-pub fn for_account<P: std::borrow::Borrow<ProjectCfg>>(
-    projects: &[P],
+pub fn for_account(projects: &[ProjectCfg], acct: &crate::providers::Account) -> Option<Pick> {
+    let refs: Vec<&ProjectCfg> = projects.iter().collect();
+    for_account_refs(&refs, acct)
+}
+
+/// [`for_account`] over projects held by reference.
+pub fn for_account_refs(
+    projects: &[&ProjectCfg],
     acct: &crate::providers::Account,
 ) -> Option<Pick> {
     let mut found: Vec<(u8, &ProjectCfg, Wanted, PathBuf)> = vec![];
     for p in projects {
-        let p: &ProjectCfg = p.borrow();
+        let p: &ProjectCfg = p;
         let a = p.agent();
         if !a.adapters().contains(&acct.adapter) {
             continue;
@@ -216,7 +222,7 @@ pub(crate) fn resolve_adapter(
                     adapter,
                     crate::providers::Billing::Subscription,
                 );
-                if let Some(pick) = for_account(&others, &acct) {
+                if let Some(pick) = for_account_refs(&others, &acct) {
                     return Ok((pick.program.clone(), Some(pick.program)));
                 }
             }
