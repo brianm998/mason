@@ -38,6 +38,8 @@ HAND = {
     PREFIX + "LAUNCH_FROZEN_MS": ("gate", "shortens the launching time before `launch-frozen` is raised; checked by hand", "make test-only"),
     PREFIX + "ADHOC_EXIT_START": ("gate", "starts an ad-hoc exit run earlier; checked by hand", "make test-only"),
     PREFIX + "TEST_MIN_WAIT_S": ("test hook", "minimum wait of a test step; checked by hand", "make test-only"),
+    PREFIX + "GRANT_WAIT_TOKEN": ("test hook", "names a token variable that grant_wait.rs hands to a GitHub client whose HTTP is stubbed, so no request is ever sent; checked by hand", "keep"),
+    PREFIX + "TEST_GHA_RECONCILE_TOKEN": ("test hook", "names the token variable gha_reconcile.rs gives its fake GitHub API, so the reconcile test needs no real token; checked by hand", "keep"),
     PREFIX + "TESTING_PAUSE_REMIND_S": ("test hook", "seconds between the spoken reminders of a testing pause, so an exit test need not wait 3 h (testing_pause.rs doc comment); checked by hand", "make test-only"),
     PREFIX + "WORLD_PHASES": ("test hook", "turns on the per-phase timing lines of the test world, for diagnosing a slow test (tests/support doc comment); checked by hand", "make test-only"),
     PREFIX + "COVMAP_TEST_LIMIT_SECS": ("test hook", "lowers the per-test limit of a coverage-map run so an exit test can hit it quickly (covmap.rs doc comment); checked by hand", "make test-only"),

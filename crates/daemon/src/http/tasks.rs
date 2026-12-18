@@ -2440,14 +2440,6 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
             );
         }
     }
-    if let Some(b) = open.iter().find(|b| mine(b)) {
-        if in_batch && b.tasks.split(',').count() > 1 {
-            return format!(
-                "marked; it leaves the running batch #{} and lands alone (lint and the build floor still run; its stopped suites are its own debts), while the other members go on verifying as a smaller batch; to land the whole batch without testing, use `--batch`; {tail}",
-                b.id
-            );
-        }
-    }
     if in_batch {
         // Land now is per task: with other members in the batch, this one leaves it and lands
         // alone while the rest go on verifying.
@@ -2465,7 +2457,7 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
                 .collect();
             if !others.is_empty() {
                 return format!(
-                    "marked; taken out of batch #{} and landed alone; {} go on verifying; {tail}",
+                    "marked; taken out of batch #{} and landed alone (it lands alone: lint and the build floor still run, its stopped suites are its own debts); {} go on verifying as a smaller batch; to land the whole batch without testing, use `--batch`; {tail}",
                     b.id,
                     others.join(", ")
                 );
