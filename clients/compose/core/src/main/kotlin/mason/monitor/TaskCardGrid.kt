@@ -29,30 +29,30 @@ object TaskCardGrid {
     const val HOME_FIXED_RESERVE = 320.0
 
     /** How many rows of [size] fit [height] dp with the gap between them (at least 1). */
-    fun rows(height: Double, size: TaskCardSize): Int {
+    fun rows(height: Double, size: TaskCardSize, zoom: Double = 1.0): Int {
         if (!height.isFinite() || height <= 0) return 1
-        return max(1, ((height + GAP) / (size.height + GAP)).toInt())
+        return max(1, ((height + GAP) / (size.height(zoom) + GAP)).toInt())
     }
 
     /**
      * Task #2990: the largest size whose columns (for [width]) times rows (for [height]) hold [count] cards; XS
      * when even that does not fit (the list then scrolls). [minRows] is the least rows the list is given.
      */
-    fun autoSize(count: Int, width: Double, height: Double, minRows: Int = 1): TaskCardSize {
+    fun autoSize(count: Int, width: Double, height: Double, minRows: Int = 1, zoom: Double = 1.0): TaskCardSize {
         for (size in TaskCardSize.entries.reversed()) {
-            if (columns(width, size) * max(minRows, rows(height, size)) >= count) return size
+            if (columns(width, size, zoom) * max(minRows, rows(height, size, zoom)) >= count) return size
         }
         return TaskCardSize.XS
     }
 
     /** How many cards of [size] fit a row of [width] dp with the gap between them (at least 1). */
-    fun columns(width: Double, size: TaskCardSize): Int {
+    fun columns(width: Double, size: TaskCardSize, zoom: Double = 1.0): Int {
         if (!width.isFinite() || width <= 0) return 1
-        return max(1, ((width + GAP) / (size.width + GAP)).toInt())
+        return max(1, ((width + GAP) / (size.width(zoom) + GAP)).toInt())
     }
 
     /** A Landed column's card width: the size's width, at least 160 dp. */
-    fun landedCardWidth(size: TaskCardSize): Double = max(160.0, size.width)
+    fun landedCardWidth(size: TaskCardSize, zoom: Double = 1.0): Double = max(160.0 * TaskCardLayout.clampZoom(zoom), size.width(zoom))
 
     /** The card of a landed task: the shared card's content, `done` tone, "landed 5 min ago" as its activity line. */
     fun landedContent(c: LandedCard, nowMs: Long): TaskCardContent {

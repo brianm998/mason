@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Foundation
+import MasonProtocol
+
+/// How a project card is coloured (decision 2889). Not active (paused or idle): the plain surface
+/// with a grey bottom band. Active: the whole card takes the colour of its health.
+public enum ProjectCardTone: Equatable, Sendable {
+    case inactive, ok, warn, error
+
+    public static func of(_ c: Mason_V1_ProjectCard) -> ProjectCardTone {
+        of(active: c.active, level: c.hasHealth ? c.health.level : "ok")
+    }
+
+    public static func of(active: Bool, level: String) -> ProjectCardTone {
+        guard active else { return .inactive }
+        switch level {
+        case "error": return .error
+        case "warn": return .warn
+        default: return .ok
+        }
+    }
+}
+
+/// One state tile of a project card.
+public struct ProjectTile: Equatable, Sendable {
+    public var state: String
+    public var count: UInt32
+    public var label: String
+    public var wantsYou: Bool
+}
+
+/// What a project card shows, worked out from the daemon's card and the device. A view only draws it.
+public struct ProjectCardContent: Equatable, Sendable {
+    public var project: String
+    public var isSelf: Bool
+    public var tone: ProjectCardTone
+    /// Only for `warn` and `error`; empty otherwise.
+    public var healthLine: String
+    public var healthLevel: String
+    public var healthOpen: String
+    /// Only states with a count above zero.
+    public var tiles: [ProjectTile]
+    public var releasesConfigured: Bool
+    /// "train version, step" while a release build runs; empty otherwise.
+    public var releaseProgress: String
+    public var releaseLatest: String
+    /// "Set up releases" when releases are not configured.
+    public var setUpReleases: Bool
+    public var showExpress: Bool
+    public var expressLabel: String
+    public var showPause: Bool
+    public var pauseLabel: String
+    public var paused: Bool
+
+    public init(_ c: Mason_V1_ProjectCard, canAct: Bool) {
+        project = c.project
+        isSelf = c.isSelf
+        tone = ProjectCardTone.of(c)
+        let level = c.hasHealth ? c.health.level : "ok"
+        healthLevel = level
+        let shows = level == "warn" || level == "error"
+        healthLine = shows && c.hasHealth ? c.health.line : ""
+        healthOpen = shows && c.hasHealth ? c.health.open : ""
+        tiles = c.counts.filter { $0.count > 0 }.map {
+            ProjectTile(state: $0.state, count: $0.count, label: $0.label.isEmpty ? $0.state : $0.label, wantsYou: $0.wantsYou)
+        }
+        let r = c.hasRelease ? c.release : Mason_V1_ProjectReleaseCard()
+        releasesConfigured = r.configured
+        releaseProgress = r.inProgress
+            ? [r.train, r.version, r.step].filter { !$0.isEmpty }.joined(separator: " · ") : ""
+        releaseLatest = r.latest
+        setUpReleases = !r.configured
+        showExpress = canAct
+        if c.hasTestingPause && c.testingPause.active {
+            expressLabel = "Testing paused: \(c.testingPause.landed) of \(c.testingPause.setSize) landed"
+        } else {
+            expressLabel = "Express"
+        }
+        showPause = canAct
+        paused = c.paused
+        pauseLabel = c.paused ? "Resume" : "Pause"
+    }
+
+    /// The one-line confirm before Pause / Resume.
+    public var pauseConfirm: String {
+        paused ? "Resume work on \(project)?" : "Pause all work on \(project) for 8 hours? Running steps stop at their next boundary."
+    }
+
+    public static let buttonHint = "Project view: every project as a card, with its task counts, releases, health and controls"
+    public static let buttonIdentifier = "nav:projects"
+}
+
+extension MonitorModel {
+    /// The cards, self project first, each worked out for this device.
+    public var projectCardContents: [ProjectCardContent] {
+        (projectCards?.cards ?? []).map { ProjectCardContent($0, canAct: canAct) }
+    }
+
+    /// A card's title: filter to the project and go Home.
+    public func showProject(_ p: String) {
+        project = p
+        subscribe?()
+        go(.home)
+    }
+
+    /// A state tile: that state's page, filtered to the project.
+    public func openProjectState(_ p: String, state: String) {
+        project = p
+        subscribe?()
+        go(Page.sectionPage(state) ?? .home)
+    }
+
+    /// "Releases": the Releases page for the project.
+    public func openProjectReleases(_ p: String) {
+        project = p
+        subscribe?()
+        go(.releases)
+    }
+
+    /// The health line's link, when it is a `mason://` address.
+    public func openHealth(_ address: String) {
+        guard let u = URL(string: address), let page = Page.from(url: u) else { return }
+        go(page)
+    }
+
+    /// Pause or resume one project. `PauseWork` for all work, `ResumeWork` for every mode.
+    static let pauseSeconds: UInt64 = 8 * 3600
+
+    public func togglePause(project p: String, paused: Bool) {
+        var c = Mason_V1_Command()
+        if paused {
+            c.resume = .with { $0.project = p }
+        } else {
+            c.pause = .with { $0.project = p; $0.mode = "all"; $0.forSeconds = MonitorModel.pauseSeconds }
+        }
+        send(c)
+    }
+}
+
+extension MonitorModel {
+    /// The Express dialog for a project card. The landing view may not hold this project's card
+    /// (the project filter is on another project), so the dialog then opens with no Land now rows:
+    /// the Testing pause choice still works.
+    public func askExpress(card c: Mason_V1_ProjectCard) {
+        expressAsk = expressDialog(project: c.project)
+            ?? ExpressDialog(project: c.project, rows: [], runningBatch: 0, batchTasks: [],
+                             pauseActive: c.hasTestingPause && c.testingPause.active)
+    }
+}

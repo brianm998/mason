@@ -24,6 +24,14 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the pipeline definition and landing rules",
     ),
     ("scripts/exit/**", "gates: the exit tests"),
+    (
+        "docs/exit-scripts/lint.toml",
+        "gates: exit-test lint table",
+    ),
+    (
+        "crates/daemon/tests/it/exit_lint.rs",
+        "gates: exit-test lint table",
+    ),
     ("scripts/check-*.sh", "gates: the repository checks"),
     (
         "scripts/gen-*.sh",

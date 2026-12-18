@@ -141,7 +141,6 @@ s2948 mason-core - access::
 s2954 mason-daemon --test it fast_track_compile::
 s303 mason-daemon --lib a_name_glob_from_the_definition_never_leases_pipeline_slot_1
 s3068 mason-daemon --test it trust_review_paths
-s3128 mason-daemon --test it trust_review_view
 s325 mason-engine --test behaviour deferred_is_not_admitted a_priority_chosen_at_approval
 s325 mason-daemon --test it a_deferred_task_raises_no_alert
 s337 mason-engine --test behaviour a_failed_task_made_obsolete_is_canceled_and_can_still_be_revived cancel_from_every_non_terminal_state_stops_and_releases
@@ -166,3 +165,4 @@ s527 mason-daemon --lib waitview
 s527 mason-pipeline - the_hook_wraps_builds_and_leaves_everything_else
 s552 mason-scheduler --test properties the_0922 holders_that_overran an_exclusive_request_gives_up
 s681 mason-scheduler --test properties converted_request a_person_s_exclusive an_exclusive_request_gives_up
+s3128 mason-daemon --test it trust_review_view
