@@ -4458,6 +4458,7 @@ fn describe_batch(
 /// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
 /// last merged or resolved something. A forming batch is stuck when nothing has happened for
 /// the limit, not when the phase as a whole is long (task 2818).
+#[allow(clippy::too_many_arguments)]
 fn describe_batch_with(
     b: &mason_store::BatchRow,
     h: &PhaseHistory,
