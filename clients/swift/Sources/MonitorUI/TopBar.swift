@@ -24,9 +24,11 @@ struct TopBar: View {
     #endif
 
     /// The icon buttons after Home: needs you (red with a badge while anything does), graph, timeline, projects, hosts.
-    var pageShortcuts: some View {
-        HStack(spacing: theme.spacingSmall) {
-            ForEach(TopBarShortcut.all, id: \.identifier) { sc in
+    func pageShortcuts(columns: Int) -> some View {
+        let rows = stride(from: 0, to: TopBarShortcut.all.count, by: columns).map { Array(TopBarShortcut.all[$0..<min($0 + columns, TopBarShortcut.all.count)]) }
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) { ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+          HStack(spacing: theme.spacingSmall) {
+            ForEach(row, id: \.identifier) { sc in
                 let look = sc.identifier == "nav:needs-you" ? TopBarShortcut.needsYouLook(attention: model.attention) : nil
                 Button { model.go(sc.page) } label: {
                     Image(systemName: sc.symbol)
@@ -45,7 +47,8 @@ struct TopBar: View {
                 .accessibilityIdentifier(sc.identifier)
                 .accessibilityAddTraits(sc.isSelected(current: model.page) ? .isSelected : [])
             }
-        }
+          }
+        } }
         .fixedSize()
     }
 
@@ -81,12 +84,19 @@ struct TopBar: View {
             topBarMascot
             // Home on top; back and forward in a row under it; the page shortcuts after Home.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                HStack(spacing: theme.spacingSmall) {
+                // One row after Home while there is room; two columns under Back and Forward in the
+                // narrowest form, so the bar still fits the window's minimum width.
+                if squeeze {
                     Button { model.goHome() } label: { Label("Home", systemImage: "house") }
                         .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
-                    #if os(macOS)
-                    pageShortcuts
-                    #endif
+                } else {
+                    HStack(spacing: theme.spacingSmall) {
+                        Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                            .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                        #if os(macOS)
+                        pageShortcuts(columns: 5)
+                        #endif
+                    }
                 }
                 HStack(spacing: theme.spacingSmall) {
                     Button { model.goBack() } label: { Image(systemName: "chevron.left") }
@@ -96,6 +106,9 @@ struct TopBar: View {
                         .keyboardShortcut("]", modifiers: .command).disabled(!model.canGoForward).touchTarget().hint("Forward (⌘])")
                         .accessibilityIdentifier("nav:forward")
                 }
+                #if os(macOS)
+                if squeeze { pageShortcuts(columns: 2) }
+                #endif
             }
             .buttonStyle(.bordered)
 
