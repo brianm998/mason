@@ -180,3 +180,14 @@ says members of a forming or running batch are left to it, and an offered batch 
 Fix: `mark_queued_in_base` skips tasks that are members of an offer of the project. Before it the
 test failed in 2 runs of 2; after it, it passes in 3 runs together with red 6 and 2 alone. No
 assertion changed.
+
+### Red 5b: `landing_crash::ci_at::{pr_batch,host_queue}_batch_after_promote`
+
+Merge: #3176 again. Not on the brief's list; found by running `landing_crash::` whole. A batch
+that was promoting when the daemon died is not reopened (it may already be on the base), so its
+tasks are queued again; the clean one is on the base, and #3176 marks it landed from the queue
+with no batch. The test waited for the batch to show `landed [0]`, which the new path never
+writes: the status says `1 marked landed: already on the base`. That is the merge's stated
+purpose, so the check now accepts either line. Everything else the test asserts is unchanged
+(the clean commit once on the remote, the culprit never landed and parked, nothing left on the
+host, the clean task recorded as merged). The module passes whole, twice.
