@@ -27,9 +27,7 @@ fn fast_track(w: &W, t: TaskId) {
 
 #[test]
 fn a_skipped_task_whose_new_test_fails_is_parked_and_the_others_land() {
-    // A task whose testing was skipped lands in a batch of its own (#3011): max_size 1 forms each
-    // batch when its task is admitted, so neither waits for the window.
-    let w = world_new_tests("window = \"20m\"\nmax_size = 1\n");
+    let w = world_new_tests("window = \"20m\"\nmax_size = 2\n");
     let good = w.task_with(
         "good",
         &[("x/good.rs", "#[test]\nfn adds_fine() {}\n")],

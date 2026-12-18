@@ -26,25 +26,29 @@ fn skip_testing(w: &W, t: TaskId) {
 
 #[test]
 fn a_skipped_batch_whose_merge_breaks_a_unit_test_is_parked_naming_that_test() {
-    // A task whose testing was skipped lands in a batch of its own (#3011), so two skipped tasks
-    // never merge together; the one task adds both `joint.a` and `joint.b`, which is what the
-    // fast tier is red on. The batch forms when the task is admitted (max_size), never on the timer.
-    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
-    let left = w.task_with(
-        "left and right",
-        &[("x/joint.a", "1"), ("x/joint.b", "1")],
-        skip_testing,
-    );
+    // Each change is fine alone; together (`joint.a` and `joint.b`) the fast tier is red.
+    // The batch forms when the second task is admitted (max_size), never on the timer.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
+    let left = w.task_with("left", &[("x/joint.a", "1")], skip_testing);
+    let right = w.task_with("right", &[("x/joint.b", "1")], skip_testing);
     wait_for_reporting(
-        "it to go back",
+        "both to go back",
         120,
-        || w.sent_back(left).is_some(),
-        || format!("{}\nfast tier output:\n{}", describe_task(&w.d, left), w.fast_tier_logs()),
+        || w.sent_back(left).is_some() && w.sent_back(right).is_some(),
+        || {
+            format!(
+                "{}\n{}\nfast tier output:\n{}",
+                describe_task(&w.d, left),
+                describe_task(&w.d, right),
+                w.fast_tier_logs()
+            )
+        },
     );
     let why = w.sent_back(left).unwrap();
     assert!(
         why.contains("matrix_events"),
-        "reason: {why}\nfast tier output:\n{}",
+        "reason: {why}\nright's reason: {:?}\nfast tier output:\n{}",
+        w.sent_back(right),
         w.fast_tier_logs()
     );
     assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
@@ -89,10 +93,9 @@ fn a_skipped_batch_whose_unit_tests_pass_lands_and_a_batch_with_testing_does_not
 
 #[test]
 fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_parked() {
-    // The same pair as above, red together in the fast tier; made immune to testing (a fast track
-    // whose testing happens later), so no tier runs and the floor's build lands it. An immune
-    // task lands in a batch of its own (#3011), so the pair is one task's change.
-    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
+    // The same pair as above, red together in the fast tier; both made immune to testing (a
+    // fast track whose testing happens later), so no tier runs and the floor's build lands them.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
     let immune = |w: &W, t: TaskId| {
         mason_daemon::suites::skip(
             &w.d,
@@ -104,20 +107,24 @@ fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_par
         )
         .unwrap();
     };
-    let left = w.task_with(
-        "left and right",
-        &[("x/joint.a", "1"), ("x/joint.b", "1")],
-        immune,
-    );
+    let left = w.task_with("left", &[("x/joint.a", "1")], immune);
+    let right = w.task_with("right", &[("x/joint.b", "1")], immune);
     wait_for_reporting(
-        "it to land",
+        "both to land",
         120,
-        || w.landed(left),
-        || format!("{}\nfast tier output:\n{}", describe_task(&w.d, left), w.fast_tier_logs()),
+        || w.landed(left) && w.landed(right),
+        || {
+            format!(
+                "{}\n{}\nfast tier output:\n{}",
+                describe_task(&w.d, left),
+                describe_task(&w.d, right),
+                w.fast_tier_logs()
+            )
+        },
     );
     assert!(w.on_main("x/joint.a") && w.on_main("x/joint.b"));
     // The full run is still owed.
-    for t in [left] {
+    for t in [left, right] {
         let debts = w.d.store.debts(Some(t.0), false).unwrap();
         assert!(debts.iter().any(|x| x.scope == "tests:all"), "{debts:?}");
     }
