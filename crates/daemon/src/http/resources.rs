@@ -142,6 +142,7 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 // Queued tasks waiting for a session: where the provider proxy would send each
                 // one, or the accounts it skipped and why (task 1641).
                 if let Ok(w) = d2.world() {
+                    o.insert("flow".into(), d2.flow_view(&w).into());
                     let rows: Vec<Value> = d2
                         .proxy_waits(&w)
                         .into_iter()
