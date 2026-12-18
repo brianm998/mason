@@ -85,3 +85,23 @@ private fun HostRunLine(model: MonitorModel, r: HostRun) {
         }
     }
 }
+
+/** What Home and the Hosts page both show: the machines, then the CPU and Disk row. One view, so the two never drift apart (#3056). */
+@Composable
+internal fun HostsContent(model: MonitorModel) {
+    val theme = LocalTheme.current
+    Column(verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+        HostsSection(model)
+        CpuDiskRow(model)
+    }
+}
+
+/** `mason://hosts`. */
+@Composable
+internal fun HostsPage(model: MonitorModel) {
+    val theme = LocalTheme.current
+    Scrolling(model, ready = true) {
+        Text("Hosts", style = theme.title(), modifier = Modifier.testTag("hosts-title"))
+        HostsContent(model)
+    }
+}

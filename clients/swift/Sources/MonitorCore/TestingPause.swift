@@ -128,7 +128,45 @@ public enum TestingPauseText {
         }
     }
 
+    /// The yellow label on a paused project's landing card.
+    public static let pausedLabel = "Testing paused"
+    /// The card's button while a pause is on.
+    public static let resumeButtonLabel = "Resume testing"
+
     public static let endConfirm = "End the testing pause? Tasks not yet landed are tested normally again, and the full test starts."
+}
+
+/// The confirmation dialog of Resume testing: what the pause did so far and what ending it does.
+public struct ResumeTestingDialog: Equatable, Sendable {
+    public var project: String
+    public var landed: UInt32
+    public var setSize: UInt32
+    public var scope: String
+
+    public init(project: String, landed: UInt32, setSize: UInt32, scope: String) {
+        self.project = project; self.landed = landed; self.setSize = setSize; self.scope = scope
+    }
+
+    public var title: String { "Resume testing: \(project)" }
+
+    /// "31 of 84 tasks landed without their tests" (lint and build ran when the scope is landing).
+    public var progress: String {
+        let what = scope == "all" ? "without their tests" : "with lint and build only"
+        return "\(landed) of \(setSize) tasks landed \(what)"
+    }
+
+    /// What resuming does, one sentence each.
+    public var consequences: [String] {
+        [
+            "Tasks that have not landed are tested normally again.",
+            "Tasks that already landed keep their owed test debts.",
+            "A full test of the project starts now; if it is red, the failures are filed as tickets.",
+            "Until that test is green, the landed tasks count as untested.",
+        ]
+    }
+
+    public static let confirmLabel = "Resume testing"
+    public static let cancelLabel = "Keep paused"
 }
 
 extension MonitorModel {
@@ -185,6 +223,22 @@ extension MonitorModel {
         cancelTestingPause()
         send(c)
         landNotice = "Testing pause requested for \(a.project)"
+    }
+
+    /// Resume testing: open its own confirmation dialog (not the Express one).
+    public func askResumeTesting(project: String) {
+        guard let c = landingCard(project), let s = activeTestingPause(c) else { return }
+        resumeTestingAsk = ResumeTestingDialog(project: project, landed: s.landed, setSize: s.setSize, scope: s.scope)
+    }
+
+    public func cancelResumeTesting() { resumeTestingAsk = nil }
+
+    /// Confirm: end the pause (one DELETE) and close the dialog.
+    public func confirmResumeTesting() {
+        guard let a = resumeTestingAsk else { return }
+        resumeTestingAsk = nil
+        askEndTestingPause(project: a.project)
+        confirmEndTestingPause()
     }
 
     public func askEndTestingPause(project: String) { endTestingPauseAsk = project }

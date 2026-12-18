@@ -2,6 +2,8 @@
 package mason.monitor.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
@@ -64,6 +66,7 @@ internal fun TestingPauseHost(model: MonitorModel) {
             },
         )
     }
+    ResumeTestingHost(model)
     val end = model.endTestingPauseAsk
     if (end != null) {
         AlertDialog(
@@ -82,11 +85,14 @@ private fun Choice(label: String, selected: Boolean, tag: String, onClick: () ->
     OutlinedButton(onClick = onClick, modifier = Modifier.testTag(tag)) { Text((if (selected) "● " else "○ ") + label) }
 }
 
+/** The body scrolls inside this height so the dialog's buttons stay in view. */
+internal val DIALOG_MAX_HEIGHT = 420.dp
+
 /** The dialog's body: the question, the cost, the options. A plain view over the dialog model so it can be drawn offscreen. */
 @Composable
 internal fun TestingPauseDialogView(d: TestingPauseDialog, change: (TestingPauseDialog) -> Unit) {
     val theme = LocalTheme.current
-    Column(Modifier.testTag("testing-pause:dialog"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+    Column(Modifier.heightIn(max = DIALOG_MAX_HEIGHT).verticalScroll(rememberScrollState()).testTag("testing-pause:dialog"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Text(d.title, style = theme.title(), modifier = Modifier.testTag("testing-pause:title"))
         Text(d.cost, style = theme.body(color = theme.attention))
         d.estimate?.let { Text(it, style = theme.small(color = theme.muted), modifier = Modifier.testTag("testing-pause:estimate")) }

@@ -287,6 +287,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             });
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
+        if let Some(p) = d.project(t.project) {
+            v["step_home"] = crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
+        }
         let now = crate::daemon::now_ms();
         // Every host is read once for both uses below.
         let runs = crate::running::runs(d, w);
@@ -2868,6 +2871,7 @@ fn progress_runs(d: &Daemon, id: TaskId) -> Vec<Value> {
                 "percent": p.percent(),
                 "stale_after_ms": p.shown_times().1,
                 "message": p.message,
+                "live": p.live_lines(crate::daemon::now_ms()),
                 "output": {"lines": p.output.lines, "bytes": p.output.bytes,
                            "last_output_ms": p.output.last_output_ms},
                 "started_ms": p.started_ms, "updated_at_ms": p.shown_times().0,

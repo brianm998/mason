@@ -61,4 +61,19 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertEqual(m.page, .projects)
         XCTAssertEqual(ProjectCardContent.buttonIdentifier, "nav:projects")
     }
+
+    /// Task 3061: a card with each CI state draws, and red draws differently from the others.
+    func testCiCardDrawsForEachState() {
+        var images: [String: [UInt8]] = [:]
+        for state in ["green", "running", "red", "rerunning", "unknown", "none"] {
+            var c = card("p", active: true, level: "ok")
+            c.ci = .with { $0.state = state; $0.sha = "0374173abcdef"; $0.url = state == "none" ? "" : "https://github.com/o/r/actions/runs/7" }
+            guard let img = render(dark: false, cards: [c]) else { return XCTFail("no image for \(state)") }
+            XCTAssertNotNil(render(dark: true, cards: [c]), state)
+            images[state] = img
+        }
+        XCTAssertNotEqual(images["red"], images["rerunning"])
+        XCTAssertNotEqual(images["red"], images["green"])
+        XCTAssertNotEqual(images["none"], images["unknown"])
+    }
 }

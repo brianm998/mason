@@ -111,12 +111,44 @@ final class ExpressTests: XCTestCase {
     func testPausedCardShowsBannerStateAndOffersEnd() {
         let (m, _) = model(paused: true)
         let c = m.landingCard("mason")!
-        XCTAssertEqual(m.expressLabel(c), "Testing paused: 31 of 84 landed")
+        XCTAssertEqual(m.expressLabel(c), "Resume testing")
         XCTAssertTrue(m.expressDialog(project: "mason")!.pauseActive)
         m.askExpress(project: "mason")
         m.expressChooseEndPause()
-        XCTAssertEqual(m.endTestingPauseAsk, "mason")
+        XCTAssertEqual(m.resumeTestingAsk?.project, "mason")
         XCTAssertNil(m.expressAsk)
+    }
+
+    func testUnpausedCardSaysExpress() {
+        let (m, _) = model()
+        XCTAssertEqual(m.expressLabel(m.landingCard("mason")!), "Express")
+    }
+
+    func testAskResumeTestingOpensItsOwnDialogAndConfirmSendsOneDelete() {
+        let (m, log) = model(paused: true)
+        m.askResumeTesting(project: "mason")
+        XCTAssertNil(m.expressAsk)
+        let d = m.resumeTestingAsk!
+        XCTAssertTrue(d.progress.contains("31 of 84 tasks landed"))
+        XCTAssertEqual(d.consequences.count, 4)
+        let all = d.consequences.joined(separator: " ")
+        XCTAssertTrue(all.contains("not landed are tested normally"))
+        XCTAssertTrue(all.contains("keep their owed test debts"))
+        XCTAssertTrue(all.contains("full test of the project starts"))
+        XCTAssertTrue(log.commands.isEmpty)
+        m.confirmResumeTesting()
+        XCTAssertNil(m.resumeTestingAsk)
+        XCTAssertEqual(log.commands.count, 1)
+        XCTAssertEqual(log.commands[0].raw.method, "DELETE")
+        XCTAssertEqual(log.commands[0].raw.path, "/projects/mason/testing-pause")
+    }
+
+    func testKeepPausedSendsNothing() {
+        let (m, log) = model(paused: true)
+        m.askResumeTesting(project: "mason")
+        m.cancelResumeTesting()
+        XCTAssertNil(m.resumeTestingAsk)
+        XCTAssertTrue(log.commands.isEmpty)
     }
 
     func testTestingPauseChoiceOpensThePauseDialog() {

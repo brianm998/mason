@@ -53,3 +53,31 @@ fn unresolvable_module_qualifier_is_not_reported() {
     let t = "fn f() {\n    other::Ran { res: 1 };\n}\n";
     assert!(against_sites(&sym(), &sites("crates/daemon/src/x.rs", t)).is_empty());
 }
+
+fn named_sites(text: &str) -> Vec<Site> {
+    let lines: Vec<(usize, bool, &str)> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| (i + 1, false, l))
+        .collect();
+    let only: BTreeSet<String> = ["ProjectCfg".to_string()].into();
+    scan_literals("crates/daemon/src/x.rs", &lines, Some(&only))
+}
+
+#[test]
+fn pathed_reference_return_types_are_not_literals() {
+    for ret in [
+        "&crate::config::ProjectCfg",
+        "&mut crate::config::ProjectCfg",
+        "&'a crate::config::ProjectCfg",
+    ] {
+        let t = format!("fn project(&self) -> {ret} {{\n    &self.x\n}}\n");
+        assert!(named_sites(&t).is_empty(), "{ret}");
+    }
+}
+
+#[test]
+fn pathed_struct_literal_is_still_a_site() {
+    let t = "fn f() {\n    crate::config::ProjectCfg { a: 1 };\n}\n";
+    assert_eq!(named_sites(t).len(), 1);
+}

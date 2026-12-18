@@ -22,6 +22,72 @@ public enum ProjectCardTone: Equatable, Sendable {
     }
 }
 
+/// How the CI card inside a project card is coloured (task 3061). Independent of the project card's
+/// tone: only `red` turns the card's background red, never `rerunning` or `unknown`.
+public enum CiCardTone: Equatable, Sendable {
+    case green, running, red, rerunning, unknown, none
+
+    public static func of(state: String) -> CiCardTone {
+        switch state {
+        case "green": return .green
+        case "running": return .running
+        case "red": return .red
+        case "rerunning": return .rerunning
+        case "none": return .none
+        default: return .unknown
+        }
+    }
+
+    /// The card's background is red.
+    public var redBackground: Bool { self == .red }
+
+    /// The word beside the status dot.
+    public var word: String {
+        switch self {
+        case .green: return "Green"
+        case .running: return "Running"
+        case .red: return "Red"
+        case .rerunning: return "Rerunning"
+        case .unknown: return "Unknown"
+        case .none: return "No CI configured"
+        }
+    }
+}
+
+/// What the CI card shows. `link` is the run's address, or nil when the daemon sent none (and for
+/// a project with no CI): no link is drawn then.
+public struct CiCardContent: Equatable, Sendable {
+    public var tone: CiCardTone
+    public var word: String
+    /// Seven characters of the commit; empty when not known.
+    public var sha: String
+    /// "5 min ago"; empty when not known.
+    public var age: String
+    public var line: String
+    public var link: URL?
+
+    public static let linkTitle = "Open on GitHub"
+
+    public init(_ c: Mason_V1_CiStatus, now: Date = Date()) {
+        tone = CiCardTone.of(state: c.state)
+        word = tone.word
+        sha = String(c.sha.prefix(7))
+        age = c.sinceMs == 0 ? "" : CiCardContent.ago(now.timeIntervalSince1970 - Double(c.sinceMs) / 1000)
+        line = c.line
+        link = tone == .none || c.url.isEmpty ? nil : URL(string: c.url)
+    }
+
+    static func ago(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds))
+        switch s {
+        case 0..<60: return "\(s) s ago"
+        case 60..<3600: return "\(s / 60) min ago"
+        case 3600..<86400: return "\(s / 3600) h ago"
+        default: return "\(s / 86400) d ago"
+        }
+    }
+}
+
 /// One state tile of a project card.
 public struct ProjectTile: Equatable, Sendable {
     public var state: String
@@ -52,8 +118,10 @@ public struct ProjectCardContent: Equatable, Sendable {
     public var showPause: Bool
     public var pauseLabel: String
     public var paused: Bool
+    public var ci: CiCardContent
 
-    public init(_ c: Mason_V1_ProjectCard, canAct: Bool) {
+    public init(_ c: Mason_V1_ProjectCard, canAct: Bool, now: Date = Date()) {
+        ci = CiCardContent(c.hasCi ? c.ci : Mason_V1_CiStatus.with { $0.state = "none" }, now: now)
         project = c.project
         isSelf = c.isSelf
         tone = ProjectCardTone.of(c)
@@ -73,7 +141,7 @@ public struct ProjectCardContent: Equatable, Sendable {
         setUpReleases = !r.configured
         showExpress = canAct
         if c.hasTestingPause && c.testingPause.active {
-            expressLabel = "Testing paused: \(c.testingPause.landed) of \(c.testingPause.setSize) landed"
+            expressLabel = TestingPauseText.resumeButtonLabel
         } else {
             expressLabel = "Express"
         }

@@ -314,7 +314,9 @@ impl Progress {
             };
         }
         if self.tool.is_empty() {
-            return String::new();
+            // A step out on GitHub (or rerunning its failed tests): its live lines, so every
+            // card that draws `doing` (both monitors) shows the jobs' state.
+            return self.live_lines(now).join("; ");
         }
         if now.saturating_sub(self.tool_ms) >= IDLE_AFTER_MS {
             format!("idle, no check running; last action {tool}")
@@ -450,6 +452,16 @@ mod tests {
         assert_eq!(p.phase_kind(late), PhaseKind::Idle);
         p.check_start("full", late);
         assert!(p.doing_text(late).starts_with("check: waiting"));
+    }
+
+    #[test]
+    fn a_step_on_github_reads_its_live_lines_as_doing() {
+        let mut p = p();
+        assert_eq!(p.doing_text(2000), "");
+        p.live = vec!["job 1/2 done".into(), "job 2/2 queued".into()];
+        assert_eq!(p.doing_text(2000), "job 1/2 done; job 2/2 queued");
+        p.rerun = Some((1, 1000));
+        assert_eq!(p.doing_text(61_000), "rerunning 1 failed test, 1 min");
     }
 
     #[test]
