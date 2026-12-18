@@ -65,6 +65,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Graph -> TaskGraphPage(model)
             Page.Timeline -> TimelinePage(model)
             Page.Projects -> ProjectsPage(model)
+            Page.Hosts -> HostsPage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
       }
@@ -274,8 +275,7 @@ fun HomePage(model: MonitorModel) {
         TestingPauseHost(model)
         PlacementControl(model, PlacementScope.Global)
         h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
-        CpuDiskRow(model)
-        HostsSection(model)
+        HostsContent(model)
         h?.compilation?.let { CompilationSection(model, it, open = { model.go(Page.Section("compilation")) }) }
     }
 }

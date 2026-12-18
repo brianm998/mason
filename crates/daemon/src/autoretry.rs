@@ -416,9 +416,14 @@ pub fn spawn(d: &Arc<Daemon>) {
             return false;
         };
         let tick = d.cfg.auto_retry_tick;
-        pass(&d);
         drop(d);
+        // Wait one tick before the first pass, so a freshly started daemon (or a test world)
+        // is not raced by an asynchronous pass.
         crate::bg::sleep(tick);
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        pass(&d);
         true
     });
 }

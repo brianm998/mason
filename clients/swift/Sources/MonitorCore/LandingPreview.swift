@@ -4,6 +4,14 @@ import MasonProtocol
 
 /// The bounded preview of the Landing page shown on Home.
 public struct LandingPreview {
+    /// A Home landing card is at least this many task cards (size S) wide (#3166).
+    public static let cardWidthInTaskCards: Double = 2
+
+    /// The Home grid's minimum column width: the task cards' width times the factor, plus the card's padding.
+    public static func cardMinimumWidth(zoom: Double, spacing: Double) -> Double {
+        cardWidthInTaskCards * TaskCardSize.s.box(zoom: zoom).width + 2 * spacing
+    }
+
     public struct Project {
         public let name: String
         public let batchSummaries: [String]

@@ -78,6 +78,16 @@ pub fn sweep(d: &Arc<Daemon>) -> usize {
             &room.name,
             waited,
         );
+        if let Some(task) = t.task {
+            crate::step_home::move_to_node(
+                &d.cfg.data_dir.to_string_lossy(),
+                &t.project,
+                task.0,
+                &room.nid,
+                &room.name,
+                &format!("a request waited {} s for GitHub units and the node had room", waited / 1000),
+            );
+        }
         tracing::info!(task = ?t.task, suite = %t.suite.name, node = %room.name, "{}", place.text());
         if let Some(task) = t.task {
             let _ = d.emit(mason_core::EventKind::WaitStarted {

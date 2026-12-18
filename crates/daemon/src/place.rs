@@ -172,10 +172,6 @@ pub struct Warm {
 /// `remote` (where the run goes off this machine), `local` (always here), a nodes-only project, or
 /// a suite that must stay here. Pure.
 pub fn warm_place(f: &Facts) -> Option<Place> {
-    // This Mac is never a target, and the decision for a coordinator is the one for `remote`.
-    if f.coordinator_only {
-        return None;
-    }
     let w = f.warm.as_ref()?;
     let (mode, from) = f.effective();
     if mode == Mode::Remote
@@ -206,6 +202,10 @@ pub fn warm_place(f: &Facts) -> Option<Place> {
             n,
             format!("build/unit check: node {} had room", n.name),
         ));
+    }
+    // This Mac is never a target when it only coordinates (#3155).
+    if f.coordinator_only {
+        return None;
     }
     w.local.no_room(false).is_none().then(|| Place::Local {
         why: "build/unit check: this machine had room".into(),
@@ -1151,7 +1151,7 @@ fn decide_here_or_off(f: &Facts) -> Place {
 }
 
 /// The rules a run answers to whatever off-machine target it would go to.
-fn shared_stay(f: &Facts) -> Option<String> {
+pub(crate) fn shared_stay(f: &Facts) -> Option<String> {
     if !f.suite_remote {
         Some("the suite says remote = false".into())
     } else if f.device {
@@ -1981,6 +1981,7 @@ pub fn last_warm_node(project: &str, task: u64) -> Option<String> {
 
 /// Drop what is remembered of `task`'s checks: its worktree, and so its warm build, is gone.
 pub fn forget_task(task: u64) {
+    crate::step_home::forget_task(task);
     LAST_WARM
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2080,7 +2081,44 @@ pub fn place_of(
     suite: &mason_testing::Suite,
     kind: &'static str,
 ) -> Place {
+    place_of_at(d, project, task, suite, kind, now_ms())
+}
+
+/// [`place_of`] at the given time: what the step home's waits are measured against, so a test
+/// fixes the clock.
+pub fn place_of_at(
+    d: &Daemon,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+    kind: &'static str,
+    now: u64,
+) -> Place {
     let f = facts_for(d, project, task, suite);
+    // A task's checks and suites share one home host (#3155).
+    if let Some(t) = task {
+        let data = d.cfg.data_dir.to_string_lossy().to_string();
+        let view = crate::step_home::View {
+            usable: crate::nodes::usable_nids(d),
+            full: crate::nodes::rooms_with_full(d, project, Some(suite)),
+            wait_ms: d.nodes.cfg(&d.cfg.config_dir).home_wait_s.saturating_mul(1000),
+        };
+        let home = crate::step_home::get(&data, project, t);
+        let (p, h) = crate::step_home::decide(&f, &view, home.as_ref(), now);
+        if let Some(h) = h {
+            crate::step_home::put(&data, project, t, h);
+        }
+        if let Some(p) = p {
+            if let Place::Node { nid, .. } = &p {
+                LAST_WARM
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((project.to_string(), t), nid.clone());
+            }
+            note(project, task, &suite.name, kind, &p);
+            return p;
+        }
+    }
     let key = (
         project.to_string(),
         task.unwrap_or(0),
@@ -2099,7 +2137,6 @@ pub fn place_of(
         return p;
     }
     let balanced = !f.coordinator_only && (f.spill.is_some() || f.remote_spill.is_some());
-    let now = now_ms();
     let moved = MOVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

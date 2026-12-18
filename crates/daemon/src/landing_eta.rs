@@ -225,22 +225,62 @@ pub fn batch_length(d: &Daemon, project: &str) -> Option<u64> {
     eta::batch_len_median(&lens)
 }
 
-/// When each planned group lands, as "lands ~HH:MM" (empty when the batch length is not
-/// known): after the live batches (the latest of their green finishes), each group takes the
-/// recent batch length. `running_ms` are the live batches' time left.
+/// The recent landed batches of the project as samples, newest first: kind, whole length
+/// (forming to landed, so re-checks and restarts count) and the re-check part.
+pub fn samples_of(d: &Daemon, project: &str) -> Vec<eta::Sample> {
+    d.store
+        .batches(Some(project), HISTORY)
+        .unwrap_or_default()
+        .iter()
+        .filter(|b| b.phase == "landed")
+        .filter_map(|b| {
+            let len_ms = b.finished_at?.saturating_sub(b.at);
+            let entries = crate::landing::step_entries(&d.store.batch_steps(b.id).unwrap_or_default());
+            let tasks = b.tasks.split(',').filter(|t| !t.is_empty()).count();
+            Some(eta::Sample {
+                kind: eta::BatchKind::of_batch(tasks, &entries),
+                len_ms,
+                recheck_ms: eta::recheck_ms(&entries),
+            })
+        })
+        .collect()
+}
+
+/// Develop is taken to be moving when one of the last three landed batches had to re-check
+/// after a fold.
+const MOVING_LOOKBACK: usize = 3;
+
+/// The forecast length of each planned group of the given kinds (`None` without a landed batch).
+pub fn forecasts(d: &Daemon, project: &str, kinds: &[eta::BatchKind]) -> Vec<Option<eta::Forecast>> {
+    let samples = samples_of(d, project);
+    let moving = samples.iter().take(MOVING_LOOKBACK).any(|s| s.recheck_ms > 0);
+    kinds
+        .iter()
+        .map(|k| eta::forecast(&samples, *k, moving))
+        .collect()
+}
+
+/// When each planned group lands, as "lands ~HH:MM (<median it comes from>)" (empty when no
+/// batch has landed): after the live batches (the latest of their green finishes), each group
+/// takes the recent length of batches of its own kind. `running_ms` are the live batches' time
+/// left.
 pub fn queue_texts(
     d: &Daemon,
     project: &str,
-    groups: usize,
+    kinds: &[eta::BatchKind],
     running_ms: &[u64],
     now: u64,
 ) -> Vec<String> {
-    let Some(len) = batch_length(d, project) else {
-        return vec![String::new(); groups];
-    };
+    let fs = forecasts(d, project, kinds);
+    if fs.iter().any(Option::is_none) {
+        return vec![String::new(); kinds.len()];
+    }
+    let fs: Vec<eta::Forecast> = fs.into_iter().flatten().collect();
     let ahead = running_ms.iter().max().map(|m| now.saturating_add(*m));
-    (0..groups)
-        .map(|g| format!("lands ~{}", clock(eta::queued_lands_at(now, ahead, g, len))))
+    eta::queued_lands_each(now, ahead, &fs)
+        .into_iter()
+        .zip(&fs)
+        .map(|(at, f)| format!("lands ~{} ({})", clock(at), f.source_text()))
         .collect()
 }
 

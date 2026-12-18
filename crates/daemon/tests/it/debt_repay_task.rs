@@ -47,7 +47,17 @@ level = "unit"
 
 /// Three tests; `hello` needs hello.txt. While `hold` is not a file, the suite waits for it, and
 /// it says it started by writing `started`.
-fn checks(started: &std::path::Path, hold: &std::path::Path) -> String {
+fn checks(started: &std::path::Path, hold: &std::path::Path, nameless: bool) -> String {
+    if nameless {
+        // Red with no test named, so nothing can be excused or held by the ledger.
+        return format!(
+            "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
+             if [ -f hello.txt ]; then echo 1..3; echo ok 1 - alpha; echo ok 2 - hello; \
+             echo ok 3 - gamma; exit 0; fi\necho boom\nexit 1\n",
+            s = started.display(),
+            h = hold.display()
+        );
+    }
     format!(
         "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
          echo 1..3\necho ok 1 - alpha\n\
@@ -70,6 +80,10 @@ struct World {
 /// A project whose develop tip has hello.txt (`green`) or lacks it, with a debt per `debts`.
 /// `held`: the suite waits until `hold` exists.
 fn world(green: bool, held: bool, script: Value) -> World {
+    world_with(green, held, script, false)
+}
+
+fn world_with(green: bool, held: bool, script: Value, nameless: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let started = dir.path().join("started");
     let hold = dir.path().join("hold");
@@ -79,7 +93,7 @@ fn world(green: bool, held: bool, script: Value) -> World {
     let s = Scratch::new("false", script);
     let mut files: Vec<(&str, String)> = vec![
         (".mason/mason.toml", DEF.to_string()),
-        ("checks.sh", checks(&started, &hold)),
+        ("checks.sh", checks(&started, &hold, nameless)),
     ];
     if green {
         files.push(("hello.txt", "hello\n".to_string()));
@@ -179,7 +193,8 @@ fn a_red_repay_run_goes_to_develop_with_the_failing_output() {
     // The tip lacks hello.txt, so `hello` is red; the agent adds it and the fixed run pays.
     let script = json!({"steps": {"develop": [commit(
         "echo hello > hello.txt && echo x > u-$(basename \"$PWD\").txt", "add hello")]}});
-    let w = world(false, false, script);
+    // The red names no test, so the known-red ledger cannot hold it (#3126).
+    let w = world_with(false, false, script, true);
     let debt = debt(&w, 1);
     let a = pay(&w.d, debt);
     let t = TaskId(a["repay_task"].as_u64().unwrap());
@@ -187,7 +202,7 @@ fn a_red_repay_run_goes_to_develop_with_the_failing_output() {
     assert_eq!(steps_run(&w.d, t)[..2], ["test", "develop"]);
     // The agent was given the failing output.
     let fb = std::fs::read_to_string(w.d.task_dir(t).join("feedback-history.txt")).unwrap();
-    assert!(fb.contains("hello") && fb.contains("red"), "{fb}");
+    assert!(fb.contains("still owed"), "{fb}");
     // The task landed its fix, and the fixed run paid the debt.
     assert_eq!(task_of(&w.d, t).landed, Some(LandedOutcome::Merged));
     let row = w.d.store.debt(debt).unwrap().unwrap();

@@ -86,4 +86,13 @@ final class LandingPreviewTests: XCTestCase {
         model.goHome()
         XCTAssertNil(model.landingFocus)
     }
+
+    /// #3166: a Home landing card is at least twice the width of a size S task card.
+    func testHomeCardMinimumWidthIsTwiceTheTaskCard() {
+        for zoom in [1.0, 1.5] {
+            let taskCard = TaskCardSize.s.box(zoom: zoom).width
+            XCTAssertGreaterThanOrEqual(LandingPreview.cardMinimumWidth(zoom: zoom, spacing: 12), 2 * taskCard)
+        }
+        XCTAssertGreaterThanOrEqual(LandingPreview.cardWidthInTaskCards, 2)
+    }
 }
