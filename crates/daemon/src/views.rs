@@ -3165,7 +3165,7 @@ impl<'a> Ctx<'a> {
             let lands = crate::landing_eta::queue_texts(
                 self.d,
                 &c.project,
-                c.planned.len(),
+                &crate::landing::group_kinds(self.d, pid, &groups),
                 &running,
                 crate::daemon::now_ms(),
             );

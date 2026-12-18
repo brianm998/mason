@@ -196,6 +196,164 @@ pub fn batch_len_median(lengths: &[u64]) -> Option<u64> {
     median(lengths.to_vec())
 }
 
+/// The kind of a landed or planned batch: batches of one kind take about as long as each other,
+/// batches of different kinds do not (#3174).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BatchKind {
+    /// Its tests were skipped (an untested task, the fast track or express): only the cheap tiers
+    /// and the promote run.
+    Express,
+    /// One tested task alone.
+    Solo,
+    /// Several tested tasks stacked in one batch.
+    Stacked,
+}
+
+impl BatchKind {
+    /// The word the views use for the kind.
+    pub fn word(self) -> &'static str {
+        match self {
+            BatchKind::Express => "express",
+            BatchKind::Solo => "solo",
+            BatchKind::Stacked => "stacked",
+        }
+    }
+
+    /// The kind of a planned group: `untested` when any task's tests are skipped.
+    pub fn planned(tasks: usize, untested: bool) -> BatchKind {
+        if untested {
+            BatchKind::Express
+        } else if tasks <= 1 {
+            BatchKind::Solo
+        } else {
+            BatchKind::Stacked
+        }
+    }
+
+    /// The kind of a finished batch of `tasks` tasks from its entries: a skipped suites step
+    /// means its tests were skipped.
+    pub fn of_batch(tasks: usize, entries: &[Entry]) -> BatchKind {
+        let skipped = entries
+            .iter()
+            .any(|e| e.step == StepId::Suites && e.outcome == SKIPPED);
+        BatchKind::planned(tasks, skipped)
+    }
+}
+
+/// The time a batch spent in promote runs after its first: the re-checks a fold or a moved
+/// base made it do.
+pub fn recheck_ms(entries: &[Entry]) -> u64 {
+    entries
+        .iter()
+        .filter(|e| e.step == StepId::Promoting && ran(e))
+        .skip(1)
+        .filter_map(|e| e.left_ms.map(|l| l.saturating_sub(e.entered_ms)))
+        .sum()
+}
+
+/// One landed batch: its kind, its whole length (forming to landed, re-checks and restarts
+/// included) and the part of it that was re-checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sample {
+    pub kind: BatchKind,
+    pub len_ms: u64,
+    pub recheck_ms: u64,
+}
+
+/// Where a forecast length came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The median of this many landed batches of the group's own kind.
+    Own(usize),
+    /// No batch of its kind yet: the median of this many batches of every kind.
+    Any(usize),
+}
+
+/// The length expected for one planned group, and where it comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forecast {
+    pub kind: BatchKind,
+    pub len_ms: u64,
+    pub source: Source,
+    /// The expected fold re-check added on top (develop is moving and the kind's history has
+    /// none); 0 otherwise.
+    pub recheck_added_ms: u64,
+}
+
+impl Forecast {
+    /// "express median of 4 batches", "median of 6 batches of every kind" and so on.
+    pub fn source_text(&self) -> String {
+        let mut t = match self.source {
+            Source::Own(n) => format!("{} median of {n} batch{}", self.kind.word(), plural(n)),
+            Source::Any(n) => format!("median of {n} batch{} of every kind", plural(n)),
+        };
+        if self.recheck_added_ms > 0 {
+            t.push_str(&format!(
+                ", +~{} for a fold re-check",
+                span_text(self.recheck_added_ms)
+            ));
+        }
+        t
+    }
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "es"
+    }
+}
+
+/// The length expected for a group of `kind` from recent landed `samples`: the median of its own
+/// kind, else of every kind. With `moving` (develop took outside pushes lately) and no re-check
+/// in the kind's own history, the median re-check of the other batches is added.
+pub fn forecast(samples: &[Sample], kind: BatchKind, moving: bool) -> Option<Forecast> {
+    let own: Vec<&Sample> = samples.iter().filter(|s| s.kind == kind).collect();
+    let (pool, source): (Vec<&Sample>, Source) = if own.is_empty() {
+        (samples.iter().collect(), Source::Any(samples.len()))
+    } else {
+        let n = own.len();
+        (own, Source::Own(n))
+    };
+    let len_ms = median(pool.iter().map(|s| s.len_ms).collect())?;
+    let recheck_added_ms = if moving && pool.iter().all(|s| s.recheck_ms == 0) {
+        median(
+            samples
+                .iter()
+                .map(|s| s.recheck_ms)
+                .filter(|r| *r > 0)
+                .collect(),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    Some(Forecast {
+        kind,
+        len_ms,
+        source,
+        recheck_added_ms,
+    })
+}
+
+/// When each planned group lands, in order: the first after the running batches, each next one
+/// after the one before, every group taking its own forecast length.
+pub fn queued_lands_each(
+    now_ms: u64,
+    running_finish: Option<u64>,
+    forecasts: &[Forecast],
+) -> Vec<u64> {
+    let mut at = running_finish.unwrap_or(now_ms).max(now_ms);
+    forecasts
+        .iter()
+        .map(|f| {
+            at = at.saturating_add(f.len_ms.saturating_add(f.recheck_added_ms));
+            at
+        })
+        .collect()
+}
+
 /// The median miss of the first estimates, in ms, signed: positive when batches finished later
 /// than estimated. `pairs` are `(estimated_finish_ms, actual_finish_ms)`.
 pub fn median_error_ms(pairs: &[(u64, u64)]) -> Option<i64> {

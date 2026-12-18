@@ -1021,8 +1021,29 @@ pub(super) fn run_remote(
         None => (id.to_string(), id.to_string()),
     };
     // A landing batch that gave its units back asks for them before it pushes anything.
+    let units = rm::units_for(&spec.runs_on, spec.concurrent());
     let grant = if units_held {
-        rm::Grant::borrowed(giver, rm::units_for(&spec.runs_on, spec.concurrent()))
+        rm::Grant::borrowed(giver, units)
+    } else if giver.is_none() {
+        // No lease behind the run (a ledger re-run whose suite holds nothing at the start, say):
+        // it asks the broker for its units before anything is pushed (#3116).
+        let owner = task.or_else(|| {
+            id.strip_prefix("ledger")
+                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok())
+                .map(mason_core::TaskId)
+        });
+        let ended = || !matches!(check(), Stop::No);
+        rm::grant_for_push(
+            d,
+            project,
+            owner,
+            &units,
+            &format!("{label} (GitHub run)"),
+            rm::Grant::unplumbed("suite-run-no-lease"),
+            &ended,
+        )
+        .map_err(|e| rm::env_err(&e))?
     } else {
         rm::Grant::borrowed_given_up(giver)
     };
@@ -2167,6 +2188,29 @@ pub(super) fn run_tests_alone(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_tests_alone_in(
+    who: &Who,
+    suite: &Suite,
+    cwd: &Path,
+    tests: &[String],
+    id: &str,
+    serial: bool,
+    dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> Rerun {
+    // The step's card says what is being run again and for how long, until it is over.
+    let run = who.run();
+    if let Some(r) = run {
+        who.d.progress_rerun(r, Some(tests.len() as u64));
+    }
+    let out = rerun_tests_inner(who, suite, cwd, tests, id, serial, dev, report);
+    if let Some(r) = run {
+        who.d.progress_rerun(r, None);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rerun_tests_inner(
     who: &Who,
     suite: &Suite,
     cwd: &Path,

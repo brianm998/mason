@@ -98,6 +98,11 @@ data class TestingPauseDialog(
 
 /** The words of the banner while a pause is on. */
 object TestingPauseText {
+    /** The yellow label on a paused project's landing card. */
+    const val PAUSED_LABEL = "Testing paused"
+    /** The card's button while a pause is on. */
+    const val RESUME_BUTTON = "Resume testing"
+
     /** "Testing paused: 31 of 84 landed, lint and build only, since 09:00, ends by 09:00 tomorrow". */
     fun banner(s: TestingPauseState, nowMs: Long, zone: ZoneId = ZoneId.systemDefault()): String {
         val what = if (s.scope == "all") "no tests" else "lint and build only"
@@ -164,6 +169,22 @@ fun MonitorModel.confirmTestingPause() {
     raw("POST", "/projects/${a.project}/testing-pause", id = "testing-pause:${a.project}", json = a.requestJson)
 }
 
+/** Resume testing: open its own confirmation dialog (not the Express one). */
+fun MonitorModel.askResumeTesting(project: String) {
+    val s = landingCard(project)?.let { activeTestingPause(it) } ?: return
+    resumeTestingAsk = ResumeTestingDialog(project, s.landed.toLong(), s.set_size.toLong(), s.scope)
+}
+
+fun MonitorModel.cancelResumeTesting() { resumeTestingAsk = null }
+
+/** Confirm: end the pause (one DELETE) and close the dialog. */
+fun MonitorModel.confirmResumeTesting() {
+    val a = resumeTestingAsk ?: return
+    resumeTestingAsk = null
+    askEndTestingPause(a.project)
+    confirmEndTestingPause()
+}
+
 fun MonitorModel.askEndTestingPause(project: String) { endTestingPauseAsk = project }
 
 fun MonitorModel.cancelEndTestingPause() { endTestingPauseAsk = null }
@@ -173,4 +194,26 @@ fun MonitorModel.confirmEndTestingPause() {
     endTestingPauseAsk = null
     if (!canAct) return
     raw("DELETE", "/projects/$p/testing-pause", id = "testing-pause-end:$p", json = "{}")
+}
+
+/** The confirmation dialog of Resume testing: what the pause did so far and what ending it does. */
+data class ResumeTestingDialog(val project: String, val landed: Long, val setSize: Long, val scope: String) {
+    val title: String get() = "Resume testing: $project"
+
+    /** "31 of 84 tasks landed without their tests" (lint and build only when the scope is landing). */
+    val progress: String
+        get() = "$landed of $setSize tasks landed " + if (scope == "all") "without their tests" else "with lint and build only"
+
+    /** What resuming does, one sentence each. */
+    val consequences: List<String> = listOf(
+        "Tasks that have not landed are tested normally again.",
+        "Tasks that already landed keep their owed test debts.",
+        "A full test of the project starts now; if it is red, the failures are filed as tickets.",
+        "Until that test is green, the landed tasks count as untested.",
+    )
+
+    companion object {
+        const val CONFIRM = "Resume testing"
+        const val CANCEL = "Keep paused"
+    }
 }
