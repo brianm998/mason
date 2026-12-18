@@ -147,6 +147,48 @@ pub const DEFAULT_DEBT_CAP_UNITS: u32 = 4;
 /// work other than a landing's never holds the last of them.
 pub const DEFAULT_LANDING_UNITS: u32 = 1;
 
+/// The dynamic landing/release reserve of the `gha` pool. A `cap` of 0 keeps the static
+/// `landing_units`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReservePolicy {
+    /// `[order] reserve_max_units`: the most units the reserve ever holds.
+    pub cap: u32,
+    /// `[order] landing_lookahead_s`, in ms.
+    pub landing_ms: u64,
+    /// `[order] release_lookahead_s`, in ms.
+    pub release_ms: u64,
+}
+
+/// Something expected to need runner units: a task whose test step should end (its landing
+/// follows) or a release, with the units it expects to want.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forecast {
+    pub ends_at_ms: u64,
+    pub units: u32,
+    pub release: bool,
+}
+
+/// The units to reserve at `now_ms`: the expected units of every item whose end is within its
+/// lookahead, and which ended no longer ago than that lookahead (a reserve nobody used is
+/// then given back), at most `policy.cap`.
+pub fn reserve_for(items: &[Forecast], now_ms: u64, policy: &ReservePolicy) -> u32 {
+    let sum: u64 = items
+        .iter()
+        .filter(|f| {
+            let look = if f.release {
+                policy.release_ms
+            } else {
+                policy.landing_ms
+            };
+            look > 0
+                && f.ends_at_ms <= now_ms.saturating_add(look)
+                && now_ms <= f.ends_at_ms.saturating_add(look)
+        })
+        .map(|f| u64::from(f.units))
+        .sum();
+    sum.min(u64::from(policy.cap)) as u32
+}
+
 /// The default `order.pool_reserve_max_s`: ten minutes.
 pub const DEFAULT_POOL_RESERVE_MAX_S: u64 = 600;
 
@@ -766,6 +808,15 @@ struct State {
     /// The `gha` units only a landing's runs may hold (`[remote_runs] landing_units`); 0 keeps
     /// none, and then no request asks for the `gha-work` pool.
     landing_units: u32,
+    /// The dynamic reserve (`[order] landing_lookahead_s`, `release_lookahead_s`,
+    /// `reserve_max_units`): with a cap above 0 it replaces `landing_units`.
+    reserve: ReservePolicy,
+    /// What is expected to need landing or release units soon, as last reported.
+    forecast: Vec<Forecast>,
+    /// The units the forecast reserves now, at most the cap.
+    reserved: u32,
+    /// Landing requests admitted while a reserve was held.
+    reserve_used: std::sync::atomic::AtomicU64,
     /// Full-CI runs MASON dispatched and still follows: (schedule row, unit bound sent as
     /// `max_runners`, dispatched at ms). For `mason resources` (#2499).
     full_runs: Vec<(String, u32, u64)>,
@@ -1523,6 +1574,10 @@ impl Broker {
                 gha_macos_ceiling: DEFAULT_GHA_MACOS_CEILING,
                 gha_full_share: DEFAULT_GHA_FULL_SHARE,
                 landing_units: 0,
+                reserve: ReservePolicy::default(),
+                forecast: Vec::new(),
+                reserved: 0,
+                reserve_used: std::sync::atomic::AtomicU64::new(0),
                 full_runs: Vec::new(),
                 other: OtherJobs::default(),
                 floor_mb: cfg.memory_floor_mb,
@@ -1781,15 +1836,68 @@ impl Broker {
         lock(&self.st).landing_units
     }
 
+    /// Set the dynamic reserve's limits (`[order]`); a cap of 0 goes back to `landing_units`.
+    pub fn set_reserve_policy(&self, policy: ReservePolicy) {
+        let mut st = lock(&self.st);
+        if st.reserve == policy {
+            return;
+        }
+        st.reserve = policy;
+        st.reserved = reserve_for(&st.forecast, crate::daemon::now_ms(), &policy);
+        Self::sync_work_pool(&mut st);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// Replace what is expected to need units, and recompute the reserve at `now_ms`. Call it
+    /// again later with the same items to let an unused reserve expire.
+    pub fn set_forecast(&self, now_ms: u64, items: Vec<Forecast>) {
+        let mut st = lock(&self.st);
+        st.reserved = reserve_for(&items, now_ms, &st.reserve);
+        st.forecast = items;
+        Self::sync_work_pool(&mut st);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// The units reserved now by the forecast (0 when the dynamic reserve is off).
+    pub fn reserved_units(&self) -> u32 {
+        let st = lock(&self.st);
+        if st.reserve.cap == 0 {
+            0
+        } else {
+            st.reserved
+        }
+    }
+
+    /// How many landing requests were admitted while a reserve was held.
+    pub fn reserve_used(&self) -> u64 {
+        lock(&self.st)
+            .reserve_used
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The units kept for landing now: the reserve when it is on, else `landing_units`.
+    fn kept_for_landing(st: &State) -> u32 {
+        if st.reserve.cap > 0 {
+            st.reserved.min(st.reserve.cap)
+        } else {
+            st.landing_units
+        }
+    }
+
     /// Make the `gha-work` pool the size of the `gha` pool less the units kept for landing, never
     /// below 1. With none kept it is the whole pool, so work that was granted under a larger
     /// reserve is never over it.
     fn sync_work_pool(st: &mut State) {
         let gha = st.ledger.capacity(GHA).map_or(0, |c| c.units);
-        let units = if st.landing_units == 0 {
+        let kept = Self::kept_for_landing(st);
+        let units = if kept == 0 {
             gha
         } else {
-            gha.saturating_sub(st.landing_units).max(1)
+            gha.saturating_sub(kept).max(1)
         };
         if st.ledger.capacity(GHA_WORK).map(|c| c.units) != Some(units) {
             st.ledger.set_capacity(GHA_WORK, units, Kind::Pool);
@@ -1801,7 +1909,12 @@ impl Broker {
     /// `gha-work` pool too (never more than the pool has: a request that big would never be
     /// granted). A landing's asks for none, so the units kept for it are free to it.
     fn add_work_share(st: &State, landing: bool, amounts: &mut BTreeMap<String, u32>) {
-        if st.landing_units == 0 || landing || amounts.contains_key(GHA_WORK) {
+        let kept = Self::kept_for_landing(st);
+        if landing && kept > 0 && st.reserve.cap > 0 {
+            st.reserve_used
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if kept == 0 || landing || amounts.contains_key(GHA_WORK) {
             return;
         }
         let Some(g) = amounts.get(GHA).copied().filter(|g| *g > 0) else {
@@ -1929,6 +2042,9 @@ impl Broker {
             "other_label": st.other.label,
             "ceiling": st.gha_ceiling,
             "landing_units": st.landing_units,
+            "reserved_units": if st.reserve.cap == 0 { 0 } else { st.reserved },
+            "reserve_max_units": st.reserve.cap,
+            "reserve_used": st.reserve_used.load(std::sync::atomic::Ordering::Relaxed),
             "full_share_pct": st.gha_full_share,
             "full_runs": st.full_runs.iter().map(|(name, cap, at)| serde_json::json!({
                 "schedule": name,
