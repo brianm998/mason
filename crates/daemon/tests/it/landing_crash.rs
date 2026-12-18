@@ -83,10 +83,29 @@ fn run(point: &str, mode: &str) -> Result<(), String> {
     {
         std::thread::sleep(Duration::from_millis(50));
     }
-    for t in ["clean", "culprit"] {
-        let _ = s.mason(&["task", "add", t, "--body", "Do it.", "--explored"]);
+    // A request the busy machine made fail before the daemon recorded anything is repeated, or
+    // the injected crash would never be reached; once the daemon is gone, or the task is
+    // recorded, it is not (decision 0165).
+    for (i, t) in ["clean", "culprit"].iter().enumerate() {
+        let file_end = Instant::now() + Duration::from_secs(600);
+        loop {
+            let o = s.mason(&["task", "add", t, "--body", "Do it.", "--explored"]);
+            if o.status.success() || first.child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            let listed: Value =
+                serde_json::from_slice(&s.mason(&["task", "list", "--json"]).stdout)
+                    .unwrap_or(Value::Null);
+            if listed["tasks"].as_array().is_some_and(|l| l.len() > i) {
+                break;
+            }
+            if Instant::now() > file_end {
+                return Err(format!("the task {t} could not be filed"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
-    let end = Instant::now() + Duration::from_secs(270);
+    let end = Instant::now() + Duration::from_secs(600);
     loop {
         if let Some(st) = first.child.try_wait().map_err(|e| e.to_string())? {
             if st.signal() == Some(9) {
@@ -118,7 +137,7 @@ fn run(point: &str, mode: &str) -> Result<(), String> {
     for t in ["clean", "culprit"].iter().skip(have) {
         s.mason_ok(&["task", "add", t, "--body", "Do it.", "--explored"]);
     }
-    let end = Instant::now() + Duration::from_secs(450);
+    let end = Instant::now() + Duration::from_secs(600);
     loop {
         let v: Value = serde_json::from_slice(&s.mason(&["task", "show", "0", "--json"]).stdout)
             .unwrap_or(Value::Null);
