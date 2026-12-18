@@ -12560,6 +12560,35 @@ mod tests {
     }
 
     #[test]
+    fn a_narrowed_run_of_several_groups_in_one_call_of_the_script_gets_the_suites_shards() {
+        let mut s = mason_testing::Suite::new("w", "narrowed", mason_testing::ParserKind::Tap);
+        s.shards = 8;
+        s.narrowed = true;
+        s.command = "narrowed".into();
+        // Seventeen groups, some filtered, as one call: no `{...}` is left in it.
+        let groups: Vec<String> = (0..17)
+            .map(|i| {
+                if i == 3 {
+                    "cargo test -p mason-daemon".to_string()
+                } else {
+                    format!("cargo test -p c{i} --lib -- m{i}::")
+                }
+            })
+            .collect();
+        let sc = format!(
+            "python3 -I \"${{MASON_GATES:-.}}/scripts/test-shard.py\" -- {}",
+            groups.join(" +++ ")
+        );
+        s.dev_shard_command = Some(sc.clone());
+        assert_eq!(shard_command(&s, "narrowed"), Some(sc.as_str()));
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 8);
+        // Not for another command, nor for an unsharded suite.
+        assert_eq!(shard_command(&s, "other"), None);
+        s.shards = 1;
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 1);
+    }
+
+    #[test]
     fn a_runs_concurrent_runners_are_its_width_or_all_its_shards() {
         let mut sp = spec("w");
         sp.shards = 4;
