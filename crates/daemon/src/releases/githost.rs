@@ -46,6 +46,8 @@ pub struct GitHost {
     pub annotated: bool,
     /// The clock the date version reads, in ms.
     pub now_ms: fn() -> u64,
+    /// Sleep between looks at pending CI (production 60 s; a Kit's poll in tests).
+    pub pause: std::time::Duration,
 }
 
 fn g(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -209,6 +211,10 @@ impl GitHost {
 }
 
 impl Host for GitHost {
+    fn ci_pause(&self) {
+        std::thread::sleep(self.pause)
+    }
+
     fn base_red(&self) -> Result<bool, String> {
         self.judge.base_red()
     }

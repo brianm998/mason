@@ -902,9 +902,10 @@ fn main() {
         let ag = p.agent();
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
+            let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
             );
             exit(0);
         }
@@ -4197,6 +4198,9 @@ fn main() {
                     }
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
+                    }
+                    if let Some(t) = x["repay_task"].as_u64() {
+                        println!("      repay task: #{t}");
                     }
                     if let Some(how) = x["how"].as_str().filter(|h| !h.is_empty()) {
                         println!("      paid: {how}");
