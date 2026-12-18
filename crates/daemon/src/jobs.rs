@@ -2923,7 +2923,16 @@ enum Which {
     Exit,
     /// `exit-scripts` run again after the cargo suite, for the scripts that run left unanswered.
     Again,
+    /// Everything but the quick suites that run in lanes of their own, one after the other.
+    Heavy,
+    /// One lane of the quick suites (no build, neither the cargo suite nor `exit-scripts`): lane
+    /// `.0` of `.1` takes every `.1`-th of them. The lanes run at the same time (#3154).
+    Lint(usize, usize),
 }
+
+/// How many of a check's runs, in lanes of their own, may be out at once until the per-task
+/// runner share exists (#3122).
+const CHECK_LANES: usize = 4;
 
 /// What one pass of `run_suites` found.
 #[derive(Default)]
@@ -3504,6 +3513,24 @@ impl TestChecks {
                     })
                 })
                 .flatten();
+        // The quick suites a check can request beside the rest: selected, no build of their own
+        // to share, neither the cargo suite nor the exit scripts. Each has its place among them.
+        let lint_pos: Vec<Option<usize>> = {
+            let mut n = 0;
+            sels.iter()
+                .map(|s| {
+                    let lint = s.selected
+                        && s.suite.build.is_none()
+                        && s.suite.name != crate::suites::CARGO_SUITE
+                        && !crate::suites::runs_changed_exit_scripts(&s.suite);
+                    lint.then(|| {
+                        n += 1;
+                        n - 1
+                    })
+                })
+                .collect()
+        };
+        let lint_n = lint_pos.iter().flatten().count();
         // One pass over the suites a part owns: all of them, or the cargo side or the exit side
         // when `run_check` runs the two at the same time (#1609).
         let part = |which: Which,
@@ -3529,11 +3556,14 @@ impl TestChecks {
             // their own cargo-test parts (#1291). Not for a run of named tests only, nor a fast
             // track: neither runs what those parts would.
             let (mut cargo_ran, mut cargo_passed) = init;
-            for sel in &sels {
+            for (si, sel) in sels.iter().enumerate() {
                 let is_exit = crate::suites::runs_changed_exit_scripts(&sel.suite);
+                let lint = lint_pos.get(si).copied().flatten();
                 let owns = match which {
                     Which::All => true,
-                    Which::Cargo => !is_exit,
+                    Which::Cargo => !is_exit && lint.is_none(),
+                    Which::Heavy => lint.is_none(),
+                    Which::Lint(lane, lanes) => lint.is_some_and(|p| p % lanes == lane),
                     Which::Exit => is_exit,
                     Which::Again => is_exit && sel.selected,
                 };
@@ -4616,32 +4646,76 @@ impl TestChecks {
                 .any(|s| s.selected && s.suite.name == crate::suites::CARGO_SUITE)
             && !cargo_carried();
         let mut outs: Vec<PartOut> = vec![];
-        if split {
+        // The quick suites go in lanes beside the rest, at most `CHECK_LANES` runs in all.
+        let heavy = if split {
+            2
+        } else {
+            usize::from(
+                sels.iter()
+                    .zip(&lint_pos)
+                    .any(|(s, l)| s.selected && l.is_none()),
+            )
+        };
+        let lint_lanes = lint_n.min(CHECK_LANES.saturating_sub(heavy).max(1));
+        if split || lint_n > 0 {
             let gate = CargoGate::default();
             let call = MY_CALL.with(|c| c.borrow().clone());
             // No merge of the base while one part waits and the other runs.
             self.splitting
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let (c, e) = std::thread::scope(|sc| {
-                let h = sc.spawn(|| {
-                    // Superseded is read per thread: this one answers the same call.
-                    MY_CALL.with(|m| *m.borrow_mut() = call.clone());
-                    let guard = GateGuard(&gate);
-                    let o = part(Which::Cargo, false, true, (false, vec![]), None);
-                    gate.publish(o.cargo_ran, o.cargo_passed.clone());
-                    drop(guard);
-                    o
-                });
-                let e = part(Which::Exit, true, true, (false, vec![]), Some(&gate));
-                (h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), e)
+            let partr = &part;
+            let (c, e, lints) = std::thread::scope(|sc| {
+                let lint_hs: Vec<_> = (0..if lint_n > 0 { lint_lanes } else { 0 })
+                    .map(|lane| {
+                        let call = call.clone();
+                        sc.spawn(move || {
+                            MY_CALL.with(|m| *m.borrow_mut() = call);
+                            partr(
+                                Which::Lint(lane, lint_lanes),
+                                false,
+                                true,
+                                (false, vec![]),
+                                None,
+                            )
+                        })
+                    })
+                    .collect();
+                let (c, e) = if split {
+                    let h = sc.spawn(|| {
+                        // Superseded is read per thread: this one answers the same call.
+                        MY_CALL.with(|m| *m.borrow_mut() = call.clone());
+                        let guard = GateGuard(&gate);
+                        let o = part(Which::Cargo, false, true, (false, vec![]), None);
+                        gate.publish(o.cargo_ran, o.cargo_passed.clone());
+                        drop(guard);
+                        o
+                    });
+                    let e = part(Which::Exit, true, true, (false, vec![]), Some(&gate));
+                    (h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)), e)
+                } else {
+                    (
+                        part(Which::Heavy, false, true, (false, vec![]), None),
+                        PartOut::default(),
+                    )
+                };
+                let lints: Vec<PartOut> = lint_hs
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                    .collect();
+                (c, e, lints)
             });
             self.splitting
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            let (mut c, mut e) = (c, e);
-            if let Some(r) = c.early.take().or_else(|| e.early.take()) {
+            let (mut c, mut e, mut lints) = (c, e, lints);
+            if let Some(r) = c
+                .early
+                .take()
+                .or_else(|| e.early.take())
+                .or_else(|| lints.iter_mut().find_map(|l| l.early.take()))
+            {
                 return r;
             }
-            if c.restart || e.restart {
+            if c.restart || e.restart || lints.iter().any(|l| l.restart) {
                 return self.run_suites_as(dev_in, scope, light, kind);
             }
             let again = e.again.is_some().then(|| {
@@ -4654,7 +4728,10 @@ impl TestChecks {
                 )
             });
             outs.push(c);
-            outs.push(e);
+            if split {
+                outs.push(e);
+            }
+            outs.extend(lints);
             if let Some(mut a) = again {
                 if let Some(r) = a.early.take() {
                     return r;
