@@ -1850,7 +1850,21 @@ mod tests {
             timeout,
         };
         let runs = vec![arun(1, "e600873217", 200), arun(3, "6fe2f5fe9f", 100)];
-        read_card(&src, &rules::Rules::default(), &runs, 500).unwrap()
+        let r = rules::Rules {
+            workflows: vec![],
+            exclude: vec![],
+            gate: None,
+            agreement: 2,
+            red_ticket_after_ms: 0,
+            max_open_auto: 0,
+            freeze_on_gate: false,
+            auto_approve: false,
+            auto_approve_max: 0,
+            auto_revert: false,
+            dry_run: true,
+            max_reverts_per_day: 0,
+        };
+        read_card(&src, &r, &runs, 500).unwrap()
     }
 
     #[test]
