@@ -14,7 +14,7 @@ struct HomeLandingPreview: View {
             Text("Nothing is landing.").font(theme.body()).foregroundStyle(theme.muted)
         } else {
             if !preview.projects.isEmpty {
-                let size: GridItem.Size = compact ? .flexible() : .adaptive(minimum: TaskCardSize.s.box(zoom: theme.scale).width + 2 * theme.spacing)
+                let size: GridItem.Size = compact ? .flexible() : .adaptive(minimum: LandingPreview.cardMinimumWidth(zoom: theme.scale, spacing: theme.spacing))
                 let columns = [GridItem(size, spacing: theme.spacing, alignment: .topLeading)]
                 LazyVGrid(columns: columns, alignment: .leading, spacing: theme.spacing) {
                     ForEach(preview.projects, id: \.name) { project in
