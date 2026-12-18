@@ -741,6 +741,15 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         .project(t.project)
         .ok_or("the task's project is not configured")?
         .clone();
+    // A move that left the project's pin lasted one restarted session: a later step run goes
+    // back to the project's own routing.
+    let marker = d.task_dir(task).join(MOVED_OFF_PIN);
+    if let Ok(text) = std::fs::read_to_string(&marker) {
+        if text.trim() != run.0.to_string() {
+            let _ = std::fs::remove_file(&marker);
+            d.forget_account(task);
+        }
+    }
     // The account the provider proxy chose for the task: every session of the step bills to it.
     project.account = d.account_of_task(t);
     let def = d.pinned_def(&t.def).ok_or_else(|| {
@@ -1330,7 +1339,7 @@ fn wait_open_with(c: &Ctx, movable: bool, pause_moves: bool) -> Result<(), ()> {
                         && hold.is_some_and(|h| h.kind == "manual")
                         && c.d.provider_waits.moving(c.task.0).is_none()
                     {
-                        let _ = crate::moves::request(&c.d, c.task.0, None);
+                        let _ = crate::moves::request(&c.d, c.task.0, None, false);
                     }
                 }
                 if !announced {
@@ -8575,6 +8584,10 @@ fn settle_holds(
     Some(report)
 }
 
+/// Marks the step run whose restarted session left the project's pin (decision 2907): holds
+/// that run's id. A later step run of the task does not inherit the other account.
+const MOVED_OFF_PIN: &str = "moved-off-pin";
+
 /// End the wait at `from`'s limit and make the step start again on `to` (task 1645): the
 /// handoff note goes in as the step's one-shot note, the new account is recorded for the task,
 /// and later sessions use a key of their own.
@@ -8592,7 +8605,18 @@ fn move_session(c: &Ctx, from: &str, to: &str) {
         }
         (lines, c.d.provider_waits.take_texts(c.task.0))
     };
+    // The owner's move sets aside the project's pin and agent list: say which, and mark the
+    // step run so its later steps go back to the project's routing (see `ctx`).
+    let left = c.d.world().ok().and_then(|w| {
+        let t = w.tasks.get(&c.task)?;
+        let acct = c.d.accounts.iter().find(|a| a.name == to)?;
+        crate::moves::left_text(&c.d.proxy_request(t), to, acct.adapter)
+    });
+    if left.is_some() {
+        let _ = std::fs::write(dir.join(MOVED_OFF_PIN), c.run.0.to_string());
+    }
     let note = crate::moves::handoff_note(&crate::moves::Handoff {
+        left: left.as_deref(),
         from,
         to,
         task: c.task.0,

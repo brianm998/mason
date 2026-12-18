@@ -166,16 +166,32 @@ impl Waits {
 
 /// The account a session waiting on `from` may start on: `to` if named, else the proxy's pick
 /// among the others. `Err` says why there is none, naming each account's reason.
+///
+/// `force` is the owner's own Move: it sets aside the project's pin, its account list and its
+/// agent list (decision 2907), so every configured account can accept. Unforced (the automatic
+/// move) an unattended move never leaves what the owner set.
 pub fn pick(
     accounts: &[Account],
     states: &BTreeMap<String, AccountState>,
     req: &Request,
     from: &str,
     to: Option<&str>,
+    force: bool,
 ) -> Result<String, String> {
     let mut req = req.clone();
     // A provider's session cannot be resumed elsewhere, so nothing ties the step to `from`.
     req.resume_on = None;
+    if force {
+        req.pin = None;
+        req.allowed = vec![];
+        let mut every: Vec<crate::config::Provider> = vec![];
+        for a in accounts {
+            if !every.contains(&a.adapter) {
+                every.push(a.adapter);
+            }
+        }
+        req.adapters = every;
+    }
     if let Some(to) = to {
         if to == from {
             return Err(format!("it already waits on {to}"));
@@ -199,6 +215,31 @@ pub fn pick(
                 crate::proxy::skipped_text(&others)
             ))
         }
+    }
+}
+
+/// What a move to `to` (an account of `to_adapter`) leaves of the project's own routing: its
+/// pin, its account list, its agent list. `None` when the account fits all of them.
+pub fn left_text(req: &Request, to: &str, to_adapter: crate::config::Provider) -> Option<String> {
+    let mut parts = vec![];
+    if let Some(p) = &req.pin {
+        if p != to {
+            parts.push(format!("the project is pinned to {p}"));
+        }
+    } else if !req.allowed.is_empty() && !req.allowed.iter().any(|a| a == to) {
+        parts.push(format!(
+            "the project's accounts are {}",
+            req.allowed.join(", ")
+        ));
+    }
+    if !req.allows(to_adapter) {
+        let want: Vec<&str> = req.adapter_list().iter().map(|p| p.name()).collect();
+        parts.push(format!("the project's agent list is {}", want.join(", ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
     }
 }
 
@@ -245,6 +286,8 @@ pub struct Handoff<'a> {
     /// The step's last progress reports: its message, then its todo list.
     pub progress: &'a [String],
     pub messages: &'a [String],
+    /// What the move left of the project's own routing (see [`left_text`]).
+    pub left: Option<&'a str>,
 }
 
 pub fn handoff_note(h: &Handoff) -> String {
@@ -260,6 +303,14 @@ pub fn handoff_note(h: &Handoff) -> String {
         h.title,
         cut(h.body, BODY_MAX)
     );
+    if let Some(l) = h.left {
+        out.push_str(&format!(
+            "\nThe owner asked for this move, and it left the project's own routing: {l}. \
+             Only this restarted session runs on {}; the task's later steps go back to the \
+             project's routing.\n",
+            h.to
+        ));
+    }
     if let Some(p) = h.plan.filter(|p| !p.trim().is_empty()) {
         out.push_str(&format!("\nThe step's plan:\n{}\n", cut(p, PLAN_MAX)));
     }
@@ -291,8 +342,9 @@ pub fn handoff_note(h: &Handoff) -> String {
 // ---- with the daemon ----
 
 /// Ask to move the task's waiting session to another account. `Ok` is the account it will
-/// start on. `Err`: it does not wait at a limit, or no other account is accepting.
-pub fn request(d: &Daemon, task: u64, to: Option<&str>) -> Result<String, String> {
+/// start on. `Err`: it does not wait at a limit, or no other account is accepting. `force`: the
+/// owner's move, which overrides the project's pin and agent list (see [`pick`]).
+pub fn request(d: &Daemon, task: u64, to: Option<&str>, force: bool) -> Result<String, String> {
     let Some(wait) = d.provider_waits.get(task) else {
         return Err(not_waiting(d, task));
     };
@@ -301,7 +353,7 @@ pub fn request(d: &Daemon, task: u64, to: Option<&str>) -> Result<String, String
         .tasks
         .get(&TaskId(task))
         .ok_or_else(|| format!("no task #{task}"))?;
-    let target = d.move_target(&w, t, &wait.account, to)?;
+    let target = d.move_target(&w, t, &wait.account, to, force)?;
     if !d.provider_waits.request(task, &target) {
         return Err(format!("task #{task} stopped waiting meanwhile"));
     }
@@ -329,7 +381,7 @@ pub fn offered(d: &Daemon, task: u64) -> Option<String> {
     let wait = d.provider_waits.get(task)?;
     let w = d.world().ok()?;
     let t = w.tasks.get(&TaskId(task))?;
-    d.move_target(&w, t, &wait.account, None).ok()
+    d.move_target(&w, t, &wait.account, None, true).ok()
 }
 
 /// What a task row says of "Move to another provider": the account a move would start on now,
@@ -379,7 +431,7 @@ pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
     {
         return false;
     }
-    match request(d, task, None) {
+    match request(d, task, None, false) {
         Ok(to) => {
             tracing::info!(task, from = %wait.account, %to, "moving a session that waited at its limit");
             true
@@ -474,25 +526,25 @@ mod tests {
         let accts = [acct("a", 1), acct("b", 2), acct("c", 3)];
         let st = states(&[("a", 1, None), ("b", 1, None), ("c", 1, None)]);
         // `a` is where it waits: never the answer, even if it shows free.
-        assert_eq!(pick(&accts, &st, &req(), "a", None), Ok("b".into()));
-        assert_eq!(pick(&accts, &st, &req(), "a", Some("c")), Ok("c".into()));
-        assert!(pick(&accts, &st, &req(), "a", Some("a")).is_err());
-        assert!(pick(&accts, &st, &req(), "a", Some("zz")).is_err());
+        assert_eq!(pick(&accts, &st, &req(), "a", None, false), Ok("b".into()));
+        assert_eq!(pick(&accts, &st, &req(), "a", Some("c"), false), Ok("c".into()));
+        assert!(pick(&accts, &st, &req(), "a", Some("a"), false).is_err());
+        assert!(pick(&accts, &st, &req(), "a", Some("zz"), false).is_err());
     }
 
     #[test]
     fn a_move_is_refused_when_no_other_account_accepts() {
         let accts = [acct("a", 1), acct("b", 2)];
         let st = states(&[("a", 1, None), ("b", 1, Some("usage limit"))]);
-        let e = pick(&accts, &st, &req(), "a", None).unwrap_err();
+        let e = pick(&accts, &st, &req(), "a", None, false).unwrap_err();
         assert!(
             e.contains("no other account") && e.contains("b: held"),
             "{e}"
         );
         let full = states(&[("a", 1, None), ("b", 0, None)]);
-        assert!(pick(&accts, &full, &req(), "a", None).is_err());
+        assert!(pick(&accts, &full, &req(), "a", None, false).is_err());
         // Named, but full.
-        assert!(pick(&accts, &full, &req(), "a", Some("b")).is_err());
+        assert!(pick(&accts, &full, &req(), "a", Some("b"), false).is_err());
     }
 
     #[test]
@@ -549,6 +601,89 @@ mod tests {
         assert!(auto_due_for(&w, Some(60_000), 1000 + 60_000));
     }
 
+    fn pinned() -> (Vec<Account>, BTreeMap<String, AccountState>, Request) {
+        let accts = vec![acct("a", 1), acct("b", 2)];
+        let st = states(&[("a", 1, None), ("b", 1, None)]);
+        let mut r = req();
+        r.pin = Some("a".into());
+        (accts, st, r)
+    }
+
+    #[test]
+    fn a_forced_move_leaves_the_projects_pin() {
+        let (accts, st, r) = pinned();
+        assert_eq!(pick(&accts, &st, &r, "a", None, true), Ok("b".into()));
+        assert_eq!(pick(&accts, &st, &r, "a", Some("b"), true), Ok("b".into()));
+        let mut r = req();
+        r.allowed = vec!["a".into()];
+        assert_eq!(pick(&accts, &st, &r, "a", None, true), Ok("b".into()));
+    }
+
+    #[test]
+    fn the_automatic_move_keeps_the_projects_pin() {
+        let (accts, st, r) = pinned();
+        let e = pick(&accts, &st, &r, "a", None, false).unwrap_err();
+        assert!(e.contains("pinned to a"), "{e}");
+        let mut r = req();
+        r.allowed = vec!["a".into()];
+        assert!(pick(&accts, &st, &r, "a", None, false).is_err());
+    }
+
+    #[test]
+    fn a_forced_move_ignores_the_projects_agent_list() {
+        let mut codex = Account::plain("a", Provider::Codex, Billing::Subscription);
+        codex.priority = Some(1);
+        let accts = vec![codex, acct("b", 2)];
+        let st = states(&[("a", 1, None), ("b", 1, None)]);
+        let mut r = req();
+        r.adapters = vec![Provider::Codex];
+        let e = pick(&accts, &st, &r, "a", None, false).unwrap_err();
+        assert!(e.contains("the project's agent is codex"), "{e}");
+        assert_eq!(pick(&accts, &st, &r, "a", None, true), Ok("b".into()));
+    }
+
+    #[test]
+    fn the_handoff_note_names_the_pin_the_move_left() {
+        let mut r = req();
+        r.pin = Some("a".into());
+        r.adapters = vec![Provider::Codex];
+        let left = left_text(&r, "b", Provider::Claude).unwrap();
+        assert_eq!(
+            left,
+            "the project is pinned to a; the project's agent list is codex"
+        );
+        assert_eq!(left_text(&req(), "b", Provider::Claude), None);
+        let n = handoff_note(&Handoff {
+            from: "a",
+            to: "b",
+            task: 7,
+            title: "T",
+            body: "B",
+            plan: None,
+            diff: "",
+            progress: &[],
+            messages: &[],
+            left: Some(&left),
+        });
+        assert!(n.contains("pinned to a") && n.contains("agent list is codex"), "{n}");
+        assert!(n.contains("later steps go back"), "{n}");
+        // The model of the pinned project's provider is dropped on the other provider's account.
+        use mason_definition::layers::{Attr, Resolved, Source};
+        let res = Resolved {
+            model: Some(Attr {
+                value: "gpt-5".into(),
+                source: Source::Project,
+            }),
+            ..Default::default()
+        };
+        let (out, note) = crate::jobs::drop_foreign_model(&res, Provider::Codex, Provider::Claude);
+        assert!(out.model.is_none());
+        assert_eq!(
+            note.as_deref(),
+            Some("gpt-5 names a codex model; claude used its mapping")
+        );
+    }
+
     #[test]
     fn the_note_is_bounded() {
         let big = "x".repeat(100_000);
@@ -564,6 +699,7 @@ mod tests {
             diff: &big,
             progress: &progress,
             messages: &msgs,
+            left: None,
         });
         assert!(n.chars().count() < 30_000, "{}", n.chars().count());
         assert!(n.contains("from account a to b") && n.contains("Task #7: T"));
