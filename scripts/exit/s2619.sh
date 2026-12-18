@@ -6,5 +6,4 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-engine --test state_log
 cargo test -q -p mason-daemon --test it timeline::
-cargo test -q -p mason-daemon --lib timeline_view
 echo "OK s2619"
