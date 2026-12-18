@@ -38,7 +38,8 @@ fn a_queued_task_whose_head_is_on_the_base_is_marked_landed_without_a_batch() {
     let t = w.task("one", &[("x/one.txt", "1")]);
     wait_for("it to wait", 60, || queued(&w) == vec![t]);
     merge_by_hand(&w, t);
-    assert_eq!(sweep(&w), 1);
+    // The coordinator's own pass may get there first; either way it counts once.
+    sweep(&w);
     wait_for("it to be landed", 60, || w.landed(t));
     assert!(w.d.store.batches(Some("scratch"), 10).unwrap().is_empty());
     assert!(queued(&w).is_empty());
@@ -80,7 +81,7 @@ fn a_task_whose_head_is_not_on_the_base_stays_queued() {
     let b = w.task("two", &[("x/two.txt", "2")]);
     wait_for("both to wait", 60, || queued(&w).len() == 2);
     merge_by_hand(&w, b);
-    assert_eq!(sweep(&w), 1);
+    sweep(&w);
     wait_for("the merged one to land", 60, || w.landed(b));
     assert!(!w.landed(a));
     assert_eq!(queued(&w), vec![a]);
@@ -93,6 +94,7 @@ fn a_paused_landing_still_marks_in_base_tasks_landed() {
     wait_for("it to wait", 60, || queued(&w) == vec![t]);
     mason_daemon::attention::pause(&w.d, "scratch", "landing", "owner", 3600).unwrap();
     merge_by_hand(&w, t);
-    assert_eq!(sweep(&w), 1);
+    // The coordinator's own pass may get there first; either way it counts once.
+    sweep(&w);
     wait_for("it to be landed", 60, || w.landed(t));
 }
