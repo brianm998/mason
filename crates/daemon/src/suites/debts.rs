@@ -912,9 +912,7 @@ fn tests_gone(p: &crate::config::ProjectCfg, tip: &str, tests: &[&str]) -> bool 
     tests.iter().all(|t| {
         let leaf = test_leaf(t);
         !leaf.is_empty()
-            && std::process::Command::new("git")
-                .arg("-C")
-                .arg(&p.path)
+            && git::command_in(&p.path)
                 .args(["grep", "-q", "-F", leaf, tip])
                 .output()
                 .is_ok_and(|o| o.status.code() == Some(1))

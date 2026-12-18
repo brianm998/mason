@@ -75,7 +75,8 @@ fn row(asset: u64, name: &str, release: u64, tag: &str, count: u64, seen: u64) -
         repo: "o/r".into(),
         release_id: release,
         tag: tag.into(),
-        published_at: MON - 20 * DAY,
+        // Noon UTC: the goldens name the date in the owner's zone, so midnight UTC would read as the day before west of Greenwich.
+        published_at: MON - 20 * DAY + 12 * 3_600_000,
         asset_id: asset,
         asset_name: name.into(),
         count,
