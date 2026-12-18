@@ -11,6 +11,8 @@ import SwiftUI
 @MainActor
 final class Session: ObservableObject {
     let registry: WindowRegistry
+    /// The model the New Project window shows (see NewProjectModelPin).
+    let newProjectPin: NewProjectModelPin
     private var pulse: Timer?
     /// Keeps the monitor out of App Nap for the life of the app (see AppActivity).
     private let activity = AppActivity()
@@ -26,6 +28,7 @@ final class Session: ObservableObject {
         let sink = SystemSink()
         let registry = WindowRegistry(shared: DefaultsPreferences(), voice: sink, chime: { sink.chime() })
         self.registry = registry
+        self.newProjectPin = NewProjectModelPin(registry: registry)
         let build = Bundle.main.object(forInfoDictionaryKey: "MasonBuild") as? String
         registry.configure = { model in
             // The commit stamped on this build by scripts/bundle-monitor.sh.
@@ -50,6 +53,12 @@ final class Session: ObservableObject {
         // Only the primary window installs a new monitor; every window would start one otherwise.
         registry.roleChanged = { [weak self] model, primary in
             model.onInstall = primary ? { [weak self] in self?.install($0) } : nil
+            // Hold the new monitor while any window has something a restart would lose.
+            model.restartWouldInterrupt = primary ? { [weak self] in
+                guard let windows = self?.registry.windows else { return nil }
+                let found = windows.compactMap { $0.model.localInterruption }
+                return found.isEmpty ? nil : found.joined(separator: "; ")
+            } : nil
         }
         #endif
         activity.hold()
@@ -356,7 +365,7 @@ struct MasonMonitorApp: App {
         .defaultSize(width: 1360, height: 860)
         .commands { WindowCommands() }
         Window(NewProjectWords.title, id: NewProjectWindowID) {
-            if let model = session.registry.lastFocused?.model { NewProjectWindow(model: model) }
+            NewProjectHost(pin: session.newProjectPin)
         }
         .defaultSize(width: 1180, height: 760)
     }

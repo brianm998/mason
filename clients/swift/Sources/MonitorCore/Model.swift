@@ -246,6 +246,18 @@ public final class MonitorModel {
     /// Puts the finished build (a path on this machine) in place, launches it and quits.
     /// Only the desktop app sets this; a phone has no way to replace itself.
     @ObservationIgnored public var onInstall: ((String) -> Void)?
+    /// Says what a restart would interrupt, across every window (the app sets it on the primary
+    /// window's model); nil when nothing is in progress.
+    @ObservationIgnored public var restartWouldInterrupt: (() -> String?)?
+    /// The new monitor is built and waiting for the owner's say-so, because a restart would
+    /// interrupt something. `path` is what `onInstall` gets; `what` is what would be lost.
+    public struct PendingRestart: Equatable, Sendable {
+        public var path: String
+        public var what: String
+        /// The question is showing (Later hides it; the top bar keeps "Restart to update").
+        public var asking: Bool
+    }
+    public private(set) var pendingRestart: PendingRestart?
     /// The App Store build never updates itself (the store does) and copies the Open session line.
     @ObservationIgnored public var flavour: Flavour = .direct
     /// The daemon said this monitor's build is on its way.
@@ -392,6 +404,40 @@ public final class MonitorModel {
         send(c)
     }
 
+    /// What a restart of this window alone would interrupt, in words; nil when nothing is.
+    public var localInterruption: String? {
+        var parts: [String] = []
+        if let np = newProject, np.created == nil { parts.append("a New Project in progress") }
+        if addProject != nil { parts.append("the Add Project wizard") }
+        if !chatComposer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent chat message") }
+        if let i = instructions, !i.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent answer in the Instructions dialog") }
+        if parts.isEmpty { return nil }
+        return parts.joined(separator: ", ")
+    }
+
+    /// The question's text while a ready build is held.
+    public var restartPromptText: String? {
+        pendingRestart.map { "The new monitor is ready. Restart now? Restarting will interrupt \($0.what)." }
+    }
+
+    /// Restart Now: put the held build in place.
+    public func restartNow() {
+        guard let p = pendingRestart else { return }
+        pendingRestart = nil
+        updating = "Starting the new monitor…"
+        onInstall?(p.path)
+    }
+
+    /// Later: keep the build; the top bar offers "Restart to update".
+    public func restartLater() {
+        pendingRestart?.asking = false
+    }
+
+    /// The top bar's "Restart to update": ask again.
+    public func askRestart() {
+        pendingRestart?.asking = true
+    }
+
     /// The build can be stopped: it is running and the daemon is the one doing it.
     public var canCancelMonitorUpdate: Bool { monitorAsked && monitorBuild?.phase == "building" }
 
@@ -440,8 +486,14 @@ public final class MonitorModel {
             if let b = monitorBuild { updating = Self.buildText(b) }
         case "ready":
             monitorAsked = false
-            updating = "Starting the new monitor…"
-            onInstall?(monitorBuild?.path ?? "")
+            let path = monitorBuild?.path ?? ""
+            if let what = restartWouldInterrupt?() {
+                updating = nil
+                pendingRestart = PendingRestart(path: path, what: what, asking: true)
+            } else {
+                updating = "Starting the new monitor…"
+                onInstall?(path)
+            }
         case "failed":
             monitorUpdateFailed(Self.failureText(monitorBuild))
         default:

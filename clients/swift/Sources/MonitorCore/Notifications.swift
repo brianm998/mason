@@ -159,6 +159,7 @@ extension MonitorModel {
     }
 
     public var monitorUpdateText: String? {
+        if pendingRestart != nil { return "The new monitor is ready; restart to use it." }
         if let doing = updating { return doing }
         guard updateAvailable else { return updateError }
         return updateError ?? "A newer monitor is available (\(String(latestMonitor.prefix(8))))."
@@ -207,7 +208,7 @@ extension MonitorModel {
         }
         if let text = monitorUpdateText {
             client("monitor-update", text,
-                   button: canCancelMonitorUpdate ? "Cancel" : (updateAvailable && updating == nil ? "Update monitor" : nil), icon: "update")
+                   button: pendingRestart != nil ? "Restart to update" : canCancelMonitorUpdate ? "Cancel" : (updateAvailable && updating == nil ? "Update monitor" : nil), icon: "update")
         }
         let banners = header?.banners ?? []
         let firstPause = banners.firstIndex { $0.kind == "paused" }
