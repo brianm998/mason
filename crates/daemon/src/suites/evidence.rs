@@ -921,6 +921,41 @@ pub(super) fn ledger_matches(
         .collect()
 }
 
+/// The note for failures the ledger excused without a rerun or a base run: each test with the
+/// fix task the ledger names for it. Empty when `tests` is.
+pub(super) fn ledger_excused_note(d: &Daemon, suite: &str, tests: &[String]) -> String {
+    if tests.is_empty() {
+        return String::new();
+    }
+    let rows = d.store.ledger().unwrap_or_default();
+    ledger_note_text(
+        tests,
+        &|t| {
+            rows.iter()
+                .find(|r| r.suite == suite && r.test == t && r.source == "base")
+                .and_then(|r| r.fix_task)
+        },
+    )
+}
+
+/// The pure part of [`ledger_excused_note`].
+pub(super) fn ledger_note_text(tests: &[String], fix_of: &dyn Fn(&str) -> Option<u64>) -> String {
+    if tests.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = tests
+        .iter()
+        .map(|t| match fix_of(t) {
+            Some(n) => format!("{t} (fix task #{n})"),
+            None => format!("{t} (no fix task yet)"),
+        })
+        .collect();
+    format!(
+        " Excused by the known-red ledger, not rerun and not run at the base: {}.",
+        named.join(", ")
+    )
+}
+
 /// `base`, the tests that failed at the merge base, with the ledger's reds added: they are red
 /// on develop too, failing the way this run fails them. `None` stays `None` when the ledger
 /// adds nothing.
@@ -3079,5 +3114,29 @@ mod landing_credit_tests {
         // A node run uses a credit only when nothing is left to run.
         st.put_test_greens("p", "h", "T3", crate::suites::GREEN_KIND, &names(&["a"]), 1, 1).unwrap();
         assert_eq!(plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod ledger_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_names_each_test_with_its_fix_task() {
+        let tests = vec!["a::x".to_string(), "b::y".to_string()];
+        let note = ledger_note_text(&tests, &|t| (t == "a::x").then_some(77));
+        assert!(note.contains("a::x (fix task #77)"), "{note}");
+        assert!(note.contains("b::y (no fix task yet)"), "{note}");
+        assert_eq!(ledger_note_text(&[], &|_| None), "");
+    }
+
+    #[test]
+    fn a_different_first_error_is_not_matched_and_the_same_one_is() {
+        let held = vec![("t".to_string(), "boom: at /a/b.rs:1:2".to_string())];
+        let same = vec![("t".to_string(), "boom: at /c/d.rs:9:9".to_string())];
+        let other = vec![("t".to_string(), "kaboom: elsewhere".to_string())];
+        let p = vec!["t".to_string()];
+        assert_eq!(ledger_matches(&held, &p, &same, &[]), p);
+        assert!(ledger_matches(&held, &p, &other, &[]).is_empty());
     }
 }
