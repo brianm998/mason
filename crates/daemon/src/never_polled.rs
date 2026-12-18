@@ -55,7 +55,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             message: Some(REASON.into()),
             ..Default::default()
         };
-        match crate::http::retry_task(d, t.id.0, ask) {
+        match crate::http::retry_task_at(d, t.id.0, ask, now) {
             Ok((to, step)) => {
                 let _ = d.store.record_auto_retry(t.id.0, now, REASON);
                 tracing::info!(task = t.id.0, ?to, %step, "restarted a test step whose GitHub run was never polled");
