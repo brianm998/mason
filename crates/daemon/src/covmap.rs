@@ -2946,7 +2946,10 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                 started_at: 1,
             }),
         );
-        // Full `gha` pool: the lease waits in the broker's queue, and is promoted after a
+        // Maintenance class (#3121): behind test and develop work, never promoted, with a
+        // guaranteed minimum runner.
+        d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
+        // Full `gha` pool: the lease waits in the broker's queue; it is not promoted after a
         // bounded wait (this runs on the job's own thread).
         let granted = await_runners(d, id, &dir, "coverage map", 1, &|| {
             tip_of(&p.path, &p.base_ref()) != tip

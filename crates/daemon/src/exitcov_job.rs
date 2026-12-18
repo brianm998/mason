@@ -1120,6 +1120,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 started_at: 1,
             }),
         );
+        d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
         // Full `gha` pool: the lease (WAVE units, not flexible) waits in the broker's queue and
         // keeps its place; after a bounded wait it ranks ahead of task work.
         let granted = crate::covmap::await_runners(d, id, &dir, "exit-script coverage map", WAVE as u32, &|| {
