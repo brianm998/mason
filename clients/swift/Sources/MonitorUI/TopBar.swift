@@ -23,6 +23,32 @@ struct TopBar: View {
     nonisolated(unsafe) static var evaluations = 0
     #endif
 
+    /// The icon buttons after Home: needs you (red with a badge while anything does), graph, timeline, projects, hosts.
+    var pageShortcuts: some View {
+        HStack(spacing: theme.spacingSmall) {
+            ForEach(TopBarShortcut.all, id: \.identifier) { sc in
+                let look = sc.identifier == "nav:needs-you" ? TopBarShortcut.needsYouLook(attention: model.attention) : nil
+                Button { model.go(sc.page) } label: {
+                    Image(systemName: sc.symbol)
+                        .foregroundStyle(look?.useAttentionColour == true ? theme.attention : Color.primary)
+                        .overlay(alignment: .topTrailing) {
+                            if let b = look?.badge {
+                                Text(b).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                                    .lineLimit(1).fixedSize().offset(x: 8, y: -8)
+                            }
+                        }
+                        .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(sc.isSelected(current: model.page) ? Color.accentColor : Color.clear, lineWidth: 2))
+                .touchTarget().hint(sc.help)
+                .accessibilityIdentifier(sc.identifier)
+                .accessibilityAddTraits(sc.isSelected(current: model.page) ? .isSelected : [])
+            }
+        }
+        .fixedSize()
+    }
+
     var body: some View {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
@@ -53,10 +79,15 @@ struct TopBar: View {
     @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
             topBarMascot
-            // Home on top; back and forward in a row under it.
+            // Home on top; back and forward in a row under it; the page shortcuts after Home.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Button { model.goHome() } label: { Label("Home", systemImage: "house") }
-                    .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                HStack(spacing: theme.spacingSmall) {
+                    Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                        .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                    #if os(macOS)
+                    pageShortcuts
+                    #endif
+                }
                 HStack(spacing: theme.spacingSmall) {
                     Button { model.goBack() } label: { Image(systemName: "chevron.left") }
                         .keyboardShortcut("[", modifiers: .command).disabled(!model.canGoBack).touchTarget().hint("Back (⌘[)")
