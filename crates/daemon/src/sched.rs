@@ -105,6 +105,9 @@ pub struct ResourceCfg {
     pub class_order: mason_scheduler::ClassOrder,
     /// Runner units maintenance work is guaranteed, `[order] maintenance_min` (default 1).
     pub maintenance_min: Option<u32>,
+    /// The percent of the free runner units one flexible request takes while others wait,
+    /// `[order] gha_task_share_pct`. `None`: an equal share.
+    pub gha_task_share_pct: Option<u32>,
     /// Origins (`[order] exclusive_origins`) that may take the whole machine with `--exclusive`
     /// when they are not a person. Any other non-person request is bounded to all `compile`
     /// units instead.
@@ -270,6 +273,7 @@ impl Default for ResourceCfg {
             pool_reserve_max_s: DEFAULT_POOL_RESERVE_MAX_S,
             class_order: Default::default(),
             maintenance_min: None,
+            gha_task_share_pct: None,
             exclusive_origins: vec![],
             task_run_hold_max_s: DEFAULT_TASK_RUN_HOLD_MAX_S,
             unblock_credit_s: DEFAULT_UNBLOCK_CREDIT_S,
@@ -321,6 +325,17 @@ pub fn parse_resource_cfg(text: &str) -> Result<ResourceCfg, String> {
                 c.maintenance_min = Some(v.as_integer().filter(|n| *n >= 0).ok_or_else(|| {
                     "resources.toml: order.maintenance_min must be a whole number".to_string()
                 })? as u32);
+                continue;
+            }
+            if key == "order" && name == "gha_task_share_pct" {
+                c.gha_task_share_pct = Some(
+                    v.as_integer()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| {
+                            "resources.toml: order.gha_task_share_pct must be a whole number from 1 to 100"
+                                .to_string()
+                        })? as u32,
+                );
                 continue;
             }
             if key == "order" && name == "pool_reserve_max_s" {
@@ -1489,6 +1504,7 @@ impl Broker {
         if let Some(n) = cfg.maintenance_min {
             ledger.set_maintenance_min(n);
         }
+        ledger.set_gha_task_share_pct(cfg.gha_task_share_pct);
         if cfg.pool_reserve_max_s > 0 {
             ledger.set_pool_reserve_max(Some(cfg.pool_reserve_max_s.saturating_mul(1000)));
         }
@@ -3912,6 +3928,20 @@ impl Broker {
             .iter()
             .filter(|r| r.rank < rank && r.needs.amounts.get(resource).is_some_and(|n| *n > 0))
             .count() as u32
+    }
+
+    /// How many units of `resource` are held by work below the landing band: everything that is
+    /// not a landing batch's own work. A landing run's width counts only these as busy (they
+    /// are what it queues behind); units other waiting requests merely want are not busy.
+    pub fn units_held_below_landing(&self, resource: &str) -> u32 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .holders
+            .iter()
+            .filter(|h| gha_kind(&h.label) != "landing")
+            .map(|h| h.needs.amounts.get(resource).copied().unwrap_or(0))
+            .sum()
     }
 
     /// Does anything that is not a landing batch's work hold a unit of `resource`? A landing
