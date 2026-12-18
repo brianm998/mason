@@ -314,6 +314,8 @@ blocker=$(m task list | sed -n 's/^#\([0-9]*\) .*release blocker.*/\1/p')
 # Force binds to a submitted head, and this task is paused with none: record one as a submit would.
 mkdir -p "$root/d/t/$blocker"; echo '{"head": "0123456789abcdef0123456789abcdef01234567"}' > "$root/d/t/$blocker/change.json"
 m task force "$blocker" --reason "release freeze, owner accepted the risk" >/dev/null
+# the digest is cached for 60 s: wait until it has been made again with the forced landing in it
+wait_for 90 "the digest to show the forced landing" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c digest --days 1 | grep -q 'release freeze, owner accepted the risk'"
 out=$(m digest --days 1)
 echo "$out" | sed 's/^/   /'
 echo "$out" | grep -q "Exploring skipped for"
