@@ -3946,6 +3946,8 @@ fn form_and_start(
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
     let mut singles: Vec<(Wait, String)> = vec![];
+    // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
+    let mut solos: Vec<Wait> = vec![];
     for w in &waiting {
         match flag_of(d, w).as_deref() {
             Some("force") => singles.push((w.clone(), "force".to_string())),
@@ -4007,7 +4009,7 @@ fn form_and_start(
                 if cfg.verify == config::Verify::After && freeze.is_none() {
                     match qualifies_alone(d, pid, &cfg, w) {
                         Ok(()) => {
-                            singles.push((w.clone(), "solo".to_string()));
+                            solos.push(w.clone());
                             continue;
                         }
                         Err(why) => {
@@ -4046,7 +4048,7 @@ fn form_and_start(
         // Nothing for a closed window to form.
         d.landing.lock().close_window.remove(&pid);
     }
-    if normal.is_empty() && singles.is_empty() {
+    if normal.is_empty() && singles.is_empty() && solos.is_empty() {
         // Every waiting task is held behind a freeze: a deliberate hold, not idleness.
         d.landing.lock().idle_ms.remove(&pid);
     }
@@ -4054,6 +4056,7 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
+    let solo_wait = start_solo_group(d, pid, &cfg, solos);
     note_overlaps(d, pid, &normal, &waiting);
     note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
@@ -4181,7 +4184,63 @@ fn form_and_start(
         }
     }
     let left = d.landing.lock().waiting.get(&pid).map_or(0, Vec::len);
-    (left, next_wait)
+    (left, next_wait.or(solo_wait))
+}
+
+/// One batch for every task that qualifies alone and is not kept apart from another in it: one
+/// lint, one build, one push, one post-land run (#3131). Like any batch it runs alongside the
+/// running ones only when their footprints allow; otherwise the tasks stay queued and are looked
+/// at again soon. Returns how long to wait before looking again.
+fn start_solo_group(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    cfg: &LandingConfig,
+    solos: Vec<Wait>,
+) -> Option<Duration> {
+    if solos.is_empty() {
+        return None;
+    }
+    let mut members: Vec<Wait> = vec![];
+    let mut left_out = false;
+    for w in solos {
+        let apart = apart_of(d, pid, w.task.0);
+        if members.iter().any(|m| apart.contains(&m.task.0)) {
+            left_out = true;
+            continue;
+        }
+        members.push(w);
+    }
+    let fp = members
+        .iter()
+        .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let running: Vec<Footprint> = {
+        let g = d.landing.lock();
+        let searching = &g.searching;
+        g.running
+            .get(&pid)
+            .map(|v| {
+                let all: Vec<(Footprint, bool)> = v
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.footprint.clone(),
+                            searching.contains(&(Arc::as_ptr(&r.link) as usize)),
+                        )
+                    })
+                    .collect();
+                plan::holding_lane(&all)
+            })
+            .unwrap_or_default()
+    };
+    if !plan::may_run_alongside(&running, &fp, cfg.parallel) {
+        return Some(Duration::from_secs(1));
+    }
+    for w in &members {
+        take(d, pid, w.task);
+    }
+    start(d, pid, members, cfg.clone(), "solo", None);
+    // Tasks kept apart stay queued for the next group.
+    left_out.then(|| Duration::from_secs(1))
 }
 
 /// Why a batch gave up on a base that kept moving under it.
