@@ -96,8 +96,8 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
     if let Some(on) = d.broker.waits_snapshot().get(&t.id) {
         return Some(format!("for capacity ({on})"));
     }
-    if crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0) {
-        return Some("for a GitHub runner".into());
+    if let Some(on) = pool_wait(&d.cfg.hosts_dir(), t.id.0) {
+        return Some(on);
     }
     match &t.activity {
         Activity::Waiting(WaitReason::Slot) => Some("for a free slot".into()),
@@ -111,6 +111,13 @@ fn waiting(d: &Daemon, t: &Task) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The wait of `task` for a runner pool unit, or for a place when its suite was given back on a
+/// coordinator-only Mac (#3189).
+pub(crate) fn pool_wait(hosts_dir: &std::path::Path, task: u64) -> Option<String> {
+    crate::remote_runs::pool_waiting(hosts_dir, task)
+        .then(|| "for a place (node or GitHub runner)".to_string())
 }
 
 /// The run of `task` that is alive: one open on a node or GitHub, or an agent or command that
@@ -168,4 +175,18 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
         "{what} that showed progress {} min ago",
         quiet / 60_000
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_suite_given_back_on_a_coordinator_is_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(super::pool_wait(dir.path(), 3189), None);
+        let g = crate::remote_runs::waiting_at(dir.path(), 3189, "test_step", "place:cargo");
+        assert!(super::pool_wait(dir.path(), 3189).is_some());
+        assert_eq!(super::pool_wait(dir.path(), 1), None, "keyed by the task");
+        drop(g);
+        assert_eq!(super::pool_wait(dir.path(), 3189), None);
+    }
 }
