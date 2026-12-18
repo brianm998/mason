@@ -1977,17 +1977,29 @@ fn is_selection_note(line: &str) -> bool {
         .any(|p| line.starts_with(p))
 }
 
+/// A line the lint tier writes about a check it left out (`fmt: no Rust in this batch, ...`,
+/// `clippy: already green on this tree ..., not run again`), not output of the lint command.
+fn is_credit_note(line: &str) -> bool {
+    ["fmt:", "clippy:", "conformance:"].iter().any(|p| line.starts_with(p))
+        && (line.ends_with("no cargo lint run") || line.ends_with("not run again"))
+}
+
 /// The first error line of `suite`'s part of a run's notes (`<suite>: <output>`): the first line
 /// that states an error, else the last line of its output, with the lint tier's own header
-/// ("the batch is not lint clean ...") left out. `None` when the notes say nothing of the suite.
+/// ("the batch is not lint clean ...") and its notes on checks it left out left out. `None` when
+/// the notes say nothing of the suite.
 fn suite_error(notes: &[String], suite: &str) -> Option<String> {
     let pre = format!("{suite}:");
-    let text = notes.iter().find_map(|n| n.strip_prefix(&pre))?;
-    let lines: Vec<&str> = text
-        .lines()
+    let lines: Vec<&str> = notes
+        .iter()
+        .filter_map(|n| n.strip_prefix(&pre))
+        .flat_map(str::lines)
         .map(str::trim)
         .filter(|l| {
-            !l.is_empty() && !l.starts_with("the batch is not lint clean") && !is_selection_note(l)
+            !l.is_empty()
+                && !l.starts_with("the batch is not lint clean")
+                && !is_selection_note(l)
+                && !is_credit_note(l)
         })
         .collect();
     if lines.is_empty() {
@@ -19058,6 +19070,22 @@ mod base_red_verdict_tests {
     }
 
     const NOTE: &str = "narrowed to 28 test groups (-p mason-daemon --test daemon_threads) over the batch's 8 changed file(s); the filtered pick is split across runners: estimated 37 min, over 15";
+
+    #[test]
+    fn suite_error_skips_the_lint_notes_on_checks_left_out() {
+        let notes = vec![
+            "lint: fmt: no Rust in this batch, no cargo lint run".to_string(),
+            "lint: clippy: already green on this tree by a whole run (r1), not run again"
+                .to_string(),
+            "lint: the batch is not lint clean\nerror: the base is red".to_string(),
+        ];
+        assert_eq!(
+            suite_error(&notes, "lint").as_deref(),
+            Some("error: the base is red")
+        );
+        // Only credit notes: nothing of the suite's own output.
+        assert_eq!(suite_error(&notes[..2], "lint"), None);
+    }
 
     #[test]
     fn suite_error_skips_the_selection_note_and_finds_no_error() {
