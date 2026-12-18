@@ -45,6 +45,7 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
         "id": x.id, "task": x.task, "project": x.project, "scope": x.scope,
         "reason": x.reason, "owner": x.owner, "deferred": x.deferred,
         "status": x.status, "at": x.at, "how": x.how, "landed": x.landed,
+        "owed": x.owed, "head": x.head,
     })
 }
 
