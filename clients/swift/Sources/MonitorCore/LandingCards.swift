@@ -79,7 +79,8 @@ public enum LandingCards {
         return min(maxWidth, max(minWidth, w))
     }
 
-    static func widthKey(_ project: String) -> String { "landingCard.width:\(project)" }
+    static let widthKeyPrefix = "landingCard.width:"
+    static func widthKey(_ project: String) -> String { widthKeyPrefix + project }
 
     /// The width kept for a project across launches (clamped; the initial width when none).
     public static func width(_ project: String, _ prefs: Preferences) -> Double {
