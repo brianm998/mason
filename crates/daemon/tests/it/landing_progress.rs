@@ -30,6 +30,19 @@ fn line(w: &W, id: u64) -> Option<mason_protocol::BatchLine> {
         .find(|b| b.id == id)
 }
 
+/// Batch progress is kept in process-wide lists keyed by the batch id, and every daemon's store
+/// counts from 1, so a test running beside this one in the binary writes under the same ids.
+/// Ended batches of another project use up the low ids: this world's batches get ids no other
+/// test reaches.
+fn own_batch_ids(w: &W) {
+    for _ in 0..40 {
+        let id = w.d.store.add_batch("other", "", now()).unwrap();
+        w.d.store
+            .set_batch(id, "landed", "", "", "", "", true, now())
+            .unwrap();
+    }
+}
+
 /// A live batch of three members, as the daemon records it, in `step`.
 fn live_batch(w: &W, step: &str) -> u64 {
     let st = &w.d.store;
@@ -122,6 +135,7 @@ fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait()
 #[test]
 fn a_green_batch_never_split_reports_split_round_0_and_verify_round_1() {
     let w = world(TOML, &[]);
+    own_batch_ids(&w);
     let a = w.task("one", &[("x/one.txt", "1")]);
     let b = w.task("two", &[("x/two.txt", "2")]);
     let mut seen = vec![];
