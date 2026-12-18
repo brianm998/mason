@@ -119,7 +119,31 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
             .unwrap_or(0)
     };
     wait_for("the first fix attempt", 120, || count() >= 1);
-    wait_for("the second fix attempt", 120, || count() >= 2);
+    wait_for_reporting(
+        "the second fix attempt",
+        120,
+        || count() >= 2,
+        || {
+            let mut out = String::new();
+            for b in w.d.store.batches(Some("scratch"), 20).unwrap() {
+                out.push_str(&format!(
+                    "batch {} phase {:?} round {} landed {:?} parked {:?} note {:?}\n  splits {:?}\n",
+                    b.id,
+                    b.phase,
+                    b.round,
+                    b.landed,
+                    b.parked,
+                    b.note,
+                    w.d.store.batch_splits(b.id).unwrap()
+                ));
+            }
+            for t in [a, b] {
+                out.push_str(&describe_task(&w.d, t));
+                out.push('\n');
+            }
+            out
+        },
+    );
     wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
     let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()

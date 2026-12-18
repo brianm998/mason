@@ -1104,8 +1104,16 @@ fn decide_here_or_off(f: &Facts) -> Place {
         };
     }
     // A Windows or Linux suite never runs on this Mac: GitHub, or (with none) a wait that ends
-    // as "no result (infrastructure)" in the caller.
-    if let Some(r) = f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref()) {
+    // as "no result (infrastructure)" in the caller. A suite that must stay on this machine
+    // (`remote = false`, a device, `exclusive`) is not a Linux suite because the project's default
+    // runner is: only a runner the suite names itself says what it needs.
+    let stays = shared_stay(f).is_some();
+    let runner = if stays {
+        f.suite_runs_on.as_deref()
+    } else {
+        f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref())
+    };
+    if let Some(r) = runner {
         if let Some(os) = crate::nodes::os_of(r) {
             if os != crate::nodes::Os::Macos
                 && os != f.host_os
@@ -3047,6 +3055,18 @@ mod tests {
             };
             assert_eq!(decide(&f), gh("macos-latest", Source::Global), "{host:?}");
         }
+    }
+
+    #[test]
+    fn a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner() {
+        use crate::nodes::Os;
+        // `remote = false` on a Mac, the project's runner an ubuntu one: the suite stays.
+        let f = Facts {
+            host_os: Os::Macos,
+            suite_remote: false,
+            ..test_plain(Mode::Remote)
+        };
+        assert!(matches!(decide(&f), Place::Local { .. }), "{:?}", decide(&f));
     }
 
     #[test]
