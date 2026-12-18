@@ -372,6 +372,8 @@ struct State {
     /// Per task, how many batches formed while it waited and was left out because of a conflict
     /// (#2824): at the limit it is taken first.
     passed_over: HashMap<u64, u32>,
+    /// The (task, head) pairs whose "not landed alone" line was already logged (#3130).
+    not_alone_said: HashSet<(u64, String)>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -3673,7 +3675,25 @@ fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
         .steps
         .iter()
         .find(|s| s.kind == mason_definition::StepType::Test)?;
-    crate::suites::skip_for(d, task, "", &step.name)
+    let id = crate::suites::skip_for(d, task, "", &step.name)?;
+    // A landing-only testing pause skips tests in landing, but the task's own test step ran or
+    // will run: it is not untested (#3130).
+    let landing_only = d
+        .store
+        .open_debt_snapshot()
+        .ok()
+        .and_then(|s| s.reasons.get(&id).map(|r| crate::testing_pause::landing_only_reason(r)))
+        .unwrap_or(false);
+    (!landing_only).then_some(id)
+}
+
+/// Whether the "not landed alone" line for this task and head is new: true once per pair, so a
+/// task that waits does not log it every tick (#3130).
+pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
+    d.landing
+        .lock()
+        .not_alone_said
+        .insert((task, head.to_string()))
 }
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
@@ -3951,7 +3971,9 @@ fn form_and_start(
                             continue;
                         }
                         Err(why) => {
-                            tracing::info!(task = w.task.0, "not landed alone: {why}");
+                            if not_alone_first(d, w.task.0, &w.head) {
+                                tracing::info!(task = w.task.0, "not landed alone: {why}");
+                            }
                         }
                     }
                 }

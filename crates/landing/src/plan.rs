@@ -59,7 +59,7 @@ pub fn lane_of<'a>(selected: impl IntoIterator<Item = Option<&'a [String]>>) -> 
 }
 
 /// How likely a waiting task is to turn a batch red (#3025). `Maybe` is an ordinary task, a batch
-/// takes at most one `Iffy` one, and a `Never` task lands in a batch of one.
+/// takes at most one `Iffy` one, and a `Never` (untested) task batches only with other `Never` ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Risk {
     #[default]
@@ -371,7 +371,7 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
         }
         return Some(KeptApartKind::Predicted);
     }
-    if a.risk_class() == Risk::Never || b.risk_class() == Risk::Never {
+    if (a.risk_class() == Risk::Never) != (b.risk_class() == Risk::Never) {
         return Some(KeptApartKind::Alone);
     }
     if apart(a, b) {
@@ -405,8 +405,7 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
 /// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
 /// they change the same behaviour (see [`Footprint::same_behaviour`]).
 fn apart(a: &Candidate, b: &Candidate) -> bool {
-    a.risk_class() == Risk::Never
-        || b.risk_class() == Risk::Never
+    (a.risk_class() == Risk::Never) != (b.risk_class() == Risk::Never)
         || (a.risk_class() == Risk::Iffy && b.risk_class() == Risk::Iffy)
         || a.apart_from.contains(&b.id)
         || b.apart_from.contains(&a.id)
@@ -1745,7 +1744,7 @@ mod tests {
             cand(3, 3, 0),
             risky(4, 4, Risk::Never),
         ];
-        assert_eq!(batches(&w), vec![vec![1, 3], vec![2], vec![4]]);
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2, 4]]);
         let first = [risky(1, 1, Risk::Never), cand(2, 2, 0)];
         assert_eq!(select(&first, 0, 3), vec![1]);
     }
@@ -1803,12 +1802,13 @@ mod tests {
     fn select_skips_an_untested_task_behind_a_tested_one_and_takes_the_rest() {
         let w = [cand(1, 1, 0), untested(2, 2), cand(3, 3, 0), untested(4, 4)];
         assert_eq!(select(&w, 0, 3), vec![1, 3]);
+        assert_eq!(select(&w[1..], 0, 3), vec![2, 4]);
     }
 
     #[test]
     fn an_untested_first_task_still_drains_the_queue() {
         let w = [untested(1, 1), untested(2, 2), cand(3, 3, 0)];
-        assert_eq!(batches(&w), vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(batches(&w), vec![vec![1, 2], vec![3]]);
     }
 
     fn laned(id: u64, lane: Lane) -> Candidate {
