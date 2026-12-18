@@ -59,7 +59,7 @@ fn waiting(d: &Daemon, n: usize) {
 
 #[test]
 fn a_flexible_grant_gets_a_fair_share_while_others_wait() {
-    let (_s, d, own) = world();
+    let (_s, d, _own) = world();
     let full = take(&d, 900, "#900 other", 8, false);
     let a = ask(&d, 1);
     let b = ask(&d, 2);
@@ -74,7 +74,7 @@ fn a_flexible_grant_gets_a_fair_share_while_others_wait() {
 
 #[test]
 fn a_flexible_grant_gets_all_its_shards_when_the_pool_is_idle() {
-    let (_s, d, own) = world();
+    let (_s, d, _own) = world();
     let l = take(&d, 1, "#1 check", 8, true);
     assert_eq!(l.granted_runners(), Some(8));
 }
@@ -95,7 +95,11 @@ fn a_grant_below_the_minimum_gives_its_unit_back_while_it_waits() {
     });
     waiting(&d, 1);
     assert!(grant.units().is_empty(), "it holds nothing while it waits");
-    assert_eq!(d.broker.used("gha"), 7 + own, "only the other task's units are held");
+    assert_eq!(
+        d.broker.used("gha"),
+        7 + own,
+        "only the other task's units are held"
+    );
     drop(other);
     assert!(rx.recv_timeout(Duration::from_secs(60)).unwrap());
     h.join().unwrap();
@@ -104,7 +108,7 @@ fn a_grant_below_the_minimum_gives_its_unit_back_while_it_waits() {
 
 #[test]
 fn landing_width_counts_only_units_held_below_landing() {
-    let (_s, d, own) = world();
+    let (_s, d, _own) = world();
     // Six units are held by a check and a request waits for more: the width still sees the
     // two free, where it used to see none because someone waited.
     let _check = take(&d, 900, "#900 check", 6, false);
