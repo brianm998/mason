@@ -3102,27 +3102,45 @@ fn part_log(log: &Path, shard: u32) -> PathBuf {
     log.with_extension(format!("shard-{shard}.log"))
 }
 
+/// What [`ensure_units_held`] decided.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// The grant holds the units: push.
+    Yes,
+    /// Told to stop while it waited for them again.
+    Stopped,
+    /// The grant holds none and has no lease to ask with: nothing is pushed (#3116).
+    NoLease,
+}
+
 /// A run is pushed only while its grant holds its units (#1957): a grant that has a lease behind
-/// it and gave them back asks again first. `false`: told to stop while it waited. A grant with
-/// no lease behind it cannot ask; that is logged, so the path is findable.
+/// it and gave them back asks again first. [`Held::Stopped`]: told to stop while it waited. A grant
+/// with no lease behind it cannot ask, and its run is not pushed: an unheld run oversubscribes the
+/// pool until the reconcile finds it. The refusal is logged with the caller that made the grant.
 fn ensure_units_held(
     grant: &Grant,
     st: &State,
     id: &str,
     stop: &dyn Fn() -> Option<StopWhy>,
-) -> bool {
+) -> Held {
     let units = units_for(&st.runs_on, st.shards.len().max(1) as u32);
     if grant.holds_for(&units) {
-        return true;
+        return Held::Yes;
     }
     if grant.giver().is_some() {
-        return grant.regain(units, stop);
+        return if grant.regain(units, stop) {
+            Held::Yes
+        } else {
+            Held::Stopped
+        };
     }
     tracing::warn!(
         id,
-        "pushing a run whose grant holds no runner units and has no lease to ask with"
+        caller = grant.origin(),
+        ?units,
+        "refusing to push a run whose grant holds no runner units and has no lease to ask with"
     );
-    true
+    Held::NoLease
 }
 
 /// Run `spec` on GitHub, or collect the run a record in `dir` says is already made. `stop` is
@@ -3217,9 +3235,21 @@ pub fn execute(
             let _ = std::fs::remove_file(&rec);
             return Ok(Outcome::Stopped(why));
         }
-        if !ensure_units_held(grant, &st, &spec.id, stop) {
-            let _ = std::fs::remove_file(&rec);
-            return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Skipped)));
+        match ensure_units_held(grant, &st, &spec.id, stop) {
+            Held::Yes => {}
+            Held::Stopped => {
+                let _ = std::fs::remove_file(&rec);
+                return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Skipped)));
+            }
+            Held::NoLease => {
+                let _ = std::fs::remove_file(&rec);
+                return Err(Fail::Error(format!(
+                    "not pushing {}: no runner units are held for it and there is no lease to ask \
+                     for them (made by {})",
+                    spec.id,
+                    grant.origin()
+                )));
+            }
         }
         if let Err(e) = push(site, &st) {
             let _ = std::fs::remove_file(&rec);
@@ -4640,6 +4670,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
+    origin: &'static str,
 }
 
 impl std::fmt::Debug for Grant {
@@ -4662,18 +4694,33 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                origin: "lease",
             })),
         }
     }
     /// A run that is already out (its record exists) or is collected, or one that takes local
     /// slots: nothing new is pushed.
     pub fn attached() -> Self {
-        Grant::default()
+        Grant::unplumbed("attached")
     }
     /// A caller whose lease is not passed down to the push yet: its units are held by an
     /// enclosing hold that this function cannot see. Each use is a remaining gap of #818.
-    pub fn unplumbed(_why: &'static str) -> Self {
-        Grant::default()
+    pub fn unplumbed(why: &'static str) -> Self {
+        Grant {
+            inner: Arc::new(std::sync::Mutex::new(GrantInner {
+                origin: why,
+                ..Default::default()
+            })),
+        }
+    }
+    /// Which constructor or caller made this grant (for the log of a refused push).
+    pub fn origin(&self) -> &'static str {
+        let o = self.lock().origin;
+        if o.is_empty() {
+            "default"
+        } else {
+            o
+        }
     }
     /// The units of a lease someone else keeps (the test step's): this grant can give them
     /// back and ask for them again, but does not own the lease (#820).
@@ -5068,6 +5115,27 @@ pub fn fallback_lease_for_batch(
     }
     tracing::info!(project, %label, ?uses, "no GitHub runner: queueing for this machine's slots as the batch (fallback = local)");
     batch_lease(d, project, owner, crate::sched::needs_of(uses, None), label)
+}
+
+/// The grant a run bound for GitHub pushes under when its caller has no lease behind it (#3116):
+/// `grant` itself when it holds `units` or can ask for them; else a lease for `units` asked of the
+/// broker, waiting as the run's task does. `Err`: the wait was ended.
+pub fn grant_for_push(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    units: &std::collections::BTreeMap<String, u32>,
+    label: &str,
+    grant: Grant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Grant, String> {
+    if grant.giver().is_some() || grant.holds_for(units) {
+        return Ok(grant);
+    }
+    match fallback_lease_under(d, project, task, units, label, &grant, stopped)? {
+        Some(l) => Ok(Grant::of(l)),
+        None => Ok(grant),
+    }
 }
 
 /// The rank of a fallback run: its task's own when the task is in a step, else the debts band
@@ -10033,7 +10101,7 @@ mod tests {
             ..Default::default()
         };
         let held = Grant::borrowed(None, units_for("ubuntu-latest", 2));
-        assert!(ensure_units_held(&held, &st, "x", &|| None));
+        assert_eq!(ensure_units_held(&held, &st, "x", &|| None), Held::Yes);
         assert!(!Grant::attached().holds_for(&units_for("ubuntu-latest", 2)));
     }
 
