@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 mod debts;
 mod evidence;
 mod full;
+mod green;
 mod judge;
 mod narrow;
 mod run;
@@ -49,6 +50,7 @@ mod run;
 pub use self::debts::*;
 pub use self::evidence::*;
 pub use self::full::*;
+pub use self::green::*;
 use self::judge::base_red;
 pub use self::judge::*;
 pub use self::narrow::*;
@@ -1386,13 +1388,46 @@ fn run_suite_credited(
                     .collect();
                 let mut none_selected = false;
                 let mut in_place_passed: Vec<String> = vec![];
-                let rerun = if failures.is_empty() || yielding || selectable.is_empty() {
+                // What the known-red ledger holds for this suite, unexpired and failing the way
+                // it did at the base: red on develop already, so a landing batch is not blamed for it and need not prove it
+                // again (a batch red only on these used to be split anyway). A trusted run
+                // (task step or landing) neither reruns these nor runs them at the base: some
+                // fail only after a 900 s timeout, and each used to cost three runs. One whose
+                // first error differs from the ledger's is not matched, so it is rerun and
+                // judged as before (decision 2939).
+                let errors = failure_errors(&j.results, &j.output, failures);
+                // A fix task's own ledger tests are never excused by the ledger: they are rerun
+                // and judged as before, or a fix that fixed nothing would land.
+                let ledger_skip: Vec<String> = quarantined
+                    .iter()
+                    .cloned()
+                    .chain(who.task.map_or(vec![], |(t, _)| {
+                        crate::basecheck::own_tests(&d.store, &suite.name, t.0)
+                    }))
+                    .collect();
+                let ledger_early: Vec<String> = if who.trust_base && !yielding {
+                    let passed_in_place = in_place_marks(&j.output).0;
+                    let candidates: Vec<String> = selectable
+                        .iter()
+                        .filter(|t| !passed_in_place.contains(t))
+                        .cloned()
+                        .collect();
+                    ledger_red_tests(d, &suite.name, &candidates, &errors, &ledger_skip, now_ms())
+                } else {
+                    vec![]
+                };
+                let rerun_names: Vec<String> = selectable
+                    .iter()
+                    .filter(|t| !ledger_early.contains(t))
+                    .cloned()
+                    .collect();
+                let rerun = if failures.is_empty() || yielding || rerun_names.is_empty() {
                     None
                 } else {
                     let from = now_ms();
                     // A sharded cargo run already ran its failed tests again where it was built:
                     // only the names it did not mark go to a new job (decision 2754).
-                    let (r, passed_here) = rerun_with_marks(&j.output, &selectable, |names| {
+                    let (r, passed_here) = rerun_with_marks(&j.output, &rerun_names, |names| {
                         rerun_failing(who, suite, cwd, names, attempt, dev.as_ref())
                     });
                     in_place_passed = passed_here;
@@ -1400,6 +1435,8 @@ fn run_suite_credited(
                     match r {
                         Rerun::Ran(mut v) => {
                             v.extend(failures.iter().filter(|f| is_synthetic_case(f)).cloned());
+                            // The ledger's reds were not rerun: they still fail.
+                            v.extend(ledger_early.iter().cloned());
                             Some(v)
                         }
                         Rerun::Unclear => None,
@@ -1505,7 +1542,7 @@ fn run_suite_credited(
                             repo_lock,
                             dev.as_ref(),
                             tpl,
-                            &selectable,
+                            &rerun_names,
                         ),
                         _ => AtBase::NoneSelected,
                     };
@@ -1531,15 +1568,12 @@ fn run_suite_credited(
                         .collect(),
                     None => failures.clone(),
                 };
-                // What the known-red ledger holds for this suite, unexpired and failing the way
-                // it did at the base: red on develop already, so a landing batch is not blamed for it and need not prove it
-                // again (a batch red only on these used to be split anyway).
-                let errors = failure_errors(&j.results, &j.output, failures);
-                let ledger_red: Vec<String> = if who.task.is_none() && who.trust_base {
-                    ledger_red_tests(d, &suite.name, &persistent, &errors, &quarantined, now_ms())
+                let ledger_red: Vec<String> = if who.trust_base {
+                    ledger_red_tests(d, &suite.name, &persistent, &errors, &ledger_skip, now_ms())
                 } else {
                     vec![]
                 };
+                let ledger_note = ledger_excused_note(d, &suite.name, &ledger_red);
                 // A known-red failure needs no base run: the ledger already excuses it.
                 let unexcused = persistent
                     .iter()
@@ -1752,7 +1786,7 @@ fn run_suite_credited(
                     ran.ran_on.as_deref(),
                     &errors,
                 );
-                let fixes = format!("{fixes}{absent_note}");
+                let fixes = format!("{fixes}{absent_note}{ledger_note}");
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());

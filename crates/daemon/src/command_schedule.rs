@@ -111,7 +111,7 @@ pub fn run(
             d.broker
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
-        let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now, 0, false);
+        let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now, 0, false).maintenance();
         match d.broker.acquire_beside(
             mason_core::TaskId(0),
             &format!("schedule {key}"),

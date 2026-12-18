@@ -10940,6 +10940,16 @@ impl Runner {
                 ));
                 continue;
             }
+            // A whole run of the suite on this tree (the test step's, a check's, post-land's)
+            // built it (#3124).
+            if let Some(run) =
+                crate::suites::built_on_tree(&d.store, &self.project().id, def, suite, &tree)
+            {
+                out.notes.push(format!(
+                    "{name}: this exact tree was built by a whole run ({run}), not built again"
+                ));
+                continue;
+            }
             let build = match crate::suites::with_project_test(suite, project_test.as_deref()) {
                 Ok(s) => s.build,
                 // A definition that cannot say what to build is not a red of the tree: the batch
@@ -14801,7 +14811,14 @@ impl Runner {
         a: &Assembled,
         failed: &[String],
     ) -> Vec<String> {
-        let all = self.suites_for(def, batch, a);
+        let mut all = self.suites_for(def, batch, a);
+        // An immune batch's regression set is added to its verification by the batch itself, not
+        // by the pick (decision 2756): a probe of a half must run it too, or every half reads
+        // green and the red task lands (regression_set).
+        let reg = "regression".to_string();
+        if failed.contains(&reg) && def.testing.suite(&reg).is_some() && !all.contains(&reg) {
+            all.push(reg);
+        }
         let red: Vec<String> = all.iter().filter(|n| failed.contains(n)).cloned().collect();
         if red.is_empty() {
             all
