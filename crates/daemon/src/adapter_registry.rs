@@ -39,6 +39,9 @@ pub struct Build<'a> {
     /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
     /// a placeholder token and reads no default env file.
     pub local_endpoint: Option<String>,
+    /// A binary to run instead of the project's own key or the bare name: the one another
+    /// project uses for the adapter, when this project has none that resolves.
+    pub bin: Option<PathBuf>,
 }
 
 /// One adapter's description.
@@ -91,7 +94,7 @@ fn agy_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::antigravity::AntigravityAdapter;
-    let bin = agy_bin(b.project).unwrap_or_else(|| PathBuf::from("agy"));
+    let bin = b.bin.clone().or_else(|| agy_bin(b.project)).unwrap_or_else(|| PathBuf::from("agy"));
     let mut a = AntigravityAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -107,7 +110,7 @@ fn copilot_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_copilot(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::copilot::CopilotAdapter;
-    let bin = copilot_bin(b.project).unwrap_or_else(|| PathBuf::from("copilot"));
+    let bin = b.bin.clone().or_else(|| copilot_bin(b.project)).unwrap_or_else(|| PathBuf::from("copilot"));
     let mut a = CopilotAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -123,7 +126,7 @@ fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::claude::ClaudeAdapter;
-    let bin = claude_bin(b.project).unwrap_or_else(|| PathBuf::from("claude"));
+    let bin = b.bin.clone().or_else(|| claude_bin(b.project)).unwrap_or_else(|| PathBuf::from("claude"));
     let mut a = ClaudeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -147,7 +150,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
 
 fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::codex::CodexAdapter;
-    let bin = codex_bin(b.project).unwrap_or_else(|| PathBuf::from("codex"));
+    let bin = b.bin.clone().or_else(|| codex_bin(b.project)).unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -159,7 +162,7 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
 
 fn build_opencode(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::opencode::OpencodeAdapter;
-    let bin = opencode_bin(b.project).unwrap_or_else(|| PathBuf::from("opencode"));
+    let bin = b.bin.clone().or_else(|| opencode_bin(b.project)).unwrap_or_else(|| PathBuf::from("opencode"));
     let mut a = OpencodeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);

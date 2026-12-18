@@ -16,7 +16,7 @@ use mason_store::state_name;
 
 /// The sections of the sidebar, in order. Needs-you comes first and is not a
 /// state of its own: it is `needs_attention`.
-const ORDER: [State; 11] = [
+pub(crate) const ORDER: [State; 11] = [
     State::NeedsAttention,
     State::Queued,
     State::Exploring,
@@ -55,14 +55,14 @@ fn title_of(s: State) -> &'static str {
 
 /// The text on a count tile: the state name with spaces, except that
 /// needs_attention reads "stuck". The sidebar title is separate (`title_of`).
-fn tile_label_of(s: State) -> String {
+pub(crate) fn tile_label_of(s: State) -> String {
     match s {
         State::NeedsAttention => "stuck".into(),
         _ => state_name(s).replace('_', " "),
     }
 }
 
-fn tooltip_of(s: State) -> &'static str {
+pub(crate) fn tooltip_of(s: State) -> &'static str {
     match s {
         State::NeedsAttention => {
             "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
@@ -81,7 +81,7 @@ fn tooltip_of(s: State) -> &'static str {
     }
 }
 
-fn wants_you(s: State) -> bool {
+pub(crate) fn wants_you(s: State) -> bool {
     matches!(s, State::NeedsAttention | State::Failed | State::Proposed)
 }
 
@@ -640,7 +640,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Does the task belong in sidebar section `s`? Each task is in exactly one.
-    fn in_section(&self, t: &Task, s: State) -> bool {
+    pub(crate) fn in_section(&self, t: &Task, s: State) -> bool {
         if s == State::NeedsAttention {
             self.needs_you(t)
         } else {
@@ -996,6 +996,9 @@ impl<'a> Ctx<'a> {
                 activity = format!("Force {state} {head}{time} · {activity}");
             }
         }
+        // What "Move to another provider" would do for a session waiting at a limit, decided
+        // here by the same code the move command uses.
+        let move_offer = crate::moves::offer_in(self.d, self.w, t.id.0);
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
@@ -1096,6 +1099,8 @@ impl<'a> Ctx<'a> {
                 .get(&t.id.0)
                 .map_or_else(String::new, |n| issue_page(self.d, t.project, *n)),
             active_github,
+            move_offered: move_offer.offered,
+            move_refusal: move_offer.refusal,
         }
     }
 
@@ -2419,9 +2424,14 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn landing(&self, project: &str) -> LandingView {
+        self.landing_scoped(project, &self.projects)
+    }
+
+    /// The landing view for `project` among the selected `projects` (empty: all of them).
+    pub(crate) fn landing_scoped(&self, project: &str, projects: &[String]) -> LandingView {
         let in_scope = |p: &str| {
             (project.is_empty() || p == project)
-                && (self.projects.is_empty() || self.projects.iter().any(|x| x == p))
+                && (projects.is_empty() || projects.iter().any(|x| x == p))
         };
         let freezes: Vec<FreezeLine> = self
             .d
@@ -3727,6 +3737,7 @@ impl<'a> Ctx<'a> {
             ViewKind::TestingPauseOptions => Body::TestingPauseOptions(
                 crate::testing_pause_view::options(self, self.single_project(project)),
             ),
+            ViewKind::Projects => Body::Projects(crate::projects_view::projects(self)),
             ViewKind::Usage => Body::Usage(self.usage()),
             ViewKind::Editor => Body::Editor(self.editor(project, step)),
             ViewKind::CpuHistory => Body::CpuHistory(self.d.cpu_history(
@@ -6450,5 +6461,63 @@ mod freeze_tests {
         assert!(lifting_text("aaaa", Some(&run(Some("success")))).contains("finished success"));
         assert_eq!(lifting_text("bbbbbbbbbb", Some(&run(None))), "");
         assert_eq!(lifting_text("aaaa", None), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Provider;
+    use crate::moves::{pick, MoveOffer};
+    use crate::providers::{Account, Billing};
+    use crate::proxy::{AccountState, Request};
+    use std::collections::BTreeMap;
+
+    fn accounts() -> [Account; 2] {
+        let mut a = Account::plain("codex", Provider::Claude, Billing::Subscription);
+        a.priority = Some(1);
+        let mut b = Account::plain("claude", Provider::Claude, Billing::Subscription);
+        b.priority = Some(2);
+        [a, b]
+    }
+
+    fn states() -> BTreeMap<String, AccountState> {
+        ["codex", "claude"]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    AccountState {
+                        free: 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_waiting_row_has_no_move_offer_when_the_project_is_pinned() {
+        // Claude accepts, but the project is pinned to the account the session waits on: an
+        // unattended (unforced) move stays inside the pin.
+        let req = Request {
+            step: "develop".into(),
+            adapters: vec![Provider::Claude],
+            pin: Some("codex".into()),
+            ..Default::default()
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, false));
+        assert!(o.offered.is_empty(), "{o:?}");
+        assert!(!o.refusal.is_empty());
+        // The owner's Move (what the row's button does, decision 2907) sets the pin aside, so
+        // the row offers it.
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, true));
+        assert_eq!(o.offered, "claude", "{o:?}");
+        // Not pinned: the same accounts offer the move either way.
+        let free = Request {
+            pin: None,
+            ..req
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None, false));
+        assert_eq!(o.offered, "claude");
     }
 }

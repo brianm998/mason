@@ -51,7 +51,7 @@ private fun LandedColumnView(model: MonitorModel, c: LandedColumn) {
     val theme = LocalTheme.current
     val density = LocalDensity.current
     val size = model.taskCardSize(TaskCardGrid.LANDED_VIEW, fallback = TaskCardGrid.LANDED_DEFAULT)
-    val cardWidth = TaskCardGrid.landedCardWidth(size).dp
+    val cardWidth = TaskCardGrid.landedCardWidth(size, theme.scale).dp
     // Read when the view is drawn (each LANDED push redraws it): "5 min ago" needs no ticking clock.
     val now = model.daemonNow()
     fun drag(left: Boolean) = { px: Float -> model.setCardWidth(c.project, LandingCards.dragged(model.cardWidth(c.project), px / density.density.toDouble(), left)) }
