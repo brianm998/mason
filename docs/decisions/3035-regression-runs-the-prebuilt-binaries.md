@@ -1,5 +1,6 @@
-<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # 3035: the regression suite runs the binaries its one prebuild made
+
+Decision: the regression script runs the test binaries its one `--no-run` build made, and streams output.
 
 Status: accepted (task #3232). Amends 2989.
 
