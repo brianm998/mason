@@ -283,6 +283,8 @@ pub fn permanent_launch_failure(said: &str) -> bool {
 pub struct Holds {
     held: Mutex<HashMap<(ProjectId, &'static str), Hold>>,
     borrowed: Mutex<HashMap<(ProjectId, &'static str), PathBuf>>,
+    /// The last readiness of each allowed (project, adapter) pair that is failing (task 3151).
+    gaps: Mutex<HashMap<(ProjectId, &'static str), Vec<String>>>,
 }
 
 type HeldMap = HashMap<(ProjectId, &'static str), Hold>;
@@ -457,6 +459,7 @@ pub fn check_all(d: &Daemon) {
     for (pid, p) in d.projects() {
         d.agent_holds.look(pid, p, false, &peers);
     }
+    refresh_gaps(d);
 }
 
 /// Why the project is held (none of its adapters can start), as the last look found it. Does
@@ -654,7 +657,147 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         .collect::<Vec<_>>();
     let mut list = list;
     list.extend(quiet);
+    list.extend(gap_notices(d));
     list
+}
+
+/// Whether one adapter can serve one project (task 3151).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pair {
+    /// Every check passed.
+    Ready,
+    /// The project's `agents_deny` (or the daemon's `[agents] deny`) names it: not a gap.
+    Denied,
+    /// Allowed, but not in the project's `agents` now (an explicit list leaves it out, or the
+    /// default set skipped it for want of an account): not a gap, said why.
+    Idle(String),
+    /// Each thing to fix.
+    Failing(Vec<String>),
+}
+
+impl Pair {
+    /// One line for a table cell or a doctor finding.
+    pub fn text(&self) -> String {
+        match self {
+            Pair::Ready => "ready".into(),
+            Pair::Denied => "denied".into(),
+            Pair::Idle(why) => format!("not used ({why})"),
+            Pair::Failing(v) => format!("FAILING: {}", v.join("; ")),
+        }
+    }
+}
+
+/// Run the readiness checks for `adapter` on project `p`: the CLI resolves (its own key, the
+/// PATH, or another project's binary), an account serves it, the egress allowlist has the API
+/// host, and the tier mapping files are good. Whether the project's skills load for the adapter
+/// and whether the definition's steps map are not checked here: a tier with no row runs on the
+/// CLI's own default model, which is usable.
+pub fn pair_readiness(
+    p: &ProjectCfg,
+    adapter: Provider,
+    peers: &[&ProjectCfg],
+    accounts: &[crate::providers::Account],
+    config_dir: &Path,
+) -> Pair {
+    let ag = p.agent();
+    if ag.agents_deny.contains(&adapter) {
+        return Pair::Denied;
+    }
+    if !ag.adapters().contains(&adapter) {
+        let why = if ag.agents_explicit {
+            "not in `agents`"
+        } else {
+            "no account serves it"
+        };
+        return Pair::Idle(why.into());
+    }
+    let d = crate::adapter_registry::desc(adapter);
+    let mut bad = vec![];
+    if let Err(e) = resolve_adapter(p, adapter, peers) {
+        bad.push(format!("`{}` cannot be run ({e}); set `{}`", d.name, d.bin_key));
+    }
+    if !accounts.iter().any(|a| {
+        a.adapter == adapter && (ag.accounts.is_empty() || ag.accounts.contains(&a.name))
+    }) {
+        bad.push(format!("no account in providers.toml serves `{}`", d.name));
+    }
+    if let Some(list) = &ag.network_allow {
+        if !mason_adapters::egress::decide(d.default_host, 443, list) {
+            bad.push(format!(
+                "the network allowlist lacks {}; add it to `network_hosts`",
+                d.default_host
+            ));
+        }
+    }
+    let e = crate::tiermap::effective(config_dir, adapter, &p.overlay_text);
+    bad.extend(e.problems);
+    if bad.is_empty() {
+        Pair::Ready
+    } else {
+        Pair::Failing(bad)
+    }
+}
+
+/// The project against every registered adapter, in registry order.
+pub fn matrix(
+    p: &ProjectCfg,
+    peers: &[&ProjectCfg],
+    accounts: &[crate::providers::Account],
+    config_dir: &Path,
+) -> Vec<(Provider, Pair)> {
+    crate::adapter_registry::ADAPTERS
+        .iter()
+        .map(|a| {
+            let prov = Provider::from_registered(a.name);
+            (prov, pair_readiness(p, prov, peers, accounts, config_dir))
+        })
+        .collect()
+}
+
+/// Look at every project against every adapter and keep what fails. Run at start and whenever
+/// the projects or their definitions are read again.
+pub fn refresh_gaps(d: &Daemon) {
+    let peers = d.registered();
+    let accounts = d.accounts.get();
+    let mut now = HashMap::new();
+    for (pid, p) in d.projects() {
+        for (a, pair) in matrix(p, &peers, accounts, &d.cfg.config_dir) {
+            if let Pair::Failing(v) = pair {
+                now.insert((pid, a.name()), v);
+            }
+        }
+    }
+    *d.agent_holds.gaps.lock().unwrap_or_else(|e| e.into_inner()) = now;
+}
+
+/// `provider-gap:<project>:<adapter>`: one notice for each failing pair. Never holds anything.
+pub fn gap_notices(d: &Daemon) -> Vec<(String, String, String)> {
+    let gaps = d.agent_holds.gaps.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(String, String, String)> = d
+        .projects()
+        .into_iter()
+        .flat_map(|(pid, p)| {
+            gaps.iter()
+                .filter(move |((q, _), _)| *q == pid)
+                .map(|((_, a), v)| {
+                    (
+                        format!("provider-gap:{}:{a}", p.id),
+                        "notice".to_string(),
+                        format!(
+                            "{}: provider {a} does not work here: {}. This is a MASON bug unless \
+                             you mean to turn the provider off: then list it in `agents_deny` \
+                             (project file) or `[agents] deny` (daemon.toml). Tasks run on the \
+                             project's other providers meanwhile",
+                            p.id,
+                            v.join("; ")
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 #[cfg(all(test, unix))]
@@ -844,5 +987,69 @@ mod tests {
         assert!(!holds.look(pid, &p, false, &[&p]));
         assert_eq!(holds.startable(pid, p.agent().adapters()).len(), 2);
         assert!(holds.adapter_notices(pid, &p, Path::new("/c")).is_empty());
+    }
+
+    fn stub_all(dir: &Path) {
+        for n in crate::adapter_registry::names() {
+            file(dir, n, "#!/bin/sh\n", 0o755);
+        }
+    }
+
+    fn accts_for(names: &[&'static str]) -> Vec<crate::providers::Account> {
+        names
+            .iter()
+            .map(|n| {
+                let a = Provider::from_registered(n);
+                crate::providers::Account::plain(
+                    n,
+                    a,
+                    crate::adapter_registry::desc(a).billing[0],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readiness_flags_each_failing_pair() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "claude", "#!/bin/sh\n", 0o755);
+        let cfg = tempfile::tempdir().unwrap();
+        // claude is fine; codex has no binary and no account; the allowlist lacks its host.
+        let p = both(
+            "w",
+            "sandbox = \"sandbox-exec\"\nnetwork = \"allowlist\"\nnetwork_hosts = [\"api.anthropic.com\"]\n",
+            t.path(),
+        );
+        let accts = accts_for(&["claude"]);
+        let m = matrix(&p, &[&p], &accts, cfg.path());
+        let get = |n: &str| m.iter().find(|(a, _)| a.name() == n).unwrap().1.clone();
+        assert_eq!(get("claude"), Pair::Ready);
+        let Pair::Failing(v) = get("codex") else { panic!("codex should fail") };
+        assert!(v.iter().any(|x| x.contains("cannot be run")), "{v:?}");
+        assert!(v.iter().any(|x| x.contains("no account")), "{v:?}");
+        assert!(v.iter().any(|x| x.contains("allowlist")), "{v:?}");
+        // Not in the explicit list: idle, never a gap.
+        assert!(matches!(get("agy"), Pair::Idle(_)));
+        assert_eq!(m.len(), crate::adapter_registry::ADAPTERS.len());
+    }
+
+    #[test]
+    fn denied_provider_is_not_a_gap() {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "claude", "#!/bin/sh\n", 0o755);
+        let cfg = tempfile::tempdir().unwrap();
+        let p = proj(
+            "w",
+            &format!(
+                "agents_deny = [\"codex\"]\n[agent_env]\nPATH = \"{}\"\n",
+                t.path().display()
+            ),
+        );
+        let m = matrix(&p, &[&p], &accts_for(&["claude"]), cfg.path());
+        let codex = m.iter().find(|(a, _)| a.name() == "codex").unwrap();
+        assert_eq!(codex.1, Pair::Denied);
+        assert!(!m
+            .iter()
+            .any(|(a, x)| a.name() == "codex" && matches!(x, Pair::Failing(_))));
     }
 }
