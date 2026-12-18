@@ -1170,6 +1170,7 @@ s3128.sh	e2e	-p mason-daemon --test it -- trust_review_view	^Summary:  ;; review
 s313.sh	text-lint	-	return windows_free_memory_mb ;; drop(first)	n	n	-	-
 s3135.sh	e2e	-	ConflictPlan.badges ;; ConflictPlan.badges ;; ^\[feature.landing-conflict-plan\]	n	n	-	-
 s3138.sh	e2e	-	groups ;; graph_layout\|pickGraphLayout	n	n	-	-
+s3140.sh	cargo-manifest	-p mason-daemon --lib -- --exact suites::evidence::landing_credit_tests::a_rerun_on_the_same_tree_leaves_out_the_passes_ ;; -p mason-daemon --lib -- --exact suites::evidence::landing_credit_tests::a_known_red_name_is_run_whatever_a_row_says ;; -p mason-daemon --lib -- --exact suites::evidence::landing_credit_tests::a_suite_whose_every_test_is_credited_is_not_run ;; -p mason-daemon --test it -- --exact evidence_landing::the_rerun_of_a_red_batch_skips_the_first_runs_passes_minus_its_fa	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s317.sh	wrapper	-	fn llm_holders ;; llm_holders ;; failed on all 2 runs: alpha ;; compile_jobs 1	n	n	-	-
 s318.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/tests/portable-timeout.sh
 s320.sh	cargo-manifest	-p mason-pipeline --bin mason open_session_tests ;; -p mason-daemon --test it the_resume_command_is_the_providers_own	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
