@@ -72,6 +72,12 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
 /// The reason a silent test step's automatic restart is recorded with.
 pub const SILENT_REASON: &str = "silent test step: no run open and no wait, restarted";
 
+/// Is a step with this run and wait silent: neither live nor waiting? A step waiting for a place
+/// is not (#3189).
+pub(crate) fn is_silent(live: &Option<String>, waiting: &Option<String>) -> bool {
+    live.is_none() && waiting.is_none()
+}
+
 /// Restart each testing task whose open test run is older than `stuck_min_ms` and which the
 /// restart guard finds neither live (its host silent past `host_silent`, nothing open on a node or
 /// GitHub) nor waiting (capacity, a runner, a heat-shed hold, a paused provider, approval). Once per
@@ -100,7 +106,7 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             continue;
         }
         let facts = crate::restartguard::facts_at(d, w, t, now);
-        if facts.live.is_some() || facts.waiting.is_some() {
+        if !is_silent(&facts.live, &facts.waiting) {
             continue;
         }
         // Say what the step was waiting for, before it starts again.
@@ -111,10 +117,18 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             .find(|s| !s.is_empty())
             .unwrap_or_else(|| "test".into());
         let quiet_min = now.saturating_sub(run.started_at.0) / 60_000;
+        // The last progress line, so a wrong restart can be told from a hung host (#3189).
+        let last = d
+            .progress_of_task(t.id)
+            .into_iter()
+            .map(|p| p.message)
+            .find(|m| !m.is_empty())
+            .map(|m| format!("; last progress: {m}"))
+            .unwrap_or_default();
         if let Some(id) = w.open_run(t.id) {
             d.progress_report(id, |p, at| {
                 p.set_message(
-                    &format!("no job running for {suite}; step open {quiet_min} min"),
+                    &format!("no job running for {suite}; step open {quiet_min} min{last}"),
                     at,
                 )
             });
@@ -138,4 +152,16 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         }
     }
     done
+}
+
+#[cfg(test)]
+mod give_back_tests {
+    #[test]
+    fn silent_pass_leaves_a_step_waiting_for_a_place() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(super::is_silent(&None, &crate::restartguard::pool_wait(dir.path(), 9)));
+        let _g = crate::remote_runs::waiting_at(dir.path(), 9, "test_step", "place:cargo");
+        let waiting = crate::restartguard::pool_wait(dir.path(), 9);
+        assert!(!super::is_silent(&None, &waiting));
+    }
 }
