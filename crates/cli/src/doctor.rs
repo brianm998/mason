@@ -864,6 +864,14 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
     }
+    if !p.skipped_adapters.is_empty() {
+        let names: Vec<&str> = p.skipped_adapters.iter().map(|a| a.name()).collect();
+        out.push(ok(format!(
+            "project {}: no account in providers.toml for {}; skipped until one is added",
+            p.id,
+            names.join(", ")
+        )));
+    }
     for (tier, level, entry, source) in e.mapping.rows() {
         out.push(ok(format!(
             "  {:<5} {:<6} -> model {:<12} effort {:<8} ({})",
