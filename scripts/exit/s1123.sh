@@ -10,15 +10,10 @@
 set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
-root=$(mktemp -d /tmp/mason-s1123.XXXXXX); daemon=""; node=""
-cleanup() {
-  [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
-  [ -n "$node" ] && kill -9 "$node" 2>/dev/null || true
-  for hd in "$root"/d/h "$root"/nd/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || true; done
-  rm -rf "$root"
-}
-trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_root s1123; root=$E2E_ROOT
+e2e_on_exit() { for hd in "$root"/d/h "$root"/nd/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1 || true; done; }
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 . scripts/lib/test-config.sh
 owner=${USER:-owner}
@@ -33,9 +28,7 @@ export MASON_NO_MDNS=1
 
 echo "== setup: a repository, a coordinator and a node"
 mkdir -p "$root/c/projects" "$root/nc" "$root/nd"
-git init -q --bare -b main "$root/origin.git"
-git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
-git -C "$root/repo" checkout -q -b main
+e2e_repo "$root"
 mkdir -p "$root/repo/.mason"
 cat > "$root/repo/.mason/mason.toml" <<'TOML'
 schema = 1
@@ -76,10 +69,7 @@ echo 1..3
 echo "ok 1 - a"; echo "ok 2 - b"; echo "ok 3 - c"
 SH
 echo scratch > "$root/repo/README"
-git -C "$root/repo" add -A
-git -C "$root/repo" -c user.name=t -c user.email=t@t commit -qm "base"
-git -C "$root/repo" push -q origin main
-git -C "$root/repo" fetch -q origin
+e2e_base "$root"
 
 cat > "$root/agent.sh" <<'SH'
 echo hello > "hello-$$.txt"
@@ -107,15 +97,17 @@ printf '[nodes.default]\nmin_disk_free_gb = 0\nmin_other_disk_free_gb = 0\n' > "
 
 # The node is a development build, says it has Rust, and reads its CPU use from a file.
 echo 0 > "$root/cpu"
-MASON_NODE_ALLOW_UNSIGNED=1 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
+E2E_DAEMON_LOG=$root/node.log MASON_NODE_ALLOW_UNSIGNED=1 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
   MASON_NODE_TOOLCHAINS='{"rust":["1.96.0"],"xcode":[],"java":[]}' \
-  "$bin/masond" --port 0 --data-dir "$root/nd" --config-dir "$root/nc" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/node.log" &
-node=$!
+  e2e_daemon "$root/nd" "$root/nc" node
+node=$E2E_DAEMON_PID
 MASON_NODE_POLL_MS=50 MASON_TEST_CONFIG="$(test_config cpu_file="$root/cpu")" \
-  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
-daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
-until mn node status >/dev/null 2>&1; do kill -0 "$node" || { cat "$root/node.log" >&2; exit 1; }; sleep 0.1; done
+  e2e_daemon "$root/d" "$root/c" scratch
+daemon=$E2E_DAEMON_PID
+node_up() { kill -0 "$node" || { cat "$root/node.log" >&2; exit 1; }; mn node status; }
+wait_for 60 node_up
+coord_up() { kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; m status; }
+wait_for 60 coord_up
 
 echo "== 1. no mode: it always runs here"
 m remote status | grep 'scratch' | grep -q 'always runs here' || fail "scratch with no mode is not 'always runs here'"
@@ -138,11 +130,8 @@ m node add --host "127.0.0.1:$(echo "$code" | jf "j['port']")" --fp "$(echo "$co
 mn node accept on >/dev/null || fail "accept on"
 m node use on >/dev/null || fail "node use on"
 m task add "On the node" --project scratch --body "x" >/dev/null
-end=$((SECONDS + 240))
-until [ "$(m task show 0 --json 2>/dev/null | jq_state)" = landed ]; do
-  [ $SECONDS -lt $end ] || fail "the task did not land"
-  sleep 0.2
-done
+task_landed() { [ "$(m task show 0 --json 2>/dev/null | jq_state)" = landed ]; }
+wait_for 240 task_landed || fail "the task did not land"
 grep -q '^node$' "$root/ran" || fail "the suite did not run on the node"
 grep -q '^here$' "$root/ran" && fail "the suite ran on the coordinator"
 echo "s1123 passed"
