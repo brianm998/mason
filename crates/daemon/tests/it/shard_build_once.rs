@@ -73,3 +73,38 @@ fn the_build_job_emits_the_manifest_only_for_a_sharded_run() {
     assert!(run.contains("export MASON_PREBUILT="));
     assert!(!run.contains("MASON_EMIT_MANIFEST"));
 }
+
+/// The text from the `*test-shard.py*)` case arm to its `;;`, or "" when there is none.
+fn test_shard_arm(job_text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for l in job_text.lines() {
+        if l.trim() == "*test-shard.py*)" {
+            inside = true;
+        } else if inside && l.trim() == ";;" {
+            break;
+        } else if inside {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn only_a_test_shard_split_is_built_once_and_other_split_suites_run_their_own_command() {
+    // An exit-scripts split ran shard 1's scripts in the build job for up to 88 min and then
+    // every shard failed with "the build job produced no prebuilt tests" (2026-12-17, s3170).
+    let w = workflow();
+    let build = job(&w, "build");
+    let arm = test_shard_arm(&build);
+    assert!(arm.contains("MASON_EMIT_MANIFEST="), "the build job emits outside the test-shard.py arm");
+    assert_eq!(build.matches("MASON_EMIT_MANIFEST=").count(), 1);
+    assert!(build.contains("nothing to build"));
+    let run = job(&w, "run");
+    let arm = test_shard_arm(&run);
+    assert!(arm.contains("export MASON_PREBUILT="));
+    assert!(arm.contains("produced no prebuilt tests"));
+    assert_eq!(run.matches("export MASON_PREBUILT=").count(), 1);
+    assert_eq!(run.matches("produced no prebuilt tests").count(), 1);
+}
