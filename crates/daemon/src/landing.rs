@@ -13807,10 +13807,20 @@ impl Runner {
             .filter(|s| vr.failed.contains(&s.name))
             .flat_map(|s| s.ci_jobs.iter().cloned())
             .collect();
-        let reason = crate::base_red_lift::with_trailer(
+        let ci_less: Vec<String> = self
+            .d
+            .current_def(self.pid)
+            .testing
+            .suites
+            .iter()
+            .filter(|s| vr.failed.contains(&s.name) && s.ci_jobs.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
+        let reason = crate::base_red_lift::with_trailer_suites(
             &format!("after batch #{batch_id} found the base red: {why}"),
             &commit,
             &globs,
+            &ci_less,
         );
         let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
         if !crate::base_red_once::record_confirmed(
