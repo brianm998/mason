@@ -871,6 +871,8 @@ mod tests {
     fn flexible_waiters_take_what_is_free_and_do_not_starve_one_unit_requests() {
         // The live case (2026-11-24): 20 units, 14 used, two sharded runs of 8 first in line.
         let (mut l, mut held) = gha_ledger(14);
+        // The whole free count, as with `gha_task_share_pct = 100`; the fair share is below.
+        l.set_gha_task_share_pct(Some(100));
         let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
         let b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
         let c = l.submit(rank(1, 3, 3), gha(1), "#c", 0);
@@ -892,6 +894,32 @@ mod tests {
         l.release(held.pop().unwrap());
         let p = l.schedule(3, None, None);
         assert_eq!(p.grants, vec![c, d]);
+    }
+
+    #[test]
+    fn a_flexible_waiter_takes_its_share_of_the_free_units_while_others_wait() {
+        // The same world with no configured share: 6 free and four requests waiting, so the
+        // first takes 6 / 4 = 1, and the others are served from what is left.
+        let (mut l, _held) = gha_ledger(14);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
+        let c = l.submit(rank(1, 3, 3), gha(1), "#c", 0);
+        let d = l.submit(rank(1, 4, 4), gha(1), "#d", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.grants, vec![a, b, c, d]);
+        assert_eq!(p.flexed[&a]["gha"], 1);
+        // Alone, a flexible request takes everything free.
+        let (mut l, _held) = gha_ledger(14);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.flexed[&a]["gha"], 6);
+        // A configured share of 50 % with two waiting.
+        let (mut l, _held) = gha_ledger(14);
+        l.set_gha_task_share_pct(Some(50));
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let _b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.flexed[&a]["gha"], 3);
     }
 
     #[test]
