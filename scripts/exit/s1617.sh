@@ -12,3 +12,4 @@ cargo test -q -p mason-adapters deltas_come_before
 cargo test -q -p mason-store --test owner_kinds
 cargo test -q -p mason-store --test migration_lock
 cargo test -q -p mason-daemon --lib usersession::
+cargo test -q -p mason-daemon --test it -- chat_model:: owner_session::

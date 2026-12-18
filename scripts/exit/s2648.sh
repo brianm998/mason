@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+cargo test -q -p mason-daemon --test it -- landing_shard_width::
 cargo test -q -p mason-daemon --lib shard_width::
 cargo test -q -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder
 cargo test -q -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run

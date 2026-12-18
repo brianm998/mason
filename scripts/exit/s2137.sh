@@ -11,4 +11,5 @@ cd "$(dirname "$0")/../.."
 cargo test -q -p mason-core --lib introspect::
 cargo test -q -p mason-store
 cargo test -q -p mason-daemon --lib proxy::
+cargo test -q -p mason-daemon --test it -- learning::
 echo "s2137 OK"

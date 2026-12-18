@@ -8,4 +8,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-core --lib introspect::
+cargo test -q -p mason-daemon --test it -- duration_verdict::
 echo "s2328 OK"

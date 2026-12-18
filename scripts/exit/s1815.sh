@@ -6,4 +6,5 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 cargo test -q -p mason-step-host --lib registry::
+cargo test -q -p mason-daemon --test it -- downtime::
 echo "OK s1815"

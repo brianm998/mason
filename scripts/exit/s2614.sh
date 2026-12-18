@@ -9,4 +9,5 @@ cd "$(dirname "$0")/../.."
 cargo test -q -p mason-engine --test refresh_equivalence
 cargo test -q -p mason-store --test snapshot
 cargo test -q -p mason-store --test migration_lock
+cargo test -q -p mason-daemon --test it -- store_snapshot
 echo "s2614 ok"

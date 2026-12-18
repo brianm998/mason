@@ -7,6 +7,7 @@
 # once compile drains. A person's exclusive request is unchanged.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+cargo test -q -p mason-scheduler --test properties -- converted_request a_person_s_exclusive an_exclusive_request_gives_up
 cargo test -q -p mason-daemon --test it -- --exact origin_rank::a_non_person_exclusive_request_becomes_all_compile_units
 cargo test -q -p mason-daemon --test it -- --exact origin_rank::a_person_keeps_the_whole_machine_and_the_top_rank
 cargo test -q -p mason-daemon --test it -- --exact origin_rank::the_owner_can_allow_exclusive_for_an_origin

@@ -6,5 +6,7 @@
 # gets a forced whole run on the base tip.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+cargo test -q -p mason-landing --lib -- config::tests::whole_
+cargo test -q -p mason-daemon --lib -- whole_every::
 cargo test -q -p mason-daemon --test it forced_whole_batch::
 echo "s2507: ok"

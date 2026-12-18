@@ -9,4 +9,5 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 cargo test -q -p mason-daemon --lib task_budget::
+cargo test -q -p mason-daemon --test it -- task_budget::
 echo "OK s2213"

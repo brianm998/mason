@@ -79,6 +79,15 @@ covered_by_run() {
   return 0
 }
 
+# Does the manifest hold rows of script FILE (#2882)? Such a script is not only cargo lines any more:
+# `valid` and `covers` say no, so a runner never passes it as answered by the cargo run without its rows.
+has_rows() {
+  local mf id
+  mf=${MASON_CARGO_MANIFEST:-$(cd "$(dirname "$0")" && pwd)/../docs/exit-scripts/cargo-manifest.txt}
+  id=$(basename "$1" .sh)
+  [ -f "$mf" ] && awk -v id="$id" '$1 == id {f = 1} END {exit !f}' "$mf"
+}
+
 # `covers FILE`: a valid marked script every cargo line of which is answered by the log named by
 # MASON_CARGO_RUN_LOG (decision 2751). Exit 0 when so. The log must exist and be non-empty.
 covers() {
@@ -86,6 +95,7 @@ covers() {
   tab=$(printf '\t')
   [ -n "$log" ] && [ -s "$log" ] || return 1
   [ -z "$(problems "$f")" ] || return 1
+  ! has_rows "$f" || return 1
   while IFS= read -r l; do
     [ -n "$l" ] || continue
     n=$((n + 1))
@@ -254,7 +264,13 @@ manifest() {
   here=$(cd "$(dirname "$0")" && pwd)
   mf=${MASON_CARGO_MANIFEST:-$here/../docs/exit-scripts/cargo-manifest.txt}
   rf=${MASON_CARGO_MANIFEST_RETIRED:-$(dirname "$mf")/cargo-manifest-retired.txt}
-  [ -f "$mf" ] || return 0
+  if [ ! -f "$mf" ]; then
+    # A manifest named by MASON_CARGO_MANIFEST that is not there is an error, never a pass; a tree
+    # with no manifest at all (a scratch repository) has no rows.
+    [ -z "${MASON_CARGO_MANIFEST:-}" ] && return 0
+    echo "MASON-CARGO-ONLY manifest FAILED (no manifest file at $mf)"
+    return 1
+  fi
   cd "$(git rev-parse --show-toplevel)" || return 0
   log=${MASON_CARGO_ONLY_RUN_LOG:-${MASON_CARGO_RUN_LOG:-}}
   [ -n "$log" ] && [ -s "$log" ] || log=
@@ -437,7 +453,7 @@ SHIM
 
 case "${1:-}" in
   shim) shim "${2:?dir}" ;;
-  valid) [ -z "$(problems "${2:?file}")" ] ;;
+  valid) [ -z "$(problems "${2:?file}")" ] && ! has_rows "$2" ;;
   problems) problems "${2:?file}" ;;
   run) run ;;
   manifest) shift; manifest "$@" ;;

@@ -26,6 +26,7 @@ fn run(log: &str, script: &str) -> (String, String, i32) {
     fs::create_dir_all(d.join("scripts/exit")).unwrap();
     fs::write(d.join("scripts/exit/s1.sh"), script).unwrap();
     fs::write(d.join("run.log"), log).unwrap();
+    fs::write(d.join("empty-manifest.txt"), "").unwrap();
     let bin = d.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let fake = bin.join("cargo");
@@ -46,7 +47,7 @@ fn run(log: &str, script: &str) -> (String, String, i32) {
         )
         .env("FAKE_CARGO_CALLS", &calls)
         // The repository's own manifest (#2882) is not these tests' business.
-        .env("MASON_CARGO_MANIFEST", d.join("no-manifest.txt"))
+        .env("MASON_CARGO_MANIFEST", d.join("empty-manifest.txt"))
         .env("MASON_CARGO_ONLY_EXTRAS", "1")
         .env("MASON_EXIT_ONLY", "scripts/exit/s1.sh")
         .env("MASON_CARGO_ONLY_RUN_LOG", d.join("run.log"))

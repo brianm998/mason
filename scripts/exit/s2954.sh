@@ -6,3 +6,4 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -q -p mason-definition --test testing_tables -- --exact compile_only_parses_and_is_refused_on_a_suite_that_reads_test_results
+cargo test -q -p mason-daemon --test it -- fast_track_compile::

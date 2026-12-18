@@ -37,14 +37,14 @@ s1042.sh	cargo+text	-p mason-daemon --test it a_recovered_develop_step_keeps_its
 s1043.sh	cargo-manifest	-p mason-core --lib -- ci_stuck:: ;; -p mason-daemon --test it -- ci_stuck::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1044.sh	e2e	-	-	n	n	-	-
 s1045.sh	e2e	-	-	n	n	-	-
-s1048.sh	cargo-manifest	-p mason-daemon --test it diagnose_retry::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1048.sh	cargo-manifest	-p mason-adapter-api --lib -- a_diagnosis_is_a_card_of_two_to_four_options ;; -p mason-daemon --lib -- diagnose::tests ;; -p mason-daemon --test it diagnose_retry::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s105.sh	e2e	-	compile .* 1/2 in use ;; long_wait ;; never_fits	y	n	-	sources scripts/lib
 s1052.sh	e2e	-	Add Project… ;; add-project ;; #if os(macOS) ;; add-project" ;; canAddProject ;; add-project\|AddProject	n	n	-	-
 s1053.sh	text-lint	-	Item( ;; "Add Project…" ;; testTag("add-project-dialog") ;; "add-project"	n	n	-	-
 s1054.sh	cargo+text	-p mason-daemon --lib place::	Node { ;; Node { ;; fn may_leave	n	n	-	-
 s1055.sh	cargo+text	-p mason-store --test nodes ;; -p mason-daemon --test nodes	mason node add ;; mason node doctor ;; export-runtime	n	n	-	-
 s1056.sh	cargo+text	-p mason-daemon --test nodes	environment audit	n	n	-	-
-s1057.sh	cargo-manifest	-p mason-daemon --test nodes	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1057.sh	cargo-manifest	-p mason-daemon --lib -- node_run:: node_exec:: nodes:: place:: ;; -p mason-daemon --test nodes	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1058.sh	e2e	-	Reaching the node ;; node-accept-toggle	n	y:900	-	-
 s1059.sh	cargo-manifest	-p mason-daemon --test it -- update::a_docs_only_commit_causes_no_takeover update::a_daemon_change_waits_for_a_check upd	-	n	n	-	-
 s106.sh	cargo-manifest	-p mason-daemon --test it bug_alerts:: 2>&1 | tail -3 ;; -p mason-daemon --test it a_panic_in_a_background_loop 2>&1 | tail -5	-	n	n	-	-
@@ -201,7 +201,7 @@ s1325.sh	cargo-manifest	-p mason-daemon --test nodes -- a_cancelled_job_is_run_a
 s133.sh	e2e	-	compile .* 1/2 in use ;; source loadavg ;; no gate now ;; ^  cpu ;; compile waiting: CPU 100% > 50% ;; "source": "loadavg" ;; "failed_reads" ;; cpu reading failed	y	n	-	-
 s1331.sh	cargo-manifest	-p mason-daemon --test nodes the_owner_sets_a_nodes_max_jobs_in_daemon_toml_and_the_next_poll_carries_it	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1332.sh	cargo-manifest	-p mason-engine --test behaviour -- review_then_test test_then_review ;; -p mason-definition --test validate -- review_and_test next_between warns_only every_template	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1333.sh	cargo-manifest	-p mason-scheduler --test runner_order ;; -p mason-engine --test started_at	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1333.sh	cargo-manifest	-p mason-daemon --test it -- the_older_task_is_first_among_equals_and_a_raised_younger_task_goes_ahead ;; -p mason-scheduler --lib -- rank::tests ;; -p mason-scheduler --test runner_order ;; -p mason-engine --test started_at	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1334.sh	cargo+text	-p mason-daemon --test it suite_builds -- --quiet	folded = Some(b.clone()) ;; s.build = folded.clone()	n	n	-	-
 s1335.sh	e2e	-	s100 5 ;; s999 77 ;; s100 9 ;; s999 77	n	n	-	-
 s1336.sh	e2e	-p mason-daemon --test exit_runner_budget ;; -p mason-daemon --lib suites::tests::	# mason: cargo-only	n	n	-	marked cargo-only; tests MASON_TESTS_ALREADY_RAN; calls repo gate: bash scripts/check-exit-guards.sh
@@ -227,7 +227,7 @@ s1361.sh	cargo-manifest	-p mason-daemon --lib superseded_check_tests	-	n	n	cargo
 s1362.sh	cargo+text	-p mason-daemon --lib since_the_last_green_step -- --quiet ;; -p mason-store --test store a_task_step_green -- --quiet	since_keeps_green ;; put_task_step_green	n	y:120	-	-
 s1365.sh	text-lint	-	fn the_floor_builds_here_while_the_switch_says_github_and_lands ;; -floor- ;; fn recording_github	n	n	-	-
 s1366.sh	cargo-manifest	-p mason-daemon --test it a_resolution_that_took_its_own_side -- --quiet	-	n	y:300	cargo suite (cargo-only.sh)	marked cargo-only
-s1367.sh	cargo-manifest	-p mason-scheduler --test properties	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1367.sh	cargo-manifest	-p mason-scheduler --lib -- ledger::tests explain::tests rank::tests ;; -p mason-scheduler --test properties	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1368.sh	cargo-manifest	-p mason-scheduler --test properties a_request_behind_a_paused_one_names_it_and_the_reason_not_a_holder	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1385.sh	cargo-manifest	-p mason-landing plan::tests::the_half_that_passed -- --quiet ;; -p mason-daemon --test it the_half_that_passed_lands_early -- --quiet ;; -p mason-daemon --test it a_red_that_needs_tasks_from_both_halves -- --quiet ;; -p mason-daemon --test it a_joint_red_from_before_an_early_landing -- --quiet	-	n	y:300	cargo suite (cargo-only.sh)	marked cargo-only
 s1390.sh	cargo+text	-p mason-daemon --lib a_command_schedule_reads_its_keys ;; -p mason-daemon --test it command_schedule::	-	n	n	-	-
@@ -253,7 +253,7 @@ s1420.sh	cargo-manifest	-p mason-daemon --lib attempts:: ;; -p mason-daemon --te
 s1427.sh	e2e	-p mason-pipeline --bin mason editcheck:: ;; -p mason-definition --lib edit_check ;; -p mason-adapter-api --lib editcheck ;; -p mason-adapters --lib the_edit_check_hooks	-	n	n	-	-
 s1431.sh	text-lint	-	wait_for  ;; \|\| true|(^|[;&| ])sleep  ;; ^review_done\(\)	y	n	-	hand-checked
 s1444.sh	cargo-manifest	-p mason-daemon --lib -- views::batch_state_tests::batch_1010_on_github batch_progress::tests remote::tests::every_answe	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1452.sh	cargo-manifest	-p mason-scheduler --test properties	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1452.sh	cargo-manifest	-p mason-scheduler --lib -- ledger::tests explain::tests ;; -p mason-scheduler --test properties	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1456-real.sh	cargo-manifest	-p mason-daemon --test it -- --nocapture landing::red_first_batch_cancels_and_rebuilds_the_second	-	n	n	-	-
 s1456.sh	cargo-manifest	-p mason-landing -- plan::tests::the_window plan::tests::the_batch_size plan::tests::a_result_counts ;; -p mason-daemon --test it -- landing::three_tasks_in_two_batches landing::second_batch_stacks_on_running_batch landing::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1457.sh	cargo-manifest	-p mason-core --lib restart:: ;; -p mason-daemon --test it restart_rule::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -341,7 +341,7 @@ s1611.sh	cargo-manifest	-p mason-core a_land_step_queued_to_land_is_not_a_silent
 s1612.sh	cargo+text	-p mason-daemon --test it known_red_output 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1615.sh	cargo-manifest	-p mason-daemon --lib covmap::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1616.sh	cargo-manifest	-p mason-daemon --lib ledger_reopen_tests ;; -p mason-daemon --lib baselift::tests::a_later_whole_green_run	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1617.sh	cargo-manifest	-p mason-adapters text_deltas ;; -p mason-adapters deltas_come_before ;; -p mason-store --test owner_kinds ;; -p mason-store --test migration_lock ;; -p mason-daemon --lib usersession::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1617.sh	cargo-manifest	-p mason-adapters text_deltas ;; -p mason-adapters deltas_come_before ;; -p mason-store --test owner_kinds ;; -p mason-store --test migration_lock ;; -p mason-daemon --lib usersession:: ;; -p mason-daemon --test it -- chat_model:: owner_session::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1618.sh	cargo-manifest	-p mason-adapter-api --lib -- owner_steps unknown_host hosts_are_checked the_fallback_keeps_owner_steps ;; -p mason-pipeline --bin mason -- owner_steps_tests ;; -p mason-daemon --test it -- owner_steps::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1619.sh	cargo-manifest	-p "$pkg" --test "$bin" "$name" -- --exact 2>&1) || { echo "$out" >&2; echo "FAILED: $name" >&2; exit 1; } ;; run mason-adapters github "$t" ;; run mason-daemon it "debt_moot::$t"	-	n	n	-	cargo via helper function
 s162.sh	e2e	-	bound to test_step ;; project star: .*step.test.suites.*`unit`.*test step `test` lists none ;; bound to test_step	y	n	-	-
@@ -425,12 +425,12 @@ s1723.sh	cargo-manifest	-p mason-daemon --test it -- "owner_actions::$t" 2>&1) |
 s1725.sh	cargo-manifest	-p mason-daemon --lib watch:: ;; -p mason-daemon --test it stall_hold::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1731.sh	cargo-manifest	-p mason-daemon --lib update_plan::	-	n	n	-	-
 s1732.sh	cargo-manifest	-p mason-daemon --lib -- moves::tests ;; -p mason-daemon --test it -- provider_move	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1733.sh	cargo-manifest	-p mason-daemon --lib provider_stats ;; -p mason-store --test migration_lock	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1733.sh	cargo-manifest	-p mason-daemon --lib provider_stats ;; -p mason-daemon --test it -- provider_stats::two_accounts_show_their_own_measured_figures ;; -p mason-store --test migration_lock	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1734.sh	text-lint	-	suite.selects_by_change && who.task.is_some()	n	n	-	-
 s1735.sh	cargo-manifest	-p mason-daemon --test it a_blocking_filing_the_weekly_cap_refuses_is_proposed_and_a_normal_one_is_held	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1736.sh	cargo-manifest	-p mason-core health	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1738.sh	cargo-manifest	-p mason-daemon --test it -- a_second_session_for_the_same_finding_sees_the_live_proposal_and_is_refused	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s174.sh	cargo-manifest	-p mason-core red_base ;; -p mason-daemon --test it red_base::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only; mentions docs/stages
+s174.sh	cargo-manifest	-p mason-core red_base ;; -p mason-daemon --test it red_base:: ;; -p mason-adapters --test github -- with_the_judge_off	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only; mentions docs/stages
 s1744.sh	cargo-manifest	-p mason-core two_red_dot_shards_give_one_filing	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1746.sh	cargo-manifest	-p mason-daemon --lib -- a_split_run_whose_lease_was_granted_one_unit_is_not_pushed the_test_steps_exit_scripts_split_ca ;; -p mason-daemon --test it -- a_four_shard_suite_granted_one_unit_waits_and_starts_once_two_are_free	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1747.sh	cargo-manifest	-p mason-daemon --test it -- a_body_only_edit_of_a_long_titled_task	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -476,7 +476,7 @@ s1811.sh	cargo-manifest	-p mason-daemon --lib covmap::	-	n	n	cargo suite (cargo-
 s1812.sh	cargo-manifest	-p mason-core --lib health::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1813.sh	cargo-manifest	-p mason-daemon --lib exitcov::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1814.sh	cargo-manifest	-p mason-daemon --lib diagnose::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1815.sh	cargo-manifest	-p mason-step-host --lib registry::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s1815.sh	cargo-manifest	-p mason-step-host --lib registry:: ;; -p mason-daemon --test it -- downtime::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1816.sh	cargo-manifest	-p mason-daemon --lib a_cut_off_node_job_that_names_no_test_is_no_result	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1819.sh	cargo-manifest	-p mason-daemon --lib ci_watch::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s182.sh	cargo-manifest	-p mason-daemon --lib idle_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -543,7 +543,7 @@ s2102.sh	cargo-manifest	-p mason-core --lib health::tests::family ;; -p mason-da
 s2103.sh	e2e	-	"title" ;; Add a release workflow ;; Add the signing secret ;; I filed one code task ;; I filed one code task	y	n	-	-
 s2104.sh	e2e	-	feature.release-now-dialog ;; feature.release-plan-picker	n	n	-	-
 s2105.sh	e2e	-	Button("Publish\|Text("Publish\|label = "Publish	n	n	-	-
-s2106.sh	cargo-manifest	-p mason-releases --test edit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2106.sh	cargo-manifest	-p mason-releases --test edit ;; -p mason-daemon --test it -- release_settings::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2108.sh	cargo+text	-p mason-daemon --test it proposals::the_owner_approves_rejects_and_edits_only_while_it_waits 2>&1) || { echo "$out"; ex	-	n	n	-	-
 s2109.sh	e2e	-	-	n	n	-	-
 s211.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "a+b. send-back repins; a running step keeps its pin" -p mason-daemon --test it a_task_sent_back_runs_the_definition ;; run "c. a red in a changed suite is rerun once" -p mason-daemon --test it a_red_in_a_suite_that_changed_is_rerun_once ;; run "d. a red in an unchanged suite is sent back" -p mason-daemon --test it a_red_in_a_suite_that_did_not_change ;; run "note for .mason/ changes" -p mason-daemon --test it only_a_project_without ;; run "red reason parsing" -p mason-daemon --test it the_suite_a_red_names ;; run "the event round-trips" -p mason-store every_event_kind_round_trips ;; run "reducer matrix" -p mason-engine --test matrix	-	n	n	-	cargo via helper function
@@ -552,7 +552,7 @@ s2111.sh	cargo-manifest	-p mason-store --lib codec:: ;; -p mason-engine --test m
 s2112.sh	cargo+text	-p mason-pipeline the_tracker_line_carries_the_intake_counts ;; -p mason-onboard a_shared_tracker_writes_require_label	^## Intake	n	n	-	-
 s2113.sh	cargo+text	-p mason-daemon --test it replies::	fn comments	n	n	-	-
 s2114.sh	cargo+text	-p mason-daemon --test it -- recovered_socket 2>&1 | tail -5 ;; -p mason-daemon --test it -- replay 2>&1 | tail -5	recovered agent: contract socket served again	n	n	-	-
-s2115.sh	cargo-manifest	-p mason-adapters --bin mason-mcp	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2115.sh	cargo-manifest	-p mason-adapters --test mcp -- a_submission_whose_reply_was_lost a_replayed_ask a_call_id_the_controller_never_saw ;; -p mason-adapters --bin mason-mcp	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2116.sh	cargo-manifest	-p mason-daemon --test it a_takeover_with_a_held_check_a_replay_and_an_abandoned_batch_is_listed_once_each || exit 1 ;; -p mason-daemon --lib takeover_cost	-	n	n	-	-
 s2117.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_split:: ;; -p mason-store --test abandon the_split_state ;; -p mason-daemon --lib reopen::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2118.sh	cargo-manifest	-p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite_are_told_its_tests_ran	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -567,14 +567,14 @@ s2125.sh	cargo+text	-p "$pkg" --test "$file" -- --list 2>/dev/null | grep -c -E 
 s2126.sh	e2e	-p mason-store every_event_kind_round_trips	-	n	n	-	-
 s2128.sh	cargo-manifest	-p mason-daemon --test it fail_cause:: ;; -p mason-core fail_class_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2129.sh	e2e	-p mason-daemon --test it the_intake_page_reads_candidates	IntakeRefine refine = 34	n	n	-	-
-s213.sh	cargo-manifest	-p mason-landing --lib ci_local	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s213.sh	cargo-manifest	-p mason-landing --lib ci_local ;; -p mason-daemon --test it -- ci_red_in_a_mapped ci_red_in_an_unmapped mapped_suites_green ;; -p mason-daemon --test it -- red_in_the_latest_base green_missing	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2130.sh	e2e	-	DownloadsSummary	n	n	-	-
 s2131.sh	cargo-manifest	-p mason-daemon --test it owner_corrections::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2132.sh	cargo-manifest	-p mason-scheduler --test pool_reserve --quiet ;; -p mason-daemon --test it pool_reserve --quiet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2134.sh	e2e	-p mason-onboard create_ ;; -p mason-onboard create_makes_the_starter_commit	-	n	n	-	-
 s2136.sh	e2e	-	^\[feature.review-popup\] ;; ^\[feature.review-popup\] ;; ^compose = "done"	n	n	-	-
-s2137.sh	cargo-manifest	-p mason-core --lib introspect:: ;; -p mason-store ;; -p mason-daemon --lib proxy::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2138.sh	cargo-manifest	-p mason-engine --test handoff_stuck	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2137.sh	cargo-manifest	-p mason-core --lib introspect:: ;; -p mason-store ;; -p mason-daemon --lib proxy:: ;; -p mason-daemon --test it -- learning::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2138.sh	cargo-manifest	-p mason-engine --test handoff_stuck ;; -p mason-daemon --test it -- handoff_stuck	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2139.sh	cargo-manifest	-p mason-core --lib task_graph:: ;; -p mason-daemon --test it task_graph::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2140.sh	cargo-manifest	-p mason-daemon --test it -- takeover_survivors	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2141.sh	cargo-manifest	-p mason-daemon --test it release_setup_rehearsal::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -597,7 +597,7 @@ s2168.sh	e2e	-p mason-conformance	-	n	n	-	-
 s2170.sh	cargo-manifest	-p mason-daemon --lib landed_view:: ;; -p mason-daemon --test it landed::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2171.sh	cargo-manifest	-p mason-daemon --lib changed_keys_sees_edits_inside_sub_tables ;; -p mason-daemon --test it an_edit_inside_a_schedule_table_is_reloaded_and_the_next_run_uses_it	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2172.sh	e2e	-p mason-conformance	golden/downloads/build-assets	n	n	-	-
-s2173.sh	cargo-manifest	-p mason-daemon --lib task_graph_view::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2173.sh	cargo-manifest	-p mason-daemon --lib task_graph_view:: ;; -p mason-daemon --test it -- task_graph::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2175.sh	cargo-manifest	-p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite_are_told_its_tests_ran	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2176.sh	e2e	-	case landed ;; mason://landed ;; struct LandedPage ;; feature.landed-page	n	n	-	-
 s2177.sh	text-lint	-	data object Landed ;; ViewKind.LANDED ;; fun LandedPage ;; fun bandLabelRect	n	n	-	-
@@ -608,7 +608,7 @@ s2182.sh	cargo-manifest	-p mason-daemon --test it landing_blame_proof	-	n	n	carg
 s2183.sh	cargo-manifest	-p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite_are_told_its_tests_ran	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2184.sh	cargo-manifest	-p mason-core --lib task_graph::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2186.sh	cargo-manifest	-p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite_are_told_its_tests_ran	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2187.sh	cargo-manifest	-p mason-daemon --lib newproject_tasks	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2187.sh	cargo-manifest	-p mason-daemon --test it -- newproject_tasks ;; -p mason-daemon --lib newproject_tasks	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2188.sh	e2e	-	graphHoverPanel ;; needsNothing	n	n	-	-
 s2189.sh	text-lint	-	val SCALES = listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0) ;; verticalEdgesEndOnTheNeededCardsTopEdge ;; $t ;; graph:rotate	n	n	-	-
 s219.sh	cargo+text	-p mason-platform -p mason-step-host -p mason-adapters' .github/workflows/ci.yml || { ;; -p mason-step-host --test portable ;; -p mason-platform	-	n	n	-	hand-checked
@@ -634,7 +634,7 @@ s2208.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&
 s2209.sh	wrapper	-	answer = false ;; would answer ;; off by default	n	n	-	-
 s2211.sh	cargo-manifest	-p mason-daemon --lib waive_labels	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s2212.sh	cargo-manifest	-p mason-daemon --test it reask_hold ;; -p mason-daemon --lib reask_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2213.sh	cargo-manifest	-p mason-daemon --lib task_budget::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2213.sh	cargo-manifest	-p mason-daemon --lib task_budget:: ;; -p mason-daemon --test it -- task_budget::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2214.sh	cargo+text	-p mason-daemon pacing:: 2>&1 | tee /tmp/s2214.out | tail -5	MIN_SPAN_SECS ;; one_whole_percent_step_does_not_hold ... ok	n	n	-	-
 s2215.sh	e2e	-	testCardTextColumnEndsAboveTheBarBlock ;; testNoTwoTextFramesOfACardIntersect ;; cardTextColumnEndsAboveTheBarBlock ;; cardTextColumnEndsAboveTheBarBlock	n	n	-	-
 s2216.sh	e2e	-	testVerticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom ;; testZoneHeadingsStackTheIconAboveTheFullTitle ;; verticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom ;; zoneHeadingsKeepTheFullTitleBelowTheIcon ;; inRow ;; testVerticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom.*passed ;; testZoneHeadingsStackTheIconAboveTheFullTitle.*passed ;; verticalHeadingsHoldTheStackedHeadingAtEveryScaleAndZoom	n	n	-	-
@@ -734,7 +734,7 @@ s2324.sh	e2e	-	warning: ;; (MainThreadWatchdog|Notifications)\.swift	n	n	-	-
 s2325.sh	e2e	-	OwnerActionChecklist ;; fun ownerAction ;; feature.owner-action-checklist ;; ^compose = "done"	n	n	-	-
 s2326.sh	cargo-manifest	-p mason-daemon --test it slowdown_cause:: ;; -p mason-daemon --lib diagcause:: ;; -p mason-daemon --lib diagslow::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2327.sh	e2e	-	^compose = "done" ;; tests="7" ;; <failure	n	n	-	-
-s2328.sh	cargo-manifest	-p mason-core --lib introspect::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2328.sh	cargo-manifest	-p mason-core --lib introspect:: ;; -p mason-daemon --test it -- duration_verdict::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s233.sh	cargo-manifest	-p mason-adapters run_of_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2331.sh	cargo+text	-p mason-adapters --test github_release	dispatch_workflow(&w.file, &r.sha	n	n	-	-
 s2332.sh	cargo-manifest	-p mason-daemon --lib window_lines_carry_their_own_zone ;; -p mason-daemon --lib a_low_level_means_a_low_zone	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -820,7 +820,7 @@ s2415.sh	text-lint	-	pub fn pin_early_checked ;; pub fn pin_single ;; plan::pin_
 s2416.sh	text-lint	-	fn not_run_only ;; fn is_exit_runner ;; fn estimate_serial_s	n	n	-	-
 s242.sh	cargo-manifest	-p mason-daemon --lib -- one_pass_serves_every_waiter_per_tick readers_and_release_do_not_wait_for_a_blocked_lock_file_p	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2425.sh	e2e	-p mason-daemon --test it landing_exit_own 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
-s2426.sh	cargo-manifest	-p mason-daemon --lib loopback ;; -p mason-protocol --lib client ;; -p mason-pipeline --bin mason find_reads_the_owner_secret	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2426.sh	cargo-manifest	-p mason-daemon --lib loopback ;; -p mason-protocol --lib client ;; -p mason-pipeline --bin mason find_reads_the_owner_secret ;; -p mason-daemon --test it -- loopback_secret::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2427.sh	cargo+text	-p mason-daemon --lib protect::tests ;; -p mason-landing --lib appendonly ;; -p mason-daemon --test it append_only	append_only = \["crates/store/migrations.lock"\]	n	n	-	-
 s2428.sh	e2e	-p mason-testing credit 2>&1) || { echo "$out" >&2; fail "testing crate"; } ;; -p mason-daemon --lib executed_proof_tests 2>&1) || { echo "$out" >&2; fail "daemon unit tests"; } ;; -p mason-daemon --test it selected_means_executed 2>&1) || { echo "$out" >&2; fail "selected_means_executed"; }	^NONE$	n	n	-	-
 s243.sh	cargo-manifest	-p mason-daemon --test it -- a_blocked_command a_burst_of_ticks	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -832,7 +832,7 @@ s2453.sh	cargo-manifest	-p mason-landing --lib plan::tests::tasks_whose_merge_ne
 s2457.sh	cargo+text	-p mason-daemon --test it early_owner_gate::	-	n	n	-	-
 s2458.sh	cargo+text	-p mason-daemon --lib -- a_started_run_is_bounded_to_its_share_of_the_pool 2>&1) || { echo "$out" >&2; echo "FAILED" >&2	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s246.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the normalising and comparing of first errors" -p mason-testing --lib basered ;; run "the daemon: base-red waits, filing, clearing, and a red the base lacks" -p mason-daemon --test it base_red::	-	n	n	-	cargo via helper function
-s2461.sh	cargo-manifest	-p mason-daemon --test it owner_filing_cap::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2461.sh	cargo-manifest	-p mason-daemon --test it owner_filing_cap:: ;; -p mason-daemon --lib -- diagnose::tests::a_compound_refusal	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2467.sh	cargo-manifest	-p mason-adapters codex:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2468.sh	cargo-manifest	-p mason-daemon file_hold:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2469.sh	text-lint	-	stale_ms ;; stuck_min_ms ;; an_unpolled_github_run_past_the_threshold_is_not_live	n	n	-	-
@@ -852,8 +852,8 @@ s250.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2
 s2500.sh	e2e	-	gates ;; ^(command|dev_command|shard_command|dev_shard_command) = .*(bash|python3 -I) scripts/ ;; git rev-parse --show-toplevel	n	n	-	-
 s2502.sh	e2e	-p mason-pipeline --bin mason definition::tests::the_paths_that_ran_everything_are_now_mapped ;; -p mason-pipeline --bin mason definition::tests::no_tracked_file_but_the_definition_is_unmapped	-	n	n	-	-
 s2505.sh	cargo-manifest	-p mason-store --test newer_schema	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2506.sh	cargo-manifest	-p mason-daemon --test it rollback_health::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2507.sh	cargo-manifest	-p mason-daemon --test it forced_whole_batch::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2506.sh	cargo-manifest	-p mason-daemon --lib -- update::tests::healthy_waits update::tests::five_unclean update::tests::decide_never_rolls upda ;; -p mason-daemon --test it rollback_health::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2507.sh	cargo-manifest	-p mason-landing --lib -- config::tests::whole_ ;; -p mason-daemon --lib -- whole_every:: ;; -p mason-daemon --test it forced_whole_batch::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; no standing approval	y	n	-	-
 s2509.sh	cargo-manifest	-p mason-daemon --test it ci_lookup::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s251.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the round decision and the key" -p mason-daemon --lib -- last_round escalate_model ;; run "the last round is escalated, the earlier ones are not" -p mason-daemon --test it escalate::	-	n	n	-	cargo via helper function
@@ -907,7 +907,7 @@ s2593.sh	cargo-manifest	-p mason-daemon --lib adopted_queued_runs_beyond_the_cap
 s2594.sh	e2e	--offline >"$work/out" 2>&1 || {	left running after ;; sleep 600 ;; test result: ok\|leaves_a_sleep	y	n	-	mentions docs/stages
 s2595.sh	cargo-manifest	-p "$pkg" $extra -- "$filter" 2>&1) || { echo "$out" >&2; echo "FAILED: $filter" >&2; exit 1; } ;; run mason-daemon "node_room::$t" "--test it" ;; run mason-daemon "$t" --lib	-	n	n	-	cargo via helper function
 s2596.sh	e2e	-	signing keychain $kc: unlocked ;; signing keychain $kc: LOCKED ;; ^node studio's signing keychain is locked since  ;; signing keychain $kc: LOCKED ;; $pw	y	n	-	sources scripts/lib
-s2597.sh	cargo-manifest	-p mason-daemon --test it draft_cap:: -- --test-threads 1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2597.sh	cargo-manifest	-p mason-releases --lib -- drafts:: ;; -p mason-daemon --test it draft_cap:: -- --test-threads 1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2598.sh	cargo-manifest	-p mason-daemon --test it -- landing_owner_stop	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2599.sh	e2e	-	-	y	n	-	-
 s26-manual.sh	e2e	-	-	n	n	-	hand-checked
@@ -922,7 +922,7 @@ s2609.sh	cargo-manifest	-p mason-daemon --lib remote_tests::a_	-	n	n	cargo suite
 s261.sh	cargo-manifest	-p mason-platform --lib -- descendants pid_one reused_pid the_table_parses ;; -p mason-step-host --test host -- descendant	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2611.sh	e2e	-	name=iPhone 16 ;; ^IOS_TEST_UDID ?=.*xcrun simctl list devices available ;; ^IOS_TEST_DEST ?= ;; make ios-test	n	n	-	-
 s2613.sh	e2e	-	-	n	n	-	-
-s2614.sh	cargo-manifest	-p mason-engine --test refresh_equivalence ;; -p mason-store --test snapshot ;; -p mason-store --test migration_lock	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2614.sh	cargo-manifest	-p mason-engine --test refresh_equivalence ;; -p mason-store --test snapshot ;; -p mason-store --test migration_lock ;; -p mason-daemon --test it -- store_snapshot	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2615.sh	cargo-manifest	-p mason-daemon --lib -- a_holder_that_waits_for_a_node the_missing_toolchain_alert 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2616.sh	e2e	-	-	y	n	-	-
 s2618.sh	cargo-manifest	-p mason-daemon --test it paused_relaunch	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -948,12 +948,12 @@ s2639.sh	cargo-manifest	run cargo test -q -p mason-daemon --test it -- ledger_re
 s264.sh	e2e	-	-	n	n	-	-
 s2645.sh	e2e	-	step [0-9]+ of [0-9]+: lint \(round 1\), [0-9]+ min ;; step 3 of 5: lint ;; step 4 of 5: suites (round 1) ;; ended: landed	y	n	-	sources scripts/lib
 s2647.sh	cargo-manifest	-p mason-daemon --test it github_links 2>&1) || { echo "$out"; exit 1; } ;; -p mason-daemon --lib github_links 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
-s2648.sh	cargo-manifest	-p mason-daemon --lib shard_width:: ;; -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder ;; -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run ;; -p mason-daemon --lib a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2648.sh	cargo-manifest	-p mason-daemon --test it -- landing_shard_width:: ;; -p mason-daemon --lib shard_width:: ;; -p mason-daemon --lib a_shell_expansion_is_not_an_unfilled_placeholder ;; -p mason-daemon --lib a_bounded_split_starts_two_of_four_shards_and_the_others_follow_in_a_second_run ;; -p mason-daemon --lib a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2649.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the contract and card rules" -p mason-adapter-api --lib -- who_is_derived open_session_option an_owner_option the_l ;; run "the card, the prompts, triage and the clock" -p mason-daemon --lib -- the_card_says_who every_prompt_says an_option ;; run "a real daemon: refused, resubmitted, served as owner, answered" -p mason-daemon --test it -- card_who::	-	n	n	-	cargo via helper function
 s265.sh	cargo-manifest	-p mason-platform -- wait_until replacing_a_missing_program ;; -p mason-daemon --lib -- update::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2650.sh	cargo-manifest	-p mason-daemon --test it batch_reopen_ci:: ;; -p mason-store --test batch_reopen_records ;; -p mason-daemon --lib landing::tests::the_batch_note_lists	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2651.sh	e2e	-	fun describeRaw ;; NamedPill(model, "provider" ;; feature.control-pending ;; compose = "done"	n	n	-	-
-s2652.sh	cargo-manifest	-p mason-adapters --test github -- held finished ;; -p mason-daemon --test it -- ci_held::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2652.sh	cargo-manifest	-p mason-core --lib -- heartbeat_tests:: ;; -p mason-adapters --test github -- held finished ;; -p mason-daemon --test it -- ci_held::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2654.sh	cargo+text	-p mason-conformance --test windows_check	^\[suite.windows-check\] ;; ^runs_on = "windows-2022" ;; "windows-check"	n	n	-	-
 s2655.sh	cargo+text	-p mason-daemon --test it config_census	docs/config/census	n	n	-	-
 s2656.sh	dead	-	-	n	n	-	-
@@ -961,7 +961,7 @@ s2659-real.sh	e2e	-	-	y	n	-	-
 s2659.sh	e2e	-	-	y	n	-	-
 s266.sh	cargo-manifest	-p mason-platform shell:: ;; -p mason-pipeline doctor_reports_the_shell	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2660.sh	cargo-manifest	-p mason-step-host --test host pinned_gate_variables_are_removed	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
-s2662.sh	cargo-manifest	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2662.sh	cargo-manifest	-p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky ;; -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run ;; -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out ;; -p mason-daemon --test it -- landing_cutoff_not_green::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2665.sh	wrapper	-	-	n	n	-	calls repo gate: cargo check -p mason-daemon --all-targets
 s2668.sh	cargo-manifest	-p mason-daemon --test it -- landing_fix_rung::union_lands_with_one_fix_commit_and_no_split landing_fix_rung::weakening_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s267.sh	cargo-manifest	-p mason-pipeline task_ ;; -p mason-daemon windows_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -995,7 +995,7 @@ s2733.sh	text-lint	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 60	n	n	-	-
 s2739.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idl	-	n	n	-	cargo via helper function
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key ;; http:// base URL is refused	n	n	-	-
-s2740.sh	cargo-manifest	-p mason-daemon --lib newproject_spec	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2740.sh	cargo-manifest	-p mason-daemon --test it -- newproject_spec ;; -p mason-daemon --lib newproject_spec	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2741.sh	e2e	-p mason-daemon --test it diagnose_stale_wait	-	n	n	-	-
 s2742.sh	e2e	-p mason-daemon --test it -- notify_sounds::the_daemon_plays_the_type_sound_before_speaking --exact	ForEach(.*("landed", "Landed").*id: ;; listOf(.*"landed" to "Landed".*\.forEach	n	n	-	-
 s2743.sh	e2e	-	\	n	n	-	-
@@ -1031,7 +1031,7 @@ s2776.sh	text-lint	-	SKIPPED ;; stacked, forced, or an older daemon	n	n	-	-
 s2778.sh	cargo-manifest	-p mason-daemon --test it a_waiver_survives_moved_lines_and_refuses_a_further_removal	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2779.sh	cargo-manifest	-p mason-daemon --lib no_runner_wait_is_bounded	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2780.sh	text-lint	-	"minimal"	n	n	-	tests MASON_TESTS_ALREADY_RAN
-s2783.sh	cargo-manifest	-p mason-daemon --lib newproject_plan	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2783.sh	cargo-manifest	-p mason-daemon --test it -- newproject_plan ;; -p mason-daemon --lib newproject_plan	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s280.sh	text-lint	-	trim(), "6"	n	n	-	-
 s2802.sh	text-lint	-	covers the forced whole_every run for this batch	n	n	-	-
 s2803.sh	cargo+text	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2803.$$ | tail -5	test result: ok	n	n	-	hand-checked
@@ -1054,7 +1054,7 @@ s2827.sh	cargo+text	-p mason-core release_auto::tests ;; -p mason-releases train
 s2828.sh	cargo+text	-	testTag(\	n	n	-	hand-checked
 s2829.sh	cargo-manifest	-p mason-daemon --test it land_now_outcomes::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2835.sh	e2e	-	^Summary: \|^# s2835 ;; ^\[feature.github-links\]	n	n	-	mentions docs/stages
-s2836.sh	cargo-manifest	-p mason-daemon --lib newproject_ready ;; -p mason-core project_ready	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2836.sh	cargo-manifest	-p mason-daemon --test it -- newproject_ready ;; -p mason-daemon --lib newproject_ready ;; -p mason-core project_ready	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2837.sh	e2e	-	exclude each other ;; --- spec:  ;; --- plan ;; design session: spec	y	n	-	-
 s2839.sh	cargo-manifest	-p mason-daemon --test it landing_infra_red_reuse	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2840.sh	cargo+text	-p mason-adapter-api --lib step_env_refusals	^# s2840	n	n	-	mentions docs/stages
@@ -1096,7 +1096,7 @@ s2892.sh	text-lint	-	no newer build is known yet ;; a_refused_config_for_self_ho
 s2893.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-action-pins.sh
 s2894.sh	cargo-manifest	-p mason-definition --test testing_tables -- --exact masons_own_definition_has_the_rust_edit_check ;; -p mason-definition --test testing_tables -- --exact a_pass_regex_that_matches_a_blank_line_is_refused ;; -p mason-definition --test testing_tables -- --exact lints_pass_regex_judges_a_clean_run_green	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2896.sh	cargo-manifest	-p mason-daemon --test it protocol::a_state_change_reaches_a_local_client_within_250_ms	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s2898.sh	cargo-manifest	-p mason-store --test migration_lock	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2898.sh	cargo-manifest	-p mason-store --test migration_lock ;; -p mason-daemon --test it -- testing_pause_batching	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2899.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s290.sh	cargo-manifest	-p mason-daemon --lib -- the_project_files_own_settings_are_listed_with_an_off_zero_named	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2900.sh	cargo-manifest	-p mason-pipeline definition:: -- --exact definition::tests::every_file_a_cargo_test_reads_maps_to_cargo_workspace defin	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1116,7 +1116,7 @@ s2915.sh	e2e	-	max_other_cpu_pct = 60 (was 50) ;; max_swap_used_gb = 8 (was 4) ;
 s2917.sh	cargo-manifest	-p mason-adapter-api --lib -- --exact contract::tests::run_check_fresh_must_be_a_boolean_and_is_in_the_schema ;; -p mason-daemon --test it -- --exact check_reuse::a_repeated_call_is_answered_from_its_result check_reuse::without_reuse	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2918.sh	cargo-manifest	-p mason-daemon --test it -- --exact client_caches::run_workflow_restores_swiftpm_cache_keyed_by_resolved_and_sources ;; -p mason-daemon --test it -- --exact client_caches::cache_workflow_saves_swiftpm_build_from_warm_swift_job ;; -p mason-daemon --test it -- --exact client_caches::swift_suites_use_a_scratch_path ;; -p mason-daemon --test it -- --exact client_caches::gradle_caches_are_on ;; -p mason-daemon --test it -- --exact client_caches::compose_clients_runs_gradle_once ;; -p mason-daemon --test it -- --exact client_caches::ios_release_runs_only_nightly_or_on_release_paths	-	n	n	-	calls repo gate: bash scripts/tests/ios-release-paths.sh
 s2919.sh	cargo-manifest	-p mason-conformance --test ci_gates -- --exact features_toml_selects_only_client_conformance ;; -p mason-conformance --test ci_gates -- --exact the_client_unit_suites_are_selected_by_their_paths	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s292.sh	cargo-manifest	-p mason-daemon --test it plugin_adapters:: ;; -p mason-daemon --lib -- host_ci_and_tracker_can_be_a_plugin ;; -p mason-plugins --test adapters ;; -p mason-testing --test plugin_results	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2920.sh	cargo-manifest	-p mason-daemon --test it -- landing_fix_task_sent_back:: ;; -p mason-daemon --lib -- recovery::tests::a_none_cause_diagnosis_row_is_not_a_look_at_the_failure diagnose::tests::a_bat	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2924.sh	text-lint	-	HostsSection( ;; TaskCard( ;; Hosts.cards( ;; hosts:card: ;; fun cards(	n	n	-	-
 s293.sh	cargo-manifest	-p mason-definition --test validate what_cannot_run_yet	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1128,7 +1128,7 @@ s2944.sh	e2e	-p mason-adapters --test github -- --exact post_commit_status_posts
 s2948.sh	e2e	-	-	n	n	-	-
 s295.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the mapping and the keys" -p mason-core --lib -- introspection_defaults impact_cost_and_keys ;; run "analyst drafts and estimates" -p mason-core --lib -- a_draft_gives_severity detector_findings_are ;; run "the table is read and bad keys are refused" -p mason-daemon --lib -- proposals:: ;; run "queued and proposed, and the renamed analyst" -p mason-daemon --test it introspection_policy::	-	n	n	-	cargo via helper function
 s2952.sh	e2e	-p mason-daemon --test it -- --exact express_mode::a_task_reaching_landing_while_express_is_on_is_fast_tracked_until_it_	mason express on	n	n	-	-
-s2954.sh	cargo-manifest	-p mason-definition --test testing_tables -- --exact compile_only_parses_and_is_refused_on_a_suite_that_reads_test_resul	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2954.sh	cargo-manifest	-p mason-definition --test testing_tables -- --exact compile_only_parses_and_is_refused_on_a_suite_that_reads_test_resul ;; -p mason-daemon --test it -- fast_track_compile::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2956.sh	cargo-manifest	-p mason-daemon --test it -- express_update_hold::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s296.sh	e2e	-	Registered first with the running masond ;; Registered second with the running masond ;; MASON landed this task.	y	n	-	-
 s2966.sh	e2e	-p mason-daemon --test it -- --exact doc_test_packages::doc_test_package_list_matches_the_sources ;; -p mason-daemon --test it -- --exact doc_test_packages::fence_rules_match_rustdoc	-	n	n	-	-
@@ -1149,7 +1149,7 @@ s3021.sh	cargo-manifest	-p mason-daemon --lib covmap:: -- --exact covmap::tests:
 s3027.sh	cargo-manifest	-p mason-daemon --test it -- --exact nested_cargo_env::removals_list_only_the_test_variables nested_cargo_env::stripping ;; -p mason-adapters --test smoke -- --exact nested_cargo_env_removals_list_only_the_test_variables	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3028.sh	cargo-manifest	-p mason-daemon --test it -- --exact crash_gates::the_gated_develop_script_waits_on_a_gate_and_has_no_fixed_sleep	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3029.sh	text-lint	-	$t ;; SessionStepper( ;; ^android = "done"	n	n	-	-
-s303.sh	cargo-manifest	-p mason-devices	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s303.sh	cargo-manifest	-p mason-devices ;; -p mason-daemon --lib -- a_name_glob_from_the_definition_never_leases_pipeline_slot_1	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3031.sh	cargo-manifest	-p mason-landing --lib -- --exact config::tests::ci_local_reads_job_suites_and_rejects_malformed_tables ;; -p mason-daemon --lib -- --exact shard_width::tests::width_is_the_least_of_four_half_the_pool_and_the_free_units_and_at_ ;; -p mason-daemon --test it -- --exact support_selftests::the_floor_comes_from_the_variable_and_is_900_without_it support_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3053.sh	cargo-manifest	-p mason-daemon --lib -- --exact affected::tests::the_change_tier_is_the_highest_of_its_paths_and_unplaced_without_a_man ;; -p mason-definition --test testing_tables -- --exact impact_budget_takes_a_scalar_or_a_table_of_tiers an_unknown_impact_ ;; -p mason-daemon --test it -- --exact impact_budget_debts::a_c3_change_over_budget_owes_one_tests_list_debt_with_the_defe	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s3056.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_exit_map::map_picks_join_own_scripts landing_exit_map::no_map_or_stale_map_ ;; -p mason-daemon --lib -- --exact exitcov_job::tests::shard_push_uses_the_covmap_credentials	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1177,7 +1177,7 @@ s321.sh	cargo+text	-p mason-daemon --test it views_are_stamped_and_none_for_the_
 s3217.sh	e2e	-	-	n	n	-	-
 s322.sh	cargo-manifest	-p mason-daemon --lib batch_phase_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s324.sh	cargo-manifest	-p mason-core --lib -- notify::tests::spoken_subject_is_project_issue notify::tests::no_all_capitals	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s325.sh	cargo-manifest	-p mason-store codec	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s325.sh	cargo-manifest	-p mason-engine --test behaviour -- deferred_is_not_admitted a_priority_chosen_at_approval ;; -p mason-store codec ;; -p mason-daemon --test it -- a_deferred_task_raises_no_alert	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s326.sh	cargo-manifest	-p mason-daemon --lib -- monitor_inplace	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s327.sh	cargo-manifest	-p mason-daemon --test it fake_cpu_readings_come_back_in_order ;; -p mason-daemon --lib cpuhistory	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s328.sh	e2e	-	homeShowsTheDaemonsShortCommit ;; testHomeShowsTheDaemonsShortCommit	n	n	-	-
@@ -1187,7 +1187,7 @@ s331.sh	e2e	-	^# >>> mason >>>$ ;; ^# <<< mason <<<$	n	n	-	-
 s332.sh	e2e	-	decode: MessageDecoder ;; scheduleProgressFlush ;; MainThreadWatchdog ;; scheduleProgressFlush ;; UiWatchdog ;; decodedOn ;; testFramesAreDecodedOffTheMainThread	n	n	-	-
 s333.sh	cargo-manifest	-p mason-daemon --lib -- tasks_that_are_not_waiting_come_first_then_newest_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s334.sh	e2e	-	topbar-busiest-mascot ;; var busiestState ;; val MonitorModel.busiestState ;; topbar-mascot ;; topbar-mascot	n	n	-	-
-s337.sh	cargo-manifest	-p mason-engine --test matrix	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s337.sh	cargo-manifest	-p mason-engine --test behaviour -- a_failed_task_made_obsolete_is_canceled_and_can_still_be_revived cancel_from_every_n ;; -p mason-engine --test matrix	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s340.sh	cargo-manifest	-p mason-daemon --test scheduling -- a_step_with_an_exclusive_suite_holds_the_machine_only_for_that_suite	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s345.sh	cargo-manifest	-p mason-daemon --test scheduling -- a_steps_build_suites_run_side_by_side	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s349.sh	cargo-manifest	-p mason-scheduler --lib -- rank::tests::an_older_normal_task_beats_a_newer_normal_task_further_along ;; -p mason-scheduler --test properties -- an_older_task_goes_first_however_far_along	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1201,23 +1201,23 @@ s361.sh	e2e	-	feature.back-restores-scroll ;; restore ;; restore	n	n	-	-
 s363.sh	cargo-manifest	-p mason-daemon --lib -- an_agents_mason_run_wait_is_added_to_its_deadline_when_granted	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s379.sh	e2e	-	daemon.toml: lan\.\(hosts\|bind\) ;; mac.example.ts.net, 100.64.0.9 ;; 127.0.0.1, $second	y	n	-	-
 s380.sh	cargo-manifest	-p mason-daemon --test scheduling -- a_suite_already_green_for_the_tree_takes_no_lease_when_its_step_runs_again	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s385.sh	cargo-manifest	-p mason-store --test suite_times	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s385.sh	cargo-manifest	-p mason-scheduler --test properties -- short_work_runs_while_the_machine_drains nothing_passes_a_waiting_exclusive ever ;; -p mason-store --test suite_times ;; -p mason-daemon --test scheduling -- a_suites_run_time_is_recorded_and_gives_an_estimate_after_two_runs	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s386.sh	cargo-manifest	-p mason-testing --lib -- narrow::tests ;; -p mason-definition --test testing_tables -- the_narrow_keys_parse_into_one_narrow_and_their_mistakes_are_named ;; -p mason-daemon --test it -- a_task_test_step_runs_only_the_tests_its_change_needs_and_proves_nothing_for_the_tree	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s393.sh	cargo-manifest	-p mason-daemon --test it -- a_debt_closes_by_itself_when_the_suite_later_goes_green_on_a_base_with_the_task ;; -p mason-daemon --test it -- a_debt_never_closes_on_a_green_at_a_base_without_the_tasks_commit ;; -p mason-daemon --test it -- a_debt_whose_suite_is_still_red_stays_open_and_is_run_once_when_idle	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s394.sh	cargo-manifest	-p mason-landing --lib pin ;; -p mason-daemon --test it landing_split::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s395.sh	cargo-manifest	-p mason-landing --test audit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s395.sh	cargo-manifest	-p mason-landing --test audit ;; -p mason-landing --lib -- audit::tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s396.sh	cargo-manifest	-p mason-definition --test testing_tables -- narrow_packages ;; -p mason-daemon --test it -- a_task_test_step_runs_only_the_crates_its_change_touches_and_their_dependents	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s397.sh	cargo-manifest	-p mason-daemon --test it diagnose_retry::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s397.sh	cargo-manifest	-p mason-daemon --lib -- diagnose::tests ;; -p mason-daemon --test it diagnose_retry::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s398.sh	cargo-manifest	-p mason-daemon --lib -- file_hold::tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s399.sh	cargo+text	-p mason-daemon --test it a_killed_agent_host_is_resumed_and_the_task_lands ;; -p mason-daemon --lib hostloss	interrupted_note(lost_at)	n	n	-	-
 s40-real.sh	e2e	-	^$ ;; waiting for your approval ;; "approval:2"	y	n	-	-
 s40.sh	e2e	"$@" 2>&1) || { printf '%s\n' "$out" >&2; echo "FAILED: cargo test $*" >&2; exit 1; } ;; $* printed no test result" >&2; exit 1; }	-	y	y:170	-	-
-s401.sh	cargo-manifest	-p mason-daemon --test it deadline_extension::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s401.sh	cargo-manifest	-p mason-daemon --lib -- deadline::tests ;; -p mason-daemon --test it deadline_extension::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s402.sh	cargo-manifest	-p mason-scheduler --lib -- every_wait_cause_has_a_class ;; -p mason-scheduler --lib -- a_cpu_wait_and_a_test_suite_wait_are_classed_by_their_cause	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s403.sh	cargo-manifest	-p mason-testing --lib -- build_failure_names	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s404.sh	cargo-manifest	-p mason-daemon --lib report::tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s41.sh	e2e	|| true)' ;; || true' ;; -p mason-daemon --lib protect 2>&1 | grep 'test result' ;; -p mason-daemon --test it selfguard:: 2>&1 | grep 'test result'	waiting for your approval ;; waiting for your approval ;; task #1 ;; touches scripts/run-exit-scripts.sh:[0-9] ;; task #1 ;; Decide: approve only if this change is intended ;; task #1 ;; Diff: git -C .* diff .*\.\.\.	y	n	-	tests MASON_TESTS_ALREADY_RAN
-s415.sh	cargo-manifest	-p mason-landing --test audit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s415.sh	cargo-manifest	-p mason-landing --lib -- audit::tests ;; -p mason-landing --test audit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s416.sh	cargo-manifest	-p mason-daemon --lib -- exhausted::tests ;; -p mason-daemon --test it -- a_test_red_in_three_tasks_but_green_at_the_base_is_not_made_known_red a_baseline_failure_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s417.sh	cargo-manifest	-p mason-adapter-api --lib -- deadline_extra_tests ;; -p mason-daemon --lib -- sched::tests::an_open_mason_run_wait_is_added_to_the_deadline_before_it_is_granted sched::tests ;; -p mason-daemon --lib -- jobs::tests::a_check_wait_is_credited_while_it_waits	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s42.sh	e2e	-	Stage A ;; Stage B ;; Stage C ;; "blocked_by":\[0\] ;; "blocks":\[2\] ;; cycle ;; held ;; not pulled back	y	n	-	-
@@ -1227,7 +1227,7 @@ s424.sh	cargo-manifest	-p mason-daemon --lib -- hostloss::tests::a_host_that_did
 s426.sh	cargo-manifest	-p mason-daemon --test it -- --exact testing::a_debt_closes_by_itself_when_the_suite_later_goes_green_on_a_base_with_the	-	n	n	-	-
 s427.sh	cargo-manifest	-p mason-daemon --lib -- jobs::tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s428.sh	cargo-manifest	-p mason-daemon --test it -- a_passed_build_is_remembered ;; -p mason-core --lib -- the_wait_evidence_names_the_longest_wait	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s429.sh	cargo-manifest	-p mason-landing --test audit	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s429.sh	cargo-manifest	-p mason-landing --lib -- audit::tests ;; -p mason-landing --test audit ;; -p mason-daemon --test it -- retest a_batch_whose_testing_was_skipped_is_rebuilt_but_not_retested_when_the_base_moves	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s43.sh	e2e	-	"numbers":\[{"kind":"decision" ;; "numbers" ;; docs/decisions/$(printf %04d $(num $t decision))-<slug>.md ;; scripts/exit/s$(num $t exit).sh ;; do not take another number ;; s$(num $o exit).md ;; second adapters ;; (its stage)	y	n	-	mentions docs/stages; sources scripts/lib
 s430.sh	e2e	-	monitor-only ;; speech = "30s" ;; # my routes ;; agent_normal = "queued" ;; per_day = 7 # keep this note ;; every = "6h"	y	n	-	sources scripts/lib
 s432.sh	e2e	-p mason-daemon --test it health:: 2>&1) || { echo "$out" >&2; fail "the health tests failed"; } ;; -p mason-core --lib -- health 2>&1) || { echo "$out" >&2; fail "the core health tests failed"; } ;; -p mason-adapter-api --lib -- health 2>&1) || { echo "$out" >&2; fail "the contract tests failed"; }	-	y	n	-	-
@@ -1295,7 +1295,7 @@ s509.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_fast_tier::a
 s51.sh	e2e	-	port $DEFAULT on 127.0.0.1 is taken by ;; pid $holder ;; --port ;; daemon.toml ;; does not pick another	y	n	-	-
 s510.sh	cargo-manifest	-p mason-landing --lib -- audit::tests::a_replaced_dropped_line_yields_a_removes_block_that_parses	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s511.sh	cargo-manifest	-p mason-daemon --lib circling ;; -p mason-daemon --test it circling::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s512.sh	cargo-manifest	-p mason-daemon --test it base_red_group::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s512.sh	cargo-manifest	-p mason-daemon --lib -- basecheck::tests ;; -p mason-daemon --test it base_red_group::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s513.sh	e2e	-	adhoc_codesign ;; SIGN_APP=1	n	n	-	-
 s514.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the views carry the syspolicyd reading and limit" -p mason-daemon --test it limits::the_views_carry_the_syspolicyd_ ;; run "a hold past the threshold raises the alert" -p mason-daemon --lib a_syspolicyd_hold_alerts	-	n	n	-	cargo via helper function
 s52.sh	e2e	-	1 of 1 agent steps in 24 h (1 of yours not counted) ;; 1 of 1 agent steps in 24 h (3 of yours not counted) ;; filing is blocked	y	n	-	-
@@ -1319,7 +1319,7 @@ s540.sh	e2e	-	MainThreadWatchdog.shared.start ;; #if DEBUG	n	n	-	-
 s545.sh	cargo-manifest	-p mason-daemon --test early_exit_demo ;; -p mason-daemon --test early_exit_demo wait_tests ;; -p mason-daemon --test early_exit_demo 2>&1) && {	-	n	n	-	-
 s546.sh	cargo+text	-p mason-daemon --lib affected ;; -p mason-daemon --lib scope ;; -p mason-daemon --test it landing_split::	name   = "batch" ;; suites = \["cargo-workspace"\] ;; {tests_for_change} ;; ^-p	n	n	-	-
 s551.sh	cargo-manifest	-p mason-daemon --test it ci_watch::ten_passes_past_the_threshold ;; -p mason-core ci_watch	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s552.sh	cargo-manifest	-p mason-daemon --test it -- --exact origin_rank::a_non_person_exclusive_request_becomes_all_compile_units ;; -p mason-daemon --test it -- --exact origin_rank::a_person_keeps_the_whole_machine_and_the_top_rank ;; -p mason-daemon --test it -- --exact origin_rank::the_owner_can_allow_exclusive_for_an_origin ;; -p mason-daemon --test it -- --exact origin_rank::a_person_goes_ahead_of_an_agent_that_asked_first ;; -p mason-daemon --test it -- --exact origin_rank::exclusive_settings_parse ;; -p mason-daemon --test it -- --exact origin_rank::a_task_s_exclusive_is_dropped_and_keeps_what_it_asked_for ;; -p mason-daemon --test it -- --exact origin_rank::an_origin_the_owner_allows_keeps_exclusive_even_for_task ;; -p mason-daemon --test it -- --exact origin_rank::a_task_run_past_the_limit_with_a_waiting_test_is_selected_for_stopping ;; -p mason-daemon --test it -- --exact origin_rank::an_update_lease_and_a_person_s_run_are_never_selected ;; -p mason-daemon --test it -- --exact origin_rank::a_develop_step_run_ranks_after_a_test_step_for_the_same_unit ;; -p mason-daemon --test it -- --exact origin_rank::the_hold_limit_setting_parses	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s552.sh	cargo-manifest	-p mason-scheduler --test properties -- the_0922 holders_that_overran an_exclusive_request_gives_up ;; -p mason-daemon --test it -- --exact origin_rank::a_non_person_exclusive_request_becomes_all_compile_units ;; -p mason-daemon --test it -- --exact origin_rank::a_person_keeps_the_whole_machine_and_the_top_rank ;; -p mason-daemon --test it -- --exact origin_rank::the_owner_can_allow_exclusive_for_an_origin ;; -p mason-daemon --test it -- --exact origin_rank::a_person_goes_ahead_of_an_agent_that_asked_first ;; -p mason-daemon --test it -- --exact origin_rank::exclusive_settings_parse ;; -p mason-daemon --test it -- --exact origin_rank::a_task_s_exclusive_is_dropped_and_keeps_what_it_asked_for ;; -p mason-daemon --test it -- --exact origin_rank::an_origin_the_owner_allows_keeps_exclusive_even_for_task ;; -p mason-daemon --test it -- --exact origin_rank::a_task_run_past_the_limit_with_a_waiting_test_is_selected_for_stopping ;; -p mason-daemon --test it -- --exact origin_rank::an_update_lease_and_a_person_s_run_are_never_selected ;; -p mason-daemon --test it -- --exact origin_rank::a_develop_step_run_ranks_after_a_test_step_for_the_same_unit ;; -p mason-daemon --test it -- --exact origin_rank::the_hold_limit_setting_parses	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s553.sh	cargo+text	-p mason-daemon --test it a_skip_with_no_step_name	this project has no test step	n	n	-	-
 s554.sh	text-lint	-	waits_holders	n	n	-	-
 s556.sh	text-lint	-	mason project reload	n	n	-	-
@@ -1409,7 +1409,7 @@ s676.sh	cargo-manifest	-p mason-daemon --test it -- --exact landing_fast_tier::a
 s677.sh	e2e	-	-	n	n	-	-
 s679.sh	wrapper	-	0620 ;; 0649 ;; 0630 ;; s627	n	n	-	-
 s68.sh	e2e	-	$1 ;; ^note ;; ^note  project plain: issues on acme/plain are not imported; see docs/self-hosting.md$ ;; issues on o/r ;; ^FAIL ;; plain.*issues ;; no tracker ;; nothing is imported from its issues until a \[tracker\] section is added to $root/c/projects/plain.toml	y	n	-	-
-s681.sh	cargo-manifest	-p mason-daemon --test it -- --exact origin_rank::a_non_person_exclusive_request_becomes_all_compile_units ;; -p mason-daemon --test it -- --exact origin_rank::a_person_keeps_the_whole_machine_and_the_top_rank ;; -p mason-daemon --test it -- --exact origin_rank::the_owner_can_allow_exclusive_for_an_origin ;; -p mason-daemon --test it -- --exact origin_rank::a_person_goes_ahead_of_an_agent_that_asked_first ;; -p mason-daemon --test it -- --exact origin_rank::exclusive_settings_parse ;; -p mason-daemon --test it -- --exact origin_rank::a_task_s_exclusive_is_dropped_and_keeps_what_it_asked_for ;; -p mason-daemon --test it -- --exact origin_rank::an_origin_the_owner_allows_keeps_exclusive_even_for_task ;; -p mason-daemon --test it -- --exact origin_rank::a_task_run_past_the_limit_with_a_waiting_test_is_selected_for_stopping ;; -p mason-daemon --test it -- --exact origin_rank::an_update_lease_and_a_person_s_run_are_never_selected ;; -p mason-daemon --test it -- --exact origin_rank::a_develop_step_run_ranks_after_a_test_step_for_the_same_unit ;; -p mason-daemon --test it -- --exact origin_rank::the_hold_limit_setting_parses	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s681.sh	cargo-manifest	-p mason-scheduler --test properties -- converted_request a_person_s_exclusive an_exclusive_request_gives_up ;; -p mason-daemon --test it -- --exact origin_rank::a_non_person_exclusive_request_becomes_all_compile_units ;; -p mason-daemon --test it -- --exact origin_rank::a_person_keeps_the_whole_machine_and_the_top_rank ;; -p mason-daemon --test it -- --exact origin_rank::the_owner_can_allow_exclusive_for_an_origin ;; -p mason-daemon --test it -- --exact origin_rank::a_person_goes_ahead_of_an_agent_that_asked_first ;; -p mason-daemon --test it -- --exact origin_rank::exclusive_settings_parse ;; -p mason-daemon --test it -- --exact origin_rank::a_task_s_exclusive_is_dropped_and_keeps_what_it_asked_for ;; -p mason-daemon --test it -- --exact origin_rank::an_origin_the_owner_allows_keeps_exclusive_even_for_task ;; -p mason-daemon --test it -- --exact origin_rank::a_task_run_past_the_limit_with_a_waiting_test_is_selected_for_stopping ;; -p mason-daemon --test it -- --exact origin_rank::an_update_lease_and_a_person_s_run_are_never_selected ;; -p mason-daemon --test it -- --exact origin_rank::a_develop_step_run_ranks_after_a_test_step_for_the_same_unit ;; -p mason-daemon --test it -- --exact origin_rank::the_hold_limit_setting_parses	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s684.sh	cargo-manifest	-p mason-definition --test testing_tables -- an_override_entry_replaces_broader_impact_entries impact_tables_name_their_ ;; -p mason-testing -- override specificity	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s685.sh	e2e	-	-	n	n	-	-
 s686.sh	cargo+text	-p mason-daemon --test it -- --exact landing_fast_tier::a_skipped_batch_whose_unit_tests_pass_lands_and_a_batch_with_tes	-	n	n	-	-
@@ -1519,7 +1519,7 @@ s805.sh	cargo-manifest	-p mason-core --lib -- ci_watch::tests::auto_approve ci_w
 s806.sh	cargo-manifest	-p mason-daemon --lib -- schedule::tests::a_suites_schedule ;; -p mason-daemon --test it -- suites_schedule::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s807.sh	cargo-manifest	-p mason-daemon --lib -- a_due_map_pushes_one_covmap_run a_map_of_another_commit_is_not_kept	-	n	n	-	-
 s808.sh	cargo+text	-p mason-conformance --test ci_gates	^run-name: .*CI: full	n	n	-	calls repo gate: bash scripts/check-workflows.sh
-s81.sh	e2e	-p mason-daemon --lib cpu::tests::an_old_reading_is_unknown ;; -p mason-daemon --test it fetch_deadline:: ;; -p mason-daemon --test it fetch_stall::	-	n	n	-	marked cargo-only
+s81.sh	e2e	-p mason-landing -- deadline_tests proc::tests ;; -p mason-daemon --lib cpu::tests::an_old_reading_is_unknown ;; -p mason-daemon --test it fetch_deadline:: ;; -p mason-daemon --test it fetch_stall::	-	n	n	-	marked cargo-only
 s811.sh	e2e	-	-	n	n	-	-
 s812.sh	cargo-manifest	-p mason-daemon --test it fallback_lease	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s816.sh	e2e	-	mode = "local" ;; runs on: GitHub (task choice)	y	n	-	-
@@ -1528,7 +1528,7 @@ s818.sh	cargo-manifest	-p mason-daemon --lib favor_local ;; -p mason-daemon --li
 s819.sh	e2e	-p mason-daemon --test it placement_monitors	-	y	n	-	-
 s82.sh	e2e	-	-	y	n	-	-
 s83.sh	e2e	-	$dir ;; host lost .develop. \(.*\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record ;; --resume	y	n	-	-
-s830.sh	cargo-manifest	-p mason-daemon --test it fallback_lease	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s830.sh	cargo-manifest	-p mason-daemon --lib -- remote::tests::a_run_nobody_picks_up remote::tests::a_refused_push remote::tests::a_run_cancell ;; -p mason-daemon --test it fallback_lease	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s84.sh	e2e	-	the step ran out of time	y	y:200	-	-
 s840.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s841.sh	e2e	-p mason-core	-	n	n	-	calls repo gate: bash scripts/check-pure.sh crates/core/src crates/engine/src crates/scheduler/sr
@@ -1588,13 +1588,13 @@ s950.sh	text-lint	-	^Summary:	n	n	-	mentions docs/stages
 s958.sh	e2e	-	latencyCritical ;; activity.hold() ;; NSAppSleepDisabled	n	y:60	-	-
 s96.sh	e2e	-	-	n	n	-	-
 s960.sh	e2e	-	-	n	n	-	-
-s961.sh	cargo-manifest	-p mason-step-host --test portable	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s961.sh	cargo-manifest	-p mason-step-host --test portable ;; -p mason-daemon --lib -- sweep:: remote::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s963.sh	cargo-manifest	-p mason-daemon --lib merged_branch_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s965.sh	e2e	-	"b" ;; "b"	y	n	-	-
 s969.sh	cargo-manifest	-p mason-store --test store -- --exact forgetting_a_tasks_red_runs_keeps_greens_and_other_tasks ;; -p mason-daemon --test it -- --exact landing_forget_red::an_automatic_re_submit_reuses_the_red_result landing_forget_red	-	n	n	-	-
 s97.sh	e2e	-p mason-daemon --lib views:: ;; -p mason-daemon --test it history_cap::	-	y	n	-	-
 s975.sh	cargo-manifest	-p mason-daemon --lib -- ownernotes::tests ;; -p mason-daemon --test it -- owner_notes::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s978.sh	cargo-manifest	-p mason-daemon --lib lint_files_reads_guard_lines_only_for_files_in_the_diff	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s978.sh	cargo-manifest	-p mason-daemon --lib lint_files_reads_guard_lines_only_for_files_in_the_diff ;; -p mason-daemon --test it -- a_guard_line_naming_a_file_one_task_added	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s979.sh	e2e	-	string detail = 7; ;; fn one_line(b: &mut Banner) ;; BANNER_TEXT_MAX ;; lineLimit(1) ;; accessibilityLabel("Details") ;; DetailsButton ;; feature.notification-details	n	y:60	-	-
 s98.sh	e2e	-	^t0r.*\.in$ ;; === step run	y	n	-	sources scripts/lib
 s980.sh	cargo-manifest	-p mason-store suite_size_is_not_overwritten_by_task_greens ;; -p mason-daemon --lib a_count_past_an_expected_total_raises_it	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

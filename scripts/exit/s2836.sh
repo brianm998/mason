@@ -6,6 +6,7 @@
 # the monitor and speech by default.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+cargo test -q -p mason-daemon --test it -- newproject_ready
 cargo test -q -p mason-daemon --lib newproject_ready
 cargo test -q -p mason-core project_ready
 echo "s2836 OK"

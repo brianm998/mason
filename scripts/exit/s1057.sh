@@ -10,5 +10,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+cargo test -q -p mason-daemon --lib -- node_run:: node_exec:: nodes:: place::
 cargo test -q -p mason-daemon --test nodes
 echo "OK s1057"

@@ -8,6 +8,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+cargo test -q -p mason-daemon --test it -- the_older_task_is_first_among_equals_and_a_raised_younger_task_goes_ahead
+cargo test -q -p mason-scheduler --lib -- rank::tests
 cargo test -q -p mason-scheduler --test runner_order
 cargo test -q -p mason-engine --test started_at
 echo "OK s1333"

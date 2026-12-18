@@ -10,4 +10,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -q -p mason-releases --test edit
+cargo test -q -p mason-daemon --test it -- release_settings::
 echo "s2106 OK"

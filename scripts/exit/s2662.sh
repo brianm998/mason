@@ -8,4 +8,5 @@ cd "$(dirname "$0")/../.."
 cargo test -q -p mason-testing --lib a_run_that_was_cut_off_is_never_baseline_quarantined_or_flaky
 cargo test -q -p mason-daemon --lib a_run_cut_off_by_the_runner_or_stalled_is_not_a_finished_run
 cargo test -q -p mason-daemon --lib a_wave_cut_off_at_its_limit_ends_the_whole_split_as_timed_out
+cargo test -q -p mason-daemon --test it -- landing_cutoff_not_green::
 echo "OK s2662"

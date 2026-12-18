@@ -34,11 +34,13 @@ fn fx(manifest: &str) -> Fx {
     fs::create_dir_all(d.join("scripts/exit")).unwrap();
     fs::create_dir_all(d.join("docs/exit-scripts")).unwrap();
     fs::create_dir_all(d.join("fakebin")).unwrap();
-    fs::copy(
-        repo().join("scripts/cargo-only.sh"),
-        d.join("scripts/cargo-only.sh"),
-    )
-    .unwrap();
+    for f in [
+        "cargo-only.sh",
+        "run-exit-scripts.sh",
+        "run-changed-exit-scripts.sh",
+    ] {
+        fs::copy(repo().join("scripts").join(f), d.join("scripts").join(f)).unwrap();
+    }
     fs::write(d.join("docs/exit-scripts/cargo-manifest.txt"), manifest).unwrap();
     fs::write(
         d.join("docs/exit-scripts/cargo-manifest-retired.txt"),
@@ -202,6 +204,83 @@ fn with_no_log_each_uncovered_row_runs_once_through_cargo() {
         calls.contains("test -p mason-core -p mason-store --test it -- gamma"),
         "{calls}"
     );
+}
+
+const OTHER_LINE: &str = "#!/usr/bin/env bash\nset -euo pipefail\necho other work\n";
+
+#[test]
+fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matches() {
+    let f = fx("s5 mason-daemon --lib needed_test\n");
+    fs::write(f.root.join("scripts/exit/s5.sh"), OTHER_LINE).unwrap();
+    let run = |log: &Path| {
+        let all = Command::new("bash")
+            .arg(f.root.join("scripts/run-exit-scripts.sh"))
+            .current_dir(&f.root)
+            .env("MASON_CARGO_RUN_LOG", log)
+            .env("MASON_EXIT_FALLBACK", "1")
+            .output()
+            .unwrap();
+        let changed = Command::new("bash")
+            .arg(f.root.join("scripts/run-changed-exit-scripts.sh"))
+            .current_dir(&f.root)
+            .env("MASON_CARGO_RUN_LOG", log)
+            .env("MASON_EXIT_ONLY", "scripts/exit/s5.sh")
+            .env_remove("MASON_EXIT_SHARD")
+            .output()
+            .unwrap();
+        (
+            all.status.success(),
+            String::from_utf8_lossy(&all.stderr).into_owned(),
+            changed.status.success(),
+            String::from_utf8_lossy(&changed.stdout).into_owned(),
+        )
+    };
+    let miss = f.log("test a::something_else ... ok\n");
+    let (a_ok, a_err, c_ok, c_out) = run(&miss);
+    assert!(!a_ok && a_err.contains("FAILED: scripts/exit/s5.sh"), "{a_err}");
+    assert!(!c_ok && c_out.contains("FAIL s5"), "{c_out}");
+    assert!(c_out.contains("manifest row s5 mason-daemon --lib needed_test matched no passing test"), "{c_out}");
+    let hit = f.log("test a::needed_test ... ok\n");
+    let (a_ok, a_err, c_ok, c_out) = run(&hit);
+    assert!(a_ok, "{a_err}");
+    assert!(c_ok && c_out.contains("PASS s5"), "{c_out}");
+}
+
+#[test]
+fn a_marked_script_with_manifest_rows_is_not_answered_from_the_cargo_run_alone() {
+    let f = fx("s6 mason-daemon --lib needed_test\n");
+    let body = "# mason: cargo-only\nset -euo pipefail\ncargo test -p mason-daemon --lib other_test\n";
+    fs::write(f.root.join("scripts/exit/s6.sh"), body).unwrap();
+    fs::write(f.root.join("scripts/exit/s7.sh"), body).unwrap();
+    let log = f.log("test a::needed_test ... ok\ntest a::other_test ... ok\n");
+    let cargo_only = |args: &[&str]| {
+        Command::new("bash")
+            .arg(f.root.join("scripts/cargo-only.sh"))
+            .args(args)
+            .current_dir(&f.root)
+            .env("MASON_CARGO_RUN_LOG", &log)
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(!cargo_only(&["covers", "scripts/exit/s6.sh"]));
+    assert!(!cargo_only(&["valid", "scripts/exit/s6.sh"]));
+    assert!(cargo_only(&["covers", "scripts/exit/s7.sh"]));
+    assert!(cargo_only(&["valid", "scripts/exit/s7.sh"]));
+}
+
+#[test]
+fn a_manifest_named_by_the_environment_that_is_not_there_is_an_error_not_a_pass() {
+    let f = fx(MANIFEST);
+    let o = Command::new("bash")
+        .arg(f.root.join("scripts/cargo-only.sh"))
+        .args(["manifest", "s1"])
+        .current_dir(&f.root)
+        .env("MASON_CARGO_MANIFEST", f.root.join("nowhere.txt"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stdout).contains("MASON-CARGO-ONLY manifest FAILED"));
 }
 
 /// The words of a cargo test line as (packages, target, filters), `-q` dropped; bare words before
