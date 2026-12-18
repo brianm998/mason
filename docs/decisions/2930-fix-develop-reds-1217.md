@@ -52,3 +52,36 @@ Each has a suspected cause only; none was confirmed.
 - `land_now_member_alone::land_now_on_a_member_says_which_members_keep_verifying` (passes alone, flips
   in a combined run): gets the generic "stops its remaining testing" message, so the hand-made batch
   row was not seen as open. Suspect the running coordinator or the start sweep finishes or abandons it.
+
+## 2026-12-18
+
+Same rule as above: code where a merge broke intended behaviour, the test where the change was the
+merge's purpose.
+
+| Test(s) | Cause | Merge | Fix |
+| --- | --- | --- | --- |
+| 64 `remote::tests::*` (lib) | A run whose grant holds no runner units and has no lease is no longer pushed; `Grant::test()` was `Grant::attached()`, which holds none | 4010ecbd88 (#3116, #3194) | `Grant::test()` holds units of both kinds; no assertion changed |
+| `config_census::a_name_added_after_the_census_states_a_reason` | New test-only env name `MASON_NO_UNHELD_PUSH_TOKEN` had no reason | #3194 | `HAND` row, census regenerated |
+| `test_timers::landing_windows_over_five_seconds_are_listed_with_a_reason` | `landing_size_rate.rs`, `project_ci_card.rs`, `untested_hotspot_batch.rs` have a window over 5 s | #3134, a CI card change, #3168 | Listed in `LONG_WINDOWS` with a reason |
+| `landing_base_red_verdict` (2) | The lint tier writes one note per check it leaves out (`lint: fmt: no Rust in this batch ...`); `suite_error` took the first note of the suite, so the first error of a red lint read as that note | 985c513654 | `suite_error` reads all the suite's notes and skips those; unit test `suite_error_skips_the_lint_notes_on_checks_left_out` |
+| `auto_retry::an_outside_failure_is_retried_twice_and_the_third_stays_failed` | The test moved the task's branch to make a retry due; landing sends a branch that moved after the self-guard approved it back to development | landing self-guard | The test moves the base tip (`new_base_tip`); no assertion changed |
+| `landing::a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit` | A batch in its red search leaves the line, so the second of the conflicting pair forms its own batch and may land first | a2ab41dc02 | Assertions changed (named in the commit): exactly one of the pair lands and the other goes back for `shared.txt`; the culprit's batch row lands both independent tasks and parks the culprit |
+
+Red only under load: `update_now_abandons::update_now_abandons_a_red_batch_and_a_restart_does_not_reopen_it`.
+The `nodes` binary run whole starved marmot's shared world slots and hung for hours; its tests were
+run one by one.
+
+### Not fixed
+
+- `nodes::a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits`: fails at
+  `nodes.rs:3678`, `want_of` for a `remote = false` suite is not `Want::Slots`. Suspect `want_of`
+  or `node_for` after #3155 (4e6a5cd28d) or #3116; the value was not printed yet.
+- `nodes::a_replay_takes_a_check_finished_on_a_node_and_attaches_to_the_one_still_there`: does not end in
+  300 s alone; its GitHub twin takes 178 s. Cause not looked at.
+- `landing_fix_lint_signature::a_second_different_lint_red_gets_its_own_fix_attempt`: fails alone. The
+  split now puts `#0` on the base first; `#1` then gets one fix attempt (refused by the gate) and is
+  sent back to develop without the second attempt the test expects. The fix attempts used to come
+  before the split. Merge not found; candidates are a2ab41dc02 (red batch leaves the line) and the risk
+  class and early-landing changes of 12-16/17. The test now reports the batch rows and splits when
+  its wait ends (no assertion changed).
+
