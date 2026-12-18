@@ -261,10 +261,27 @@ pub fn workspace_members(wt: &Path) -> Option<BTreeSet<String>> {
     member_names(&serde_json::from_slice(&out.stdout).ok()?)
 }
 
+/// The word `scripts/test-shard.py` is given between the cargo commands of several groups.
+pub const GROUP_SEP: &str = " +++ ";
+
+/// A shard template split where its shard script's own cargo command starts: what comes up to and
+/// including the script's ` -- ` (the shard script and what runs it), and the cargo command after
+/// it. `None` when the template is not one plain call of the script (a chain after it, no script),
+/// which several groups then run one after the other as separate calls.
+fn shard_split(template: &str) -> Option<(&str, &str)> {
+    let at = template.find("test-shard.py")?;
+    let dash = at + template[at..].find(" -- ")? + 4;
+    let (head, tail) = template.split_at(dash);
+    let chained = ["&&", "||", ";", "|", "\n"].iter().any(|c| tail.contains(c));
+    (!chained && tail.contains(TESTS_FOR_CHANGE)).then_some((head, tail))
+}
+
 /// `template` with its `{packages}` or `{tests_for_change}` filled in. Plain whole-package groups
 /// are folded into one first ([`fold_plain`]). Several target groups become several commands,
 /// one after the other: all run, and the whole passes only if each does (`build`: they are
-/// chained, as a build that fails stops the rest).
+/// chained, as a build that fails stops the rest). A template that is one call of
+/// `scripts/test-shard.py` gets all the groups in that one call, with [`GROUP_SEP`] between them:
+/// the script lists every group's executables and gives each shard a share of the union.
 pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
     let both = |s: &str, v: &str| s.replace("{packages}", v).replace(TESTS_FOR_CHANGE, v);
     // The doc-test flag with `--no-run` is an error ("can't skip running doc tests"): a build
@@ -302,6 +319,12 @@ pub fn expand(template: &str, n: &Narrow, build: bool) -> String {
             .map(|g| format!("( {} )", both(template, &group(g))))
             .collect::<Vec<_>>()
             .join(" && "),
+        Narrow::Targets(t) if t.len() > 1 && shard_split(template).is_some() => {
+            // One call of the shard script for all the groups (decision 2924).
+            let (head, tail) = shard_split(template).expect("checked");
+            let groups: Vec<String> = t.iter().map(|g| run_group(tail, g, &both)).collect();
+            format!("{head}{}", groups.join(GROUP_SEP))
+        }
         Narrow::Targets(t) => {
             // Not `mason_rc`: `with_cargo_only` (suites.rs) keeps its status file in that name, and
             // this command runs inside its pipe, so a clash made every multi-group run red.
@@ -1024,6 +1047,53 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches(" -- ").count(), 2, "{out}");
+    }
+
+    const SHARD: &str = r#"MASON_TEST_HELPERS_BUILT=1 python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time"#;
+
+    #[test]
+    fn several_groups_of_a_shard_template_are_one_call_of_the_script() {
+        let n = Narrow::Targets(vec![
+            "-p mason-daemon --test it -- limits:: remote::".into(),
+            "-p mason-core --lib".into(),
+            "-p mason-store --test store".into(),
+        ]);
+        let out = expand(SHARD, &n, false);
+        assert_eq!(out.matches("test-shard.py").count(), 1, "{out}");
+        assert_eq!(out.matches(" +++ ").count(), 2, "{out}");
+        assert!(!out.contains("mason_narrow_rc"), "{out}");
+        assert!(out.starts_with("MASON_TEST_HELPERS_BUILT=1 python3 -I "), "{out}");
+        let groups: Vec<&str> = out.split(" +++ ").collect();
+        assert!(groups[0].contains("--test it --config"), "{out}");
+        // A group's own filter ends its own group, after the template's libtest flags.
+        assert!(groups[0].ends_with("--report-time limits:: remote::"), "{out}");
+        assert!(groups[1].starts_with("{project_test} -p mason-core --lib --config"), "{out}");
+        assert!(groups[1].ends_with("--report-time"), "{out}");
+        assert!(groups[2].contains("-p mason-store --test store --config"), "{out}");
+    }
+
+    #[test]
+    fn one_group_of_a_shard_template_and_a_build_are_as_before() {
+        let one = Narrow::Targets(vec!["-p mason-core --lib".into()]);
+        assert!(!expand(SHARD, &one, false).contains("+++"));
+        let two = Narrow::Targets(vec!["-p a --lib".into(), "-p b --lib -- x::".into()]);
+        let build = "cargo test {tests_for_change} --no-run";
+        assert_eq!(
+            expand(build, &two, true),
+            "( cargo test -p a --lib --no-run ) && ( cargo test -p b --lib --no-run )"
+        );
+    }
+
+    #[test]
+    fn a_shard_template_with_something_chained_after_the_script_runs_its_groups_in_turn() {
+        let two = Narrow::Targets(vec!["-p a --lib".into(), "-p b --lib".into()]);
+        let out = expand(
+            "python3 scripts/test-shard.py -- cargo test {tests_for_change} && echo done",
+            &two,
+            false,
+        );
+        assert!(out.starts_with("mason_narrow_rc=0; ( "), "{out}");
+        assert!(!out.contains("+++"), "{out}");
     }
 
     #[test]
