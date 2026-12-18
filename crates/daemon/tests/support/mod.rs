@@ -1242,6 +1242,40 @@ pub fn describe_task(d: &Arc<Daemon>, t: TaskId) -> String {
     )
 }
 
+/// Every batch the daemon recorded, with its phase, round, tasks and note, and what each task is
+/// doing: for a wait on landing that gave up.
+pub fn describe_batches(d: &Arc<Daemon>) -> String {
+    let rows = d.store.batches(None, 50).unwrap_or_default();
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|b| {
+            let members: Vec<u64> = b.tasks.split(',').filter_map(|t| t.parse().ok()).collect();
+            format!(
+                "batch #{} phase {} round {} tasks {} landed [{}] parked [{}]: {}\n  chosen as: {:?}",
+                b.id,
+                b.phase,
+                b.round,
+                b.tasks,
+                b.landed,
+                b.parked,
+                b.note,
+                d.landing().plan_of(&members)
+            )
+        })
+        .collect();
+    if let Ok(w) = d.world() {
+        let mut ts: Vec<_> = w.tasks.iter().collect();
+        ts.sort_by_key(|(id, _)| id.0);
+        for (id, k) in ts {
+            out.push(format!(
+                "task {id}: {:?} step {:?} failure {:?}",
+                k.state, k.step, k.failure
+            ));
+        }
+    }
+    out.join("\n")
+}
+
 /// As [`wait_for`], and when it gives up the failure also carries `report()`.
 pub fn wait_for_reporting(
     what: &str,
