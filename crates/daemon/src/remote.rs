@@ -11763,11 +11763,11 @@ mod tests {
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 7)]));
         assert_eq!(b.used("gha"), 1, "7 of 8 jobs done: one runner still in use");
         assert_eq!(b.adopted_remote().len(), 1, "the run is still counted");
-        // A smaller count read later does not grow it, and every job done keeps one unit until
-        // the reconcile sees the run end.
+        // A smaller count read later does not grow it, and every job done gives the last unit back.
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 2)]));
-        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
         assert_eq!(b.used("gha"), 1);
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
+        assert_eq!(b.used("gha"), 0);
     }
 
     #[test]
