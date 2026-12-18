@@ -156,6 +156,9 @@ pub struct DaemonConfig {
     pub filer_storm_limit: usize,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// How loaded the pipeline must be before a test step defers its indirect tests (`[flow]`
+    /// in `daemon.toml`, #3139).
+    pub flow: FlowCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
     pub task_budget: TaskBudgetCfg,
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
@@ -1454,6 +1457,48 @@ pub fn load_newproject(config_dir: &Path) -> Result<NewProjectCfg, String> {
     }
 }
 
+/// `[flow]` in `daemon.toml`: the load at which a task's test step runs only its direct tests and
+/// owes the rest as a deferred debt (#3139). A level of 0 turns that signal off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCfg {
+    /// Requests waiting for GitHub runner units, task work only; at or over this the step defers.
+    pub runners_waiting: usize,
+    /// Requests of any kind waiting for a slot; at or over this the step defers.
+    pub tasks_waiting: usize,
+}
+
+/// `[flow]`: `runners_waiting` and `tasks_waiting`, whole numbers.
+pub fn parse_flow(text: &str) -> Result<Option<FlowCfg>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("flow") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [flow] must be a table")?;
+    let mut c = FlowCfg::default();
+    for (k, v) in t.iter() {
+        let n = v
+            .as_integer()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("daemon.toml: flow.{k} must be a whole number"))?;
+        match k {
+            "runners_waiting" => c.runners_waiting = n,
+            "tasks_waiting" => c.tasks_waiting = n,
+            other => return Err(format!("daemon.toml: flow.{other} is not a known key")),
+        }
+    }
+    Ok(Some(c))
+}
+
+pub fn load_flow(config_dir: &std::path::Path) -> Result<Option<FlowCfg>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_flow(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
 /// `[health]` in `daemon.toml`: how often the pipeline checks itself and its thresholds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthCfg {
@@ -1832,6 +1877,7 @@ impl DaemonConfig {
             idle_end_h: DEFAULT_IDLE_END_H,
             filer_storm_limit: 5,
             health: HealthCfg::default(),
+            flow: FlowCfg::default(),
             task_budget: TaskBudgetCfg::default(),
             second_stage: false,
             move_after_ms: None,

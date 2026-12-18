@@ -174,6 +174,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("resolver_scope.rs", OTHER_SETTINGS),
     ("restart_rule.rs", LAND_NOW),
     ("split_delta_after_early_land.rs", BATCHING),
+    ("test_step_defer.rs", BATCHING),
     ("testing_pause_batching.rs", LAND_NOW),
     ("testing_pause_end.rs", BATCHING),
     ("testing_pause_start.rs", LAND_NOW),

@@ -1961,6 +1961,11 @@ impl Broker {
         (waiters, free)
     }
 
+    /// Every request waiting for a slot, whatever it needs (the `[flow] tasks_waiting` signal).
+    pub fn waiting_total(&self) -> usize {
+        lock(&self.st).ledger.snapshot().waiting.len()
+    }
+
     pub fn gha_waiting(&self) -> usize {
         let st = lock(&self.st);
         st.ledger
