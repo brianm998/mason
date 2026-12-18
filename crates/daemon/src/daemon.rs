@@ -1987,6 +1987,8 @@ impl Daemon {
             .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold_for(w, t).is_none())
+            // New work waits while tasks wait downstream for a runner or landing (#3129).
+            .filter(|t| self.flow_hold(w, t).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
             // an account's state for the proxy above, #1526.)
             // Priority, then most queued dependents, then age (`blockers::AdmissionKey`).
