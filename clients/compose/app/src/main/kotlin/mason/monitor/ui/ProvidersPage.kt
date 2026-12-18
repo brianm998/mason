@@ -77,7 +77,7 @@ fun ProvidersPage(model: MonitorModel) {
     val cards = ProviderDragState.shown(ordered, drag.pending)
     Scrolling(model) {
         ProvidersHeader(model, cards.size)
-        waits.forEach { ProviderWaitView(model, it, ProviderCards.anyAccepting(cards, it.account)) }
+        waits.forEach { ProviderWaitView(model, it) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= ProviderCardLayout.compactBelowDp.dp
             ProviderCardsFlow(model, cards, statuses, wide, drag)
@@ -163,15 +163,19 @@ internal fun RoutingPicker(model: MonitorModel) {
 
 /** A task waiting at a provider limit: the wait, and a button to end it on another account. */
 @Composable
-private fun ProviderWaitView(model: MonitorModel, w: ProviderWaitRow, canMove: Boolean) {
+private fun ProviderWaitView(model: MonitorModel, w: ProviderWaitRow) {
     val theme = LocalTheme.current
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Column(Modifier.weight(1f)) {
             LinkedText(model, "#${w.task} ${w.title}", theme.body(), Modifier.testTag("providers:wait:${w.task}"))
             Text(w.text, style = theme.small(color = theme.attention))
+            val refusal = model.moveRefusals[w.task]?.takeIf { it.isNotEmpty() } ?: w.refusal.takeIf { !w.canMove && it.isNotEmpty() }
+            if (refusal != null) {
+                Text(refusal, style = theme.small(color = theme.attention), modifier = Modifier.testTag("providers:move-refusal:${w.task}"))
+            }
         }
-        if (canMove && model.canAct) {
-            Pill("Move to another provider", modifier = Modifier.testTag("providers:move:${w.task}")) { model.moveToAnotherProvider(w.task) }
+        if (model.canAct) {
+            Pill(w.moveLabel, enabled = w.canMove, modifier = Modifier.testTag("providers:move:${w.task}")) { model.moveToAnotherProvider(w.task) }
         }
     }
 }

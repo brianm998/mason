@@ -996,6 +996,9 @@ impl<'a> Ctx<'a> {
                 activity = format!("Force {state} {head}{time} · {activity}");
             }
         }
+        // What "Move to another provider" would do for a session waiting at a limit, decided
+        // here by the same code the move command uses.
+        let move_offer = crate::moves::offer_in(self.d, self.w, t.id.0);
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
@@ -1096,6 +1099,8 @@ impl<'a> Ctx<'a> {
                 .get(&t.id.0)
                 .map_or_else(String::new, |n| issue_page(self.d, t.project, *n)),
             active_github,
+            move_offered: move_offer.offered,
+            move_refusal: move_offer.refusal,
         }
     }
 
@@ -6453,5 +6458,58 @@ mod freeze_tests {
         assert!(lifting_text("aaaa", Some(&run(Some("success")))).contains("finished success"));
         assert_eq!(lifting_text("bbbbbbbbbb", Some(&run(None))), "");
         assert_eq!(lifting_text("aaaa", None), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::Provider;
+    use crate::moves::{pick, MoveOffer};
+    use crate::providers::{Account, Billing};
+    use crate::proxy::{AccountState, Request};
+    use std::collections::BTreeMap;
+
+    fn accounts() -> [Account; 2] {
+        let mut a = Account::plain("codex", Provider::Claude, Billing::Subscription);
+        a.priority = Some(1);
+        let mut b = Account::plain("claude", Provider::Claude, Billing::Subscription);
+        b.priority = Some(2);
+        [a, b]
+    }
+
+    fn states() -> BTreeMap<String, AccountState> {
+        ["codex", "claude"]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    AccountState {
+                        free: 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_waiting_row_has_no_move_offer_when_the_project_is_pinned() {
+        // Claude accepts, but the project is pinned to the account the session waits on.
+        let req = Request {
+            step: "develop".into(),
+            adapters: vec![Provider::Claude],
+            pin: Some("codex".into()),
+            ..Default::default()
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None));
+        assert!(o.offered.is_empty(), "{o:?}");
+        assert!(!o.refusal.is_empty());
+        // Not pinned: the same accounts offer the move.
+        let free = Request {
+            pin: None,
+            ..req
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None));
+        assert_eq!(o.offered, "claude");
     }
 }

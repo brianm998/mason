@@ -332,6 +332,42 @@ pub fn offered(d: &Daemon, task: u64) -> Option<String> {
     d.move_target(&w, t, &wait.account, None).ok()
 }
 
+/// What a task row says of "Move to another provider": the account a move would start on now,
+/// or why the daemon refuses. Both empty when the task does not wait at a limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveOffer {
+    pub offered: String,
+    pub refusal: String,
+}
+
+impl MoveOffer {
+    /// From what `Daemon::move_target` answered.
+    pub fn from_target(r: Result<String, String>) -> Self {
+        match r {
+            Ok(offered) => Self {
+                offered,
+                refusal: String::new(),
+            },
+            Err(refusal) => Self {
+                offered: String::new(),
+                refusal,
+            },
+        }
+    }
+}
+
+/// The move offer of `task`'s row, from the world the row is made from; empty when the task
+/// does not wait at a provider limit.
+pub fn offer_in(d: &Daemon, w: &mason_engine::World, task: u64) -> MoveOffer {
+    let Some(wait) = d.provider_waits.get(task) else {
+        return MoveOffer::default();
+    };
+    let Some(t) = w.tasks.get(&TaskId(task)) else {
+        return MoveOffer::default();
+    };
+    MoveOffer::from_target(d.move_target(w, t, &wait.account, None))
+}
+
 /// The automatic move, `[llm] move_after`: asked for the waiting task at `now_ms` (the tests
 /// inject the clock). `true` when it asked for one.
 pub fn auto(d: &Daemon, task: u64, now_ms: u64) -> bool {
@@ -457,6 +493,20 @@ mod tests {
         assert!(pick(&accts, &full, &req(), "a", None).is_err());
         // Named, but full.
         assert!(pick(&accts, &full, &req(), "a", Some("b")).is_err());
+    }
+
+    #[test]
+    fn a_waiting_row_carries_the_offered_account_and_the_refusal() {
+        let accts = [acct("a", 1), acct("b", 2)];
+        let ok = states(&[("a", 1, None), ("b", 1, None)]);
+        let o = MoveOffer::from_target(pick(&accts, &ok, &req(), "a", None));
+        assert_eq!(o.offered, "b");
+        assert!(o.refusal.is_empty());
+        let held = states(&[("a", 1, None), ("b", 1, Some("usage limit"))]);
+        let o = MoveOffer::from_target(pick(&accts, &held, &req(), "a", None));
+        assert!(o.offered.is_empty());
+        assert!(o.refusal.contains("no other account"), "{}", o.refusal);
+        assert_eq!(MoveOffer::default().offered, "");
     }
 
     #[test]

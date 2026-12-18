@@ -85,6 +85,18 @@ class ProvidersTest {
         assertTrue(ProviderCards.anyAccepting(ok, "claude"))
     }
 
+    @Test fun moveButtonFollowsTheRowsOffer() {
+        val r = TaskRow(id = 7, title = "Fix", why_waiting = "waiting for codex limit, time unknown", move_offered = "claude")
+        var w = ProviderCards.waits(listOf(r)).first()
+        assertTrue(w.canMove)
+        assertEquals("Move to claude", w.moveLabel)
+        val refusal = "no other account is accepting a session now (claude: the project is pinned to codex)"
+        w = ProviderCards.waits(listOf(r.copy(move_offered = "", move_refusal = refusal))).first()
+        assertFalse(w.canMove)
+        assertEquals("Move to another provider", w.moveLabel)
+        assertEquals(refusal, w.refusal)
+    }
+
     @Test fun addFormBodyAndChoices() {
         val json = """{"adapters":[{"name":"claude","install":"npm i","login":"claude login","login_note":"n","billing":["subscription","api"],"env_file":""}]}"""
         val f = AddProviderForm()

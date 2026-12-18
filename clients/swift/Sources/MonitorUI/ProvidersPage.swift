@@ -27,7 +27,7 @@ struct ProvidersPage: View {
             VStack(alignment: .leading, spacing: theme.spacingLarge) {
                 ProvidersHeader(model: model, compact: compact, cardCount: cards.count)
                 ForEach(waits) { w in
-                    ProviderWaitView(model: model, wait: w, canMove: ProviderCards.anyAccepting(cards, except: w.account), compact: compact)
+                    ProviderWaitView(model: model, wait: w, compact: compact)
                         .providersProbe("wait:\(w.task)")
                 }
                 ProviderCardsLayout(model: model, cards: cards, compact: compact)
@@ -160,23 +160,32 @@ struct ProviderWaitView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let wait: ProviderWaitRow
-    let canMove: Bool
     var compact = false
+
+    /// The refusal to show on the row: the daemon's answer to a click, else the reason it offers no move.
+    private var refusal: String? {
+        if let r = model.moveRefusals[wait.task], !r.isEmpty { return r }
+        return wait.canMove || wait.refusal.isEmpty ? nil : wait.refusal
+    }
 
     private var title: some View {
         VStack(alignment: .leading, spacing: 2) {
             TaskLink(title: "#\(wait.task) \(wait.title)", font: theme.body()) { model.go(.task(wait.task)) }
                 .wraps()
             Text(wait.text).font(theme.small()).foregroundStyle(theme.attention).wraps()
+            if let r = refusal {
+                Text(r).font(theme.small()).foregroundStyle(theme.attention).wraps()
+                    .accessibilityIdentifier("providers:move-refusal:\(wait.task)")
+            }
         }
     }
 
     @ViewBuilder
     private var move: some View {
-        if canMove && model.canAct {
+        if model.canAct {
             let movePending = model.pendingLabel(kind: "provider-move", name: String(wait.task))
-            Button(movePending ?? "Move to another provider") { model.moveToAnotherProvider(task: wait.task) }
-                .disabled(movePending != nil)
+            Button(movePending ?? wait.moveLabel) { model.moveToAnotherProvider(task: wait.task) }
+                .disabled(movePending != nil || !wait.canMove)
                 .accessibilityIdentifier("providers:move:\(wait.task)")
         }
     }

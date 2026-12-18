@@ -1397,6 +1397,14 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.provider_move_refusal]
+description = "On a task waiting at a provider limit, Move to another provider is enabled only when the daemon's task row names an account (TaskRow.move_offered) and then says \"Move to <account>\"; otherwise it is disabled and the daemon's reason (TaskRow.move_refusal, or its refusal of a click) sits on that task's row in the attention colour until the next poll"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "todo"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+
 [feature.control-pending]
 description = "Every control whose effect masond reports (provider pause and resume, order, policy, routing, add, move; node switches; schedule run; settings) is disabled and says what is happening (Resuming…, Saving…, Working on it…) from the frame it is pressed until the answer and the view showing the change arrive, or the daemon refuses (the reason shows next to the control), the connection drops or 30 s pass"
 swift = "done"

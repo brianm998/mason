@@ -84,6 +84,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The daemon's refusal of a click on "Move to another provider", by task: shown on that task's row until the next sidebar replaces it. */
+    val moveRefusals = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
     var introspection by mutableStateOf<IntrospectionSnapshot?>(null)
@@ -1681,7 +1683,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             } catch (e: org.json.JSONException) { }
             "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
-            else -> if (!r.ok) providerNotice = r.error
+            else -> {
+                val task = if (r.id.startsWith("prov-move:")) r.id.removePrefix("prov-move:").toLongOrNull() else null
+                if (task != null) {
+                    if (r.ok) moveRefusals.remove(task) else moveRefusals[task] = r.error
+                } else if (!r.ok) providerNotice = r.error
+            }
         }
     }
 
@@ -2043,7 +2050,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             home = it
             if (it.cpu != cpu) {

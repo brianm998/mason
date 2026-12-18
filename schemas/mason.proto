@@ -772,6 +772,11 @@ message TaskRow {
   // provider limit), `other` (a start time, a red base, the daemon's own command), or empty (not
   // waiting, waiting for the owner, or held only by `--after` blockers). Additive.
   string waiting_on = 38;
+  // A session waiting at a provider limit: the account "Move to another provider" would start it
+  // on now ("" when no move is offered), and, when none is, the daemon's own reason (the text
+  // `task move` refuses with). Both empty when the task does not wait at a limit. Additive.
+  string move_offered = 39;
+  string move_refusal = 40;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
