@@ -40,6 +40,7 @@
 -p mason-daemon --test it -- landing_crash::ci_at::pr_batch_batch_after_promote
 -p mason-store --test abandon -- a_task_found_on_the_base_is_credited_to_the_batch_a_restart_abandoned
 -p mason-daemon --test it -- landing_env_wait::lint_exhaustion_holds_the_same_batch_and_keeps_earlier_results
+-p mason-daemon --test it -- landing_crash::killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_repeats_nothing
 -p mason-engine --test dependency_rule
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
