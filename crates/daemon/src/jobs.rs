@@ -4048,6 +4048,7 @@ impl TestChecks {
                 // A develop check never runs the cargo suite whole: left with its own command, it
                 // would (#3127). The test step runs it whole.
                 if !crate::checkscope::may_run_whole(&name, develop_check)
+                    && suite.dev_command.is_some()
                     && suite.command == before
                     && added.is_none()
                 {
