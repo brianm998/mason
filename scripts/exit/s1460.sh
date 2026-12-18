@@ -101,7 +101,7 @@ task_landed() {
   case "$state" in needs_attention|failed) fail "the task is $state" ;; esac
   [ "$state" = landed ]
 }
-wait_for 180 task_landed || fail "the task did not land"
+wait_for 180 task_landed || fail "the task did not land (it is $(m task show 0 --json | jq_state))"
 
 echo "== 2. the prompt of the second round named the failed job's saved log"
 grep -q "$root/d/t/0/ci/run-500/job-5001.log" "$root/prompt2.txt" || fail "the prompt does not name the log"

@@ -44,20 +44,28 @@ e2e_root() {
   trap e2e_cleanup EXIT
 }
 
-# e2e_build CARGO_BUILD_ARGS...: `cargo build -q ARGS` once per tree and argument list. A stamp
-# under target/ holds the key (tree of HEAD, the diff against it, untracked file names, the
-# arguments); a current stamp skips the build, and a lock directory keeps two scripts from building
-# at once. Default arguments: --workspace --bins.
+# e2e_build CARGO_BUILD_ARGS...: `cargo build -q ARGS` once per tree and argument list. A stamp under
+# target/ (one per argument list) holds the key (tree of HEAD, the diff against it, untracked file
+# contents, the arguments) and is current only while no binary in target/debug is newer than it, so
+# another cargo build or a cargo test that replaced the binaries forces a rebuild. A lock directory
+# keeps two scripts from building at once. Default arguments: --workspace --bins.
 e2e_build() {
   [ "$#" -gt 0 ] || set -- --workspace --bins
   local top key stamp lock
   top=$(git rev-parse --show-toplevel) || return 1
   key=$({ git -C "$top" rev-parse 'HEAD^{tree}'; git -C "$top" diff HEAD; \
-          git -C "$top" ls-files -o --exclude-standard; printf '%s\n' "$@"; } | cksum)
-  stamp="$top/target/.e2e-build.stamp"
+          git -C "$top" ls-files -o --exclude-standard -z | (cd "$top" && xargs -0 cat 2>/dev/null); \
+          printf '%s\n' "$@"; } | cksum)
+  stamp="$top/target/.e2e-build.$(printf '%s\n' "$@" | cksum | tr -d ' ').stamp"
   lock="$top/target/.e2e-build.lock"
   mkdir -p "$top/target"
-  _e2e_stamp_current() { [ "$(cat "$stamp" 2>/dev/null)" = "$key" ]; }
+  # Current: the key matches and no binary was written after the stamp (another cargo build, with
+  # other features, or a cargo test, replaced it).
+  _e2e_stamp_current() {
+    [ "$(cat "$stamp" 2>/dev/null)" = "$key" ] || return 1
+    [ -x "$top/target/debug/masond" ] || return 1
+    [ -z "$(find "$top/target/debug" -maxdepth 1 -type f -perm -u+x -newer "$stamp" 2>/dev/null | head -1)" ]
+  }
   _e2e_take_lock() {
     if mkdir "$lock" 2>/dev/null; then echo $$ > "$lock/pid"; return 0; fi
     # A lock whose owner is gone is stale.

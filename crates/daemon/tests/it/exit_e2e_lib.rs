@@ -46,6 +46,7 @@ fn e2e_build_runs_cargo_once_for_the_same_tree() {
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q"]);
     std::fs::write(repo.join("f"), "x").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-qm", "base"]);
     let bin = dir.path().join("bin");
@@ -54,7 +55,10 @@ fn e2e_build_runs_cargo_once_for_the_same_tree() {
     // The fake cargo counts its calls, one line each.
     std::fs::write(
         bin.join("cargo"),
-        format!("#!/bin/sh\necho \"$@\" >> '{}'\n", count.display()),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\nmkdir -p target/debug && touch target/debug/masond && chmod +x target/debug/masond\n",
+            count.display()
+        ),
     )
     .unwrap();
     Command::new("chmod")
@@ -68,14 +72,23 @@ fn e2e_build_runs_cargo_once_for_the_same_tree() {
     assert_eq!(calls.lines().count(), 1, "{calls}");
     assert!(calls.contains("--workspace --bins"), "{calls}");
 
+    // A binary written after the stamp (another cargo build) forces a rebuild.
+    let out = bash(
+        &repo,
+        Some(&bin),
+        "touch -t 209901010000 target/debug/masond\ne2e_build\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
+
     // A changed tree builds again; so do other arguments.
     std::fs::write(repo.join("f"), "y").unwrap();
     let out = bash(&repo, Some(&bin), "e2e_build\n");
     assert!(out.status.success());
-    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 3);
     let out = bash(&repo, Some(&bin), "e2e_build --features a/b --bins\n");
     assert!(out.status.success());
-    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 3);
+    assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 4);
 }
 
 #[test]
