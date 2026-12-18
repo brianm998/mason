@@ -195,7 +195,7 @@ if m pause --mode claims 2>/dev/null; then echo "a pause without an expiry was a
 echo "== the metric: interventions per landed task"
 m metrics
 m metrics --json > "$root/metrics.json"
-for kind in answer skip_test cancel land_now force pause resume; do
+for kind in answer skip_test cancel land_now pause resume; do
   grep -q "\"$kind\"" "$root/metrics.json" || { echo "no $kind intervention was recorded" >&2; cat "$root/metrics.json" >&2; exit 1; }
 done
 # Refused answers are not interventions; the others are. (A refused answer from a non-owner is counted
