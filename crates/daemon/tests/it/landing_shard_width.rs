@@ -59,9 +59,30 @@ fn batch_1508_pick() -> Narrow {
     ])
 }
 
+/// Groups that are all filtered, one of them the daemon's `it`: no group is a whole target.
+fn big_filtered_pick() -> Narrow {
+    Narrow::Targets(vec![
+        "-p mason-landing --lib -- landing_collect::".into(),
+        "-p mason-daemon --test it -- landing_floor:: suites::".into(),
+    ])
+}
+
 #[test]
-fn the_1508_shape_with_no_recorded_time_is_split_four_ways_on_github() {
-    let (s, note) = narrowed(&batch_1508_pick(), None);
+fn the_1508_shape_is_split_four_ways_on_github_as_one_call_of_the_shard_script() {
+    // A whole crate beside a filtered group: decision 2924 splits it whatever its time.
+    let (s, _) = narrowed(&batch_1508_pick(), None);
+    let cmd = s.command.clone();
+    assert!(shard_command(&s, &cmd).is_some());
+    assert_eq!(jobs_of(Some(&s), &cmd), 4);
+    assert_eq!(
+        s.dev_shard_command.as_deref().unwrap().matches("test-shard.py").count(),
+        1
+    );
+}
+
+#[test]
+fn filtered_groups_only_with_no_recorded_time_are_split_four_ways_when_big() {
+    let (s, note) = narrowed(&big_filtered_pick(), None);
     let cmd = s.command.clone();
     assert!(
         shard_command(&s, &cmd).is_some(),
@@ -79,9 +100,10 @@ fn the_1508_shape_with_no_recorded_time_is_split_four_ways_on_github() {
 
 #[test]
 fn a_long_estimate_splits_a_filtered_pick_and_it_reaches_github_as_shards() {
-    // The 1505 shape: whole targets plus a filtered `it`, estimated 25 min by the target times.
+    // The 1505 shape with every group filtered (a whole target splits at once, decision 2924): a
+    // filtered `it` and store, estimated 25 min by the target times.
     let n = Narrow::Targets(vec![
-        "-p mason-store --test store".into(),
+        "-p mason-store --test store -- store::".into(),
         "-p mason-daemon --test it -- landing_floor::".into(),
     ]);
     let medians = std::collections::BTreeMap::from([
@@ -111,7 +133,7 @@ fn a_small_filtered_pick_with_a_short_estimate_stays_on_one_runner() {
 #[test]
 fn a_task_check_is_not_split_by_the_landing_rule() {
     let base = workspace_suite();
-    let (cmd, _) = dev_shard_noted(&base, &batch_1508_pick(), None, false);
+    let (cmd, _) = dev_shard_noted(&base, &big_filtered_pick(), None, false);
     assert!(cmd.is_none());
 }
 
