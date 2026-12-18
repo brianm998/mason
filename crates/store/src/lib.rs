@@ -2778,7 +2778,7 @@ impl Store {
         suite: &str,
         host: &str,
         since_ms: u64,
-    ) -> Result<Vec<(u64, bool, u64, u64, u64)>, StoreError> {
+    ) -> Result<Vec<PlacementLoad>, StoreError> {
         let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
         self.read(move |c| {
             let mut st = c.prepare(
