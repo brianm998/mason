@@ -163,3 +163,20 @@ after pressing, so a run whose stop poll came second finished green and stopped 
 not the code, was racing: the fixture script now traps TERM and writes `stopped`, and the test waits
 for that file before it writes `go`. No assertion is loosened or removed; the wait is a condition,
 not a duration.
+
+## 2026-12-18 part B
+
+### Red 5: `landing_crash::killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_repeats_nothing`
+
+Merge: #3176 (4df02d1185, "Mark a queued task landed when its head is already on the base").
+Only the points after the clean task was pushed failed (`batch_after_promote`, `land_before_event`):
+the log showed the dead batch #1 unfinished and one task queued for the full 180 s of the test's
+wait, which is `reopen::REJOIN_GRACE_MS`. Cause: after the restart the dead batch of `[0, 1]` is
+offered for reopening and `decide` waits for both members to rejoin the queue. `form_and_start` now
+calls `mark_queued_in_base` first; task 0's head is on the base, so it was marked landed with no
+batch and never rejoined. The offer waited out its grace, then was dropped, and the batch row
+that records "landed [0] parked [1]" never came. The code was wrong, not the test: #3176's note
+says members of a forming or running batch are left to it, and an offered batch is the same case.
+Fix: `mark_queued_in_base` skips tasks that are members of an offer of the project. Before it the
+test failed in 2 runs of 2; after it, it passes in 3 runs together with red 6 and 2 alone. No
+assertion changed.
