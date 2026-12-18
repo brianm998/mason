@@ -260,7 +260,7 @@ echo "   task #$prop2 landed (a doc note; it does not touch the retry logic)"
 "$plant" attempts "$db" --project acmeshop --task 83 --step test --outcome green --count 3 --retry-from 1
 wait_for 30 "the second verdict" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c health | grep -q \"this fix didn't help\""
 m health | grep -A1 "didn't help" | sed 's/^/   /' | head -3
-chk=$(m digest --days 1); grep -q "this fix didn't help" <<<"$chk" || { echo "s22: the digest has no 'didn't help' line:" >&2; echo "$chk" | cut -c1-300 >&2; m health --json | cut -c1-1500 >&2; exit 1; }
+chk=$(m digest --days 1); grep -q "this fix didn't help" <<<"$chk" || { echo "FAILED: s22: the digest has no didn't-help line: $(echo "$chk" | grep -A4 '^Fixes' | tr '\n' '|' | cut -c1-500)" >&2; exit 1; }
 [ "$(finding_field 2 "f['verdict']")" = didnt_help ]
 [ "$(finding_field 1 "f['verdict']")" = worked ]    # the first verdict stands
 echo "   the digest reports both: one fix worked, one didn't help"
