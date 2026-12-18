@@ -14168,6 +14168,7 @@ mod tests {
                 macos,
                 jobs_read: true,
                 ghost: false,
+                completed: false,
             },
         )
     }

@@ -13,7 +13,7 @@ use mason_daemon::remote::{
 use mason_daemon::sched::{Broker, OtherJobs};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn broker(dir: &std::path::Path) -> Broker {
+fn broker(dir: &std::path::Path) -> std::sync::Arc<Broker> {
     std::fs::create_dir_all(dir).unwrap();
     let cfg = mason_daemon::sched::parse_resource_cfg("[pools]\ngha = 20\n").unwrap();
     Broker::new(
