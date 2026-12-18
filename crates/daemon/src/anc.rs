@@ -129,7 +129,8 @@ const MISSING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 const MISSING_MAX: usize = 100_000;
 
 /// Commits git lacked, per repo, with the repository's ref generation and the time it was seen.
-static MISSING: Mutex<Option<HashMap<(u16, Key), (u64, std::time::Instant)>>> = Mutex::new(None);
+type MissingMap = HashMap<(u16, Key), (u64, std::time::Instant)>;
+static MISSING: Mutex<Option<MissingMap>> = Mutex::new(None);
 
 fn is_missing(repo: &Path, rid: Option<u16>, k: Key) -> bool {
     let Some(r) = rid else { return false };

@@ -1100,7 +1100,7 @@ pub fn valid_remote(name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod caller_tests {
+mod tests {
     use super::*;
 
     #[test]
