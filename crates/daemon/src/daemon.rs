@@ -45,6 +45,8 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
+    /// The answers `mason report` and `mason digest` are served from (F2).
+    pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
     unblock_credit_ms: u64,
     /// `[owner_action] close_grace_s` in ms, read at start (#2328).
@@ -436,6 +438,7 @@ impl Daemon {
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
         let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
+            report_rollup: Default::default(),
             store,
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
