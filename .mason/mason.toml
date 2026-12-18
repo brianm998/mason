@@ -105,7 +105,9 @@ dev_command = ''': {packages}; MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES
 dev_build = ": {packages}; {project_test} {tests_for_change} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" {tests_for_change}"
 # A narrowed run that picks the packages or one whole test target is split like the whole run, with
 # the same script, so a change that selects the daemon's `it` binary is not one runner's 90 minutes
-# (#880, decision 0836). Several groups or a name filter stay on one runner.
+# (#880, decision 0836). Several groups are one call of the script, split together (decision 2924); a
+# single name-filtered group, or groups that are all filtered, stay on one runner unless their
+# recorded time is long (#1278).
 dev_shard_command = '''MASON_TEST_HELPERS_BUILT=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} {tests_for_change} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
 narrow_packages = true
 parser = "regex"

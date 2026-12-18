@@ -372,14 +372,21 @@ pub(crate) fn shard_lists(
 }
 
 /// `suite`'s `dev_shard_command` filled in with the pick `n`, when one runner's share of it can be
-/// run by scripts/test-shard.py: the packages, or whole test targets (several are a compound shell
-/// command with the shard script in front of each cargo command, #873). A pick filtered by name
-/// stays on one runner, so `None` (#880).
+/// run by scripts/test-shard.py: the packages, or test targets (several are one call of the shard
+/// script with every group's cargo command in it, so the runners share the union, decision 2924).
+/// A single group filtered by name stays on one runner, so `None` (#880). So does a pick of several
+/// groups that are all filtered: it is small tests by name, and eight runners would cost more than
+/// they save (decision 2924). A pick with a group that is not filtered, a whole package or test
+/// target, is split whatever else is in it, filtered groups included: each keeps its own filter.
 pub fn dev_shard_for(suite: &Suite, n: &crate::scope::Narrow) -> Option<String> {
     use crate::scope::Narrow;
     let t = suite.dev_shard_command.as_deref()?;
+    let filtered = |x: &String| x.contains(" -- ");
     match n {
-        Narrow::Targets(g) if g.is_empty() || g.iter().any(|x| x.contains(" -- ")) => None,
+        Narrow::Targets(g) if g.is_empty() => None,
+        Narrow::Targets(g) if g.iter().any(filtered) && (g.len() < 2 || g.iter().all(filtered)) => {
+            None
+        }
         _ => Some(crate::scope::expand(t, n, false)),
     }
 }
@@ -1903,13 +1910,28 @@ mod narrowed_shard_tests {
     }
 
     #[test]
-    fn three_targets_split_with_the_shard_script_in_front_of_each_cargo_command() {
+    fn three_targets_split_as_one_call_of_the_shard_script_with_every_cargo_command_in_it() {
         let cmd = dev_shard_for(&suite(), &targets(3)).expect("split");
         for i in 0..3 {
             assert!(cmd.contains(&format!("-p c{i} --lib")), "{cmd}");
         }
-        assert_eq!(cmd.matches("test-shard.py").count(), 3, "{cmd}");
+        assert_eq!(cmd.matches("test-shard.py").count(), 1, "{cmd}");
+        assert_eq!(cmd.matches(" +++ ").count(), 2, "{cmd}");
         assert!(!cmd.contains('{'), "{cmd}");
+    }
+
+    #[test]
+    fn a_pick_of_several_groups_is_split_whether_or_not_one_of_them_is_filtered() {
+        // Decision 2924: the group that is not filtered is the one that costs an hour, and the
+        // filtered one keeps its own filter in the same call.
+        let n = Narrow::Targets(vec!["-p a --lib -- some::module".into(), "-p b --lib".into()]);
+        let cmd = dev_shard_for(&suite(), &n).expect("split");
+        assert_eq!(cmd.matches("test-shard.py").count(), 1, "{cmd}");
+        let (a, b) = cmd.split_once(" +++ ").expect("two groups");
+        assert!(a.ends_with("some::module") && b.ends_with("-p b --lib"), "{cmd}");
+        // Filtered groups only stay on one runner, as a single filtered group does.
+        let small = Narrow::Targets(vec!["-p a --lib -- x::".into(), "-p b --lib -- y::".into()]);
+        assert_eq!(dev_shard_for(&suite(), &small), None);
     }
 
     #[test]
@@ -1923,7 +1945,7 @@ mod narrowed_shard_tests {
 
     #[test]
     fn a_step_pick_with_a_lib_filter_splits_and_says_so_only_when_long() {
-        let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib".into()]);
+        let n = Narrow::Targets(vec!["-p a --lib -- a:: b::".into(), "-p b --lib -- c::".into()]);
         let m = |a: u64, b: u64| {
             std::collections::BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)])
         };
@@ -1941,7 +1963,7 @@ mod narrowed_shard_tests {
     fn a_pick_with_a_bin_group_splits_and_says_so_when_long() {
         let n = Narrow::Targets(vec![
             "-p a --bin masond -- x:: y::".into(),
-            "-p b --lib".into(),
+            "-p b --lib -- z::".into(),
         ]);
         let m = std::collections::BTreeMap::from([
             ("masond".to_string(), 20 * 60_000),
@@ -1956,12 +1978,13 @@ mod narrowed_shard_tests {
     fn a_filtered_pick_splits_only_when_its_recorded_time_is_over_the_threshold() {
         let filtered = Narrow::Targets(vec![
             "-p a --lib -- some::module".into(),
-            "-p b --lib".into(),
-            "-p c --lib".into(),
+            "-p b --lib -- other::".into(),
+            "-p c --lib -- third::".into(),
         ]);
         let long = Some(40 * 60 * 1000);
         let cmd = dev_shard_for_long(&suite(), &filtered, long).expect("split");
-        assert_eq!(cmd.matches("test-shard.py").count(), 3, "{cmd}");
+        assert_eq!(cmd.matches("test-shard.py").count(), 1, "{cmd}");
+        assert_eq!(cmd.matches(" +++ ").count(), 2, "{cmd}");
         assert!(cmd.contains("some::module") && !cmd.contains('{'), "{cmd}");
         assert_eq!(
             dev_shard_for_long(&suite(), &filtered, Some(10 * 60 * 1000)),
@@ -2009,14 +2032,15 @@ mod narrowed_shard_tests {
 
     #[test]
     fn a_landing_pick_of_a_whole_crate_and_filtered_groups_with_no_time_is_split_and_capped() {
-        // The shape of batch 1508: a whole crate and a name-filtered group, no recorded time.
+        // Filtered groups only, one of them the daemon's `it`, no recorded time.
         let n = Narrow::Targets(vec![
-            "-p mason-landing".into(),
+            "-p mason-store --test store -- c::".into(),
             "-p mason-daemon --test it -- a:: b::".into(),
         ]);
         let (cmd, note) = dev_shard_noted(&gated_suite(), &n, None, true);
         let cmd = cmd.expect("split");
-        assert_eq!(cmd.matches("test-shard.py").count(), 2, "{cmd}");
+        assert_eq!(cmd.matches("test-shard.py").count(), 1, "{cmd}");
+        assert_eq!(cmd.matches(" +++ ").count(), 1, "{cmd}");
         assert!(
             note.expect("note")
                 .contains("no recorded time and the pick is big"),
@@ -2033,7 +2057,10 @@ mod narrowed_shard_tests {
             (None, None)
         );
         // A short recorded time keeps even a big pick on one runner.
-        let m = std::collections::BTreeMap::from([("it".to_string(), 60_000)]);
+        let m = std::collections::BTreeMap::from([
+            ("it".to_string(), 60_000),
+            ("store".to_string(), 60_000),
+        ]);
         let (cmd, _) = dev_shard_noted(&gated_suite(), &n, Some(&m), true);
         assert!(cmd.is_none());
     }

@@ -18,3 +18,7 @@ needs no change to the many tests that use the macro.
 
 Rewriting the tests to read a runtime variable: many files, and any new use of the macro would
 break again.
+
+## Addendum (same day)
+
+The build-once path applies only to `test-shard.py` splits. Other split suites, such as exit-scripts, neither build in the build job nor read `MASON_PREBUILT`; they run their own shard command (s3170, follow-up).
