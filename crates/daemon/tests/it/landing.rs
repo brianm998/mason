@@ -35,12 +35,10 @@ fn batch_report(w: &W) -> String {
 
 #[test]
 fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() {
-    // The first batch is full whatever the window; only the lone `t4` batch waits it out. That
-    // batch must form after the red search of the first has ended (a slow runner takes longer
-    // than 5 s over it, and `t4` then landed ahead of `t3` and `t3` was sent back for the
-    // conflict), so the window is long; it is paid once, after the first batch.
+    // The first batch is full whatever the window; only the lone `t4` batch waits it out. 5 s is
+    // far longer than filing five tasks takes, so the first batch never forms short.
     let w = world(
-        "window = \"60s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"5s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let t1 = w.task("one", &[("x/one.txt", "1")]);
