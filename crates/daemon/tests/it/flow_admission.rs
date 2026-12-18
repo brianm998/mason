@@ -41,16 +41,26 @@ fn file(d: &Arc<Daemon>, pid: ProjectId, n: u64, priority: Priority) -> TaskId {
 }
 
 fn landing(d: &Arc<Daemon>, t: TaskId) {
-    d.emit(EventKind::Admitted {
-        task: t,
-        entry: Some(Entry {
-            def: mason_definition::builtin::builtin().hash.clone(),
-            step: "land".into(),
-            state: State::Landing,
-            route: Route::Explore,
-        }),
-    })
-    .unwrap();
+    let entry = Entry {
+        def: mason_definition::builtin::builtin().hash.clone(),
+        step: "land".into(),
+        state: State::Landing,
+        route: Route::Explore,
+    };
+    if d.world().unwrap().tasks[&t].state == State::Queued {
+        let _ = d.emit(EventKind::Admitted {
+            task: t,
+            entry: Some(entry),
+        });
+    } else {
+        let _ = d.emit(EventKind::StepSucceeded {
+            task: t,
+            next: Some(Next {
+                step: "land".into(),
+                state: State::Landing,
+            }),
+        });
+    }
 }
 
 fn serve(d: &Arc<Daemon>) -> u16 {
