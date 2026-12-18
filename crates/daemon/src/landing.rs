@@ -3052,6 +3052,40 @@ fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[S
         })
 }
 
+/// File in a task directory: the findings of the pre-check that were not acted on because the
+/// task changes the scanner itself.
+const SEMANTIC_NOTE_FILE: &str = "semantic-note.txt";
+
+/// The semantic scanner source a task may change.
+const SCANNER_SOURCE: &str = "crates/landing/src/semantic.rs";
+
+/// Does the head's diff against the base touch the semantic scanner?
+fn changes_scanner(d: &Daemon, pid: ProjectId, head: &str) -> bool {
+    let Some(p) = d.project(pid) else { return false };
+    mason_landing::git::run(
+        &p.path,
+        &["diff", "--no-renames", "--name-only", &format!("{}...{head}", p.base_ref())],
+    )
+    .is_ok_and(|o| o.lines().any(|l| l.trim() == SCANNER_SOURCE))
+}
+
+/// Keep the findings of a scanner-changing task as a note on the task (once per distinct set).
+fn note_semantic(d: &Daemon, task: TaskId, findings: &[String]) {
+    let text = format!(
+        "The pre-check found the following, but this change edits the scanner itself, so the old scanner does not judge it; the batch's checks do:\n- {}",
+        findings.join("\n- ")
+    );
+    let path = d.task_dir(task).join(SEMANTIC_NOTE_FILE);
+    if std::fs::read_to_string(&path).is_ok_and(|t| t == text) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(d.task_dir(task));
+    let _ = std::fs::write(&path, &text);
+    let _ = d
+        .store
+        .set_progress_message(&[task.0], &format!("semantic pre-check findings kept as a note: {}", findings[0]));
+}
+
 /// Remember what a semantic send-back said, so a restart keeps it.
 fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
     let Some(head) = head else { return };
@@ -3925,7 +3959,13 @@ fn form_and_start(
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
                 // batch tries it (#2926).
-                let broken = semantic_base_of(d, pid, w.task.0);
+                let mut broken = semantic_base_of(d, pid, w.task.0);
+                // A task that changes the scanner is not judged by the old scanner: its
+                // findings stay a note and the batch's checks decide (#3158).
+                if !broken.is_empty() && changes_scanner(d, pid, &w.head) {
+                    note_semantic(d, w.task, &broken);
+                    broken.clear();
+                }
                 if !broken.is_empty() {
                     let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     take(d, pid, w.task);
