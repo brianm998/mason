@@ -243,12 +243,11 @@ pub fn world_built(landing_toml: &str, files: &[(&str, &str)]) -> W {
 }
 
 /// What `alpha`'s fast tier runs: red, naming the test, when `red.fast` is in the tree or when
-/// `joint.a` and `joint.b` both are, or `pair.a` and `pair.b` both are (a merge that two green tasks
-/// each cleared alone; the pair is red only here, not in the build floor).
+/// `joint.a` and `joint.b` both are (a merge that two green tasks each cleared alone).
 const FAST: &str = r#"#!/bin/sh
 has() { [ -n "$(find . -name "$1" -not -path "./.git/*")" ]; }
 echo "1..1"
-if has red.fast || { has joint.a && has joint.b; } || { has pair.a && has pair.b; }; then echo "not ok 1 - matrix_events"; exit 1; fi
+if has red.fast || { has joint.a && has joint.b; }; then echo "not ok 1 - matrix_events"; exit 1; fi
 echo "ok 1 - matrix_events"
 "#;
 

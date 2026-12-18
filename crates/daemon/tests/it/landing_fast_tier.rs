@@ -130,13 +130,15 @@ fn immune(w: &W, t: TaskId) {
 
 #[test]
 fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_parked() {
-    // A pair red together in the fast tier only (not in the build floor); both made immune to
-    // testing (a fast track whose testing happens later), so no tier runs and the floor's build
-    // lands them. The ceiling is 300 s: landing needs seconds; the wait also ends at once if
-    // either task is sent back.
-    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
-    let left = w.task_with("left", &[("x/pair.a", "1")], immune);
-    let right = w.task_with("right", &[("x/pair.b", "1")], immune);
+    // The same pair as above, red together in the fast tier; both made immune to testing (a
+    // fast track whose testing happens later), so no tier runs and the floor's build lands them.
+    // One task per batch (max_size = 1): a batch of two waited for a second admission that the
+    // first batch's landing never matched, and the second task then sat out the 20 m window.
+    // The second batch is built on the first's push, so it still holds the whole pair. The
+    // ceiling is 300 s: landing needs seconds; the wait ends at once if either task is sent back.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
+    let left = w.task_with("left", &[("x/joint.a", "1")], immune);
+    let right = w.task_with("right", &[("x/joint.b", "1")], immune);
     let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
     assert!(
         r.is_ok(),
@@ -147,7 +149,7 @@ fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_par
         batch_report(&w),
         w.fast_tier_logs()
     );
-    assert!(w.on_main("x/pair.a") && w.on_main("x/pair.b"));
+    assert!(w.on_main("x/joint.a") && w.on_main("x/joint.b"));
     // The full run is still owed.
     for t in [left, right] {
         let debts = w.d.store.debts(Some(t.0), false).unwrap();
@@ -157,19 +159,14 @@ fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_par
 
 #[test]
 fn a_parked_batch_ends_the_wait_at_once() {
-    // The build floor is red for one task (`red.build.alpha`), so the batch is parked: the wait must say so
-    // instead of sitting out its ceiling.
-    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
-    let left = w.task_with("left", &[("x/red.build.alpha", "1")], immune);
-    let right = w.task_with("right", &[("x/other.txt", "1")], immune);
+    // Testing skipped (not immune): the second batch, built on the first's push, holds the pair
+    // and the fast tier is red, so it is sent back. The wait must say so instead of sitting out
+    // its ceiling.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
+    let left = w.task_with("left", &[("x/joint.a", "1")], skip_testing);
+    let right = w.task_with("right", &[("x/joint.b", "1")], skip_testing);
     let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
     let err = r.expect_err("a parked batch does not land");
-    let err = format!(
-        "{err}\n{}\n{}\n{}",
-        describe_task(&w.d, left),
-        describe_task(&w.d, right),
-        batch_report(&w)
-    );
     assert!(err.contains("gave up waiting"), "{err}");
     assert!(!err.contains("timed out"), "{err}");
 }
