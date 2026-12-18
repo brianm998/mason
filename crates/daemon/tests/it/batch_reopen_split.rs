@@ -36,9 +36,10 @@ level = "unit"
 "#;
 
 fn script(first: &std::path::Path) -> Value {
-    // The first task to run makes the suite red; the second adds a file of its own.
+    // The first task to run makes the suite red; the second adds a file of its own. `mkdir` is the
+    // atomic claim: two tasks developed at once must not both find the marker missing.
     let sh = format!(
-        "if [ -e {f} ]; then echo ok > file-$(basename \"$PWD\").txt; else touch {f}; echo bad > red.txt; fi; git add -A && git -c user.name=t -c user.email=t@t commit -qm \"work $(basename \"$PWD\")\"",
+        "if mkdir {f} 2>/dev/null; then echo bad > red.txt; else echo ok > file-$(basename \"$PWD\").txt; fi; git add -A && git -c user.name=t -c user.email=t@t commit -qm \"work $(basename \"$PWD\")\"",
         f = first.display()
     );
     json!({"steps": {"develop": [[
