@@ -4139,7 +4139,14 @@ fn form_and_start(
                         .map(|c| c.id)
                         .filter(|i| !ids.contains(i))
                         .collect();
-                    let (note, held) = graph.plan_note(&ids, &rest);
+                    let (mut note, held) = graph.plan_note(&ids, &rest);
+                    if ids.iter().all(|i| {
+                        normal
+                            .iter()
+                            .any(|c| c.id == *i && c.risk_class() == plan::Risk::Never)
+                    }) {
+                        note.push_str("; untested: hotspot rule off");
+                    }
                     let mut key = ids.clone();
                     key.sort_unstable();
                     let mut g = d.landing.lock();
