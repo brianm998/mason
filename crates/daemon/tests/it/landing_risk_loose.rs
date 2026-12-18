@@ -23,7 +23,7 @@ fn a_park_at_an_old_head_does_not_make_a_task_iffy() {
     let t = TaskId(5151);
     let b = w.d.store.add_batch("scratch", "5151,5152", 1).unwrap();
     w.d.store
-        .set_batch(b, "parked", "5151", "5152", "red", "", true, 2)
+        .set_batch(b, "parked", "5152", "5151", "red", "", true, 2)
         .unwrap();
     w.d.store
         .put_batch_resume(b, "scratch", "5151:aaa,5152:ccc", "base", 0, 1)
