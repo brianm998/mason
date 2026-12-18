@@ -910,11 +910,16 @@ pub struct NodesCfg {
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
     pub queued_move_after_s: u64,
+    /// `home_wait = 300`: how long a step's home node may stay full before the step moves its
+    /// home (to another node, else GitHub) for the rest of the step (#3155).
+    pub home_wait_s: u64,
 }
 
 /// The defaults of [`NodesCfg::stale_hold_grace_s`] and [`NodesCfg::queued_move_after_s`].
 pub const STALE_HOLD_GRACE_S: u64 = 180;
 pub const QUEUED_MOVE_AFTER_S: u64 = 120;
+/// The default of [`NodesCfg::home_wait_s`].
+pub const HOME_WAIT_S: u64 = 300;
 
 /// The default of [`NodesCfg::slower_max_pct`].
 pub const SLOWER_MAX_PCT: u32 = 150;
@@ -938,6 +943,7 @@ impl Default for NodesCfg {
             slower_max_pct: SLOWER_MAX_PCT,
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
+            home_wait_s: HOME_WAIT_S,
         }
     }
 }
@@ -1085,6 +1091,11 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
             "queued_move_after" => {
                 cfg.queued_move_after_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
                     "daemon.toml: nodes.queued_move_after must be a whole number of seconds from 0 to 86400 (0: never move a queued run)",
+                )? as u64
+            }
+            "home_wait" => {
+                cfg.home_wait_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
+                    "daemon.toml: nodes.home_wait must be a whole number of seconds from 0 to 86400",
                 )? as u64
             }
             "coordinator_only" => {

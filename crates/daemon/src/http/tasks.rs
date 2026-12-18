@@ -287,6 +287,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             });
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
+        if let Some(p) = d.project(t.project) {
+            v["step_home"] = crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
+        }
         let now = crate::daemon::now_ms();
         // Every host is read once for both uses below.
         let runs = crate::running::runs(d, w);

@@ -6188,6 +6188,20 @@ fn print_report(r: &serde_json::Value) {
             ms(&w["median_ms"])
         );
     }
+    if let Some(n) = r["host_switches"]["switches"].as_u64() {
+        println!("home host switches: {n}");
+        for t in r["host_switches"]["tasks"].as_array().into_iter().flatten() {
+            println!(
+                "  #{} ({}): {} switch(es)",
+                t["task"],
+                t["project"].as_str().unwrap_or(""),
+                t["count"]
+            );
+            for why in t["reasons"].as_array().into_iter().flatten() {
+                println!("      {}", why.as_str().unwrap_or(""));
+            }
+        }
+    }
     println!("owner interventions: {}", r["interventions"]["total"]);
     for (k, v) in r["interventions"]["by_kind"]
         .as_object()

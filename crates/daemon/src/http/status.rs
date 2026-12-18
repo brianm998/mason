@@ -284,11 +284,13 @@ async fn report(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .max(1);
     let project = q.get("project").cloned();
     let d2 = d.clone();
-    let v = d
+    let mut v = d
         .pool
         .run(move || crate::report::report(&d2, project.as_deref(), days))
         .await
         .map_err(pool_err)?;
+    // Where each step's checks ran and why its home host moved (#3155).
+    v["host_switches"] = crate::step_home::report(&d.cfg.data_dir.to_string_lossy());
     Ok(Json(v))
 }
 
