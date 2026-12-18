@@ -36,3 +36,4 @@
 -p mason-daemon --test it -- code_tiers::every_protected_path_is_c0
 -p mason-daemon --test it -- exit_s249_env::the_runner_self_test_passes_when_exit_only_is_inherited
 -p mason-engine --test dependency_rule
+-p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
