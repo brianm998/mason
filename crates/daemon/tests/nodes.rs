@@ -3638,7 +3638,14 @@ fn a_check_waiting_for_a_full_runner_pool_takes_a_node_that_has_room_and_runs_th
 #[test]
 fn a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits() {
     use mason_daemon::jobs::{want_of, Want};
-    let p = github_project_with_a_node_off();
+    let p = working_pair(1);
+    // A Mac runner: a Linux one is never kept on a Mac host, so the suite would be placed on
+    // GitHub with no node to hop to there.
+    p.sa.write_project("scratch", "true", SPILL_MAC_RUNS);
+    p.a.reload_registration("scratch").unwrap();
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    set_switch(&p, false);
+    poll(&p);
     let logs = tempfile::tempdir().unwrap();
     let suite_of =
         |name: &str| mason_testing::Suite::new(name, "true", mason_testing::ParserKind::Tap);
