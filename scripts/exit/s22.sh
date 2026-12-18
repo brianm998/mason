@@ -311,6 +311,8 @@ echo "   reviewed (disagree); the task is unchanged"
 echo "== 5. the digest: exploring skips by route, forced landings with reasons"
 m task add "release blocker" --project acmeshop --explored --body "x" >/dev/null
 blocker=$(m task list | sed -n 's/^#\([0-9]*\) .*release blocker.*/\1/p')
+# Force binds to a submitted head, and this task is paused with none: record one as a submit would.
+mkdir -p "$root/d/t/$blocker"; echo '{"head": "0123456789abcdef0123456789abcdef01234567"}' > "$root/d/t/$blocker/change.json"
 m task force "$blocker" --reason "release freeze, owner accepted the risk" >/dev/null
 out=$(m digest --days 1)
 echo "$out" | sed 's/^/   /'
