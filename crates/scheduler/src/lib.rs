@@ -29,4 +29,4 @@ pub use plan::{
     Holder, Kind, Needs, Plan, PolicyGate, Request, StallGate, ThermalGate, ThermalHold, World,
     COMPILE, GHA, GHA_DEBT, GHA_MACOS, GHA_WORK,
 };
-pub use rank::Rank;
+pub use rank::{Class, ClassOrder, Rank};

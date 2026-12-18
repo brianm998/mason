@@ -97,7 +97,9 @@ fn count(d: &Arc<mason_daemon::Daemon>, t: TaskId, decision: &str) -> usize {
 }
 
 fn failed_task(d: &Arc<mason_daemon::Daemon>, title: &str) -> TaskId {
-    let t = file_task(d, title);
+    // Only one session is scripted, so the next one ends with no verdict: the ladder (decision
+    // 2842) would send the task back to develop; spent, it hands off as these tests expect.
+    let t = file_task_ladder_spent(d, title);
     wait_state(d, t, State::Failed, 600);
     wait_for("the first session to end", 600, || {
         mason_daemon::diagnose::running(d, t.0).is_none()
@@ -204,7 +206,7 @@ fn a_repair_that_asks_leaves_a_card() {
         json!({"develop": [develop("one"), ask], "diagnose": [repair_card()]}),
         true,
     );
-    let t = file_task(&d, "Repair asks");
+    let t = file_task_ladder_spent(&d, "Repair asks");
     wait_for("the card", 900, || count(&d, t, "card") >= 1);
     assert_eq!(count(&d, t, "handoff"), 0, "{:?}", rows(&d, t));
     let diag = d.store.diagnoses(Some(t.0)).unwrap();
