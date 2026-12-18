@@ -1327,6 +1327,7 @@ pub fn task_footprint(
         .map(|cfg| cfg.resolve.sorted_lines)
         .unwrap_or_default();
     let (lists, solo) = list_marks(&project.path, &project.base_ref(), head, &sorted_lines);
+    let covered = covered_tests_of(&files);
     Footprint {
         files: files.into_iter().collect(),
         suites: suites.into_iter().collect(),
@@ -1334,7 +1335,32 @@ pub fn task_footprint(
         lane,
         lists,
         solo,
+        covered,
     }
+}
+
+/// The tests the fresh coverage map says run any of `files`; `None` when there is no fresh map or
+/// it does not know every file (a new file, a non-Rust one): the whole suite is then assumed hit.
+fn covered_tests_of(files: &[String]) -> Option<BTreeSet<String>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let map = crate::covmap::load_fresh(now)?;
+    covered_tests_in(&map, files)
+}
+
+fn covered_tests_in(map: &crate::covmap::CoverageMap, files: &[String]) -> Option<BTreeSet<String>> {
+    if files.is_empty() || !files.iter().all(|f| map.knows(f)) {
+        return None;
+    }
+    let set: BTreeSet<String> = files.iter().cloned().collect();
+    let mut out = BTreeSet::new();
+    for bin in map.bins.keys() {
+        for t in map.tests_in_files(bin, &set) {
+            out.insert(crate::covmap::test_key(bin, t));
+        }
+    }
+    Some(out)
 }
 
 /// The `[resolve] sorted_lines` files the change `base...head` touches, and whether it removes
