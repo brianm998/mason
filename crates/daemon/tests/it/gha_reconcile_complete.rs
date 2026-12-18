@@ -27,7 +27,7 @@ fn broker(dir: &std::path::Path) -> std::sync::Arc<Broker> {
     .unwrap()
 }
 
-fn lease(b: &Broker, n: u32) -> Grant {
+fn lease(b: &std::sync::Arc<Broker>, n: u32) -> Grant {
     Grant::of(
         b.acquire(
             mason_core::TaskId(1),
