@@ -9324,7 +9324,7 @@ mod tests {
                 &spec("x6"),
                 logs.path(),
                 &|| (clk.now_ms() - start >= skip_after_s * 1000).then_some(StopWhy::Skipped),
-                &Grant::test(),
+                &Grant::borrowed(None, units_for("ubuntu-latest", 1)),
             )
             .unwrap();
             assert!(matches!(out, Outcome::Stopped(StopWhy::Skipped)));
@@ -11082,7 +11082,7 @@ mod tests {
             let clk = clock();
             let s = site(&r, gh, clk.clone(), false);
             let logs = tempfile::tempdir().unwrap();
-            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::test())
+            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::borrowed(None, units_for("ubuntu-latest", 1)))
                 .err()
                 .unwrap();
             assert!(matches!(e, Fail::Environmental(_)), "{code}: {e:?}");
