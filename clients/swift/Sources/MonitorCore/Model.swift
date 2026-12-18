@@ -341,6 +341,8 @@ public final class MonitorModel {
     public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
     /// The project whose End the testing pause the owner pressed and has not confirmed.
     public var endTestingPauseAsk: String?
+    /// The Resume testing dialog; nil when closed.
+    public var resumeTestingAsk: ResumeTestingDialog?
     /// The Close window the owner pressed and has not yet confirmed.
     public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.

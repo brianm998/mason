@@ -581,7 +581,7 @@ ios = "done"
 android = "done"
 
 [feature.landing-testing-pause]
-description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards (the task lists scroll inside the dialog, so the buttons stay in view); while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first)"
+description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards (the task lists scroll inside the dialog, so the buttons stay in view); while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first), and each paused project's landing card carries a yellow Testing paused label and a Resume testing button (the Express button) that opens its own confirmation dialog (how far the pause got, what resuming does, Resume testing / Keep paused)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -590,7 +590,7 @@ platform_reason = "Owner-side landing control built on the desktop monitors firs
 android_reason = "The Android monitor has no testing pause dialog yet; a later task adds it"
 
 [feature.landing-express]
-description = "One Express button per project landing card, at the top beside the project name, on every landing surface (Home's landing queue, the Landing page, the Landing stage view) for owners, replacing the per-item and per-batch Land now buttons, Land now for all and the separate Testing pause button: a dialog asks whether to land some of the current batch now (a checkbox list of the running batch and the queued tasks with Check all and each task's outcome, scrolling inside the dialog so the buttons stay in view; one land_now_batch when the whole batch is checked, else one land_now per task) or to pause testing (the testing pause dialog); emphasised where the queue looks stuck, it shows the pause banner state while a pause is on, and the dialog offers End the testing pause; a task's own page keeps a Land now that opens the list with only that task checked"
+description = "One Express button per project landing card, at the top beside the project name, on every landing surface (Home's landing queue, the Landing page, the Landing stage view) for owners, replacing the per-item and per-batch Land now buttons, Land now for all and the separate Testing pause button: a dialog asks whether to land some of the current batch now (a checkbox list of the running batch and the queued tasks with Check all and each task's outcome, scrolling inside the dialog so the buttons stay in view; one land_now_batch when the whole batch is checked, else one land_now per task) or to pause testing (the testing pause dialog); emphasised where the queue looks stuck, while a pause is on it reads Resume testing and opens the resume dialog instead of this one (the Express dialog's End the testing pause opens it too); a task's own page keeps a Land now that opens the list with only that task checked"
 swift = "done"
 compose = "done"
 ios = "todo"

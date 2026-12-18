@@ -59,7 +59,7 @@ final class ProjectViewTests: XCTestCase {
     func testExpressShowsAnActivePause() {
         var c = card()
         c.testingPause = .with { $0.active = true; $0.landed = 31; $0.setSize = 84 }
-        XCTAssertEqual(ProjectCardContent(c, canAct: true).expressLabel, "Testing paused: 31 of 84 landed")
+        XCTAssertEqual(ProjectCardContent(c, canAct: true).expressLabel, "Resume testing")
     }
 
     func testPauseAndResumeSendTheExistingCommands() {

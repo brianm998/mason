@@ -66,6 +66,7 @@ internal fun TestingPauseHost(model: MonitorModel) {
             },
         )
     }
+    ResumeTestingHost(model)
     val end = model.endTestingPauseAsk
     if (end != null) {
         AlertDialog(

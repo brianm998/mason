@@ -5,7 +5,7 @@ import MonitorCore
 import SwiftUI
 
 /// The one Express button of a project's landing card (#2820): owner devices only. It says
-/// "Testing paused: 31 of 84 landed" while a pause is on, and is emphasised where the queue looks stuck.
+/// "Resume testing" while a pause is on, and is emphasised where the queue looks stuck.
 struct ExpressButton: View {
     let model: MonitorModel
     let project: String
@@ -13,7 +13,12 @@ struct ExpressButton: View {
     var body: some View {
         if let c = model.landingCard(project), model.landingCardActions(c).contains("express") {
             let label = model.expressLabel(c)
-            if model.expressEmphasised(c) {
+            if model.activeTestingPause(c) != nil {
+                Button(label) { model.askResumeTesting(project: project) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("express:\(project)")
+                    .help("End the testing pause")
+            } else if model.expressEmphasised(c) {
                 Button(label) { model.askExpress(project: project) }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("express:\(project)")
@@ -106,5 +111,50 @@ struct ExpressDialogView: View {
         }
         .disabled(!r.canLand)
         .accessibilityIdentifier("express:task:\(r.task)")
+    }
+}
+
+/// The yellow "Testing paused" label of a paused project's landing card.
+struct TestingPausedPill: View {
+    let model: MonitorModel
+    let project: String
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        if let c = model.landingCard(project), model.activeTestingPause(c) != nil {
+            Text(TestingPauseText.pausedLabel)
+                .font(theme.small()).bold()
+                .foregroundStyle(theme.attention)
+                .padding(.horizontal, 8).padding(.vertical, 2)
+                .background(Capsule().fill(theme.attentionTint))
+                .accessibilityIdentifier("testing-paused:\(project)")
+        }
+    }
+}
+
+/// Resume testing's own confirmation: the pause's progress and what resuming does.
+struct ResumeTestingDialogView: View {
+    let dialog: ResumeTestingDialog
+    let confirm: () -> Void
+    let cancel: () -> Void
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            Text(dialog.title).font(theme.title())
+            Text(dialog.progress).font(theme.body(.semibold))
+            ForEach(dialog.consequences, id: \.self) {
+                Text($0).font(theme.body()).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                Spacer()
+                Button(ResumeTestingDialog.cancelLabel, role: .cancel, action: cancel)
+                    .accessibilityIdentifier("resume-testing:cancel")
+                Button(ResumeTestingDialog.confirmLabel, action: confirm)
+                    .accessibilityIdentifier("resume-testing:confirm")
+            }
+        }
+        .padding(theme.spacingLarge)
+        .frame(minWidth: 460)
     }
 }

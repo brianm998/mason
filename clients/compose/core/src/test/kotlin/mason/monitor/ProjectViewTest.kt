@@ -56,7 +56,7 @@ class ProjectViewTest {
 
     @Test fun expressShowsAnActivePause() {
         val c = card().copy(testing_pause = TestingPauseState(active = true, landed = 31, set_size = 84))
-        assertEquals("Testing paused: 31 of 84 landed", ProjectCardContent.of(c, true).expressLabel)
+        assertEquals("Resume testing", ProjectCardContent.of(c, true).expressLabel)
     }
 
     @Test fun pauseAndResumeSendTheExistingCommands() {

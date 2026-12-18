@@ -290,6 +290,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
     /** The Express dialog (#2820); null when closed. */
     var expressAsk by mutableStateOf<ExpressDialog?>(null)
+    /** The Resume testing dialog; null when closed. */
+    var resumeTestingAsk by mutableStateOf<ResumeTestingDialog?>(null)
     /** The Close window the owner pressed and has not yet confirmed. */
     var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
     /** The Testing pause dialog (#2816); null when closed. Its options come from `TESTING_PAUSE_OPTIONS`. */

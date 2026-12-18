@@ -70,6 +70,7 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
                 .testTag("home:landing-batch:$id"))
         }
         project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
+        TestingPausedPill(model, project.name)
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
