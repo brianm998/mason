@@ -15,7 +15,9 @@ fn cover() -> BatchCover {
     BatchCover {
         owner: Some(Arc::new(mason_daemon::remote::BatchOwner {
             task: TaskId(1535),
-            rank: Rank::new(false, 3, 2, 1535, 1535, false),
+            // A landing batch's own requests are ranked as a landing's (landing.rs), so the unit kept
+            // for landing (a248e3244e) is free to it.
+            rank: Rank::new(false, 3, 2, 1535, 1535, false).landing(),
             tasks: vec![TaskId(1535)],
             runs: vec![],
             watch: false,
