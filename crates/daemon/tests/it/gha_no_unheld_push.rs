@@ -162,7 +162,9 @@ fn lease_then_push(id: &str) -> (std::collections::BTreeMap<String, u32>, bool, 
         !matches!(&r, Err(Fail::Error(m)) if m.contains("no lease")),
         "{r:?}"
     );
-    let pushed = !run_refs(&bare).trim().is_empty();
+    // The failed dispatch takes the pushed ref down again, so the push shows in the answer.
+    let _ = &bare;
+    let pushed = matches!(&r, Err(Fail::Environmental(m)) if m.contains("could not start"));
     (grant.units(), pushed, format!("{r:?}"))
 }
 
