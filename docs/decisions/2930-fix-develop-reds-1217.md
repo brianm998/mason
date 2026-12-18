@@ -97,3 +97,16 @@ regression, not an outdated test: `remote = false` keeps a suite on this machine
 suite must stay (`shared_stay`), only a runner the suite names itself (`suite_runs_on`) counts for
 the OS rule. New unit test `a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner`
 (host OS given as a fact, so it holds on any machine). No assertion changed.
+
+### Red 2 of three (2026-12-18)
+
+`nodes::a_replay_takes_a_check_finished_on_a_node_and_attaches_to_the_one_still_there` (and every
+test using `takeover_pair`) never finished on a Mac: it hung, it was not slow. Cause: the fixture's
+project runner was `ubuntu-latest`; since decision 2632 (merge 3adc67b1cd, 2026-12-15) a suite of
+another OS than the host is placed on GitHub and no node of the host's OS covers it. On a Mac the
+first check therefore went to GitHub, which the test does not have, got "no result", and waited
+again for runner units in `remote::wait_again` with its backoff, for ever. On GitHub's Linux
+runner host and runner agree, so it passed there (178 s, mostly the node round trips). The test
+was out of date, not the code: 2632 is intended. Fix: `takeover_pair` takes the runner that
+matches the machine the tests run on (`spill_runs()`: `macos-latest` on a Mac, ubuntu on Linux).
+No assertion changed. Run alone on marmot it passes in 5.5 s.

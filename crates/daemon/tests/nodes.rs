@@ -1665,7 +1665,7 @@ fn node_job(p: &Pair, id: &str) -> Arc<mason_daemon::node_run::Handle> {
 /// check wrongly placed again would be bound there.
 fn takeover_pair() -> Pair {
     let p = working_pair(1);
-    p.sa.write_project("scratch", "true", SPILL_REMOTE_RUNS);
+    p.sa.write_project("scratch", "true", spill_runs());
     p.a.reload_registration("scratch").unwrap();
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
     poll(&p);
@@ -3531,6 +3531,17 @@ fn a_node_without_origin_base_is_a_node_failure_and_node_sync_restores_it() {
 
 const SPILL_REMOTE_RUNS: &str =
     "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\n";
+
+/// The runner of a project whose checks a node of this machine may take: a node runs the OS of the
+/// machine the tests run on, and a suite of another OS is never placed on it (decision 2632), so a
+/// Linux runner fits a Linux host and a Mac one a Mac.
+fn spill_runs() -> &'static str {
+    if cfg!(target_os = "macos") {
+        SPILL_MAC_RUNS
+    } else {
+        SPILL_REMOTE_RUNS
+    }
+}
 
 /// Like `SPILL_REMOTE_RUNS`, but the runner is a Mac one: a Linux runner is never kept on a Mac
 /// host, and a `macos-latest` one is the only kind this Mac may stand in for.
