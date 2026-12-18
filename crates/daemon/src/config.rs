@@ -910,7 +910,13 @@ pub struct NodesCfg {
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
     pub queued_move_after_s: u64,
+    /// `[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's
+    /// expected finish is within this many percent of GitHub's (#3127).
+    pub node_prefer_pct: u32,
 }
+
+/// The default of [`NodesCfg::node_prefer_pct`].
+pub const NODE_PREFER_PCT: u32 = 25;
 
 /// The defaults of [`NodesCfg::stale_hold_grace_s`] and [`NodesCfg::queued_move_after_s`].
 pub const STALE_HOLD_GRACE_S: u64 = 180;
@@ -938,6 +944,7 @@ impl Default for NodesCfg {
             slower_max_pct: SLOWER_MAX_PCT,
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
+            node_prefer_pct: NODE_PREFER_PCT,
         }
     }
 }
@@ -1008,6 +1015,18 @@ pub fn valid_host_port(h: &str) -> bool {
 pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
     let mut cfg = NodesCfg::default();
+    if let Some(o) = doc.get("order") {
+        let t = o
+            .as_table_like()
+            .ok_or("daemon.toml: `order` must be a table: [order]")?;
+        if let Some(v) = t.get("node_prefer_pct") {
+            cfg.node_prefer_pct = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
+                as u32;
+        }
+    }
     let Some(item) = doc.get("nodes") else {
         return Ok(cfg);
     };
@@ -4685,6 +4704,14 @@ mod tests {
             .unwrap_err()
             .contains("`[remote_runs] prefer`"));
         assert_eq!(parse_nodes("").unwrap().slower_max_pct, 150);
+        assert_eq!(parse_nodes("").unwrap().node_prefer_pct, 25);
+        assert_eq!(
+            parse_nodes("[order]\nnode_prefer_pct = 40\n")
+                .unwrap()
+                .node_prefer_pct,
+            40
+        );
+        assert!(parse_nodes("[order]\nnode_prefer_pct = \"x\"\n").is_err());
         assert_eq!(
             parse_nodes("[nodes]\nslower_max = 2.5\n")
                 .unwrap()

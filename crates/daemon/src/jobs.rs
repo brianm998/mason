@@ -3377,6 +3377,9 @@ impl TestChecks {
         let light = light && kind.is_none();
         // A diagnostic run is asked for by name: the impact map does not choose it away.
         let diag = kind == Some(DIAG_KIND);
+        // An agent's plain `run_check`: never the submit gate, a `build`/`unit` kind or a
+        // diagnostic run. It runs the impact pick of the diff on one runner (#3127).
+        let develop_check = kind.is_none() && !gating;
         let paths = if diag {
             None
         } else {
@@ -3456,6 +3459,12 @@ impl TestChecks {
             (kind.is_some() || !light) && red.is_none() && scope.is_empty() && !scope.full;
         let defaulted = CheckScope {
             changed: true,
+            ..scope.clone()
+        };
+        // What `full: true` means for the cargo suite in a develop check: what the change affects.
+        let narrowed_scope = CheckScope {
+            changed: true,
+            full: false,
             ..scope.clone()
         };
         let scope: &CheckScope = if by_default { &defaulted } else { scope };
@@ -3619,7 +3628,8 @@ impl TestChecks {
                     && orig_scope.tests.is_empty()
                     && orig_scope.packages.is_empty()
                     && kind.is_none()
-                    && !light;
+                    && !light
+                    && crate::checkscope::may_run_whole(&name, develop_check);
                 if whole {
                     lines.push(sel.why.clone());
                 }
@@ -3723,6 +3733,12 @@ impl TestChecks {
                 } else {
                     scope
                 };
+                let scope: &CheckScope =
+                    if scope.full && !crate::checkscope::may_run_whole(&name, develop_check) {
+                        &narrowed_scope
+                    } else {
+                        scope
+                    };
                 let limit = suite.timeout.unwrap_or(self.timeout).min(self.timeout);
                 // The one function that decides where runs go (#698) is asked for this suite.
                 // A run beside the cargo suite starts with its answer still to come: the cargo-only
@@ -4029,6 +4045,18 @@ impl TestChecks {
                         continue;
                     }
                 }
+                // A develop check never runs the cargo suite whole: left with its own command, it
+                // would (#3127). The test step runs it whole.
+                if !crate::checkscope::may_run_whole(&name, develop_check)
+                    && suite.command == before
+                    && added.is_none()
+                {
+                    lines.push(format!(
+                        "{name}: not run, a check never runs it whole and nothing narrowed it; \
+                         the test step runs it whole"
+                    ));
+                    continue;
+                }
                 // A `build` or `unit` check is short by construction: the small lane, narrowed or not.
                 if kind.is_some() {
                     small = true;
@@ -4044,6 +4072,14 @@ impl TestChecks {
                         ));
                     }
                     suite.shards = 0;
+                }
+                // A develop check takes one runner, never a shard set (#3127).
+                if develop_check && suite.shards > 1 {
+                    narrowed.push(format!("{name}: one runner, not {} shards", suite.shards));
+                }
+                suite.shards = crate::checkscope::shards_for(suite.shards, develop_check);
+                if develop_check {
+                    suite.dev_shard_command = None;
                 }
                 let covers_scripts = name == crate::suites::CARGO_SUITE && !light && !small;
                 // The cargo-only exit scripts' cargo tests run with this suite's (#1281).
