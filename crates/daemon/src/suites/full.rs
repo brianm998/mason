@@ -96,7 +96,7 @@ pub(super) fn hold_below_all(
     let rank = if normal_rank {
         mason_scheduler::Rank::new(false, 0, 2, now_ms(), 0, false)
     } else {
-        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false)
+        mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance()
     };
     d.broker
         .acquire_beside(TaskId(0), label, rank, needs, alive, &mut |_| {})
