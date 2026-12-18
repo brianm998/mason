@@ -28,4 +28,3 @@
 -p mason-daemon --test it -- spdx_dco_guards::the_spdx_and_dco_checks_reject_bad_samples_and_accept_good stage_notes_check::the_real_stage_notes_pass_the_check
 -p mason-daemon --test it -- auto_retry_changed::a_failure_after_the_base_tip_moved_is_retried
 -p mason-daemon --test it -- landing_abandon_fixing::an_abandon_while_the_fix_agent_runs_stops_the_session_and_ends_the_batch_abandoned landing_abandon_fixing::a_stopped_repair_is_recorded_as_stopped_not_still_red
--p mason-daemon --test it -- stage_notes_check::the_real_stage_notes_pass_the_check

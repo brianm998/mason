@@ -60,7 +60,7 @@ fn failed() -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, u64) {
     s.write_project("scratch", "true", "auto_retry = false\ndiagnose = false");
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     let d = s.start();
-    let t = file_task(&d, "Lost session");
+    let t = file_task_ladder_spent(&d, "Lost session");
     wait_state(&d, t, State::Failed, 600);
     wait_for("the waiting row", 120, || {
         d.store
