@@ -6508,7 +6508,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for o in r["open"].as_array().into_iter().flatten() {
         out.push(format!(
             "task #{:<4} REVIEWER {} ({}): {}",
-            o["task"],
+            o["task"].to_string(),
             plain(&o["verdict"]).to_uppercase(),
             plain(&o["model"]),
             plain(&o["summary"])
@@ -6525,7 +6525,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for a in approved {
         out.push(format!(
             "task #{:<4} approved by reviewer ({}): {}",
-            a["task"],
+            a["task"].to_string(),
             plain(&a["model"]),
             plain(&a["summary"])
         ));

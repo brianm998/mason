@@ -1004,6 +1004,27 @@ pub fn file_task(d: &Arc<Daemon>, title: &str) -> TaskId {
         .unwrap()
 }
 
+/// File a task whose recovery ladder has no retry from develop left (decision 2842): a session
+/// that ends with no verdict then goes straight to the hand-off, where it would otherwise send
+/// the task back to develop first (up to `MAX_DEVELOP_RETRIES` times). For a test of what the
+/// hand-off, the brief and the alert say; the ladder's own steps are tested in `fallback_ladder`.
+pub fn file_task_ladder_spent(d: &Arc<Daemon>, title: &str) -> TaskId {
+    let t = file_task(d, title);
+    for _ in 0..mason_daemon::fallback::MAX_DEVELOP_RETRIES {
+        d.store
+            .add_recovery(
+                t.0,
+                mason_daemon::fallback::DEVELOP_CAUSE,
+                mason_daemon::fallback::DECISION,
+                "spent by the test",
+                0,
+                1,
+            )
+            .unwrap();
+    }
+    t
+}
+
 /// File a task with a body and an explicit explored claim and trust.
 pub fn file_task_as(
     d: &Arc<Daemon>,
@@ -1219,6 +1240,40 @@ pub fn describe_task(d: &Arc<Daemon>, t: TaskId) -> String {
         "{out}\n{broker}\nlogs:\n{}",
         mason_daemon::http::render_logs(d, t.0)
     )
+}
+
+/// Every batch the daemon recorded, with its phase, round, tasks and note, and what each task is
+/// doing: for a wait on landing that gave up.
+pub fn describe_batches(d: &Arc<Daemon>) -> String {
+    let rows = d.store.batches(None, 50).unwrap_or_default();
+    let mut out: Vec<String> = rows
+        .iter()
+        .map(|b| {
+            let members: Vec<u64> = b.tasks.split(',').filter_map(|t| t.parse().ok()).collect();
+            format!(
+                "batch #{} phase {} round {} tasks {} landed [{}] parked [{}]: {}\n  chosen as: {:?}",
+                b.id,
+                b.phase,
+                b.round,
+                b.tasks,
+                b.landed,
+                b.parked,
+                b.note,
+                d.landing().plan_of(&members)
+            )
+        })
+        .collect();
+    if let Ok(w) = d.world() {
+        let mut ts: Vec<_> = w.tasks.iter().collect();
+        ts.sort_by_key(|(id, _)| id.0);
+        for (id, k) in ts {
+            out.push(format!(
+                "task {id}: {:?} step {:?} failure {:?}",
+                k.state, k.step, k.failure
+            ));
+        }
+    }
+    out.join("\n")
 }
 
 /// As [`wait_for`], and when it gives up the failure also carries `report()`.
