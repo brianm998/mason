@@ -7,14 +7,10 @@
 #  2. A daemon starting well below (at 100) shows no such alert after a task takes s100.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-root=$(mktemp -d /tmp/mason-s101.XXXXXX); daemon=""
-cleanup() {
-  [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
-  for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1; done
-  rm -rf "$root"
-}
-trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_root s101; root=$E2E_ROOT
+e2e_on_exit() { target/debug/step-host-ctl reap "$root/d/h" >/dev/null 2>&1 || true; }
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 . scripts/lib/test-config.sh
 owner=${USER:-owner}
@@ -28,9 +24,8 @@ fail() {
 add() { m task add "$1" --project web --body "${2:-do it}" | sed -n 's/^Filed task #\([0-9]*\) .*/\1/p'; }
 num() { m task show "$1" | sed -n "s/^  number    $2 \([0-9]*\):.*/\1/p"; }
 start_daemon() {
-  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
-  daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  e2e_daemon "$root/d" "$root/c" web
+  daemon=$E2E_DAEMON_PID
 }
 stop_daemon() {
   if kill -0 "$daemon" 2>/dev/null; then kill "$daemon"; fi
@@ -40,9 +35,7 @@ stop_daemon() {
 ci="git -c user.name=t -c user.email=t@t"
 
 echo "== setup: a bare origin and a scripted agent"
-git init -q --bare -b main "$root/origin.git"
-git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
-git -C "$root/repo" checkout -q -b main
+e2e_repo "$root"
 mkdir -p "$root/repo/.mason"
 printf '# Repo\n' > "$root/repo/README.md"
 cat > "$root/repo/.mason/mason.toml" <<'TOML'
@@ -73,7 +66,7 @@ max_rounds = 3
 on_red = "develop"
 TOML
 printf 'mode = "direct"\n' > "$root/repo/.mason/landing.toml"
-(cd "$root/repo" && git add -A && $ci commit -qm "base" && git push -q origin main)
+e2e_base "$root"
 mkdir -p "$root/c/projects"
 cat > "$root/script.json" <<JSON
 {"steps": {"explore": [[
@@ -92,7 +85,8 @@ TOML
 
 take() {  # a filed task takes its number
   local t; t=$(add "$1" "x")
-  local end=$((SECONDS + 30)); until [ -n "$(num "$t" exit)" ]; do [ $SECONDS -lt $end ] || fail "task #$t got no number"; sleep 0.2; done
+  has_number() { [ -n "$(num "$t" exit)" ]; }
+  wait_for 30 has_number || fail "task #$t got no number"
   m pause --mode claims --for 1h >/dev/null
   echo "$t"
 }
@@ -101,7 +95,8 @@ echo "== 1. range starts at 9960: the first task takes s9960 and the warning cou
 MASON_TEST_CONFIG="$(test_config adhoc_exit_start=9960)" start_daemon
 t=$(take "near the end")
 [ "$(num "$t" exit)" = 9960 ] || fail "expected s9960, got $(num "$t" exit)"
-end=$((SECONDS + 30)); until m alerts | grep -q 'numbers'; do [ $SECONDS -lt $end ] || fail "no numbers alert"; sleep 0.2; done
+has_numbers_alert() { m alerts | grep -q 'numbers'; }
+wait_for 30 has_numbers_alert || fail "no numbers alert"
 line=$(m alerts | grep 'numbers' | head -1)
 echo "   $line"
 echo "$line" | grep -q '39 stage and exit-script numbers left' || fail "wrong count: $line"
@@ -115,7 +110,9 @@ rm -rf "$root/d" "$root/c/state" 2>/dev/null || true
 MASON_TEST_CONFIG="$(test_config adhoc_exit_start=100)" start_daemon
 t=$(take "far from the end")
 [ "$(num "$t" exit)" = 100 ] || fail "expected s100, got $(num "$t" exit)"
-sleep 1
+# The number is taken (take waited for it) and the warning is computed from it when the alerts
+# are asked for (attention.rs), so the absence can be read once `mason alerts` answers.
+wait_for 10 m alerts
 if m alerts | grep -q 'numbers'; then fail "a numbers alert with 9899 numbers left"; fi
 echo "   no numbers alert with 9899 left"
 echo "s101 OK"
