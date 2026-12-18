@@ -160,6 +160,24 @@ pub(crate) fn deferred_message(batch: u64, why: &str, place: Option<usize>) -> S
     format!("deferred from batch #{batch} ({why}): waiting for the next batch{place}")
 }
 
+/// Did the run of any of these tasks end because the task was canceled, failed or retried (its
+/// open run is another one or none, and the run's outcome says why)? A run that ended as a
+/// verdict of this batch (landed, sent back) is not a departure.
+fn run_departed(d: &Daemon, pairs: &[(TaskId, StepRunId)]) -> bool {
+    let Ok(world) = d.world() else {
+        return false;
+    };
+    pairs.iter().any(|(t, run)| {
+        world.open_run(*t) != Some(*run)
+            && world.step_runs.get(run).is_some_and(|r| {
+                matches!(
+                    r.outcome,
+                    Some(StepOutcome::Canceled | StepOutcome::Superseded | StepOutcome::Failed)
+                )
+            })
+    })
+}
+
 #[derive(Clone, Debug)]
 struct Wait {
     task: TaskId,
@@ -4636,6 +4654,7 @@ impl Runner {
                     deferred_runs: Default::default(),
                     waits: members,
                     member_tasks,
+                    dropped: Default::default(),
                     runs: Default::default(),
                     batch_id: Default::default(),
                     steps: Default::default(),
@@ -4701,6 +4720,9 @@ struct Runner {
     waits: Vec<Wait>,
     /// The batch's tasks, first by rank: the first ranks the batch's broker leases.
     member_tasks: Vec<TaskId>,
+    /// Members whose run ended (canceled, retried) and that the batch has already taken out:
+    /// they no longer stop its runs.
+    dropped: Arc<Mutex<BTreeSet<u64>>>,
     /// Makes each suite run's host id its own: a host id names one run.
     runs: std::sync::atomic::AtomicU64,
     batch_id: std::sync::atomic::AtomicU64,
@@ -5756,6 +5778,36 @@ impl Runner {
         // its results kept, and its tasks wait in the queue to land again (s705).
         macro_rules! yield_batch {
             ($l:lifetime) => {{
+                // A member's run ended (canceled, retried) and nothing else stops the batch: its
+                // running checks were stopped at once; drop the member and verify the rest again
+                // on the same base, in this batch.
+                if self.departed()
+                    && self.link.abandoned().is_none()
+                    && !self.forced_other()
+                    && !d.is_shutting_down()
+                    && !d.landing.holds_batch_work(self.pid)
+                {
+                    let gone: Vec<String> = active
+                        .iter()
+                        .filter(|t| self.left(t.id))
+                        .map(|t| format!("#{}", t.id))
+                        .collect();
+                    self.drop_left(&active);
+                    active.retain(|t| !self.left(t.id));
+                    self.yielded
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if !gone.is_empty() {
+                        note = format!(
+                            "{} left the batch: retried or canceled; its runs were stopped and the rest verify again",
+                            gone.join(", ")
+                        );
+                        self.say(&format!("batch #{batch_id}: {note}"));
+                    }
+                    if active.is_empty() {
+                        break $l Ok(());
+                    }
+                    continue $l;
+                }
                 for t in &active {
                     if !deferred.contains(&t.id) {
                         deferred.push(t.id);
@@ -5824,6 +5876,7 @@ impl Runner {
                 .map(|t| format!("#{}", t.id))
                 .collect();
             if !gone.is_empty() {
+                self.drop_left(&active);
                 active.retain(|t| !self.left(t.id));
                 note = format!("{} left the batch: retried or canceled", gone.join(", "));
                 self.say(&format!("batch #{batch_id}: {note}"));
@@ -8076,6 +8129,7 @@ impl Runner {
                             });
                         }
                     }
+                    self.drop_left(&active);
                     active.retain(|t| !self.left(t.id) && !moved.contains(&t.id));
                     if !gone.is_empty() {
                         note = format!("{} left the batch: retried or canceled", gone.join(", "));
@@ -9702,10 +9756,31 @@ impl Runner {
         m.stopped = self.stopped.clone();
         let stack = self.stack();
         let link = self.link.clone();
+        let d = self.d.clone();
+        let dropped = self.dropped.clone();
+        let waits: Vec<(TaskId, StepRunId)> = self
+            .waits
+            .iter()
+            .filter(|w| self.member_tasks.contains(&w.task))
+            .map(|w| (w.task, w.run))
+            .collect();
         m.superseded = Some(Arc::new(move || {
             link.abandoned()
                 .map(|why| format!("abandoned by the owner: {why}"))
                 .or_else(|| stack.as_ref().and_then(|s| s.lost()))
+                .or_else(|| {
+                    let live: Vec<(TaskId, StepRunId)> = {
+                        let dr = dropped.lock().unwrap_or_else(|e| e.into_inner());
+                        waits
+                            .iter()
+                            .filter(|(t, _)| !dr.contains(&t.0))
+                            .copied()
+                            .collect()
+                    };
+                    run_departed(&d, &live).then(|| {
+                        "a member left the batch (canceled or retried): its runs stop and the rest verify again".to_string()
+                    })
+                })
         }) as crate::hostedcheck::StopFn);
         m
     }
@@ -9771,6 +9846,11 @@ impl Runner {
     /// batch stops where it is and queues its members again, and the forced one then lands
     /// alone in a batch of its own (#2391).
     fn forced(&self) -> bool {
+        self.departed() || self.forced_other()
+    }
+
+    /// As [`Runner::forced`], without a member's departure.
+    fn forced_other(&self) -> bool {
         // An abandoned batch stops the same way, whatever its kind.
         self.link.abandoned().is_some()
             || (self.kind != "force"
@@ -11313,6 +11393,8 @@ impl Runner {
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.link.abandoned().is_some() {
             "abandoned by the owner: requeue"
+        } else if self.departed() {
+            "a member left the batch (canceled or retried): the rest verify again"
         } else if !self.land_now_split().is_empty() {
             "land now by the owner on one member: it lands alone, the rest are verified again"
         } else if self.forced() {
@@ -13683,6 +13765,28 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Has a member still in the batch had its run ended by a cancel or a retry? The batch's
+    /// running checks stop at once and the batch is formed again without it.
+    fn departed(&self) -> bool {
+        let dropped = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
+        let pairs: Vec<(TaskId, StepRunId)> = self
+            .waits
+            .iter()
+            .filter(|w| self.member_tasks.contains(&w.task) && !dropped.contains(&w.task.0))
+            .map(|w| (w.task, w.run))
+            .collect();
+        drop(dropped);
+        run_departed(&self.d, &pairs)
+    }
+
+    /// Note that the members of `active` whose run ended are taken out of the batch.
+    fn drop_left(&self, active: &[BatchTask]) {
+        let mut dropped = self.dropped.lock().unwrap_or_else(|e| e.into_inner());
+        for t in active.iter().filter(|t| self.left(t.id)) {
+            dropped.insert(t.id);
+        }
     }
 
     /// True when the task's landing run is no longer its open run (retried or canceled).
