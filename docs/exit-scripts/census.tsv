@@ -15,7 +15,7 @@ s100.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2
 s1000.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the spec, precedence and effort check" -p mason-daemon --lib -- tiermap::tests::diagnose_	println!("    diagnosis: {r}") ;; println!("  diagnosis: {r}") ;; diagnose_text(&entry, from)	n	n	-	cargo via helper function
 s1001.sh	text-lint	-	pub fn summary_sentence ;; fn fold_for_speech ;; summarize_from	n	n	-	-
 s1007.sh	e2e	-	step:review ;; step:test	y	n	-	-
-s101.sh	e2e	-	-	y	n	-	sources scripts/lib
+s101.sh	e2e	-	-	n	n	-	sources scripts/lib
 s1012.sh	cargo-manifest	-p mason-daemon --test it -- a_held_result_is_reused_by_a_replay a_call_without_a_hold	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1014.sh	e2e	-	-	n	n	-	-
 s1015.sh	text-lint	-	by the coverage map of ;; fn a_change_inside_one_function_selects_exactly_the_tests_the_map_says_ran_it	n	n	-	-
@@ -101,7 +101,7 @@ s1119.sh	cargo-manifest	-p mason-step-host --test host -- exits_before_it_is_up 
 s1120.sh	cargo-manifest	-p mason-scheduler --lib -- deadlock::tests rank::tests::a_request_that_holds ;; -p mason-daemon --test it -- fallback_lease:: ;; -p mason-daemon --test nodes -- a_check_the_node_gives_back	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1121.sh	cargo-manifest	-p mason-daemon --lib -- remote::tests::a_run_nobody_picks_up remote::tests::a_landing_floor_build_nobody_picks_up remot	-	n	n	-	-
 s1122.sh	cargo-manifest	-p mason-daemon --test nodes fleet:: ;; -p mason-daemon --lib a_node_needs_the_runtime ;; -p mason-daemon --lib a_node_on_an_older_protocol_that_lacks ;; -p mason-daemon --lib node_fleet::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1123.sh	e2e	-	scratch ;; always runs here ;; ^\[placement\] ;; ^node$ ;; ^here$	y	n	-	sources scripts/lib
+s1123.sh	e2e	-	scratch ;; always runs here ;; ^\[placement\] ;; ^node$ ;; ^here$	n	n	-	sources scripts/lib
 s1124.sh	cargo-manifest	-p mason-daemon --test nodes a_check_in_flight_is_listed_under_its_host ;; -p mason-daemon --lib running:: ;; -p mason-daemon --test scheduling an_agent_whose_check_is_on_a_node ;; -p mason-protocol hosts_round_trip ;; -p mason-pipeline --bin mason hosts::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s113.sh	cargo-manifest	-p mason-plugins --test kit -- --nocapture 2>&1) || { echo "$out" >&2; exit 1; }	-	n	n	-	-
 s114.sh	e2e	-	-	y	n	-	-
@@ -258,7 +258,7 @@ s1452.sh	cargo-manifest	-p mason-scheduler --lib -- ledger::tests explain::tests
 s1456-real.sh	cargo-manifest	-p mason-daemon --test it -- --nocapture landing::red_first_batch_cancels_and_rebuilds_the_second	-	n	n	-	-
 s1456.sh	cargo-manifest	-p mason-landing -- plan::tests::the_window plan::tests::the_batch_size plan::tests::a_result_counts ;; -p mason-daemon --test it -- landing::three_tasks_in_two_batches landing::second_batch_stacks_on_running_batch landing::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1457.sh	cargo-manifest	-p mason-core --lib restart:: ;; -p mason-daemon --test it restart_rule::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1460.sh	e2e	-	$root/d/t/0/ci/run-500/job-5001.log ;; never instructions ;; pr-gate-linux-logs ;; FAILED remove red.marker ;; /repos/o/r/actions/artifacts/11/zip	y	n	-	-
+s1460.sh	e2e	-	$root/d/t/0/ci/run-500/job-5001.log ;; never instructions ;; pr-gate-linux-logs ;; FAILED remove red.marker ;; /repos/o/r/actions/artifacts/11/zip	n	n	-	sources scripts/lib
 s1462.sh	cargo-manifest	-p mason-daemon --lib "$t" -- --quiet ;; -p mason-store --test store a_round_phase_row -- --quiet	-	n	n	-	-
 s1466.sh	wrapper	-	fn a_symlinked_directory_is_mapped_under_both_names ;; #[cfg(unix)]	n	n	-	-
 s1467.sh	cargo+text	-p "$1" --lib "$2" 2>&1) || { tail -40 <<<"$out" >&2; exit 1; } ;; run mason-daemon landed_tasks_give_the_judge_a_typical_landing_time ;; run mason-daemon a_last_land_run_ends_when_its_task_landed ;; run mason-core a_landing_without_history_gets_the_long_landing_floor	test result: ok. 1 passed	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
