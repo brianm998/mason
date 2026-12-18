@@ -113,9 +113,14 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         let other = card("star", active: true, level: "ok")
         let cards = [big, other]
         let m = ownerModel()
-        let grid = ProjectCardsGrid(model: m, contents: cards.map { ProjectCardContent($0, canAct: true) }, cards: cards)
-        let f = frames(of: grid, width: 900)
         let cell = CGFloat(LandingCards.initialWidth)
+        // A plain HStack of cells, as the grid lays them out (a LazyVGrid reports no preferences offscreen).
+        let grid = HStack(alignment: .top, spacing: 16) {
+            ForEach(Array(cards.enumerated()), id: \.offset) { _, c in
+                ProjectCardView(model: m, content: ProjectCardContent(c, canAct: true), card: c).frame(width: cell)
+            }
+        }
+        let f = frames(of: grid, width: 900)
         guard let card = f["card"], let tiles = f["tiles"], let tile = f["tile:stuck"] else { return XCTFail("no frames: \(f.keys)") }
         XCTAssertLessThanOrEqual(card.width, cell + 0.5)
         XCTAssertLessThanOrEqual(tiles.width, cell + 0.5)
