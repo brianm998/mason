@@ -5,6 +5,9 @@
 # prints one `PASS sNNN` / `FAIL sNNN` line per script, skips the real and manual ones, and exits
 # non-zero when one fails. A temporary repository stands in.
 set -euo pipefail
+# The check that runs this script may carry MASON_EXIT_ONLY (CI s1039/s1022 pass the selected
+# script list). This test drives the runner by MASON_EXIT_SELECTION_FILE, so it must not inherit it.
+unset MASON_EXIT_ONLY
 cd "$(dirname "$0")/../.."
 root=$PWD
 helper=$root/scripts/run-changed-exit-scripts.sh
