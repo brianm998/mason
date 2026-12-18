@@ -2180,6 +2180,7 @@ pub fn make_remote(
     log_dir: &Path,
     limit: std::time::Duration,
     stop: &dyn Fn() -> Option<crate::remote::StopWhy>,
+    grant: &crate::remote::Grant,
 ) -> Result<Option<CoverageMap>, String> {
     use crate::remote as rm;
     // `pass` already decided a run is due (staleness included): only the other causes are
@@ -2196,7 +2197,7 @@ pub fn make_remote(
         &spec,
         log_dir,
         stop,
-        &rm::Grant::unplumbed("covmap: a background run outside the pipeline's slots"),
+        grant,
     ) {
         Ok(o) => o,
         Err(rm::Fail::Environmental(e)) | Err(rm::Fail::Error(e)) => return Err(e),
@@ -2722,6 +2723,15 @@ fn hold_units(shards: u32) -> u32 {
     shards.max(1)
 }
 
+/// The grant a coverage map's GitHub run pushes under: one `gha` unit per shard, the units its
+/// lease holds, so the push knows it holds them.
+pub fn map_grant(shards: u32) -> crate::remote::Grant {
+    crate::remote::Grant::borrowed(
+        None,
+        crate::remote::units_for("ubuntu-latest", hold_units(shards)),
+    )
+}
+
 /// Did MASON cancel the run (a yield, the owner, a superseding run, a shutdown) rather than the
 /// run reaching its own limit? Read from the no-artifact message of the run.
 fn cancelled_by_mason(e: &str) -> bool {
@@ -2935,8 +2945,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             // A requested map (the owner's, or a landing's) is not idle-only.
             return;
         }
+        // A GitHub map holds one runner unit per shard it runs (R1 of the 2026-12-17 plan).
+        let shards = shards_for(stale_estimate(&p.path, old.as_ref(), &tip));
+        let units = if remote { hold_units(shards) } else { 1 };
         let mut uses = BTreeMap::new();
-        uses.insert(if remote { "gha" } else { "test-suite" }.to_string(), 1u32);
+        uses.insert(if remote { "gha" } else { "test-suite" }.to_string(), units);
         let id = d.broker.lease_open_as(
             "coverage map",
             &uses,
@@ -2948,7 +2961,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         );
         // Full `gha` pool: the lease waits in the broker's queue, and is promoted after a
         // bounded wait (this runs on the job's own thread).
-        let granted = await_runners(d, id, &dir, "coverage map", 1, &|| {
+        let granted = await_runners(d, id, &dir, "coverage map", units, &|| {
             tip_of(&p.path, &p.base_ref()) != tip
         });
         if granted {
@@ -2963,7 +2976,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                 changed_src,
                 now_secs: now_secs(),
                 forced,
-                shards: shards_for(stale_estimate(&p.path, old.as_ref(), &tip)),
+                shards,
             };
             make_away(d, pid, &p.id, &p.path, &dir, &want, None);
         } else if granted {
@@ -3181,6 +3194,7 @@ fn make_away(
                     &dir.join("remote"),
                     REMOTE_LIMIT,
                     &|| d.is_shutting_down().then_some(crate::remote::StopWhy::Detached),
+                    &map_grant(want.shards),
                 )
             }
             None => Err("the project has no [remote_runs] section".into()),

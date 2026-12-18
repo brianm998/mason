@@ -1131,6 +1131,17 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             let mut st = load_state(&dir);
             st.started(now_secs());
             save_state(&dir, &st);
+            // The wave is as wide as the runner units the lease was given, never wider than
+            // the shards left; a node map keeps the fixed wave.
+            let held = if github {
+                d.broker
+                    .lease_units(id)
+                    .get(mason_scheduler::GHA)
+                    .copied()
+                    .unwrap_or(WAVE as u32)
+            } else {
+                WAVE as u32
+            };
             make_away(
                 d,
                 pid,
@@ -1140,6 +1151,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 &tip,
                 old.as_ref(),
                 node.as_deref(),
+                held,
             );
             let mut st = load_state(&dir);
             if st.out_since > 0 && !d.is_shutting_down() {
@@ -1162,6 +1174,7 @@ fn make_away(
     tip: &str,
     old: Option<&ExitMap>,
     node: Option<&str>,
+    held: u32,
 ) {
     use mason_landing::git;
     let _ = std::fs::create_dir_all(dir);
@@ -1179,7 +1192,7 @@ fn make_away(
         }
     }
     let base = d.project(pid).map_or_else(String::new, |p| p.base_ref());
-    let result = plan_and_run(d, project, &base, repo, &wt, dir, tip, old, node);
+    let result = plan_and_run(d, project, &base, repo, &wt, dir, tip, old, node, held);
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
@@ -1242,6 +1255,7 @@ fn plan_and_run(
     tip: &str,
     old: Option<&ExitMap>,
     node: Option<&str>,
+    held: u32,
 ) -> Result<(ExitMap, Option<String>), String> {
     let run = |args: &[&str], stdin: Option<&[u8]>| crate::exitcov::git_in_dir(repo, args, stdin);
     // A pass a restart cut off goes on from its saved plan: the same shards over the same scripts
@@ -1316,7 +1330,11 @@ fn plan_and_run(
         );
     }
     let shards: Vec<usize> = left.attach.iter().chain(&left.fresh).copied().collect();
-    for wave in shards.chunks(WAVE) {
+    let mut at = 0;
+    while at < shards.len() {
+        let size = wave_size(held, shards.len() - at);
+        let wave = &shards[at..at + size];
+        at += size;
         let results: std::sync::Mutex<Vec<(usize, Result<ExitMap, String>)>> =
             std::sync::Mutex::new(vec![]);
         std::thread::scope(|sc| {
@@ -1360,6 +1378,43 @@ fn plan_and_run(
     let map = merge(tip, now_secs(), old, &asm, &maps);
     write_status(dir, &map, asm.hashes.len());
     Ok((map, (!errors.is_empty()).then(|| errors.join("; "))))
+}
+
+/// How many shards the next wave runs at once: the runner units free at its start, at least one
+/// and at most the shards left.
+pub fn wave_size(free: u32, left: usize) -> usize {
+    (free as usize).clamp(1, left.max(1)).min(left)
+}
+
+/// The holds of one wave: a hold file and record per shard run, one runner unit each, so a
+/// restart adopts the wave at its true size. They go when the guards are dropped.
+pub fn hold_wave(
+    hosts: &Path,
+    project: &str,
+    tip: &str,
+    wave: &[usize],
+    n: usize,
+    dir: &Path,
+) -> Vec<crate::remote::HoldGuard> {
+    wave.iter()
+        .map(|&i| {
+            let spec = shard_spec(project, tip, i, n, false);
+            hold_shard(hosts, &spec, dir)
+        })
+        .collect()
+}
+
+fn hold_shard(hosts: &Path, spec: &crate::remote::RunSpec, dir: &Path) -> crate::remote::HoldGuard {
+    crate::remote::HoldGuard::new(
+        hosts,
+        spec,
+        &spec.id,
+        "exit-script coverage map",
+        1,
+        dir,
+        crate::covmap::MAP_HOLD_KIND,
+        0,
+    )
 }
 
 /// The failure text of a pass a stop cut off: not a failure.
@@ -1637,12 +1692,14 @@ fn run_shard(
             let site =
                 rm::site_for(d, project, wt).ok_or("the project has no [remote_runs] section")?;
             let spec = rm::with_site_env(spec, &site);
+            // One runner unit per shard run, held by a hold file while it is out.
+            let _hold = hold_shard(&d.cfg.hosts_dir(), &spec, &log_dir);
             rm::execute(
                 &site,
                 &spec,
                 &log_dir,
                 stop,
-                &rm::Grant::unplumbed("exitcov: a background run outside the pipeline's slots"),
+                &rm::Grant::borrowed(None, rm::units_for(&spec.runs_on, 1)),
             )
         }
     }
