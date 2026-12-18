@@ -34,6 +34,7 @@
 -p mason-daemon --test it -- freeze_self_lift::a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task
 -p mason-daemon --test it -- ledger_rerun_durable::an_entry_whose_fix_failed_is_refixed_without_waiting_a_week ledger_rerun_durable::with_every_fix_landed_and_reruns_owed_landing_is_not_frozen_and_an_alert_says_why
 -p mason-daemon --test it -- code_tiers::every_protected_path_is_c0
+-p mason-daemon --test it -- test_timers::landing_windows_over_five_seconds_are_listed_with_a_reason
 -p mason-daemon --test it -- exit_s249_env::the_runner_self_test_passes_when_exit_only_is_inherited
 -p mason-engine --test dependency_rule
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
