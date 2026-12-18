@@ -48,11 +48,16 @@ fn seventeen_untested_hotspot_tasks_form_batches_of_max_size() {
             w.task_with(
                 &format!("hot {i}"),
                 &[(&format!("hot/f{i}.txt"), "x")],
-                |w, t| skip(w, t),
+                skip,
             )
         })
         .collect();
-    release(&w, 17, other);
+    // The queue is full at 6 and forms at once, so the count is not waited for.
+    w.d.emit(EventKind::Canceled {
+        task: other,
+        delete_branch: true,
+    })
+    .unwrap();
     for t in &tasks {
         wait_state(&w.d, *t, State::Landed, 600);
     }
@@ -66,14 +71,14 @@ fn seventeen_untested_hotspot_tasks_form_batches_of_max_size() {
 fn an_untested_batch_drops_a_member_whose_merge_conflicts_and_lands_the_rest() {
     let w = world_collecting_tested(CFG);
     let other = file_task_as(&w.d, "later", "x", true, TrustSource::Owner, false);
-    let a = w.task_with("a", &[("hot/shared.txt", "a\n")], |w, t| skip(w, t));
-    let b = w.task_with("b", &[("hot/shared.txt", "b\n")], |w, t| skip(w, t));
+    let a = w.task_with("a", &[("hot/shared.txt", "a\n")], skip);
+    let b = w.task_with("b", &[("hot/shared.txt", "b\n")], skip);
     let rest: Vec<TaskId> = (0..3)
         .map(|i| {
             w.task_with(
                 &format!("r{i}"),
                 &[(&format!("hot/r{i}.txt"), "x")],
-                |w, t| skip(w, t),
+                skip,
             )
         })
         .collect();
