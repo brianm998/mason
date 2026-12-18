@@ -102,16 +102,7 @@ fn its_reds_enter_the_ledger_with_one_fix_task_per_signature() {
     assert_eq!(ran.len(), 1, "{ran:?}");
     assert!(!ran[0].green, "{ran:?}");
     // Three tests, two error signatures: two tasks, not three.
-    let out: String = w
-        .d
-        .world()
-        .unwrap()
-        .tasks
-        .values()
-        .find_map(|t| t.body.split("Output:").nth(1).map(str::to_string))
-        .unwrap_or_default()
-        .replace('\n', "|");
-    assert_eq!(ran[0].fixes.len(), 2, "{}", out.chars().take(250).collect::<String>());
+    assert_eq!(ran[0].fixes.len(), 2, "{ran:?}");
     assert_eq!(fix_titles(&w).len(), 2, "{:?}", fix_titles(&w));
     let rows: Vec<_> = w
         .d

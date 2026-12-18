@@ -61,7 +61,7 @@ fn short(sha: &str) -> &str {
 /// the first line that reads as an error. Empty when the output has no block for the test.
 fn error_of(test: &str, lines: &[&str]) -> String {
     let head = format!("---- {test} stdout ----");
-    let Some(at) = lines.iter().position(|l| l.trim() == head) else {
+    let Some(at) = lines.iter().position(|l| l.trim().ends_with(&head)) else {
         return String::new();
     };
     let block: Vec<&str> = lines[at + 1..]
