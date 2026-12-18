@@ -36,6 +36,7 @@ pub struct Ledger {
     interactive_share_pct: Option<u32>,
     class_order: ClassOrder,
     maintenance_min: Option<u32>,
+    gha_task_share_pct: Option<u32>,
 }
 
 /// A wait the owner should hear about.
@@ -142,6 +143,12 @@ impl Ledger {
     /// The runner units maintenance work is guaranteed (`[order] maintenance_min`, default 1).
     pub fn set_maintenance_min(&mut self, n: u32) {
         self.maintenance_min = Some(n);
+    }
+
+    /// The percent of the free runner units one flexible request takes while others wait
+    /// (`[order] gha_task_share_pct`). `None`: an equal share.
+    pub fn set_gha_task_share_pct(&mut self, pct: Option<u32>) {
+        self.gha_task_share_pct = pct;
     }
 
     /// The runner units maintenance work is guaranteed.
@@ -306,6 +313,7 @@ impl Ledger {
                 interactive_share_pct: self.interactive_share_pct,
                 class_order: self.class_order,
                 maintenance_min: self.maintenance_min(),
+                gha_task_share_pct: self.gha_task_share_pct,
             },
             &self.waiting,
         );
@@ -483,6 +491,7 @@ impl Ledger {
                 interactive_share_pct: self.interactive_share_pct,
                 class_order: self.class_order,
                 maintenance_min: self.maintenance_min(),
+                gha_task_share_pct: self.gha_task_share_pct,
             },
             &self.waiting,
         )
