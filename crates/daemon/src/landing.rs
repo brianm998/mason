@@ -9540,6 +9540,26 @@ impl Runner {
                 &mut explanation,
             ) {
                 Ok((s, note, groups)) => {
+                    // What each member's own green already proved leaves the pick (#3133).
+                    let (s, note, groups) = match self
+                        .cross_member_trim(def, suite, wt, base, &groups)
+                    {
+                        Some(t) if t.kept.is_empty() => {
+                            notes.push(format!("{}; nothing is left to run", t.note(name, self.waits.len())));
+                            not_run.push(name.clone());
+                            continue;
+                        }
+                        Some(t) => {
+                            match crate::suites::narrow_for_cut_rest(suite, &s, &t.kept, &[], medians.as_ref()) {
+                                Ok(trimmed) => {
+                                    let note = format!("{note}; {}", t.note(name, self.waits.len()));
+                                    (trimmed, note, t.kept)
+                                }
+                                Err(_) => (s, note, groups),
+                            }
+                        }
+                        None => (s, note, groups),
+                    };
                     reasons.insert(name.clone(), explanation);
                     self.picks
                         .lock()
@@ -9573,6 +9593,74 @@ impl Runner {
             }
         }
         any.then_some(out)
+    }
+
+    /// The batch's pick for `suite` without the tests its members' own test steps ran green that
+    /// no other member's change reaches (#3133, decision 2965). `None` when nothing can be left
+    /// out: no fresh coverage map, no member with a green on its current head, or no test of the
+    /// pick that qualifies.
+    fn cross_member_trim(
+        &self,
+        def: &mason_definition::Definition,
+        suite: &mason_testing::Suite,
+        wt: &Path,
+        base: &str,
+        groups: &[String],
+    ) -> Option<crate::cross_member::Trim> {
+        if groups.is_empty() {
+            return None;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let cov = crate::covmap::load_fresh(now)?;
+        let hash = crate::suites::family_hash(def, suite);
+        let tree_of = |rev: &str| -> Option<String> {
+            git::run(wt, &["rev-parse", &format!("{rev}^{{tree}}")])
+                .ok()
+                .map(|t| t.trim().to_string())
+        };
+        let mut members = vec![];
+        for w in &self.waits {
+            let Some(f) = self.fps.get(&w.task.0) else {
+                continue;
+            };
+            let mut m = crate::cross_member::Member {
+                files: f.files.clone(),
+                ..Default::default()
+            };
+            let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
+            let from = self
+                .d
+                .store
+                .last_task_step_green_base(w.task.0)
+                .ok()
+                .flatten()
+                .filter(|b| !b.is_empty());
+            if let (Some((gt, _)), Some(from), Some(head_tree)) = (green, from, tree_of(&w.head)) {
+                if tree_of(&gt).as_deref() == Some(head_tree.as_str()) {
+                    if let Some(drift) = definition_selection::paths_between(wt, &from, base) {
+                        m.drift = drift.into_iter().collect();
+                        m.greens = self
+                            .d
+                            .store
+                            .credited_all(
+                                &self.project().id,
+                                &hash,
+                                &gt,
+                                crate::suites::GREEN_KIND,
+                            )
+                            .unwrap_or_default();
+                    }
+                }
+            }
+            members.push(m);
+        }
+        if members.iter().all(|m| m.greens.is_empty()) {
+            return None;
+        }
+        let t = crate::cross_member::trim_pick(&cov, &members, groups);
+        (t.skipped > 0).then_some(t)
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
