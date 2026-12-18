@@ -5,7 +5,7 @@
 //! of `.mason/run.json`. Nothing is timed.
 
 use mason_daemon::remote::{run_json, skip_env_value, spec_for, take_skip, SKIP_TESTS_ENV};
-use mason_daemon::suites::{evidence_hash_of, record_check_evidence};
+use mason_daemon::suites::{evidence_hash_of, GREEN_KIND, record_check_evidence};
 use mason_definition::Definition;
 use mason_store::Store;
 use mason_testing::{ParserKind, Suite};
@@ -46,11 +46,11 @@ fn check(store: &Store, tree: &str, names: &[&str], whole: bool) {
 fn step(store: &Store, tree: &str) -> Option<Vec<String>> {
     let h = evidence_hash_of(&Definition::empty(), &suite());
     let credited: Vec<String> = store
-        .credited_all("p", &h, tree, "github")
+        .credited_all("p", &h, tree, GREEN_KIND)
         .unwrap()
         .into_iter()
         .collect();
-    if let Some((n, _)) = store.test_green_run("p", &h, tree, "github").unwrap() {
+    if let Some((n, _)) = store.test_green_run("p", &h, tree, GREEN_KIND).unwrap() {
         if credited.len() >= n && ALL.iter().all(|a| credited.iter().any(|c| c == a)) {
             return None;
         }
