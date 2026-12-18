@@ -157,7 +157,6 @@ struct ProjectCardView: View {
             }
             .padding(.horizontal, theme.spacingSmall)
             .frame(minHeight: theme.tileHeight / 2)
-            .reportFrame("tile:\(t.state)")
             .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
             .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(t.wantsYou ? theme.attention : theme.border))
         }
@@ -165,6 +164,7 @@ struct ProjectCardView: View {
         .hint("\(t.count) \(t.label)")
         .accessibilityLabel("\(t.count) \(t.label)")
         .accessibilityIdentifier("project-card:tile:\(content.project):\(t.state)")
+        .reportFrame("tile:\(t.state)")
     }
 
     private var releases: some View {
