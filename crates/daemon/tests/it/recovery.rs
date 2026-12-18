@@ -438,35 +438,32 @@ fn a_job_panic_is_charged_to_the_pipeline_and_gets_a_recovery_row_and_a_session(
     assert_eq!(shown["recovery"]["state"], "card", "{shown:#}");
 }
 
-/// One look at the wait for the brief: found, over without one (the recovery reached its
-/// hand-off and the brief still lacks the retry line, so it never will), or not yet.
-fn brief_poll(has_brief: bool, handed_off: bool) -> Poll {
-    if has_brief {
-        Poll::Done
-    } else if handed_off {
-        Poll::Never("the recovery handed off and left no brief".into())
-    } else {
-        Poll::Pending
+/// One look at the recovery of the panicked task. Three sessions in a row that end without a
+/// verdict are a pipeline fault: recovery pauses (state `waiting`, a reason that says "paused")
+/// and the one `needs you` alert is raised, so no hand-off or brief follows and the wait is over.
+/// A hand-off or a repair is also final (the pause will not come), so the wait ends at once.
+fn brief_poll(state: &str, why: &str) -> Poll {
+    match state {
+        "waiting" if why.contains("paused") => Poll::Done,
+        "handoff" | "repaired" | "card" => {
+            Poll::Never(format!("recovery reached {state} without pausing: {why}"))
+        }
+        _ => Poll::Pending,
     }
-}
-
-fn brief_has_retry(s: &Scratch) -> bool {
-    s.mason_ok(&["task", "brief", "0"])
-        .contains("mason task retry 0 --from")
 }
 
 #[test]
 fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prints() {
     let (s, _m) = panicking_daemon(json!([[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]));
     wait_for("the failure", 240, || s.task_json(0)["state"] == "failed");
-    // The brief is written before the hand-off is recorded, so look at it again after seeing
-    // the hand-off: only then is "no brief" final. Ceiling 300 s: the passing case needs seconds.
-    let r = try_wait("the brief", 300, 50, || {
-        if brief_has_retry(&s) {
-            return Poll::Done;
-        }
-        let handed_off = s.task_json(0)["recovery"]["state"] == "handoff";
-        brief_poll(handed_off && brief_has_retry(&s), handed_off)
+    // Ceiling 300 s: the three sessions need seconds. The wait ends at the pause, or at once if
+    // recovery reaches a final state without it.
+    let r = try_wait("the pause", 300, 50, || {
+        let rec = &s.task_json(0)["recovery"];
+        brief_poll(
+            rec["state"].as_str().unwrap_or(""),
+            rec["why"].as_str().unwrap_or(""),
+        )
     });
     assert!(
         r.is_ok(),
@@ -477,18 +474,16 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
         s.mason_ok(&["task", "diagnosis", "0"]),
         s.mason_ok(&["alerts"])
     );
-    let brief = s.mason_ok(&["task", "brief", "0"]);
-    assert!(brief.contains("worktree "), "{brief}");
-    assert!(brief.contains("job panicked"), "{brief}");
-    wait_for("the hand-off alert", 60, || {
+    assert_eq!(s.task_json(0)["recovery"]["state"], "waiting");
+    wait_for("the pause alert", 60, || {
         s.mason_ok(&["alerts"]).contains("needs you")
     });
 }
 
 #[test]
 fn a_session_without_a_brief_ends_the_wait_at_once() {
-    assert_eq!(brief_poll(true, true), Poll::Done);
-    assert_eq!(brief_poll(true, false), Poll::Done);
-    assert!(matches!(brief_poll(false, true), Poll::Never(_)));
-    assert_eq!(brief_poll(false, false), Poll::Pending);
+    assert_eq!(brief_poll("waiting", "recovery is paused: x"), Poll::Done);
+    assert_eq!(brief_poll("waiting", "no free session"), Poll::Pending);
+    assert_eq!(brief_poll("running", ""), Poll::Pending);
+    assert!(matches!(brief_poll("handoff", "why"), Poll::Never(_)));
 }
