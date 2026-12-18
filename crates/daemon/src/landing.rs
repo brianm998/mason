@@ -13763,7 +13763,11 @@ impl Runner {
                 covering,
             },
         ) {
-            self.freeze_base(&reason, &body, covering);
+            let sig = (
+                crate::base_fix_once::check_name(&vr.failed),
+                crate::base_fix_once::first_error(&vr.notes),
+            );
+            self.freeze_base(&reason, &body, covering, &sig, batch_id, &commit);
         }
         self.d.poke();
     }
@@ -13772,7 +13776,15 @@ impl Runner {
     /// next batches do not each re-verify the same red and fail their tasks' land step with
     /// the same reason. A freeze already in force (CI's or post-land's) is left alone. A green
     /// union later lifts it.
-    fn freeze_base(&self, why: &str, body: &str, covering: Option<u64>) {
+    fn freeze_base(
+        &self,
+        why: &str,
+        body: &str,
+        covering: Option<u64>,
+        sig: &(String, String),
+        batch_id: u64,
+        tip: &str,
+    ) {
         let d = &self.d;
         let p = self.project();
         let held = d
@@ -13781,27 +13793,30 @@ impl Runner {
             .ok()
             .is_some_and(|v| v.iter().any(|f| f.project == p.id));
         if held {
+            // A red already known keeps its one task: this batch's evidence goes onto it.
+            let open: Vec<(u64, String, mason_core::State)> = d
+                .world()
+                .map(|w| {
+                    w.tasks
+                        .values()
+                        .filter(|t| t.project == self.pid)
+                        .map(|t| (t.id.0, t.title.clone(), t.state))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(t) = crate::base_fix_once::open_for(&open, &sig.0, &sig.1) {
+                crate::base_fix_once::add_evidence(
+                    d,
+                    t,
+                    &crate::base_fix_once::evidence(batch_id, tip, why),
+                );
+            }
             return;
         }
         let fix = covering.or_else(|| {
-            d.emit(EventKind::TaskFiled {
-                project: self.pid,
-                title: "Fix the base: it is red on its own".to_string(),
-                body: body.to_string(),
-                priority: Priority::Urgent,
-                trust: TrustSource::Owner,
-                explored: false,
-                proposed: false,
-                blockers: vec![],
-                not_before: None,
-            })
-            .ok()
-            .and_then(|a| {
-                a.effects.iter().find_map(|e| match e {
-                    Effect::TaskCreated { task } => Some(task.0),
-                    _ => None,
-                })
-            })
+            crate::base_fix_once::file_or_join(
+                d, self.pid, &sig.0, &sig.1, tip, batch_id, why, body,
+            )
         });
         let _ = d.store.set_freeze(&p.id, why, fix, now_ms());
     }
