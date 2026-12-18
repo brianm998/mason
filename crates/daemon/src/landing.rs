@@ -4049,6 +4049,8 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
             &format!("already on {} at {short}: marked landed", p.base),
         );
         deliver(d, w.task, Verdict::Landed);
+        // A batch a restart abandoned while it was promoting did land this task: say so there.
+        let _ = d.store.credit_abandoned_batch(&p.id, w.task.0);
         n += 1;
     }
     if n > 0 {
