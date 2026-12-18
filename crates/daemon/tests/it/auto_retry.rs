@@ -92,20 +92,26 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 1);
-    new_head(&d, t);
-    wait_for("the second outside failure", 180, || {
-        failed_outside(&d, t)
-            && steps_run(&d, t)
-                .iter()
-                .filter(|s| s.as_str() == "land")
-                .count()
-                >= 2
-    });
+    wait_for_reporting(
+        "the second outside failure",
+        180,
+        || {
+            failed_outside(&d, t)
+                && steps_run(&d, t)
+                    .iter()
+                    .filter(|s| s.as_str() == "land")
+                    .count()
+                    >= 2
+        },
+        || describe_task(&d, t),
+    );
     // Second retry.
     settled(&d, t, 2);
+    // The head moves only while the task is failed: a head that moves under a running landing
+    // sends the task back to develop instead of failing it outside.
+    new_head(&d, t);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 2);
-    new_head(&d, t);
     wait_for("the third outside failure", 180, || {
         failed_outside(&d, t)
             && steps_run(&d, t)

@@ -6238,6 +6238,9 @@ impl Runner {
             }
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
+            if rounds == 1 {
+                crate::batch_progress::start_rounds(batch_id);
+            }
             crate::batch_progress::set_round_limit(batch_id, limit as u32);
             self.step_round
                 .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);

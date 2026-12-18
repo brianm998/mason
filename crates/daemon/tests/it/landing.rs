@@ -12,12 +12,35 @@ use std::time::{Duration, Instant};
 use support::lw::*;
 use support::*;
 
+/// Every batch the world has run, with its steps: what a wait that gave up says.
+fn batch_report(w: &W) -> String {
+    let mut out = String::new();
+    for b in w.d.store.batches(None, 20).unwrap_or_default() {
+        out.push_str(&format!(
+            "batch {}: phase {} tasks [{}] landed [{}] parked [{}] round {} note {:?}\n",
+            b.id, b.phase, b.tasks, b.landed, b.parked, b.round, b.note
+        ));
+        for st in w.d.store.batch_steps(b.id).unwrap_or_default() {
+            out.push_str(&format!(
+                "  step {} round {} outcome {:?} open {}\n",
+                st.step,
+                st.round,
+                st.outcome,
+                st.left_at.is_none()
+            ));
+        }
+    }
+    out
+}
+
 #[test]
 fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() {
-    // The first batch is full whatever the window; only the lone `t4` batch waits it out. 5 s is
-    // far longer than filing five tasks takes, so the first batch never forms short.
+    // The first batch is full whatever the window; only the lone `t4` batch waits it out. That
+    // batch must form after the red search of the first has ended (a slow runner takes longer
+    // than 5 s over it, and `t4` then landed ahead of `t3` and `t3` was sent back for the
+    // conflict), so the window is long; it is paid once, after the first batch.
     let w = world(
-        "window = \"5s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"60s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[],
     );
     let t1 = w.task("one", &[("x/one.txt", "1")]);
@@ -25,9 +48,19 @@ fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() 
     let t3 = w.task("three", &[("shared.txt", "from three\n")]);
     let t4 = w.task("four", &[("shared.txt", "from four\n")]);
     let t5 = w.task("five", &[("red.integration", "boom")]);
-    wait_for("the other three to land", 90, || {
-        [t1, t2, t3].iter().all(|t| w.landed(*t))
-    });
+    wait_for_reporting(
+        "the other three to land",
+        90,
+        || [t1, t2, t3].iter().all(|t| w.landed(*t)),
+        || {
+            let mut out = batch_report(&w);
+            for t in [t1, t2, t3, t4, t5] {
+                out.push_str(&describe_task(&w.d, t));
+                out.push('\n');
+            }
+            out
+        },
+    );
     wait_for("the culprit and the conflict to be sent back", 60, || {
         w.sent_back(t4).is_some() && w.sent_back(t5).is_some()
     });
