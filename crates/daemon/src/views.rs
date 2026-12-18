@@ -6494,22 +6494,27 @@ mod tests {
 
     #[test]
     fn a_waiting_row_has_no_move_offer_when_the_project_is_pinned() {
-        // Claude accepts, but the project is pinned to the account the session waits on.
+        // Claude accepts, but the project is pinned to the account the session waits on: an
+        // unattended (unforced) move stays inside the pin.
         let req = Request {
             step: "develop".into(),
             adapters: vec![Provider::Claude],
             pin: Some("codex".into()),
             ..Default::default()
         };
-        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None));
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, false));
         assert!(o.offered.is_empty(), "{o:?}");
         assert!(!o.refusal.is_empty());
-        // Not pinned: the same accounts offer the move.
+        // The owner's Move (what the row's button does, decision 2907) sets the pin aside, so
+        // the row offers it.
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, true));
+        assert_eq!(o.offered, "claude", "{o:?}");
+        // Not pinned: the same accounts offer the move either way.
         let free = Request {
             pin: None,
             ..req
         };
-        let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None));
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None, false));
         assert_eq!(o.offered, "claude");
     }
 }

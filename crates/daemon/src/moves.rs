@@ -551,11 +551,11 @@ mod tests {
     fn a_waiting_row_carries_the_offered_account_and_the_refusal() {
         let accts = [acct("a", 1), acct("b", 2)];
         let ok = states(&[("a", 1, None), ("b", 1, None)]);
-        let o = MoveOffer::from_target(pick(&accts, &ok, &req(), "a", None));
+        let o = MoveOffer::from_target(pick(&accts, &ok, &req(), "a", None, true));
         assert_eq!(o.offered, "b");
         assert!(o.refusal.is_empty());
         let held = states(&[("a", 1, None), ("b", 1, Some("usage limit"))]);
-        let o = MoveOffer::from_target(pick(&accts, &held, &req(), "a", None));
+        let o = MoveOffer::from_target(pick(&accts, &held, &req(), "a", None, true));
         assert!(o.offered.is_empty());
         assert!(o.refusal.contains("no other account"), "{}", o.refusal);
         assert_eq!(MoveOffer::default().offered, "");
