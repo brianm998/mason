@@ -3323,6 +3323,37 @@ fn test_names_in(diff: &str) -> BTreeSet<String> {
     out
 }
 
+/// Does the freeze hold this waiting task? A base-red freeze holds only the tasks whose impact
+/// pick covers a suite with red tests at the tip (#3137); the others land with the known-red
+/// excuse. Any other freeze, a task with no known pick, or a red the baselines do not name holds
+/// every task.
+fn held_by_freeze(
+    d: &Daemon,
+    pid: ProjectId,
+    f: &mason_store::FreezeRow,
+    w: &Wait,
+) -> bool {
+    if f.source != "base-red" || w.footprint.suites.is_empty() {
+        return true;
+    }
+    let red_of = |s: &str| {
+        d.store
+            .latest_baseline(s)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, red)| !red.is_empty())
+    };
+    if w.footprint.suites.iter().any(|s| red_of(s)) {
+        return true;
+    }
+    // No suite names a red test at all: nothing says this task is clear of it.
+    !d.current_def(pid)
+        .testing
+        .suites
+        .iter()
+        .any(|s| red_of(&s.name))
+}
+
 /// The batches the project's queued tasks would form if nothing changed, in landing order, by
 /// the same rules [`form_and_start`] uses (`plan::form_batch` through `plan::plan_groups`).
 /// Tasks marked to land now start alone at once and tasks held by a freeze wait for it: neither
@@ -3508,7 +3539,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         if alone
             || freeze
                 .as_ref()
-                .is_some_and(|f| f.fix_task != Some(w.task.0))
+                .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
         {
             continue;
         }
@@ -3996,10 +4027,11 @@ fn form_and_start(
                     );
                     continue;
                 }
-                // Frozen: only the fix passes.
+                // Frozen: only the fix passes, and for a base-red freeze only the tasks whose
+                // impact pick reaches the red tests wait (#3137).
                 if freeze
                     .as_ref()
-                    .is_some_and(|f| f.fix_task != Some(w.task.0))
+                    .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
                 {
                     continue;
                 }
