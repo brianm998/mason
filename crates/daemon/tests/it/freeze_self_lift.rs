@@ -146,10 +146,9 @@ fn an_entry_whose_fix_landed_past_the_grace_stops_counting_and_a_failed_rerun_re
     let world = w.d.world().unwrap();
     let t = now();
     let count = |at: u64| {
-        mason_daemon::attention::known_red_counts(&w.d, &w.d.world().unwrap(), at)
+        mason_daemon::attention::known_red_tally(&w.d, &w.d.world().unwrap(), at)
             .get("scratch")
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |t| t.1)
     };
     let _ = world;
     // Inside the grace both count (the sweep may have lifted them already: then none do).

@@ -1442,21 +1442,24 @@ impl<'a> Ctx<'a> {
         }
         // Known-red debt: the count, and a banner when it is over the ceiling (#2387).
         let (known_red, known_red_max) = {
-            let counts = crate::attention::known_red_counts(self.d, self.w, now_ms());
+            let counts = crate::attention::known_red_tally(self.d, self.w, now_ms());
             let mut n = 0u32;
             let mut max = 0u32;
             for p in self.d.projects().values() {
                 if !(project.is_empty() || p.id == project) {
                     continue;
                 }
-                let c = counts.get(&p.id).copied().unwrap_or(0);
+                let (c, tests) = counts.get(&p.id).copied().unwrap_or((0, 0));
                 let m = crate::attention::known_red_max_of(&p.id);
                 n += c as u32;
                 max += m as u32;
                 if c > m {
                     banners.push(Banner {
                         kind: "known_red_ceiling".into(),
-                        text: format!("{} tests are known red in {} (ceiling {m})", c, p.id),
+                        text: format!(
+                            "{c} known-red causes ({tests} tests) in {} (ceiling {m})",
+                            p.id
+                        ),
                         detail: "Landing is frozen until the count is back at the ceiling: fix the tests, or quarantine them as the owner.".into(),
                         ..Default::default()
                     });
