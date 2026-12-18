@@ -82,6 +82,11 @@ pub fn lines(r: &Value) -> String {
                 }
             }
         }
+        for l in p["live"].as_array().into_iter().flatten() {
+            if let Some(t) = l.as_str() {
+                out.push(format!("    {t}"));
+            }
+        }
         for s in p["subs"].as_array().into_iter().flatten() {
             if let Some(j) = s["jobs"].as_object() {
                 let k = |n: &str| j.get(n).and_then(|v| v.as_u64()).unwrap_or(0);
@@ -147,6 +152,7 @@ pub fn record_of(c: &ProgressCell) -> Value {
         "total_low": c.total_low, "history_samples": c.history_samples,
         "stale_after_ms": c.stale_after_ms,
         "message": c.message,
+        "live": c.live,
         "output": {"lines": c.lines, "bytes": c.bytes, "last_output_ms": c.last_output_ms},
         "started_ms": c.started_ms, "updated_at_ms": c.updated_at_ms,
         "subs": c.subs.iter().map(|s| serde_json::json!({

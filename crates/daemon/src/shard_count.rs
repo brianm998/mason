@@ -31,6 +31,9 @@ pub struct Update {
     pub shards_total: u64,
     /// Tests passed in the finished shards whose logs were read; `None` while none was.
     pub tests: Option<u64>,
+    /// The step's live lines: one per job with its state, and what the test count is as of
+    /// (see [`live_lines`]).
+    pub live: Vec<String>,
     /// The total each run's sub-count had before it said shards, put back with the tests.
     saved: Arc<Mutex<HashMap<u64, Figure>>>,
 }
@@ -73,7 +76,18 @@ impl Tracker {
         &self,
         jobs: &[ActionJob],
         quota_ok: bool,
+        fetch: impl FnMut(u64) -> Option<String>,
+    ) -> Update {
+        self.poll_at(jobs, quota_ok, fetch, crate::daemon::now_ms())
+    }
+
+    /// [`Tracker::poll`] at a given time (ms since the epoch).
+    pub fn poll_at(
+        &self,
+        jobs: &[ActionJob],
+        quota_ok: bool,
         mut fetch: impl FnMut(u64) -> Option<String>,
+        now_ms: u64,
     ) -> Update {
         let run: Vec<&ActionJob> = jobs
             .iter()
@@ -106,9 +120,62 @@ impl Tracker {
             shards_done: done.len() as u64,
             shards_total: run.len() as u64,
             tests: (!st.read.is_empty()).then(|| st.read.values().sum()),
+            live: live_lines(&run, &st.read, now_ms),
             saved: self.saved.clone(),
         }
     }
+}
+
+/// "10:05 UTC" for a time in ms since the epoch.
+fn clock(ms: u64) -> String {
+    let m = ms / 60_000 % (24 * 60);
+    format!("{:02}:{:02} UTC", m / 60, m % 60)
+}
+
+/// What a step out on GitHub shows while its jobs run: for the test count, when it is as of and
+/// how many jobs it covers, then one line per job: "job 2/4 running 12 min on ubuntu-24.04",
+/// "job 3/4 queued", "job 1/4 done, 1,845 tests". `run` are the run jobs in order; `read` is
+/// the tests counted from each finished job's log. A job with no log read has no count.
+/// Display only.
+pub fn live_lines(run: &[&ActionJob], read: &HashMap<u64, u64>, now_ms: u64) -> Vec<String> {
+    if run.is_empty() {
+        return vec![];
+    }
+    let n = run.len();
+    let mut out = vec![];
+    if !read.is_empty() {
+        out.push(format!(
+            "tests as of {}, {} of {n} jobs reported",
+            clock(now_ms),
+            read.len()
+        ));
+    }
+    for (i, j) in run.iter().enumerate() {
+        let k = i + 1;
+        out.push(match j.status.as_str() {
+            "completed" => match read.get(&j.id) {
+                Some(t) => format!("job {k}/{n} done, {t} tests"),
+                None => format!("job {k}/{n} done"),
+            },
+            "in_progress" => {
+                let since = j
+                    .started_at
+                    .as_deref()
+                    .map(mason_adapters::github::iso_ms)
+                    .filter(|t| *t > 0);
+                let runner = j.labels.first().map_or("GitHub", String::as_str);
+                match since {
+                    Some(t) => format!(
+                        "job {k}/{n} running {} on {runner}",
+                        mason_core::progress_text::duration(now_ms.saturating_sub(t))
+                    ),
+                    None => format!("job {k}/{n} running on {runner}"),
+                }
+            }
+            _ => format!("job {k}/{n} queued"),
+        });
+    }
+    out
 }
 
 /// A run's jobs without any log: shards done of shards.
@@ -143,6 +210,7 @@ pub fn apply(d: &Daemon, run: StepRunId, name: &str, u: &Update) {
     if u.shards_total == 0 {
         return;
     }
+    d.progress_live(run, u.live.clone());
     d.progress_sub(run, name, None, |s| {
         if s.done.source == Source::Reported {
             return;

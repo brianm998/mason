@@ -250,6 +250,12 @@ pub struct Progress {
     /// The agent's latest tool-call summary and when it was made (0: none yet).
     pub tool: String,
     pub tool_ms: u64,
+    /// What a step out on GitHub shows while it has no output: one line per job (queued,
+    /// running with its time and runner, done with its count), after a line saying what the
+    /// test count is as of. Set by each poll; not stored.
+    pub live: Vec<String>,
+    /// While the failed tests are run again: `(how many, when it started in ms)`. Not stored.
+    pub rerun: Option<(u64, u64)>,
 }
 
 /// A line of terminal output without its control sequences: CSI (`ESC [ … final`),
@@ -303,6 +309,19 @@ pub enum Change {
 }
 
 impl Progress {
+    /// The live lines of a step out on GitHub: while the failed tests are rerun, one line
+    /// saying so with the elapsed time; else the per-job lines of the last poll.
+    pub fn live_lines(&self, now_ms: u64) -> Vec<String> {
+        match self.rerun {
+            Some((n, since)) => vec![format!(
+                "rerunning {n} failed {}, {}",
+                if n == 1 { "test" } else { "tests" },
+                crate::progress_text::duration(now_ms.saturating_sub(since))
+            )],
+            None => self.live.clone(),
+        }
+    }
+
     pub fn new(run: u64, step: &str, started_ms: u64) -> Progress {
         Progress {
             run,
