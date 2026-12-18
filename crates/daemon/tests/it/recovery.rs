@@ -403,6 +403,23 @@ fn a_new_emitter_in_a_fixture_copy_of_the_sources_is_counted() {
 
 // ---- a real masond: a job's panic ------------------------------------------------------------
 
+/// Where a panicking daemon's own log goes, so a wait that gives up can quote its tail.
+fn daemon_log(s: &Scratch) -> String {
+    format!("{}.log", s.data_dir.display())
+}
+
+fn log_tail(s: &Scratch) -> String {
+    let log = std::fs::read_to_string(daemon_log(s)).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+/// `mason <args>` that cannot block the test: a daemon that does not answer in 20 s is an error.
+fn look(s: &Scratch, args: &[&str]) -> Result<String, String> {
+    let o = s.mason_within(args, std::time::Duration::from_secs(20))?;
+    Ok(String::from_utf8_lossy(&o.stdout).to_string())
+}
+
 fn panicking_daemon(diagnose: Value) -> (Scratch, support::Masond) {
     let s = Scratch::new(
         "true",
@@ -411,7 +428,14 @@ fn panicking_daemon(diagnose: Value) -> (Scratch, support::Masond) {
     s.write_project("scratch", "true", "auto_retry = false");
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     sh(&s.repo, &["fetch", "-q", "origin"]);
-    let mut m = s.masond(&[], &[("MASON_PANIC_AT", "job")]);
+    let mut m = s.masond(
+        &[],
+        &[
+            ("MASON_PANIC_AT", "job"),
+            ("MASON_TEST_STDERR", &daemon_log(&s)),
+            ("RUST_LOG", "info"),
+        ],
+    );
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Panics", "--body", "Do it.", "--explored"]);
     (s, m)
@@ -457,9 +481,13 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
     let (s, _m) = panicking_daemon(json!([[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]));
     // One wait for the whole path, no 900 s floor: the panic, the failure and the three sessions
     // need seconds, so the ceiling is 240 s. It ends at the pause, or at once if recovery reaches
-    // a final state without it.
+    // a final state without it, or if the daemon stops answering (every look is bounded).
     let r = try_wait("the pause", 240, 50, || {
-        let t = s.task_json(0);
+        let shown = match look(&s, &["task", "show", "0", "--json"]) {
+            Ok(o) => o,
+            Err(e) => return Poll::Never(e),
+        };
+        let t: Value = serde_json::from_str(&shown).unwrap_or(Value::Null);
         if t["state"] != "failed" {
             return Poll::Pending;
         }
@@ -471,17 +499,22 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
     });
     assert!(
         r.is_ok(),
-        "{}\ntask: {:#}\nbrief: {}\ndiagnosis: {}\nalerts: {}",
+        "{}\ntask: {:?}\ndiagnosis: {:?}\nalerts: {:?}\ndaemon log tail:\n{}",
         r.unwrap_err(),
-        s.task_json(0),
-        s.mason_ok(&["task", "brief", "0"]),
-        s.mason_ok(&["task", "diagnosis", "0"]),
-        s.mason_ok(&["alerts"])
+        look(&s, &["task", "show", "0", "--json"]),
+        look(&s, &["task", "diagnosis", "0"]),
+        look(&s, &["alerts"]),
+        log_tail(&s)
     );
     assert_eq!(s.task_json(0)["recovery"]["state"], "waiting");
-    wait_for("the pause alert", 60, || {
-        s.mason_ok(&["alerts"]).contains("needs you")
+    let r = try_wait("the pause alert", 60, 50, || {
+        match look(&s, &["alerts"]) {
+            Ok(a) if a.contains("needs you") => Poll::Done,
+            Ok(_) => Poll::Pending,
+            Err(e) => Poll::Never(e),
+        }
     });
+    assert!(r.is_ok(), "{}\n{}", r.unwrap_err(), log_tail(&s));
 }
 
 #[test]
