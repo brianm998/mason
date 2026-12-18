@@ -25,59 +25,75 @@ fn a_batch_of_five_lands_three_defers_the_mate_conflict_and_parks_the_culprit() 
     let t3 = w.task("three", &[("shared.txt", "from three\n")]);
     let t4 = w.task("four", &[("shared.txt", "from four\n")]);
     let t5 = w.task("five", &[("red.integration", "boom")]);
-    wait_for("the other three to land", 90, || {
-        [t1, t2, t3].iter().all(|t| w.landed(*t))
-    });
-    wait_for("the culprit and the conflict to be sent back", 60, || {
-        w.sent_back(t4).is_some() && w.sent_back(t5).is_some()
-    });
+    // The conflicting pair never shares a batch: the second of them waits and forms its own. A
+    // batch that is searching for its red does not hold the lane (`plan::holding_lane`), so that
+    // one may land before the first batch has found its culprit, and which of the two lands first
+    // is then a race the test cannot call: exactly one lands, the other goes back for the conflict.
+    wait_for_reporting(
+        "the two independent tasks to land",
+        90,
+        || [t1, t2].iter().all(|t| w.landed(*t)),
+        || describe_batches(&w.d),
+    );
+    wait_for_reporting(
+        "the culprit and the conflict loser to be sent back",
+        90,
+        || {
+            w.sent_back(t5).is_some()
+                && (w.landed(t3) && w.sent_back(t4).is_some()
+                    || w.landed(t4) && w.sent_back(t3).is_some())
+        },
+        || describe_batches(&w.d),
+    );
     // Only the culprit is parked for the red; the conflict is its own reason.
     let r5 = w.sent_back(t5).unwrap();
     assert!(r5.contains("red") && r5.contains("integration"), "{r5}");
-    let r4 = w.sent_back(t4).unwrap();
+    let (winner, loser, text) = if w.landed(t3) {
+        (t3, t4, "from three")
+    } else {
+        (t4, t3, "from four")
+    };
+    let why = w.sent_back(loser).unwrap();
     assert!(
-        r4.contains("conflicts") && r4.contains("shared.txt"),
-        "{r4}"
+        why.contains("conflicts") && why.contains("shared.txt"),
+        "{why}"
     );
-    for t in [t1, t2, t3] {
+    for t in [t1, t2, winner] {
         assert!(w.sent_back(t).is_none(), "task {t} must not be parked");
     }
-    // The base has exactly the three, once each, and none of the others.
+    // The base has the landed ones, once each, and none of the others.
     assert!(w.on_main("x/one.txt") && w.on_main("x/two.txt"));
-    assert_eq!(sh(&w.s.origin, &["show", "main:shared.txt"]), "from three");
+    assert_eq!(sh(&w.s.origin, &["show", "main:shared.txt"]), text);
     assert!(!w.on_main("red.integration"));
-    // One batch, recorded with who landed and who was parked.
-    // Parked tasks go back at once, before the batch row is final: wait for the final row.
-    // The conflict with a batch-mate waited for the next batch (it is not in this row), where
-    // it conflicted with the base, now that its mate had landed, and was sent back then.
-    let want_parked = t5.0.to_string();
-    wait_for("the batch row to be final", 30, || {
+    // The batch that found the culprit is recorded with who landed in it and who was parked.
+    wait_for("the culprit's batch row to be final", 30, || {
         w.d.store
             .batches(Some("scratch"), 10)
             .unwrap()
             .iter()
-            .any(|b| b.phase == "landed" && b.parked == want_parked)
-    });
-    let want_second = t4.0.to_string();
-    wait_for("the next batch to send the conflict back", 60, || {
-        w.d.store
-            .batches(Some("scratch"), 10)
-            .unwrap()
-            .iter()
-            .any(|b| b.phase == "parked" && b.parked == want_second)
+            .any(|b| {
+                b.phase == "landed"
+                    && b.landed.split(',').any(|t| t == t1.0.to_string())
+                    && b.landed.split(',').any(|t| t == t2.0.to_string())
+                    && b.parked.split(',').any(|t| t == t5.0.to_string())
+            })
     });
     let rows = w.d.store.batches(Some("scratch"), 10).unwrap();
     let b = rows
         .iter()
-        .find(|b| b.phase == "landed")
-        .expect("a landed batch");
-    assert_eq!(b.landed, format!("{},{},{}", t1.0, t2.0, t3.0));
-    assert_eq!(b.parked, t5.0.to_string());
+        .find(|b| b.parked.split(',').any(|t| t == t5.0.to_string()))
+        .expect("the culprit's batch");
+    assert!(
+        b.landed.split(',').any(|t| t == t1.0.to_string())
+            && b.landed.split(',').any(|t| t == t2.0.to_string()),
+        "{b:?}"
+    );
     // The integration branch is gone; the owner's checkout was not touched.
-    assert!(!git::branch_exists(
-        &w.s.repo,
-        &format!("mason/int/scratch/b{}", b.id)
-    ));
+    // The batch row is final a moment before the integration branch is deleted: wait for that.
+    let int_branch = format!("mason/int/scratch/b{}", b.id);
+    wait_for("the integration branch to be deleted", 60, || {
+        !git::branch_exists(&w.s.repo, &int_branch)
+    });
     assert_eq!(
         sh(&w.s.repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
         "owner-work"
