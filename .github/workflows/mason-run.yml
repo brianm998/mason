@@ -127,9 +127,20 @@ jobs:
           command="$(jq -r '.shard_command // .command' .mason/run.json)"
           dir="$RUNNER_TEMP/mason-prebuilt"
           rm -rf "$dir"
-          # The same command the shards run: test-shard.py builds it, copies the executables and
-          # the helper binaries under $dir and writes manifest.json.
-          MASON_EMIT_MANIFEST="$dir" sh -c "$command"
+          mkdir -p "$dir"
+          case "$command" in
+          *test-shard.py*)
+            # The same command the shards run: test-shard.py builds it, copies the executables
+            # and the helper binaries under $dir and writes manifest.json.
+            MASON_EMIT_MANIFEST="$dir" sh -c "$command"
+            ;;
+          *)
+            # Only a test-shard.py split has tests to build once (decision 2923). Any other split
+            # suite (exit-scripts) runs its own command in each shard: running it here ran shard
+            # 1's whole share in the build job and then failed every shard for want of a manifest.
+            echo "not a test-shard.py split: nothing to build" | tee "$dir/not-built"
+            ;;
+          esac
           tar -cf "$RUNNER_TEMP/mason-prebuilt.tar" -C "$dir" .
           ls -l "$RUNNER_TEMP/mason-prebuilt.tar" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
       - name: upload the built tests
@@ -284,13 +295,17 @@ jobs:
             export MASON_SHARD="${{ matrix.shard }}"
             export MASON_SHARDS="$(jq -r '.shards' .mason/run.json)"
             command="$(jq -r '.shard_command // .command' .mason/run.json)"
-            # The build job built the tests: no build here, and test-shard.py runs the shipped
-            # executables (and fails, naming the file, when one is missing; it never rebuilds).
-            export MASON_PREBUILT="$RUNNER_TEMP/mason-prebuilt"
-            build=""
-            if [ ! -f "$MASON_PREBUILT/manifest.json" ]; then
-              command="echo 'the build job produced no prebuilt tests (it failed); see its log' >&2; exit 1"
-            fi
+            case "$command" in
+            *test-shard.py*)
+              # The build job built the tests: no build here, and test-shard.py runs the shipped
+              # executables (and fails, naming the file, when one is missing; it never rebuilds).
+              export MASON_PREBUILT="$RUNNER_TEMP/mason-prebuilt"
+              build=""
+              if [ ! -f "$MASON_PREBUILT/manifest.json" ]; then
+                command="echo 'the build job produced no prebuilt tests (it failed); see its log' >&2; exit 1"
+              fi
+              ;;
+            esac
           fi
           results="$(jq -r '.results_file // empty' .mason/run.json)"
           code=0; build_s=0; run_s=0; phase=run

@@ -45,7 +45,10 @@ verify   = "after"
 speculate = 2
 # At most this many unexpired known-red entries (tests red at the base, each with a fix task and a
 # 14-day expiry) before landing freezes and only fix tasks pass (#2387).
-known_red_max = 20
+# 2026-12-17 18:40, owner: raised from 20 to 45 while about 36 develop reds from the 12-17
+# hand-merges are fixed directly on develop (one cause counted once per test froze landing).
+# Set it back to 20 once that fix is on develop and the entries are lifted.
+known_red_max = 45
 
 # A conflict the known resolvers below leave goes to a short light-tier session (task 2099) before
 # the task is deferred or sent back to development; its result passes the marker check and the
