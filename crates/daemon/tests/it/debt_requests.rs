@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
-//! The owner's request to pay a debt (`POST /debts/{id}/run`, the monitor's `PayDebt`) queues it
-//! on the `debt-pay` thread and answers at once, so a payment that takes hours holds no worker of
-//! the request pool. Every wait here is bounded only so a regression cannot hang the suite; none
+//! The owner's request to pay a debt (`POST /debts/{id}/run`, the monitor's `PayDebt`) files a repay
+//! task and answers at once, so a payment that takes hours holds no worker of the request pool;
+//! debts a landing queued are still paid in order on the `debt-pay` thread. Every wait here is bounded only so a regression cannot hang the suite; none
 //! of them checks how long anything took.
 
 use crate::support;
@@ -109,15 +109,17 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
     wait_for("the first payment to start", 60, || {
         d.debt_pay_queue.is_current(ids[0])
     });
-    // One request over HTTP, one as the monitor sends it: both answer while it is held.
-    let a = http(&d, "POST", &format!("/debts/{}/run", ids[1]));
-    assert_eq!(a["queued"], json!(true), "{a}");
-    assert_eq!(a["ahead"], json!(1), "{a}");
-    let b = pay_cmd(&d, ids[2]);
-    assert_eq!(b["queued"], json!(true), "{b}");
-    assert_eq!(b["ahead"], json!(2), "{b}");
-    let c = pay_cmd(&d, ids[0]);
-    assert_eq!(c["running"], json!(true), "{c}");
+    // Two debts wait on the thread's queue, as a landing queues them.
+    assert!(d.debt_pay_queue.enqueue(ids[1]));
+    assert!(d.debt_pay_queue.enqueue(ids[2]));
+    // A request over HTTP files a repay task and answers while the first payment is held; so does
+    // the monitor's, and a second request names the task that is open (#3119).
+    let a = http(&d, "POST", &format!("/debts/{}/run", ids[3]));
+    let task = a["repay_task"].as_u64().expect("a repay task id");
+    assert_eq!(a["filed"], json!(true), "{a}");
+    let b = pay_cmd(&d, ids[3]);
+    assert_eq!(b["repay_task"], json!(task), "{b}");
+    assert_eq!(b["filed"], json!(false), "{b}");
     // The API still answers, and the list says where each debt waits.
     let st = http(&d, "GET", "/status");
     assert!(st.is_object(), "{st}");
@@ -132,6 +134,7 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
     };
     assert_eq!(state_of(ids[1]), Some(json!("queued to pay")), "{list}");
     assert_eq!(state_of(ids[0]), Some(json!("running")), "{list}");
+    assert_eq!(state_of(ids[3]).map(|v| v == json!("queued to pay")), Some(false), "{list}");
     // Let the payments go: every debt is paid.
     std::fs::write(&flag_file, "go").unwrap();
     wait_for("every debt to be paid", 120, || {

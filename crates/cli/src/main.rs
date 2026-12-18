@@ -7216,6 +7216,14 @@ fn agents_line(s: &Value) -> Option<String> {
 /// was queued or is paid, 1 when the request was refused.
 fn debt_run_report(id: u64, r: &Value) -> (String, i32) {
     let detail = r["detail"].as_str().unwrap_or("");
+    if let Some(t) = r["repay_task"].as_u64() {
+        let line = if r["filed"] == json!(true) {
+            format!("debt #{id}: filed repay task #{t}; it runs at the test step like any task (`mason task show {t}`)")
+        } else {
+            format!("debt #{id}: repay task #{t} is already open (`mason task show {t}`)")
+        };
+        return (line, 0);
+    }
     if r["queued"] == json!(true) {
         let line = if r["running"] == json!(true) {
             format!("debt #{id} is being paid now; `mason debt list` shows how it goes")
@@ -7509,6 +7517,15 @@ mod debt_run_report_tests {
             line,
             "debt #4 queued: 2 ahead of it; `mason debt list` shows how it goes"
         );
+    }
+
+    #[test]
+    fn a_repay_task_is_named_filed_or_open() {
+        let (line, code) = debt_run_report(4, &json!({"repay_task": 9, "filed": true}));
+        assert_eq!(code, 0);
+        assert!(line.contains("filed repay task #9"), "{line}");
+        let (line, _) = debt_run_report(4, &json!({"repay_task": 9, "filed": false}));
+        assert!(line.contains("repay task #9 is already open"), "{line}");
     }
 
     #[test]
