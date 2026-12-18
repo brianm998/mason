@@ -137,18 +137,23 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
             }
         }
         if (c.showExpress || c.showPause || model.placement(PlacementScope.Project(c.project)) != null) {
-            FlowRow(
+            Column(
                 Modifier.fillMaxWidth().background(theme.projectBand(c.tone)).padding(theme.spacing),
-                horizontalArrangement = Arrangement.spacedBy(theme.spacing),
                 verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             ) {
-                if (c.showExpress) {
-                    OutlinedButton(onClick = { if (model.landingCard(c.project)?.let { activeTestingPause(it) } != null) model.askResumeTesting(c.project) else model.askExpress(card) }, modifier = Modifier.testTag("express:${c.project}")) { Text(c.expressLabel) }
+                PlacementControl(model, PlacementScope.Project(c.project), stacked = true)
+                if (c.showExpress || c.showPause) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        if (c.showPause) {
+                            OutlinedButton(onClick = { pausing = true }, modifier = Modifier.testTag("project-card:pause:${c.project}")) { Text(c.pauseLabel) }
+                        } else {
+                            Spacer(Modifier)
+                        }
+                        if (c.showExpress) {
+                            OutlinedButton(onClick = { if (model.landingCard(c.project)?.let { activeTestingPause(it) } != null) model.askResumeTesting(c.project) else model.askExpress(card) }, modifier = Modifier.testTag("express:${c.project}")) { Text(c.expressLabel) }
+                        }
+                    }
                 }
-                if (c.showPause) {
-                    OutlinedButton(onClick = { pausing = true }, modifier = Modifier.testTag("project-card:pause:${c.project}")) { Text(c.pauseLabel) }
-                }
-                PlacementControl(model, PlacementScope.Project(c.project))
             }
         }
     }
