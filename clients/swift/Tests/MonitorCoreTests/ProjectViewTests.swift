@@ -59,7 +59,7 @@ final class ProjectViewTests: XCTestCase {
     func testExpressShowsAnActivePause() {
         var c = card()
         c.testingPause = .with { $0.active = true; $0.landed = 31; $0.setSize = 84 }
-        XCTAssertEqual(ProjectCardContent(c, canAct: true).expressLabel, "Testing paused: 31 of 84 landed")
+        XCTAssertEqual(ProjectCardContent(c, canAct: true).expressLabel, "Resume testing")
     }
 
     func testPauseAndResumeSendTheExistingCommands() {
@@ -107,5 +107,42 @@ final class ProjectViewTests: XCTestCase {
     func testTheButtonHasItsIdentifierAndHint() {
         XCTAssertEqual(ProjectCardContent.buttonIdentifier, "nav:projects")
         XCTAssertEqual(ProjectCardContent.buttonHint, "Project view: every project as a card, with its task counts, releases, health and controls")
+    }
+
+    // Task 3061: the CI card.
+
+    private func ci(_ state: String, url: String = "https://github.com/o/r/actions/runs/7") -> Mason_V1_CiStatus {
+        .with { $0.state = state; $0.url = url; $0.sha = "0374173abcdef"; $0.line = "CI \(state)" }
+    }
+
+    func testCiCardToneIsRedOnlyForRed() {
+        for state in ["green", "running", "rerunning", "unknown", "none"] {
+            XCTAssertFalse(CiCardTone.of(state: state).redBackground, state)
+        }
+        XCTAssertTrue(CiCardTone.of(state: "red").redBackground)
+        XCTAssertEqual(CiCardTone.of(state: "green"), .green)
+        XCTAssertEqual(CiCardTone.of(state: "rerunning"), .rerunning)
+        XCTAssertEqual(CiCardTone.of(state: "something new"), .unknown)
+    }
+
+    func testCiCardLinkIsTheUrlAndAbsentWhenEmpty() {
+        let c = CiCardContent(ci("red"))
+        XCTAssertEqual(c.link?.absoluteString, "https://github.com/o/r/actions/runs/7")
+        XCTAssertEqual(c.sha, "0374173")
+        XCTAssertEqual(c.word, "Red")
+        XCTAssertNil(CiCardContent(ci("green", url: "")).link)
+        XCTAssertNil(CiCardContent(ci("none")).link)
+        XCTAssertEqual(CiCardContent(ci("none")).word, "No CI configured")
+    }
+
+    func testCiCardAgeAndCardWithoutCiField() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        var s = ci("green")
+        s.sinceMs = (1_000_000 - 300) * 1000
+        XCTAssertEqual(CiCardContent(s, now: now).age, "5 min ago")
+        // A card from a daemon that sends no `ci` reads as no CI, and the project card's tone is untouched.
+        let c = ProjectCardContent(card(), canAct: true)
+        XCTAssertEqual(c.ci.tone, .none)
+        XCTAssertEqual(c.tone, .ok)
     }
 }

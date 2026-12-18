@@ -1467,12 +1467,14 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
+    // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
+    // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
+    // because the cargo suite ran beside them: those passes are not the test step's.
     if suite.name == "exit-scripts"
-        && (env
-            .iter()
-            .any(|(k, _)| k == "MASON_EXIT_CACHE" || k == "MASON_TASK_CACHE")
-            || suite.command.contains("MASON_EXIT_CACHE=")
-            || suite.command.contains("MASON_TASK_CACHE="))
+        && (env.iter().any(|(k, _)| {
+            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
+        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
+            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
     {
         return None;
     }
@@ -2943,14 +2945,16 @@ mod credit_tests {
     }
 
     #[test]
-    fn an_exit_scripts_run_that_read_a_cache_writes_nothing() {
+    fn an_exit_scripts_run_that_read_a_cache_leaves_evidence_unless_its_cargo_parts_were_left_out() {
         let s = suite("exit-scripts");
         let j = judged(vec![Case::pass("s1")], "");
         let r = ran("github", true);
         let cache = vec![("MASON_EXIT_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_some());
         let task = vec![("MASON_TASK_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_some());
+        let left_out = vec![("MASON_TESTS_ALREADY_RAN".to_string(), "1".to_string())];
+        assert!(evidence_of(&s, &left_out, &r, &j, &[], true).is_none());
         assert!(evidence_of(&s, &[], &r, &j, &[], true).is_some());
         // Cargo suites do not read the caches: the same env does not stop them.
         let cargo = suite("cargo-workspace");

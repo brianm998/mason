@@ -1015,6 +1015,12 @@ pub(super) fn narrow_packages_for_step(
         &all,
         crate::daemon::now_ms(),
     );
+    // Overloaded: direct tests only, the rest owed (#3139).
+    let (eff, overloaded) = crate::impact_brake::under_load(
+        eff,
+        &c.d.cfg.flow,
+        &crate::impact_brake::load_of(&c.d),
+    );
     let budget = eff.limit.map(|d| crate::affected::Budget {
         limit_ms: d.as_millis() as u64,
         times: c
@@ -1101,12 +1107,13 @@ pub(super) fn narrow_packages_for_step(
     if let Some(b) = eff.limit.filter(|_| !deferred.is_empty()) {
         let file = c.task_dir().join(crate::impact_brake::NAMES_FILE);
         let line = if eff.owed {
-            let debt = crate::impact_brake::owe_deferred(
+            let debt = crate::impact_brake::owe_deferred_why(
                 &c.d,
                 &c.project.id,
                 c.task.0,
                 &deferred,
                 eff.tier,
+                overloaded.as_deref(),
                 crate::daemon::now_ms(),
             );
             crate::impact_brake::deferred_note(deferred.len(), debt, eff.tier)

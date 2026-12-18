@@ -280,9 +280,11 @@ async fn report(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .max(1);
     let project = q.get("project").cloned();
     let key = format!("report:{days}:{}", project.as_deref().unwrap_or(""));
-    let v = crate::report::cached(&d, key, move |d| {
+    let mut v = crate::report::cached(&d, key, move |d| {
         crate::report::report(d, project.as_deref(), days)
     });
+    // Where each step's checks ran and why its home host moved (#3155); live, so not cached.
+    v["host_switches"] = crate::step_home::report(&d.cfg.data_dir.to_string_lossy());
     Ok(Json(v))
 }
 
