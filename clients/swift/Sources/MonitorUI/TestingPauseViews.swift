@@ -3,6 +3,9 @@
 import MasonProtocol
 import MonitorCore
 import SwiftUI
+#if canImport(AppKit)
+import AppKit
+#endif
 
 /// The Testing pause button of a project (#2815): owner devices only, and where the daemon offers
 /// it (`offer_testing_pause`) or, with `always`, whenever no pause is on. It opens the dialog.
@@ -98,7 +101,27 @@ struct TestingPauseDialogView: View {
             Text(dialog.cost).font(theme.body()).foregroundStyle(theme.attention)
                 .fixedSize(horizontal: false, vertical: true)
             if let e = dialog.estimate { Text(e).font(theme.small()).foregroundStyle(theme.muted) }
+            ScrollView {
+                scrollBody.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: 160, idealHeight: 360, maxHeight: .infinity)
+            .accessibilityIdentifier("testing-pause:scroll")
 
+            if let why = dialog.blocker { Text(why).font(theme.small()).foregroundStyle(theme.muted) }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel).accessibilityIdentifier("testing-pause:cancel")
+                Button("Testing pause", action: confirm)
+                    .disabled(dialog.blocker != nil)
+                    .accessibilityIdentifier("testing-pause:confirm")
+            }
+        }
+        .padding(theme.spacingLarge)
+        .frame(minWidth: 420, maxHeight: dialogMaxHeight)
+    }
+
+    private var scrollBody: some View {
+        VStack(alignment: .leading, spacing: theme.spacing) {
             Text("Scope").font(theme.body(.semibold))
             Picker("Scope", selection: $dialog.scope) {
                 ForEach(TestingPauseDialog.scopes, id: \.key) { Text($0.label).tag($0.key) }
@@ -142,17 +165,15 @@ struct TestingPauseDialogView: View {
             }
             .font(theme.body())
             .accessibilityIdentifier("testing-pause:full-test")
-
-            if let why = dialog.blocker { Text(why).font(theme.small()).foregroundStyle(theme.muted) }
-            HStack {
-                Spacer()
-                Button("Cancel", role: .cancel, action: cancel).accessibilityIdentifier("testing-pause:cancel")
-                Button("Testing pause", action: confirm)
-                    .disabled(dialog.blocker != nil)
-                    .accessibilityIdentifier("testing-pause:confirm")
-            }
         }
-        .padding(theme.spacingLarge)
-        .frame(minWidth: 420)
     }
+}
+
+/// The tallest a dialog sheet may be: at most 80% of the screen's height, never below a usable minimum.
+var dialogMaxHeight: CGFloat {
+    #if canImport(AppKit)
+    return max(420, (NSScreen.main?.visibleFrame.height ?? 800) * 0.8)
+    #else
+    return 800
+    #endif
 }
