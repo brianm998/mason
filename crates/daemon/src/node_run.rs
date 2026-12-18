@@ -757,7 +757,8 @@ impl Jobs {
         let slot_key = req
             .env
             .iter()
-            .find(|(k, _)| k == "MASON_TASK_CACHE")
+            .find(|(k, _)| k == "MASON_SLOT_KEY")
+            .or_else(|| req.env.iter().find(|(k, _)| k == "MASON_TASK_CACHE"))
             .map(|(_, v)| v.clone())
             .or_else(|| kind_key(&req.id));
         let (slot, slot_hit) = self

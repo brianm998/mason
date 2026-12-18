@@ -135,6 +135,17 @@ pub fn executor_global(d: &Daemon, project: &str) -> Executor {
     Executor::of_place(crate::place::global_place(d, project))
 }
 
+/// Where a landing check of batch `batch` goes: its home node first (#3169), else as
+/// [`executor_global`].
+pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
+    if forced_for_tests() {
+        if let Some(r) = remote_cfg(d, project) {
+            return Executor::GitHub { runs_on: r.runs_on };
+        }
+    }
+    Executor::of_place(crate::place::batch_place(d, project, batch))
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {
@@ -6981,8 +6992,6 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
     }
     reconcile_out_runs(d);
     reap_stale_holds(d);
-    // Debt runs give way to waiting work (see `debtyield`).
-    crate::debtyield::yield_debts(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
     // whose record and hold are both gone is forgotten.
     let holds_now = holds_dir(&d.cfg.hosts_dir());
@@ -9374,7 +9383,7 @@ mod tests {
                 &spec("x6"),
                 logs.path(),
                 &|| (clk.now_ms() - start >= skip_after_s * 1000).then_some(StopWhy::Skipped),
-                &Grant::test(),
+                &Grant::borrowed(None, units_for("ubuntu-latest", 1)),
             )
             .unwrap();
             assert!(matches!(out, Outcome::Stopped(StopWhy::Skipped)));
@@ -11132,7 +11141,7 @@ mod tests {
             let clk = clock();
             let s = site(&r, gh, clk.clone(), false);
             let logs = tempfile::tempdir().unwrap();
-            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::test())
+            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::borrowed(None, units_for("ubuntu-latest", 1)))
                 .err()
                 .unwrap();
             assert!(matches!(e, Fail::Environmental(_)), "{code}: {e:?}");

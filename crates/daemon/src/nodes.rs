@@ -1952,13 +1952,14 @@ fn rooms_inner(
                     .unwrap_or_default(),
                 d.broker.oldest_gha_wait_ms(now_ms()),
             );
-            let (kept, said) = crate::placetimes::without_slow_waiting(
+            let (kept, said) = crate::placetimes::without_later_finish(
                 rooms,
                 k,
                 gh,
                 &|nid| crate::placetimes::samples(d, project, k, nid),
-                cfg.slower_max_pct,
+                &|r| u64::from(r.free == 0),
                 pool_wait,
+                cfg.slower_max_pct > 0,
             );
             notes.extend(said);
             kept

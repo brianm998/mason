@@ -13,10 +13,12 @@
 #  5. The digest shows exploring skips by route and forced landings with their reasons.
 #  6. Base health files only failures that the baseline did not list.
 #  7. A schedule runs by itself and does not pile up tasks.
-set -euo pipefail
+set -Eeuo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s22.XXXXXX); daemon=""
 cleanup() {
+  rc=$?  # a silent exit says where it came from, and the daemon's log is shown with it
+  if [ "$rc" -ne 0 ]; then echo "s22: exiting $rc (last command: ${BASH_COMMAND:-?})" >&2; tail -n 20 "$root/masond.log" >&2 2>/dev/null || true; fi
   [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true
   for f in "$root"/d/h/*/host.kv; do
     [ -e "$f" ] || continue
@@ -174,7 +176,7 @@ start_daemon() {
   "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 \
     --introspect-ms 1500 --schedule-ms 300 --owner "$owner" --port 0 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { echo "s22: masond exited before it answered" >&2; cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 }
 start_daemon
 db="$root/d/store.db"
