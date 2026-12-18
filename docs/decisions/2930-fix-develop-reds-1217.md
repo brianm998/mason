@@ -146,3 +146,20 @@ back, no second attempt. The test is renamed to say so
 (`a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_without_a_second_attempt`),
 which replaces `a_second_different_lint_red_gets_its_own_fix_attempt`; the old test's two final
 assertions (both tasks landed, two attempts) could never hold with the code that shipped with it.
+
+## 2026-12-18 part A
+
+`git_spawn::only_git_rs_spawns_git_directly` was red because 8ebc77fc9c added `tests_gone` to
+`crates/daemon/src/suites/debts.rs` with a direct `Command::new("git")`. The rule (only the git
+module spawns git) exists so every call gets the same environment and the local-config check; the
+call is the code's mistake, not the test's. Fixed in code: the call goes through
+`git::command_in`, with the same arguments and the same exit-code test. The test is unchanged.
+
+`land_now_one_member::land_now_batch_still_skips_the_suites_for_every_member` (added by 3e37cdf5e8,
+#3028) failed with `every member owes the stopped suites: [] / []` in some runs and passed in
+others, with no merge changing the behaviour it checks. A suite is owed after Land now only when the
+stop caught it running (`SuiteRun::Skipped`, then `note_stopped`); the test wrote the `go` file right
+after pressing, so a run whose stop poll came second finished green and stopped nothing. The test,
+not the code, was racing: the fixture script now traps TERM and writes `stopped`, and the test waits
+for that file before it writes `go`. No assertion is loosened or removed; the wait is a condition,
+not a duration.
