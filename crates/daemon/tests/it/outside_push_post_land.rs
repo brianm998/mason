@@ -57,10 +57,6 @@ fn world() -> W {
     world_built_tweaked(TOML, "", &[("many.sh", MANY)], false, &tweak)
 }
 
-fn pid(w: &W) -> ProjectId {
-    w.d.project_id_by_name("scratch").unwrap()
-}
-
 fn fix_titles(w: &W) -> Vec<String> {
     w.d.store
         .read_since(0, 100_000)
