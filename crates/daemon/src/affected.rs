@@ -150,6 +150,10 @@ pub(crate) fn ignorable(path: &str) -> bool {
     path.starts_with("docs/")
         || path.ends_with(".md")
         || path.starts_with("scripts/exit/")
+        // The client sources are built by the swift and compose suites; no cargo test reads
+        // them (`tokens.toml`, `mascot.toml` and `features.toml` sit directly in `clients/`).
+        || path.starts_with("clients/swift/")
+        || path.starts_with("clients/compose/")
         || path == crate::scope::SMOKE_FILE
         || path == crate::scope::REGRESSION_FILE
 }

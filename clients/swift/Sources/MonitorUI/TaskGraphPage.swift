@@ -186,13 +186,13 @@ struct TaskGraphBandCells: View {
         let g = geometry
         ZStack(alignment: .topLeading) {
             ForEach(Array(graph.bands.enumerated()), id: \.offset) { _, b in
-                let r = g.bandLabelRect(firstLane: Int(b.firstLane))
+                let r = g.bandLabelRect(firstLane: Int(b.firstLane), lastLane: graph.groups.isEmpty ? nil : Int(b.lastLane))
                 Text(bandTitle(b.priority)).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
                     .frame(width: r.width, height: r.height, alignment: .leading)
                     .offset(x: r.minX, y: r.minY)
                     .accessibilityIdentifier("graph:band:\(b.priority)")
             }
-            // The board layout's group labels share the band labels' edge (it has no bands).
+            // The board layout's group labels sit after the band labels' column.
             ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
                 let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
                 Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
@@ -324,16 +324,20 @@ struct TaskGraphCanvas: View {
                 separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: g.slotCount), width: size.width - m, height: 1)
                                    : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
             }
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
-                if i > 0 {
-                    separator(vertical ? CGRect(x: g.bandSeparatorX(firstLane: Int(b.firstLane)), y: m, width: 1, height: size.height - 2 * m)
-                                       : CGRect(x: m, y: g.bandSeparatorY(firstLane: Int(b.firstLane)), width: size.width - 2 * m, height: 1))
+            // A group rule at a band's first lane is left to the band's own, darker rule.
+            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+                if i > 0 && !graph.bands.contains(where: { $0.firstLane == grp.firstLane }) {
+                    separator(g.groupRuleRect(firstLane: Int(grp.firstLane)))
                 }
             }
-            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
                 if i > 0 {
-                    separator(vertical ? CGRect(x: g.groupSeparatorX(firstLane: Int(grp.firstLane)), y: m, width: 1, height: size.height - 2 * m)
-                                       : CGRect(x: m, y: g.groupSeparatorY(firstLane: Int(grp.firstLane)), width: size.width - 2 * m, height: 1))
+                    if graph.groups.isEmpty {
+                        separator(vertical ? CGRect(x: g.bandSeparatorX(firstLane: Int(b.firstLane)), y: m, width: 1, height: size.height - 2 * m)
+                                           : CGRect(x: m, y: g.bandSeparatorY(firstLane: Int(b.firstLane)), width: size.width - 2 * m, height: 1))
+                    } else {
+                        strongSeparator(g.bandRuleRect(firstLane: Int(b.firstLane)))
+                    }
                 }
             }
             TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
@@ -346,6 +350,11 @@ struct TaskGraphCanvas: View {
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+    }
+
+    /// A band rule: longer and darker than a group rule.
+    private func strongSeparator(_ r: CGRect) -> some View {
+        Rectangle().fill(theme.text.opacity(0.7)).frame(width: r.width, height: r.height).offset(x: r.minX, y: r.minY)
     }
 
     private func separator(_ r: CGRect) -> some View {

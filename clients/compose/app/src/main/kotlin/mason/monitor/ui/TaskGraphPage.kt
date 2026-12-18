@@ -255,7 +255,7 @@ internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, back
                 modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).let { if (background) it.background(theme.background) else it }
                     .testTag("graph:band:${b.priority}"))
         }
-        // The board layout has no bands: its group labels share their edge.
+        // The board layout's group labels follow the band labels' column.
         graph.groups.forEachIndexed { i, grp ->
             val r = g.groupLabelRect(grp)
             Text(groupTitle(grp), style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = if (g.vertical) 3 else 6, overflow = TextOverflow.Ellipsis,
@@ -330,7 +330,8 @@ internal fun TaskGraphCanvas(
             }
         }
         graph.groups.forEachIndexed { i, grp ->
-            if (i > 0) {
+            // A group rule at a band's first lane is left to the band's own, darker rule.
+            if (i > 0 && graph.bands.none { it.first_lane == grp.first_lane }) {
                 val rule = g.groupRule(grp)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:group-rule:$i"))
             }
@@ -338,7 +339,8 @@ internal fun TaskGraphCanvas(
         graph.bands.forEachIndexed { i, b ->
             if (i > 0) {
                 val rule = g.bandRule(b)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:band-rule:${b.priority}"))
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp)
+                    .background(if (g.bandGutter > 0) theme.text.copy(alpha = 0.7f) else theme.border).testTag("graph:band-rule:${b.priority}"))
             }
         }
         TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))

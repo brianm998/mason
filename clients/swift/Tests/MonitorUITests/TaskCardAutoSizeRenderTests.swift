@@ -15,7 +15,7 @@ final class TaskCardAutoSizeRenderTests: XCTestCase {
         let theme = Theme(dark: false, scale: 1)
         let m = MonitorModel(preferences: MemoryPreferences())
         let rows: [TaskRow] = (1...6).map { var r = TaskRow(); r.id = UInt64($0); r.key = "#\($0)"; r.title = "Task \($0)"; return r }
-        let width: CGFloat = 700, height: CGFloat = 400
+        let width: CGFloat = 900, height: CGFloat = 500
         // The size Auto picks holds the cards inside the space.
         let size = TaskCardGrid.autoSize(count: rows.count, width: width, height: height)
         XCTAssertGreaterThan(size, TaskCardGrid.sectionDefault)

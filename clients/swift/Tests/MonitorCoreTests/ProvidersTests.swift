@@ -81,6 +81,20 @@ final class ProvidersTests: XCTestCase {
         XCTAssertTrue(ProviderCards.anyAccepting(more, except: "claude"))
     }
 
+    func testMoveButtonFollowsTheRowsOffer() {
+        var r = Mason_V1_TaskRow()
+        r.id = 7; r.title = "Fix"; r.whyWaiting = "waiting for codex limit, time unknown"
+        r.moveOffered = "claude"
+        var w = ProviderCards.waits([r])
+        XCTAssertTrue(w[0].canMove)
+        XCTAssertEqual(w[0].moveLabel, "Move to claude")
+        r.moveOffered = ""; r.moveRefusal = "no other account is accepting a session now (claude: the project is pinned to codex)"
+        w = ProviderCards.waits([r])
+        XCTAssertFalse(w[0].canMove)
+        XCTAssertEqual(w[0].moveLabel, "Move to another provider")
+        XCTAssertEqual(w[0].refusal, r.moveRefusal)
+    }
+
     func testAddFormBodyAndChoices() throws {
         let json = #"{"adapters":[{"name":"claude","install":"npm i","login":"claude login","login_note":"n","billing":["subscription","api"],"env_file":""}]}"#
         var f = AddProviderForm()

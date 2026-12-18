@@ -760,6 +760,16 @@ pub fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
     }
 }
 
+/// The names of the suites a debt of `scope` owes, from the definition in force now (empty for a
+/// scope that runs no suite, such as `ci:`).
+pub fn debt_suite_names(d: &Daemon, pid: ProjectId, scope: &str) -> Vec<String> {
+    let def = d.current_def(pid);
+    debt_suites(&def, &landing_tier(d, pid), scope)
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
 /// A debt's suites run as at most `debt_units` shards; the shard lists are made from `shards`.
 pub(super) fn cap_debt_shards(suites: &mut [Suite], debt_units: u32) {
     for s in suites.iter_mut() {
@@ -798,6 +808,7 @@ pub(super) fn hold_for_debt(
     what: &str,
     frozen: bool,
     goes_on: &dyn Fn() -> bool,
+    as_task: Option<mason_scheduler::Rank>,
 ) -> Result<Option<crate::sched::Lease>, String> {
     let Some(step) = def
         .steps
@@ -852,8 +863,12 @@ pub(super) fn hold_for_debt(
         }
     }
     // The debts band: behind all task work, the landing band and every step, oldest first.
-    let rank = debt_rank(frozen, at, debt);
-    let place = if frozen {
+    // A repay task's payment is task work: it takes the rank of the task's test step.
+    let task_work = as_task.is_some();
+    let rank = as_task.unwrap_or_else(|| debt_rank(frozen, at, debt));
+    let place = if task_work {
+        "as task work"
+    } else if frozen {
         "ahead of task work: its project is frozen"
     } else {
         "behind task work"
@@ -1322,6 +1337,30 @@ pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
 /// idle pass does, so a suite runs once however many debts need it. A green is recorded for the
 /// base and closes the debts it covers through [`settle_debts`]; a red is recorded in `suite_red`.
 pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result<String, String> {
+    pay_inner(d, debt, only, None)
+}
+
+/// A repay task's payment of its debt (`crate::repay`): the debt's suites run as task work, at the
+/// rank of the task's test step, never stopped for waiting work and not behind other payments.
+pub struct RepayRun {
+    pub task: TaskId,
+    pub rank: mason_scheduler::Rank,
+    /// The commit to run on: the task's branch once an agent fixed something; the base tip when
+    /// `None`.
+    pub rev: Option<String>,
+}
+
+/// Pay `debt` for the repay task of `run`. A red run is an `Err` that names the failing tests.
+pub fn pay_repay(d: &Arc<Daemon>, debt: u64, run: &RepayRun) -> Result<String, String> {
+    pay_inner(d, debt, None, Some(run))
+}
+
+fn pay_inner(
+    d: &Arc<Daemon>,
+    debt: u64,
+    only: Option<&str>,
+    repay: Option<&RepayRun>,
+) -> Result<String, String> {
     let row = d
         .store
         .debt(debt)
@@ -1356,7 +1395,10 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
     cap_debt_shards(&mut suites, debt_units);
     // One payment at a time in this daemon. The wait ends when the daemon shuts down or the
     // debt is closed meanwhile; there is no fixed timeout.
-    let _one = loop {
+    let _one = if repay.is_some() {
+        None
+    } else {
+        Some(loop {
         match d.paying.try_lock() {
             Ok(g) => break g,
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
@@ -1375,6 +1417,7 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    })
     };
     // Another payment may have settled this one while it waited.
     if d.store
@@ -1388,7 +1431,7 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         d,
         &def,
         &row.project,
-        TaskId(row.task),
+        repay.map_or(TaskId(row.task), |r| r.task),
         debt,
         row.at,
         suites.first(),
@@ -1396,13 +1439,21 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         &format!("debt #{debt}"),
         false,
         &|| debt_wait_goes_on(d, debt),
+        repay.map(|r| r.rank),
     )?;
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
     let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
     let tip = tip.trim().to_string();
-    let dir = d.cfg.task_dir(row.task).join(format!("debt-{debt}"));
+    // What the run checks out: the base's tip, or a repay task's fixed branch.
+    let run_rev = repay
+        .and_then(|r| r.rev.clone())
+        .unwrap_or_else(|| tip.clone());
+    let dir = match repay {
+        Some(r) => d.cfg.task_dir(r.task.0).join(format!("repay-{debt}")),
+        None => d.cfg.task_dir(row.task).join(format!("debt-{debt}")),
+    };
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
     {
@@ -1410,7 +1461,7 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         git::remove_worktree(&p.path, &wt);
         git::run(
             &p.path,
-            &["worktree", "add", "--detach", &wt.to_string_lossy(), &tip],
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), &run_rev],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1419,14 +1470,24 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         git::remove_worktree(&p.path, &wt);
         return Err(e);
     }
-    let (_yieldable, yield_flag) = Yieldable::new(&format!("debt{debt}"), debt);
+    // A repay task is task work: nothing registers it to be stopped for waiting work.
+    let (_yieldable, yield_flag) = if repay.is_some() {
+        (None, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    } else {
+        let (y, f) = Yieldable::new(&format!("debt{debt}"), debt);
+        (Some(y), f)
+    };
     let who = Who {
         d: d.clone(),
         task: None,
         step: String::new(),
         project: p.id.clone(),
         log_dir: dir.clone(),
-        id_prefix: format!("debt{debt}"),
+        id_prefix: if repay.is_some() {
+            format!("repay{debt}")
+        } else {
+            format!("debt{debt}")
+        },
         sink: None,
         env: vec![],
         trust_base: true,
@@ -1541,11 +1602,25 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         return Ok(format!("suite green at {}", &tip[..tip.len().min(10)]));
     }
     if all_green {
-        let mut how = format!(
-            "green when run on {} at {}",
-            p.base_ref(),
-            &tip[..tip.len().min(10)]
-        );
+        let mut how = match repay {
+            Some(r) if r.rev.is_some() => format!(
+                "green when run by repay task #{} on its fixed branch at {} (base {})",
+                r.task.0,
+                &run_rev[..run_rev.len().min(10)],
+                &tip[..tip.len().min(10)]
+            ),
+            Some(r) => format!(
+                "green when run by repay task #{} on {} at {}",
+                r.task.0,
+                p.base_ref(),
+                &tip[..tip.len().min(10)]
+            ),
+            None => format!(
+                "green when run on {} at {}",
+                p.base_ref(),
+                &tip[..tip.len().min(10)]
+            ),
+        };
         if !skipped_at_tip.is_empty() {
             skipped_at_tip.sort();
             skipped_at_tip.dedup();
@@ -1560,7 +1635,13 @@ pub(super) fn pay_with(d: &Arc<Daemon>, debt: u64, only: Option<&str>) -> Result
         Ok(format!("paid: {}", verdicts.join("; ")))
     } else {
         let _ = d.store.debt_tried(debt, now_ms());
-        Err(format!("still owed: {}", verdicts.join("; ")))
+        let mut text = format!("still owed: {}", verdicts.join("; "));
+        if repay.is_some() && !red_tests.is_empty() {
+            red_tests.sort();
+            red_tests.dedup();
+            text.push_str(&format!("\nfailing tests: {}", red_tests.join(", ")));
+        }
+        Err(text)
     }
 }
 

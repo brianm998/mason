@@ -1589,15 +1589,9 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
             self.d,
             self.now,
             full,
-            vec![
-                self.d.cfg.landing_dir(),
-                self.d.cfg.data_dir.join("checks"),
-            ],
+            standing_record_roots(&self.d.cfg.landing_dir(), &self.d.cfg.data_dir),
         );
-        run_records(&roots)
-            .iter()
-            .filter_map(|r| State::load(r).and_then(|s| s.run_id))
-            .collect()
+        named_run_ids(&roots)
     }
 
     fn cancel(&self, repo: &str, run: u64) -> Option<String> {
@@ -2540,7 +2534,7 @@ fn sweep_stale_refs_now(d: &Daemon, now: u64) {
         d,
         now,
         full,
-        vec![d.cfg.landing_dir(), d.cfg.data_dir.join("checks")],
+        standing_record_roots(&d.cfg.landing_dir(), &d.cfg.data_dir),
     );
     let mut records = run_ref_records(&roots);
     {
@@ -6377,6 +6371,32 @@ fn refused_cancel() -> std::sync::MutexGuard<'static, std::collections::BTreeSet
     SET.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where the two coverage maps keep their GitHub run records: the plain map's and the
+/// exit-script map's. Their runs outlive a daemon stop, so the reconcile, the sweeps and the
+/// backstop must name them (#3114).
+pub fn map_record_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    vec![
+        data_dir.join("covmap").join("remote"),
+        data_dir.join("exitcov").join("remote"),
+    ]
+}
+
+/// The record roots every periodic pass walks whatever the task directories say: the landing
+/// batches', the checks' and the coverage maps'.
+pub fn standing_record_roots(landing: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![landing.to_path_buf(), data_dir.join("checks")];
+    roots.extend(map_record_dirs(data_dir));
+    roots
+}
+
+/// The GitHub run ids the records under `roots` name.
+pub fn named_run_ids(roots: &[PathBuf]) -> std::collections::BTreeSet<u64> {
+    run_records(roots)
+        .iter()
+        .filter_map(|r| State::load(r).and_then(|s| s.run_id))
+        .collect()
+}
+
 /// The run records under `roots` (a run's `.remote` file), as [`live_run_refs`] finds them.
 fn run_records(roots: &[PathBuf]) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -6594,7 +6614,7 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
         let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
         // The coverage map's runs outlive a daemon stop: their records are recorded runs too.
         let mut extra = vec![d.cfg.landing_dir()];
-        extra.extend(crate::covmap::remote_dir());
+        extra.extend(map_record_dirs(&d.cfg.data_dir));
         let roots = record_roots(&d, now, full, extra);
         let mut records = load_records(&roots);
         for (rec, st) in records.iter_mut() {
@@ -6933,7 +6953,7 @@ fn reconcile_out_runs(d: &Arc<Daemon>) {
     // are walked, and every task once an hour (and at start).
     static WALK: Mutex<Backstop<()>> = Mutex::new(Backstop::new(()));
     let full = WALK.lock().unwrap_or_else(|e| e.into_inner()).full_due(now);
-    let roots = record_roots(d, now, full, vec![]);
+    let roots = record_roots(d, now, full, map_record_dirs(&d.cfg.data_dir));
     if full {
         WALK.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -8999,6 +9019,7 @@ mod tests {
             logs.path(),
             Duration::from_secs(600),
             &|| None,
+            &crate::covmap::map_grant(1),
         )
         .unwrap()
         .expect("a map was due");
@@ -9038,6 +9059,7 @@ mod tests {
             logs.path(),
             Duration::from_secs(600),
             &|| None,
+            &crate::covmap::map_grant(1),
         )
         .unwrap();
         assert!(none.is_none());
@@ -9075,6 +9097,7 @@ mod tests {
             logs.path(),
             Duration::from_secs(600),
             &|| None,
+            &crate::covmap::map_grant(1),
         )
         .unwrap_err();
         assert!(e.contains("not of"), "{e}");
@@ -12556,6 +12579,35 @@ mod tests {
         assert_eq!(jobs_of(Some(&s), "narrowed"), 4);
         // One still holding a placeholder was not filled in, and runs on one runner.
         s.dev_shard_command = Some("test-shard.py -- cargo test {tests_for_change}".into());
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 1);
+    }
+
+    #[test]
+    fn a_narrowed_run_of_several_groups_in_one_call_of_the_script_gets_the_suites_shards() {
+        let mut s = mason_testing::Suite::new("w", "narrowed", mason_testing::ParserKind::Tap);
+        s.shards = 8;
+        s.narrowed = true;
+        s.command = "narrowed".into();
+        // Seventeen groups, some filtered, as one call: no `{...}` is left in it.
+        let groups: Vec<String> = (0..17)
+            .map(|i| {
+                if i == 3 {
+                    "cargo test -p mason-daemon".to_string()
+                } else {
+                    format!("cargo test -p c{i} --lib -- m{i}::")
+                }
+            })
+            .collect();
+        let sc = format!(
+            "python3 -I \"${{MASON_GATES:-.}}/scripts/test-shard.py\" -- {}",
+            groups.join(" +++ ")
+        );
+        s.dev_shard_command = Some(sc.clone());
+        assert_eq!(shard_command(&s, "narrowed"), Some(sc.as_str()));
+        assert_eq!(jobs_of(Some(&s), "narrowed"), 8);
+        // Not for another command, nor for an unsharded suite.
+        assert_eq!(shard_command(&s, "other"), None);
+        s.shards = 1;
         assert_eq!(jobs_of(Some(&s), "narrowed"), 1);
     }
 

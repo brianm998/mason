@@ -114,7 +114,7 @@ internal fun PairDialog(model: MonitorModel, startsAsViewer: Boolean = false, on
                 val o = model.pairOffer
                 if (o != null) {
                     QrImage(o.url, Modifier.size(240.dp).testTag("devices:qr"))
-                    Text(o.grouped, style = theme.title().copy(fontSize = 40.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace), modifier = Modifier.testTag("devices:code"))
+                    Text(o.grouped, style = theme.display(), modifier = Modifier.testTag("devices:code"))
                     TextButton(onClick = { clipboard.setText(AnnotatedString(o.code)) }, modifier = Modifier.testTag("devices:copy")) { Text("Copy code") }
                     Text(o.hosts.joinToString(", "), style = theme.small(color = theme.muted))
                     when (val s = o.state(now)) {
