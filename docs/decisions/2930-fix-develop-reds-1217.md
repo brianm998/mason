@@ -85,3 +85,15 @@ run one by one.
   class and early-landing changes of 12-16/17. The test now reports the batch rows and splits when
   its wait ends (no assertion changed).
 
+## 2026-12-18: red 1 of three
+
+`nodes::a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits` failed on a
+Mac (marmot) and passed on GitHub's Linux runner. Cause: the rule of decision 2632 ("a Windows or
+Linux suite never runs on this Mac", `decide_here_or_off`, merge 3adc67b1cd of 2026-12-15) read
+the project's default runner (`ubuntu-latest`) as the suite's own OS, and ran before the stay
+rules, so a `remote = false` suite was placed on GitHub (`want_of` gave `PoolOrNode`, not
+`Slots`). On a Linux host the rule says nothing, which is why the test was green there. Code
+regression, not an outdated test: `remote = false` keeps a suite on this machine. Fix: when the
+suite must stay (`shared_stay`), only a runner the suite names itself (`suite_runs_on`) counts for
+the OS rule. New unit test `a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner`
+(host OS given as a fact, so it holds on any machine). No assertion changed.
