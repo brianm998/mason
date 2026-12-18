@@ -56,9 +56,15 @@ fn land_now_on_one_member_lands_it_alone_and_the_others_keep_verifying() {
     let (w, a, b, id) = two_members();
     mark(&w, a);
     let m = members(a, b);
-    // The batch does not stop its suites: the other member keeps verifying, no debt is owed.
+    // The batch does not stop its suites for everyone: no debt is owed. It yields at the next
+    // boundary (`Members::forced`) and says the marked one lands alone while the others are
+    // verified again as a smaller batch (merge of #3030 with #2742's yield).
     assert!(m.land_now(&w.d).is_none());
-    assert!(m.stop_running(&w.d, "integration").is_none());
+    let why = m.stop_running(&w.d, "integration").expect("the batch yields");
+    assert!(
+        why.contains("lands alone") && why.contains("verified again in a smaller batch"),
+        "{why}"
+    );
     assert_eq!(m.land_now_split(&w.d), vec![a]);
     assert!(w.d.store.debts(Some(b.0), true).unwrap().is_empty());
     // The batch's row is still the one the other member verifies in.
