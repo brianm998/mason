@@ -144,10 +144,13 @@ fn run(point: &str, mode: &str) -> Result<(), String> {
         if v["state"].as_str() == Some("landed") {
             return Err("the culprit landed".into());
         }
-        // The command line shows the batches: the clean task landed, the culprit was parked.
+        // The command line shows the batches: the clean task landed, the culprit was parked. A
+        // clean task a crash left on the base before its batch could record it is marked landed
+        // from the queue with no batch (#3176), and the line says so instead of `landed [0]`.
         let shown = s.mason_ok(&["landing"]);
-        if shown.contains("batch #") && shown.contains("landed [0]") && shown.contains("parked [1]")
-        {
+        let clean_landed = shown.contains("landed [0]")
+            || shown.contains("1 marked landed: already on the base");
+        if shown.contains("batch #") && clean_landed && shown.contains("parked [1]") {
             break;
         }
         if Instant::now() > end {
