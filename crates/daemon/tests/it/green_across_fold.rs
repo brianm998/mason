@@ -72,8 +72,10 @@ fn record(st: &Store, def: &Definition, tree: &str, names: &[&str]) {
 }
 
 fn world() -> (tempfile::TempDir, Store, Definition, String) {
+    // The store lives outside the repository, so its files are in no tree.
+    let db = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+    let st = Store::open(db.path().join("mason.db")).unwrap();
     let d = tempfile::tempdir().unwrap();
-    let st = Store::open(d.path().join("mason.db")).unwrap();
     git(d.path(), &["init", "-q"]);
     let t0 = commit(d.path(), "crates/a/lib.rs");
     let def = def();
