@@ -262,8 +262,8 @@ pub struct LandingConfig {
     /// twice there and green on its parent, is reverted on the base instead of filing "Fix or
     /// revert". Off unless set.
     pub post_land_revert: bool,
-    /// `known_red_max` (#2387): the most unexpired known-red entries (tests red at the base) the
-    /// project may carry. Over it landing freezes, and only fix tasks pass, until the count
+    /// `known_red_max` (#2387): the most distinct known-red causes (tests red at the base, counted by
+    /// fix task or error signature, #3171) the project may carry. Over it landing freezes, and only fix tasks pass, until the count
     /// drops to it or below.
     pub known_red_max: usize,
     /// `ledger_rerun_grace` (#2978): how long after a known-red entry's fix landed its re-run may
