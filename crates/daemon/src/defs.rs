@@ -22,6 +22,9 @@ pub enum Origin {
     Project {
         commit: String,
     },
+    /// The base branch's file was refused (or not read yet) at startup: the last good project
+    /// definition the store pinned, which is not the built-in one.
+    LastGood { hash: String },
 }
 
 impl Origin {
@@ -30,6 +33,9 @@ impl Origin {
             Origin::Builtin => "built-in".into(),
             Origin::Project { commit } => {
                 format!("base branch at {}", &commit[..commit.len().min(10)])
+            }
+            Origin::LastGood { hash } => {
+                format!("last good project definition {}", &hash[..hash.len().min(12)])
             }
         }
     }
@@ -91,11 +97,51 @@ fn builtin() -> Arc<Definition> {
         .clone()
 }
 
+/// What a project runs on until its base branch's definition is read: the last good one the
+/// store pinned, labelled as such, or the built-in one when there is none (or the pinned one is
+/// the built-in text itself).
+fn startup_fallback(stored: Option<Arc<Definition>>) -> (Arc<Definition>, Origin) {
+    match stored {
+        Some(def) if def.hash != builtin().hash => {
+            let hash = def.hash.clone();
+            (def, Origin::LastGood { hash })
+        }
+        _ => (builtin(), Origin::Builtin),
+    }
+}
+
 fn describe(what: &str, problems: &[mason_definition::Problem]) -> Vec<String> {
     problems.iter().map(|p| format!("{what}: {p}")).collect()
 }
 
+/// Parse and validate the text of a definition: the step `read_definition` runs on what it read,
+/// with no git and no daemon state. The errors name `what` and carry the parser's line.
+pub(crate) fn check_text(
+    text: &str,
+    caps: &mason_definition::Capabilities,
+    what: &str,
+) -> Result<Definition, Vec<String>> {
+    let def = parse_with(text, Plugins::Named(&caps.plugin_names()))
+        .map_err(|e| describe(what, &e))?;
+    let problems = validate(&def, caps);
+    if !problems.is_empty() {
+        return Err(describe(what, &problems));
+    }
+    Ok(def)
+}
+
 impl Daemon {
+    /// Validate `.mason/mason.toml` text read from somewhere other than the base branch (a
+    /// task's branch, an assembled batch tree) the way a reload of the base would.
+    pub(crate) fn check_definition_text(
+        &self,
+        p: &ProjectCfg,
+        text: &str,
+        what: &str,
+    ) -> Result<(), Vec<String>> {
+        check_text(text, &self.caps_for(p), what).map(|_| ())
+    }
+
     /// Read the definition from the project's base branch: `.mason/mason.toml`
     /// there, or the built-in one if the project has none. Errors say what is wrong.
     fn read_definition(&self, p: &ProjectCfg) -> Result<(Current, Option<String>), Vec<String>> {
@@ -139,12 +185,7 @@ impl Daemon {
         };
         let what = format!(".mason/mason.toml on {base_ref}");
         let caps = self.caps_for(p);
-        let def = parse_with(&text, Plugins::Named(&caps.plugin_names()))
-            .map_err(|e| describe(&what, &e))?;
-        let problems = validate(&def, &caps);
-        if !problems.is_empty() {
-            return Err(describe(&what, &problems));
-        }
+        let def = check_text(&text, &caps, &what)?;
         for w in mason_definition::validate::warnings(&def, &caps) {
             tracing::warn!(project = %p.id, "{what}: {w}");
         }
@@ -226,8 +267,8 @@ impl Daemon {
                     )
                 })
                 .ok()
-                .and_then(|h| self.pinned_def(&h))
-                .unwrap_or_else(builtin);
+                .and_then(|h| self.pinned_def(&h));
+            let (fallback, origin) = startup_fallback(fallback);
             self.defs
                 .by_project
                 .lock()
@@ -237,7 +278,7 @@ impl Daemon {
                     ProjectDefs {
                         current: Current {
                             def: fallback,
-                            origin: Origin::Builtin,
+                            origin,
                         },
                         overlay: Overlay::default(),
                         watched: (None, String::new()),
@@ -582,4 +623,38 @@ pub(crate) fn def_changes(old: &Definition, new: &Definition) -> String {
 /// Did suite `name` change between two definitions (added and removed count)?
 pub(crate) fn suite_changed(old: &Definition, new: &Definition, name: &str) -> bool {
     old.testing.suite(name) != new.testing.suite(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_definition_at_startup_keeps_the_last_good_one_and_says_so() {
+        // A project definition the store pinned earlier: the built-in text with one more suite.
+        let text = format!(
+            "{BUILTIN}\n[suite.extra]\ncommand = \"true\"\nparser = \"tap\"\nmin_tests = 1\nlevel = \"unit\"\n"
+        );
+        let good = Arc::new(parse_with(&text, Plugins::Any).expect("the pinned text parses"));
+        assert_ne!(good.hash, builtin().hash);
+
+        // Refused at startup: the last good one stays in force and the label says what it is.
+        let (def, origin) = startup_fallback(Some(good.clone()));
+        assert_eq!(def.hash, good.hash);
+        assert_eq!(
+            origin,
+            Origin::LastGood {
+                hash: good.hash.clone()
+            }
+        );
+        let label = origin.label();
+        assert!(label.contains("last good"), "{label}");
+        assert!(!label.contains("built-in"), "{label}");
+
+        // Nothing pinned, or the built-in itself pinned: the built-in, labelled as such.
+        let (def, origin) = startup_fallback(None);
+        assert_eq!((def.hash.clone(), origin.label()), (builtin().hash.clone(), "built-in".into()));
+        let (_, origin) = startup_fallback(Some(builtin()));
+        assert_eq!(origin, Origin::Builtin);
+    }
 }
