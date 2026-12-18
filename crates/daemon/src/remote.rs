@@ -1562,7 +1562,7 @@ impl Reconciler {
         }
         let unowned_live: u32 = plan.unowned.iter().map(|u| u.queued + u.running).sum();
         let held_only = plan.held.saturating_sub(unowned_live);
-        let broker_own = b.used(GHA).saturating_sub(self.last_other_running);
+        let broker_own = b.used(mason_scheduler::GHA).saturating_sub(self.last_other_running);
         // A cancel is made only after a full walk of the records still names nothing.
         if !plan.cancel.is_empty() {
             let fresh = env.records(true);
@@ -1630,7 +1630,7 @@ impl Reconciler {
                     format!(
                         "{} ({} units, run {})",
                         h.label,
-                        h.units.get(GHA).copied().unwrap_or(0),
+                        h.units.get(mason_scheduler::GHA).copied().unwrap_or(0),
                         h.run_id.map_or("none".to_string(), |r| r.to_string())
                     )
                 })
