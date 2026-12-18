@@ -854,6 +854,12 @@ pub(super) fn off_machine_until_placed(
             return Err(rm::env_err(&why));
         }
         let coordinator = crate::place::coordinator_only(d);
+        // The step is waiting, and the restart guard must see it (#3189): a wait keyed by the
+        // task, held for as long as this round lasts.
+        let _given_back = (coordinator
+            .then(|| place.and_then(|(t, _)| t))
+            .flatten())
+        .map(|t| give_back_wait(d, t.0, suite.or(watch).map_or("", |s| s.name.as_str())));
         if coordinator {
             // Nothing here is run on this Mac: it waits for a node or GitHub, and says so.
             if let Some(r) = run {
@@ -900,6 +906,12 @@ pub(super) fn off_machine_until_placed(
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
     }
+}
+
+/// The wait a suite given back on a coordinator-only daemon records for its task, so the restart
+/// guard counts the step as waiting "for a place: node or GitHub for <suite>" (#3189).
+pub(crate) fn give_back_wait(d: &Daemon, task: u64, suite: &str) -> crate::remote_runs::WaitGuard {
+    crate::remote_runs::waiting(d, task, "test_step", &format!("place:{suite}"))
 }
 
 /// What the definition's test step `uses`: the slots a run that falls back to this machine takes.
