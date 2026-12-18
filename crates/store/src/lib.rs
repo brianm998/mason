@@ -5255,6 +5255,17 @@ impl Store {
         })
     }
 
+    /// Take the red mark back: the red was the base's own, not the batch's (#3134).
+    pub fn clear_batch_went_red(&self, id: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batches SET went_red=0 WHERE id=?1",
+                params![id as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// The outcomes of the project's newest `limit` batches that went red or landed, oldest
     /// first: `true` went red (#3021).
     pub fn recent_batch_outcomes(
