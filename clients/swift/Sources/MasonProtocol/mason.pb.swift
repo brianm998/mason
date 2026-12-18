@@ -2086,6 +2086,14 @@ public nonisolated struct Mason_V1_ProgressCell: @unchecked Sendable {
     set {_uniqueStorage()._doing = newValue}
   }
 
+  /// A step out on GitHub: one line per job (queued, running M min on a runner, done with its
+  /// count) after a line saying what the test count is as of; while failed tests are rerun, the
+  /// one line saying so with its elapsed time. Empty otherwise.
+  public var live: [String] {
+    get {_storage._live}
+    set {_uniqueStorage()._live = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -12077,7 +12085,7 @@ nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProgressCell"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}step\0\u{1}state\0\u{1}label\0\u{1}done\0\u{1}total\0\u{1}unit\0\u{3}done_source\0\u{3}total_source\0\u{1}message\0\u{1}lines\0\u{1}bytes\0\u{3}last_output_ms\0\u{3}started_ms\0\u{3}updated_at_ms\0\u{1}run\0\u{1}subs\0\u{1}todo\0\u{3}total_low\0\u{3}history_samples\0\u{3}stale_after_ms\0\u{1}tokens\0\u{1}checks\0\u{1}tool\0\u{3}tool_ms\0\u{1}doing\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}step\0\u{1}state\0\u{1}label\0\u{1}done\0\u{1}total\0\u{1}unit\0\u{3}done_source\0\u{3}total_source\0\u{1}message\0\u{1}lines\0\u{1}bytes\0\u{3}last_output_ms\0\u{3}started_ms\0\u{3}updated_at_ms\0\u{1}run\0\u{1}subs\0\u{1}todo\0\u{3}total_low\0\u{3}history_samples\0\u{3}stale_after_ms\0\u{1}tokens\0\u{1}checks\0\u{1}tool\0\u{3}tool_ms\0\u{1}doing\0\u{1}live\0")
 
   fileprivate class _StorageClass {
     var _step: String = String()
@@ -12105,6 +12113,7 @@ nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobu
     var _tool: String = String()
     var _toolMs: UInt64 = 0
     var _doing: String = String()
+    var _live: [String] = []
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -12140,6 +12149,7 @@ nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobu
       _tool = source._tool
       _toolMs = source._toolMs
       _doing = source._doing
+      _live = source._live
     }
   }
 
@@ -12183,6 +12193,7 @@ nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobu
         case 23: try { try decoder.decodeSingularStringField(value: &_storage._tool) }()
         case 24: try { try decoder.decodeSingularUInt64Field(value: &_storage._toolMs) }()
         case 25: try { try decoder.decodeSingularStringField(value: &_storage._doing) }()
+        case 26: try { try decoder.decodeRepeatedStringField(value: &_storage._live) }()
         default: break
         }
       }
@@ -12270,6 +12281,9 @@ nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobu
       if !_storage._doing.isEmpty {
         try visitor.visitSingularStringField(value: _storage._doing, fieldNumber: 25)
       }
+      if !_storage._live.isEmpty {
+        try visitor.visitRepeatedStringField(value: _storage._live, fieldNumber: 26)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -12304,6 +12318,7 @@ nonisolated extension Mason_V1_ProgressCell: SwiftProtobuf.Message, SwiftProtobu
         if _storage._tool != rhs_storage._tool {return false}
         if _storage._toolMs != rhs_storage._toolMs {return false}
         if _storage._doing != rhs_storage._doing {return false}
+        if _storage._live != rhs_storage._live {return false}
         return true
       }
       if !storagesAreEqual {return false}
