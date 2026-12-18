@@ -1470,7 +1470,42 @@ func landNowBatches(_ batches: [Mason_V1_BatchLine]) -> [Mason_V1_BatchLine] {
 struct PlacementControl: View {
     let model: MonitorModel
     let scope: PlacementScope
+    /// The Projects card's layout: "Runs on" and the text wrap, Change sits under "Runs on".
+    var stacked = false
     @Environment(\.theme) private var theme
+
+    private var runsOn: some View {
+        Text("Runs on").font(theme.body(.semibold)).reportFrame("runs-on")
+    }
+
+    private func placementText(_ p: Mason_V1_Placement) -> some View {
+        Text(MonitorModel.placementText(p)).font(theme.body()).foregroundStyle(theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .reportFrame("placement-text")
+            .accessibilityIdentifier("placement:\(id):text")
+    }
+
+    @ViewBuilder private func change(_ pending: String?) -> some View {
+        if model.canSetPlacement(scope) {
+            if let pending {
+                Text(pending).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("placement:\(id):pending")
+            } else {
+                Menu("Change") {
+                    ForEach(placementModes, id: \.self) { m in
+                        Button(m) { model.askPlacement(scope, mode: m) }
+                    }
+                    if let follow = scope.followLabel, model.canFollow(scope) {
+                        Divider()
+                        Button(follow) { model.askPlacement(scope, mode: "default") }
+                    }
+                }
+                .fixedSize()
+                .reportFrame("change")
+                .accessibilityIdentifier("placement:\(id)")
+            }
+        }
+    }
 
     private var id: String {
         switch scope {
@@ -1486,25 +1521,21 @@ struct PlacementControl: View {
             let asking = Binding(
                 get: { model.placementAsk?.scope == scope },
                 set: { if !$0 { model.cancelPlacement() } })
-            HStack(spacing: theme.spacing) {
-                Text("Runs on").font(theme.body(.semibold))
-                Text(MonitorModel.placementText(p)).font(theme.body()).foregroundStyle(theme.muted)
-                    .accessibilityIdentifier("placement:\(id):text")
-                if model.canSetPlacement(scope) {
-                    if let pending {
-                        Text(pending).font(theme.small()).foregroundStyle(theme.muted)
-                            .accessibilityIdentifier("placement:\(id):pending")
-                    } else {
-                        Menu("Change") {
-                            ForEach(placementModes, id: \.self) { m in
-                                Button(m) { model.askPlacement(scope, mode: m) }
-                            }
-                            if let follow = scope.followLabel, model.canFollow(scope) {
-                                Divider()
-                                Button(follow) { model.askPlacement(scope, mode: "default") }
-                            }
+            Group {
+                if stacked {
+                    VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                        WrapLayout(spacing: theme.spacing) {
+                            runsOn
+                            placementText(p)
                         }
-                        .accessibilityIdentifier("placement:\(id)")
+                        change(pending)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: theme.spacing) {
+                        runsOn
+                        placementText(p)
+                        change(pending)
                     }
                 }
             }

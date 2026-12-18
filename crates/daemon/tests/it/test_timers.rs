@@ -147,6 +147,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_red_leaves_line.rs", BATCHING),
     ("landing_red_tests.rs", BATCHING),
     ("landing_risk_classes.rs", BATCHING),
+    ("landing_size_rate.rs", NOT_LANDING),
     ("landing_skip.rs", BATCHING),
     ("landing_solo_batch.rs", BATCHING),
     ("landing_split.rs", BATCHING),
@@ -155,6 +156,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_untested_alone.rs", BATCHING),
     ("landing_untested_batch.rs", BATCHING),
     ("lint_blame_by_cause.rs", BATCHING),
+    ("project_ci_card.rs", NOT_LANDING),
     ("projects_view.rs", LAND_NOW),
     ("queued_in_base.rs", LAND_NOW),
     ("regression_set.rs", BATCHING),
@@ -182,6 +184,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("testing_pause_suggest.rs", LAND_NOW),
     ("testing_pause_view.rs", LAND_NOW),
     ("trust_review_paths.rs", BATCHING),
+    ("untested_hotspot_batch.rs", BATCHING),
     ("update_finished_build.rs", NOT_LANDING),
     ("whole_once_per_split.rs", BATCHING),
 ];
