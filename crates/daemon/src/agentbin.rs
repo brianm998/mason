@@ -407,10 +407,17 @@ impl Holds {
         file: &Path,
     ) -> Vec<(String, String, String)> {
         let adapters = p.agent().adapters();
-        let ok = self.startable(pid, adapters.clone());
+        let ok: Vec<Provider> = {
+            let held = self.lock();
+            adapters
+                .iter()
+                .copied()
+                .filter(|a| !held.contains_key(&(pid, a.name())))
+                .collect()
+        };
         let mut out = vec![];
         for a in &adapters {
-            if ok.contains(a) {
+            if !ok.is_empty() && !ok.contains(a) {
                 if let Some(why) = self.adapter_why(pid, *a) {
                     let w = wanted_for(p, *a);
                     out.push((
