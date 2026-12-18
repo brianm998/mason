@@ -809,6 +809,16 @@ impl Daemon {
             .copied()
     }
 
+    /// The registered projects as plain configurations, for the agent binary lookup.
+    pub(crate) fn registered(&self) -> Vec<&'static ProjectCfg> {
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// Every configured project as of now (a snapshot: a reload may replace entries after).
     pub fn projects(&self) -> BTreeMap<ProjectId, &ProjectCfg> {
         self.registry
@@ -854,7 +864,8 @@ impl Daemon {
         // A reload is a new look at the agent binary, whether the file changed or not, and
         // forgets what an earlier launch said. Looked at before the registration is current,
         // so nothing is claimed in between.
-        self.agent_holds.look(pid, &new, true);
+        let peers = self.registered();
+        self.agent_holds.look(pid, &new, true, &peers);
         if !changed.is_empty() {
             if let Some(t) = &new.services.tracker {
                 self.tracker.set_interval(pid, t.interval_s);
@@ -927,7 +938,8 @@ impl Daemon {
             }
         };
         let leaked: &'static ProjectCfg = Box::leak(Box::new(cfg));
-        self.agent_holds.look(pid, leaked, true);
+        let peers = self.registered();
+        self.agent_holds.look(pid, leaked, true, &peers);
         self.registry
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1687,6 +1699,16 @@ impl Daemon {
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Agent);
         let name = step.map_or_else(String::new, |s| s.name.clone());
+        let resume_on = self
+            .chosen_account(t.id)
+            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
+        // Only the adapters whose CLI can be started; a task that already has an account keeps
+        // its provider.
+        let adapters = if resume_on.is_some() {
+            agent.adapters()
+        } else {
+            crate::agentbin::startable(self, t.project, agent.adapters())
+        };
         crate::proxy::Request {
             min_tier: agent
                 .min_tier
@@ -1695,10 +1717,8 @@ impl Daemon {
             step: name,
             read_only: false,
             // A task that already has an account keeps it: provider sessions do not move.
-            resume_on: self
-                .chosen_account(t.id)
-                .filter(|a| self.accounts.iter().any(|x| &x.name == a)),
-            adapters: agent.adapters(),
+            resume_on,
+            adapters,
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),
