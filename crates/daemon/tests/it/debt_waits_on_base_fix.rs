@@ -72,7 +72,9 @@ fn checks(started: &std::path::Path, hold: &std::path::Path, nameless: bool) -> 
 struct World {
     s: Scratch,
     d: Arc<Daemon>,
+    #[allow(dead_code)]
     started: PathBuf,
+    #[allow(dead_code)]
     hold: PathBuf,
     _dir: tempfile::TempDir,
 }
