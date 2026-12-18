@@ -53,6 +53,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             seen: Some(latest),
             restart: true,
             message: Some(REASON.into()),
+            auto: true,
             ..Default::default()
         };
         match crate::http::retry_task_at(d, t.id.0, ask, now) {
@@ -124,6 +125,7 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             seen: Some(crate::http::latest_run(w, TaskId(t.id.0))),
             restart: true,
             message: Some(SILENT_REASON.into()),
+            auto: true,
             ..Default::default()
         };
         match crate::http::retry_task_at(d, t.id.0, ask, now) {
