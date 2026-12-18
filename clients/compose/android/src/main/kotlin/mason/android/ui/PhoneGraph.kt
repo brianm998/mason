@@ -181,7 +181,7 @@ internal fun phoneGroupTitle(g: mason.v1.GraphGroup): String =
 /** The group labels a view draws (board layout only). */
 internal fun phoneGroupLabels(g: TaskGraphView): List<String> = g.groups.map(::phoneGroupTitle)
 
-/** The priority band labels a view draws (timeline layout only; the board has none). */
+/** The priority band labels a view draws (the board's band labels sit outside its group labels). */
 internal fun phoneBandLabels(g: TaskGraphView): List<String> =
     g.bands.map { "${it.priority.replaceFirstChar { c -> c.uppercase() }} ${it.count}" }
 
@@ -253,7 +253,8 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (i > 0) {
                 val rule = geo.bandRule(b)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
+                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp)
+                    .background(if (geo.bandGutter > 0) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f) else sep))
             }
         }
         g.groups.forEachIndexed { i, grp ->
@@ -261,7 +262,7 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
             Text(phoneGroupTitle(grp), Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).testTag("graph:group:$i"),
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = if (geo.vertical) 3 else 6,
                 overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (i > 0) {
+            if (i > 0 && g.bands.none { it.first_lane == grp.first_lane }) {
                 val rule = geo.groupRule(grp)
                 Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep).testTag("graph:group-rule:$i"))
             }

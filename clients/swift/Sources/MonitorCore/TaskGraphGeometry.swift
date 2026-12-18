@@ -173,6 +173,9 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// Room for band labels: at the left when horizontal, above the columns when vertical
     /// (0 when the view has no bands).
     public let gutter: CGFloat
+    /// The inner part of `gutter` that holds the board's group labels, after the band labels' own
+    /// column (0: the gutter is one kind of label's, whole).
+    public let groupGutter: CGFloat
     /// Whether a trailing "Landed N >" heading cell follows the last slot.
     public let landedCell: Bool
     /// Card size is multiplied by this; text sizes, gaps, arc rise and arrowheads are not.
@@ -184,12 +187,13 @@ public struct TaskGraphGeometry: Equatable, Sendable {
     /// The text zoom (the theme's scale): the heading icon, its text and its column grow with it.
     public let textZoom: CGFloat
 
-    public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, landedCell: Bool = false,
+    public init(slotCount: Int, laneCount: Int, gutter: CGFloat = 0, groupGutter: CGFloat = 0, landedCell: Bool = false,
                 scale: Double = 1, vertical: Bool = false, textZoom: Double = 1, size: TaskCardSize? = nil) {
         self.textZoom = CGFloat(max(textZoom, 0.5))
         self.slotCount = max(slotCount, 0)
         self.laneCount = max(laneCount, 0)
         self.gutter = max(gutter, 0)
+        self.groupGutter = min(max(groupGutter, 0), max(gutter, 0))
         self.landedCell = landedCell
         let sc = CGFloat(Self.nearestScale(scale))
         self.scale = sc
@@ -203,10 +207,11 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         for z in view.zones { slots = max(slots, Int(z.lastSlot) + 1) }
         for b in view.bands { lanes = max(lanes, Int(b.lastLane) + 1) }
         for g in view.groups { lanes = max(lanes, Int(g.lastLane) + 1) }
-        let board = !view.groups.isEmpty && view.bands.isEmpty
+        let board = !view.groups.isEmpty
+        let bandPart = view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth)
+        let groupPart = board ? (vertical ? Self.groupHeaderHeight : Self.groupGutterWidth) : 0
         self.init(slotCount: slots, laneCount: lanes,
-                  gutter: board ? (vertical ? Self.groupHeaderHeight : Self.groupGutterWidth)
-                                : view.bands.isEmpty ? 0 : (vertical ? Self.bandHeaderHeight : Self.bandGutterWidth),
+                  gutter: bandPart + groupPart, groupGutter: groupPart,
                   landedCell: view.landedCount > 0, scale: scale, vertical: vertical, textZoom: textZoom, size: size)
     }
 
@@ -301,23 +306,56 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         return CGRect(x: a.minX, y: Self.margin, width: cardW, height: headingBlockHeight)
     }
 
-    /// The label cell of a band: the gutter at the left of its first lane, or the row above its column.
-    public func bandLabelRect(firstLane: Int) -> CGRect {
-        let r = cardRect(slot: 0, lane: firstLane)
-        if vertical {
-            return CGRect(x: r.minX, y: Self.margin, width: cardW, height: gutter)
-        }
-        return CGRect(x: Self.margin, y: r.minY, width: gutter - Self.slotGap / 2, height: cardH)
-    }
+    /// The thickness of the band label column (horizontal) or row (vertical): the whole gutter, less
+    /// the group labels' share on a board.
+    public var bandLabelExtent: CGFloat { groupGutter > 0 ? gutter - groupGutter : gutter }
 
-    /// The label cell of a board group: like a band's, but as wide as the group gutter.
-    public func groupLabelRect(firstLane: Int, lastLane: Int? = nil) -> CGRect {
+    /// The thickness of the group label column or row, and where it starts inside the gutter.
+    public var groupLabelExtent: CGFloat { groupGutter > 0 ? groupGutter : gutter }
+
+    /// The label cell of a band: the gutter at the left of its first lane, or the row above its column.
+    /// A board band spans up to `lastLane` (the timeline's covers its first lane only).
+    public func bandLabelRect(firstLane: Int, lastLane: Int? = nil) -> CGRect {
         let a = cardRect(slot: 0, lane: firstLane)
         let b = cardRect(slot: 0, lane: lastLane ?? firstLane)
         if vertical {
-            return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: gutter - Self.slotGap / 2)
+            return CGRect(x: a.minX, y: Self.margin, width: b.maxX - a.minX, height: bandLabelExtent)
         }
-        return CGRect(x: Self.margin, y: a.minY, width: gutter - Self.slotGap / 2, height: b.maxY - a.minY)
+        return CGRect(x: Self.margin, y: a.minY, width: bandLabelExtent - Self.slotGap / 2, height: b.maxY - a.minY)
+    }
+
+    /// The label cell of a board group: like a band's, but as wide as the group gutter, after the
+    /// band label column when the view has both.
+    public func groupLabelRect(firstLane: Int, lastLane: Int? = nil) -> CGRect {
+        let a = cardRect(slot: 0, lane: firstLane)
+        let b = cardRect(slot: 0, lane: lastLane ?? firstLane)
+        let inset = gutter - groupLabelExtent
+        if vertical {
+            return CGRect(x: a.minX, y: Self.margin + inset, width: b.maxX - a.minX, height: groupLabelExtent - Self.slotGap / 2)
+        }
+        return CGRect(x: Self.margin + inset, y: a.minY, width: groupLabelExtent - Self.slotGap / 2, height: b.maxY - a.minY)
+    }
+
+    /// How thick a band rule is, against the group rules' 1 pt.
+    public static let bandRuleThickness: CGFloat = 2
+
+    /// The rule above a board band (left of it when vertical): the whole canvas across, through the
+    /// band and group label columns.
+    public func bandRuleRect(firstLane: Int) -> CGRect {
+        let m = Self.margin, t = Self.bandRuleThickness
+        if vertical {
+            return CGRect(x: bandSeparatorX(firstLane: firstLane) - t / 2, y: m, width: t, height: canvasSize.height - 2 * m)
+        }
+        return CGRect(x: m, y: bandSeparatorY(firstLane: firstLane) - t / 2, width: canvasSize.width - 2 * m, height: t)
+    }
+
+    /// The rule above a group (left of it when vertical): it starts at the group label column.
+    public func groupRuleRect(firstLane: Int) -> CGRect {
+        let m = Self.margin, inset = gutter - groupLabelExtent
+        if vertical {
+            return CGRect(x: groupSeparatorX(firstLane: firstLane), y: m + inset, width: 1, height: canvasSize.height - 2 * m - inset)
+        }
+        return CGRect(x: m + inset, y: groupSeparatorY(firstLane: firstLane), width: canvasSize.width - 2 * m - inset, height: 1)
     }
 
     /// Horizontal: the y of the separator above a group, the middle of the gap above its first lane.

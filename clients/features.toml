@@ -1467,6 +1467,13 @@ ios = "done"
 compose = "done"
 android = "done"
 
+[feature.task-graph-board-priority]
+description = "Task graph board strips grouped into priority bands, Urgent first and the largest clusters first in a band: band labels in their own column outside the group labels, and longer, darker band rules"
+swift = "done"
+ios = "done"
+compose = "done"
+android = "done"
+
 [feature.task-graph-card-fit]
 description = "Task graph cards: the project after the key on every card, fixed gaps between cards, padding under the bar, two-way scrolling with the controls always visible"
 swift = "done"
