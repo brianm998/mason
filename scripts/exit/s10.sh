@@ -174,7 +174,9 @@ rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
 grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
-m task force "$s" | head -1
+# force on a task that has landed is refused
+if m task force "$s" >"$root/force.out" 2>&1; then exit 1; fi
+grep -q "already finished" "$root/force.out"
 m debt list | grep -E "landing:land_now|landing:force"
 
 echo "== 5. a pause holds claims back, and lifting it lets work go"
