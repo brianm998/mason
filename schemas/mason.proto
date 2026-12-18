@@ -623,6 +623,10 @@ message ProgressCell {
   // What the step is doing, made by the daemon: the open check first, then the tool call,
   // or plainly idle ("idle, no check running; last action ...").
   string doing = 25;
+  // A step out on GitHub: one line per job (queued, running M min on a runner, done with its
+  // count) after a line saying what the test count is as of; while failed tests are rerun, the
+  // one line saying so with its elapsed time. Empty otherwise.
+  repeated string live = 26;
 }
 
 // One `run_check` call of a develop step.

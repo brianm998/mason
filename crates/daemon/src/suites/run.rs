@@ -2197,6 +2197,29 @@ pub(super) fn run_tests_alone_in(
     dev: Option<&Dev>,
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> Rerun {
+    // The step's card says what is being run again and for how long, until it is over.
+    let run = who.run();
+    if let Some(r) = run {
+        who.d.progress_rerun(r, Some(tests.len() as u64));
+    }
+    let out = rerun_tests_inner(who, suite, cwd, tests, id, serial, dev, report);
+    if let Some(r) = run {
+        who.d.progress_rerun(r, None);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rerun_tests_inner(
+    who: &Who,
+    suite: &Suite,
+    cwd: &Path,
+    tests: &[String],
+    id: &str,
+    serial: bool,
+    dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> Rerun {
     let cmd = rerun_command(suite, tests, serial);
     let cmd = crate::jobs::pty_wrap(suite.pty, &lifecycle::with_device(&cmd, dev_id(dev)));
     // A host that is there already may have finished while the daemon was down: it keeps its
