@@ -35,7 +35,12 @@ fn a_skipped_batch_whose_merge_breaks_a_unit_test_is_parked_naming_that_test() {
         &[("x/joint.a", "1"), ("x/joint.b", "1")],
         skip_testing,
     );
-    wait_for("it to go back", 120, || w.sent_back(left).is_some());
+    wait_for_reporting(
+        "it to go back",
+        120,
+        || w.sent_back(left).is_some(),
+        || format!("{}\nfast tier output:\n{}", describe_task(&w.d, left), w.fast_tier_logs()),
+    );
     let why = w.sent_back(left).unwrap();
     assert!(
         why.contains("matrix_events"),
@@ -104,7 +109,12 @@ fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_par
         &[("x/joint.a", "1"), ("x/joint.b", "1")],
         immune,
     );
-    wait_for("it to land", 120, || w.landed(left));
+    wait_for_reporting(
+        "it to land",
+        120,
+        || w.landed(left),
+        || format!("{}\nfast tier output:\n{}", describe_task(&w.d, left), w.fast_tier_logs()),
+    );
     assert!(w.on_main("x/joint.a") && w.on_main("x/joint.b"));
     // The full run is still owed.
     for t in [left] {
