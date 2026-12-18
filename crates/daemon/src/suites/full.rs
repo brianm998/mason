@@ -224,6 +224,7 @@ pub fn run_whole_ranked(
         trust_base: false,
         fresh: false,
         candidate: false,
+        credit: false,
         members: Members::default(),
         reuse: None,
         stop: None,

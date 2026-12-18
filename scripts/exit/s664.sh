@@ -18,6 +18,6 @@ run10() {
     done
 }
 
-run10 mason-daemon landing_fast_tier a_skipped_batch_whose_merge_breaks_a_unit_test_is_parked_naming_that_test
+run10 mason-daemon it landing_fast_tier::a_skipped_batch_whose_merge_breaks_a_unit_test_is_parked_naming_that_test
 
 echo "s664 OK"
