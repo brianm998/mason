@@ -2037,11 +2037,18 @@ struct CodeChip: View {
 struct WrapLayout: Layout {
     var spacing: CGFloat = 4
 
+    /// A child's ideal size, narrowed to the row's width (so text wraps by words) when it is wider.
+    private static func fit(_ v: LayoutSubview, width: CGFloat) -> CGSize {
+        let s = v.sizeThatFits(.unspecified)
+        guard width.isFinite, s.width > width else { return s }
+        return v.sizeThatFits(ProposedViewSize(width: width, height: nil))
+    }
+
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let w = proposal.width ?? .infinity
         var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
         for v in subviews {
-            let s = v.sizeThatFits(.unspecified)
+            let s = Self.fit(v, width: w)
             if x > 0, x + s.width > w { x = 0; y += rowH + spacing; rowH = 0 }
             x += s.width + spacing; rowH = max(rowH, s.height); maxX = max(maxX, x - spacing)
         }
@@ -2051,10 +2058,26 @@ struct WrapLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
         for v in subviews {
-            let s = v.sizeThatFits(.unspecified)
+            let s = Self.fit(v, width: bounds.width)
             if x > bounds.minX, x + s.width > bounds.maxX { x = bounds.minX; y += rowH + spacing; rowH = 0 }
             v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
             x += s.width + spacing; rowH = max(rowH, s.height)
         }
+    }
+}
+
+/// Frames of named parts, in the "layout-frames" space; a test reads them to check a layout.
+struct LayoutFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+extension View {
+    func reportFrame(_ key: String) -> some View {
+        background(GeometryReader { g in
+            Color.clear.preference(key: LayoutFrames.self, value: [key: g.frame(in: .named("layout-frames"))])
+        })
     }
 }
