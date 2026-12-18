@@ -5080,7 +5080,13 @@ impl Grant {
     /// For the tests of the push itself.
     #[cfg(test)]
     pub fn test() -> Self {
-        Grant::attached()
+        Grant::borrowed(
+            None,
+            std::collections::BTreeMap::from([
+                (mason_scheduler::GHA.to_string(), 64),
+                (mason_scheduler::GHA_MACOS.to_string(), 64),
+            ]),
+        )
     }
 }
 
