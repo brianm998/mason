@@ -7014,6 +7014,9 @@ fn adapter_logged(
         local_endpoint: local
             .as_ref()
             .map(|p| crate::localmodel::base_url(&p.endpoint)),
+        bin: d
+            .project_id_by_name(&project.id)
+            .and_then(|pid| crate::agentbin::borrowed(d, pid, provider)),
     })
 }
 
