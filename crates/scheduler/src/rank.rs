@@ -245,8 +245,8 @@ impl Rank {
         self.recompute()
     }
 
-    /// The same rank for an agent's `run_check`. A check shares its task's place: it ranks as
-    /// the task's other requests do.
+    /// The same rank for an agent's `run_check`. A check ranks in the develop class: after test
+    /// steps, before maintenance.
     pub fn check(self) -> Rank {
         self.with_class(Class::Develop)
     }

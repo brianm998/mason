@@ -54,3 +54,16 @@ fn a_client_only_day_does_not_start_the_rust_nightly() {
     assert!(!reads_none(&files(&["clients/tokens.toml"])));
     assert!(!reads_none(&files(&["crates/core/src/lib.rs"])));
 }
+
+#[test]
+fn a_doc_a_cargo_test_reads_selects_cargo_workspace() {
+    for f in [
+        "docs/landing-steps.md",
+        "docs/migrations/star/.mason/mason.toml",
+        "docs/examples/mason-self.project.toml",
+        "docs/examples/plugins/notice-demo/notice.py",
+    ] {
+        assert!(pick(&[f]).contains(&"cargo-workspace".to_string()), "{f}");
+    }
+    assert!(!pick(&["docs/x.md"]).contains(&"cargo-workspace".to_string()));
+}

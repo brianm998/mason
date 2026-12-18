@@ -94,6 +94,7 @@ struct ProjectCardView: View {
                         ForEach(c.tiles, id: \.state) { t in tile(t) }
                     }
                 }
+                ciCard
                 releases
             }
             .padding(theme.spacing)
@@ -111,6 +112,34 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:\(c.project)")
         .accessibilityValue(String(describing: c.tone))
+    }
+
+    /// The CI card: a status dot, the word, the commit and its age, and a link to the run. Red only
+    /// for a red CI; "No CI configured" is muted, with no link.
+    private var ciCard: some View {
+        let ci = content.ci
+        return HStack(spacing: theme.spacingSmall) {
+            if ci.tone == .none {
+                Text(ci.word).font(theme.small()).foregroundStyle(theme.ciMuted)
+            } else {
+                Circle().fill(theme.ciDot(ci.tone)).frame(width: 10, height: 10)
+                Text(ci.word).font(theme.small(.semibold))
+                if !ci.sha.isEmpty { Text(ci.sha).font(theme.small()).foregroundStyle(theme.ciMuted) }
+                if !ci.age.isEmpty { Text(ci.age).font(theme.small()).foregroundStyle(theme.ciMuted) }
+                if let url = ci.link {
+                    Link(CiCardContent.linkTitle, destination: url).font(theme.small())
+                        .accessibilityIdentifier("project-card:ci-link:\(content.project)")
+                }
+            }
+        }
+        .padding(theme.spacingSmall)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: theme.radius).fill(ci.tone.redBackground ? theme.ciRedBackground : theme.surface))
+        .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(ci.tone.redBackground ? theme.ciRed : theme.border))
+        .hint(ci.line)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("project-card:ci:\(content.project)")
+        .accessibilityValue(String(describing: ci.tone))
     }
 
     private func tile(_ t: ProjectTile) -> some View {
@@ -156,7 +185,9 @@ struct ProjectCardView: View {
         HStack(spacing: theme.spacing) {
             if content.showExpress {
                 Button(content.expressLabel) {
-                    if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
+                    if model.landingCard(content.project).flatMap({ model.activeTestingPause($0) }) != nil {
+                        model.askResumeTesting(project: content.project)
+                    } else if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
                 }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("express:\(content.project)")

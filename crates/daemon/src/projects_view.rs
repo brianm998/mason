@@ -9,7 +9,7 @@ use crate::views::Ctx;
 use mason_core::project_health::{health, Facts};
 use mason_core::{ReleaseStepState, State};
 use mason_protocol::{
-    ProjectCard, ProjectHealth, ProjectReleaseCard, ProjectsView, StateCount,
+    CiStatus, ProjectCard, ProjectHealth, ProjectReleaseCard, ProjectsView, StateCount,
 };
 
 /// The Project view for every registered project, the self project first.
@@ -65,6 +65,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .filter(|f| f.project == name)
             .collect();
         let release = release_card(ctx, &name, snaps.get(&name));
+        let ci = ci_card(ctx, p);
         let facts = Facts {
             failed: tasks.iter().filter(|t| t.state == State::Failed).count() as u32,
             stuck: tasks
@@ -77,7 +78,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                     .filter(|b| b.phase == "red" && b.running)
                     .count() as u32
             }),
-            red_base: freeze_rows.iter().any(|f| f.source == "ci"),
+            red_base: freeze_rows.iter().any(|f| f.source == "ci") || ci.state == "red",
             frozen: freeze_rows
                 .iter()
                 .find(|f| f.source != "ci")
@@ -109,6 +110,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             offer_reason: card_landing.map_or_else(String::new, |c| c.offer_reason.clone()),
             testing_pause: card_landing.and_then(|c| c.testing_pause.clone()),
             release: Some(release),
+            ci: Some(ci),
             project: name,
         });
     }
@@ -166,4 +168,24 @@ fn release_card(
         };
     }
     out
+}
+
+/// The CI card: what the base-branch watch read at its last poll, never a request of its own.
+/// A project with no `[ci]` has none; one with `[ci]` but no watch has no reading (`unknown`).
+fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
+    let interval = p.services.ci.as_ref().map_or(20, |c| c.poll_s);
+    let saved = crate::ci_watch::load(ctx.d, &p.id);
+    let r = crate::ci_card::present(
+        p.services.ci.is_some(),
+        saved.card.as_ref(),
+        crate::daemon::now_ms(),
+        interval,
+    );
+    CiStatus {
+        state: r.state,
+        line: r.line,
+        url: r.url,
+        sha: r.sha,
+        since_ms: r.since_ms,
+    }
 }

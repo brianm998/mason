@@ -28,8 +28,17 @@ fn owed_world(toml: &str, tests: &[&str]) -> (W, TaskId) {
     let w = world_rerun(toml, &[("checks.sh", CHECKS_OK)]);
     let fix = w.task("the fix", &[("x/fix.txt", "1")]);
     wait_for("the fix to land", 240, || w.landed(fix));
+    // One cause per fix task (#3171): each test gets its own landed fix, all landed before any
+    // entry is seeded so no re-run can lift one while the others are still being made.
+    let mut fixes = vec![fix];
+    for i in 1..tests.len() {
+        let path = format!("x/fix{i}.txt");
+        let f = w.task("another fix", &[(path.as_str(), "1")]);
+        wait_for("the fix to land", 240, || w.landed(f));
+        fixes.push(f);
+    }
     let t = now();
-    for test in tests {
+    for (test, own) in tests.iter().zip(&fixes) {
         w.d.store
             .ledger_seen_red_with(
                 "integration",
@@ -43,7 +52,7 @@ fn owed_world(toml: &str, tests: &[&str]) -> (W, TaskId) {
             )
             .unwrap();
         w.d.store
-            .ledger_set_fix("integration", test, fix.0)
+            .ledger_set_fix("integration", test, own.0)
             .unwrap();
     }
     (w, fix)
@@ -189,7 +198,7 @@ fn a_rerun_still_red_gets_one_urgent_fix_that_the_freeze_names_and_lands() {
 fn an_entry_whose_fix_failed_is_refixed_without_waiting_a_week() {
     let w = world_rerun(TOML, &[("checks.sh", CHECKS_OK)]);
     let t = now();
-    for test in ["t_one", "t_two"] {
+    for (test, fix) in [("t_one", 999_998), ("t_two", 999_999)] {
         w.d.store
             .ledger_seen_red_with(
                 "integration",
@@ -203,7 +212,7 @@ fn an_entry_whose_fix_failed_is_refixed_without_waiting_a_week() {
             )
             .unwrap();
         w.d.store
-            .ledger_set_fix("integration", test, 999_999)
+            .ledger_set_fix("integration", test, fix)
             .unwrap();
     }
     mason_daemon::attention::known_red_ceiling_pass(&w.d, now());

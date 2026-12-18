@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.MonitorModel
 import mason.monitor.TestingPauseDialog
@@ -41,11 +42,29 @@ class TestingPauseUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPauseDialogView(d) { d = it } } }
         onNodeWithTag("testing-pause:title").assertTextEquals("Pause testing for mason while its queue lands?")
         onNodeWithTag("testing-pause:count:waiting").assertTextEquals("31 tasks, 1 important")
-        onNodeWithTag("testing-pause:full-test").assertIsDisplayed()
+        onNodeWithTag("testing-pause:full-test").performScrollTo().assertIsDisplayed()
         onNodeWithTag("testing-pause:scope:all").performClick()
         onNodeWithTag("testing-pause:set:until_empty").performClick()
         onNodeWithTag("testing-pause:batch:16").performClick()
         assertEquals(Triple("all", "until_empty", 16), Triple(d.scope, d.setKind, d.batchSize))
+    }
+
+    @Test fun longTaskListsScrollAndTheButtonsStayInView() = runComposeUiTest {
+        val many = (1..30).map { ImportantTask(it.toLong(), "#$it", "Fix $it", "urgent") }
+        val big = TestingPauseOptionsView(
+            project = "mason", max_hours = 24,
+            options = listOf(
+                TestingPauseOption("waiting", 30, many),
+                TestingPauseOption("waiting_and_testing", 30, many),
+                TestingPauseOption("until_empty", 30, many),
+            ),
+        )
+        val m = owner()
+        m.testingPauseAsk = TestingPauseDialog("mason", options = big)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPauseHost(m) } }
+        onNodeWithTag("testing-pause:confirm").assertIsDisplayed()
+        onNodeWithTag("testing-pause:cancel").assertIsDisplayed()
+        onNodeWithTag("testing-pause:full-test").performScrollTo()
     }
 
     @Test fun cardButtonOpensTheDialogAndABannerShowsWithEnd() = runComposeUiTest {
@@ -64,5 +83,28 @@ class TestingPauseUiTest {
         onNodeWithTag("testing-pause-banner:mason").assertIsDisplayed()
         onNodeWithTag("testing-pause-end:mason").performClick()
         assertEquals(1, ended)
+    }
+
+    @Test fun pausedCardShowsTheLabelAndResumeButtonThatOpensItsDialog() = runComposeUiTest {
+        val m = owner()
+        m.sender = { }
+        m.apply(View(landing = LandingView(cards = listOf(ProjectLanding(project = "mason", testing_pause = mason.v1.TestingPauseState(active = true, landed = 31, set_size = 84))))))
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPausedPill(m, "mason"); ExpressButton(m, "mason"); ResumeTestingHost(m) } }
+        onNodeWithTag("testing-paused:mason").assertTextEquals("Testing paused")
+        onNodeWithTag("express:mason").assertTextEquals("Resume testing")
+        onNodeWithTag("express:mason").performClick()
+        assertEquals(null, m.expressAsk)
+        onNodeWithTag("resume-testing:dialog").assertIsDisplayed()
+        onNodeWithTag("resume-testing:cancel").assertIsDisplayed()
+        onNodeWithTag("resume-testing:confirm").performClick()
+        assertEquals(null, m.resumeTestingAsk)
+    }
+
+    @Test fun unpausedCardHasNoLabel() = runComposeUiTest {
+        val m = owner()
+        m.apply(View(landing = LandingView(cards = listOf(ProjectLanding(project = "mason")))))
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPausedPill(m, "mason"); ExpressButton(m, "mason") } }
+        onNodeWithTag("testing-paused:mason").assertDoesNotExist()
+        onNodeWithTag("express:mason").assertTextEquals("Express")
     }
 }
