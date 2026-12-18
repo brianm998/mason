@@ -37,6 +37,8 @@
 -p mason-daemon --test it -- code_tiers::every_protected_path_is_c0
 -p mason-daemon --test it -- test_timers::landing_windows_over_five_seconds_are_listed_with_a_reason
 -p mason-daemon --test it -- exit_s249_env::the_runner_self_test_passes_when_exit_only_is_inherited
+-p mason-daemon --test it -- landing_crash::ci_at::pr_batch_batch_after_promote
+-p mason-store --test abandon -- a_task_found_on_the_base_is_credited_to_the_batch_a_restart_abandoned
 -p mason-engine --test dependency_rule
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
