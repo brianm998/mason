@@ -509,7 +509,7 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
     assert_eq!(s.task_json(0)["recovery"]["state"], "waiting");
     let r = try_wait("the pause alert", 60, 50, || {
         match look(&s, &["alerts"]) {
-            Ok(a) if a.contains("needs you") => Poll::Done,
+            Ok(a) if a.contains("needs_you") && a.contains("ended without a verdict") => Poll::Done,
             Ok(_) => Poll::Pending,
             Err(e) => Poll::Never(e),
         }
