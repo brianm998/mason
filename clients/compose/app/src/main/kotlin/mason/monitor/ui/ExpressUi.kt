@@ -2,6 +2,8 @@
 package mason.monitor.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -56,7 +58,7 @@ internal fun ExpressHost(model: MonitorModel) {
 @Composable
 internal fun ExpressDialogView(d: ExpressDialog, change: (ExpressDialog) -> Unit) {
     val theme = LocalTheme.current
-    Column(Modifier.testTag("express:dialog"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+    Column(Modifier.heightIn(max = DIALOG_MAX_HEIGHT).verticalScroll(rememberScrollState()).testTag("express:dialog"), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Text("Express: ${d.project}", style = theme.title(), modifier = Modifier.testTag("express:title"))
         if (d.screen == ExpressDialog.Screen.Choose) {
             Text(ExpressDialog.QUESTION, style = theme.body(), modifier = Modifier.testTag("express:question"))

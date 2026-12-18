@@ -47,7 +47,7 @@ struct ExpressDialogView: View {
             }
         }
         .padding(theme.spacingLarge)
-        .frame(minWidth: 460)
+        .frame(minWidth: 460, maxHeight: dialogMaxHeight)
     }
 
     private var choose: some View {
@@ -68,18 +68,25 @@ struct ExpressDialogView: View {
 
     private var list: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Toggle("Check all", isOn: Binding(get: { dialog.allChecked }, set: { dialog.setAll($0) }))
-                .accessibilityIdentifier("express:check-all")
-            if !dialog.batchRows.isEmpty {
-                Text("Running batch \(dialog.runningBatch)").font(theme.body(.semibold))
-                ForEach(dialog.batchRows, id: \.task) { rowView($0) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.spacing) {
+                    Toggle("Check all", isOn: Binding(get: { dialog.allChecked }, set: { dialog.setAll($0) }))
+                        .accessibilityIdentifier("express:check-all")
+                    if !dialog.batchRows.isEmpty {
+                        Text("Running batch \(dialog.runningBatch)").font(theme.body(.semibold))
+                        ForEach(dialog.batchRows, id: \.task) { rowView($0) }
+                    }
+                    if !dialog.queuedRows.isEmpty {
+                        Text("Queued").font(theme.body(.semibold))
+                        ForEach(dialog.queuedRows, id: \.task) { rowView($0) }
+                    }
+                    if dialog.rows.isEmpty { Text("Nothing is landing here.").font(theme.small()).foregroundStyle(theme.muted) }
+                    ForEach(dialog.outcomeLines, id: \.self) { Text($0).font(theme.small()).foregroundStyle(theme.muted) }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            if !dialog.queuedRows.isEmpty {
-                Text("Queued").font(theme.body(.semibold))
-                ForEach(dialog.queuedRows, id: \.task) { rowView($0) }
-            }
-            if dialog.rows.isEmpty { Text("Nothing is landing here.").font(theme.small()).foregroundStyle(theme.muted) }
-            ForEach(dialog.outcomeLines, id: \.self) { Text($0).font(theme.small()).foregroundStyle(theme.muted) }
+            .frame(minHeight: 120, idealHeight: 360, maxHeight: .infinity)
+            .accessibilityIdentifier("express:scroll")
             if let why = dialog.blocker { Text(why).font(theme.small()).foregroundStyle(theme.muted) }
             HStack {
                 Spacer()
