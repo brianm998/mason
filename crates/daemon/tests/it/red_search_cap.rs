@@ -60,7 +60,7 @@ fn members_of_a_batch_of_eight_are_probed_side_by_side() {
         false,
         &mut shares,
     );
-    assert_eq!(found.0, Pin::Groups(vec![vec![3]]));
+    assert_eq!(found, Pin::Groups(vec![vec![3]]));
     assert!(seen.first().is_some_and(|n| *n >= 7), "{seen:?}");
 }
 
