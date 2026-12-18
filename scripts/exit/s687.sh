@@ -9,10 +9,10 @@ out=$(mktemp /tmp/s687.XXXXXX)
 trap 'rm -f "$out"' EXIT
 t=a_skipped_batch_whose_merge_breaks_a_unit_test_is_parked_naming_that_test
 for i in $(seq 1 "$n"); do
-  if [ -n "${S687_SINGLE:-}" ] && ! cargo test -q -p mason-daemon --test landing_fast_tier "$t" -- --exact >"$out" 2>&1; then
+  if [ -n "${S687_SINGLE:-}" ] && ! cargo test -q -p mason-daemon --test it -- --exact "landing_fast_tier::$t" >"$out" 2>&1; then
     bad=$((bad + 1)); echo "single run $i: RED"; grep -E 'reason:|panicked' -A12 "$out" | head -40
   fi
-  if ! cargo test -q -p mason-daemon --test landing_fast_tier >"$out" 2>&1; then
+  if ! cargo test -q -p mason-daemon --test it -- landing_fast_tier:: >"$out" 2>&1; then
     bad=$((bad + 1)); echo "binary run $i: RED"; grep -E 'reason:|panicked' -A12 "$out" | head -40
   fi
 done
