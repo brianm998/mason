@@ -24,6 +24,7 @@ cleanup() {
   done
   rm -rf "$root"
 }
+trap 'echo "s22: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 cargo build -q -p mason-store --example plant
@@ -196,10 +197,10 @@ m proposals | sed 's/^/   /'
 [ "$(count_proposals)" = 1 ]
 prop=$(m proposals --json | sed -n 's/^ *"task": \([0-9]*\),$/\1/p' | head -1)
 m proposal show "$prop" | sed 's/^/   | /' | head -12
-m proposal show "$prop" --json | grep -q '"route": "pipeline"'   # cites MASON's own jobs.rs
-m proposal show "$prop" --json | grep -q 'step_attempts'          # evidence from recorded rows
-m proposal show "$prop" | grep -q 'retry_loop_rate'              # the metric it expects to move
-m proposal show "$prop" | grep -q 'crates/daemon/src/jobs.rs'
+chk=$(m proposal show "$prop" --json); grep -q '"route": "pipeline"' <<<"$chk"   # cites MASON's own jobs.rs
+chk=$(m proposal show "$prop" --json); grep -q 'step_attempts' <<<"$chk"          # evidence from recorded rows
+chk=$(m proposal show "$prop"); grep -q 'retry_loop_rate' <<<"$chk"              # the metric it expects to move
+chk=$(m proposal show "$prop"); grep -q 'crates/daemon/src/jobs.rs' <<<"$chk"
 echo "   filed as proposal #$prop, routed to MASON, naming retry_loop_rate; the two timeouts filed nothing"
 m health | sed 's/^/   /'
 [ "$(finding_field 1 "f['verdict']")" = open ]
@@ -230,7 +231,7 @@ m health | grep -A1 'fix worked' | sed 's/^/   /' | head -3
 [ "$(finding_field 1 "f['verdict']")" = worked ]
 [ "$(finding_field 1 "round(f['after']['rate'], 3)")" = 0.0 ]
 [ "$(finding_field 1 "round(f['before']['rate'], 3)")" = 0.571 ]
-m digest --days 1 | grep -q "this fix worked: retry_loop_rate went from 0.571 to 0.000"
+chk=$(m digest --days 1); grep -q "this fix worked: retry_loop_rate went from 0.571 to 0.000" <<<"$chk"
 echo "   digest: $(m digest --days 1 | grep 'this fix worked' | sed 's/^ *//')"
 sleep 4
 [ "$(count_proposals)" = 1 ]
@@ -242,7 +243,7 @@ echo "== 2. a second problem, and a fix that changes nothing"
 wait_for 30 "the second proposal" sh -c "[ \$($bin/mason --data-dir $root/d --config-dir $root/c proposals --json | grep -c '\"task\"') = 2 ]"
 prop2=$(m proposals --json | sed -n 's/^ *"task": \([0-9]*\),$/\1/p' | head -1)
 [ "$prop2" != "$prop" ]
-m proposal show "$prop2" | grep -q 'Retry loop on a permanent error'
+chk=$(m proposal show "$prop2"); grep -q 'Retry loop on a permanent error' <<<"$chk"
 echo "   proposal #$prop2 filed for the new signature"
 # The fix does nothing for the metric: a change to a note, nothing about retries.
 cat > "$root/mason.json" <<JSON
@@ -259,7 +260,7 @@ echo "   task #$prop2 landed (a doc note; it does not touch the retry logic)"
 "$plant" attempts "$db" --project acmeshop --task 83 --step test --outcome green --count 3 --retry-from 1
 wait_for 30 "the second verdict" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c health | grep -q \"this fix didn't help\""
 m health | grep -A1 "didn't help" | sed 's/^/   /' | head -3
-m digest --days 1 | grep -q "this fix didn't help"
+chk=$(m digest --days 1); grep -q "this fix didn't help" <<<"$chk"
 [ "$(finding_field 2 "f['verdict']")" = didnt_help ]
 [ "$(finding_field 1 "f['verdict']")" = worked ]    # the first verdict stands
 echo "   the digest reports both: one fix worked, one didn't help"
@@ -276,7 +277,7 @@ m review run | sed 's/^/   /'
 # The first proposal is filed before the review writes its refusals: wait for the whole review.
 review_done() { m review --json | python3 -c 'import json,sys; sys.exit(0 if (json.load(sys.stdin).get("last") or {}).get("completed") else 1)'; }
 wait_for 60 "the review to complete" review_done
-m proposals | grep -q 'Review steps queue behind develop'
+chk=$(m proposals); grep -q 'Review steps queue behind develop' <<<"$chk"
 m pause --mode claims --for 2h >/dev/null
 refused=$(find "$root/d/t" -name analyst-refused.txt | head -1)
 [ -n "$refused" ]
@@ -284,7 +285,7 @@ sed 's/^/   refused: /' "$refused"
 grep -q "Something feels slow" "$refused"
 grep -q "unknown metric" "$refused"
 [ "$(m proposals --json | grep -c 'Something feels slow\|Morale is low')" = 0 ]
-m health --json | grep -q '"rule": "review"'
+chk=$(m health --json); grep -q '"rule": "review"' <<<"$chk"
 echo "   one review finding became a proposal; the one without evidence and the one with an unknown metric filed nothing"
 
 echo "== 4. triage never answers: it records what it would do, for review"
@@ -296,14 +297,14 @@ wait_state "$asked" needs_attention 60
 wait_for 30 "the triage sample" sh -c "$bin/mason --data-dir $root/d --config-dir $root/c triage list | grep -q 'would answer'"
 m pause --mode claims --for 2h >/dev/null
 m triage list | sed 's/^/   /'
-m triage list | grep -q 'queued'
+chk=$(m triage list); grep -q 'queued' <<<"$chk"
 [ "$(m task show "$asked" --json | jq_state)" = needs_attention ]
 echo "   the question is still the owner's (task #$asked waits); the suggestion is queued for review"
 tid=$(m triage list --json | sed -n 's/^ *"id": \([0-9]*\),$/\1/p' | head -1)
 m triage review "$tid" --disagree
 [ "$(m task show "$asked" --json | jq_state)" = needs_attention ]
-m triage list | grep -q 'disagree'
-m health | grep -q 'Triage: on'
+chk=$(m triage list); grep -q 'disagree' <<<"$chk"
+chk=$(m health); grep -q 'Triage: on' <<<"$chk"
 echo "   reviewed (disagree); the task is unchanged"
 
 echo "== 5. the digest: exploring skips by route, forced landings with reasons"
@@ -352,8 +353,8 @@ grep -q "0 new" <<<"$out"
 [ "$(m task list | grep -c 'is red on')" = 1 ]
 echo "   second run: one task, for new_failure only; third run: nothing new"
 m schedule list | sed 's/^/   /'
-m schedule list | grep -q 'acmeshop/base'
-m schedule list | grep -q '^introspect'
+chk=$(m schedule list); grep -q 'acmeshop/base' <<<"$chk"
+chk=$(m schedule list); grep -q '^introspect' <<<"$chk"
 
 echo "== 7. a schedule runs by itself, at low priority, and does not pile up"
 kill "$daemon"; wait "$daemon" 2>/dev/null || true; daemon=""
@@ -370,7 +371,7 @@ sleep 6
 [ "$(m task list | grep -c "Look at last night's logs")" = 1 ]
 m task list | grep "Look at last night's logs" | sed 's/^/   /'
 logs=$(m task list | sed -n "s/^#\([0-9]*\) .*Look at last night's logs.*/\1/p")
-m task show "$logs" --json | grep -q '"priority": "low"'
+chk=$(m task show "$logs" --json); grep -q '"priority": "low"' <<<"$chk"
 echo "   one task, low priority, three more ticks and it was not filed again while open"
 
 trap - EXIT; cleanup
