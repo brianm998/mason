@@ -877,7 +877,11 @@ pub fn batch_size(max_size: usize, recent: &[bool]) -> usize {
         return max_size;
     }
     let green = recent.iter().filter(|red| !**red).count();
-    (max_size.saturating_mul(green) / recent.len()).clamp(1, max_size)
+    // Rounded up: one red in twenty keeps the full size (#3134).
+    max_size
+        .saturating_mul(green)
+        .div_ceil(recent.len())
+        .clamp(1, max_size)
 }
 
 /// May a verification result be used? Only for the exact commit it was built on: `result_base`

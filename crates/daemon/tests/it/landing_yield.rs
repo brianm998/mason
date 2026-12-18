@@ -38,6 +38,13 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
     let gate = tempfile::tempdir().unwrap();
     let script = checks(gate.path());
     let w = world(TOML, &[("checks.sh", &script)]);
+    // The batch size follows the recent red rate (#3021): this test's first batch goes red, and
+    // with no history the next one would be shrunk to a single task, which has nothing of the
+    // first batch's runs to reuse. Four earlier batches that landed clean keep it at four.
+    for i in 0..4u64 {
+        let id = w.d.store.add_batch("scratch", &format!("{}", 100 + i), 1).unwrap();
+        w.d.store.set_batch(id, "landed", "", "", "", "", true, 2).unwrap();
+    }
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/red.integration", "boom")]);
     let t3 = w.task("three", &[("x/three.txt", "3")]);
@@ -76,6 +83,15 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
         assert!(!w.landed(t) && w.sent_back(t).is_none());
     }
     // The takeover failed (or came and went): the next batch carries on from what is known.
+    // The yielded tasks come back to the queue one by one: release the hold only when all three
+    // wait again, or the first back would form a batch of one, which has nothing to reuse.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    wait_for_reporting(
+        "the three tasks to wait in the queue again",
+        120,
+        || w.d.landing().queued(pid).len() == 3,
+        || describe_batches(&w.d),
+    );
     w.d.landing().set_draining(false);
     wait_for("the innocent two to land", 180, || {
         w.landed(t1) && w.landed(t3)
@@ -83,17 +99,22 @@ fn a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_it
     wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
     // Tasks that passed a half of the split land while the batch is still going (#1396), so
     // their verdicts come before the batch's closing note: wait for the note.
-    wait_for("the closing note to say what it reused", 60, || {
-        w.d.store
-            .batches(Some("scratch"), 10)
-            .unwrap()
-            .iter()
-            .any(|b| {
-                b.finished_at.is_some()
-                    && b.note
-                        .contains("reused 1 run result(s) from an earlier batch")
-            })
-    });
+    wait_for_reporting(
+        "the closing note to say what it reused",
+        60,
+        || {
+            w.d.store
+                .batches(Some("scratch"), 10)
+                .unwrap()
+                .iter()
+                .any(|b| {
+                    b.finished_at.is_some()
+                        && b.note
+                            .contains("reused 1 run result(s) from an earlier batch")
+                })
+        },
+        || describe_batches(&w.d),
+    );
     let notes: Vec<String> =
         w.d.store
             .batches(Some("scratch"), 10)
