@@ -119,6 +119,7 @@ pub(crate) fn build(
         env_file,
         api_key_only,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
+        bin: None,
     }))
 }
 

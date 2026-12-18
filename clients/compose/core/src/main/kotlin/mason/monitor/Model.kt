@@ -26,6 +26,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
     var sidebar by mutableStateOf<SidebarView?>(null)
     var home by mutableStateOf<HomeView?>(null)
+    /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
+    var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
     /** The CPU shares, apart from `home` so the CPU section reads only this. Null from an older daemon. */
     var cpu by mutableStateOf<CpuUsage?>(null)
     /** Each task's colour in the CPU bar while it is among the shares. */
@@ -82,6 +84,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The daemon's refusal of a click on "Move to another provider", by task: shown on that task's row until the next sidebar replaces it. */
+    val moveRefusals = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
     var introspection by mutableStateOf<IntrospectionSnapshot?>(null)
@@ -1690,7 +1694,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             } catch (e: org.json.JSONException) { }
             "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
-            else -> if (!r.ok) providerNotice = r.error
+            else -> {
+                val task = if (r.id.startsWith("prov-move:")) r.id.removePrefix("prov-move:").toLongOrNull() else null
+                if (task != null) {
+                    if (r.ok) moveRefusals.remove(task) else moveRefusals[task] = r.error
+                } else if (!r.ok) providerNotice = r.error
+            }
         }
     }
 
@@ -2052,7 +2061,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             home = it
             if (it.cpu != cpu) {
@@ -2072,6 +2081,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
+        v.projects?.let { if (projectCards != it) projectCards = it }
         v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.

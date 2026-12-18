@@ -62,7 +62,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testFullPageRendersAtTheCanvasSizeWithEveryCardInItsStatusColour() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         XCTAssertEqual(CGFloat(rep.pixelsWide), g.canvasSize.width.rounded(.up), accuracy: 1)
         XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)
@@ -76,7 +76,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testAnEdgeUnderACardIsHiddenByIt() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         let a = g.cardRect(slot: 0, lane: 0), c = g.cardRect(slot: 2, lane: 1)
         let e = g.edge(from: a, to: c, arc: false)
         // A point on the straight edge that lies inside card 2 (slot 1, lane 0).
@@ -100,7 +100,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
         var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 0; b.count = 4
         var b2 = Mason_V1_GraphBand(); b2.priority = "low"; b2.firstLane = 1; b2.lastLane = 1; b2.count = 1
         v.bands = [b, b2]; v.landedCount = 3
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         XCTAssertEqual(CGFloat(rep.pixelsWide), g.canvasSize.width.rounded(.up), accuracy: 1)
         func inked(_ r: CGRect) -> Bool {
@@ -129,7 +129,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
     private func headingInk() throws -> (queuedIcon: Bool, queuedText: Bool, devText: Bool, devIcon: Bool) {
         var v = fixture()
         v.zones[1].state = "nonsense"
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         func inked(_ r: CGRect) -> Bool {
             for x in stride(from: Int(r.minX), to: Int(r.maxX), by: 1) {
@@ -192,8 +192,8 @@ final class TaskGraphSnapshotTests: XCTestCase {
         let canvas = try XCTUnwrap(render(TaskGraphCanvas(model: nil, graph: v, size: TaskGraphMini.size)
             .background(Color.white)))
         let r = g.cardRect(v.nodes[1])
-        XCTAssertEqual(r.width, 64, accuracy: 0.5)
-        XCTAssertEqual(r.height, 28, accuracy: 0.5)
+        XCTAssertEqual(r.width, TaskCardSize.xs.box.width, accuracy: 0.5)
+        XCTAssertEqual(r.height, TaskCardSize.xs.box.height, accuracy: 0.5)
         // The heading row above the cards holds ink (icon and zone names).
         var ink = false
         for x in stride(from: 0, to: Int(g.canvasSize.width), by: 2) { for y in 0..<Int(r.minY) - 2 {
@@ -251,14 +251,14 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testPinnedHeadingColumnStaysAtTheLeftWhenScrolledSideways() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v, vertical: true)
+        let g = TaskGraphGeometry(v, vertical: true, size: .s)
         let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 500, y: 0))
         XCTAssertTrue(inked(rep, iconBox(g.zoneRect(first: 0, last: 0))), "the queued heading is where it was")
     }
 
     func testPinnedHeadingColumnFollowsTheVerticalScroll() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v, vertical: true)
+        let g = TaskGraphGeometry(v, vertical: true, size: .s)
         let dev = g.zoneRect(first: 1, last: 2)
         let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: dev.minY))
         XCTAssertTrue(inked(rep, iconBox(CGRect(x: dev.minX, y: 0, width: dev.width, height: dev.height))),
@@ -267,14 +267,14 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testPinnedHeadingRowStaysAtTheTopWhenScrolledDown() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v, vertical: false)
+        let g = TaskGraphGeometry(v, vertical: false, size: .s)
         let rep = try pinned(v, vertical: false, scroll: CGPoint(x: 0, y: 400))
         XCTAssertTrue(inked(rep, iconBox(g.zoneRect(first: 0, last: 0))), "the queued heading is where it was")
     }
 
     func testPinnedHeadingRowFollowsTheSidewaysScroll() throws {
         let v = fixture()
-        let g = TaskGraphGeometry(v, vertical: false)
+        let g = TaskGraphGeometry(v, vertical: false, size: .s)
         let dev = g.zoneRect(first: 1, last: 2)
         let rep = try pinned(v, vertical: false, scroll: CGPoint(x: dev.minX, y: 0))
         XCTAssertTrue(inked(rep, iconBox(CGRect(x: 0, y: dev.minY, width: dev.width, height: dev.height))),
@@ -291,7 +291,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testPinnedBandLabelRowStaysAtTheTopWhenScrolledDown() throws {
         let v = withBands()
-        let g = TaskGraphGeometry(v, vertical: true)
+        let g = TaskGraphGeometry(v, vertical: true, size: .s)
         let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: 300))
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)), "the High label is still at the top")
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 1)), "the Low label is still at the top")
@@ -299,7 +299,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testPinnedBandLabelColumnStaysAtTheLeftWhenScrolledSideways() throws {
         let v = withBands()
-        let g = TaskGraphGeometry(v, vertical: false)
+        let g = TaskGraphGeometry(v, vertical: false, size: .s)
         let rep = try pinned(v, vertical: false, scroll: CGPoint(x: 400, y: 0))
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)), "the High label is still at the left")
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 1)), "the Low label is still at the left")
@@ -307,7 +307,7 @@ final class TaskGraphSnapshotTests: XCTestCase {
 
     func testStateLabelsDrawAboveBandLabelsInTheCorner() throws {
         let v = withBands()
-        let g = TaskGraphGeometry(v, vertical: true)
+        let g = TaskGraphGeometry(v, vertical: true, size: .s)
         let z = g.zoneRect(first: 0, last: 0)
         // Scrolled so the first heading's icon sits inside the band label row's height.
         let rep = try pinned(v, vertical: true, scroll: CGPoint(x: 0, y: z.minY - 4))
@@ -379,7 +379,7 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
             v.nodes.append(n)
         }
         v.zones[1].lastSlot = 8
-        let g = TaskGraphGeometry(v, vertical: true)
+        let g = TaskGraphGeometry(v, vertical: true, size: .s)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: true).background(Color.white)))
         XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)
         XCTAssertGreaterThan(rep.pixelsHigh, rep.pixelsWide)
@@ -405,7 +405,7 @@ final class TaskGraphScaleSnapshotTests: XCTestCase {
     func testEdgesStayBehindCardsInBothOrientations() throws {
         for vertical in [false, true] {
             let v = fixture()
-            let g = TaskGraphGeometry(v, scale: 1, vertical: vertical)
+            let g = TaskGraphGeometry(v, scale: 1, vertical: vertical, size: .s)
             let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: vertical).background(Color.white)))
             // The straight edge 1 -> 5 crosses a card: the card's centre keeps its fill.
             let centre = g.cardRect(slot: 1, lane: 0)

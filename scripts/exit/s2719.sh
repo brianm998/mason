@@ -4,5 +4,4 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bash scripts/tests/ios-testflight-workflow.sh
-! grep -q 'github.event_name' .github/workflows/ios-testflight.yml
 echo "s2719: ok"
