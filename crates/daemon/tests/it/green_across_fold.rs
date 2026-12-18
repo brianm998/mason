@@ -21,7 +21,10 @@ fn def() -> Definition {
     let mut d = Definition::empty();
     d.testing.suites = vec![suite()];
     d.testing.impact = ImpactMap {
-        entries: vec![("crates/**".into(), vec!["cargo".into()])],
+        entries: vec![
+            ("crates/**".into(), vec!["cargo".into()]),
+            ("clients/**".into(), vec!["swift".into()]),
+        ],
         overrides: vec![],
     };
     d
@@ -81,8 +84,8 @@ fn world() -> (tempfile::TempDir, Store, Definition, String) {
 #[test]
 fn a_green_survives_a_base_fold_that_does_not_reach_it() {
     let (d, st, def, t0) = world();
-    // The fold brings in a file the impact map sends to no suite.
-    let t1 = commit(d.path(), "docs/readme.md");
+    // The fold brings in a file the impact map sends to another suite.
+    let t1 = commit(d.path(), "clients/app.swift");
     let (from, names, _) =
         folded_credit(&st, d.path(), "p", &def, def.testing.suite("cargo").unwrap(), &t1)
             .expect("the green stands across the fold");
@@ -99,7 +102,7 @@ fn a_green_is_dropped_when_the_fold_reaches_it() {
     );
     // A fold that does not reach it still loses a name seen red on the new tree.
     let (d, st, def, _) = world();
-    let t1 = commit(d.path(), "docs/readme.md");
+    let t1 = commit(d.path(), "clients/app.swift");
     let h = mason_daemon::suites::family_hash(&def, def.testing.suite("cargo").unwrap());
     st.put_test_reds("p", &h, &t1, &["a::two".to_string()], 2).unwrap();
     let (_, names, _) =
