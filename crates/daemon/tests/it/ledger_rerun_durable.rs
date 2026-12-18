@@ -28,17 +28,18 @@ fn owed_world(toml: &str, tests: &[&str]) -> (W, TaskId) {
     let w = world_rerun(toml, &[("checks.sh", CHECKS_OK)]);
     let fix = w.task("the fix", &[("x/fix.txt", "1")]);
     wait_for("the fix to land", 240, || w.landed(fix));
+    // One cause per fix task (#3171): each test gets its own landed fix, all landed before any
+    // entry is seeded so no re-run can lift one while the others are still being made.
+    let mut fixes = vec![fix];
+    for i in 1..tests.len() {
+        let path = format!("x/fix{i}.txt");
+        let f = w.task("another fix", &[(path.as_str(), "1")]);
+        wait_for("the fix to land", 240, || w.landed(f));
+        fixes.push(f);
+    }
     let t = now();
     for (i, test) in tests.iter().enumerate() {
-        // One cause per fix task (#3171): each test gets its own landed fix.
-        let own = if i == 0 {
-            fix
-        } else {
-            let path = format!("x/fix{i}.txt");
-            let f = w.task("another fix", &[(path.as_str(), "1")]);
-            wait_for("the fix to land", 240, || w.landed(f));
-            f
-        };
+        let own = fixes[i];
         w.d.store
             .ledger_seen_red_with(
                 "integration",
