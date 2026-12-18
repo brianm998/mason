@@ -7,9 +7,9 @@
 use mason_daemon::suites::{
     lint_credit, record_check_evidence, LINT_SKIP_CLIPPY, LINT_SKIP_CONFORMANCE, LINT_SKIP_FMT,
 };
-use mason_definition::{parse, Definition, When};
+use mason_definition::{parse, Definition};
 use mason_store::Store;
-use mason_testing::{ParserKind, Suite};
+use mason_testing::{ParserKind, Suite, When};
 use std::path::Path;
 
 fn root(rel: &str) -> String {
