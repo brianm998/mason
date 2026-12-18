@@ -3311,6 +3311,25 @@ pub fn planned_groups(d: &Daemon, pid: ProjectId) -> Vec<plan::PlannedGroup> {
     )
 }
 
+/// The kind of each planned group, for the landing time forecast (#3174): express when a task's
+/// tests are skipped, else solo or stacked by its size.
+pub fn group_kinds(
+    d: &Daemon,
+    pid: ProjectId,
+    groups: &[plan::PlannedGroup],
+) -> Vec<mason_core::landing_eta::BatchKind> {
+    groups
+        .iter()
+        .map(|g| {
+            let untested = g
+                .tasks
+                .iter()
+                .any(|t| untested_debt(d, pid, TaskId(*t)).is_some());
+            mason_core::landing_eta::BatchKind::planned(g.tasks.len(), untested)
+        })
+        .collect()
+}
+
 /// A queued task a running batch keeps out: a trial merge predicted a conflict with one of its
 /// tasks (#2958).
 #[derive(Clone, Debug, PartialEq, Eq)]
