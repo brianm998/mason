@@ -21,6 +21,9 @@ queued on GitHub that no runner has picked up gets `queued_move` like a test ste
 `mason task show` (`step_home`) and `mason report` (`host_switches`); `where_ran` never says
 "this Mac" under `coordinator_only`.
 
+The rule applies in `remote` mode and under `coordinator_only`; the balancing modes keep deciding per
+run.
+
 ## Why
 
 161 host switches in 12 h across 74 develop steps, each paying a cold checkout and build.

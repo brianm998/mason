@@ -135,7 +135,9 @@ fn applies(f: &Facts) -> bool {
         return false;
     }
     use crate::place::Mode;
-    f.coordinator_only || matches!(f.effective().0, Mode::Remote | Mode::FavorRemote)
+    // `favor-remote` and `favor-local` balance each run on purpose (GitHub's room against this
+    // machine's), so a home would defeat them.
+    f.coordinator_only || f.effective().0 == Mode::Remote
 }
 
 /// The placement from the task's home and the updated home. `None` for the place: decide as for
