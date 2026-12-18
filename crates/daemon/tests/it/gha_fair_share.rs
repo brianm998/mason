@@ -19,6 +19,8 @@ fn world() -> (Scratch, Arc<Daemon>, u32) {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let d = s.start();
+    // No units are kept for landing, so work may take the whole pool.
+    d.broker.set_landing_units(0);
     let own = d.broker.used("gha");
     d.broker.set_limit("gha", 8 + own).unwrap();
     (s, d, own)
