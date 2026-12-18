@@ -383,6 +383,12 @@ pub struct DebtRow {
     pub red_streak: u64,
     /// When the idle pass gave up on it and raised the stuck notice (0: it has not).
     pub stuck_at: u64,
+    /// What the skip owes: one `suite:NAME`, `exit:ID` or `test:NAME` line each, recorded when
+    /// the step or suite was skipped. Empty on a debt recorded before the list existed: it owes
+    /// its scope.
+    pub owed: String,
+    /// The task's head commit when the skip was recorded (empty: unknown).
+    pub head: String,
 }
 
 /// One recorded run of a suite on a host: `(ms, wait_ms, hit, at_ms, picked)`.
@@ -5044,6 +5050,18 @@ impl Store {
         Ok(id)
     }
 
+    /// Record what debt `id` owes and the head commit of its task at the skip.
+    pub fn set_debt_owed(&self, id: u64, owed: &str, head: &str) -> Result<(), StoreError> {
+        let (o, h) = (owed.to_string(), head.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE debts SET owed = ?2, head = ?3 WHERE id = ?1",
+                params![id as i64, o, h],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Every open debt as `(id, task, scope)`, oldest first. The table is read again only after
     /// a debt was added, paid, mooted or waived: the pollers that ask whether a task's testing
     /// is skipped (every waiting check, every tick) share one read instead of each taking the
@@ -9157,7 +9175,7 @@ fn probe_key(tests: &[String]) -> String {
 const DEBT_COLS: &str =
     "id, at, task, project, scope, reason, owner, deferred, status, how, landed, tried_at,
                  attempts, last_result, waived_at, waived_by, waive_reason, COALESCE(paid_at, 0),
-                 red_tests, red_streak, stuck_at";
+                 red_tests, red_streak, stuck_at, owed, head";
 
 fn debt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DebtRow> {
     Ok(DebtRow {
@@ -9182,6 +9200,8 @@ fn debt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DebtRow> {
         red_tests: r.get(18)?,
         red_streak: r.get::<_, i64>(19)? as u64,
         stuck_at: r.get::<_, i64>(20)? as u64,
+        owed: r.get(21)?,
+        head: r.get(22)?,
     })
 }
 
