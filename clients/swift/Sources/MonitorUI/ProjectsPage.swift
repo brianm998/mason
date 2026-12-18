@@ -94,7 +94,7 @@ struct ProjectCardView: View {
                         ForEach(c.tiles, id: \.state) { t in tile(t) }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .reportFrame("tiles")
+                    .reportFrame("tiles:\(c.project)")
                 }
                 ciCard
                 releases
@@ -113,7 +113,7 @@ struct ProjectCardView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
-        .reportFrame("card")
+        .reportFrame("card:\(c.project)")
         .coordinateSpace(name: "layout-frames")
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:\(c.project)")
@@ -164,7 +164,7 @@ struct ProjectCardView: View {
         .hint("\(t.count) \(t.label)")
         .accessibilityLabel("\(t.count) \(t.label)")
         .accessibilityIdentifier("project-card:tile:\(content.project):\(t.state)")
-        .reportFrame("tile:\(t.state)")
+        .reportFrame("tile:\(content.project):\(t.state)")
     }
 
     private var releases: some View {

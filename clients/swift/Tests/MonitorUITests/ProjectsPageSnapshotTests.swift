@@ -121,8 +121,11 @@ final class ProjectsPageSnapshotTests: XCTestCase {
             }
         }
         let f = frames(of: grid, width: 900)
-        guard let card = f["card"], let tiles = f["tiles"], let tile = f["tile:stuck"] else { return XCTFail("no frames: \(f.keys)") }
-        XCTAssertLessThanOrEqual(card.width, cell + 0.5)
+        guard let tiles = f["tiles:mason"], let tile = f["tile:mason:stuck"] else { return XCTFail("no frames: \(f.keys)") }
+        for name in ["mason", "star"] {
+            guard let card = f["card:\(name)"] else { return XCTFail("no card frame: \(f.keys)") }
+            XCTAssertLessThanOrEqual(card.width, cell + 0.5, name)
+        }
         XCTAssertLessThanOrEqual(tiles.width, cell + 0.5)
         XCTAssertGreaterThan(tiles.height, tile.height * 1.5, "the tiles use more than one row")
     }
