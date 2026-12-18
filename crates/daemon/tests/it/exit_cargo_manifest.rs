@@ -180,13 +180,21 @@ fn retired_rows_are_checked_only_with_the_flag_and_a_log() {
     let f = fx("s9 mason-daemon --lib gone_test\n");
     let log = f.log("test a::other ... ok\n");
     let (ok, out) = f.manifest(Some(&log), &[]);
-    assert!(ok && out.is_empty(), "{out}");
+    assert!(ok && out.is_empty() && f.cargo_calls() == 0, "{out}");
+    // A retired row the (narrowed) log lacks is run through cargo, not called red.
     let (ok, out) = f.manifest(Some(&log), &["--retired"]);
-    assert!(!ok && out.contains("MASON-CARGO-ONLY s9 FAILED"), "{out}");
-    // A retired id whose script exists again is that script's row, checked when it is selected.
+    assert!(ok && out.contains("cargo-manifest/s9 ... ok"), "{out}");
+    assert_eq!(f.cargo_calls(), 1);
+    // One the log has is answered from it, with no cargo call.
+    let log = f.log("test a::gone_test ... ok\n");
+    let (ok, out) = f.manifest(Some(&log), &["--retired"]);
+    assert!(ok && out.contains("cargo-manifest/s9 ... ok"), "{out}");
+    assert_eq!(f.cargo_calls(), 1);
+    // A script that exists again is that script's row: red when the log lacks it.
     f.script("s9");
-    let (ok, out) = f.manifest(Some(&log), &["--retired"]);
-    assert!(ok && out.is_empty(), "{out}");
+    let log = f.log("test a::other ... ok\n");
+    let (ok, out) = f.manifest(Some(&log), &["s9"]);
+    assert!(!ok && out.contains("MASON-CARGO-ONLY s9 FAILED"), "{out}");
 }
 
 #[test]

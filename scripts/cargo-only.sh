@@ -37,7 +37,7 @@
 #                              once through `cargo test` (the shim on PATH in the runners). A script
 #                              whose rows all pass prints `test cargo-manifest/sNNNN ... ok`. With
 #                              --retired the rows of ids in cargo-manifest-retired.txt whose script no
-#                              longer exists are checked too, when there is a log. The file is read
+#                              longer exists are checked too, when there is a log; one the log lacks (a narrowed run) runs through cargo. The file is read
 #                              from this script's own tree (the base commit's, under MASON_GATES).
 #                              `run` checks the rows of the scripts it selected and the retired ones.
 #   cargo-only.sh shim DIR     writes an executable `cargo` into DIR (decision 2657). It runs the real
@@ -271,7 +271,7 @@ manifest() {
     echo "MASON-CARGO-ONLY manifest FAILED (no manifest file at $mf)"
     return 1
   fi
-  cd "$(git rev-parse --show-toplevel)" || return 0
+  cd "$(git rev-parse --show-toplevel)" || { echo "MASON-CARGO-ONLY manifest FAILED (not in a git tree)"; return 1; }
   log=${MASON_CARGO_ONLY_RUN_LOG:-${MASON_CARGO_RUN_LOG:-}}
   [ -n "$log" ] && [ -s "$log" ] || log=
   for a in "$@"; do
@@ -297,9 +297,13 @@ manifest() {
       # `--test NAME` and `--bin NAME` are two words of the target.
       case "$tg" in --test|--bin) tg="$tg ${filt%% *}"; filt=${filt#* } ;; esac
       row="$rid $pk ${tg:--} $filt"
-      if [ -n "$log" ]; then
-        covered_by_run "$filt" "$log" || echo "manifest row $row matched no passing test" >> "$work/bad.$id"
+      if [ -n "$log" ] && covered_by_run "$filt" "$log"; then
+        :
+      elif [ -n "$log" ] && [ -e "scripts/exit/$id.sh" ]; then
+        # A selected script's row the cargo run did not pass is red, never a pass (#2882).
+        echo "manifest row $row matched no passing test" >> "$work/bad.$id"
       else
+        # No log, or a retired row (its script is deleted) a narrowed run's log lacks: run it.
         l="cargo test"
         for f in ${pk//,/ }; do l="$l -p $f"; done
         l="$l${tg:+ $tg} -- $filt"
