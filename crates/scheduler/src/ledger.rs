@@ -5,7 +5,7 @@ use crate::plan::{
     plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling, Holder, Kind, Needs, Plan,
     PolicyGate, Request, StallGate, ThermalGate, World, COMPILE,
 };
-use crate::rank::Rank;
+use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
 
 const EPOCH_MASK: u64 = (1 << 21) - 1;
@@ -34,6 +34,8 @@ pub struct Ledger {
     pool_reserve_max_ms: Option<u64>,
     age_step_ms: Option<u64>,
     interactive_share_pct: Option<u32>,
+    class_order: ClassOrder,
+    maintenance_min: Option<u32>,
 }
 
 /// A wait the owner should hear about.
@@ -127,6 +129,26 @@ impl Ledger {
         self.interactive_share_pct = pct;
     }
 
+    /// The order of the work classes (`[order] classes`).
+    pub fn set_class_order(&mut self, order: ClassOrder) {
+        self.class_order = order;
+    }
+
+    /// The order of the work classes now.
+    pub fn class_order(&self) -> ClassOrder {
+        self.class_order
+    }
+
+    /// The runner units maintenance work is guaranteed (`[order] maintenance_min`, default 1).
+    pub fn set_maintenance_min(&mut self, n: u32) {
+        self.maintenance_min = Some(n);
+    }
+
+    /// The runner units maintenance work is guaranteed.
+    pub fn maintenance_min(&self) -> u32 {
+        self.maintenance_min.unwrap_or(1)
+    }
+
     pub fn set_exclusive_max_wait(&mut self, ms: Option<u64>) {
         self.exclusive_max_wait_ms = ms;
     }
@@ -217,6 +239,7 @@ impl Ledger {
             since: now,
             expected_ms: None,
             interactive: false,
+            class: Class::Test,
         });
         id
     }
@@ -281,6 +304,8 @@ impl Ledger {
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,
+                class_order: self.class_order,
+                maintenance_min: self.maintenance_min(),
             },
             &self.waiting,
         );
@@ -303,6 +328,7 @@ impl Ledger {
                     since: now,
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
+                    class: r.rank.class(),
                 });
             }
         }
@@ -455,6 +481,8 @@ impl Ledger {
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,
+                class_order: self.class_order,
+                maintenance_min: self.maintenance_min(),
             },
             &self.waiting,
         )
@@ -479,7 +507,8 @@ impl Ledger {
         }
         let mut waiting = self.waiting.clone();
         let _ = now;
-        waiting.sort_by_key(|r| (r.rank, r.id));
+        let order = self.class_order;
+        waiting.sort_by_key(|r| (r.rank.with_order(order), r.id));
         Snapshot {
             capacity: self.capacity.clone(),
             used,
