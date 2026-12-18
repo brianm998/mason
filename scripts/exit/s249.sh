@@ -47,11 +47,11 @@ echo "$out" | grep -q "s003\|s009\|s004" && { echo "$out" >&2; echo "FAILED: ran
 # One result line per script, the shape the suite's regex reads.
 [ "$(echo "$out" | grep -cE '^(PASS|FAIL) ')" = 2 ] || { echo "$out" >&2; echo "FAILED: not one line per script" >&2; exit 1; }
 
-echo "== a selection with no script passes with PASS none"
+echo "== a selection with no script prints NONE and exits 0 (the suite then counts it as not selected, #2374)"
 printf '# exit-scripts: 0 of 5 scripts selected\n' > "$sel"
 out=$(env -u MASON_EXIT_SHARD -u MASON_EXIT_PLAN -u MASON_RUN_BUDGET_S MASON_BASE=main bash "$helper" 2>&1) || { echo "$out" >&2; echo "FAILED: no scripts should pass" >&2; exit 1; }
 # The selection's own summary line is not a result.
-[ "$(echo "$out" | grep -v '^exit-scripts: ')" = "PASS none" ] || { echo "$out" >&2; echo "FAILED: wanted PASS none" >&2; exit 1; }
+[ "$(echo "$out" | grep -v '^exit-scripts: ')" = "NONE" ] || { echo "$out" >&2; echo "FAILED: wanted NONE" >&2; exit 1; }
 
 echo "== the suite and its impact line are in the definition"
 cd "$root"
