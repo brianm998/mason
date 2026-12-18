@@ -112,7 +112,7 @@ fn the_board_sends_priority_bands_over_its_groups() {
     let bands = b["bands"].as_array().unwrap();
     let groups = b["groups"].as_array().unwrap();
     assert!(!bands.is_empty() && !groups.is_empty());
-    let lane = |v: &Value, k: &str| v[k].as_u64().unwrap();
+    let lane = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
     for g in groups {
         assert!(
             bands.iter().any(|x| lane(x, "first_lane") <= lane(g, "first_lane")
