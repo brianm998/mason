@@ -2056,6 +2056,12 @@ pub struct ProjectCfg {
     /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
     /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
+    /// `[flow] max_waiting_downstream`: new explore/develop work is admitted only while fewer
+    /// tasks than this wait for a test runner or for landing (absent or 0: off) (#3129).
+    pub flow_max_waiting_downstream: Option<u32>,
+    /// `[flow] max_demand_factor`: ... and while the waiting runner demand is under this many
+    /// times the runner pool (absent or 0: off) (#3129).
+    pub flow_max_demand_factor: Option<u32>,
     /// Hours the oldest in-flight task of a priority may go without finishing a step while
     /// younger ones of the same priority do, before an alert (`stuck_after_h`, default 6;
     /// 0 turns it off) (#1275).
@@ -3907,6 +3913,16 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .map_or(7200, |n| n.max(0) as u64),
         max_in_flight: doc
             .get("max_in_flight")
+            .and_then(|v| v.as_integer())
+            .map(|n| n.clamp(0, u32::MAX as i64) as u32),
+        flow_max_waiting_downstream: doc
+            .get("flow")
+            .and_then(|f| f.get("max_waiting_downstream"))
+            .and_then(|v| v.as_integer())
+            .map(|n| n.clamp(0, u32::MAX as i64) as u32),
+        flow_max_demand_factor: doc
+            .get("flow")
+            .and_then(|f| f.get("max_demand_factor"))
             .and_then(|v| v.as_integer())
             .map(|n| n.clamp(0, u32::MAX as i64) as u32),
         stuck_after_h: doc

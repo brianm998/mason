@@ -1104,6 +1104,8 @@ mod tests {
             park_context: None,
             pace_urgent: false,
             max_in_flight: None,
+            flow_max_waiting_downstream: None,
+            flow_max_demand_factor: None,
             stuck_after_h: 6,
             small_run_s: 180,
             reuse_green: false,
