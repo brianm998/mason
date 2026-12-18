@@ -991,7 +991,7 @@ fn local_lease(
                 .declare(name, def.resources.get(name).copied().unwrap_or(1));
         }
     }
-    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false);
+    let rank = mason_scheduler::Rank::new(false, u32::MAX, u8::MAX, now_ms(), 0, false).maintenance();
     let alive = || !d.is_shutting_down();
     d.broker
         .acquire_beside(
