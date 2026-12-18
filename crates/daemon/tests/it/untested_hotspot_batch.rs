@@ -84,7 +84,7 @@ fn an_untested_batch_drops_a_member_whose_merge_conflicts_and_lands_the_rest() {
     wait_for("one of the conflicting pair to land", 600, || {
         [a, b]
             .iter()
-            .any(|t| w.d.task_state(*t) == Some(State::Landed))
+            .any(|t| state_of(&w.d, *t) == State::Landed)
     });
 }
 
