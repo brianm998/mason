@@ -6985,8 +6985,6 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
     }
     reconcile_out_runs(d);
     reap_stale_holds(d);
-    // Debt runs give way to waiting work (see `debtyield`).
-    crate::debtyield::yield_debts(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
     // whose record and hold are both gone is forgotten.
     let holds_now = holds_dir(&d.cfg.hosts_dir());
