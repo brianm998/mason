@@ -110,3 +110,16 @@ runner host and runner agree, so it passed there (178 s, mostly the node round t
 was out of date, not the code: 2632 is intended. Fix: `takeover_pair` takes the runner that
 matches the machine the tests run on (`spill_runs()`: `macos-latest` on a Mac, ubuntu on Linux).
 No assertion changed. Run alone on marmot it passes in 5.5 s.
+
+### Red 4 (2026-12-18): `auto_retry_changed::a_second_identical_failure_on_the_same_head_and_base_is_not_retried`
+
+Passed alone on marmot, failed on GitHub's runner inside batch trees (2 retries instead of 1).
+Cause: the attempt's fingerprint (`autoretry::fingerprint`, #2921) read the head of the task's
+branch, which is empty while the task has no branch yet. The retry itself starts the develop
+step, which makes the branch at the base tip; whether that happened before the next pass depends
+on how fast the machine is. When it had, the head read `<base sha>` instead of empty, the
+fingerprint differed, and the failure counted as changed: a second retry. Not a lock or a second
+pass: the retry count is right once the fingerprints agree. Fix: a task with no branch is at the
+base (the empty head reads as the base tip). New test
+`a_branch_the_retry_itself_made_at_the_base_is_not_a_change` makes the branch between the passes:
+it fails before the fix and passes after it, on any machine. No assertion changed.
