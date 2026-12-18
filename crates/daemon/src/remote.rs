@@ -3383,9 +3383,9 @@ pub fn execute(
             }
             Held::NoLease => {
                 let _ = std::fs::remove_file(&rec);
-                return Err(Fail::Error(format!(
-                    "not pushing {}: no runner units are held for it and there is no lease to ask \
-                     for them (made by {})",
+                return Err(Fail::Environmental(format!(
+                    "no node or GitHub runner can take the run yet: not pushing {}, no runner \
+                     units are held for it and there is no lease to ask for them (made by {})",
                     spec.id,
                     grant.origin()
                 )));
