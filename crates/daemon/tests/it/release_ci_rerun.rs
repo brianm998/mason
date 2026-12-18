@@ -139,6 +139,11 @@ struct T {
 }
 
 fn rig() -> T {
+    rig_with(TRAIN)
+}
+
+/// The same rig with its own train file.
+fn rig_with(train: &str) -> T {
     let w = world_cfg(
         "mode = \"direct\"\nwindow = \"30s\"\n",
         &|_| String::new(),
@@ -148,7 +153,7 @@ fn rig() -> T {
     );
     w.s.push_files(
         &[
-            (".mason/release.toml", TRAIN),
+            (".mason/release.toml", train),
             ("VERSION", "0.1.0\n"),
             ("BUILD", "0\n"),
         ],
@@ -184,7 +189,8 @@ impl T {
 
 #[test]
 fn exit_an_infra_only_red_is_rerun_once_and_the_gate_waits() {
-    let t = rig();
+    // A bound of 0 stops at the first reading, which carries the rerun's own reason.
+    let t = rig_with(&format!("{TRAIN}\n[train.ci_wait]\nmax_minutes = 0\n"));
     t.ci.red(vec![job("macOS App", Some("never got a runner"))]);
     let why = t.start().expect_err("waits for the rerun");
     assert!(why.contains("waiting: CI rerunning"), "{why}");

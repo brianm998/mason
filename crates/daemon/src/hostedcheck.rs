@@ -863,7 +863,7 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     let exec = match spec.place.as_ref() {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((*t, &**s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     };
     match exec {
@@ -886,6 +886,14 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     }
 }
 
+/// Where a landing check goes: its batch's home first when its id names a batch (#3169).
+fn global_executor(d: &Daemon, project: &str, spec: &CheckSpec) -> crate::remote::Executor {
+    match crate::batch_home::batch_of(&spec.id_prefix) {
+        Some(b) => crate::remote::executor_batch(d, project, b),
+        None => crate::remote::executor_global(d, project),
+    }
+}
+
 /// Can any run leave this machine at all: a project has `[remote_runs]`, or nodes are on or a
 /// project is nodes only? Cheap: lets a seam skip finding its project.
 fn may_leave(d: &Daemon) -> bool {
@@ -904,7 +912,7 @@ fn executor_of(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<crate::remote::Execu
     let place = spec.place.as_ref().map(|(t, s)| (*t, &**s));
     Some(match place {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((t, s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     })
 }
@@ -1351,6 +1359,12 @@ fn node_check(
     let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
     let build = spec.build.as_deref().or(build);
     let mut rs = rm::with_build(check_run_spec(&project, id, spec, "node"), build);
+    // A landing batch's checks ask the node for the slot that built the batch (#3169).
+    if spec.global {
+        if let Some(b) = crate::batch_home::batch_of(&spec.id_prefix) {
+            rs.env.push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
+        }
+    }
     // The passes the coordinator kept of this tree go with the job (#1252).
     let kept = with_kept_passes(spec, &mut rs);
     // A suite with shards is one job per shard on the node, as it is one runner per shard on

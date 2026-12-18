@@ -85,3 +85,41 @@ run one by one.
   class and early-landing changes of 12-16/17. The test now reports the batch rows and splits when
   its wait ends (no assertion changed).
 
+## 2026-12-18: red 1 of three
+
+`nodes::a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits` failed on a
+Mac (marmot) and passed on GitHub's Linux runner. Cause: the rule of decision 2632 ("a Windows or
+Linux suite never runs on this Mac", `decide_here_or_off`, merge 3adc67b1cd of 2026-12-15) read
+the project's default runner (`ubuntu-latest`) as the suite's own OS, and ran before the stay
+rules, so a `remote = false` suite was placed on GitHub (`want_of` gave `PoolOrNode`, not
+`Slots`). On a Linux host the rule says nothing, which is why the test was green there. Code
+regression, not an outdated test: `remote = false` keeps a suite on this machine. Fix: when the
+suite must stay (`shared_stay`), only a runner the suite names itself (`suite_runs_on`) counts for
+the OS rule. New unit test `a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner`
+(host OS given as a fact, so it holds on any machine). No assertion changed.
+
+### Red 2 of three (2026-12-18)
+
+`nodes::a_replay_takes_a_check_finished_on_a_node_and_attaches_to_the_one_still_there` (and every
+test using `takeover_pair`) never finished on a Mac: it hung, it was not slow. Cause: the fixture's
+project runner was `ubuntu-latest`; since decision 2632 (merge 3adc67b1cd, 2026-12-15) a suite of
+another OS than the host is placed on GitHub and no node of the host's OS covers it. On a Mac the
+first check therefore went to GitHub, which the test does not have, got "no result", and waited
+again for runner units in `remote::wait_again` with its backoff, for ever. On GitHub's Linux
+runner host and runner agree, so it passed there (178 s, mostly the node round trips). The test
+was out of date, not the code: 2632 is intended. Fix: `takeover_pair` takes the runner that
+matches the machine the tests run on (`spill_runs()`: `macos-latest` on a Mac, ubuntu on Linux).
+No assertion changed. Run alone on marmot it passes in 5.5 s.
+
+### Red 4 (2026-12-18): `auto_retry_changed::a_second_identical_failure_on_the_same_head_and_base_is_not_retried`
+
+Passed alone on marmot, failed on GitHub's runner inside batch trees (2 retries instead of 1).
+Cause: the attempt's fingerprint (`autoretry::fingerprint`, #2921) read the head of the task's
+branch, which is empty while the task has no branch yet. The retry itself starts the develop
+step, which makes the branch at the base tip; whether that happened before the next pass depends
+on how fast the machine is. When it had, the head read `<base sha>` instead of empty, the
+fingerprint differed, and the failure counted as changed: a second retry. Not a lock or a second
+pass: the retry count is right once the fingerprints agree. Fix: a task with no branch is at the
+base (the empty head reads as the base tip). New test
+`a_branch_the_retry_itself_made_at_the_base_is_not_a_change` makes the branch between the passes:
+it fails before the fix and passes after it, on any machine. No assertion changed.
