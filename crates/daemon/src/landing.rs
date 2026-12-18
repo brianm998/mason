@@ -15239,13 +15239,39 @@ impl Runner {
                 finish: &mut fin,
                 halt: &halt,
             };
-            let found = plan::pin_sub_batches(
+            // Every red test already on the ledger as red on the base: no run asks again.
+            let known = match alone {
+                Some(a) if !a.is_empty() => {
+                    let now = now_ms();
+                    let all = a.iter().all(|(suite, tests)| {
+                        !tests.is_empty()
+                            && self.d.store.ledger_base_reds(suite, now).is_ok_and(|rows| {
+                                tests.iter().all(|t| rows.iter().any(|(n, _)| n == t))
+                            })
+                    });
+                    if all {
+                        plan::BaseKnown::Red
+                    } else {
+                        plan::BaseKnown::Unknown
+                    }
+                }
+                _ => plan::BaseKnown::Unknown,
+            };
+            let (found, handed_over) = plan::pin_sub_batches_bounded(
                 &ids,
                 guess,
                 // Only a run of the failing tests alone shows the same red on the base.
                 alone.is_some(),
+                known,
+                plan::SEARCH_RUN_CAP,
                 &mut ops,
             );
+            if handed_over {
+                self.say(&format!(
+                    "batch #{batch_id} is red: the search used its {} runs; the rest is left to the blame",
+                    plan::SEARCH_RUN_CAP
+                ));
+            }
             {
                 let mut with = self.interacts.lock().unwrap_or_else(|e| e.into_inner());
                 for (t, landed) in found.interacts {
@@ -15261,7 +15287,7 @@ impl Runner {
         // A small batch on suites that run off this Mac: each member but the last alone, all
         // at once, instead of halving (probe k of N, in the split progress). The runner takes
         // three sets at a time, so a batch of four fits in one round.
-        let probe_members = side_by_side && ids.len() > 1 && ids.len() <= 4;
+        let probe_members = side_by_side && ids.len() > 1 && ids.len() <= plan::MEMBER_PROBE_MAX;
         let mut red_probe = |sets: &[Vec<u64>]| -> Vec<bool> {
             let n = sets.len();
             let mut out = red_many(sets);
