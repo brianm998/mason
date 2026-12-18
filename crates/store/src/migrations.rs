@@ -1582,6 +1582,11 @@ const STEPS: &[&str] = &[
          PRIMARY KEY (project, def_hash, tree, host_kind)
      );
      CREATE INDEX test_green_runs_at ON test_green_runs(at_ms);",
+    // What a debt owes (#3125, throughput plan D2): the pick the skipped step or suite would have
+    // run (one `suite:`, `exit:` or `test:` line each), and the task's head commit at the skip.
+    // Empty on an older debt, which owes its scope.
+    "ALTER TABLE debts ADD COLUMN owed TEXT NOT NULL DEFAULT '';
+     ALTER TABLE debts ADD COLUMN head TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

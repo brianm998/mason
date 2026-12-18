@@ -9,6 +9,130 @@ pub(super) fn record_skip_debt(d: &Arc<Daemon>, c: &Ctx, suite: &str) -> Option<
     Some(())
 }
 
+/// The tests a diff adds: a `fn` line right after a `#[test]`-like attribute line, both added.
+/// A file under `tests/` names its module by its stem (`debt_owed_tests::name`), the rest give the
+/// bare name. Sorted and without repeats.
+pub fn added_tests(diff: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut module = String::new();
+    let mut attr = false;
+    for line in diff.lines() {
+        if let Some(f) = line.strip_prefix("+++ b/") {
+            module = match f.strip_suffix(".rs") {
+                Some(stem) if f.contains("/tests/") || f.starts_with("tests/") => stem
+                    .rsplit('/')
+                    .next()
+                    .map(|m| format!("{m}::"))
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            attr = false;
+            continue;
+        }
+        let Some(added) = line.strip_prefix('+') else {
+            attr = false;
+            continue;
+        };
+        let t = added.trim();
+        if t.starts_with("#[") && t.contains("test") {
+            attr = true;
+        } else if attr && t.starts_with("#[") {
+            // Another attribute between the test attribute and its fn.
+        } else {
+            if attr {
+                let name = t.strip_prefix("pub ").unwrap_or(t);
+                let name = name.strip_prefix("async ").unwrap_or(name);
+                if let Some(rest) = name.strip_prefix("fn ") {
+                    let n: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !n.is_empty() {
+                        out.push(format!("{module}{n}"));
+                    }
+                }
+            }
+            attr = false;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// What a skip of `scope` owes for a task whose change touches `paths` and adds `tests`: one line
+/// per suite the scope names (a step's suites narrowed to those the impact map selects for the
+/// change, when that leaves any), per exit script the change adds or edits, and per test it adds.
+pub fn owed_list(def: &Definition, scope: &str, paths: Option<&[String]>, tests: &[String]) -> String {
+    let mut suites: Vec<String> = debt_suites(def, &[], scope)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    if let (Some(("step", step)), Some(paths)) = (scope.split_once(':'), paths) {
+        if let Some(step) = def.step(step) {
+            let picked: Vec<String> = plan_for(def, step, Some(paths.to_vec()), When::TestStep)
+                .into_iter()
+                .filter(|s| s.selected)
+                .map(|s| s.suite.name)
+                .filter(|n| suites.contains(n))
+                .collect();
+            if !picked.is_empty() {
+                suites = picked;
+            }
+        }
+    }
+    let mut lines: Vec<String> = suites.into_iter().map(|n| format!("suite:{n}")).collect();
+    for p in paths.unwrap_or_default() {
+        let id = p
+            .strip_prefix("scripts/exit/")
+            .and_then(|f| f.strip_suffix(".sh"));
+        if let Some(id) = id.filter(|i| !i.contains('/') && is_script_id(i)) {
+            lines.push(format!("exit:{id}"));
+        }
+    }
+    lines.extend(tests.iter().map(|t| format!("test:{t}")));
+    lines.join("\n")
+}
+
+/// Record what the skip `debt` of `task` owes and the task's head commit. Nothing is recorded
+/// when the task has no branch yet: the debt then owes its scope.
+pub(super) fn record_owed(d: &Arc<Daemon>, debt: u64, task: TaskId, def: &Definition, scope: &str) {
+    let Some(p) = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(|t| t.project))
+        .and_then(|pid| d.project(pid).cloned())
+    else {
+        return;
+    };
+    let branch = p.branch(task.0);
+    let Ok(head) = git::rev_parse(&p.path, &branch) else {
+        return;
+    };
+    let base = p.base_ref();
+    let paths = changed_paths(&p.path, &base, &branch);
+    let tests = git::run(&p.path, &["diff", "-U0", &format!("{base}...{branch}")])
+        .map(|diff| added_tests(&diff))
+        .unwrap_or_default();
+    let owed = owed_list(def, scope, paths.as_deref(), &tests);
+    let _ = d.store.set_debt_owed(debt, &owed, head.trim());
+}
+
+/// The owed lines of a debt as bullet points for a task body; empty for an older debt.
+pub fn owed_bullets(owed: &str) -> Vec<String> {
+    owed.lines()
+        .filter_map(|l| {
+            let (kind, name) = l.split_once(':')?;
+            Some(match kind {
+                "suite" => format!("suite `{name}` is green"),
+                "exit" => format!("exit script `{name}` passes"),
+                "test" => format!("test `{name}` passes"),
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
 /// Skip a suite or a whole step by force, now or ahead of time. The task's
 /// running suite is stopped within a moment, green lanes keep their results,
 /// the closing verdict is downgraded, and a debt is recorded. `tests:all` makes the
@@ -33,7 +157,7 @@ pub fn skip(
                 "the task is already immune to testing (debt #{id})"
             ));
         }
-        return d
+        let id = d
             .store
             .add_debt(
                 task.0,
@@ -44,7 +168,9 @@ pub fn skip(
                 deferred,
                 now_ms(),
             )
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        record_owed(d, id, task, &d.current_def(t.project), ALL_TESTS);
+        return Ok(id);
     }
     let (kind, name) = scope
         .split_once(':')
@@ -89,9 +215,12 @@ pub fn skip(
             ));
         }
     }
-    d.store
+    let id = d
+        .store
         .add_debt(task.0, &project, &scope, reason, owner, deferred, now_ms())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    record_owed(d, id, task, &def, &scope);
+    Ok(id)
 }
 
 /// Whether an open debt skips a step that nothing reads a skip of (any step but the Test
