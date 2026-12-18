@@ -754,6 +754,15 @@ async fn poll_one(
                     "node protocol {proto} here, {NODE_PROTO} on this coordinator"
                 ))
             });
+            // Each job's quiet time goes to the run registry, for the restart refusal and
+            // stuck:long evidence. Display only: nothing here stops a run.
+            if let Some(list) = s["jobs"]["list"].as_array() {
+                for j in list {
+                    if let (Some(id), Some(q)) = (j["id"].as_str(), j["quiet_s"].as_u64()) {
+                        crate::remote_runs::set_quiet(id, q);
+                    }
+                }
+            }
             v.status = Some(s);
         }
         Ok(r) if r.status == 403 => {

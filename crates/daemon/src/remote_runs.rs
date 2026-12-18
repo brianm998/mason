@@ -156,6 +156,8 @@ struct Entry {
     /// When a runner took the run, and when a poll last succeeded and found it still going.
     picked_ms: Option<u64>,
     polled_ms: Option<u64>,
+    /// Seconds a node run's phase has written no output, as its node last reported.
+    quiet_s: Option<u64>,
 }
 
 static REG: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -282,6 +284,19 @@ pub fn polled(record: &Path, picked_ms: Option<u64>, now: u64) {
     }
 }
 
+/// A node run has been quiet this long before its quiet time is named (as `node_jobs::QUIET_S`).
+const QUIET_NAMED_S: u64 = 600;
+
+/// Record the quiet time the node reports for the open run with job `id`. Display only.
+pub fn set_quiet(id: &str, quiet_s: u64) {
+    for e in reg()
+        .iter_mut()
+        .filter(|e| e.id == id && e.finished_ms.is_none() && is_node_run(e))
+    {
+        e.quiet_s = Some(quiet_s);
+    }
+}
+
 /// How long a step silent for `silent_ms` counts as silent when it waits on a run: a run that a
 /// runner took, that is within its limit (plus a margin), counts from its last successful poll.
 /// Otherwise `silent_ms` stands.
@@ -374,7 +389,7 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
     let scope = scope.display().to_string();
     reg()
         .iter()
-        .find(|e| {
+        .filter(|e| {
             e.scope == scope
                 && e.task == task
                 && e.finished_ms.is_none()
@@ -383,13 +398,18 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
                     && e.polled_ms.is_none()
                     && now.saturating_sub(e.since_ms) >= stale_ms)
         })
+        .max_by_key(|e| e.since_ms)
         .map(|e| {
             let on = if e.runs_on.is_empty() {
                 "GitHub"
             } else {
                 e.runs_on.as_str()
             };
-            format!("an open {} on {on}", e.kind)
+            let quiet = match e.quiet_s {
+                Some(q) if q >= QUIET_NAMED_S => format!(", no output for {} min", q / 60),
+                _ => String::new(),
+            };
+            format!("an open {} on {on}{quiet}", e.kind)
         })
 }
 
@@ -439,7 +459,10 @@ pub fn open_of(scope: &Path, task: u64, now: u64) -> Vec<String> {
             } else {
                 e.runs_on.as_str()
             };
-            format!("{} on {on}, waiting {}, {poll}", e.kind, e.waiting)
+            let quiet = e
+                .quiet_s
+                .map_or(String::new(), |q| format!(", no output for {} min", q / 60));
+            format!("{} on {on}, waiting {}, {poll}{quiet}", e.kind, e.waiting)
         })
         .collect()
 }
@@ -712,6 +735,35 @@ mod tests {
         let quiet = remote_quiet_ms(&scope, 7, 60 * MIN, now);
         assert_eq!(quiet, 2 * MIN);
         assert!(!reported(quiet));
+    }
+
+    #[test]
+    fn running_of_names_the_newest_open_run_and_its_quiet_time() {
+        let scope = PathBuf::from("/nowhere/quiet_node/hosts");
+        let old = PathBuf::from("/nowhere/quiet_node/t7r1-u.remote");
+        let new = PathBuf::from("/nowhere/quiet_node/t7r2-check-n.remote");
+        started(&scope, "t7r1-u", "task 7", "check", "u", "ubuntu-latest", 1, &old, LIMIT);
+        polled(&old, Some(PICKED), now_ms());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        node_started(&scope, "t7r2-check-n", "task 7", "marmot", &new);
+        let now = now_ms();
+        assert_eq!(
+            running_of(&scope, 7, now, 30 * MIN).as_deref(),
+            Some("an open check on node marmot")
+        );
+        set_quiet("t7r2-check-n", 75 * 60);
+        assert_eq!(
+            running_of(&scope, 7, now, 30 * MIN).as_deref(),
+            Some("an open check on node marmot, no output for 75 min")
+        );
+        assert!(open_of(&scope, 7, now)
+            .iter()
+            .any(|l| l.contains("node marmot") && l.contains("no output for 75 min")));
+        set_quiet("t7r2-check-n", 60);
+        assert_eq!(
+            running_of(&scope, 7, now, 30 * MIN).as_deref(),
+            Some("an open check on node marmot")
+        );
     }
 
     #[test]
