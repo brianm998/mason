@@ -16,6 +16,11 @@ attention = "#D93A3A"
 attention_tint = "#FDECEC"
 slow = "#C98200"
 ok = "#1E8E4E"
+# Project view cards (decision 2889): the background by health, and the grey band of a paused or idle project.
+project_ok = "#E3F5E8"
+project_warn = "#FFF1B8"
+project_error = "#FBD5D5"
+project_inactive = "#DDE0E4"
 border = "#D7DBE0"
 # CPU by task (home page bar and legend): ten task colours, distinct for common colour-blindness
 # (an Okabe-Ito based set), a neutral for each fixed bucket, and the bar's idle track.
@@ -57,6 +62,11 @@ attention = "#FF6B6B"
 attention_tint = "#3A1F1F"
 slow = "#E2A93B"
 ok = "#4CC38A"
+# Project view cards (decision 2889): the background by health, and the grey band of a paused or idle project.
+project_ok = "#1D3A2A"
+project_warn = "#3F3817"
+project_error = "#4A2020"
+project_inactive = "#2C3137"
 border = "#2C3137"
 cpu_1 = "#4DA3E0"
 cpu_2 = "#F2B632"
@@ -104,6 +114,7 @@ text_body = 14
 text_small = 12
 text_title = 18
 text_count = 24
+text_display = 40
 progress_cell = 14
 # The mascot art ships at these sizes (clients/mascot.toml); views scale them with the text zoom.
 mascot_icon_small = 20

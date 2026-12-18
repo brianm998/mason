@@ -31,7 +31,7 @@ internal fun HomeLandingPreview(model: MonitorModel) {
     }
     if (preview.projects.isNotEmpty()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val minimum = TaskCardSize.S.width.dp + theme.spacing * 2
+            val minimum = TaskCardSize.S.width(theme.scale).dp + theme.spacing * 2
             val columns = ((maxWidth + theme.spacing) / (minimum + theme.spacing)).toInt()
                 .coerceIn(1, preview.projects.size)
             val width = (maxWidth - theme.spacing * (columns - 1)) / columns

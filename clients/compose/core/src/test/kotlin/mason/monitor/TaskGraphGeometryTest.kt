@@ -378,6 +378,45 @@ class TaskGraphGeometryTest {
         assertEquals(TaskGraphGeometry.MARGIN + TaskGraphGeometry.GROUP_HEADER_HEIGHT, t.bandStripExtent)
     }
 
+
+    /** Two priority bands over the board's two strips (#3082). */
+    private fun bandedBoard() = board().copy(bands = listOf(
+        GraphBand(priority = "high", first_lane = 0, last_lane = 1, count = 3),
+        GraphBand(priority = "normal", first_lane = 2, last_lane = 2, count = 1),
+    ))
+
+    @Test fun bandLabelsSitOutsideGroupLabels() {
+        val v = bandedBoard()
+        for (vertical in listOf(false, true)) {
+            val g = TaskGraphGeometry.of(v, vertical = vertical)
+            for (b in v.bands) {
+                val br = g.bandLabelRect(b)
+                for (grp in v.groups.filter { it.first_lane >= b.first_lane && it.last_lane <= b.last_lane }) {
+                    val gr = g.groupLabelRect(grp)
+                    if (vertical) assertTrue(br.maxY <= gr.minY) else assertTrue(br.maxX <= gr.minX)
+                }
+            }
+        }
+    }
+
+    @Test fun bandRulesSpanTheGutterAndGroupRulesDoNot() {
+        val v = bandedBoard()
+        for (vertical in listOf(false, true)) {
+            val g = TaskGraphGeometry.of(v, vertical = vertical)
+            val band = g.bandRule(v.bands[1])
+            val group = g.groupRule(v.groups[1])
+            if (vertical) {
+                assertEquals(TaskGraphGeometry.MARGIN, band.minY, 0.001)
+                assertTrue(group.minY > band.minY)
+                assertTrue(band.width > group.width)
+            } else {
+                assertEquals(TaskGraphGeometry.MARGIN, band.minX, 0.001)
+                assertTrue(group.minX > band.minX)
+                assertTrue(band.height > group.height)
+            }
+        }
+    }
+
     @Test fun timelineGeometryIsUnchangedByTheGroupFields() {
         val g = TaskGraphGeometry.of(fixture())
         assertEquals(0.0, g.groupGutter)
