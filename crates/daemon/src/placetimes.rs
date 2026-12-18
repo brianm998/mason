@@ -218,6 +218,75 @@ pub fn without_slow_waiting(
     (kept, said)
 }
 
+/// How far a waiting run's expected finish must move before it is placed again, in percent of
+/// the finish it was placed on (#3143).
+pub const REPLACE_MARGIN_PCT: u64 = 25;
+
+/// How long a request waits behind `ahead` others, each holding the host for `hold_ms`. Pure.
+pub fn queue_wait_ms(ahead: u64, hold_ms: u64) -> u64 {
+    ahead.saturating_mul(hold_ms)
+}
+
+/// GitHub's expected finish: the median run, the median pickup wait and the broker wait for
+/// runner units now. `None` with no history. Pure.
+pub fn github_finish_ms(github: &[Sample], pool_wait_ms: u64) -> Option<u64> {
+    let run = median(github.iter().map(|s| s.ms).collect())?;
+    let wait = median(github.iter().map(|s| s.wait_ms).collect())?;
+    Some(run.saturating_add(wait).saturating_add(pool_wait_ms))
+}
+
+/// A node's expected finish: the median run plus `ahead` requests in front, each holding the
+/// node for a median run. `None` with no history (the node is tried). Pure.
+pub fn node_finish_ms(node: &[Sample], ahead: u64) -> Option<u64> {
+    let run = median(node.iter().map(|s| s.ms).collect())?;
+    Some(run.saturating_add(queue_wait_ms(ahead, run)))
+}
+
+/// Has the expected finish moved from `placed_ms` to `now_ms` by more than the margin? Pure.
+pub fn estimate_moved(placed_ms: u64, now_ms: u64) -> bool {
+    placed_ms.abs_diff(now_ms).saturating_mul(100) > placed_ms.saturating_mul(REPLACE_MARGIN_PCT)
+}
+
+/// The nodes of `rooms` that would finish `key` no earlier than GitHub, and the reason for each
+/// one left out. A node with no history, or no GitHub history, stays. `ahead` gives the requests
+/// in front of a run on a node. `enabled` false keeps every node. Pure.
+pub fn without_later_finish(
+    rooms: Vec<crate::place::NodeRoom>,
+    key: &str,
+    github: &[Sample],
+    node_runs: &dyn Fn(&str) -> Vec<Sample>,
+    ahead: &dyn Fn(&crate::place::NodeRoom) -> u64,
+    pool_wait_ms: u64,
+    enabled: bool,
+) -> (Vec<crate::place::NodeRoom>, Vec<String>) {
+    let mut said = Vec::new();
+    let gh = github_finish_ms(github, pool_wait_ms);
+    let kept = rooms
+        .into_iter()
+        .filter(|r| {
+            if !enabled {
+                return true;
+            }
+            let runs = node_runs(&r.nid);
+            let (Some(n), Some(g)) = (node_finish_ms(&runs, ahead(r)), gh) else {
+                return true;
+            };
+            if n <= g {
+                return true;
+            }
+            let slow = Slow {
+                node_ms: n,
+                node_n: runs.len(),
+                github_ms: median(github.iter().map(|s| s.ms).collect()).unwrap_or(g),
+                github_wait_ms: g.saturating_sub(median(github.iter().map(|s| s.ms).collect()).unwrap_or(g)),
+            };
+            said.push(slow_text(key, &r.name, &slow));
+            false
+        })
+        .collect();
+    (kept, said)
+}
+
 /// The preference in force: the project's `[remote_runs] prefer` over `[nodes] prefer`. Pure.
 pub fn effective_prefer(
     project: Option<crate::config::Prefer>,
