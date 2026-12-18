@@ -6408,6 +6408,14 @@ impl Runner {
             // for the batch ahead and build on the base.
             if let Some(s) = &stack {
                 if asm.merged.len() != active.len() {
+                    // Its task conflicts with batch #N's tree; it rebuilds on develop after #N
+                    // lands. The wait is the batch ahead's time, not a hung merge (#3231); the
+                    // next pass sets Merging again.
+                    self.say(&format!(
+                        "its task conflicts with batch #{}'s tree; it rebuilds on develop after that batch lands",
+                        s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst)
+                    ));
+                    self.step(StepId::WaitingAhead);
                     self.wait_for_ahead(s);
                     self.link.set_ahead(None);
                     limit += 1;

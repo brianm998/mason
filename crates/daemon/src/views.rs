@@ -2919,7 +2919,29 @@ impl<'a> Ctx<'a> {
         let forming = (b.phase == "forming" && b.finished_at.is_none())
             .then(|| self.d.landing().forming_of(b.id))
             .flatten();
-        describe_batch_with(b, h, live.as_ref(), frozen, &held, self.now, forming)
+        // A batch waiting for the one ahead has no time of its own to judge (#3231).
+        let waiting_ahead = b.finished_at.is_none()
+            && self
+                .d
+                .store
+                .batch_steps(b.id)
+                .ok()
+                .map(|rows| crate::landing::step_entries(&rows))
+                .and_then(|e| {
+                    mason_core::landing_step::current(&e)
+                        .map(|c| c.step == mason_core::landing_step::StepId::WaitingAhead)
+                })
+                .unwrap_or(false);
+        describe_batch_with(
+            b,
+            h,
+            live.as_ref(),
+            frozen,
+            &held,
+            self.now,
+            forming,
+            waiting_ahead,
+        )
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -4430,7 +4452,7 @@ fn describe_batch(
     held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
-    describe_batch_with(b, h, live, frozen, held, now, None)
+    describe_batch_with(b, h, live, frozen, held, now, None, false)
 }
 
 /// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
@@ -4444,6 +4466,7 @@ fn describe_batch_with(
     held: &[mason_store::HeldBackRow],
     now: u64,
     forming: Option<(String, u64)>,
+    waiting_ahead: bool,
 ) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
     let phase_ms = now.saturating_sub(entered_phase(b, h));
@@ -4471,6 +4494,7 @@ fn describe_batch_with(
         frozen,
         run: live,
         now,
+        waiting_ahead,
     });
     if let Some((words, _)) = &forming {
         state.text = format!("{}: {words}", state.text);
@@ -4514,6 +4538,8 @@ struct BatchFacts<'a> {
     /// What the batch's runs say, in a phase that has runs to watch.
     run: Option<&'a crate::batch_progress::Live>,
     now: u64,
+    /// The batch's current step is waiting for the batch ahead: its time is that batch's.
+    waiting_ahead: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4708,7 +4734,7 @@ fn batch_state(f: &BatchFacts) -> BatchState {
         }
         None => {
             let limit = stuck_after(f.typical_ms);
-            if live && f.phase_ms > limit {
+            if live && !f.waiting_ahead && f.phase_ms > limit {
                 stuck.push(format!(
                     "no progress for {} min in this phase (limit {} min)",
                     f.phase_ms / 60_000,
@@ -5428,6 +5454,7 @@ mod batch_state_tests {
             frozen: false,
             run: None,
             now: 0,
+            waiting_ahead: false,
         }
     }
 
@@ -5459,7 +5486,7 @@ mod batch_state_tests {
         let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
         let now = 35 * MIN;
         // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
-        let old = describe_batch_with(&b, &h, None, false, &[], now, None);
+        let old = describe_batch_with(&b, &h, None, false, &[], now, None, false);
         assert_eq!(old.state.severity, "stuck");
         // The last resolution ended a minute ago.
         let moving = describe_batch_with(
@@ -5470,6 +5497,7 @@ mod batch_state_tests {
             &[],
             now,
             Some((words.clone(), now - MIN)),
+            false,
         );
         assert_eq!(moving.state.severity, "ok", "{}", moving.state.reason);
         assert!(
@@ -5479,7 +5507,7 @@ mod batch_state_tests {
         );
         // A resolver that never returns: nothing for 31 minutes.
         let quiet =
-            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)), false);
         assert_eq!(quiet.state.severity, "stuck");
         assert!(
             quiet.state.reason.contains("no progress for 31 min"),
@@ -6466,6 +6494,33 @@ mod freeze_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_batch_waiting_ahead_is_never_stuck() {
+        // No run to watch, an hour in the phase: a merging batch is stuck, one whose current
+        // step waits for the batch ahead is not (#3231).
+        let state = |waiting_ahead| {
+            batch_state(&BatchFacts {
+                phase: "merging",
+                note: "",
+                round: 1,
+                total: 1,
+                landed: &[],
+                parked: &[],
+                phase_ms: 60 * 60_000,
+                typical_ms: None,
+                frozen: false,
+                run: None,
+                now: 0,
+                waiting_ahead,
+            })
+        };
+        let stuck = state(false);
+        assert_eq!(stuck.severity, "stuck", "{}", stuck.reason);
+        let waiting = state(true);
+        assert_eq!(waiting.severity, "ok", "{}", waiting.reason);
+        assert!(!waiting.reason.contains("no progress"), "{}", waiting.reason);
+    }
+
     use crate::config::Provider;
     use crate::moves::{pick, MoveOffer};
     use crate::providers::{Account, Billing};
