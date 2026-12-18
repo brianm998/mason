@@ -902,9 +902,10 @@ fn main() {
         let ag = p.agent();
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
+            let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
             );
             exit(0);
         }
