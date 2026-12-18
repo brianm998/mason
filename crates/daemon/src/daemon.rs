@@ -602,6 +602,10 @@ impl Daemon {
             crate::https_credentials::spawn_refresh(&d);
             d.spawn_compile_watch();
             d.spawn_red_watch();
+            // A test's daemon runs the pass by hand, on its own clock.
+            if measures_machine {
+                d.spawn_outside_push_watch();
+            }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
             crate::health::on_start(&d);
@@ -2282,6 +2286,22 @@ impl Daemon {
                 return false;
             };
             crate::redwatch::pass(&d);
+            true
+        });
+    }
+
+    /// Test a push to the base that no landing made, at once (#3172).
+    fn spawn_outside_push_watch(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "outside-push", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            crate::outside_push::pass(&d);
             true
         });
     }
