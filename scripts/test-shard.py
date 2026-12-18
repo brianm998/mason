@@ -210,7 +210,7 @@ def emit_manifest(items, helpers, out):
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copy2(f, dst)
     bins_dir = rel(os.path.dirname(os.path.dirname(items[0]["exe"]))) if items else "."
-    man = {"bins": bins_dir,
+    man = {"root": root, "bins": bins_dir,
            "items": [dict(i, exe=rel(i["exe"])) for i in items],
            "helpers": [rel(h) for h in helpers]}
     with open(os.path.join(out, "manifest.json"), "w", encoding="utf-8") as f:
@@ -218,9 +218,46 @@ def emit_manifest(items, helpers, out):
     return man
 
 
-def load_prebuilt(d):
+def own_target_root(root=None):
+    """The target directory this process builds into: CARGO_TARGET_DIR, else the suite's
+    `$HOME/.cache/mason-target/<checkout dir>` (scripts/lib-target-dir.sh)."""
+    t = os.environ.get("CARGO_TARGET_DIR")
+    if t:
+        return t
+    return os.path.join(os.path.expanduser("~"), ".cache", "mason-target", os.path.basename(root or os.getcwd()))
+
+
+def place_at_original_paths(d, man, own=None):
+    """Tests bake absolute paths at compile time (`env!("CARGO_BIN_EXE_<name>")`, the build
+    checkout's target directory), so put every file the manifest names at `<recorded root>/<rel>`
+    too. The recorded root must be this process's own target directory (same path, or the same
+    directory once links are resolved): a file is never placed anywhere else."""
+    import shutil
+    root = man.get("root")
+    if not root:
+        return
+    own = own or own_target_root()
+    if os.path.abspath(root) != os.path.abspath(own) and os.path.realpath(root) != os.path.realpath(own):
+        raise SystemExit(f"test-shard: the prebuilt tests were built in {root}, but this run's target "
+                         f"directory is {own}; refusing to place files outside it")
+    rels = [i["exe"] for i in man.get("items", [])] + list(man.get("helpers", []))
+    for rel in rels:
+        src, dst = os.path.join(d, rel), os.path.join(root, rel)
+        if os.path.lexists(dst) and os.path.samefile(src, dst):
+            continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            os.remove(dst)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+
+def load_prebuilt(d, own=None):
     """(items with absolute exe paths under `d`, bins dir) from d/manifest.json. A file the
-    manifest names that is not there is an error naming it: a shard never rebuilds."""
+    manifest names that is not there is an error naming it: a shard never rebuilds. The files are
+    also placed at the absolute paths they were built for (place_at_original_paths)."""
     try:
         with open(os.path.join(d, "manifest.json"), encoding="utf-8") as f:
             man = json.load(f)
@@ -230,6 +267,7 @@ def load_prebuilt(d):
     for path in [i["exe"] for i in items] + [os.path.join(d, h) for h in man.get("helpers", [])]:
         if not os.path.isfile(path):
             raise SystemExit(f"test-shard: prebuilt artifact is incomplete: missing {path}")
+    place_at_original_paths(d, man, own)
     return items, os.path.join(d, man.get("bins", "."))
 
 
