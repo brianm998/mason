@@ -87,6 +87,7 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the test sharder and the scripts the suites run (test-shard.py, test-parallel.py)",
     ),
     ("scripts/lib/**", "gates: helpers the gate scripts source"),
+    ("scripts/lib/e2e.sh", "gates: exit-test harness"),
     (
         "docs/config/census*",
         "gates: the config and variable census (census.tsv) and its baseline; a new row needs a reason a typed default cannot cover",
