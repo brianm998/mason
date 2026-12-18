@@ -393,6 +393,8 @@ pub struct DebtRow {
 
 /// One recorded run of a suite on a host: `(ms, wait_ms, hit, at_ms, picked)`.
 pub type PlacementRun = (u64, u64, bool, u64, u64);
+/// `(ms, hit, picked, load_gha, load_jobs)` of a recorded run (#3144).
+pub type PlacementLoad = (u64, bool, u64, u64, u64);
 
 /// A batch the landing engine formed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
