@@ -5077,10 +5077,17 @@ impl Grant {
             .filter(|l| l.holds_local_slot())
             .map(|l| l.id())
     }
-    /// For the tests of the push itself.
+    /// For the tests of the push itself: a grant that holds the runner units of any run a test
+    /// makes, since a run whose grant holds none and has no lease is not pushed (#3116).
     #[cfg(test)]
     pub fn test() -> Self {
-        Grant::attached()
+        Grant::borrowed(
+            None,
+            std::collections::BTreeMap::from([
+                (mason_scheduler::GHA.to_string(), 64),
+                (mason_scheduler::GHA_MACOS.to_string(), 64),
+            ]),
+        )
     }
 }
 
