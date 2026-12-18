@@ -79,6 +79,8 @@ fn a_count_from_finished_jobs_is_labelled_as_of() {
     // The pushed cell (what both monitors and `task show` read) carries the same lines.
     let cell = mason_daemon::progress::cell_of(&record(&w, t), mason_protocol::CellState::Part, "x");
     assert_eq!(cell.live, live);
+    // Both monitors draw the cell's `doing` line on the card: it carries the same lines.
+    assert!(cell.doing.starts_with("tests as of 10:05 UTC"), "{}", cell.doing);
 }
 
 #[test]
