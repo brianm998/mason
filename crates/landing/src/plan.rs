@@ -465,7 +465,11 @@ fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u
     }
     // The most difficult tasks the others may add: a difficult-led batch takes any number of
     // them that fit its small cap; a clean-led one takes one; a batch of untested tasks any.
-    let hard_room = if first.difficult || untested { usize::MAX } else { 1 };
+    let hard_room = if first.difficult || untested {
+        usize::MAX
+    } else {
+        1
+    };
     let pool: Vec<&Candidate> = v
         .iter()
         .copied()
