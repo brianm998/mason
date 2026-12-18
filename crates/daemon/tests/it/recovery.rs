@@ -468,7 +468,15 @@ fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prin
         let handed_off = s.task_json(0)["recovery"]["state"] == "handoff";
         brief_poll(handed_off && brief_has_retry(&s), handed_off)
     });
-    assert!(r.is_ok(), "{}", r.unwrap_err());
+    assert!(
+        r.is_ok(),
+        "{}\ntask: {:#}\nbrief: {}\ndiagnosis: {}\nalerts: {}",
+        r.unwrap_err(),
+        s.task_json(0),
+        s.mason_ok(&["task", "brief", "0"]),
+        s.mason_ok(&["task", "diagnosis", "0"]),
+        s.mason_ok(&["alerts"])
+    );
     let brief = s.mason_ok(&["task", "brief", "0"]);
     assert!(brief.contains("worktree "), "{brief}");
     assert!(brief.contains("job panicked"), "{brief}");
