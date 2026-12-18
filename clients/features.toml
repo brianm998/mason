@@ -29,6 +29,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.topbar-page-shortcuts]
+description = "Five icon buttons right after Home in the top bar: Needs you (exclamationmark.bubble, red with the count as a badge while anything needs the owner; opens the Needs you list), Task graph, Task timeline, Project view and Hosts, each shown as selected while its page is current"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The phone's tab bar and the iPad's split view have their own navigation; a follow-up"
+android = "todo"
+android_reason = "The phone's tab bar has its own navigation; a follow-up"
+
 [feature.attention-sound]
 description = "A sound when a task newly needs the owner (a question, an approval, a proposal, a failure); silent when muted, on first load, and when the project filter changes"
 swift = "done"
@@ -1313,6 +1322,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.hosts-page]
+description = "The Hosts page (mason://hosts): the node accept toggle and Nodes, the Hosts cards, then the CPU and Disk row, the same view Home shows, opened by a top-bar button"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The phone's tab bar and the iPad's split view have their own navigation; a follow-up"
+android = "todo"
+android_reason = "The phone's tab bar has its own navigation; a follow-up"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"
