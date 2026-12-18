@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The PROJECTS view (decision 2889): one card per registered project, with its task counts,
+//! releases, health, placement and what the Express button needs. It is computed for every
+//! project whatever the subscription's project filter says. The health comes from one pure
+//! function in `mason_core::project_health`; this module only gathers its facts.
+
+use crate::views::Ctx;
+use mason_core::project_health::{health, Facts};
+use mason_core::{ReleaseStepState, State};
+use mason_protocol::{
+    ProjectCard, ProjectHealth, ProjectReleaseCard, ProjectsView, StateCount,
+};
+
+/// The Project view for every registered project, the self project first.
+pub fn projects(ctx: &Ctx) -> ProjectsView {
+    let landing = ctx.landing_scoped("", &[]);
+    let self_project = crate::proposals::self_project(ctx.d).map_or_else(String::new, |(_, p)| p.id.clone());
+    let pauses = ctx.d.store.pauses(ctx.now).unwrap_or_default();
+    let known_red = crate::attention::known_red_counts(ctx.d, ctx.w, crate::daemon::now_ms());
+    let snaps = ctx.d.release_accounts();
+    let mut cards: Vec<ProjectCard> = vec![];
+    for p in ctx.d.projects().values() {
+        let name = p.id.clone();
+        let tasks: Vec<&mason_core::Task> = ctx
+            .w
+            .tasks
+            .values()
+            .filter(|t| ctx.matches(t, &name))
+            .collect();
+        let counts: Vec<StateCount> = crate::views::ORDER
+            .iter()
+            .copied()
+            .chain([State::Canceled])
+            .filter_map(|s| {
+                let n = tasks.iter().filter(|t| ctx.in_section(t, s)).count() as u32;
+                (n > 0).then(|| StateCount {
+                    state: mason_store::state_name(s).into(),
+                    count: n,
+                    wants_you: crate::views::wants_you(s),
+                    tooltip: crate::views::tooltip_of(s).into(),
+                    label: crate::views::tile_label_of(s),
+                })
+            })
+            .collect();
+        let in_flight = tasks.iter().any(|t| t.state.is_step());
+        let slow = tasks
+            .iter()
+            .filter(|t| t.state.is_step() && ctx.row(t).slow)
+            .count() as u32;
+        let mine: Vec<&mason_store::PauseRow> = pauses
+            .iter()
+            .filter(|x| x.project.is_empty() || x.project == name)
+            .collect();
+        let pause_modes: Vec<String> = mine.iter().map(|x| x.mode.clone()).collect();
+        let paused = !mine.is_empty();
+
+        let card_landing = landing.cards.iter().find(|c| c.project == name);
+        let freeze_rows: Vec<mason_store::FreezeRow> = ctx
+            .d
+            .store
+            .freezes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| f.project == name)
+            .collect();
+        let release = release_card(ctx, &name, snaps.get(&name));
+        let facts = Facts {
+            failed: tasks.iter().filter(|t| t.state == State::Failed).count() as u32,
+            stuck: tasks
+                .iter()
+                .filter(|t| t.state == State::NeedsAttention)
+                .count() as u32,
+            red_batches: card_landing.map_or(0, |c| {
+                c.batches
+                    .iter()
+                    .filter(|b| b.phase == "red" && b.running)
+                    .count() as u32
+            }),
+            red_base: freeze_rows.iter().any(|f| f.source == "ci"),
+            frozen: freeze_rows
+                .iter()
+                .find(|f| f.source != "ci")
+                .map(|f| f.reason.clone()),
+            release_failed: release.failed,
+            holds: card_landing.map_or_else(Vec::new, |c| c.holds.clone()),
+            drain_hold: card_landing.is_some_and(|c| !c.drain_hold.is_empty()),
+            testing_pause: card_landing
+                .and_then(|c| c.testing_pause.as_ref())
+                .is_some_and(|t| t.active),
+            known_red: known_red.get(&name).copied().unwrap_or(0) as u32,
+            slow,
+            release_waits: false,
+        };
+        let verdict = health(&facts);
+        cards.push(ProjectCard {
+            is_self: name == self_project,
+            paused,
+            pause_modes,
+            active: !paused && (in_flight || release.in_progress),
+            counts,
+            placement: Some(crate::place::project_placement(ctx.d, &name)),
+            health: Some(ProjectHealth {
+                level: verdict.level.name().into(),
+                line: verdict.line,
+                open: verdict.open,
+            }),
+            offer_testing_pause: card_landing.is_some_and(|c| c.offer_testing_pause),
+            offer_reason: card_landing.map_or_else(String::new, |c| c.offer_reason.clone()),
+            testing_pause: card_landing.and_then(|c| c.testing_pause.clone()),
+            release: Some(release),
+            project: name,
+        });
+    }
+    // The self project first; the rest keep the registry's order.
+    cards.sort_by_key(|c| !c.is_self);
+    ProjectsView { cards }
+}
+
+/// The release part of a card: configured, a build running (train, version, step) and the
+/// latest result.
+fn release_card(
+    ctx: &Ctx,
+    project: &str,
+    snap: Option<crate::releases::accounting::ProjectSnap>,
+) -> ProjectReleaseCard {
+    let v = crate::releases::view::releases_view(ctx.w, project, snap);
+    let configured = v.setup == mason_protocol::SetupState::SetupConfigured as i32;
+    let mut out = ProjectReleaseCard {
+        configured,
+        ..Default::default()
+    };
+    if !configured {
+        return out;
+    }
+    let pid = ctx.w.projects.values().find(|p| p.name == project).map(|p| p.id);
+    let records: Vec<&mason_core::BuildRecord> = ctx
+        .w
+        .releases
+        .values()
+        .filter(|r| Some(r.project) == pid)
+        .collect();
+    if let Some(r) = records
+        .iter()
+        .filter(|r| !r.finished() && r.cancel_reason.is_empty())
+        .max_by_key(|r| r.id)
+    {
+        out.in_progress = true;
+        out.train = r.train.clone();
+        out.version = r.version.clone();
+        out.step = r
+            .steps
+            .iter()
+            .rev()
+            .find(|s| s.state == ReleaseStepState::Started)
+            .or(r.steps.last())
+            .map_or_else(String::new, |s| s.name.clone());
+    }
+    let latest_finished = records.iter().filter(|r| r.finished()).max_by_key(|r| r.id);
+    if let Some(r) = latest_finished {
+        out.failed = v.trains.iter().any(|t| t.phase == "failed");
+        out.latest = if out.failed {
+            format!("{} build {} failed", r.version, r.build)
+        } else {
+            format!("{} build {}", r.version, r.build)
+        };
+    }
+    out
+}

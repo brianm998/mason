@@ -127,18 +127,36 @@ pub struct NodeSeat<'a> {
 
 /// The one time limit of a whole split check (#2031): the suite's limit counted from the start of
 /// the first shard, and longer by the time shards waited for a runner or a slot.
+///
+/// A run that builds once (decision 2925) has the build's own allowance beside the limit: the
+/// limit counts from the moment the tests start ([`Budget::tests_started`]), and until then only
+/// what the build used beyond its allowance counts against it.
 pub struct Budget {
     start: Instant,
     limit: Duration,
+    build: Duration,
     waited_ms: AtomicU64,
+    tests_at: Mutex<Option<Instant>>,
 }
 
 impl Budget {
     pub fn new(limit: Duration) -> Self {
+        Self::new_at(Instant::now(), limit, Duration::ZERO)
+    }
+
+    /// A budget with an allowance for the build.
+    pub fn with_build(limit: Duration, build: Duration) -> Self {
+        Self::new_at(Instant::now(), limit, build)
+    }
+
+    /// The same, started at `start` (for a test that drives the clock).
+    pub fn new_at(start: Instant, limit: Duration, build: Duration) -> Self {
         Budget {
-            start: Instant::now(),
+            start,
             limit,
+            build,
             waited_ms: AtomicU64::new(0),
+            tests_at: Mutex::new(None),
         }
     }
 
@@ -148,10 +166,66 @@ impl Budget {
             .fetch_add(d.as_millis() as u64, Ordering::SeqCst);
     }
 
+    /// The tests have started: the limit counts from now. Only the first call counts.
+    pub fn tests_started(&self) {
+        self.tests_started_at(Instant::now());
+    }
+
+    pub fn tests_started_at(&self, now: Instant) {
+        self.tests_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(now);
+    }
+
+    /// Reads a runner's output for the line that says its tests started ([`TESTS_START`]).
+    pub fn note_output_at(&self, now: Instant, bytes: &[u8]) {
+        let marker = TESTS_START.as_bytes();
+        if bytes.windows(marker.len()).any(|w| w == marker) {
+            self.tests_started_at(now);
+        }
+    }
+
+    pub fn note_output(&self, bytes: &[u8]) {
+        self.note_output_at(Instant::now(), bytes);
+    }
+
+    /// How long the build took: from the start to the tests starting. `None` before that.
+    pub fn build_elapsed(&self) -> Option<Duration> {
+        let t = (*self.tests_at.lock().unwrap_or_else(|e| e.into_inner()))?;
+        Some(t.saturating_duration_since(self.start))
+    }
+
+    /// What the build may take on top of the limit; none once the tests have started.
+    pub fn build_allowance(&self) -> Duration {
+        if self
+            .tests_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+        {
+            Duration::ZERO
+        } else {
+            self.build
+        }
+    }
+
     /// What is left of the limit; zero once it has ended.
     pub fn remaining(&self) -> Duration {
-        (self.limit + Duration::from_millis(self.waited_ms.load(Ordering::SeqCst)))
-            .saturating_sub(self.start.elapsed())
+        self.remaining_at(Instant::now())
+    }
+
+    pub fn remaining_at(&self, now: Instant) -> Duration {
+        let total = self.limit + Duration::from_millis(self.waited_ms.load(Ordering::SeqCst));
+        let tests_at = *self.tests_at.lock().unwrap_or_else(|e| e.into_inner());
+        let used = match tests_at {
+            Some(t) => now.saturating_duration_since(t),
+            // Before the tests start, the build's allowance is not the tests' time.
+            None => now
+                .saturating_duration_since(self.start)
+                .saturating_sub(self.build),
+        };
+        total.saturating_sub(used)
     }
 }
 
@@ -592,7 +666,7 @@ pub fn execute_split(
                         continue;
                     }
                     let mut job = jobs[i].clone();
-                    job.limit = job.limit.min(left);
+                    job.limit = job.limit.min(left + budget.build_allowance());
                     let mut waited = 0u32;
                     let r = loop {
                         let started = std::cell::Cell::new(false);
@@ -783,6 +857,200 @@ pub fn mark_not_run(f: &mut Finished, shards: &[u32]) {
     f.output.push_str(&format!(
         "shards {shards:?} not run: the check's time limit ended before they could start\n"
     ));
+}
+
+// ---- a node's share built once (decision 2925) ---------------------------------------------
+
+/// The line a node job prints when its build is over and the first shard's tests start. The
+/// check's limit counts from it ([`Budget::tests_started`]).
+pub const TESTS_START: &str = "mason-share: tests start";
+
+/// Where the node's shared build is kept for shards that run in different slots: a directory of
+/// the node, named by the run. The build job prunes what is older than a day.
+const SHARED_ROOT: &str = "${MASON_NODE_PREBUILT_ROOT:-$HOME/.cache/mason-prebuilt}";
+
+/// Whether a suite's shard command can build once: only `scripts/test-shard.py` takes a
+/// manifest (`MASON_EMIT_MANIFEST`) and a prebuilt directory (`MASON_PREBUILT`).
+pub fn builds_once(shard_command: &str) -> bool {
+    shard_command.contains("test-shard.py")
+}
+
+/// What a node's build may take, on top of the check's limit, from what the last build of the
+/// suite took there: twice that, between 5 and 40 minutes; 20 minutes with no record.
+pub fn build_allowance(recorded: Option<Duration>) -> Duration {
+    match recorded {
+        Some(r) => (r * 2).clamp(Duration::from_secs(300), Duration::from_secs(2400)),
+        None => Duration::from_secs(1200),
+    }
+}
+
+/// `shard_command` with `MASON_EMIT_MANIFEST` set: it builds, copies the executables to `dir`
+/// and exits.
+fn emit_command(shard_command: &str, dir: &str) -> String {
+    format!("MASON_EMIT_MANIFEST=\"{dir}\" {shard_command}")
+}
+
+/// One job's command that runs shards `shards` of `total` in turn from the build in `dir`, each
+/// between marker lines [`parts_of`] reads.
+fn loop_command(shard_command: &str, shards: &[u32], total: u32, dir: &str) -> String {
+    let list: Vec<String> = shards.iter().map(u32::to_string).collect();
+    format!(
+        "rc=0\necho '{TESTS_START}'\nfor k in {}; do\n  echo \"mason-share: shard $k begin\"\n  \
+         ( MASON_SHARD=$k MASON_SHARDS={total} MASON_PREBUILT=\"{dir}\" {shard_command} )\n  \
+         c=$?\n  echo \"mason-share: shard $k end $c\"\n  [ $c -eq 0 ] || rc=1\ndone\nexit $rc\n",
+        list.join(" ")
+    )
+}
+
+/// The shards' results out of the output of a job made by [`run_node_share`]: one part for each
+/// shard that began, with its own output and exit status (a shard that did not end has code 1).
+pub fn parts_of(output: &str) -> Vec<Part> {
+    let mut parts: Vec<Part> = vec![];
+    let mut open: Option<usize> = None;
+    for line in output.split_inclusive('\n') {
+        let t = line.trim_end();
+        if let Some(rest) = t.strip_prefix("mason-share: shard ") {
+            let mut w = rest.split_whitespace();
+            if let (Some(n), Some(what)) = (w.next().and_then(|n| n.parse::<u32>().ok()), w.next()) {
+                match what {
+                    "begin" => {
+                        parts.push(Part {
+                            shard: n,
+                            listed: 0,
+                            code: 1,
+                            signal: 0,
+                            output: String::new(),
+                            run_s: 0,
+                            build_s: 0,
+                        });
+                        open = Some(parts.len() - 1);
+                        continue;
+                    }
+                    "end" => {
+                        if let (Some(i), Some(c)) =
+                            (open.take(), w.next().and_then(|c| c.parse::<i32>().ok()))
+                        {
+                            parts[i].code = c;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if t == TESTS_START {
+            continue;
+        }
+        if let Some(i) = open {
+            parts[i].output.push_str(line);
+        }
+    }
+    parts
+}
+
+/// What runs jobs on the node: [`execute_split`], or a fake.
+pub type Exec<'a> = dyn Fn(&[RunSpec], usize) -> Result<SplitRun, Fail> + 'a;
+
+/// A node's share of a split check (`mine`: its shard jobs from [`split`]) as builds-once work
+/// (decision 2925), run through `exec` (the real one is [`execute_split`]):
+///
+/// - with room for one job (`width` 1) the whole share is one job in one slot: it builds once,
+///   then runs each shard from that build and reports each between markers;
+/// - with room for more, one job builds once into a directory of the node and the shards run as
+///   jobs from it, so no shard builds;
+/// - a share of one shard, or a command that is not `test-shard.py`, runs as it did.
+///
+/// The build has its own allowance in `budget`: the tests' limit counts from when they start.
+pub fn run_node_share(
+    mine: &[RunSpec],
+    width: usize,
+    total: u32,
+    shard_command: &str,
+    budget: &Budget,
+    exec: &Exec<'_>,
+) -> Result<SplitRun, Fail> {
+    if mine.len() < 2 || !builds_once(shard_command) {
+        return exec(mine, width);
+    }
+    let shards: Vec<u32> = mine
+        .iter()
+        .enumerate()
+        .map(|(i, j)| j.only.first().copied().unwrap_or(i as u32 + 1))
+        .collect();
+    let prefix = mine[0]
+        .id
+        .rsplit_once("-j")
+        .map_or(mine[0].id.as_str(), |(p, _)| p)
+        .to_string();
+    let allowance = budget.build_allowance();
+    if width <= 1 {
+        let dir = "$PWD/.mason/prebuilt";
+        let mut job = mine[0].clone();
+        job.id = format!("{prefix}-s{}", shards[0]);
+        job.only = shards.clone();
+        job.build = Some(emit_command(shard_command, dir));
+        job.command = loop_command(shard_command, &shards, total, dir);
+        job.limit += allowance;
+        let mut run = exec(&[job], 1)?;
+        if let Outcome::Done(f) = &mut run.outcome {
+            let parts = parts_of(&f.output);
+            if !parts.is_empty() {
+                let begun: Vec<u32> = parts.iter().map(|p| p.shard).collect();
+                let late: Vec<u32> = shards
+                    .iter()
+                    .copied()
+                    .filter(|s| !begun.contains(s))
+                    .collect();
+                if f.code == 0 && parts.iter().any(|p| p.code != 0) {
+                    f.code = 1;
+                }
+                f.parts = parts;
+                f.ran_on = format!("{}; built once", f.ran_on);
+                if f.timed_out {
+                    mark_not_run(f, &late);
+                }
+            }
+        }
+        return Ok(run);
+    }
+    let dir = format!("{SHARED_ROOT}/{prefix}");
+    let mut build = mine[0].clone();
+    build.id = format!("{prefix}-b{}", shards[0]);
+    build.build = None;
+    build.command = format!(
+        "find \"{SHARED_ROOT}\" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {{}} + 2>/dev/null; {}",
+        emit_command(shard_command, &dir)
+    );
+    build.limit += allowance;
+    let built = exec(&[build], 1)?;
+    match built.outcome {
+        Outcome::Done(f) if f.code == 0 && f.signal == 0 && !f.timed_out => {
+            budget.tests_started();
+        }
+        // A build that did not finish is the whole share's result: no shard ran.
+        Outcome::Done(mut f) => {
+            f.parts = vec![];
+            return Ok(SplitRun {
+                outcome: Outcome::Done(f),
+                unstarted: vec![],
+            });
+        }
+        other => {
+            return Ok(SplitRun {
+                outcome: other,
+                unstarted: vec![],
+            })
+        }
+    }
+    let jobs: Vec<RunSpec> = mine
+        .iter()
+        .map(|j| {
+            let mut j = j.clone();
+            j.command = format!("MASON_PREBUILT=\"{dir}\" {shard_command}");
+            j
+        })
+        .collect();
+    exec(&jobs, width)
 }
 
 // ---- passes kept by the coordinator (#1252) ------------------------------------------------

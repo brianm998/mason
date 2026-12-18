@@ -205,7 +205,7 @@ public struct PushExplainView: View {
 
     public var body: some View {
         VStack(spacing: 20) {
-            Image(systemName: "bell.badge").font(.system(size: 48))
+            Image(systemName: "bell.badge").font(.largeTitle)
             Text("Get told when MASON needs you").font(.title2.bold()).multilineTextAlignment(.center)
             Text("MASON can send a notification when a task needs your decision, a task fails or a landing stops, or the daemon goes down. Tapping one opens that task. You can turn this off in Settings.")
                 .multilineTextAlignment(.center)

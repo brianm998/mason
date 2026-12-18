@@ -103,6 +103,22 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         if facts.live.is_some() || facts.waiting.is_some() {
             continue;
         }
+        // Say what the step was waiting for, before it starts again.
+        let suite = d
+            .progress_of_task(t.id)
+            .into_iter()
+            .map(|p| p.step)
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| "test".into());
+        let quiet_min = now.saturating_sub(run.started_at.0) / 60_000;
+        if let Some(id) = w.open_run(t.id) {
+            d.progress_report(id, |p, at| {
+                p.set_message(
+                    &format!("no job running for {suite}; step open {quiet_min} min"),
+                    at,
+                )
+            });
+        }
         let ask = crate::http::RetryAsk {
             to: Some("test".into()),
             seen: Some(crate::http::latest_run(w, TaskId(t.id.0))),

@@ -12,6 +12,10 @@ public enum MasonTokens {
     public static let colorLightAttentionTint = "#FDECEC"
     public static let colorLightSlow = "#C98200"
     public static let colorLightOk = "#1E8E4E"
+    public static let colorLightProjectOk = "#E3F5E8"
+    public static let colorLightProjectWarn = "#FFF1B8"
+    public static let colorLightProjectError = "#FBD5D5"
+    public static let colorLightProjectInactive = "#DDE0E4"
     public static let colorLightBorder = "#D7DBE0"
     public static let colorLightCpu1 = "#0072B2"
     public static let colorLightCpu2 = "#E69F00"
@@ -48,6 +52,10 @@ public enum MasonTokens {
     public static let colorDarkAttentionTint = "#3A1F1F"
     public static let colorDarkSlow = "#E2A93B"
     public static let colorDarkOk = "#4CC38A"
+    public static let colorDarkProjectOk = "#1D3A2A"
+    public static let colorDarkProjectWarn = "#3F3817"
+    public static let colorDarkProjectError = "#4A2020"
+    public static let colorDarkProjectInactive = "#2C3137"
     public static let colorDarkBorder = "#2C3137"
     public static let colorDarkCpu1 = "#4DA3E0"
     public static let colorDarkCpu2 = "#F2B632"
@@ -90,6 +98,7 @@ public enum MasonTokens {
     public static let sizeTextSmall = 12
     public static let sizeTextTitle = 18
     public static let sizeTextCount = 24
+    public static let sizeTextDisplay = 40
     public static let sizeProgressCell = 14
     public static let sizeMascotIconSmall = 20
     public static let sizeMascotIcon = 24

@@ -1090,7 +1090,7 @@ async fn move_task(
     let d2 = d.clone();
     let account = d
         .pool
-        .run(move || crate::moves::request(&d2, id, to.as_deref()))
+        .run(move || crate::moves::request(&d2, id, to.as_deref(), true))
         .await
         .map_err(pool_err)?
         .map_err(|e| (StatusCode::CONFLICT, Json(json!({"error": e}))))?;
