@@ -1956,7 +1956,7 @@ fn rooms_inner(
                 rooms,
                 k,
                 gh,
-                &|nid| crate::placetimes::samples(d, project, k, nid),
+                &|nid| crate::placetimes::samples_at_load(d, project, k, nid),
                 &|r| u64::from(r.free == 0),
                 pool_wait,
                 cfg.slower_max_pct > 0,
