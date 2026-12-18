@@ -195,8 +195,10 @@ fn a_push_without_units_is_refused_and_logged() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     assert!(run_refs(&bare).trim().is_empty(), "nothing was pushed");
-    assert!(
-        !mason_daemon::remote::record_path(&logs, "t7r1-check-ios-unit0").exists(),
-        "no record of a run that was never made"
-    );
+    let records = std::fs::read_dir(&logs).map_or(0, |d| {
+        d.flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".remote"))
+            .count()
+    });
+    assert_eq!(records, 0, "no record of a run that was never made");
 }
