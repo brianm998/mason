@@ -190,7 +190,8 @@ impl SuiteProbe for WorktreeProbe {
             mason_landing::git::run(
                 &p.path,
                 &["worktree", "add", "--detach", &wt.to_string_lossy(), base],
-            )?;
+            )
+            .map_err(|e| e.to_string())?;
         }
         let log_dir = d
             .cfg
