@@ -6,6 +6,7 @@ set -euo pipefail
 pat='std::(time|fs|net|process|thread|env|io|sync::mpsc)|SystemTime|Instant::now|tokio|async_std|rand::|getrandom|println!|eprintln!|dbg!|File::|TcpStream|UdpSocket'
 bad=0
 for d in "$@"; do
-  if grep -rnE "$pat" --include='*.rs' "$d"; then bad=1; fi
+  # std::net::IpAddr only parses and formats addresses (no socket), so it is allowed.
+  if grep -rnE "$pat" --include='*.rs' "$d" | grep -vE 'std::net::IpAddr'; then bad=1; fi
 done
 exit $bad
