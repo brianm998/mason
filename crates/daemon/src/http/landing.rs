@@ -293,7 +293,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     let lands = crate::landing_eta::queue_texts(
                         &d2,
                         &name,
-                        groups.as_ref().map_or(0, Vec::len),
+                        &pid.map_or_else(Vec::new, |pid| {
+                            crate::landing::group_kinds(&d2, pid, groups.as_deref().unwrap_or(&[]))
+                        }),
                         &running,
                         now,
                     );
