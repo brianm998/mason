@@ -191,3 +191,14 @@ writes: the status says `1 marked landed: already on the base`. That is the merg
 purpose, so the check now accepts either line. Everything else the test asserts is unchanged
 (the clean commit once on the remote, the culprit never landed and parked, nothing left on the
 host, the clean task recorded as merged). The module passes whole, twice.
+
+### Red 6: `landing_postland_revert::a_red_that_does_not_reproduce_files_fix_or_revert`
+
+Merge: #3132 (3050dfd3fa, post-land run runs only what the landed range touched). The test lands
+`a/x.txt` and expects the post-land run to run its flaky `integration` suite. Since #3132 the run
+is the impact pick of the landed range, and the landing world's impact map maps `a/**` to `alpha`
+only, so `integration` was not picked, the run was green with nothing run and no "Fix or revert"
+task was filed (900 s wait). The behaviour change was the merge's stated purpose, so the test is
+updated: its definition tweak maps `a/**` to `alpha` and `integration`, as `postland_narrow.rs`
+does for its control case. The assertions are unchanged (landed, one fix task, nothing reverted,
+no reopen).

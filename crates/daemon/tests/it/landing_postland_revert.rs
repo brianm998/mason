@@ -96,7 +96,14 @@ fn a_red_that_does_not_reproduce_files_fix_or_revert() {
         &[("flaky.sh", &flaky)],
         false,
         &|d| {
+            // The post-land run runs what the landed range's impact picks (#3132): `a/**` also
+            // picks `integration`, so the flaky suite is the one that runs for this landing.
             d.replacen(
+                "\"a/**\" = [\"alpha\"]",
+                "\"a/**\" = [\"alpha\", \"integration\"]",
+                1,
+            )
+            .replacen(
                 "command = \"sh checks.sh integration\"",
                 "command = \"sh flaky.sh\"",
                 1,
