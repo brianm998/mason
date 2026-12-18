@@ -34,7 +34,7 @@ fn a_codex_limit_hold_carries_the_reset_from_the_message() {
         "scratch",
         "true",
         &format!(
-            "provider = \"codex\"\ncodex_bin = \"{}\"\nauto_retry = false\n",
+            "provider = \"codex\"\nagents = [\"codex\"]\ncodex_bin = \"{}\"\nauto_retry = false\n",
             bin("mason-adapters", "fake-codex").display()
         ),
     );
