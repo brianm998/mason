@@ -42,7 +42,7 @@ class TestingPauseUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TestingPauseDialogView(d) { d = it } } }
         onNodeWithTag("testing-pause:title").assertTextEquals("Pause testing for mason while its queue lands?")
         onNodeWithTag("testing-pause:count:waiting").assertTextEquals("31 tasks, 1 important")
-        onNodeWithTag("testing-pause:full-test").assertIsDisplayed()
+        onNodeWithTag("testing-pause:full-test").performScrollTo().assertIsDisplayed()
         onNodeWithTag("testing-pause:scope:all").performClick()
         onNodeWithTag("testing-pause:set:until_empty").performClick()
         onNodeWithTag("testing-pause:batch:16").performClick()
