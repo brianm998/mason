@@ -5213,6 +5213,24 @@ fn fallback_lease_as(
         return Ok(Some(l));
     }
     let short = grant.shortfall(uses);
+    // A coordinator-only Mac grants none of its own slots: what is short there is never served
+    // here, so only what a node or the GitHub pool can grant is queued for (#3189).
+    let short = if crate::place::coordinator_only(d) {
+        let asked = !short.is_empty();
+        let kept = coordinator_shortfall(&short, |c| d.broker.limit(c));
+        if asked && kept.is_empty() {
+            return Err(format!(
+                "{label}: needs only this machine's slots, which a coordinator-only Mac never \
+                 grants; waiting for a node or GitHub"
+            ));
+        }
+        kept
+    } else {
+        short
+    };
+    let _wait = (crate::place::coordinator_only(d) && !short.is_empty())
+        .then(|| task.map(|t| crate::remote_runs::waiting(d, t.0, "test_step", "place:units")))
+        .flatten();
     let Some((needs, rank, who)) = fallback_request(d, project, task, &short, flexible) else {
         if !uses.is_empty() {
             tracing::info!(project, %label, ?uses, "running here under the slots the run already holds");
@@ -5237,6 +5255,19 @@ fn fallback_lease_as(
             format!("{label}: the wait for this machine's slots was ended")
         }
     })
+}
+
+/// Under `[nodes] coordinator_only`, the part of a shortfall that can ever be granted: the
+/// classes whose limit on this Mac is 0 are left out, since no wait here serves them. Pure.
+pub(crate) fn coordinator_shortfall(
+    short: &std::collections::BTreeMap<String, u32>,
+    limit: impl Fn(&str) -> Option<u32>,
+) -> std::collections::BTreeMap<String, u32> {
+    short
+        .iter()
+        .filter(|(c, _)| limit(c) != Some(0))
+        .map(|(c, n)| (c.clone(), *n))
+        .collect()
 }
 
 fn task_alive(d: &Daemon, task: Option<mason_core::TaskId>) -> bool {
@@ -7554,6 +7585,18 @@ pub(crate) fn run_retrying_check(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coordinator_only_never_falls_back_to_this_machine() {
+        let short: std::collections::BTreeMap<String, u32> =
+            [("test-suite".to_string(), 1), ("gha".to_string(), 2)].into();
+        let limit = |c: &str| Some(if c == "test-suite" { 0 } else { 8 });
+        let kept = super::coordinator_shortfall(&short, limit);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["gha"]);
+        // Only this machine's slots short: nothing is left to queue for.
+        let only: std::collections::BTreeMap<String, u32> = [("compile".to_string(), 1)].into();
+        assert!(super::coordinator_shortfall(&only, |_| Some(0)).is_empty());
+    }
+
     #[test]
     fn client_unit_suites_get_their_toolchains() {
         assert_eq!(super::toolchains("android-unit"), vec!["java"]);
