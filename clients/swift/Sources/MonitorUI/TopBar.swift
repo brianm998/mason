@@ -23,6 +23,35 @@ struct TopBar: View {
     nonisolated(unsafe) static var evaluations = 0
     #endif
 
+    /// The icon buttons after Home: needs you (red with a badge while anything does), graph, timeline, projects, hosts.
+    func pageShortcuts(columns: Int) -> some View {
+        let rows = stride(from: 0, to: TopBarShortcut.all.count, by: columns).map { Array(TopBarShortcut.all[$0..<min($0 + columns, TopBarShortcut.all.count)]) }
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) { ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+          HStack(spacing: theme.spacingSmall) {
+            ForEach(row, id: \.identifier) { sc in
+                let look = sc.identifier == "nav:needs-you" ? TopBarShortcut.needsYouLook(attention: model.attention) : nil
+                Button { model.go(sc.page) } label: {
+                    Image(systemName: sc.symbol)
+                        .foregroundStyle(look?.useAttentionColour == true ? theme.attention : Color.primary)
+                        .overlay(alignment: .topTrailing) {
+                            if let b = look?.badge {
+                                Text(b).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                                    .lineLimit(1).fixedSize().offset(x: 8, y: -8)
+                            }
+                        }
+                        .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(sc.isSelected(current: model.page) ? Color.accentColor : Color.clear, lineWidth: 2))
+                .touchTarget().hint(sc.help)
+                .accessibilityIdentifier(sc.identifier)
+                .accessibilityAddTraits(sc.isSelected(current: model.page) ? .isSelected : [])
+            }
+          }
+        } }
+        .fixedSize()
+    }
+
     var body: some View {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
@@ -53,10 +82,22 @@ struct TopBar: View {
     @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
             topBarMascot
-            // Home on top; back and forward in a row under it.
+            // Home on top; back and forward in a row under it; the page shortcuts after Home.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Button { model.goHome() } label: { Label("Home", systemImage: "house") }
-                    .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                // One row after Home while there is room; two columns under Back and Forward in the
+                // narrowest form, so the bar still fits the window's minimum width.
+                if squeeze {
+                    Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                        .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                } else {
+                    HStack(spacing: theme.spacingSmall) {
+                        Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                            .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                        #if os(macOS)
+                        pageShortcuts(columns: 5)
+                        #endif
+                    }
+                }
                 HStack(spacing: theme.spacingSmall) {
                     Button { model.goBack() } label: { Image(systemName: "chevron.left") }
                         .keyboardShortcut("[", modifiers: .command).disabled(!model.canGoBack).touchTarget().hint("Back (⌘[)")
@@ -65,6 +106,9 @@ struct TopBar: View {
                         .keyboardShortcut("]", modifiers: .command).disabled(!model.canGoForward).touchTarget().hint("Forward (⌘])")
                         .accessibilityIdentifier("nav:forward")
                 }
+                #if os(macOS)
+                if squeeze { pageShortcuts(columns: 2) }
+                #endif
             }
             .buttonStyle(.bordered)
 

@@ -1174,6 +1174,7 @@ s317.sh	wrapper	-	fn llm_holders ;; llm_holders ;; failed on all 2 runs: alpha ;
 s318.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/tests/portable-timeout.sh
 s320.sh	cargo-manifest	-p mason-pipeline --bin mason open_session_tests ;; -p mason-daemon --test it the_resume_command_is_the_providers_own	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s321.sh	cargo+text	-p mason-daemon --test it views_are_stamped_and_none_for_the_old_project	string project = 10;	n	n	-	-
+s3217.sh	e2e	-	-	n	n	-	-
 s322.sh	cargo-manifest	-p mason-daemon --lib batch_phase_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s324.sh	cargo-manifest	-p mason-core --lib -- notify::tests::spoken_subject_is_project_issue notify::tests::no_all_capitals	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s325.sh	cargo-manifest	-p mason-store codec	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

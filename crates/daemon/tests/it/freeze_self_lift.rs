@@ -74,6 +74,8 @@ fn a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task() {
     let t = now();
     for i in 0..21 {
         let test = format!("t_{i}");
+        // Causes are counted by first_error (#3171): 21 distinct errors are 21 causes.
+        let err = format!("e{i}");
         d.store
             .ledger_seen_red_with(
                 "integration",
@@ -81,7 +83,7 @@ fn a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task() {
                 "base",
                 "0123456789abcdef",
                 t,
-                "e",
+                &err,
                 "scratch",
                 t + mason_store::KNOWN_RED_TTL_MS,
             )

@@ -47,6 +47,19 @@ public struct Theme {
     public var projectWarn: Color { c(MasonTokens.colorLightProjectWarn, MasonTokens.colorDarkProjectWarn) }
     public var projectError: Color { c(MasonTokens.colorLightProjectError, MasonTokens.colorDarkProjectError) }
     public var projectInactive: Color { c(MasonTokens.colorLightProjectInactive, MasonTokens.colorDarkProjectInactive) }
+    public var ciGreen: Color { c(MasonTokens.colorLightCiGreen, MasonTokens.colorDarkCiGreen) }
+    public var ciRunning: Color { c(MasonTokens.colorLightCiRunning, MasonTokens.colorDarkCiRunning) }
+    public var ciRed: Color { c(MasonTokens.colorLightCiRed, MasonTokens.colorDarkCiRed) }
+    public var ciMuted: Color { c(MasonTokens.colorLightCiMuted, MasonTokens.colorDarkCiMuted) }
+    public var ciRedBackground: Color { c(MasonTokens.colorLightCiRedBackground, MasonTokens.colorDarkCiRedBackground) }
+    public func ciDot(_ t: CiCardTone) -> Color {
+        switch t {
+        case .green: return ciGreen
+        case .running, .rerunning: return ciRunning
+        case .red: return ciRed
+        case .unknown, .none: return ciMuted
+        }
+    }
     public var border: Color { c(MasonTokens.colorLightBorder, MasonTokens.colorDarkBorder) }
 
     /// A CPU share's colour by `CpuRow.color`: "1"..."10" for tasks, or "masond", "monitor", "sccache", "other".

@@ -35,6 +35,7 @@ struct MainPane: View {
             case .graph: TaskGraphPage(model: model)
             case .timeline: TimelinePage(model: model)
             case .projects: ProjectsPage(model: model)
+            case .hosts: HostsPage(model: model)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name)
             }
@@ -207,18 +208,7 @@ struct HomePage: View {
                     PlacementControl(model: model, scope: .global)
                     if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
                 }
-                // Read in views of their own, so the polling does not redraw this page.
-                NodeAcceptToggle(model: model)
-                NodesPoller(model: model)
-
-                CpuDiskRow(stacked: compact, spacing: theme.spacingLarge) {
-                    CpuSection(model: model, cpu: model.cpu, open: { model.go(.section("cpu")) })
-                    DiskSection(model: model, disk: model.disk, open: { model.go(.section("disk")) })
-                }
-
-                NodesSection(model: model)
-
-                HostsSection(model: model, compact: compact)
+                HostsContent(model: model, compact: compact)
 
                 if let h = model.home, h.hasCompilation {
                     CompilationSection(model: model, c: h.compilation, open: { model.go(.section("compilation")) })
@@ -1014,7 +1004,11 @@ struct ProjectLandingCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(card.project).font(theme.title())
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.project).font(theme.title())
+                Spacer(minLength: 0)
+                ExpressButton(model: model, project: card.project)
+            }
             if let h = LandingCards.drainHold(card) {
                 Text(h).font(theme.body()).foregroundStyle(theme.attention)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1044,9 +1038,9 @@ struct ProjectLandingCard: View {
             if !card.mode.isEmpty && card.mode != "default" {
                 Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
             }
+            TestingPausedPill(model: model, project: card.project)
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
-            ExpressButton(model: model, project: card.project)
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
             if !card.debts.isEmpty {

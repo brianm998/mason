@@ -156,6 +156,9 @@ pub struct DaemonConfig {
     pub filer_storm_limit: usize,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// How loaded the pipeline must be before a test step defers its indirect tests (`[flow]`
+    /// in `daemon.toml`, #3139).
+    pub flow: FlowCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
     pub task_budget: TaskBudgetCfg,
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
@@ -910,11 +913,22 @@ pub struct NodesCfg {
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
     pub queued_move_after_s: u64,
+    /// `[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's
+    /// expected finish is within this many percent of GitHub's (#3127).
+    pub node_prefer_pct: u32,
+    /// `home_wait = 300`: how long a step's home node may stay full before the step moves its
+    /// home (to another node, else GitHub) for the rest of the step (#3155).
+    pub home_wait_s: u64,
 }
+
+/// The default of [`NodesCfg::node_prefer_pct`].
+pub const NODE_PREFER_PCT: u32 = 25;
 
 /// The defaults of [`NodesCfg::stale_hold_grace_s`] and [`NodesCfg::queued_move_after_s`].
 pub const STALE_HOLD_GRACE_S: u64 = 180;
 pub const QUEUED_MOVE_AFTER_S: u64 = 120;
+/// The default of [`NodesCfg::home_wait_s`].
+pub const HOME_WAIT_S: u64 = 300;
 
 /// The default of [`NodesCfg::slower_max_pct`].
 pub const SLOWER_MAX_PCT: u32 = 150;
@@ -938,6 +952,8 @@ impl Default for NodesCfg {
             slower_max_pct: SLOWER_MAX_PCT,
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
+            node_prefer_pct: NODE_PREFER_PCT,
+            home_wait_s: HOME_WAIT_S,
         }
     }
 }
@@ -1008,6 +1024,18 @@ pub fn valid_host_port(h: &str) -> bool {
 pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
     let mut cfg = NodesCfg::default();
+    if let Some(o) = doc.get("order") {
+        let t = o
+            .as_table_like()
+            .ok_or("daemon.toml: `order` must be a table: [order]")?;
+        if let Some(v) = t.get("node_prefer_pct") {
+            cfg.node_prefer_pct = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
+                as u32;
+        }
+    }
     let Some(item) = doc.get("nodes") else {
         return Ok(cfg);
     };
@@ -1085,6 +1113,11 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
             "queued_move_after" => {
                 cfg.queued_move_after_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
                     "daemon.toml: nodes.queued_move_after must be a whole number of seconds from 0 to 86400 (0: never move a queued run)",
+                )? as u64
+            }
+            "home_wait" => {
+                cfg.home_wait_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
+                    "daemon.toml: nodes.home_wait must be a whole number of seconds from 0 to 86400",
                 )? as u64
             }
             "coordinator_only" => {
@@ -1450,6 +1483,48 @@ pub fn load_newproject(config_dir: &Path) -> Result<NewProjectCfg, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_newproject(&t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NewProjectCfg::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
+/// `[flow]` in `daemon.toml`: the load at which a task's test step runs only its direct tests and
+/// owes the rest as a deferred debt (#3139). A level of 0 turns that signal off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCfg {
+    /// Requests waiting for GitHub runner units, task work only; at or over this the step defers.
+    pub runners_waiting: usize,
+    /// Requests of any kind waiting for a slot; at or over this the step defers.
+    pub tasks_waiting: usize,
+}
+
+/// `[flow]`: `runners_waiting` and `tasks_waiting`, whole numbers.
+pub fn parse_flow(text: &str) -> Result<Option<FlowCfg>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("flow") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [flow] must be a table")?;
+    let mut c = FlowCfg::default();
+    for (k, v) in t.iter() {
+        let n = v
+            .as_integer()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("daemon.toml: flow.{k} must be a whole number"))?;
+        match k {
+            "runners_waiting" => c.runners_waiting = n,
+            "tasks_waiting" => c.tasks_waiting = n,
+            other => return Err(format!("daemon.toml: flow.{other} is not a known key")),
+        }
+    }
+    Ok(Some(c))
+}
+
+pub fn load_flow(config_dir: &std::path::Path) -> Result<Option<FlowCfg>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_flow(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
@@ -1832,6 +1907,7 @@ impl DaemonConfig {
             idle_end_h: DEFAULT_IDLE_END_H,
             filer_storm_limit: 5,
             health: HealthCfg::default(),
+            flow: FlowCfg::default(),
             task_budget: TaskBudgetCfg::default(),
             second_stage: false,
             move_after_ms: None,
@@ -4685,6 +4761,14 @@ mod tests {
             .unwrap_err()
             .contains("`[remote_runs] prefer`"));
         assert_eq!(parse_nodes("").unwrap().slower_max_pct, 150);
+        assert_eq!(parse_nodes("").unwrap().node_prefer_pct, 25);
+        assert_eq!(
+            parse_nodes("[order]\nnode_prefer_pct = 40\n")
+                .unwrap()
+                .node_prefer_pct,
+            40
+        );
+        assert!(parse_nodes("[order]\nnode_prefer_pct = \"x\"\n").is_err());
         assert_eq!(
             parse_nodes("[nodes]\nslower_max = 2.5\n")
                 .unwrap()

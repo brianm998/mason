@@ -313,6 +313,7 @@ pub fn cell_of(p: &Progress, state: CellState, label: &str) -> ProgressCell {
         tool: p.tool.clone(),
         tool_ms: p.tool_ms,
         doing: p.doing_text(now_ms()),
+        live: p.live_lines(now_ms()),
         total_low: n(p.total_low),
         history_samples: p.history_samples,
         stale_after_ms: p.stale_after_ms,
@@ -518,6 +519,31 @@ impl Daemon {
                 return Change::None;
             }
             p.subs = subs;
+            p.updated_at_ms = now;
+            Change::Urgent
+        });
+    }
+
+    /// Set the live lines of a run (its GitHub jobs, see [`Progress::live`]).
+    pub fn progress_live(&self, run: StepRunId, live: Vec<String>) {
+        self.progress_report(run, |p, now| {
+            if p.live == live {
+                return Change::None;
+            }
+            p.live = live;
+            p.updated_at_ms = now;
+            Change::Urgent
+        });
+    }
+
+    /// The failed tests of a run are being run again (`Some(count)`), or no longer are.
+    pub fn progress_rerun(&self, run: StepRunId, tests: Option<u64>) {
+        self.progress_report(run, |p, now| {
+            let next = tests.map(|n| (n, now));
+            if p.rerun.map(|r| r.0) == tests {
+                return Change::None;
+            }
+            p.rerun = next;
             p.updated_at_ms = now;
             Change::Urgent
         });

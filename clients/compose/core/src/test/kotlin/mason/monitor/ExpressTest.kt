@@ -93,12 +93,42 @@ class ExpressTest {
 
     @Test fun pausedCardShowsBannerStateAndOffersEnd() {
         val (m, _) = model(paused = true)
-        assertEquals("Testing paused: 31 of 84 landed", m.expressLabel(m.landingCard("mason")!!))
+        assertEquals("Resume testing", m.expressLabel(m.landingCard("mason")!!))
         assertTrue(m.expressDialog("mason")!!.pauseActive)
         m.askExpress("mason")
         m.expressChooseEndPause()
-        assertEquals("mason", m.endTestingPauseAsk)
+        assertEquals("mason", m.resumeTestingAsk?.project)
         assertNull(m.expressAsk)
+    }
+
+    @Test fun unpausedCardSaysExpress() {
+        val (m, _) = model()
+        assertEquals("Express", m.expressLabel(m.landingCard("mason")!!))
+    }
+
+    @Test fun askResumeTestingOpensItsOwnDialogAndConfirmSendsOneDelete() {
+        val (m, sent) = model(paused = true)
+        m.askResumeTesting("mason")
+        assertNull(m.expressAsk)
+        val d = m.resumeTestingAsk!!
+        assertTrue(d.progress.contains("31 of 84 tasks landed"))
+        assertEquals(4, d.consequences.size)
+        val all = d.consequences.joinToString(" ")
+        assertTrue("not landed are tested normally" in all && "keep their owed test debts" in all && "full test of the project starts" in all)
+        assertTrue(sent.isEmpty())
+        m.confirmResumeTesting()
+        assertNull(m.resumeTestingAsk)
+        val raw = sent.single().raw!!
+        assertEquals("DELETE", raw.method)
+        assertEquals("/projects/mason/testing-pause", raw.path)
+    }
+
+    @Test fun keepPausedSendsNothing() {
+        val (m, sent) = model(paused = true)
+        m.askResumeTesting("mason")
+        m.cancelResumeTesting()
+        assertNull(m.resumeTestingAsk)
+        assertTrue(sent.isEmpty())
     }
 
     @Test fun testingPauseChoiceOpensThePauseDialog() {
