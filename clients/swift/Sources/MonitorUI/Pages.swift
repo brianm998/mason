@@ -1004,7 +1004,11 @@ struct ProjectLandingCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(card.project).font(theme.title())
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.project).font(theme.title())
+                Spacer(minLength: 0)
+                ExpressButton(model: model, project: card.project)
+            }
             if let h = LandingCards.drainHold(card) {
                 Text(h).font(theme.body()).foregroundStyle(theme.attention)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1036,7 +1040,6 @@ struct ProjectLandingCard: View {
             }
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
-            ExpressButton(model: model, project: card.project)
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
             if !card.debts.isEmpty {
