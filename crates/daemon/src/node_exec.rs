@@ -1303,6 +1303,20 @@ pub fn follow(
                 // The node answered: the run is alive, for the views.
                 crate::remote_runs::polled(&rec_path, None, now_ms());
                 let job = r.json()["job"].clone();
+                // The slot that builds a landing batch is its home (#3169).
+                if let (Some(b), Some(slot)) =
+                    (crate::batch_home::batch_of(&id), job["slot"].as_u64().filter(|s| *s > 0))
+                {
+                    crate::batch_home::record_slot(
+                        &d.cfg.data_dir,
+                        &spec.project,
+                        b,
+                        &rec.nid,
+                        &name,
+                        slot as u32,
+                        now_ms(),
+                    );
+                }
                 let base = job["base"].as_str().unwrap_or_default();
                 if let Some(why) = base_failure(&name, &spec.project, base_ref, &rec.base, base) {
                     // Cancelled while it runs; a job that has ended is collected away.

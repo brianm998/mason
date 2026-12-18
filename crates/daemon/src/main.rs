@@ -258,6 +258,20 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_debts(&cfg.config_dir) {
+        Ok((after, max)) => {
+            if let Some(h) = after {
+                cfg.repay_after = std::time::Duration::from_secs(h.saturating_mul(3600));
+            }
+            if let Some(n) = max {
+                cfg.max_repay_tasks = n;
+            }
+        }
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_idle_end_h(&cfg.config_dir) {
         Ok(Some(n)) => cfg.idle_end_h = n,
         Ok(None) => {}
