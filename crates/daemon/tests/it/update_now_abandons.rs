@@ -27,6 +27,10 @@ fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     w.task("one", &[("x/one.txt", "1")]);
     let p = w.d.project_id_by_name("scratch").unwrap();
     wait_for("a batch to run", 90, || w.d.landing().running_batches(p) == 1);
+    // The batch counts as running before its row is written: wait for the row itself.
+    wait_for("the batch row", 60, || {
+        !w.d.store.batches(Some("scratch"), 10).unwrap().is_empty()
+    });
     let b = w.d.store.batches(Some("scratch"), 10).unwrap().remove(0);
     w.d.store.set_batch_round(b.id, 2).unwrap();
     w.d.store
