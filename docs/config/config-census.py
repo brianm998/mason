@@ -65,6 +65,7 @@ HAND = {
     PREFIX + "MAC_BUNDLE_ID": ("build", "macOS bundle id set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "SNAPSHOT_EVERY": ("test hook", "how many events between store snapshots (crates/store/src/lib.rs); set by tests only, read in production code; checked by hand", "make test-only"),
     PREFIX + "T2663_TOKEN": ("test hook", "a test's own token name in the github_links test; not read in production; checked by hand", "keep"),
+    PREFIX + "NO_UNHELD_PUSH_TOKEN": ("test hook", "a test's own token name in the gha_no_unheld_push test, handed to a fake GitHub client; not read in production; checked by hand", "keep"),
     PREFIX + "T2800_TOKEN": ("test hook", "a test's own token name in the landing_env_wait test; not read in production; checked by hand", "keep"),
     PREFIX + "IOS_SIGN_STYLE": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
     PREFIX + "IOS_SIGN_IDENTITY": ("build", "iOS signing setting set per run by the TestFlight workflow; never read by the daemon; checked by hand", "keep"),
