@@ -2,7 +2,7 @@
 
 import AppKit
 import MasonProtocol
-import MonitorCore
+@testable import MonitorCore
 import SwiftUI
 import XCTest
 
@@ -75,5 +75,85 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertNotEqual(images["red"], images["rerunning"])
         XCTAssertNotEqual(images["red"], images["green"])
         XCTAssertNotEqual(images["none"], images["unknown"])
+    }
+
+    // MARK: layout (frames read from the views' own preferences; nothing is put on screen)
+
+    private func ownerModel() -> MonitorModel {
+        let m = MonitorModel()
+        var w = Mason_V1_ServerMessage()
+        w.welcome = .with { $0.protocol = 2; $0.owner = true }
+        m.apply(w)
+        m.header = .with {
+            $0.projectPlacements = [.with {
+                $0.project = "mason"
+                $0.placement = .with { $0.mode = "remote"; $0.source = "project"; $0.own = true; $0.settable = true }
+            }]
+        }
+        return m
+    }
+
+    private func frames<V: View>(of view: V, width: CGFloat) -> [String: CGRect] {
+        var got: [String: CGRect] = [:]
+        let theme = Theme(dark: false, scale: 1)
+        let root = view
+            .environment(\.theme, theme)
+            .frame(width: width)
+            .onPreferenceChange(LayoutFrames.self) { got = $0 }
+        let r = ImageRenderer(content: root)
+        r.scale = 1
+        _ = r.cgImage
+        return got
+    }
+
+    func testManyTilesWrapInsideTheCell() {
+        let states = ["stuck", "queued", "developing", "testing", "landing", "exploring", "blocked", "held", "review", "failed", "done", "paused"]
+        var big = card("mason", active: true, level: "ok")
+        big.counts = states.map { s in .with { $0.state = s; $0.count = 12345; $0.label = s } }
+        let other = card("star", active: true, level: "ok")
+        let cards = [big, other]
+        let m = ownerModel()
+        let cell = CGFloat(LandingCards.initialWidth)
+        // A plain HStack of cells, as the grid lays them out (a LazyVGrid reports no preferences offscreen).
+        let grid = HStack(alignment: .top, spacing: 16) {
+            ForEach(Array(cards.enumerated()), id: \.offset) { _, c in
+                ProjectCardView(model: m, content: ProjectCardContent(c, canAct: true), card: c).frame(width: cell)
+            }
+        }
+        let f = frames(of: grid, width: 900)
+        guard let tiles = f["tiles:mason"], let tile = f["tile:mason:stuck"] else { return XCTFail("no frames: \(f.keys)") }
+        for name in ["mason", "star"] {
+            guard let card = f["card:\(name)"] else { return XCTFail("no card frame: \(f.keys)") }
+            XCTAssertLessThanOrEqual(card.width, cell + 0.5, name)
+        }
+        XCTAssertLessThanOrEqual(tiles.width, cell + 0.5)
+        XCTAssertGreaterThan(tiles.height, tile.height * 1.5, "the tiles use more than one row")
+    }
+
+    func testBottomBandPlacesParts() {
+        let m = ownerModel()
+        var c = card("mason", active: true, level: "ok")
+        c.counts = []
+        let view = ProjectCardView(model: m, content: ProjectCardContent(c, canAct: true), card: c)
+            .frame(width: CGFloat(LandingCards.initialWidth))
+        let f = frames(of: view, width: CGFloat(LandingCards.initialWidth))
+        guard let band = f["band"], let ex = f["express"], let pa = f["pause"], let ch = f["change"], let ro = f["runs-on"]
+        else { return XCTFail("no frames: \(f.keys)") }
+        XCTAssertGreaterThan(ex.minX, band.midX)
+        XCTAssertLessThan(pa.maxX, band.midX)
+        XCTAssertGreaterThanOrEqual(ex.minY, ch.maxY)
+        XCTAssertGreaterThanOrEqual(pa.minY, ch.maxY)
+        XCTAssertGreaterThanOrEqual(ch.minY, ro.maxY)
+        XCTAssertEqual(ch.minX, ro.minX, accuracy: 0.5)
+    }
+
+    func testPlacementTextWrapsByWords() {
+        let m = ownerModel()
+        let narrow = PlacementControl(model: m, scope: .project("mason"), stacked: true).frame(width: 200)
+        let f = frames(of: narrow, width: 200)
+        guard let text = f["placement-text"] else { return XCTFail("no frames: \(f.keys)") }
+        let line = NSFont.systemFont(ofSize: 20).boundingRectForFont.height * 2
+        XCTAssertLessThanOrEqual(text.height, line)
+        XCTAssertLessThanOrEqual(text.width, 200)
     }
 }

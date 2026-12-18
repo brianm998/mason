@@ -4199,6 +4199,9 @@ fn main() {
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
                     }
+                    if let Some(t) = x["repay_task"].as_u64() {
+                        println!("      repay task: #{t}");
+                    }
                     if let Some(how) = x["how"].as_str().filter(|h| !h.is_empty()) {
                         println!("      paid: {how}");
                     }

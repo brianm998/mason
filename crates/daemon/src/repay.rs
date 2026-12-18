@@ -62,6 +62,56 @@ pub fn open_task_for(d: &Daemon, debt: u64) -> Option<u64> {
     ids.first().copied()
 }
 
+/// File repay tasks for debts still open `repay_after` after their task landed, oldest first,
+/// while fewer than `max_repay_tasks` repay tasks are open (#3141, throughput plan D4). A debt
+/// whose earlier repay task failed or was canceled is left to the owner's Pay button. Returns
+/// the tasks filed.
+pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
+    let Ok(rows) = d.store.debts(None, true) else {
+        return vec![];
+    };
+    let Ok(w) = d.world() else {
+        return vec![];
+    };
+    let tasks: Vec<(u64, String)> = d.store.task_overrides_for_key(DEBT).unwrap_or_default();
+    let is_open = |t: u64| {
+        w.tasks
+            .get(&TaskId(t))
+            .is_some_and(|x| !x.state.is_terminal())
+    };
+    let mut open = tasks.iter().filter(|(t, _)| is_open(*t)).count();
+    let now = crate::daemon::now_ms();
+    let after = d.cfg.repay_after.as_millis() as u64;
+    let mut rows = rows;
+    rows.sort_by_key(|r| r.id);
+    let mut filed = vec![];
+    for row in rows {
+        if open >= d.cfg.max_repay_tasks {
+            break;
+        }
+        let want = row.id.to_string();
+        // Open already, or tried before and left to the owner.
+        if tasks.iter().any(|(_, v)| *v == want) {
+            continue;
+        }
+        let Some(landed) = crate::suites::debt_landed_at_ms(d, &row) else {
+            continue;
+        };
+        if now.saturating_sub(landed) < after {
+            continue;
+        }
+        if let Some(t) = request(d, row.id, "auto repay")["repay_task"]
+            .as_u64()
+            .filter(|_| open_task_for(d, row.id).is_some())
+        {
+            tracing::info!(debt = row.id, task = t, "filed a repay task for an old open debt");
+            filed.push(t);
+            open += 1;
+        }
+    }
+    filed
+}
+
 /// The title of the task that repays `row`.
 pub fn title_for(row: &mason_store::DebtRow) -> String {
     format!("Repay debt #{}: {} of #{}", row.id, row.scope, row.task)
