@@ -38,8 +38,7 @@ fn owed_world(toml: &str, tests: &[&str]) -> (W, TaskId) {
         fixes.push(f);
     }
     let t = now();
-    for (i, test) in tests.iter().enumerate() {
-        let own = fixes[i];
+    for (test, own) in tests.iter().zip(&fixes) {
         w.d.store
             .ledger_seen_red_with(
                 "integration",
