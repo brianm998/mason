@@ -78,11 +78,24 @@ pub fn body_for(row: &mason_store::DebtRow, suites: &[String], base: &str) -> St
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // What the skip recorded it owes, one criterion each; an older debt owes its scope.
+    let listed = crate::suites::owed_bullets(&row.owed);
+    let list: String = listed.iter().map(|b| format!("- {b}.\n")).collect();
+    let owed_line = if listed.is_empty() {
+        format!("- {owed} are green on a commit of {base} that contains task #{task}'s landing.\n", task = row.task)
+    } else {
+        format!(
+            "- Each of these holds on a commit of {base} that contains task #{task}'s landing \
+             (task #{task}'s head when skipped: {head}):\n{list}",
+            task = row.task,
+            head = if row.head.is_empty() { "unknown" } else { &row.head },
+        )
+    };
     format!(
         "Repay debt #{id} ({scope}) that task #{task} left owed: {reason}\n\n\
          This task starts at the test step. The test step runs exactly what is owed.\n\n\
          **Acceptance criteria**\n\
-         - {owed} are green on a commit of {base} that contains task #{task}'s landing.\n\
+         {owed_line}\
          - Green pays debt #{id} with the run as its proof and closes this task with no change to land.\n\
          - Red sends this task to develop with the failing output: fix it so the owed tests pass; \
          the fix lands like any task and the run that follows pays the debt.\n",
