@@ -2991,7 +2991,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -3013,7 +3021,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -6154,6 +6170,41 @@ fn print_report(r: &serde_json::Value) {
         ms(&l["p90"]),
         l["samples"]
     );
+    if !r["runner_hours"].is_null() {
+        println!("runner hours: {}", r["runner_hours"]["hours"]);
+        for c in r["runner_hours"]["by_class"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "  {:<16} {:>8} h  {} run(s)",
+                c["class"].as_str().unwrap_or(""),
+                c["hours"],
+                c["runs"]
+            );
+        }
+        for st in r["stage_times"].as_array().into_iter().flatten().take(12) {
+            println!(
+                "  stage {}/{}: {} run(s)  median {}  p90 {}",
+                st["class"].as_str().unwrap_or(""),
+                st["stage"].as_str().unwrap_or(""),
+                st["runs"],
+                ms(&st["median_ms"]),
+                ms(&st["p90_ms"])
+            );
+        }
+        println!(
+            "batch size: median {}  max {}  ({} batches)   debts made {}  paid {}  open {} (repay tasks open {})",
+            r["batch_size"]["median"],
+            r["batch_size"]["max"],
+            r["batch_size"]["batches"],
+            r["debts"]["made"],
+            r["debts"]["paid"],
+            r["debts"]["open"],
+            r["debts"]["repay_tasks_open"]
+        );
+    }
     println!("send-backs: {}", r["send_backs"]["total"]);
     for (k, v) in r["send_backs"]["by_reason"]
         .as_object()
