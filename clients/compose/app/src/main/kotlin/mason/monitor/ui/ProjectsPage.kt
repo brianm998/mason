@@ -142,7 +142,7 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                 verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             ) {
                 if (c.showExpress) {
-                    OutlinedButton(onClick = { if (model.landingCard(c.project)?.let { model.activeTestingPause(it) } != null) model.askResumeTesting(c.project) else model.askExpress(card) }, modifier = Modifier.testTag("express:${c.project}")) { Text(c.expressLabel) }
+                    OutlinedButton(onClick = { if (model.landingCard(c.project)?.let { activeTestingPause(it) } != null) model.askResumeTesting(c.project) else model.askExpress(card) }, modifier = Modifier.testTag("express:${c.project}")) { Text(c.expressLabel) }
                 }
                 if (c.showPause) {
                     OutlinedButton(onClick = { pausing = true }, modifier = Modifier.testTag("project-card:pause:${c.project}")) { Text(c.pauseLabel) }

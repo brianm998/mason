@@ -26,7 +26,7 @@ internal fun ExpressButton(model: MonitorModel, project: String) {
     if ("express" !in model.landingCardActions(c)) return
     val label = model.expressLabel(c)
     val tag = Modifier.testTag("express:$project")
-    if (model.activeTestingPause(c) != null) {
+    if (activeTestingPause(c) != null) {
         OutlinedButton(onClick = { model.askResumeTesting(project) }, modifier = tag) { Text(label) }
         return
     }
@@ -107,7 +107,7 @@ private fun ExpressCheck(label: String, on: Boolean, tag: String, set: (Boolean)
 @Composable
 internal fun TestingPausedPill(model: MonitorModel, project: String) {
     val c = model.landingCard(project) ?: return
-    if (model.activeTestingPause(c) == null) return
+    if (activeTestingPause(c) == null) return
     val theme = LocalTheme.current
     Text(
         TestingPauseText.PAUSED_LABEL, style = theme.small(color = theme.attention).copy(fontWeight = FontWeight.Bold),
