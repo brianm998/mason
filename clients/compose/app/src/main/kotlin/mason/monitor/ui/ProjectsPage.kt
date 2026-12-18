@@ -120,6 +120,7 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                     }
                 }
             }
+            CiCard(c)
             Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 Text(
                     "Releases ›", style = theme.body().copy(fontWeight = FontWeight.SemiBold),
@@ -160,5 +161,35 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
             },
             dismissButton = { TextButton(onClick = { pausing = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/** The CI card: a status dot, the word, the commit and its age, and a link to the run. Red only for a red CI. */
+@Composable
+internal fun CiCard(c: ProjectCardContent) {
+    val theme = LocalTheme.current
+    val uri = androidx.compose.ui.platform.LocalUriHandler.current
+    val ci = c.ci
+    val shape = RoundedCornerShape(theme.radius)
+    val red = ci.tone.redBackground
+    Row(
+        Modifier.fillMaxWidth().background(if (red) theme.ciRedBackground else theme.surface, shape)
+            .border(BorderStroke(1.dp, if (red) theme.ciRed else theme.border), shape)
+            .padding(theme.spacingSmall)
+            .testTag("project-card:ci:${c.project}:${ci.tone.name.lowercase()}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
+    ) {
+        if (ci.tone == CiCardTone.NONE) {
+            Text(ci.word, style = theme.small(color = theme.ciMuted))
+        } else {
+            Box(Modifier.size(10.dp).background(theme.ciDot(ci.tone), androidx.compose.foundation.shape.CircleShape))
+            Text(ci.word, style = theme.small().copy(fontWeight = FontWeight.SemiBold))
+            if (ci.sha.isNotEmpty()) Text(ci.sha, style = theme.small(color = theme.ciMuted))
+            if (ci.age.isNotEmpty()) Text(ci.age, style = theme.small(color = theme.ciMuted))
+            ci.link?.let { url ->
+                Link(CiCardContent.LINK_TITLE, modifier = Modifier.testTag("project-card:ci-link:${c.project}")) { runCatching { uri.openUri(url) } }
+            }
+        }
     }
 }

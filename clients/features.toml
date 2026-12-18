@@ -614,6 +614,15 @@ android = "todo"
 android_reason = "The page is desktop-first: the Android phone app gets it in a follow-up"
 platform_reason = "The page is desktop-first: the phones (iPhone, iPad and Android) get it in a follow-up; the Mac and Compose desktop monitors have it"
 
+[feature.project-ci-card]
+description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red, and a project with no CI says so"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "todo"
+android_reason = "The Project view is desktop-first: the Android phone app gets it in a follow-up"
+platform_reason = "The Project view is desktop-first: the phones (iPhone, iPad and Android) get it in a follow-up; the Mac and Compose desktop monitors have it"
+
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
 swift = "done"

@@ -9,6 +9,7 @@ use crate::config::CiKind;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget;
 use mason_adapter_api::http::Curl;
+use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
 use mason_adapters::github::{ActionsJob, ActionsRun, GitHub};
 use mason_core::ci_watch::{
     self as rules, Ctx, File, Filed, JobRec, JobState, RecentTask, RunRec, RunRef, Why,
@@ -38,6 +39,15 @@ pub trait Source {
     fn log_long(&self, job: u64) -> Option<String> {
         self.log_tail(job)
     }
+    /// Every run of a commit, finished or not, for the project card's CI reading (task 3061).
+    /// A source that cannot say has none.
+    fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, String> {
+        Ok(vec![])
+    }
+    /// The red jobs of a finished run, each judged, for telling a runner-less red from a real one.
+    fn red_jobs(&self, _run: &str, _workflow: &str) -> Vec<JobFailure> {
+        vec![]
+    }
 }
 
 impl Source for GitHub {
@@ -52,6 +62,12 @@ impl Source for GitHub {
     }
     fn log_long(&self, job: u64) -> Option<String> {
         self.job_log_tail(job, 4000)
+    }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        BuildSystemAdapter::commit_runs(self, sha).map_err(|e| e.to_string())
+    }
+    fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
+        BuildSystemAdapter::red_jobs(self, run, workflow).unwrap_or_default()
     }
     fn annotations(&self, job: u64) -> Option<String> {
         self.job_annotations(job)
@@ -194,6 +210,8 @@ pub struct Saved {
     pub checked_at: u64,
     /// The newest run of the base branch seen in the last pass, finished or not.
     pub latest: Option<LatestRun>,
+    /// The project card's CI reading of the newest push commit (task 3061).
+    pub card: Option<crate::ci_card::Reading>,
 }
 
 /// The newest CI run on the base branch: shown on a freeze as what may lift it.
@@ -257,8 +275,12 @@ pub fn encode(s: &Saved) -> String {
     let latest = s.latest.as_ref().map(|l| {
         json!({"sha": l.sha, "url": l.url, "created_ms": l.created_ms, "conclusion": l.conclusion})
     });
+    let card = s.card.as_ref().map(|c| {
+        json!({"state": c.state, "line": c.line, "url": c.url, "sha": c.sha,
+               "since_ms": c.since_ms, "read_ms": c.read_ms})
+    });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
-           "latest": latest})
+           "latest": latest, "card": card})
     .to_string()
 }
 
@@ -273,6 +295,14 @@ pub fn decode(text: &str) -> Saved {
             url: v["latest"]["url"].as_str().unwrap_or_default().to_string(),
             created_ms: u(&v["latest"]["created_ms"]),
             conclusion: v["latest"]["conclusion"].as_str().map(String::from),
+        }),
+        card: v["card"].as_object().map(|_| crate::ci_card::Reading {
+            state: v["card"]["state"].as_str().unwrap_or_default().to_string(),
+            line: v["card"]["line"].as_str().unwrap_or_default().to_string(),
+            url: v["card"]["url"].as_str().unwrap_or_default().to_string(),
+            sha: v["card"]["sha"].as_str().unwrap_or_default().to_string(),
+            since_ms: u(&v["card"]["since_ms"]),
+            read_ms: u(&v["card"]["read_ms"]),
         }),
         ..Saved::default()
     };
@@ -525,6 +555,36 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
     (red.url, red.sha, s.latest)
 }
 
+/// The CI card's reading of the newest push commit, from one request for that commit's runs
+/// (and the jobs of its red runs). `None` when the host could not say: the old reading stays and
+/// goes stale on its own.
+fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) -> Option<crate::ci_card::Reading> {
+    let Some(newest) = runs
+        .iter()
+        .filter(|a| a.event == "push")
+        .max_by_key(|a| a.created_ms)
+    else {
+        return Some(crate::ci_card::Reading {
+            state: "unknown".into(),
+            line: "No CI runs on the base branch".into(),
+            read_ms: now,
+            ..Default::default()
+        });
+    };
+    let set = src.commit_runs(&newest.sha).ok()?;
+    let which = crate::releases::ci_read::Which {
+        only: r.workflows.clone(),
+        never: vec![],
+    };
+    let mut infra = BTreeMap::new();
+    for run in crate::releases::ci_read::red_runs(&set, &which) {
+        if !run.id.is_empty() {
+            infra.insert(run.id.clone(), src.red_jobs(&run.id, &run.workflow));
+        }
+    }
+    Some(crate::ci_card::fold(&newest.sha, &set, &which, &infra, newest.created_ms, now))
+}
+
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
 /// follow. State is kept only when everything it decided was done, so a failed pass is repeated.
 pub fn pass(
@@ -549,6 +609,9 @@ pub fn pass(
         created_ms: a.created_ms,
         conclusion: a.conclusion.clone(),
     });
+    if let Some(card) = read_card(src, r, &runs, now) {
+        saved.card = Some(card);
+    }
     let mut recs: Vec<RunRec> = runs
         .iter()
         .map(|a| RunRec {

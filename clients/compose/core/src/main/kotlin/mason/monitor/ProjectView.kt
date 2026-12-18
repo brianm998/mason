@@ -25,6 +25,66 @@ enum class ProjectCardTone {
     }
 }
 
+/**
+ * How the CI card inside a project card is coloured (task 3061). Independent of the project card's tone: only
+ * RED turns the card's background red, never RERUNNING or UNKNOWN.
+ */
+enum class CiCardTone(val word: String) {
+    GREEN("Green"), RUNNING("Running"), RED("Red"), RERUNNING("Rerunning"), UNKNOWN("Unknown"), NONE("No CI configured");
+
+    /** The card's background is red. */
+    val redBackground: Boolean get() = this == RED
+
+    companion object {
+        fun of(state: String): CiCardTone = when (state) {
+            "green" -> GREEN
+            "running" -> RUNNING
+            "red" -> RED
+            "rerunning" -> RERUNNING
+            "none" -> NONE
+            else -> UNKNOWN
+        }
+    }
+}
+
+/** What the CI card shows. [link] is the run's address; null when the daemon sent none and for no CI. */
+data class CiCardContent(
+    val tone: CiCardTone,
+    val word: String,
+    /** Seven characters of the commit; empty when not known. */
+    val sha: String,
+    /** "5 min ago"; empty when not known. */
+    val age: String,
+    val line: String,
+    val link: String?,
+) {
+    companion object {
+        const val LINK_TITLE = "Open on GitHub"
+
+        fun of(c: mason.v1.CiStatus?, nowMs: Long = System.currentTimeMillis()): CiCardContent {
+            val tone = CiCardTone.of(c?.state ?: "none")
+            return CiCardContent(
+                tone = tone,
+                word = tone.word,
+                sha = c?.sha.orEmpty().take(7),
+                age = if (c == null || c.since_ms == 0L) "" else ago((nowMs - c.since_ms) / 1000),
+                line = c?.line.orEmpty(),
+                link = c?.url?.takeIf { it.isNotEmpty() && tone != CiCardTone.NONE },
+            )
+        }
+
+        fun ago(seconds: Long): String {
+            val s = maxOf(0L, seconds)
+            return when {
+                s < 60 -> "$s s ago"
+                s < 3600 -> "${s / 60} min ago"
+                s < 86400 -> "${s / 3600} h ago"
+                else -> "${s / 86400} d ago"
+            }
+        }
+    }
+}
+
 /** One state tile of a project card. */
 data class ProjectTile(val state: String, val count: Int, val label: String, val wantsYou: Boolean)
 
@@ -49,6 +109,7 @@ data class ProjectCardContent(
     val showPause: Boolean,
     val pauseLabel: String,
     val paused: Boolean,
+    val ci: CiCardContent = CiCardContent.of(null),
 ) {
     /** The one-line confirm before Pause / Resume. */
     val pauseConfirm: String
@@ -59,7 +120,7 @@ data class ProjectCardContent(
         const val BUTTON_TAG = "nav:projects"
         const val PAUSE_SECONDS = 8L * 3600
 
-        fun of(c: ProjectCard, canAct: Boolean): ProjectCardContent {
+        fun of(c: ProjectCard, canAct: Boolean, nowMs: Long = System.currentTimeMillis()): ProjectCardContent {
             val level = c.health?.level ?: "ok"
             val shows = level == "warn" || level == "error"
             val r = c.release
@@ -81,6 +142,7 @@ data class ProjectCardContent(
                 showPause = canAct,
                 pauseLabel = if (c.paused) "Resume" else "Pause",
                 paused = c.paused,
+                ci = CiCardContent.of(c.ci, nowMs),
             )
         }
     }

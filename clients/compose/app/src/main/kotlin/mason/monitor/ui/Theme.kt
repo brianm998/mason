@@ -45,6 +45,17 @@ class Theme(val dark: Boolean, val scale: Double) {
     val projectWarn get() = c(T.colorLightProjectWarn, T.colorDarkProjectWarn)
     val projectError get() = c(T.colorLightProjectError, T.colorDarkProjectError)
     val projectInactive get() = c(T.colorLightProjectInactive, T.colorDarkProjectInactive)
+    val ciGreen get() = c(T.colorLightCiGreen, T.colorDarkCiGreen)
+    val ciRunning get() = c(T.colorLightCiRunning, T.colorDarkCiRunning)
+    val ciRed get() = c(T.colorLightCiRed, T.colorDarkCiRed)
+    val ciMuted get() = c(T.colorLightCiMuted, T.colorDarkCiMuted)
+    val ciRedBackground get() = c(T.colorLightCiRedBackground, T.colorDarkCiRedBackground)
+    fun ciDot(t: mason.monitor.CiCardTone): Color = when (t) {
+        mason.monitor.CiCardTone.GREEN -> ciGreen
+        mason.monitor.CiCardTone.RUNNING, mason.monitor.CiCardTone.RERUNNING -> ciRunning
+        mason.monitor.CiCardTone.RED -> ciRed
+        mason.monitor.CiCardTone.UNKNOWN, mason.monitor.CiCardTone.NONE -> ciMuted
+    }
     val border get() = c(T.colorLightBorder, T.colorDarkBorder)
 
     /** A CPU share's colour by `CpuRow.color`: "1".."10" for tasks, or "masond", "monitor", "sccache", "other". */
