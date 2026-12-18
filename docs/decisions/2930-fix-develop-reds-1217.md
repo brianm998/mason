@@ -123,3 +123,43 @@ pass: the retry count is right once the fingerprints agree. Fix: a task with no 
 base (the empty head reads as the base tip). New test
 `a_branch_the_retry_itself_made_at_the_base_is_not_a_change` makes the branch between the passes:
 it fails before the fix and passes after it, on any machine. No assertion changed.
+
+### Red 3 (2026-12-18): `landing_fix_lint_signature::a_second_different_lint_red_gets_its_own_fix_attempt`
+
+Not a code regression: the test never matched the flow it shipped with. It arrived with #3009
+(merge eb1eaac99c, 2026-12-17; its stage note says the round flow was "only checked by
+run_check"), was red at once, and at the branch tip it does not even reach the first attempt on
+marmot. The flow in `landing.rs` around the ladder (fix, then blame, then bisect) is the same at
+eb1eaac99c and now. In it, the fix attempt does come before the split, as the test expects:
+attempt 1 is refused by the gate. What the test could not get is a second attempt. The batch of
+two is red in lint only with both halves, so the split finds each half green alone; the clean half
+(#0) lands early, and the other (#1) is run again on top of it ("the base moved since its probe",
+#1396 and the early-landing rules), is red, and goes back to its task. That blame is the right
+answer for a red that needs both halves, and nothing is left of the batch to repair, so no second
+attempt can follow. A red that the split cannot reproduce is the only way a batch is repaired
+twice; the fixture's red is, by construction, reproduced.
+The change of #3009 itself (a different lint error is a different red, so `signature_with` keeps
+the fix rung from skipping it) is pinned by its two `fixagent` unit tests, which pass. The
+integration test now checks the order the code has, as tightly as the old one checked its own:
+exactly one fix attempt recorded and refused by the gate, the clean half landed, the other sent
+back, no second attempt. The test is renamed to say so
+(`a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_without_a_second_attempt`),
+which replaces `a_second_different_lint_red_gets_its_own_fix_attempt`; the old test's two final
+assertions (both tasks landed, two attempts) could never hold with the code that shipped with it.
+
+## 2026-12-18 part A
+
+`git_spawn::only_git_rs_spawns_git_directly` was red because 8ebc77fc9c added `tests_gone` to
+`crates/daemon/src/suites/debts.rs` with a direct `Command::new("git")`. The rule (only the git
+module spawns git) exists so every call gets the same environment and the local-config check; the
+call is the code's mistake, not the test's. Fixed in code: the call goes through
+`git::command_in`, with the same arguments and the same exit-code test. The test is unchanged.
+
+`land_now_one_member::land_now_batch_still_skips_the_suites_for_every_member` (added by 3e37cdf5e8,
+#3028) failed with `every member owes the stopped suites: [] / []` in some runs and passed in
+others, with no merge changing the behaviour it checks. A suite is owed after Land now only when the
+stop caught it running (`SuiteRun::Skipped`, then `note_stopped`); the test wrote the `go` file right
+after pressing, so a run whose stop poll came second finished green and stopped nothing. The test,
+not the code, was racing: the fixture script now traps TERM and writes `stopped`, and the test waits
+for that file before it writes `go`. No assertion is loosened or removed; the wait is a condition,
+not a duration.

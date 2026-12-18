@@ -173,8 +173,10 @@ wait_state "$c" canceled 30
 rm -f "$root/slow.flag"
 echo "== land now and force are recorded as an override and a debt"
 m task land-now "$s" --reason "in a hurry" | tee "$root/ln.out"
-grep -q "the landing engine acts on it" "$root/ln.out"
-m task force "$s" | head -1
+grep -q "recorded. marked; its own batch starts at once" "$root/ln.out"
+# force on a task that has landed is refused
+if m task force "$s" >"$root/force.out" 2>&1; then exit 1; fi
+grep -q "already finished" "$root/force.out"
 m debt list | grep -E "landing:land_now|landing:force"
 
 echo "== 5. a pause holds claims back, and lifting it lets work go"
@@ -193,7 +195,7 @@ if m pause --mode claims 2>/dev/null; then echo "a pause without an expiry was a
 echo "== the metric: interventions per landed task"
 m metrics
 m metrics --json > "$root/metrics.json"
-for kind in answer skip_test cancel land_now force pause resume; do
+for kind in answer skip_test cancel land_now pause resume; do
   grep -q "\"$kind\"" "$root/metrics.json" || { echo "no $kind intervention was recorded" >&2; cat "$root/metrics.json" >&2; exit 1; }
 done
 # Refused answers are not interventions; the others are. (A refused answer from a non-owner is counted
