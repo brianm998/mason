@@ -847,7 +847,14 @@ pub fn stop_unwanted(d: &Arc<Daemon>) -> usize {
 /// Where `spec` runs, in words for the agent's result: "on GitHub Actions" or "on this Mac".
 pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     use crate::remote as rm;
-    let local = || "on this Mac".to_string();
+    // A coordinator runs nothing itself: never "this Mac" (#3155).
+    let local = || {
+        if crate::place::coordinator_only(d) {
+            "on a node or GitHub Actions (this Mac only coordinates)".to_string()
+        } else {
+            "on this Mac".to_string()
+        }
+    };
     if !may_leave(d) {
         return local();
     }
@@ -1110,6 +1117,13 @@ fn remote_check(
     if place.is_some_and(|(_, s)| s.github_only) {
         site = site.never_here();
     }
+    // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
+    site.node_move = crate::nodes::queued_check_move(
+        d,
+        &project,
+        place.and_then(|(t, _)| t).map(|t| t.0),
+        place.map(|(_, s)| s),
+    );
     if let Some(left) = pickup_left {
         site.pickup_timeout = site.pickup_timeout.min(left);
     }
@@ -1730,7 +1744,9 @@ fn github_shards(
     if stopped() {
         return Ok(rm::Outcome::Stopped(rm::StopWhy::Skipped));
     }
-    let grant = lease.map(rm::Grant::of).unwrap_or_default();
+    let grant = lease
+        .map(rm::Grant::of)
+        .unwrap_or_else(|| rm::Grant::unplumbed("node-split-shards"));
     // Runner granted: what is still open is GitHub's now, and the node can take none of it.
     let shards = open.claim();
     if shards.is_empty() {
@@ -1762,11 +1778,12 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
+    let mut site = if ps.github_only {
         site.never_here()
     } else {
         site
     };
+    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
@@ -2194,7 +2211,6 @@ fn collect_placed(
     let bound_remote = goes_remote(d, spec);
     // Attached to a node job without queueing: if the node gives it back, what the next place
     // needs is asked for then.
-    let attached = crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_some();
     let mut own: Option<crate::remote::Grant> = None;
     // The check left the runner queue for a node's free unit while it waited: that unit is held,
     // so it runs there, whatever placement would say now that its own unit is counted as used.
@@ -2207,7 +2223,13 @@ fn collect_placed(
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
-            if attached && own.is_none() && grant.units().is_empty() && grant.giver().is_none() {
+            // Also a check that was never on a node: a run bound for GitHub with no lease behind it
+            // asks for its runner units here, before anything is pushed (#3116).
+            if own.is_none()
+                && grant.units().is_empty()
+                && grant.giver().is_none()
+                && !out_run_recorded(spec)
+            {
                 if let (Some(units), Some(project)) =
                     (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
                 {

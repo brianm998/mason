@@ -94,7 +94,7 @@ extension MonitorModel {
 
     /// The button's words: the banner state while a pause is on.
     public func expressLabel(_ c: Mason_V1_ProjectLanding) -> String {
-        if let s = activeTestingPause(c) { return "Testing paused: \(s.landed) of \(s.setSize) landed" }
+        if activeTestingPause(c) != nil { return TestingPauseText.resumeButtonLabel }
         return "Express"
     }
 
@@ -155,7 +155,7 @@ extension MonitorModel {
     public func expressChooseEndPause() {
         guard let a = expressAsk else { return }
         expressAsk = nil
-        askEndTestingPause(project: a.project)
+        askResumeTesting(project: a.project)
     }
 
     /// Confirm: send Land now for what is checked.

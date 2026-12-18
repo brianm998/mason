@@ -62,7 +62,7 @@ fn file_matches(path: &str, w: &str) -> bool {
     !file.is_empty() && (file == w || file.rsplit('/').next() == Some(w))
 }
 
-fn counts(r: &CommitRun, which: &Which) -> bool {
+pub fn counts(r: &CommitRun, which: &Which) -> bool {
     if which.never.iter().any(|w| file_matches(&r.path, w)) {
         return false;
     }

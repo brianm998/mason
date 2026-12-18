@@ -690,6 +690,10 @@ impl Budget {
     /// wait: failed-last-run first, then closeness, then cheapest, then name; added until the
     /// next one would pass the limit.
     pub fn split(&self, extras: Vec<(String, String, u8)>) -> (Vec<Placed>, Vec<Placed>) {
+        // A limit of 0 is "none of them": a pick the map never timed costs 0 and would fit.
+        if self.limit_ms == 0 {
+            return (vec![], extras.into_iter().map(|(i, n, _)| (i, n)).collect());
+        }
         let median = self.median();
         let mut ranked = extras;
         ranked.sort_by(|a, b| {

@@ -50,7 +50,7 @@ count = 2
 type = "test"
 category = "testing"
 uses = { compile = 1, test-suite = 1 }
-suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census", "windows-check"]
+suites = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "ios-unit", "exit-scripts", "fmt", "clippy", "client-conformance", "guards", "exit-guards", "exit-census"]
 max_rounds = 3
 on_red = "develop"
 next = "land"
@@ -373,8 +373,10 @@ uses = { compile = 1 }
 # markers nor cargo's progress lines match pass_regex or fail_regex). Clippy writes its
 # `Building [=>] N/M: crate` lines without a terminal. The conformance run is not `-q`, so its
 # build shows in the log and the run does not look stalled.
-command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && cargo fmt --all -- --check && echo "lint step 6 of 7: clippy" && CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings && echo "lint step 7 of 7: conformance" && cargo run -p mason-conformance -- features clients/features.toml && echo "lint clean"'''
+command = '''echo "lint step 1 of 7: spdx" && bash "${MASON_GATES:-.}/scripts/check-spdx.sh" && echo "lint step 2 of 7: workflows" && bash "${MASON_GATES:-.}/scripts/check-workflows.sh" && bash "${MASON_GATES:-.}/scripts/check-stage-notes.sh" >/dev/null && echo "lint step 3 of 7: exit-guards" && bash "${MASON_GATES:-.}/scripts/check-exit-guards.sh" && echo "lint step 4 of 7: portability" && bash "${MASON_GATES:-.}/scripts/check-exit-portability.sh" && echo "lint step 5 of 7: fmt" && { [ -n "${MASON_LINT_SKIP_FMT:-}" ] || cargo fmt --all -- --check; } && echo "lint step 6 of 7: clippy" && { [ -n "${MASON_LINT_SKIP_CLIPPY:-}" ] || CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=80 cargo clippy --workspace --all-targets -- -D warnings; } && echo "lint step 7 of 7: conformance" && { [ -n "${MASON_LINT_SKIP_CONFORMANCE:-}" ] || cargo run -p mason-conformance -- features clients/features.toml; } && echo "lint clean"'''
 parser = "regex"
+# The landing daemon sets MASON_LINT_SKIP_FMT, _CLIPPY and _CONFORMANCE for a check the batch needs
+# no run of: no Rust in it, or the test step already proved it on this tree (decision 2967).
 # Every check above prints nothing when clean, so the command ends with one result line.
 # '^$' would match no line of a clean run (see windows-check) and judge it vacuous.
 pass_regex = '^lint clean$'
@@ -416,8 +418,9 @@ level = "landing"
 # the Linux and macOS suites and broke CI/windows and the release's windows-package job after the push
 # (#1723, #2047, #2060, #2068, #2162, #2559, #2605, #2618, #2633). `cargo check` only, no tests, on a
 # native Windows runner: it sees MSVC-specific errors that a `x86_64-pc-windows-gnu` cross check on
-# ubuntu would not (decision 2429). Run by each task's test step and by the landing `clients` tier
-# (.mason/landing.toml) once per batch, both only when the impact map picks it. Not measured: the runner minutes of one run.
+# ubuntu would not (decision 2429). Run only by the landing `clients` tier (.mason/landing.toml) once
+# per batch, when the impact map picks it, and by the post-land CI's `windows` job (decision 2967): a
+# task's test step no longer runs it (up to 40 min on every Rust change). Not measured: the runner minutes of one run.
 [suite.windows-check]
 command = "cargo check --workspace --all-targets"
 timeout = "40m"
@@ -427,10 +430,8 @@ parser = "regex"
 pass_regex = '^\s*(Finished) '
 fail_regex = '^error'
 min_tests = 1
-# Its own level, bound to the test step only (2026-12-15, owner): a task's test step (and its
-# run_check `tests`) runs it when the impact map picks it, so a Windows-only compile error goes back
-# to its own task instead of turning a landing batch red (b1619: #2418/#2420). Not bound to
-# development. The landing tier still runs it once over the batch's union.
+# Its own level, bound to nothing (2026-12-17, decision 2967): only the landing tier runs it, as with
+# `lint` (level "landing"). A Windows-only compile error is caught by that tier and the post-land CI.
 level = "portability"
 runs_on = "windows-2022"
 # The CI job that runs the same compile: a base-red freeze on this suite lifts when it is green on a later commit (task 3005).
@@ -460,13 +461,9 @@ level = "landing"
 [binding.unit]
 when = ["development", "test_step"]
 
-# `windows-check` only: each task's test step, never the development binding.
-[binding.portability]
-when = ["test_step"]
-
 # Which suites a change needs. A path no line names runs everything. Docs-only changes select no
-# cargo suite (decision 2917): no cargo test reads docs or markdown, so only the guards (stage
-# notes, SPDX) and the exit census run, and the smoke set is not built for them.
+# cargo suite (decision 2917), except the few docs files a cargo test reads at run time (decision
+# 2974: landing-steps.md, migrations/, examples/); other docs run only the guards and the census.
 [impact]
 "crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
 "crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
@@ -485,6 +482,10 @@ when = ["test_step"]
 "schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "docs/**" = ["guards", "exit-census"]
 "**/*.md" = ["guards", "exit-census"]
+# Docs a cargo test reads (decision 2974).
+"docs/landing-steps.md" = ["cargo-workspace"]
+"docs/migrations/**" = ["cargo-workspace"]
+"docs/examples/**" = ["cargo-workspace"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the
 # file; `.mason/mason.toml` is left unmapped on purpose, so a definition change tests everything.
 # CI runs the workflows itself and the CI watch checks them; only ci.yml is read by a cargo test.

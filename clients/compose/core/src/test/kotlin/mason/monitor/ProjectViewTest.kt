@@ -9,6 +9,7 @@ import mason.v1.TestingPauseState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** Decision 2889: the Project view's card content, colour and address. */
@@ -55,7 +56,7 @@ class ProjectViewTest {
 
     @Test fun expressShowsAnActivePause() {
         val c = card().copy(testing_pause = TestingPauseState(active = true, landed = 31, set_size = 84))
-        assertEquals("Testing paused: 31 of 84 landed", ProjectCardContent.of(c, true).expressLabel)
+        assertEquals("Resume testing", ProjectCardContent.of(c, true).expressLabel)
     }
 
     @Test fun pauseAndResumeSendTheExistingCommands() {
@@ -99,5 +100,39 @@ class ProjectViewTest {
     @Test fun theButtonHasItsTagAndHint() {
         assertEquals("nav:projects", ProjectCardContent.BUTTON_TAG)
         assertEquals("Project view: every project as a card, with its task counts, releases, health and controls", ProjectCardContent.BUTTON_HINT)
+    }
+
+    // Task 3061: the CI card.
+
+    private fun ci(state: String, url: String = "https://github.com/o/r/actions/runs/7") =
+        mason.v1.CiStatus(state = state, url = url, sha = "0374173abcdef", line = "CI $state")
+
+    @Test fun ciCardToneIsRedOnlyForRed() {
+        for (state in listOf("green", "running", "rerunning", "unknown", "none")) {
+            assertFalse(CiCardTone.of(state).redBackground, state)
+        }
+        assertTrue(CiCardTone.of("red").redBackground)
+        assertEquals(CiCardTone.GREEN, CiCardTone.of("green"))
+        assertEquals(CiCardTone.RERUNNING, CiCardTone.of("rerunning"))
+        assertEquals(CiCardTone.UNKNOWN, CiCardTone.of("something new"))
+    }
+
+    @Test fun ciCardLinkIsTheUrlAndAbsentWhenEmpty() {
+        val c = CiCardContent.of(ci("red"))
+        assertEquals("https://github.com/o/r/actions/runs/7", c.link)
+        assertEquals("0374173", c.sha)
+        assertEquals("Red", c.word)
+        assertNull(CiCardContent.of(ci("green", url = "")).link)
+        assertNull(CiCardContent.of(ci("none")).link)
+        assertEquals("No CI configured", CiCardContent.of(ci("none")).word)
+    }
+
+    @Test fun ciCardAgeAndCardWithoutCiField() {
+        val c = CiCardContent.of(ci("green").copy(since_ms = 1_000_000_000L - 300_000L), nowMs = 1_000_000_000L)
+        assertEquals("5 min ago", c.age)
+        // A card from a daemon that sends no `ci` reads as no CI, and the project card's tone is untouched.
+        val p = ProjectCardContent.of(card(), true)
+        assertEquals(CiCardTone.NONE, p.ci.tone)
+        assertEquals(ProjectCardTone.OK, p.tone)
     }
 }

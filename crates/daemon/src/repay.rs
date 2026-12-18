@@ -226,6 +226,22 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
         Ok(how) => closed_or_green(c, fixed, &how),
         Err(e) if e == crate::suites::PAY_CANCELLED => {}
         Err(e) if e.starts_with("still owed") => {
+            // Red only on tests the known-red ledger holds with an open fix task: the task
+            // waits for that fix instead of going to develop (#3126).
+            if let Some(fix) = ledger_fix_for(c, &e) {
+                let then = json!({"action": "retry", "step": c.step.name}).to_string();
+                let why = format!(
+                    "red only on tests the known-red ledger holds; waits for fix task #{fix} to land"
+                );
+                if d.store
+                    .add_diagnosis_wait(c.task.0, fix, 0, crate::daemon::now_ms(), Some(&then))
+                    .is_ok()
+                {
+                    c.release_lease();
+                    c.fail(format!("{why}\n\n{e}"));
+                    return;
+                }
+            }
             let feedback = format!(
                 "Repay debt #{debt} ran what the debt owes and it is red.\n\n{e}\n\n\
                  Fix the code so these pass; the fix lands like any task and the run that \
@@ -236,6 +252,55 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
         }
         Err(e) => c.fail(e),
     }
+}
+
+/// The failing tests a red repay run names (its `failing tests:` and `excused tests:` lines).
+pub(crate) fn failing_tests(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("failing tests: ")
+                .or_else(|| l.strip_prefix("excused tests: "))
+        })
+        .flat_map(|l| l.split(", ").map(|t| t.trim().to_string()))
+        .collect();
+    v.dedup();
+    v
+}
+
+/// The open fix task to wait for when every failing test of `text` is held by the known-red
+/// ledger with an open fix task; `None` when any red is outside the ledger or has no open fix.
+pub(crate) fn ledger_fix_for(c: &Ctx, text: &str) -> Option<u64> {
+    let d = &c.d;
+    let tests = failing_tests(text);
+    if tests.is_empty() {
+        return None;
+    }
+    let project = d.project(c.project_id)?.id.clone();
+    let now = crate::daemon::now_ms();
+    let w = d.world().ok()?;
+    let rows = d.store.ledger().ok()?;
+    let mut first = None;
+    for t in &tests {
+        let fix = rows
+            .iter()
+            .filter(|r| {
+                r.test == *t
+                    && r.expires_at > now
+                    && r.source != "owner"
+                    && r.source != "flaky"
+                    && (r.project.is_empty() || r.project == project)
+            })
+            .filter_map(|r| r.fix_task)
+            .find(|n| {
+                *n != c.task.0
+                    && w.tasks.get(&TaskId(*n)).is_some_and(|x| {
+                        !matches!(x.state, State::Landed | State::Canceled | State::Failed)
+                    })
+            })?;
+        first.get_or_insert(fix);
+    }
+    first
 }
 
 /// Paid: with nothing on the branch the task closes with no change; with a fix on it the task

@@ -112,6 +112,10 @@ suites = ["exit-scripts-landing"]
 # blame-by-author (2026-12-15): a red whose failing tests only one member added sends that member
 # back at once, before a repair is tried or the batch is split.
 ladder = ["rerun-failed", "blame-by-author", "fix", "blame-by-impact", "bisect"]
+# 2026-12-18 (#3132): the post-land run runs only the suites the landed range's impact picks, plus
+# the owed suites of open debts of tasks in the range, and pays those debts; a red pinned on one
+# landing that reproduces on it and is green on its parent is reverted (#3027) instead of held.
+post_land_revert = true
 # A red batch may take up to 3 successful repairs; a failed attempt does not count against them
 # and is not repeated on the same red, and at most 3 attempts may fail per batch (2026-12-15).
 fix_attempts = 3
@@ -151,11 +155,11 @@ parallel     = 4
 # A task that is hard to merge (#3052): predicted to conflict with the base or with two or more
 # waiting tasks, a semantic overlap, or a change to a hotspot file. It is never in a batch of more
 # than `difficult_max` tasks; clean tasks form large batches. A predicted conflict with the base is
-# resolved while the task waits, and assembly merges that resolution.
+# resolved while the task waits, and assembly merges that resolution. The landing code is Iffy
+# (see risk_of), not a hotspot, so it is not both (#3135).
 [plan]
 difficult_max = 3
 hotspots = [
-  "crates/daemon/src/landing.rs",
   "schemas/mason.proto",
   "crates/core/src/**",
   "crates/store/src/migrations.rs",

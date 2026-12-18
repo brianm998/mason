@@ -69,7 +69,25 @@ fn update_now_abandons_a_verifying_batch_and_a_restart_does_not_reopen_it() {
 
 #[test]
 fn update_now_abandons_a_red_batch_and_a_restart_does_not_reopen_it() {
-    update_now_then_restart("red");
+    // The name is kept for the ticket; the behaviour is #2970's: a takeover does not wait for a
+    // red batch, Update now has nothing to abandon, and a restart reopens its split.
+    red_batch_is_not_waited_for_and_a_restart_reopens_it();
+}
+
+fn red_batch_is_not_waited_for_and_a_restart_reopens_it() {
+    let (w, id, release) = held("red");
+    // A zero cap: were the red batch waited for, this would not return at once.
+    update::drain_within(&w.d, Duration::ZERO);
+    let after_drain = w.d.store.batch(id).unwrap().unwrap();
+    let heads = w.d.store.batch_resume(id).unwrap();
+    landing::abandon_left_behind(&w.d);
+    let after_restart = w.d.store.batch(id).unwrap().unwrap();
+    std::fs::write(release, "").unwrap();
+    w.d.landing().set_draining(false);
+    assert!(after_drain.finished_at.is_none(), "{after_drain:?}");
+    assert_eq!(after_drain.phase, "red", "{after_drain:?}");
+    assert!(format!("{heads:?}").contains("1:aa"), "{heads:?}");
+    assert!(after_restart.finished_at.is_none(), "{after_restart:?}");
 }
 
 #[test]

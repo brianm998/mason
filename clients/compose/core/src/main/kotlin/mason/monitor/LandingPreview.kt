@@ -6,6 +6,15 @@ import mason.v1.TaskLanding
 
 /** The bounded preview of the Landing page shown on Home. */
 class LandingPreview(cards: List<ProjectLanding>) {
+    companion object {
+        /** A Home landing card is at least this many task cards (size S) wide (#3166). */
+        const val CARD_WIDTH_IN_TASK_CARDS = 2.0
+
+        /** The Home grid's minimum column width in dp: the task cards' width times the factor, plus the card's padding. */
+        fun cardMinimumWidth(zoom: Double, spacing: Double): Double =
+            CARD_WIDTH_IN_TASK_CARDS * TaskCardSize.S.width(zoom) + 2 * spacing
+    }
+
     class Project internal constructor(card: ProjectLanding) {
         val name = card.project
         val queuedCount = LandingCards.queuedCount(card)

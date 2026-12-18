@@ -26,6 +26,8 @@ sealed class Page {
     data object Timeline : Page()
     /** Every project as a card, with its counts, releases, health and controls (decision 2889). */
     data object Projects : Page()
+    /** Nodes, machines, CPU and disk, the same views Home shows (#3056). */
+    data object Hosts : Page()
     /** A detail page for one section of home: see [sectionNames]. */
     data class Section(val name: String) : Page()
 
@@ -46,6 +48,7 @@ sealed class Page {
             Graph -> "mason://graph"
             Timeline -> "mason://timeline"
             Projects -> "mason://projects"
+            Hosts -> "mason://hosts"
             is Section -> "mason://section/$name"
         }
 
@@ -83,6 +86,7 @@ sealed class Page {
                 "graph" -> if (rest.isEmpty()) Graph else null
                 "timeline" -> if (rest.isEmpty()) Timeline else null
                 "projects" -> if (rest.isEmpty()) Projects else null
+                "hosts" -> if (rest.isEmpty()) Hosts else null
                 "section" -> rest.singleOrNull()?.let(::sectionPage)
                 else -> null
             }

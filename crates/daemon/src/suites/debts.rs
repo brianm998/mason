@@ -762,6 +762,13 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
         let Some(landed) = debt_landed(d, &p, &row, &tip) else {
             continue;
         };
+        if let Some(how) = settle_by_tests(d, &p, &def, &row, &landed, &tip) {
+            if d.store.pay_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                closed += 1;
+                tracing::info!(debt = row.id, "debt settled: {how}");
+            }
+            continue;
+        }
         let inputs = proof_inputs(d, &row, &suites, &tip, &landed);
         let unchanged = inputs.is_some_and(|i| {
             SETTLE_SEEN
@@ -813,6 +820,150 @@ fn settle_pass(d: &Arc<Daemon>) -> (usize, usize) {
     (closed, skipped)
 }
 
+/// The owed tests of a debt's list (`test:` lines), as recorded by the skip.
+pub(super) fn owed_tests(owed: &str) -> Vec<&str> {
+    owed.lines().filter_map(|l| l.strip_prefix("test:")).collect()
+}
+
+/// The trees of the commits that hold `landed` (it and its descendants up to `tip`, newest
+/// first, at most 400): a green recorded on any of them ran with the task's code in it.
+pub(super) fn trees_holding(
+    p: &crate::config::ProjectCfg,
+    landed: &str,
+    tip: &str,
+) -> Vec<String> {
+    let mut trees: Vec<String> = vec![];
+    let range = format!("{landed}..{tip}");
+    if let Ok(out) = git::run(
+        &p.path,
+        &["log", "--ancestry-path", "-n", "400", "--format=%T", &range],
+    ) {
+        trees.extend(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()));
+    }
+    if let Ok(t) = git::run(&p.path, &["rev-parse", &format!("{landed}^{{tree}}")]) {
+        trees.push(t.trim().to_string());
+    }
+    trees.sort();
+    trees.dedup();
+    trees
+}
+
+/// Whether the green store has `owed` green: the name is equal to a green name or ends it after
+/// a `::` (the store names a test from its crate root, the owed list from its file).
+fn green_has(greens: &std::collections::BTreeSet<String>, owed: &str) -> bool {
+    greens.contains(owed) || greens.iter().any(|g| g.ends_with(&format!("::{owed}")))
+}
+
+/// Settle a debt from per-test greens (#3140): every test its owed list names is green in the
+/// green store on some tree that holds the task's landed commit, whichever run recorded it
+/// (post-land, nightly, another task's test step, a repay task). A debt with no owed test is
+/// not settled here. Returns the proof text.
+pub(super) fn settle_by_tests(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    row: &mason_store::DebtRow,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let owed = owed_tests(&row.owed);
+    if owed.is_empty() {
+        return None;
+    }
+    let mut hashes: Vec<String> = def
+        .testing
+        .suites
+        .iter()
+        .map(|s| family_hash(def, s))
+        .collect();
+    hashes.sort();
+    hashes.dedup();
+    let mut greens = std::collections::BTreeSet::new();
+    for tree in trees_holding(p, landed, tip) {
+        for h in &hashes {
+            greens.extend(
+                d.store
+                    .credited_all(&row.project, h, &tree, GREEN_KIND)
+                    .ok()?,
+            );
+        }
+    }
+    owed.iter().all(|t| green_has(&greens, t)).then(|| {
+        format!(
+            "all {} owed test(s) are green on a tree holding the task's commit {}",
+            owed.len(),
+            &landed[..landed.len().min(10)]
+        )
+    })
+}
+
+/// Whether none of `tests` is named anywhere in the tree of `tip` any more.
+fn tests_gone(p: &crate::config::ProjectCfg, tip: &str, tests: &[&str]) -> bool {
+    tests.iter().all(|t| {
+        let leaf = test_leaf(t);
+        !leaf.is_empty()
+            && std::process::Command::new("git")
+                .arg("-C")
+                .arg(&p.path)
+                .args(["grep", "-q", "-F", leaf, tip])
+                .output()
+                .is_ok_and(|o| o.status.code() == Some(1))
+    })
+}
+
+/// What [`triage_backlog`] did and what it left.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Triage {
+    /// Debts closed by a proof or as moot by the ordinary pass.
+    pub settled: usize,
+    /// Debts closed as moot because every owed test is gone from the base.
+    pub moot: Vec<u64>,
+    /// The debts still open, grouped by their owed list (the scope for an older debt).
+    pub open: Vec<(String, Vec<u64>)>,
+}
+
+/// The one-time triage of the open backlog (#3140): settle what later greens cover, close as
+/// moot the debts of canceled tasks and those whose owed tests no longer exist (the owed list
+/// is only tests and every one is gone from the base), and group the rest by owed list.
+pub fn triage_backlog(d: &Arc<Daemon>) -> Triage {
+    let settled = settle_debts(d);
+    let mut t = Triage {
+        settled,
+        ..Default::default()
+    };
+    let rows = d.store.debts(None, true).unwrap_or_default();
+    let mut groups: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
+    for row in rows {
+        let gone = (|| {
+            let owed = owed_tests(&row.owed);
+            let only_tests = !owed.is_empty()
+                && row.owed.lines().all(|l| l.starts_with("test:"));
+            if !only_tests {
+                return None;
+            }
+            let p = d.project(d.project_id_by_name(&row.project)?)?.clone();
+            let tip = base_tip(&p)?;
+            debt_landed(d, &p, &row, &tip)?;
+            tests_gone(&p, &tip, &owed).then_some(())
+        })();
+        if gone.is_some() {
+            let how = "moot: every test this debt owes is gone from the base".to_string();
+            if d.store.moot_debt(row.id, now_ms(), &how).unwrap_or(false) {
+                t.moot.push(row.id);
+                continue;
+            }
+        }
+        let key = if row.owed.is_empty() {
+            row.scope.clone()
+        } else {
+            row.owed.lines().collect::<Vec<_>>().join(", ")
+        };
+        groups.entry(key).or_default().push(row.id);
+    }
+    t.open = groups.into_iter().collect();
+    t
+}
+
 /// Settle a `tests:list` debt (decision 2806): a green full test (the nightly or a whole batch)
 /// of a commit that holds the task's landed commit ran the deferred tests with everything else.
 /// A red leaves the debt open: the red run files its fix through the nightly red path, and the
@@ -858,11 +1009,26 @@ pub(super) const SETTLE_GAP: Duration = Duration::from_secs(120);
 /// CI-watch thread records greens and moves on: with hundreds of debts a settling pass took
 /// half an hour there, and every project's CI freeze was set and lifted that late.
 pub fn spawn_debt_settle(d: &Arc<Daemon>) {
+    let mut triaged = false;
     crate::bg::spawn_loop(d, "debt-settle", move |weak| {
         crate::bg::sleep(Duration::from_millis(500));
         let Some(d) = weak.upgrade() else {
             return false;
         };
+        if !std::mem::replace(&mut triaged, true) {
+            let t = triage_backlog(&d);
+            tracing::info!(
+                settled = t.settled,
+                moot = t.moot.len(),
+                groups = t.open.len(),
+                "debt backlog triage: {}",
+                t.open
+                    .iter()
+                    .map(|(k, ids)| format!("[{k}] x{}", ids.len()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
         if !d.debt_settle_wake.swap(false, Ordering::SeqCst) {
             return true;
         }
@@ -1644,6 +1810,8 @@ fn pay_inner(
     let mut all_green = true;
     // The tests a red run named, for the backoff (#774).
     let mut red_tests: Vec<String> = vec![];
+    // Tests a run excused as also failing at the merge base (named only in its note).
+    let mut excused_tests: Vec<String> = vec![];
     let mut red_suite: Option<String> = None;
     let mut network: Option<String> = None;
     for s in &suites {
@@ -1663,6 +1831,20 @@ fn pay_inner(
             SuiteRun::Done { notes, .. } => {
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
+                for n in &notes {
+                    if let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) {
+                        if let Some((_, list)) = rest.split_once("): ") {
+                            excused_tests.extend(
+                                list.split(" Fix: ")
+                                    .next()
+                                    .unwrap_or("")
+                                    .split(", ")
+                                    .map(|t| t.trim().to_string())
+                                    .filter(|t| !t.is_empty()),
+                            );
+                        }
+                    }
+                }
                 verdicts.push(notes.join("; "));
             }
             SuiteRun::Product {
@@ -1769,6 +1951,11 @@ fn pay_inner(
             red_tests.sort();
             red_tests.dedup();
             text.push_str(&format!("\nfailing tests: {}", red_tests.join(", ")));
+        }
+        if repay.is_some() && !excused_tests.is_empty() {
+            excused_tests.sort();
+            excused_tests.dedup();
+            text.push_str(&format!("\nexcused tests: {}", excused_tests.join(", ")));
         }
         Err(text)
     }
