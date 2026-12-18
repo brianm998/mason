@@ -6,6 +6,10 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+/// Files whose first inner attribute is `#![cfg(target_os = "macos")]`: they compile to nothing
+/// elsewhere, so `--list` shows none of their tests off macOS.
+const MACOS_ONLY: &[&str] = &["bundle_relaunch", "stable_bundle"];
+
 fn rs_files(dir: &Path) -> BTreeSet<String> {
     std::fs::read_dir(dir)
         .unwrap()
@@ -47,10 +51,20 @@ fn every_file_in_tests_it_is_a_module_of_the_it_binary() {
         .collect();
     let unexpected: Vec<_> = listed.difference(&files).collect();
     assert!(unexpected.is_empty(), "unexpected test modules: {unexpected:?}");
-    // Unix-only suites are present in the generated inventory on every platform.
+    for name in MACOS_ONLY {
+        let text = std::fs::read_to_string(dir.join(format!("{name}.rs"))).unwrap();
+        assert!(
+            text.lines().any(|l| l == "#![cfg(target_os = \"macos\")]"),
+            "{name} is listed as macOS-only but has no macOS cfg header"
+        );
+    }
+    // Unix suites are in the inventory on every unix platform; macOS-only suites only on macOS.
     #[cfg(unix)]
     {
-        let missing: Vec<_> = files.difference(&listed).collect();
+        let mut missing: Vec<_> = files.difference(&listed).collect();
+        if !cfg!(target_os = "macos") {
+            missing.retain(|m| !MACOS_ONLY.contains(&m.as_str()));
+        }
         assert!(missing.is_empty(), "missing compiled test modules: {missing:?}");
     }
 }

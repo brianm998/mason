@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Debt runs give way to waiting work. A debt payment is owed work that runs behind every
+//! Debt runs give way to waiting work (no longer driven for debts since #3141: payments are
+//! repay tasks, which are task work; `choose` stays for maintenance runs). A debt payment is owed work that runs behind every
 //! task; when a check, a test step or a landing batch waits for runner units that running debt
 //! runs hold, those runs are cancelled (newest first) until the waiting request can be served.
 //! The debt stays open and is paid again later: a run stopped this way is no result.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-
-use crate::daemon::Daemon;
 
 /// The pools whose units a waiting request can be blocked on.
 const POOLS: [&str; 2] = [mason_scheduler::GHA, mason_scheduler::GHA_MACOS];
@@ -90,45 +88,6 @@ pub fn choose(
 /// frees.
 pub fn yieldable(kind: &str) -> bool {
     kind == "debt"
-}
-
-/// One pass: stop the debt runs that waiting work is blocked on. Returns how many it stopped.
-pub fn yield_debts(d: &Arc<Daemon>) -> usize {
-    let (waiters, free) = d.broker.runner_waiters();
-    if waiters.is_empty() {
-        return 0;
-    }
-    let holds = crate::remote::running_holds(&crate::remote::holds_dir(&d.cfg.hosts_dir()));
-    let debts: Vec<_> = holds.into_iter().filter(|h| yieldable(&h.kind)).collect();
-    let runs: Vec<DebtRun> = debts
-        .iter()
-        .map(|h| DebtRun {
-            key: h.key.clone(),
-            units: h.units.clone(),
-            started_ms: crate::remote::record_since(&h.record),
-            yielding: crate::suites::yield_pending(&h.key),
-        })
-        .collect();
-    let mut stopped = 0;
-    for (i, to) in choose(&waiters, &free, &runs) {
-        let h = &debts[i];
-        tracing::info!(
-            key = %h.key,
-            to = %to,
-            "stopping a debt run to let waiting work through: the debt stays open and is paid again behind task work"
-        );
-        // A run this daemon is waiting on stops through its own check; one adopted after a
-        // restart has no waiter, so its GitHub run is cancelled here and its units freed.
-        if !crate::suites::yield_run(&h.key, &to) {
-            if crate::remote::cancel_record(d, &h.record, &format!("yield to {to}")) {
-                d.broker.take_over_remote(&h.key);
-            } else {
-                continue;
-            }
-        }
-        stopped += 1;
-    }
-    stopped
 }
 
 #[cfg(test)]
