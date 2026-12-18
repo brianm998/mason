@@ -6472,7 +6472,13 @@ impl Runner {
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 if !force && !went_red {
                     let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
-                    let _ = d.store.set_batch_went_red(batch);
+                    // Infrastructure and timeout reds proved nothing about the batch's size.
+                    if self.ci_infra_now() || !vr.timed_out.is_empty() || !vr.unfinished.is_empty()
+                    {
+                        // not counted
+                    } else {
+                        let _ = d.store.set_batch_went_red(batch);
+                    }
                     if self.cfg.speculate > 0 {
                         d.landing.note_outcome(self.pid, self.cfg.speculate, true);
                     }
@@ -8102,6 +8108,11 @@ impl Runner {
                 self.d.landing.clear(self.pid, "redbase");
                 let _ = self.d.store.clear_freeze(&self.project().id);
             } else {
+                // The base's own red says nothing about the batch size (#3134).
+                let _ = self
+                    .d
+                    .store
+                    .clear_batch_went_red(self.batch_id.load(std::sync::atomic::Ordering::SeqCst));
                 // The ladder's runs left the integration worktree on a sub-batch: put it back on
                 // the assembled union that is about to be promoted.
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
