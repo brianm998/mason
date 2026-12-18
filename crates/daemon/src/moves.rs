@@ -417,7 +417,7 @@ pub fn offer_in(d: &Daemon, w: &mason_engine::World, task: u64) -> MoveOffer {
     let Some(t) = w.tasks.get(&TaskId(task)) else {
         return MoveOffer::default();
     };
-    MoveOffer::from_target(d.move_target(w, t, &wait.account, None))
+    MoveOffer::from_target(d.move_target(w, t, &wait.account, None, true))
 }
 
 /// The automatic move, `[llm] move_after`: asked for the waiting task at `now_ms` (the tests
