@@ -78,6 +78,10 @@ impl Host for GitHub {
 /// What the decision needs from git.
 pub trait Repo {
     fn fetch(&self) -> Result<(), String>;
+    /// The tree of the base branch's tip, when the repository can say (#3124).
+    fn tree_at_tip(&self) -> Option<String> {
+        None
+    }
     /// The base branch's tip.
     fn tip(&self) -> Result<String, String>;
     /// A file's text at the tip.
@@ -100,6 +104,12 @@ impl Repo for Git<'_> {
         mason_landing::git::run(&self.p.path, &["rev-parse", &self.p.base_ref()])
             .map(|s| s.trim().to_string())
             .map_err(|e| e.to_string())
+    }
+    fn tree_at_tip(&self) -> Option<String> {
+        let spec = format!("{}^{{tree}}", self.p.base_ref());
+        mason_landing::git::run(&self.p.path, &["rev-parse", &spec])
+            .map(|s| s.trim().to_string())
+            .ok()
     }
     fn file_at_tip(&self, path: &str) -> Result<String, String> {
         mason_landing::git::run(
@@ -411,17 +421,53 @@ pub fn decide_full(
     repo: &dyn Repo,
     now: u64,
 ) -> full::Decision {
+    decide_full_proved(d, pid, schedule, tip, repo, now, &[])
+}
+
+/// [`decide_full`], and a tip whose tree a whole run already proved for every one of `suites`
+/// (the post-land whole test, a landing's whole run) is not tested again (#3124).
+pub fn decide_full_proved(
+    d: &Daemon,
+    pid: ProjectId,
+    schedule: &str,
+    tip: &str,
+    repo: &dyn Repo,
+    now: u64,
+    suites: &[String],
+) -> full::Decision {
     let rows = d
         .store
         .full_tests(&project_name(d, pid), schedule)
         .unwrap_or_default();
-    full::decide(
+    let record = full::decide(
         tip,
         &tested(&rows),
         &|sha| repo.changed_since(sha),
         &|files| !crate::affected::reads_none(files),
         &|ms| when_text(ms, now),
-    )
+    );
+    if !record.start || suites.is_empty() || rows.iter().any(|r| r.finished_ms == 0) {
+        return record;
+    }
+    let proof = repo.tree_at_tip().and_then(|tree| {
+        crate::suites::proved_whole(
+            &d.store,
+            &project_name(d, pid),
+            &d.current_def(pid),
+            suites,
+            &tree,
+        )
+    });
+    match proof {
+        Some(run) => full::Decision {
+            start: false,
+            reason: format!(
+                "the tip {} has the tree a whole run ({run}) already proved for every suite",
+                full::short(tip)
+            ),
+        },
+        None => record,
+    }
 }
 
 /// The least time between two full tests that landing batches ask a schedule for: 6 h. Every
@@ -572,7 +618,7 @@ pub fn suites_as(
         let tip = repo.tip()?;
         // Nothing runs from an earlier daemon, so a row still open was cut off by a restart.
         cut_off_lost(d, pid, asked.schedule);
-        let record = decide_full(d, pid, asked.schedule, &tip, repo, now);
+        let record = decide_full_proved(d, pid, asked.schedule, &tip, repo, now, &ci.suites);
         if !record.start && !asked.force {
             return Ok(format!("not run: {}", record.reason));
         }
