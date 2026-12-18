@@ -1163,16 +1163,34 @@ fn entry_project_name(
     }
 }
 
-/// Unexpired base-red ledger entries per project name that count toward `known_red_max`. An
-/// entry from before the ledger kept its project is placed by [`entry_project`]; one that cannot
-/// be placed counts for none. An entry whose fix landed more than `ledger_rerun_grace` ago and
-/// whose re-run is still owed does not count (#2978); a re-run that fails restores it.
-pub fn known_red_counts(
+/// The cause an entry counts under: its fix task when it has one, else its normalised
+/// `first_error` signature; an entry with neither is a cause of its own.
+fn cause_key(r: &mason_store::LedgerRow) -> String {
+    if let Some(n) = r.fix_task {
+        return format!("fix:{n}");
+    }
+    let e = r.first_error.trim();
+    if e.is_empty() {
+        format!("test:{}/{}", r.suite, r.test)
+    } else {
+        format!("err:{e}")
+    }
+}
+
+/// Unexpired base-red ledger entries per project name that count toward `known_red_max`, as
+/// `(causes, tests)`: tests sharing a fix task (or, without one, a `first_error` signature) are
+/// one cause (#3171). An entry from before the ledger kept its project is placed by
+/// [`entry_project`]; one that cannot be placed counts for none. An entry whose fix landed more
+/// than `ledger_rerun_grace` ago and whose re-run is still owed does not count (#2978); a re-run
+/// that fails restores it.
+pub fn known_red_tally(
     d: &Daemon,
     w: &mason_engine::World,
     now: u64,
-) -> std::collections::BTreeMap<String, usize> {
-    let mut out = std::collections::BTreeMap::new();
+) -> std::collections::BTreeMap<String, (usize, usize)> {
+    let mut causes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    let mut tests: std::collections::BTreeMap<String, usize> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
         if r.source != "base" || r.expires_at <= now {
             continue;
@@ -1181,10 +1199,29 @@ pub fn known_red_counts(
             if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(&n)) {
                 continue;
             }
-            *out.entry(n).or_insert(0) += 1;
+            causes.entry(n.clone()).or_default().insert(cause_key(&r));
+            *tests.entry(n).or_insert(0) += 1;
         }
     }
-    out
+    causes
+        .into_iter()
+        .map(|(n, c)| {
+            let t = tests.get(&n).copied().unwrap_or(0);
+            (n, (c.len(), t))
+        })
+        .collect()
+}
+
+/// Distinct known-red causes per project name; what `known_red_max` is compared with.
+pub fn known_red_counts(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+) -> std::collections::BTreeMap<String, usize> {
+    known_red_tally(d, w, now)
+        .into_iter()
+        .map(|(n, (c, _))| (n, c))
+        .collect()
 }
 
 /// Per project name: the counted entries whose landed fix still owes its re-run, and the same
@@ -1268,9 +1305,9 @@ pub fn is_freeze_fix(d: &Daemon, w: &mason_engine::World, t: &Task, now: u64) ->
 /// fixes can pass it.
 pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
     let Ok(w) = d.world() else { return };
-    let counts = known_red_counts(d, &w, now);
+    let tally = known_red_tally(d, &w, now);
     for (pid, p) in d.projects() {
-        let n = counts.get(&p.id).copied().unwrap_or(0);
+        let (n, tests) = tally.get(&p.id).copied().unwrap_or((0, 0));
         let cached = KNOWN_RED_MAX
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1301,10 +1338,10 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
             let waiting = known_red_owed(d, &w, now).get(&p.id).map_or(0, |o| o.0);
             let reason = if waiting > 0 {
                 format!(
-                    "{n} known-red entries exceed known_red_max = {max} ({n} entries, {waiting} waiting on a re-run of a landed fix)"
+                    "{n} known-red causes ({tests} tests) exceed known_red_max = {max} ({waiting} waiting on a re-run of a landed fix)"
                 )
             } else {
-                format!("{n} known-red entries exceed known_red_max = {max}")
+                format!("{n} known-red causes ({tests} tests) exceed known_red_max = {max}")
             };
             let moving_fix = |w: &mason_engine::World| {
                 d.store
