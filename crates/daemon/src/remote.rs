@@ -5080,7 +5080,12 @@ impl Grant {
     /// For the tests of the push itself.
     #[cfg(test)]
     pub fn test() -> Self {
-        Grant::attached()
+        // Holds the runner units of any run a test pushes (#3116 refuses a push that holds none).
+        let units = [mason_scheduler::GHA, mason_scheduler::GHA_MACOS]
+            .into_iter()
+            .map(|k| (k.to_string(), 64))
+            .collect();
+        Grant::borrowed(None, units)
     }
 }
 
