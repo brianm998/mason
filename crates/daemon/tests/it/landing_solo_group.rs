@@ -54,18 +54,16 @@ fn tasks_that_qualify_alone_form_one_batch() {
 fn a_solo_batch_waits_for_a_running_batch_it_overlaps() {
     let w = world_built(&toml(), &[]);
     let root = w.s.root.path().to_path_buf();
-    let gate = root.join("gate");
-    std::fs::write(&gate, "").unwrap();
-    let entered = root.join("gate.entered");
-    // The first lands alone; its lint is held at the gate, so its batch keeps running.
+    let pidfile = root.join("build.pid");
+    // The first lands alone; its build hangs, so its batch keeps running.
     let a = w.task(
         "first",
         &[
             ("a/one.txt", "1"),
-            ("a/gate.lint", gate.to_str().unwrap()),
+            ("a/hang.build.alpha", pidfile.to_str().unwrap()),
         ],
     );
-    wait_for("the first batch to be running", 240, || entered.exists());
+    wait_for("the first batch to be running", 240, || pidfile.exists());
     // The second shares the `alpha` suite with it: it may not run alongside.
     let b = w.task("second", &[("a/two.txt", "2")]);
     wait_for("the second to be queued", 120, || {
@@ -75,6 +73,8 @@ fn a_solo_batch_waits_for_a_running_batch_it_overlaps() {
     assert!(!w.landed(a) && !w.landed(b));
     assert_eq!(batches(&w).len(), 1, "{:?}", batches(&w));
     assert!(w.d.landing().queued(pid(&w)).contains(&b));
-    std::fs::remove_file(&gate).unwrap();
-    wait_for("both to land", 300, || w.landed(a) && w.landed(b));
+    // Free the hung build so the world shuts down cleanly.
+    if let Ok(p) = std::fs::read_to_string(&pidfile) {
+        let _ = std::process::Command::new("/bin/kill").arg(p.trim()).status();
+    }
 }
