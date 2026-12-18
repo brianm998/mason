@@ -193,6 +193,7 @@ ProjectCfg.self_cfg	config	crates/daemon/src/config.rs	unknown (no key literal)	
 ProjectCfg.protect_minimal	config	crates/daemon/src/config.rs	owner config	typed default	trust	A project without `[self]` holds changes to `.mason/**` and `.github/workflows/**` for the owner (`protect_minimal`, default true; task 2396).	keep
 ProjectCfg.account	config	crates/daemon/src/config.rs	owner config	typed default	display	The provider account this project's agent steps use (`account` in the overlay). Filled for real by `load_projects`, which knows the accounts.	keep
 ProjectCfg.config_dir	config	crates/daemon/src/config.rs	unknown (no key literal)	typed default	path	The machine's config dir (where approvals are kept), filled by `load_project(s)`; empty for a project parsed from text. A `plugin:<name>` service needs it.	keep
+ProjectCfg.skipped_adapters	config	crates/daemon/src/config.rs	unknown (no key literal)	typed default	display	Adapters of the default set that no account serves, filled by `load_project(s)`; `agent()` leaves them out so nothing waits on a provider that cannot run here (task 3150).	keep
 AgentCfg.provider	config	crates/daemon/src/config.rs	owner config	typed default	display	The project's preferred adapter: the first of `agents` (task 2195), or `provider`. Everything outside the task flow that needs one adapter reads this.	keep
 AgentCfg.agents	config	crates/daemon/src/config.rs	owner config	typed default	display	`agents` in the overlay: every adapter the project's steps may run on, preferred first. Never empty in a parsed config; the single `provider` is a list of one.	keep
 AgentCfg.agents_ack	config	crates/daemon/src/config.rs	owner config	typed default	display	`agents_ack` in the overlay: acknowledgements of protections a listed adapter lacks (`codex-without-guard-hook`).	keep
@@ -214,8 +215,8 @@ AgentCfg.user_skills_off	config	crates/daemon/src/config.rs	unknown (no key lite
 AgentCfg.develop_attempts	config	crates/daemon/src/config.rs	owner config	typed default	display	`develop_attempts = true`: after a repeated red, two develop sessions run side by side and the first green one is kept (task 1392; off by default).	keep
 AgentCfg.llm_policy	config	crates/daemon/src/config.rs	owner config	typed default	display	`llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).	keep
 AgentCfg.llm_routing	config	crates/daemon/src/config.rs	owner config	typed default	display	`llm_routing` in the overlay: this project's routing mode over the daemon's (task 2192).	keep
-AgentDefaults.default	config	crates/daemon/src/config.rs	owner config	typed default	display	none found	keep
-AgentDefaults.deny	config	crates/daemon/src/config.rs	owner config	typed default	display	none found	keep
+AgentDefaults.default	config	crates/daemon/src/config.rs	owner config	typed default	display	`[agents] default` of `daemon.toml`: the default provider of a project that names none.	keep
+AgentDefaults.deny	config	crates/daemon/src/config.rs	owner config	typed default	display	`[agents] deny` of `daemon.toml`: providers no project uses unless its own `agents_deny` says otherwise.	keep
 SelfCfg.protect	config	crates/daemon/src/config.rs	owner config	typed default	trust	More globs to protect, added to the compiled list (never removing from it).	keep
 SelfCfg.max_open	config	crates/daemon/src/config.rs	owner config	typed default	budget	Self-tasks that may be open (not landed, failed or cancelled) at once.	keep
 SelfCfg.per_week	config	crates/daemon/src/config.rs	owner config	typed default	display	Self-tasks that may be filed in a week.	keep

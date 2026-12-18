@@ -2025,6 +2025,9 @@ pub struct ProjectCfg {
     /// The machine's config dir (where approvals are kept), filled by `load_project(s)`;
     /// empty for a project parsed from text. A `plugin:<name>` service needs it.
     pub config_dir: PathBuf,
+    /// Adapters of the default set that no account serves, filled by `load_project(s)`; `agent()`
+    /// leaves them out so nothing waits on a provider that cannot run here (task 3150).
+    pub skipped_adapters: Vec<Provider>,
 }
 
 /// Which agent CLI runs a project's agent steps.
@@ -2134,7 +2137,9 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
 /// A project's own `provider` and `agents_deny` override them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefaults {
+    /// `[agents] default` of `daemon.toml`: the default provider of a project that names none.
     pub default: Option<Provider>,
+    /// `[agents] deny` of `daemon.toml`: providers no project uses unless its own `agents_deny` says otherwise.
     pub deny: Vec<Provider>,
 }
 
@@ -3643,6 +3648,13 @@ impl ProjectCfg {
             .parse::<DocumentMut>()
             .ok()
             .and_then(|d| parse_agent(&self.id, &d).ok())
+            .map(|mut a| {
+                if !a.agents_explicit {
+                    let skip = &self.skipped_adapters;
+                    a.agents.retain(|p| !skip.contains(p));
+                }
+                a
+            })
             .unwrap_or_default()
     }
     pub fn branch(&self, task: u64) -> String {
@@ -4035,6 +4047,7 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         config_dir: PathBuf::new(),
+        skipped_adapters: vec![],
         overlay_text: text.to_string(),
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
@@ -4121,6 +4134,7 @@ pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     let a = c.agent();
     c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
+    c.skipped_adapters = crate::providers::skipped_adapters(&accounts, &a);
     Ok(c)
 }
 
@@ -4159,6 +4173,8 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
                     match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
+                            c.skipped_adapters =
+                                crate::providers::skipped_adapters(&accounts, &a);
                             out.push(c);
                         }
                         Err(e) => errs.push(format!("{}: {e}", c.id)),
@@ -4588,13 +4604,19 @@ mod tests {
         assert_eq!(allow("network=\"none\""), None);
         assert_eq!(allow("network_hosts=[\"crates.io\"]"), None);
         assert_eq!(
-            allow(&format!("{sx}network=\"allowlist\"")),
+            allow(&format!("{sx}network=\"allowlist\"\nagents=[\"claude\"]")),
             list(&["api.anthropic.com", "github.com"])
         );
         assert_eq!(
-            allow(&format!("{sx}network=\"allowlist\"\nprovider=\"codex\"")),
+            allow(&format!(
+                "{sx}network=\"allowlist\"\nprovider=\"codex\"\nagents=[\"codex\"]"
+            )),
             list(&["api.openai.com", "github.com"])
         );
+        // No `agents` key: every allowed adapter's model API is on the list (task 3150).
+        let all = allow(&format!("{sx}network=\"allowlist\"")).unwrap();
+        assert!(all.contains(&"api.anthropic.com".to_string()));
+        assert!(all.contains(&"api.openai.com".to_string()));
         assert_eq!(
             allow(&format!(
                 "{sx}network=\"allowlist\"\nnetwork_hosts=[\"api.anthropic.com\",\"crates.io\"]"
