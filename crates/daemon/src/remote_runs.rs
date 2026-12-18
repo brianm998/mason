@@ -213,7 +213,12 @@ pub struct WaitGuard {
 
 /// Note that `task`'s `kind` of run waits for a runner pool unit.
 pub fn waiting(d: &Daemon, task: u64, kind: &str, owner: &str) -> WaitGuard {
-    let scope = d.cfg.hosts_dir().display().to_string();
+    waiting_at(&d.cfg.hosts_dir(), task, kind, owner)
+}
+
+/// [`waiting`] under a hosts directory given.
+pub fn waiting_at(hosts_dir: &Path, task: u64, kind: &str, owner: &str) -> WaitGuard {
+    let scope = hosts_dir.display().to_string();
     let id = format!("wait-{task}-{owner}-{kind}");
     let now = now_ms();
     reg().push(Entry {
