@@ -368,6 +368,16 @@ pub(super) fn debt_landed(
     Some(landed)
 }
 
+/// When the task of `row` landed, in ms: the commit time of its landed commit, once the base's
+/// tip contains it. `None` while the task has not landed (or its project is gone).
+pub fn debt_landed_at_ms(d: &Arc<Daemon>, row: &mason_store::DebtRow) -> Option<u64> {
+    let p = d.project(d.project_id_by_name(&row.project)?)?.clone();
+    let tip = base_tip(&p)?;
+    let landed = debt_landed(d, &p, row, &tip)?;
+    let t = git::run(&p.path, &["show", "-s", "--format=%ct", &landed]).ok()?;
+    t.trim().parse::<u64>().ok().map(|s| s * 1000)
+}
+
 /// The part of a test's name that appears in source: the last `::` or `.` segment.
 pub(super) fn test_leaf(test: &str) -> &str {
     let t = test.rsplit("::").next().unwrap_or(test);
@@ -1400,6 +1410,9 @@ pub fn next_due_debt(d: &Arc<Daemon>) -> Option<(u64, Option<String>)> {
     }
 }
 
+/// No longer scheduled (#3141: [`crate::repay::file_due`] files repay tasks instead); kept as a
+/// seam for the tests of the pick and settle rules.
+///
 /// Run the suites that open debts need, one at a time, as work below every task: only while the
 /// compile queue is empty and a slot is free (and, with remote on, the `gha` pool has an idle
 /// unit). The pass picks suites, not debts (#774): each suite runs at most once per base tip
@@ -1483,7 +1496,8 @@ pub(super) fn glob_match(pat: &str, text: &str) -> bool {
     true
 }
 
-/// Look at the open debts once an hour (`debt_interval`), the first time soon after start.
+/// Look at the open debts once an hour (`debt_interval`), the first time soon after start: close
+/// those a green covers and file repay tasks for those still open `repay_after` after landing.
 pub fn spawn_debts(d: &Arc<Daemon>) {
     let every = d.cfg.debt_interval;
     // A zero interval turns the idle pass off (a test that pays by hand).
@@ -1501,7 +1515,9 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
         let Some(d) = weak.upgrade() else {
             return false;
         };
-        run_idle_debts(&d);
+        // The idle pass is retired (#3141): debts a day old get a repay task instead.
+        settle_debts(&d);
+        crate::repay::file_due(&d);
         true
     });
 }
