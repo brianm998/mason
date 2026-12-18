@@ -2401,6 +2401,20 @@ message ProjectCard {
   bool offer_testing_pause = 10;
   string offer_reason = 11;
   TestingPauseState testing_pause = 12;
+  // The base branch's latest CI (task 3061).
+  CiStatus ci = 13;
+}
+
+// `green`, `running`, `red`, `rerunning`, `unknown` or `none` (no CI configured).
+message CiStatus {
+  string state = 1;
+  // One sentence ("CI green on 0374173").
+  string line = 2;
+  // The newest run on GitHub (the failing one when red); empty when none.
+  string url = 3;
+  string sha = 4;
+  // When the newest run was created, in ms; 0: not known.
+  uint64 since_ms = 5;
 }
 
 message ProjectReleaseCard {

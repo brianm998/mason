@@ -54,4 +54,18 @@ class ProjectsPageTest {
         onNodeWithTag("nav:projects").performClick()
         assertEquals(Page.Projects, m.page)
     }
+
+    /** Task 3061: each CI state draws a card tagged by its tone; the link shows only when the run has an address. */
+    @Test fun ciCardDrawsForEachStateAndLinksOnlyWithAnUrl() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val states = listOf("green", "running", "red", "rerunning", "unknown", "none")
+        val cards = states.map { s ->
+            card("p-$s", true, "ok").copy(ci = mason.v1.CiStatus(state = s, sha = "0374173abcdef", url = if (s == "green" || s == "none") "" else "https://github.com/o/r/actions/runs/7"))
+        }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, cards) } }
+        for (s in states) onNodeWithTag("project-card:ci:p-$s:$s").assertIsDisplayed()
+        onNodeWithTag("project-card:ci-link:p-red").assertIsDisplayed()
+        onNodeWithTag("project-card:ci-link:p-green").assertDoesNotExist()
+        onNodeWithTag("project-card:ci-link:p-none").assertDoesNotExist()
+    }
 }
