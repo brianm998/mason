@@ -14800,7 +14800,14 @@ impl Runner {
         a: &Assembled,
         failed: &[String],
     ) -> Vec<String> {
-        let all = self.suites_for(def, batch, a);
+        let mut all = self.suites_for(def, batch, a);
+        // An immune batch's regression set is added to its verification by the batch itself, not
+        // by the pick (decision 2756): a probe of a half must run it too, or every half reads
+        // green and the red task lands (regression_set).
+        let reg = "regression".to_string();
+        if failed.contains(&reg) && def.testing.suite(&reg).is_some() && !all.contains(&reg) {
+            all.push(reg);
+        }
         let red: Vec<String> = all.iter().filter(|n| failed.contains(n)).cloned().collect();
         if red.is_empty() {
             all
