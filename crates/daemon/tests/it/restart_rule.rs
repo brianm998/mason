@@ -369,3 +369,28 @@ fn read_only_session_contracts_answer_state_calls() {
         assert!(!r.text.contains("cannot read its state"), "{}", r.text);
     }
 }
+
+#[test]
+fn restart_round_is_automatic() {
+    let (_s, d, t, _gate) = developing(Some(0));
+    let told = health_acts(&d, "restart_round", t);
+    assert!(told.contains("round restarted"), "{told}");
+    let retried: Vec<bool> = d
+        .store
+        .read_since(0, 100_000)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event.kind {
+            EventKind::Retried { task, auto, .. } if *task == t => Some(*auto),
+            _ => None,
+        })
+        .collect();
+    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(!d.task_dir(t).join("owner-notes").exists());
+    assert!(d
+        .store
+        .interventions(0)
+        .unwrap()
+        .iter()
+        .all(|i| !(i.kind == "retry_note" && i.task == Some(t.0))));
+}

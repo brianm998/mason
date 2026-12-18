@@ -1591,6 +1591,7 @@ pub fn pass_waits(d: &Arc<Daemon>) {
                     message,
                     seen: Some(latest),
                     forget_red: true,
+                    auto: false,
                     ..Default::default()
                 };
                 match crate::http::retry_task(d, task, ask) {
@@ -2387,6 +2388,7 @@ pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
             crate::http::RetryAsk {
                 seen: Some(latest),
                 forget_red: true,
+                auto: false,
                 message: Some("Land now was chosen on a diagnosis card.".into()),
                 ..Default::default()
             },
