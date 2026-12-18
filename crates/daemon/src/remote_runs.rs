@@ -749,12 +749,12 @@ mod tests {
         let now = now_ms();
         assert_eq!(
             running_of(&scope, 7, now, 30 * MIN).as_deref(),
-            Some("an open check on node marmot")
+            Some("an open agent check on node marmot")
         );
         set_quiet("t7r2-check-n", 75 * 60);
         assert_eq!(
             running_of(&scope, 7, now, 30 * MIN).as_deref(),
-            Some("an open check on node marmot, no output for 75 min")
+            Some("an open agent check on node marmot, no output for 75 min")
         );
         assert!(open_of(&scope, 7, now)
             .iter()
@@ -762,7 +762,7 @@ mod tests {
         set_quiet("t7r2-check-n", 60);
         assert_eq!(
             running_of(&scope, 7, now, 30 * MIN).as_deref(),
-            Some("an open check on node marmot")
+            Some("an open agent check on node marmot")
         );
     }
 
