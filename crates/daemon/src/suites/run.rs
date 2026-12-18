@@ -3317,7 +3317,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     crate::place::Place::Local { .. } => None,
                 };
                 let credit = kind.and_then(|k| {
-                    credit_for(d, &c.project.id, &c.def, &suite, &tree.tree, k).map(|cr| (k, cr))
+                    credit_for(d, &c.project.id, &c.def, &suite, &tree.tree, k, Some(&c.wt)).map(|cr| (k, cr))
                 });
                 if let Some((kind, cr)) = credit {
                     let planned: Vec<String> = if suite.selected_tests.is_empty() {

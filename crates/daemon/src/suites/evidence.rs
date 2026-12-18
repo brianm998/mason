@@ -453,8 +453,9 @@ pub(super) fn record_settled(
 
 /// The plan for leaving out of a narrowed run the targets that are green on the same inputs
 /// (s707), after the suite's build. `None` when the suite cannot be narrowed by target, the
-/// workspace cannot be read, or the suite has known-red tests (a quarantined test is not
-/// green, so nothing is reused or recorded around it).
+/// workspace cannot be read. Known-red tests do not switch reuse off (#3147): a target is
+/// recorded green only when its whole run passed, so a known red is never inside a reused target,
+/// and a run that skips known reds records nothing.
 pub(super) fn reuse_plan(
     who: &Who,
     c: &Ctx,
@@ -463,7 +464,6 @@ pub(super) fn reuse_plan(
 ) -> Option<crate::reuse::Plan> {
     let dc = suite.dev_command.as_deref()?;
     if !crate::scope::wants_tests(dc)
-        || !crate::knownred::known_for(&who.d.store, &suite.name).is_empty()
     {
         return None;
     }
@@ -1606,7 +1606,63 @@ pub(super) struct Credit {
     pub listing: Option<(usize, String)>,
 }
 
-/// What the store credits to `suite` on `tree` for `kind`.
+/// How many earlier trees a fold credit looks back over.
+const FOLD_LOOKBACK: usize = 40;
+
+/// A credit taken from an earlier tree: the tree, its names, its complete listing if it had one.
+pub type FoldedCredit = (
+    String,
+    std::collections::BTreeSet<String>,
+    Option<(usize, String)>,
+);
+
+/// The tests of `suite` green on an earlier tree that a fold to `tree` leaves alone (#3147):
+/// the newest earlier tree whose diff to `tree` the definition's impact map sends nowhere near the
+/// suite, with its greens less any name red on `tree`. `repo` must hold both trees.
+pub fn folded_credit(
+    store: &mason_store::Store,
+    repo: &Path,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    tree: &str,
+) -> Option<FoldedCredit> {
+    let family = family_hash(def, suite);
+    let reds = store.red_names(project, &family, tree).ok()?;
+    for from in store
+        .green_trees(project, &family, GREEN_KIND, FOLD_LOOKBACK)
+        .ok()?
+    {
+        if from == tree {
+            continue;
+        }
+        let Some(paths) = tree_diff(repo, &from, tree) else {
+            continue;
+        };
+        if paths.is_empty() || !untouched_by(def, suite, &paths) {
+            continue;
+        }
+        let names: std::collections::BTreeSet<String> = store
+            .credited_all(project, &family, &from, GREEN_KIND)
+            .ok()?
+            .into_iter()
+            .filter(|n| !reds.contains(n))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        let listing = store
+            .test_green_run(project, &evidence_hash(def, suite), &from, GREEN_KIND)
+            .ok()
+            .flatten()
+            .filter(|_| reds.is_empty());
+        return Some((from, names, listing));
+    }
+    None
+}
+
+/// What the store credits to `suite` on `tree` for `kind`. With `repo`, greens of an earlier
+/// tree that a base fold since left alone count when the tree has none of its own (#3147).
 pub(super) fn credit_for(
     d: &Daemon,
     project: &str,
@@ -1614,20 +1670,26 @@ pub(super) fn credit_for(
     suite: &Suite,
     tree: &str,
     kind: &str,
+    repo: Option<&Path>,
 ) -> Option<Credit> {
     let _ = kind; // the host kind is not part of the key (#3124)
-    let names = d
+    let mut names = d
         .store
         .credited_all(project, &family_hash(def, suite), tree, GREEN_KIND)
         .ok()?;
-    if names.is_empty() {
-        return None;
-    }
-    let listing = d
+    let mut listing = d
         .store
         .test_green_run(project, &evidence_hash(def, suite), tree, GREEN_KIND)
         .ok()
         .flatten();
+    if names.is_empty() {
+        let (_, folded, l) = folded_credit(&d.store, repo?, project, def, suite, tree)?;
+        names = folded;
+        listing = l;
+    }
+    if names.is_empty() {
+        return None;
+    }
     Some(Credit { names, listing })
 }
 
@@ -1725,7 +1787,7 @@ pub(super) fn credit_plan(
         crate::place::Place::Node { .. } => "node",
         crate::place::Place::Local { .. } => return None,
     };
-    let cr = credit_for(d, &who.project, def, suite, tree, kind)?;
+    let cr = credit_for(d, &who.project, def, suite, tree, kind, None)?;
     let planned: Vec<String> = if suite.selected_tests.is_empty() {
         shard_lists(d, &who.project, suite, 1)
             .into_iter()
