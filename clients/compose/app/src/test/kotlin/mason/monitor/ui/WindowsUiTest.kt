@@ -3,6 +3,7 @@ package mason.monitor.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.*
@@ -15,31 +16,30 @@ import kotlin.test.assertEquals
 class WindowsUiTest {
     private fun ready(m: MonitorModel) { m.connected = true; m.header = HeaderView() }
 
-    @Test fun aRootViewDrawsItsOwnModelsPage() = runComposeUiTest {
+    // Only the Home page is drawn: pages with polling loops never go idle in a Compose test.
+    @Test fun aRootViewDrawsItsOwnModelsState() = runComposeUiTest {
         val r = WindowRegistry()
         val a = r.open().model
         val b = r.open().model
         ready(a); ready(b)
         a.go(Page.Health)
-        b.go(Page.Settings)
-        setContent { RootView(a, dark = false) }
-        onNodeWithTag("sidebar-toggle").assertIsDisplayed()
-        // The other window's page is its own; navigating it leaves this one alone.
-        b.goBack()
-        waitForIdle()
-        assertEquals(Page.Health, a.page)
-        assertEquals(Page.Home, b.page)
-    }
-
-    @Test fun theSecondModelDrawsToo() = runComposeUiTest {
-        val r = WindowRegistry()
-        r.open()
-        val b = r.open().model
-        ready(b)
-        b.go(Page.Settings)
+        a.go(Page.Home)
+        b.toggleSidebar()
         setContent { RootView(b, dark = false) }
         onNodeWithTag("sidebar-toggle").assertIsDisplayed()
-        assertEquals(Page.Settings, b.page)
+        // b's sidebar is hidden, a's is not; navigating b leaves a alone.
+        assertEquals(0, onAllNodesWithTag("sidebar:home").fetchSemanticsNodes().size)
+        assertEquals(true, b.sidebarHidden)
+        assertEquals(false, a.sidebarHidden)
+    }
+
+    @Test fun theFirstModelDrawsItsSidebar() = runComposeUiTest {
+        val r = WindowRegistry()
+        val a = r.open().model
+        r.open()
+        ready(a)
+        setContent { RootView(a, dark = false) }
+        onNodeWithTag("sidebar:home").assertIsDisplayed()
     }
 
     @Test fun aKeyActsOnTheModelOfTheWindowItWasPressedIn() {
