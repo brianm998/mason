@@ -392,7 +392,10 @@ level = "landing"
 # green is evidence of `regression` alone, never of `cargo-workspace`, so no debt is settled by it.
 [suite.regression]
 command = '''bash "${MASON_GATES:-.}/scripts/run-regression-tests.sh" {project_test}'''
-timeout = "20m"
+# 2026-12-18, owner: raised from 20m to 60m. The script runs each of its 22 lines as a separate
+# cargo call and cannot finish in 20 min, so every testing-paused batch timed out. Set it back
+# to 20m once the script runs each test target once.
+timeout = "60m"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
