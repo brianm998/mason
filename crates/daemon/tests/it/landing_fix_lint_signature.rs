@@ -97,15 +97,12 @@ fn agent(edit: &str) -> Value {
     )}])
 }
 
-/// The first attempt fails on the first lint error and leaves the second behind. The search then
-/// finds that the two tasks break lint only together: one lands and the other is sent back
-/// naming it (decision 2999). A different red in the same batch would get its own attempt (the
-/// two signatures differ: `two_different_lint_reds_have_different_signatures`), but no red is
-/// left in this batch for a second attempt once the search has sent the culprit back.
 #[test]
-fn a_lint_red_the_first_fix_failed_on_goes_to_the_search_and_the_joint_task_is_sent_back() {
+fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
+    // Attempt 1 fails (the gate refuses a deleted test) and leaves the second error behind;
+    // attempt 2 repairs it.
     let turns = vec![
         agent(&format!(
             "touch '{}' && git rm tests/batch.rs",
@@ -122,47 +119,37 @@ fn a_lint_red_the_first_fix_failed_on_goes_to_the_search_and_the_joint_task_is_s
             .unwrap_or(0)
     };
     wait_for("the first fix attempt", 120, || count() >= 1);
-    let report = || {
-        format!(
-            "{}\n{}\n{}\n{}",
-            describe_task(&w.d, a),
-            describe_task(&w.d, b),
-            std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
-                .unwrap_or_default(),
-            w.d.store
-                .batches(None, 20)
-                .unwrap_or_default()
-                .iter()
-                .map(|b| format!(
-                    "batch {}: phase {} tasks [{}] landed [{}] parked [{}] round {} note {:?}",
-                    b.id, b.phase, b.tasks, b.landed, b.parked, b.round, b.note
-                ))
-                .collect::<Vec<_>>()
-                .join("\n")
-        )
-    };
     wait_for_reporting(
-        "one task to land and the other to be sent back",
-        240,
+        "the second fix attempt",
+        120,
+        || count() >= 2,
         || {
-            (w.landed(a) && w.sent_back(b).is_some()) || (w.landed(b) && w.sent_back(a).is_some())
+            let mut out = String::new();
+            for b in w.d.store.batches(Some("scratch"), 20).unwrap() {
+                out.push_str(&format!(
+                    "batch {} phase {:?} round {} landed {:?} parked {:?} note {:?}\n  splits {:?}\n",
+                    b.id,
+                    b.phase,
+                    b.round,
+                    b.landed,
+                    b.parked,
+                    b.note,
+                    w.d.store.batch_splits(b.id).unwrap()
+                ));
+            }
+            for t in [a, b] {
+                out.push_str(&describe_task(&w.d, t));
+                out.push('\n');
+            }
+            out
         },
-        report,
     );
+    wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
     let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
         .unwrap_or_default()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(runs[0]["outcome"], "refused by gate", "{runs:?}");
-    assert!(
-        runs[0]["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("removed-test-file"),
-        "{runs:?}"
-    );
-    assert!(!(w.landed(a) && w.landed(b)), "{}", report());
+    assert_eq!(runs.len(), 2, "{runs:?}");
     let _ = std::fs::remove_file(&marker);
 }

@@ -253,6 +253,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
         }
     };
     let kit = lock(&d.release_cmds.kit).clone();
+    let pause = kit.as_ref().map_or(Duration::from_secs(60), |k| k.poll);
     let (provider, judge, poll): (Arc<dyn ReleaseProvider>, Arc<dyn Judge>, Duration) = match kit {
         Some(k) => (k.provider, k.judge, k.poll),
         None => (
@@ -269,6 +270,7 @@ fn ctx(d: &Arc<Daemon>, pid: ProjectId, train: Option<&str>) -> Result<Ctx, Refu
         judge,
         annotated: t.annotated,
         now_ms: crate::daemon::now_ms,
+        pause,
     };
     Ok(Ctx {
         pid,
