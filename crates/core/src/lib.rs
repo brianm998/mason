@@ -29,6 +29,7 @@ pub mod pair_request;
 pub mod plan;
 pub mod progress;
 pub mod progress_text;
+pub mod project_health;
 pub mod proposal;
 pub mod red_base;
 pub mod redact;

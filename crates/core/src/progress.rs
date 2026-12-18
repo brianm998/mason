@@ -523,6 +523,12 @@ impl Progress {
         self.updated_at_ms.max(self.checked_at_ms)
     }
 
+    /// The last time the step's data changed (a figure, a message, output). A poll that
+    /// answers does not move it: it proves the host is alive, not that work is going on.
+    pub fn last_change_ms(&self) -> u64 {
+        self.updated_at_ms
+    }
+
     /// `(updated_at_ms, stale_after_ms)` as shown: "updated" counts from the last change of
     /// the data, and the quiet limit is widened by the time since, so a step that is polled
     /// and answering is not called quiet while its figures have not moved (#2611).
@@ -1268,6 +1274,14 @@ b
 #[cfg(test)]
 mod heartbeat_tests {
     use super::*;
+
+    #[test]
+    fn a_heartbeat_alone_does_not_move_the_last_change() {
+        let mut p = Progress::new(1, "test", 1000);
+        p.heartbeat(500_000, 30_000);
+        assert_eq!(p.last_change_ms(), 1000);
+        assert_eq!(p.alive_ms(), 500_000);
+    }
 
     #[test]
     fn answered_polls_keep_a_step_from_going_stale_and_silence_does_not() {

@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
@@ -28,6 +30,26 @@ class TaskCardUiTest {
         runOn = "runs on marmot", account = "main", blockers = listOf(TaskCardLink(2, "landed")),
         issue = 5, canApprove = true, summary = "what it does", blocks = listOf(TaskCardLink(9)), proposal = "agent",
     )
+
+    /** Task #2835: every line's text style is the theme's body style at the zoom, and the box grows with the zoom. */
+    @Test fun textFollowsTheThemeAndTheZoom() = runComposeUiTest {
+        for (zoom in listOf(1.0, 1.5, 2.0)) {
+            val t = Theme(dark = false, scale = zoom)
+            setContent { CompositionLocalProvider(LocalTheme provides t) { TaskCard(content(), TaskCardSize.M) } }
+            val card = onNodeWithTag("graph:card:7").fetchSemanticsNode()
+            assertEquals(TaskCardSize.M.width(zoom).toInt(), card.size.width, "width at $zoom")
+            assertEquals(TaskCardSize.M.height(zoom).toInt(), card.size.height, "height at $zoom")
+            for (tag in listOf("card:7:title", "card:7:activity")) {
+                val node = onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode()
+                val results = mutableListOf<TextLayoutResult>()
+                node.config[SemanticsActions.GetTextLayoutResult].action?.invoke(results)
+                assertEquals(t.body().fontSize, results.first().layoutInput.style.fontSize, "$tag at $zoom")
+                val b = node.boundsInRoot
+                val cb = card.boundsInRoot
+                assertTrue(b.left >= cb.left && b.right <= cb.right && b.top >= cb.top && b.bottom <= cb.bottom, "$tag inside the card at $zoom")
+            }
+        }
+    }
 
     @Test fun xsShowsTheKeyLineAndNoTitle() = runComposeUiTest {
         setContent { CompositionLocalProvider(LocalTheme provides theme) { TaskCard(content(), TaskCardSize.XS) } }

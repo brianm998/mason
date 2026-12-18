@@ -135,12 +135,14 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
     if hosts.is_empty() && !d.has_job_for_task(task) {
         return None;
     }
-    // The newest sign of life: the run's start, a progress report, a host's output.
+    // The newest sign of life: the run's start, a change of a progress figure or message, a
+    // host's output. An answered poll of the step host is not one: the host is alive while it
+    // waits on a node or GitHub, with no job behind it (#3148).
     let started = w
         .open_run(task)
         .and_then(|r| w.step_runs.get(&r))
         .map(|r| r.started_at.0);
-    let progress = d.progress_of_task(task).iter().map(|p| p.alive_ms()).max();
+    let progress = d.progress_of_task(task).iter().map(|p| p.last_change_ms()).max();
     let output = hosts
         .iter()
         .filter_map(|h| {
