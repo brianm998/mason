@@ -462,8 +462,8 @@ level = "landing"
 when = ["development", "test_step"]
 
 # Which suites a change needs. A path no line names runs everything. Docs-only changes select no
-# cargo suite (decision 2917): no cargo test reads docs or markdown, so only the guards (stage
-# notes, SPDX) and the exit census run, and the smoke set is not built for them.
+# cargo suite (decision 2917), except the few docs files a cargo test reads at run time (decision
+# 2974: landing-steps.md, migrations/, examples/); other docs run only the guards and the census.
 [impact]
 "crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
 "crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
@@ -482,6 +482,10 @@ when = ["development", "test_step"]
 "schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "docs/**" = ["guards", "exit-census"]
 "**/*.md" = ["guards", "exit-census"]
+# Docs a cargo test reads (decision 2974).
+"docs/landing-steps.md" = ["cargo-workspace"]
+"docs/migrations/**" = ["cargo-workspace"]
+"docs/examples/**" = ["cargo-workspace"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the
 # file; `.mason/mason.toml` is left unmapped on purpose, so a definition change tests everything.
 # CI runs the workflows itself and the CI watch checks them; only ci.yml is read by a cargo test.
