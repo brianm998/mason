@@ -6521,6 +6521,7 @@ mod tests {
         assert!(!waiting.reason.contains("no progress"), "{}", waiting.reason);
     }
 
+    use super::{batch_state, BatchFacts};
     use crate::config::Provider;
     use crate::moves::{pick, MoveOffer};
     use crate::providers::{Account, Billing};
