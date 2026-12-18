@@ -95,6 +95,27 @@ fn landing_poll(w: &W, tasks: &[TaskId]) -> Poll {
     Poll::Pending
 }
 
+/// Every batch the world has run, with its phase, note and steps: what a wait that gave up says.
+fn batch_report(w: &W) -> String {
+    let mut out = String::new();
+    for b in w.d.store.batches(None, 20).unwrap_or_default() {
+        out.push_str(&format!(
+            "batch {}: phase {} tasks [{}] landed [{}] parked [{}] round {} note {:?}\n",
+            b.id, b.phase, b.tasks, b.landed, b.parked, b.round, b.note
+        ));
+        for st in w.d.store.batch_steps(b.id).unwrap_or_default() {
+            out.push_str(&format!(
+                "  step {} round {} outcome {:?} open {}\n",
+                st.step,
+                st.round,
+                st.outcome,
+                st.left_at.is_none()
+            ));
+        }
+    }
+    out
+}
+
 fn immune(w: &W, t: TaskId) {
     mason_daemon::suites::skip(
         &w.d,
@@ -119,10 +140,11 @@ fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_par
     let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
     assert!(
         r.is_ok(),
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         r.unwrap_err(),
         describe_task(&w.d, left),
         describe_task(&w.d, right),
+        batch_report(&w),
         w.fast_tier_logs()
     );
     assert!(w.on_main("x/pair.a") && w.on_main("x/pair.b"));
@@ -143,9 +165,10 @@ fn a_parked_batch_ends_the_wait_at_once() {
     let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
     let err = r.expect_err("a parked batch does not land");
     let err = format!(
-        "{err}\n{}\n{}",
+        "{err}\n{}\n{}\n{}",
         describe_task(&w.d, left),
-        describe_task(&w.d, right)
+        describe_task(&w.d, right),
+        batch_report(&w)
     );
     assert!(err.contains("gave up waiting"), "{err}");
     assert!(!err.contains("timed out"), "{err}");
