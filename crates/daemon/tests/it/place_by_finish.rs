@@ -62,7 +62,7 @@ fn a_run_goes_to_the_node_when_github_would_finish_later() {
         &gh,
         &|_| node.clone(),
         &|r| u64::from(r.free == 0),
-        30 * 60_000,
+        10 * 60_000,
         true,
     );
     assert!(kept.is_empty());
