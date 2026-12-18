@@ -3332,7 +3332,7 @@ impl Broker {
             .collect()
     }
 
-    /// Cut each counted adopted run to `want(record)` runner jobs (at least 1) when it holds more:
+    /// Cut each counted adopted run to `want(record)` runner jobs (0 when every job is done) when it holds more:
     /// GitHub finished the rest. An adopted run is booked at its jobs still out when it is
     /// found, and no thread of ours gives a unit back as each later job ends, so without this
     /// it held a finished job's runner until the whole run ended (on 2026-12-16 a run with 7 of
@@ -3352,7 +3352,7 @@ impl Broker {
             .collect();
         let mut out = vec![];
         for (id, key, record) in adopted {
-            let Some(want) = want(&record).map(|n| n.max(1)) else {
+            let Some(want) = want(&record) else {
                 continue;
             };
             let Some(h) = st.ledger.holder(id) else {

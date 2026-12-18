@@ -915,6 +915,7 @@ impl AccountJobs {
                             macos: r.macos_live,
                             jobs_read: r.jobs_read,
                             ghost: r.ghost,
+                            ..Default::default()
                         },
                     )
                 })
@@ -1191,6 +1192,8 @@ pub struct OwnJobs {
     pub jobs_read: bool,
     /// Queued with no job for [`GHOST_AGE_S`]: GitHub will never run it.
     pub ghost: bool,
+    /// GitHub says the run is completed (asked by run id): its hold goes to 0.
+    pub completed: bool,
 }
 
 impl OwnJobs {
@@ -1290,9 +1293,14 @@ pub fn reconcile_plan(
             continue;
         };
         let mut after = held_gha;
-        if j.counts() {
+        if j.counts() || j.completed {
             let mut want = std::collections::BTreeMap::new();
-            for (pool, live) in [(GHA, j.live()), (GHA_MACOS, j.macos)] {
+            let (gha_live, macos_live) = if j.completed {
+                (0, 0)
+            } else {
+                (j.live(), j.macos)
+            };
+            for (pool, live) in [(GHA, gha_live), (GHA_MACOS, macos_live)] {
                 if h.units.get(pool).copied().unwrap_or(0) > live {
                     want.insert(pool.to_string(), live);
                 }
@@ -1310,7 +1318,7 @@ pub fn reconcile_plan(
             }
         }
         plan.held += after;
-        if j.jobs_read && !j.ghost && after != j.live() {
+        if j.jobs_read && !j.ghost && !j.completed && after != j.live() {
             plan.mismatches.push(format!(
                 "run {rid} ({}): held {after}, jobs {}",
                 h.label,
@@ -1379,6 +1387,8 @@ pub struct ReconcileView {
     pub unowned: Vec<String>,
     /// The `gha_drift` alert text, while it is up.
     pub drift: Option<String>,
+    /// The broker and the reconcile disagree on the runner units held, two passes running.
+    pub holder_mismatch: Option<String>,
 }
 
 static RECONCILE_VIEW: Mutex<Option<ReconcileView>> = Mutex::new(None);
@@ -1397,6 +1407,12 @@ pub fn gha_drift_alert() -> Option<(String, String, String)> {
     Some(("gha_drift".into(), "environment".into(), text))
 }
 
+/// The `gha_holders` alert, while it is up: `(key, kind, text)`.
+pub fn gha_holder_alert() -> Option<(String, String, String)> {
+    let text = reconcile_view()?.holder_mismatch?;
+    Some(("gha_holders".into(), "environment".into(), text))
+}
+
 /// What the reconcile asks of the outside world.
 pub trait ReconcileEnv {
     /// The remote holds: leases' and adopted runs'.
@@ -1405,6 +1421,10 @@ pub trait ReconcileEnv {
     fn records(&self, full: bool) -> std::collections::BTreeSet<u64>;
     /// Cancel an unowned run of `repo` and delete its ref; the ref, when it was cancelled.
     fn cancel(&self, repo: &str, run: u64) -> Option<String>;
+    /// Of the run ids GitHub's live list does not show, the ones GitHub says are completed.
+    fn completed(&self, _runs: &[u64]) -> std::collections::BTreeSet<u64> {
+        Default::default()
+    }
 }
 
 /// The reconcile's memory between passes.
@@ -1412,6 +1432,14 @@ pub trait ReconcileEnv {
 pub struct Reconciler {
     since: std::collections::BTreeMap<u64, u64>,
     drift: DriftWatch,
+    /// When each holder with no run id was first seen, by label.
+    orphan_since: std::collections::BTreeMap<String, u64>,
+    /// How long a holder with no run id is kept; 0: [`ORPHAN_WINDOW_MS`].
+    pub orphan_ms: u64,
+    /// Passes in a row the broker's runner units and the reconcile's holds differed.
+    holder_mismatch_passes: u32,
+    /// The jobs of other workflows the broker was last told of.
+    last_other_running: u32,
     /// How long a run is unowned before it is cancelled; 0: [`RECONCILE_GRACE_MS`].
     pub grace_ms: u64,
 }
@@ -1420,6 +1448,38 @@ pub struct Reconciler {
 pub const RECONCILE_GRACE_MS: u64 = 30 * 60 * 1000;
 
 impl Reconciler {
+    /// Release the holders that name no run once they have been seen for longer than the
+    /// orphan window. `true`: one was released.
+    fn release_orphans(&mut self, b: &crate::sched::Broker, holds: &[HoldRef], now_ms: u64) -> bool {
+        let window = if self.orphan_ms == 0 {
+            ORPHAN_WINDOW_MS
+        } else {
+            self.orphan_ms
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut released = false;
+        for h in holds.iter().filter(|h| h.run_id.is_none()) {
+            if h.units.values().all(|n| *n == 0) {
+                continue;
+            }
+            seen.insert(h.label.clone());
+            let first = *self.orphan_since.entry(h.label.clone()).or_insert(now_ms);
+            if now_ms.saturating_sub(first) <= window {
+                continue;
+            }
+            let want: std::collections::BTreeMap<String, u32> =
+                h.units.keys().map(|k| (k.clone(), 0)).collect();
+            let cut = match &h.target {
+                HoldTarget::Lease(g) => g.shrink_to(&want),
+                HoldTarget::Adopted(id) => b.shrink_remote_to(*id, &want),
+            };
+            tracing::warn!(key = %h.label, "a runner hold names no run past the orphan window: released it");
+            released |= !cut.is_empty();
+        }
+        self.orphan_since.retain(|l, _| seen.contains(l));
+        released
+    }
+
     /// A reconcile that cancels a run once it has been unowned for longer than `grace_ms`.
     pub fn with_grace(grace_ms: u64) -> Self {
         Reconciler {
@@ -1444,7 +1504,39 @@ impl Reconciler {
         } else {
             self.grace_ms
         };
-        let holds = env.holds();
+        let mut holds = env.holds();
+        if self.release_orphans(b, &holds, now_ms) {
+            holds = env.holds();
+        }
+        // A held run GitHub's live list lacks is asked about: a completed one goes to 0 units.
+        let missing: Vec<u64> = holds
+            .iter()
+            .filter_map(|h| h.run_id)
+            .filter(|r| !own.contains_key(r))
+            .collect();
+        let owned;
+        let own = if complete && !missing.is_empty() {
+            let done = env.completed(&missing);
+            if done.is_empty() {
+                own
+            } else {
+                let mut m = own.clone();
+                for r in done {
+                    m.insert(
+                        r,
+                        OwnJobs {
+                            jobs_read: true,
+                            completed: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                owned = m;
+                &owned
+            }
+        } else {
+            own
+        };
         let mut plan = reconcile_plan(
             &holds,
             own,
@@ -1468,6 +1560,9 @@ impl Reconciler {
                 }
             }
         }
+        let unowned_live: u32 = plan.unowned.iter().map(|u| u.queued + u.running).sum();
+        let held_only = plan.held.saturating_sub(unowned_live);
+        let broker_own = b.used(GHA).saturating_sub(self.last_other_running);
         // A cancel is made only after a full walk of the records still names nothing.
         if !plan.cancel.is_empty() {
             let fresh = env.records(true);
@@ -1521,6 +1616,29 @@ impl Reconciler {
         for j in own.values().filter(|j| j.jobs_read && !j.ghost) {
             view.github_running += j.running;
             view.github_queued += j.queued;
+        }
+        self.last_other_running = other.gha_running;
+        if broker_own != held_only {
+            self.holder_mismatch_passes = self.holder_mismatch_passes.saturating_add(1);
+        } else {
+            self.holder_mismatch_passes = 0;
+        }
+        if self.holder_mismatch_passes >= 2 {
+            let names: Vec<String> = holds
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{} ({} units, run {})",
+                        h.label,
+                        h.units.get(GHA).copied().unwrap_or(0),
+                        h.run_id.map_or("none".to_string(), |r| r.to_string())
+                    )
+                })
+                .collect();
+            view.holder_mismatch = Some(format!(
+                "the broker holds {broker_own} runner units and the reconcile's holds are {held_only}; holders: {}",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            ));
         }
         if self.drift.pass(plan.held, plan.jobs) {
             let runs: Vec<String> = plan
@@ -1592,6 +1710,17 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
             standing_record_roots(&self.d.cfg.landing_dir(), &self.d.cfg.data_dir),
         );
         named_run_ids(&roots)
+    }
+
+    fn completed(&self, runs: &[u64]) -> std::collections::BTreeSet<u64> {
+        runs.iter()
+            .copied()
+            .filter(|run| {
+                self.sources.iter().any(|(_, gh)| {
+                    matches!(gh.run_changed(*run, None), Ok(Some((r, _))) if r.status == "completed")
+                })
+            })
+            .collect()
     }
 
     fn cancel(&self, repo: &str, run: u64) -> Option<String> {
