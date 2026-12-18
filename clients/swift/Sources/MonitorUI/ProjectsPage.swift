@@ -90,9 +90,11 @@ struct ProjectCardView: View {
                     .accessibilityIdentifier("project-card:health:\(c.project)")
                 }
                 if !c.tiles.isEmpty {
-                    HStack(spacing: theme.spacingSmall) {
+                    WrapLayout(spacing: theme.spacingSmall) {
                         ForEach(c.tiles, id: \.state) { t in tile(t) }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .reportFrame("tiles")
                 }
                 ciCard
                 releases
@@ -105,10 +107,14 @@ struct ProjectCardView: View {
                     .padding(theme.spacing)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(theme.projectBand(c.tone))
+                    .reportFrame("band")
             }
         }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+        .reportFrame("card")
+        .coordinateSpace(name: "layout-frames")
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:\(c.project)")
         .accessibilityValue(String(describing: c.tone))
@@ -151,6 +157,7 @@ struct ProjectCardView: View {
             }
             .padding(.horizontal, theme.spacingSmall)
             .frame(minHeight: theme.tileHeight / 2)
+            .reportFrame("tile:\(t.state)")
             .background(RoundedRectangle(cornerRadius: theme.radius).fill(theme.surface))
             .overlay(RoundedRectangle(cornerRadius: theme.radius).stroke(t.wantsYou ? theme.attention : theme.border))
         }
@@ -182,27 +189,34 @@ struct ProjectCardView: View {
     }
 
     private var controls: some View {
-        HStack(spacing: theme.spacing) {
-            if content.showExpress {
-                Button(content.expressLabel) {
-                    if model.landingCard(content.project).flatMap({ model.activeTestingPause($0) }) != nil {
-                        model.askResumeTesting(project: content.project)
-                    } else if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
-                }
-                .buttonStyle(.bordered)
-                .accessibilityIdentifier("express:\(content.project)")
-                .help("Land tasks now or pause testing")
-            }
-            if content.showPause {
-                Button(content.pauseLabel) { pausing = true }
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("project-card:pause:\(content.project)")
-                    .confirmationDialog(content.pauseConfirm, isPresented: $pausing, titleVisibility: .visible) {
-                        Button(content.pauseLabel) { model.togglePause(project: content.project, paused: content.paused) }
-                        Button("Cancel", role: .cancel) {}
+        VStack(alignment: .leading, spacing: theme.spacing) {
+            PlacementControl(model: model, scope: .project(content.project), stacked: true)
+            if content.showExpress || content.showPause {
+                HStack(spacing: theme.spacing) {
+                    if content.showPause {
+                        Button(content.pauseLabel) { pausing = true }
+                            .buttonStyle(.bordered)
+                            .reportFrame("pause")
+                            .accessibilityIdentifier("project-card:pause:\(content.project)")
+                            .confirmationDialog(content.pauseConfirm, isPresented: $pausing, titleVisibility: .visible) {
+                                Button(content.pauseLabel) { model.togglePause(project: content.project, paused: content.paused) }
+                                Button("Cancel", role: .cancel) {}
+                            }
                     }
+                    Spacer(minLength: 0)
+                    if content.showExpress {
+                        Button(content.expressLabel) {
+                            if model.landingCard(content.project).flatMap({ model.activeTestingPause($0) }) != nil {
+                                model.askResumeTesting(project: content.project)
+                            } else if let card { model.askExpress(card: card) } else { model.askExpress(project: content.project) }
+                        }
+                        .buttonStyle(.bordered)
+                        .reportFrame("express")
+                        .accessibilityIdentifier("express:\(content.project)")
+                        .help("Land tasks now or pause testing")
+                    }
+                }
             }
-            PlacementControl(model: model, scope: .project(content.project))
         }
     }
 }
