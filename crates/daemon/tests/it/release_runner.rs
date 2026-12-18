@@ -192,6 +192,7 @@ fn build_runner(
         judge: stub.clone(),
         annotated: false,
         now_ms: now,
+        pause: Duration::from_millis(5),
     };
     let host = Spy {
         inner,
@@ -955,6 +956,7 @@ fn files_already_at_the_values_bump_nothing_and_tag_the_base() {
         judge: rig.stub.clone(),
         annotated: false,
         now_ms: now,
+        pause: Duration::from_millis(5),
     };
     let got = host
         .bump(&rig.train, "3.0.4", 1, "v3.0.4-1", &base)
