@@ -1360,7 +1360,7 @@ pub fn pin_sub_batches(
 }
 
 /// The most test runs a red batch's search may use before it hands over to the blame by the
-/// model (the probes of base, halves and members, and the finishes).
+/// model (the probes of base, halves and members; the finishes that land what proved green are not counted).
 pub const SEARCH_RUN_CAP: usize = 6;
 
 /// The largest batch whose members are probed side by side, each alone, instead of halved.
@@ -1406,10 +1406,8 @@ pub fn pin_sub_batches_bounded(
         used.set(used.get() + sets.len());
         probe(sets)
     };
-    let mut f = |set: &[u64]| {
-        used.set(used.get() + 1);
-        finish(set)
-    };
+    // A finish lands what the probes proved green: it is not part of the search's budget.
+    let mut f = |set: &[u64]| finish(set);
     let h = || {
         if used.get() >= cap {
             cut.set(true);
