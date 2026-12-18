@@ -124,5 +124,10 @@ fn land_now_batch_still_skips_the_suites_for_every_member() {
                 && b.tasks.split(',').any(|x| x == two.0.to_string())
         });
     assert!(landed_together, "one batch landed both");
-    assert!(owed(&w, one) && owed(&w, two), "every member owes the stopped suites");
+    assert!(
+        owed(&w, one) && owed(&w, two),
+        "every member owes the stopped suites: {:?} / {:?}",
+        w.d.store.debts(Some(one.0), false).unwrap(),
+        w.d.store.debts(Some(two.0), false).unwrap()
+    );
 }
