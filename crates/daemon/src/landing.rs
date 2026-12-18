@@ -10585,13 +10585,34 @@ impl Runner {
             // its old spelling `"github"`); then the suite's own `remote`/`runs_on` and the
             // project's placement decide, as for any suite: GitHub or a paired node.
             let github = mason_landing::config::is_remote(tier.place.as_deref());
+            // Decision 2967: leave out the cargo checks this batch has no Rust for, and those a
+            // whole run already proved on this exact tree.
+            let credit = if name == "lint" {
+                let tree = git::run(wt, &["rev-parse", "HEAD^{tree}"])
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if tree.is_empty() {
+                    Default::default()
+                } else {
+                    crate::suites::lint_credit(
+                        &d.store,
+                        &self.project().id,
+                        def,
+                        &tree,
+                        &self.union_files(),
+                    )
+                }
+            } else {
+                Default::default()
+            };
+            out.notes.extend(credit.notes.iter().map(|n| format!("{name}: {n}")));
             let spec = crate::hostedcheck::CheckSpec {
                 id_prefix: format!("{prefix}-lint-{name}"),
                 log_dir: log_dir.to_path_buf(),
                 cmd: suite.command.clone(),
                 build: None,
                 cwd: wt.to_path_buf(),
-                env: vec![],
+                env: credit.env.clone(),
                 limit: self.project().test_timeout,
                 tree: crate::hostedcheck::tree_key(wt),
                 holds: Default::default(),
