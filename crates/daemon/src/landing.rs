@@ -3855,7 +3855,16 @@ fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
         .steps
         .iter()
         .find(|s| s.kind == mason_definition::StepType::Test)?;
-    let id = crate::suites::skip_for(d, task, "", &step.name)?;
+    let Some(id) = crate::suites::skip_for(d, task, "", &step.name) else {
+        // A test step that ran only the direct tests and owes the rest as a `tests:list` debt
+        // is untested too: it batches with the others of its kind (#3139).
+        return d.store.open_debt_snapshot().ok().and_then(|all| {
+            all.scopes
+                .iter()
+                .find(|x| x.1 == task.0 && x.2.starts_with(crate::impact_brake::LIST_SCOPE))
+                .map(|x| x.0)
+        });
+    };
     // A landing-only testing pause skips tests in landing, but the task's own test step ran or
     // will run: it is not untested (#3130).
     let landing_only = d
