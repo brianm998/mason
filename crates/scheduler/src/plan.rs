@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::explain::{Ahead, HeldBy, Wait, WaitCause};
-use crate::rank::Rank;
+use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,8 @@ pub struct Holder {
     pub expected_ms: Option<u64>,
     /// Granted to an interactive caller (a person's run): counted against the interactive share.
     pub interactive: bool,
+    /// The work class of the request it was granted to (shown in `mason resources`).
+    pub class: Class,
 }
 
 /// What the plan is made against.
@@ -156,6 +158,12 @@ pub struct World<'a> {
     /// The most percent of a machine resource's units interactive holders may take while a
     /// pipeline request waits for it (at least one unit). `None`: no cap.
     pub interactive_share_pct: Option<u32>,
+    /// The order of the work classes (`[order] classes`).
+    pub class_order: ClassOrder,
+    /// Runner units that maintenance work is guaranteed while it waits (`[order]
+    /// maintenance_min`): with fewer than this held by maintenance, a waiting maintenance runner
+    /// request that needs no more than this sorts just after the landing class. 0: no guarantee.
+    pub maintenance_min: u32,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -639,9 +647,26 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     let capacity = world.capacity;
     // One rule for every queue (#1273): the rank alone orders requests.
     // Aging (when set) lowers the priority of ordinary work by one level per `age_step` waited.
-    let rank_of = |r: &Request| match world.age_step {
-        Some(step) => r.rank.aged(world.now.saturating_sub(r.since), step),
-        None => r.rank,
+    let maintenance_held: u32 = world
+        .holders
+        .iter()
+        .filter(|h| h.class == Class::Maintenance && is_runner_request(&h.needs))
+        .map(|h| h.needs.amounts.get(GHA).copied().unwrap_or(0))
+        .sum();
+    let owed = |r: &Request| {
+        r.rank.is_maintenance()
+            && world.maintenance_min > 0
+            && maintenance_held < world.maintenance_min
+            && is_runner_request(&r.needs)
+            && r.needs.least().amounts.get(GHA).copied().unwrap_or(0) <= world.maintenance_min
+    };
+    let rank_of = |r: &Request| {
+        let rank = r.rank.with_order(world.class_order);
+        let rank = if owed(r) { rank.guaranteed() } else { rank };
+        match world.age_step {
+            Some(step) => rank.aged(world.now.saturating_sub(r.since), step),
+            None => rank,
+        }
     };
     let mut order: Vec<&Request> = waiting.iter().collect();
     order.sort_by_key(|r| (rank_of(r), r.id));
@@ -842,6 +867,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     since: world.now,
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
+                    class: r.rank.class(),
                 });
                 out.grants.push(r.id);
                 for (id, amounts) in &lapsed {

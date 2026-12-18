@@ -26,7 +26,9 @@ fn world() -> (Scratch, Arc<Daemon>) {
 }
 
 fn failed(d: &Arc<Daemon>, reason: &str, cause: FailCause) -> TaskId {
-    let t = file_task(d, "x");
+    // A recovery session that ends with no verdict would send the task back to develop (decision
+    // 2842), a retry of its own; spent, only the automatic retries under test are counted.
+    let t = file_task_ladder_spent(d, "x");
     d.emit(EventKind::Admitted {
         task: t,
         entry: None,
