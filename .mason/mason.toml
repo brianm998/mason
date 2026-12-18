@@ -461,9 +461,9 @@ when = ["development", "test_step"]
 [binding.portability]
 when = ["test_step"]
 
-# Which suites a change needs. A path no line names runs everything. Docs-only changes still
-# select the cargo suite, which then runs only the smoke set per task (decisions 0173, 0539); the
-# nightly full test is what runs it whole.
+# Which suites a change needs. A path no line names runs everything. Docs-only changes select no
+# cargo suite (decision 2917): no cargo test reads docs or markdown, so only the guards (stage
+# notes, SPDX) and the exit census run, and the smoke set is not built for them.
 [impact]
 "crates/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "windows-check"]
 "crates/conformance/**" = ["cargo-workspace", "fmt", "clippy", "guards", "cargo-build", "cargo-unit", "client-conformance", "windows-check"]
@@ -480,8 +480,8 @@ when = ["test_step"]
 "clients/swift/Sources/**" = ["ios-unit"]
 "clients/tokens.toml" = ["client-conformance", "cargo-workspace","swift-clients", "compose-clients", "swift-build", "swift-unit", "compose-build", "compose-unit"]
 "schemas/**" = ["cargo-workspace", "swift-clients", "compose-clients", "android-unit", "swift-build", "swift-unit", "compose-build", "compose-unit"]
-"docs/**" = ["cargo-workspace"]
-"**/*.md" = ["cargo-workspace"]
+"docs/**" = ["guards", "exit-census"]
+"**/*.md" = ["guards", "exit-census"]
 # Paths that used to run every suite whole (s685, decision 0678). Each choice follows what reads the
 # file; `.mason/mason.toml` is left unmapped on purpose, so a definition change tests everything.
 # CI runs the workflows itself and the CI watch checks them; only ci.yml is read by a cargo test.
