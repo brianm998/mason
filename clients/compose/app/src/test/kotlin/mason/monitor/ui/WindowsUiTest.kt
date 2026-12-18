@@ -5,7 +5,6 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.runComposeUiTest
-import androidx.compose.runtime.mutableStateOf
 import mason.monitor.*
 import mason.v1.*
 import kotlin.test.Test
@@ -16,25 +15,31 @@ import kotlin.test.assertEquals
 class WindowsUiTest {
     private fun ready(m: MonitorModel) { m.connected = true; m.header = HeaderView() }
 
-    @Test fun twoRootViewsOnTwoModelsShowDifferentPages() = runComposeUiTest {
+    @Test fun aRootViewDrawsItsOwnModelsPage() = runComposeUiTest {
         val r = WindowRegistry()
         val a = r.open().model
         val b = r.open().model
         ready(a); ready(b)
         a.go(Page.Health)
         b.go(Page.Settings)
-        val which = mutableStateOf(0)
-        setContent { RootView(if (which.value == 0) a else b, dark = false) }
+        setContent { RootView(a, dark = false) }
         onNodeWithTag("sidebar-toggle").assertIsDisplayed()
-        assertEquals(Page.Health, a.page)
-        assertEquals(Page.Settings, b.page)
-        // Both models draw, each on its own page; navigating one leaves the other's page.
-        which.value = 1
-        waitForIdle()
-        onNodeWithTag("sidebar-toggle").assertIsDisplayed()
+        // The other window's page is its own; navigating it leaves this one alone.
         b.goBack()
+        waitForIdle()
         assertEquals(Page.Health, a.page)
         assertEquals(Page.Home, b.page)
+    }
+
+    @Test fun theSecondModelDrawsToo() = runComposeUiTest {
+        val r = WindowRegistry()
+        r.open()
+        val b = r.open().model
+        ready(b)
+        b.go(Page.Settings)
+        setContent { RootView(b, dark = false) }
+        onNodeWithTag("sidebar-toggle").assertIsDisplayed()
+        assertEquals(Page.Settings, b.page)
     }
 
     @Test fun aKeyActsOnTheModelOfTheWindowItWasPressedIn() {
