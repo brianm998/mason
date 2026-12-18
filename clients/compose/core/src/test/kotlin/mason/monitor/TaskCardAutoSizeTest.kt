@@ -13,9 +13,9 @@ class TaskCardAutoSizeTest {
     @Test fun manyCardsGetSmallerSizes() {
         val few = TaskCardGrid.autoSize(3, 1000.0, 600.0)
         val some = TaskCardGrid.autoSize(40, 1000.0, 600.0)
-        val many = TaskCardGrid.autoSize(150, 1000.0, 600.0)
+        val many = TaskCardGrid.autoSize(100, 1000.0, 600.0)
         assertTrue(few > some && some > many)
-        for ((n, s) in listOf(40 to some, 150 to many)) {
+        for ((n, s) in listOf(40 to some, 100 to many)) {
             assertTrue(TaskCardGrid.columns(1000.0, s) * TaskCardGrid.rows(600.0, s) >= n)
         }
         val up = some.stepped(1)

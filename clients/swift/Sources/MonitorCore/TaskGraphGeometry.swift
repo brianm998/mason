@@ -193,7 +193,7 @@ public struct TaskGraphGeometry: Equatable, Sendable {
         self.landedCell = landedCell
         let sc = CGFloat(Self.nearestScale(scale))
         self.scale = sc
-        self.cardBox = size?.box ?? CGSize(width: Self.cardWidth * sc, height: Self.cardHeight * sc)
+        self.cardBox = size?.box(zoom: textZoom) ?? CGSize(width: Self.cardWidth * sc, height: Self.cardHeight * sc)
         self.vertical = vertical
     }
 

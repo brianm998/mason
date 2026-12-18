@@ -60,7 +60,7 @@ final class TaskGraphBoardSnapshotTests: XCTestCase {
     func testBoardDrawsGroupLabelsAndSeparatorsInBothOrientations() throws {
         let v = board()
         for vertical in [false, true] {
-            let g = TaskGraphGeometry(v, vertical: vertical, textZoom: theme.scale)
+            let g = TaskGraphGeometry(v, vertical: vertical, textZoom: theme.scale, size: .s)
             let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: vertical).background(Color.white)))
             XCTAssertEqual(CGFloat(rep.pixelsWide), g.canvasSize.width.rounded(.up), accuracy: 1)
             XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)
@@ -88,7 +88,7 @@ final class TaskGraphBoardSnapshotTests: XCTestCase {
         v.groups = []; v.layout = "timeline"
         var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 3
         v.bands = [b]
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         XCTAssertEqual(g.gutter, TaskGraphGeometry.bandGutterWidth)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)))

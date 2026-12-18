@@ -6,13 +6,22 @@ import kotlin.test.*
 
 /** Task #2222 (the cases of the Swift SectionCardGridTests, #2219): the stage pages' card grid, the pure parts. */
 class TaskCardGridTest {
+    /** Task #2835: wider cards (a larger text zoom) reflow into fewer columns. */
+    @Test fun columnsShrinkWithTheTextZoom() {
+        for (size in TaskCardSize.entries) {
+            assertTrue(TaskCardGrid.columns(1400.0, size, 1.5) <= TaskCardGrid.columns(1400.0, size, 1.0), size.name)
+        }
+        assertTrue(TaskCardGrid.columns(1400.0, TaskCardSize.M, 1.5) < TaskCardGrid.columns(1400.0, TaskCardSize.M, 1.0))
+        assertTrue(TaskCardGrid.rows(900.0, TaskCardSize.M, 1.5) < TaskCardGrid.rows(900.0, TaskCardSize.M, 1.0))
+    }
+
     @Test fun columnsForAPageWidthAndSize() {
         // n cards and n-1 gaps of 12 fit in n*w + (n-1)*12.
-        assertEquals(1, TaskCardGrid.columns(64.0, TaskCardSize.XS))
-        assertEquals(1, TaskCardGrid.columns(64.0 * 2 + 12 - 1, TaskCardSize.XS))
-        assertEquals(2, TaskCardGrid.columns(64.0 * 2 + 12, TaskCardSize.XS))
-        assertEquals(5, TaskCardGrid.columns(900.0, TaskCardSize.M))
-        assertEquals(3, TaskCardGrid.columns(900.0, TaskCardSize.XXL))
+        assertEquals(1, TaskCardGrid.columns(88.0, TaskCardSize.XS))
+        assertEquals(1, TaskCardGrid.columns(88.0 * 2 + 12 - 1, TaskCardSize.XS))
+        assertEquals(2, TaskCardGrid.columns(88.0 * 2 + 12, TaskCardSize.XS))
+        assertEquals(4, TaskCardGrid.columns(900.0, TaskCardSize.M))
+        assertEquals(2, TaskCardGrid.columns(900.0, TaskCardSize.XXL))
         assertEquals(1, TaskCardGrid.columns(10.0, TaskCardSize.XXL))
         assertEquals(1, TaskCardGrid.columns(0.0, TaskCardSize.S))
         assertEquals(1, TaskCardGrid.columns(Double.NaN, TaskCardSize.S))

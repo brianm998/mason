@@ -1790,6 +1790,7 @@ extension EnvironmentValues {
 /// Auto (the default) the one `TaskCardGrid.autoSize` picks from the grid's width, the room the list
 /// may use and the number of cards (task #2990).
 struct TaskCardGridView<Card: View>: View {
+    @Environment(\.theme) private var theme
     let rows: [TaskRow]
     let model: MonitorModel
     let view: String
@@ -1816,7 +1817,7 @@ struct TaskCardGridView<Card: View>: View {
         share > 1 || minRows > 1 ? max(0, pageHeight - TaskCardGrid.homeFixedReserve) / CGFloat(max(1, share)) : pageHeight
     }
     private var choice: TaskCardSize {
-        TaskCardGrid.autoSize(count: rows.count, width: pageWidth, height: room, minRows: minRows)
+        TaskCardGrid.autoSize(count: rows.count, width: pageWidth, height: room, minRows: minRows, zoom: theme.scale)
     }
     private var size: TaskCardSize {
         isAuto ? (autoSize ?? model.taskCardShownSize(view: view, fallback: fallback, autoDefault: true)) : model.taskCardSize(view: view, fallback: fallback)
@@ -1834,11 +1835,11 @@ struct TaskCardGridView<Card: View>: View {
         Group {
             if compact {
                 VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
-                    ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box.width, size) }
+                    ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box(zoom: theme.scale).width, size) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box.width, maximum: size.box.width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box(zoom: theme.scale).width, maximum: size.box(zoom: theme.scale).width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
                           alignment: .leading, spacing: TaskCardGrid.gap) {
                     ForEach(rows, id: \.id) { r in card(r, nil, size) }
                 }

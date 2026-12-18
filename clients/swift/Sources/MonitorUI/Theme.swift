@@ -99,6 +99,8 @@ public struct Theme {
     public func small(_ weight: Font.Weight = .regular) -> Font { .system(size: s(MasonTokens.sizeTextSmall), weight: weight) }
     public func title(_ weight: Font.Weight = .semibold) -> Font { .system(size: s(MasonTokens.sizeTextTitle), weight: weight) }
     public func count() -> Font { .system(size: s(MasonTokens.sizeTextCount), weight: .semibold, design: .rounded) }
+    /// The large pairing code (`text_display`).
+    public func display() -> Font { .system(size: s(MasonTokens.sizeTextDisplay), weight: .bold, design: .monospaced) }
     public func mono() -> Font { .system(size: s(MasonTokens.sizeTextSmall), design: .monospaced) }
 }
 

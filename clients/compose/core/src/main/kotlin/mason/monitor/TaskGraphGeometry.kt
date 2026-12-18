@@ -197,8 +197,8 @@ data class TaskGraphGeometry(
         private fun GRect.flip() = GRect(y, x, height, width)
     }
 
-    val cardWidth get() = size?.width ?: (CARD_WIDTH * scale)
-    val cardHeight get() = size?.height ?: (CARD_HEIGHT * scale)
+    val cardWidth get() = size?.width(textZoom) ?: (CARD_WIDTH * scale)
+    val cardHeight get() = size?.height(textZoom) ?: (CARD_HEIGHT * scale)
 
     /** What a card of this size shows: bigger cards show more title lines, then status text, then the project. */
     val cardText: GraphCardText
