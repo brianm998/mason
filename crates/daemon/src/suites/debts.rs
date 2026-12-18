@@ -1515,6 +1515,8 @@ fn pay_inner(
     let mut all_green = true;
     // The tests a red run named, for the backoff (#774).
     let mut red_tests: Vec<String> = vec![];
+    // Tests a run excused as also failing at the merge base (named only in its note).
+    let mut excused_tests: Vec<String> = vec![];
     let mut red_suite: Option<String> = None;
     let mut network: Option<String> = None;
     for s in &suites {
@@ -1534,6 +1536,20 @@ fn pay_inner(
             SuiteRun::Done { notes, .. } => {
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
+                for n in &notes {
+                    if let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) {
+                        if let Some((_, list)) = rest.split_once("): ") {
+                            excused_tests.extend(
+                                list.split(" Fix: ")
+                                    .next()
+                                    .unwrap_or("")
+                                    .split(", ")
+                                    .map(|t| t.trim().to_string())
+                                    .filter(|t| !t.is_empty()),
+                            );
+                        }
+                    }
+                }
                 verdicts.push(notes.join("; "));
             }
             SuiteRun::Product {
@@ -1640,6 +1656,11 @@ fn pay_inner(
             red_tests.sort();
             red_tests.dedup();
             text.push_str(&format!("\nfailing tests: {}", red_tests.join(", ")));
+        }
+        if repay.is_some() && !excused_tests.is_empty() {
+            excused_tests.sort();
+            excused_tests.dedup();
+            text.push_str(&format!("\nexcused tests: {}", excused_tests.join(", ")));
         }
         Err(text)
     }

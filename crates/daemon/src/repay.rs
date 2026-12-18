@@ -241,12 +241,18 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     }
 }
 
-/// The failing tests a red repay run names (its `failing tests:` line).
+/// The failing tests a red repay run names (its `failing tests:` and `excused tests:` lines).
 pub(crate) fn failing_tests(text: &str) -> Vec<String> {
-    text.lines()
-        .find_map(|l| l.strip_prefix("failing tests: "))
-        .map(|l| l.split(", ").map(|t| t.trim().to_string()).collect())
-        .unwrap_or_default()
+    let mut v: Vec<String> = text
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("failing tests: ")
+                .or_else(|| l.strip_prefix("excused tests: "))
+        })
+        .flat_map(|l| l.split(", ").map(|t| t.trim().to_string()))
+        .collect();
+    v.dedup();
+    v
 }
 
 /// The open fix task to wait for when every failing test of `text` is held by the known-red

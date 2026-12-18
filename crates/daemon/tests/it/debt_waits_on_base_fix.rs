@@ -47,7 +47,17 @@ level = "unit"
 
 /// Three tests; `hello` needs hello.txt. While `hold` is not a file, the suite waits for it, and
 /// it says it started by writing `started`.
-fn checks(started: &std::path::Path, hold: &std::path::Path) -> String {
+fn checks(started: &std::path::Path, hold: &std::path::Path, nameless: bool) -> String {
+    if nameless {
+        // Red with no test named, so nothing can be excused or held by the ledger.
+        return format!(
+            "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
+             if [ -f hello.txt ]; then echo 1..3; echo ok 1 - alpha; echo ok 2 - hello; \
+             echo ok 3 - gamma; exit 0; fi\necho boom\nexit 1\n",
+            s = started.display(),
+            h = hold.display()
+        );
+    }
     format!(
         "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
          echo 1..3\necho ok 1 - alpha\n\
@@ -70,6 +80,10 @@ struct World {
 /// A project whose develop tip has hello.txt (`green`) or lacks it, with a debt per `debts`.
 /// `held`: the suite waits until `hold` exists.
 fn world(green: bool, held: bool, script: Value) -> World {
+    world_with(green, held, script, false)
+}
+
+fn world_with(green: bool, held: bool, script: Value, nameless: bool) -> World {
     let dir = tempfile::tempdir().unwrap();
     let started = dir.path().join("started");
     let hold = dir.path().join("hold");
@@ -79,7 +93,7 @@ fn world(green: bool, held: bool, script: Value) -> World {
     let s = Scratch::new("false", script);
     let mut files: Vec<(&str, String)> = vec![
         (".mason/mason.toml", DEF.to_string()),
-        ("checks.sh", checks(&started, &hold)),
+        ("checks.sh", checks(&started, &hold, nameless)),
     ];
     if green {
         files.push(("hello.txt", "hello\n".to_string()));
@@ -223,17 +237,10 @@ fn the_waiting_repay_task_runs_again_when_the_fix_lands() {
 fn a_red_outside_the_ledger_goes_to_develop() {
     let script = json!({"steps": {"develop": [commit(
         "echo hello > hello.txt && echo x > u-$(basename \"$PWD\").txt", "add hello")]}});
-    let w = world(false, false, script);
-    // An open fix task exists, but the ledger holds a different test.
+    // The red names no test: nothing in the ledger holds it, though a fix task is open.
+    let w = world_with(false, false, script, true);
     let fix = file_fix(&w.d);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
-    w.d.store
-        .ledger_seen_red_with("checks", "other", "base", "abc", now, "boom", "scratch", now + 86_400_000)
-        .unwrap();
-    w.d.store.ledger_set_fix("checks", "other", fix.0).unwrap();
+    hold_in_ledger(&w.d, fix);
     let debt = debt(&w, 1);
     let a = pay(&w.d, debt);
     let t = TaskId(a["repay_task"].as_u64().unwrap());
