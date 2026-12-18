@@ -2297,6 +2297,16 @@ fn collect_placed(
                 }
             }
             let active_grant = own.as_ref().unwrap_or(grant);
+            // No runner units and no lease to ask for them: nothing is pushed. The check waits
+            // for a node slot or a GitHub runner like one that GitHub gave back.
+            if active_grant.units().is_empty()
+                && active_grant.giver().is_none()
+                && active_grant.node().is_none()
+                && runs_on_github(d, spec).is_some()
+                && !out_run_recorded(spec)
+            {
+                return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
+            }
             if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
                 return r;
             }
