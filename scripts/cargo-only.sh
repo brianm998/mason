@@ -260,9 +260,14 @@ EOT
 
 # `manifest [--retired] ID_OR_PATH...` (#2882): see the header. Exit 1 when a row failed.
 manifest() {
-  local here mf rf want= a id log retired=0 bad=0 pk tg filt row f l work rows rid
+  local top here mf rf want= a id log retired=0 bad=0 pk tg filt row f l work rows rid
   here=$(cd "$(dirname "$0")" && pwd)
   mf=${MASON_CARGO_MANIFEST:-$here/../docs/exit-scripts/cargo-manifest.txt}
+  if [ ! -f "$mf" ] && [ -z "${MASON_CARGO_MANIFEST:-}" ]; then
+    # A gate snapshot may hold only scripts/: fall back to the checkout's own manifest.
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+    [ -n "$top" ] && [ -f "$top/docs/exit-scripts/cargo-manifest.txt" ] && mf=$top/docs/exit-scripts/cargo-manifest.txt
+  fi
   rf=${MASON_CARGO_MANIFEST_RETIRED:-$(dirname "$mf")/cargo-manifest-retired.txt}
   if [ ! -f "$mf" ]; then
     # A manifest named by MASON_CARGO_MANIFEST that is not there is an error, never a pass; a tree
