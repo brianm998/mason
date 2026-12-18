@@ -2178,6 +2178,67 @@ pub fn place_of_at(
 /// Where a run goes that no task owns and no suite describes (a landing check, #702): the
 /// project's mode, else the global one, the project's `[remote_runs]`, and nothing of a suite's
 /// own.
+/// Where a check of landing batch `batch` goes (#3169): its home node while that has room (or is
+/// full for less than `[nodes] home_wait`), else as for any landing check. A batch with no home
+/// takes the node of its first placement as its home. Under `coordinator_only` too: only this Mac
+/// is excluded, not warmth.
+pub fn batch_place(d: &Daemon, project: &str, batch: u64) -> Place {
+    batch_place_at(d, project, batch, now_ms())
+}
+
+/// [`batch_place`] at the given time (what the home's wait is measured against).
+pub fn batch_place_at(d: &Daemon, project: &str, batch: u64, now: u64) -> Place {
+    use crate::batch_home as bh;
+    let data = d.cfg.data_dir.clone();
+    let mut left_now: Option<String> = None;
+    if let Some(h) = bh::get(&data, project, batch).filter(|h| !h.nid.is_empty()) {
+        let (rooms, _) = crate::nodes::rooms_for(d, project, None);
+        let full = crate::nodes::rooms_with_full(d, project, None);
+        let usable = crate::nodes::usable_nids(d);
+        let wait = d
+            .nodes
+            .cfg(&d.cfg.config_dir)
+            .home_wait_s
+            .saturating_mul(1000);
+        let step = bh::decide(&h, &rooms, &full, &usable, now, wait);
+        bh::apply(&data, project, batch, &h, &step, now);
+        match step {
+            bh::Step::Stay { why, .. } => {
+                let p = Place::Node {
+                    nid: h.nid,
+                    name: h.name,
+                    from: Source::Global,
+                    why,
+                };
+                note(project, None, "landing", "check", &p);
+                return p;
+            }
+            bh::Step::Leave { why } => left_now = Some(why),
+        }
+    }
+    let mut p = plain_place(d, project, None);
+    let kept = bh::left(&data, project, batch);
+    if let Some(l) = &left_now {
+        let t = format!("batch left its home: {l}");
+        match &mut p {
+            Place::Node { why, .. } | Place::GitHub { why, .. } => {
+                *why = if why.is_empty() {
+                    t
+                } else {
+                    format!("{t}; {why}")
+                }
+            }
+            Place::Local { why, .. } => *why = format!("{t}; {why}"),
+        }
+    }
+    let homeless = bh::get(&data, project, batch).is_none_or(|h| h.nid.is_empty());
+    if let (Place::Node { nid, name, .. }, true) = (&p, homeless) {
+        bh::put(&data, project, batch, bh::Home::new(nid, name, now, kept));
+    }
+    note(project, None, "landing", "check", &p);
+    p
+}
+
 pub fn global_place(d: &Daemon, project: &str) -> Place {
     let p = plain_place(d, project, None);
     note(project, None, "landing", "check", &p);
