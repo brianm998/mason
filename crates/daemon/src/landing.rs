@@ -427,6 +427,8 @@ struct State {
     plans: Vec<(Vec<u64>, String, u32)>,
     /// Predicted conflicts of the waiting tasks, by trial merge in the background (#2822).
     predict: HashMap<ProjectId, crate::conflictpredict::Predict>,
+    /// Each project's base tip as the outside-push watch last judged it (#3172).
+    outside: HashMap<ProjectId, crate::outside_push::Watch>,
 }
 
 /// Landings waiting for a post-land run: `(batch, commit)` in landing order.
@@ -627,6 +629,36 @@ fn resume_project(d: &Arc<Daemon>, pid: ProjectId, landings: Vec<(u64, String)>)
     r.post_land_loop(&def, &log_dir);
 }
 
+/// The post-land run of a push landing did not make (#3172): `range` is `[(0, oldest outside
+/// commit), (0, tip)]`, picked and run as a post-land range is, at landing rank. A red run's tests
+/// go into the known-red ledger with one fix task per error signature. `None` when the run gave
+/// no result (no checkout, no network); the watch tries the tip again.
+pub fn run_outside_post_land(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    range: &[(u64, String)],
+) -> Option<crate::outside_push::Ran> {
+    let _caller = mason_adapter_api::github_budget::as_caller("landing");
+    let cfg = read_config(d, pid).ok()?;
+    let p = d.project(pid)?;
+    let (ci, host) = (|| -> Result<_, String> {
+        Ok((crate::services::ci(p)?, crate::services::host(p)?))
+    })()
+    .ok()?;
+    let def = d.current_def(pid);
+    let link = Arc::new(Link::default());
+    let r = Runner::new(d.clone(), pid, 0, vec![], cfg, "postland".into(), link, ci, host);
+    let tip = range.last()?.1.clone();
+    let log_dir = d
+        .cfg
+        .task_dir(0)
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+        .join("batches")
+        .join(format!("outside-{}", tip.get(..10).unwrap_or(&tip)));
+    r.post_land_outside(range, &def, &log_dir)
+}
+
 impl State {
     /// Count `elapsed` as idle while tasks wait with nothing running; any other look ends the
     /// idle spell, so the reading is how long the queue has idled now, not a lifetime total.
@@ -649,6 +681,15 @@ pub struct Landing {
 }
 
 impl Landing {
+    /// What the outside-push watch remembers of the project's base tip (#3172).
+    pub(crate) fn outside_watch(&self, p: ProjectId) -> crate::outside_push::Watch {
+        self.lock().outside.get(&p).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn set_outside_watch(&self, p: ProjectId, w: crate::outside_push::Watch) {
+        self.lock().outside.insert(p, w);
+    }
+
     /// Whether a suspect batch of the project is being checked or reverted now.
     pub fn reverting(&self, p: ProjectId) -> bool {
         self.lock().reverting.contains(&p)
@@ -16099,6 +16140,61 @@ impl Runner {
         );
         cleanup();
         Some(r)
+    }
+
+    /// The post-land run of a push landing did not make (#3172); see [`run_outside_post_land`].
+    fn post_land_outside(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        log_dir: &Path,
+    ) -> Option<crate::outside_push::Ran> {
+        let d = &self.d;
+        let p = self.project().clone();
+        let tip = range.last()?.1.clone();
+        let (suites, owed) = self.post_land_selection(def, range);
+        let mut ran = crate::outside_push::Ran {
+            project: p.id.clone(),
+            tip: tip.clone(),
+            suites: suites.clone(),
+            green: true,
+            fixes: vec![],
+        };
+        if suites.is_empty() {
+            return Some(ran);
+        }
+        let label = |what: &str| format!("outside-{}{what}", tip.get(..10).unwrap_or(&tip));
+        self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
+        let mut r = self.run_at(def, &suites, &tip, log_dir, &label(""))?;
+        if let Some(why) = &r.network {
+            tracing::warn!(tip = %tip, "outside-push suites gave no result: {why}");
+            return None;
+        }
+        if r.green {
+            lift_red_entries(d, &r);
+            if !owed.is_empty() {
+                crate::suites::request_settle(d);
+            }
+            return Some(ran);
+        }
+        // A red that does not come back is nobody's.
+        if self.cfg.ladder.contains(&Rung::RerunFailed) {
+            let again = self.run_at(def, &suites, &tip, log_dir, &label("-rerun"))?;
+            if again.network.is_some() {
+                return None;
+            }
+            if again.green {
+                lift_red_entries(d, &again);
+                if !owed.is_empty() {
+                    crate::suites::request_settle(d);
+                }
+                return Some(ran);
+            }
+            r = again;
+        }
+        ran.green = false;
+        ran.fixes = crate::outside_push::record_red(d, self.pid, &p.id, &tip, &r);
+        Some(ran)
     }
 
     /// The post-land run of `verify = "after"` landings (#1673). Landings that arrive while a

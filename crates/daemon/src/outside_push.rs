@@ -1,0 +1,404 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A push to develop that landing did not make is tested at once (#3172).
+//!
+//! On 2026-12-17 hand merges turned about 36 daemon tests red and nothing noticed for hours:
+//! post-land runs cover only ranges landing itself pushed, and the red-develop watch needs the same
+//! test failing in three tasks. Here a background pass watches each project's base tip. When the
+//! tip has moved by commits no landing batch made, it runs the post-land suites for that range
+//! (the range pick of #3132) at landing rank. Reds go into the known-red ledger with one fix task
+//! per error signature, an alert on the landing page names the tip, and a green run pays the
+//! debts the range owed, as a post-land run does.
+//!
+//! A commit is a landing's when it lies on the first-parent path of a recorded batch
+//! (`base_tip..head`). A new tip is acted on only after it has stood for [`GRACE_MS`], so a batch
+//! has recorded its head by then.
+
+use crate::daemon::{now_ms, Daemon};
+use mason_landing::git;
+use mason_testing::basered;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// How long a new tip stands before it is judged an outside push.
+pub const GRACE_MS: u64 = 120_000;
+
+/// How often a run that gave no result (no network, no checkout) is tried for one tip.
+const MAX_TRIES: u32 = 3;
+
+/// The landing-page alert of a red outside push.
+pub const ALERT_KEY: &str = "outside-push-red";
+
+/// What the watch remembers of a project's base tip.
+#[derive(Clone, Default, Debug)]
+pub struct Watch {
+    /// The tip everything up to which has been judged.
+    pub last: String,
+    /// A newer tip and when it was first seen.
+    pub noticed: Option<(String, u64)>,
+    /// Runs of the tip that gave no result.
+    pub tries: u32,
+    /// The tip an outside-push alert stands for.
+    pub alert: Option<String>,
+}
+
+/// One post-land run for an outside range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ran {
+    pub project: String,
+    pub tip: String,
+    pub suites: Vec<String>,
+    pub green: bool,
+    /// The fix tasks of a red run, one per error signature, each once.
+    pub fixes: Vec<u64>,
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..10).unwrap_or(sha)
+}
+
+/// The error of one test's block in `lines`: the message under a `panicked at` line, else
+/// the first line that reads as an error. Empty when the output has no block for the test.
+fn error_of(test: &str, lines: &[&str]) -> String {
+    let head = format!("---- {test} stdout ----");
+    let Some(at) = lines.iter().position(|l| l.trim() == head) else {
+        return String::new();
+    };
+    let block: Vec<&str> = lines[at + 1..]
+        .iter()
+        .take(60)
+        .take_while(|l| !l.trim_start().starts_with("---- "))
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(i) = block.iter().position(|l| l.contains("panicked at")) {
+        // The message alone: the panic line names the test and the line, which tell reds apart
+        // that have one cause.
+        let msg = block.get(i + 1).copied().unwrap_or(block[i]);
+        return msg.chars().take(300).collect();
+    }
+    if block.is_empty() {
+        return String::new();
+    }
+    basered::first_error(&block.join("\n"))
+}
+
+/// `tests` grouped by how they failed: `(error, tests)` in order of first appearance. A test whose
+/// output has no block of its own takes `fallback` (the run's first error). Errors count as the
+/// same when [`basered::normalise`] reads them alike (numbers and paths do not tell them apart).
+pub fn signatures(tests: &[String], output: &str, fallback: &str) -> Vec<(String, Vec<String>)> {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut groups: Vec<(String, String, Vec<String>)> = vec![];
+    for t in tests {
+        let own = error_of(t, &lines);
+        let error = if own.is_empty() {
+            fallback.to_string()
+        } else {
+            own
+        };
+        let key = basered::normalise(&error);
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.2.push(t.clone()),
+            None => groups.push((key, error, vec![t.clone()])),
+        }
+    }
+    groups.into_iter().map(|(_, e, t)| (e, t)).collect()
+}
+
+/// The commits of `listed` (first-parent, newest first) no landing made, oldest first.
+pub fn outside_commits(listed: &[String], landing: &HashSet<String>) -> Vec<String> {
+    listed
+        .iter()
+        .rev()
+        .filter(|c| !landing.contains(*c))
+        .cloned()
+        .collect()
+}
+
+/// The commits of `listed` that recorded batches made: each batch's `base_tip..head` first-parent
+/// path, or just its head when it recorded no base tip.
+fn landing_commits(
+    d: &Daemon,
+    p: &crate::config::ProjectCfg,
+    listed: &HashSet<String>,
+) -> HashSet<String> {
+    let mut made = HashSet::new();
+    for b in d.store.batches(Some(&p.id), 500).unwrap_or_default() {
+        if b.head.is_empty() || !listed.contains(&b.head) {
+            continue;
+        }
+        made.insert(b.head.clone());
+        if b.base_tip.is_empty() || !git::is_ancestor(&p.path, &b.base_tip, &b.head) {
+            continue;
+        }
+        if let Ok(out) = git::run(
+            &p.path,
+            &[
+                "rev-list",
+                "--first-parent",
+                &format!("{}..{}", b.base_tip, b.head),
+            ],
+        ) {
+            made.extend(out.lines().map(|l| l.trim().to_string()));
+        }
+    }
+    made
+}
+
+/// The reds of a post-land run at `tip` go into the ledger, with one fix task per (suite, error
+/// signature). Returns the tasks, each once.
+pub fn record_red(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    project: &str,
+    tip: &str,
+    r: &crate::suites::OverRun,
+) -> Vec<u64> {
+    let now = now_ms();
+    let output = r.notes.join("\n");
+    let fallback = crate::base_fix_once::first_error(&r.notes);
+    let mut fixes: Vec<u64> = vec![];
+    for suite in &r.failed {
+        if r.timed_out.contains(suite) {
+            continue;
+        }
+        let tests: Vec<String> = r
+            .failing
+            .get(suite)
+            .map(|v| {
+                v.iter()
+                    .filter(|t| mason_testing::gates::is_test_name(t))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tests = if tests.is_empty() {
+            vec!["build".to_string()]
+        } else {
+            tests
+        };
+        for (error, group) in signatures(&tests, &output, &fallback) {
+            let error = if error.is_empty() {
+                format!("{suite} failed")
+            } else {
+                error
+            };
+            for t in &group {
+                let _ = d.store.ledger_seen_red_with(
+                    suite,
+                    t,
+                    "base",
+                    tip,
+                    now,
+                    &error,
+                    project,
+                    now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
+                );
+            }
+            let names = group
+                .iter()
+                .take(30)
+                .map(|t| format!("- `{t}`"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = group.len().saturating_sub(30);
+            let tail: String = output.chars().take(3000).collect();
+            let body = crate::basecheck::with_regression_note(format!(
+                "`{suite}` went red on {project}'s base at {tip} (outside push): a push that no \
+                 landing batch made. {} test(s) fail with the same error: {error}\n\n{names}{}\n\n\
+                 Output:\n```\n{tail}\n```\n\nFiled by the outside-push watch (#3172).",
+                group.len(),
+                if more > 0 {
+                    format!("\n- and {more} more")
+                } else {
+                    String::new()
+                },
+            ));
+            let why = format!("`{suite}` red at {} (outside push)", short(tip));
+            let fix = crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body);
+            if let Some(n) = fix {
+                for t in &group {
+                    let _ = d.store.ledger_set_fix(suite, t, n);
+                }
+                if !fixes.contains(&n) {
+                    fixes.push(n);
+                }
+            }
+        }
+    }
+    fixes
+}
+
+/// The alert text of a red outside push.
+pub fn alert_text(base: &str, tip: &str, ran: &Ran) -> String {
+    let fixes = ran
+        .fixes
+        .iter()
+        .map(|f| format!("#{f}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{base} turned red at {} (outside push): {} {}",
+        short(tip),
+        ran.suites.join(", "),
+        if fixes.is_empty() {
+            String::new()
+        } else {
+            format!("(fix: {fixes})")
+        }
+    )
+}
+
+/// One pass over every project.
+pub fn pass(d: &Arc<Daemon>) {
+    pass_at(d, now_ms());
+}
+
+/// [`pass`] on a given clock; the runs it made.
+pub fn pass_at(d: &Arc<Daemon>, now: u64) -> Vec<Ran> {
+    let mut out = vec![];
+    for (pid, p) in d.projects() {
+        if d.is_shutting_down() {
+            break;
+        }
+        if let Some(r) = watch(d, pid, p, now) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn watch(
+    d: &Arc<Daemon>,
+    pid: mason_core::ProjectId,
+    p: &crate::config::ProjectCfg,
+    now: u64,
+) -> Option<Ran> {
+    let _ = d.fetch_remote(pid);
+    let tip = git::rev_parse(&p.path, &p.base_ref()).ok()?;
+    let mut w = d.landing.outside_watch(pid);
+    let save = |w: &Watch| d.landing.set_outside_watch(pid, w.clone());
+    // An alert stands while the ledger still holds a red seen at its tip.
+    if let Some(at) = w.alert.clone() {
+        let held = d
+            .store
+            .ledger()
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.source == "base" && r.first_base == at && r.project == p.id);
+        if !held {
+            d.landing.clear(pid, ALERT_KEY);
+            w.alert = None;
+        }
+    }
+    // The first look, or a rewritten history: nothing to judge, only a place to start from.
+    if w.last.is_empty() || !git::is_ancestor(&p.path, &w.last, &tip) {
+        w.last = tip;
+        w.noticed = None;
+        w.tries = 0;
+        save(&w);
+        return None;
+    }
+    if tip == w.last {
+        save(&w);
+        return None;
+    }
+    let at = match &w.noticed {
+        Some((t, at)) if *t == tip => *at,
+        _ => {
+            w.noticed = Some((tip.clone(), now));
+            w.tries = 0;
+            now
+        }
+    };
+    if now < at.saturating_add(GRACE_MS) {
+        save(&w);
+        return None;
+    }
+    let listed: Vec<String> = git::run(
+        &p.path,
+        &[
+            "rev-list",
+            "--first-parent",
+            &format!("{}..{tip}", w.last),
+        ],
+    )
+    .ok()?
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty())
+    .collect();
+    let set: HashSet<String> = listed.iter().cloned().collect();
+    let made = landing_commits(d, p, &set);
+    let outside = outside_commits(&listed, &made);
+    let Some(first) = outside.first().cloned() else {
+        // Every commit is a landing's: its own post-land run (if any) covers it.
+        w.last = tip;
+        w.noticed = None;
+        save(&w);
+        return None;
+    };
+    save(&w);
+    let range = vec![(0u64, first), (0u64, tip.clone())];
+    let ran = crate::landing::run_outside_post_land(d, pid, &range);
+    let mut w = d.landing.outside_watch(pid);
+    let Some(ran) = ran else {
+        w.tries += 1;
+        if w.tries >= MAX_TRIES {
+            tracing::warn!(project = %p.id, tip = %tip, "outside push not tested: no result");
+            w.last = tip;
+            w.noticed = None;
+            w.tries = 0;
+        }
+        save(&w);
+        return None;
+    };
+    w.last = tip.clone();
+    w.noticed = None;
+    w.tries = 0;
+    if ran.green {
+        d.landing.clear(pid, ALERT_KEY);
+        w.alert = None;
+    } else {
+        d.landing
+            .raise(pid, ALERT_KEY, "landing", &alert_text(&p.base, &tip, &ran));
+        w.alert = Some(tip);
+    }
+    save(&w);
+    d.landing.wake();
+    d.poke();
+    Some(ran)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tests_with_one_error_share_a_signature() {
+        let out = "---- a::one stdout ----\nthread 'a::one' panicked at x.rs:10:5:\nno such table 7\n\
+                   ---- a::two stdout ----\nthread 'a::two' panicked at x.rs:99:5:\nno such table 9\n\
+                   ---- a::three stdout ----\nthread 'a::three' panicked at y.rs:1:1:\nother\n";
+        let g = signatures(&names(&["a::one", "a::two", "a::three"]), out, "");
+        assert_eq!(g.len(), 2, "{g:?}");
+        assert_eq!(g[0].1, names(&["a::one", "a::two"]));
+        assert_eq!(g[1].1, names(&["a::three"]));
+    }
+
+    #[test]
+    fn a_test_without_a_block_takes_the_runs_first_error() {
+        let g = signatures(&names(&["x", "y"]), "", "error: boom");
+        assert_eq!(g, vec![("error: boom".to_string(), names(&["x", "y"]))]);
+    }
+
+    #[test]
+    fn landing_commits_are_left_out_oldest_first() {
+        let listed = names(&["c", "b", "a"]);
+        let made: HashSet<String> = ["b".to_string()].into();
+        assert_eq!(outside_commits(&listed, &made), names(&["a", "c"]));
+    }
+}
