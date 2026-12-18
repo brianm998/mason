@@ -989,12 +989,6 @@ mod tests {
         assert!(holds.adapter_notices(pid, &p, Path::new("/c")).is_empty());
     }
 
-    fn stub_all(dir: &Path) {
-        for n in crate::adapter_registry::names() {
-            file(dir, n, "#!/bin/sh\n", 0o755);
-        }
-    }
-
     fn accts_for(names: &[&'static str]) -> Vec<crate::providers::Account> {
         names
             .iter()
