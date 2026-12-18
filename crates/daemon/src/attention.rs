@@ -217,6 +217,47 @@ pub fn is_waive_label(label: &str) -> bool {
     }
 }
 
+/// Does the owner's pick on a `weakening` card waive? Either the strict [`is_waive_label`], or a
+/// label that uses "waive" as a word that is not negated ("Yes, waive all: ..."). "No, do not
+/// waive", "Don't waive", "Never waive" stay no. The agent's wording of the option no longer
+/// decides it.
+pub fn is_weakening_waive_pick(label: &str) -> bool {
+    if is_waive_label(label) {
+        return true;
+    }
+    let l = label.trim();
+    let l = l.strip_prefix("Choose:").unwrap_or(l).trim().to_lowercase();
+    let l = l.replace('\u{2019}', "'");
+    let words: Vec<&str> = l
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let negated = |w: &str| matches!(w, "no" | "not" | "never" | "dont" | "don't" | "cannot" | "won't");
+    if words.first().is_some_and(|w| negated(w)) {
+        return false;
+    }
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| *w == "waive" && !(i > 0 && negated(words[i - 1])))
+        && !words.iter().any(|w| negated(w))
+}
+
+/// The note left when an owner answer on a `weakening` card recorded no waiver.
+pub fn not_a_waiver_text(task: TaskId, picked: Option<&str>) -> String {
+    match picked {
+        Some(l) => format!(
+            "your answer on #{} was not taken as a waiver: the option \"{}\" does not read as a waive. Nothing was waived.",
+            task.0,
+            l.trim()
+        ),
+        None => format!(
+            "your answer on #{} was not taken as a waiver: it picks no option on the weakening card. Nothing was waived.",
+            task.0
+        ),
+    }
+}
+
 /// The owner picked "Waive" and no waiver could be recorded: tell the owner, on the task and in
 /// the alerts, instead of leaving it in stderr.
 fn waiver_failed(d: &Arc<Daemon>, task: TaskId, code: u16, why: &str) {
@@ -267,22 +308,33 @@ fn answer_by(
     actor: Actor,
 ) -> Result<String, Refusal> {
     // The card's key and picked label, read before the answer settles it.
-    let waive = actor == Actor::Owner && {
+    // (is a weakening card, picked label, waives)
+    let (weak, picked, waive) = if actor == Actor::Owner {
         let w = d.world().ok();
         w.as_ref()
             .and_then(|w| w.tasks.get(&task))
             .and_then(|t| card_of(d, t))
-            .is_some_and(|(c, _)| {
-                c.key == "weakening"
-                    && c.pick(answer).is_some_and(|o| {
-                        let l = o.label.trim();
-                        // A card made over by the fallback prefixes its labels.
-                        let l = l.strip_prefix("Choose:").unwrap_or(l).trim();
-                        is_waive_label(l)
-                    })
+            .filter(|(c, _)| c.key == "weakening")
+            .map(|(c, _)| {
+                let l = c.pick(answer).map(|o| o.label.clone());
+                let waives = l.as_deref().is_some_and(is_weakening_waive_pick);
+                (true, l, waives)
             })
+            .unwrap_or((false, None, false))
+    } else {
+        (false, None, false)
     };
     let r = answer_inner(d, task, answer, hash, who, context, steps_run, actor);
+    if r.is_ok() && weak && !waive {
+        crate::ownernotes::append_as(
+            &d.task_dir(task),
+            now_ms(),
+            crate::ownernotes::NOTE_STEP,
+            &not_a_waiver_text(task, picked.as_deref()),
+            "system",
+            "daemon",
+        );
+    }
     if r.is_ok() && waive {
         // The owner's "Waive" on a weakening card is the waiver for the diff as it stands.
         if let Err((code, why)) = crate::selfguard::waive_weakening(d, task, who) {
@@ -2512,6 +2564,43 @@ mod launch_frozen_tests {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn a_yes_waive_all_label_on_a_weakening_card_records_the_waiver() {
+        for l in [
+            "Yes, waive all: every removal has a replacement holding every case",
+            "Waive: all",
+            "Choose: Yes, waive all",
+            "Yes — waive these removals",
+        ] {
+            assert!(is_weakening_waive_pick(l), "{l}");
+        }
+    }
+
+    #[test]
+    fn a_no_option_mentioning_waive_is_not_a_waiver() {
+        for l in [
+            "No, do not waive",
+            "No: don't waive; add the missing test",
+            "Don't waive",
+            "Never waive this",
+            "Do not waive; drop the change",
+            "Waived earlier",
+            "Add a replacement test",
+            "",
+        ] {
+            assert!(!is_weakening_waive_pick(l), "{l}");
+        }
+    }
+
+    #[test]
+    fn a_weakening_answer_that_waives_nothing_says_so() {
+        let t = not_a_waiver_text(TaskId(2902), Some("No, do not waive"));
+        assert!(t.contains("your answer on #2902 was not taken as a waiver"), "{t}");
+        assert!(t.contains("Nothing was waived"), "{t}");
+        let t = not_a_waiver_text(TaskId(7), None);
+        assert!(t.contains("#7 was not taken as a waiver"), "{t}");
+    }
 
     fn task(id: u64, state: State, activity: Activity) -> Task {
         Task {
