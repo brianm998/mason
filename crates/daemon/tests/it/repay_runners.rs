@@ -43,7 +43,6 @@ command = "sh checks.sh"
 parser = "tap"
 min_tests = 1
 level = "unit"
-shards = 4
 "#;
 
 fn world() -> (Scratch, Arc<Daemon>) {
