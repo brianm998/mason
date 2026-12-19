@@ -158,6 +158,7 @@ fn a_narrowed_run_runs_the_row_its_log_lacks_through_cargo() {
 #[test]
 fn a_matching_failed_test_fails_the_row() {
     let f = fx(MANIFEST);
+    f.script("s2");
     let log = f.log("test a::delta_one ... ok\ntest a::delta_two ... FAILED\n");
     let (ok, out) = f.manifest(Some(&log), &["s2"]);
     assert!(!ok, "{out}");
@@ -167,6 +168,7 @@ fn a_matching_failed_test_fails_the_row() {
 #[test]
 fn a_matching_ignored_test_fails_the_row() {
     let f = fx(MANIFEST);
+    f.script("s2");
     let log = f.log("test a::delta_one ... ok\ntest a::delta_two ... ignored, slow\n");
     let (ok, out) = f.manifest(Some(&log), &["s2"]);
     assert!(!ok, "{out}");
@@ -229,8 +231,8 @@ const OTHER_LINE: &str = "#!/usr/bin/env bash\nset -euo pipefail\necho other wor
 
 #[test]
 fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matches() {
-    let f = fx("s5 mason-daemon --lib needed_test\n");
-    fs::write(f.root.join("scripts/exit/s5.sh"), OTHER_LINE).unwrap();
+    let f = fx("s55 mason-daemon --lib needed_test\n");
+    fs::write(f.root.join("scripts/exit/s55.sh"), OTHER_LINE).unwrap();
     let run = |log: &Path| {
         let all = Command::new("bash")
             .arg(f.root.join("scripts/run-exit-scripts.sh"))
@@ -243,7 +245,7 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
             .arg(f.root.join("scripts/run-changed-exit-scripts.sh"))
             .current_dir(&f.root)
             .env("MASON_CARGO_RUN_LOG", log)
-            .env("MASON_EXIT_ONLY", "scripts/exit/s5.sh")
+            .env("MASON_EXIT_ONLY", "scripts/exit/s55.sh")
             .env_remove("MASON_EXIT_SHARD")
             .output()
             .unwrap();
@@ -256,13 +258,13 @@ fn both_runners_fail_a_script_whose_row_matches_nothing_and_pass_one_that_matche
     };
     let miss = f.log("test a::something_else ... ok\n");
     let (a_ok, a_err, c_ok, c_out) = run(&miss);
-    assert!(!a_ok && a_err.contains("FAILED: scripts/exit/s5.sh"), "{a_err}");
-    assert!(!c_ok && c_out.contains("FAIL s5"), "{c_out}");
-    assert!(c_out.contains("manifest row s5 mason-daemon --lib needed_test matched no passing test"), "{c_out}");
+    assert!(!a_ok && a_err.contains("FAILED: scripts/exit/s55.sh"), "{a_err}");
+    assert!(!c_ok && c_out.contains("FAIL s55"), "{c_out}");
+    assert!(c_out.contains("manifest row s55 mason-daemon --lib needed_test matched no passing test"), "{c_out}");
     let hit = f.log("test a::needed_test ... ok\n");
     let (a_ok, a_err, c_ok, c_out) = run(&hit);
     assert!(a_ok, "{a_err}");
-    assert!(c_ok && c_out.contains("PASS s5"), "{c_out}");
+    assert!(c_ok && c_out.contains("PASS s55"), "{c_out}");
 }
 
 #[test]
