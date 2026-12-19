@@ -58,7 +58,9 @@ echo '{"reason":"compiler-artifact","profile":{"test":true},"executable":"$t/a.s
 X
 chmod +x "$t/a.sh" "$t/cargo.sh"
 echo '{"shards":1,"shard_lists":[]}' > "$t/run.json"
-shard() { MASON_SHARD=1 python3 -I scripts/test-shard.py --run-json "$t/run.json" -- "$t/cargo.sh" test "$@"; }
+# From the scratch dir: the repository's .mason/doc-test-packages.txt does not list package a.
+repo=$(pwd)
+shard() { (cd "$t" && MASON_SHARD=1 python3 -I "$repo/scripts/test-shard.py" --run-json "$t/run.json" -- "$t/cargo.sh" test "$@"); }
 out=$(shard -p a --test a 2>&1) || { echo "narrowed shard failed"; echo "$out"; exit 1; }
 echo "$out" | grep -q 'test a_t ... ok' || { echo "narrowed test did not run: $out"; exit 1; }
 [ ! -e "$t/docs" ] || { echo "doc tests ran for a --test selection"; exit 1; }

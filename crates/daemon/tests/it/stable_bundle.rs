@@ -5,15 +5,20 @@
 //! two calls it makes before the exec: `stable_app::stage` and `stable_app::executable`.
 //! Everything is in a scratch directory with its own `app_dir`; no binary is created, only
 //! ad-hoc signed copies of Apple's own, so nothing unsigned is ever written or deleted.
-
-#![cfg(target_os = "macos")]
+//! Off macOS there is no bundle: the same test checks that a takeover execs the runtime's own
+//! `masond` even with `app_dir` configured, so the exit script's cargo line runs a test there too.
 
 use mason_daemon::config::DaemonConfig;
 use mason_daemon::stable_app;
-use mason_daemon::update::{sign_installed, Runtimes};
+use mason_daemon::update::Runtimes;
+#[cfg(target_os = "macos")]
+use mason_daemon::update::sign_installed;
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
+#[cfg(target_os = "macos")]
 /// A fake runtime `sha`: `masond` and `step-host` copied from `binary`, signed ad hoc.
 fn runtime(rt: &Runtimes, sha: &str, binary: &str) {
     let dir = rt.dir(sha);
@@ -27,6 +32,7 @@ fn runtime(rt: &Runtimes, sha: &str, binary: &str) {
     std::fs::write(dir.join("READY"), "").unwrap();
 }
 
+#[cfg(target_os = "macos")]
 fn verifies(app: &Path) -> bool {
     Command::new("/usr/bin/codesign")
         .args(["--verify", "--strict"])
@@ -36,6 +42,7 @@ fn verifies(app: &Path) -> bool {
         .success()
 }
 
+#[cfg(target_os = "macos")]
 /// What `take_over` does before it execs: stage, then take the path to exec.
 fn take_over_path(cfg: &DaemonConfig, rt: &Runtimes, sha: &str) -> PathBuf {
     let staged = stable_app::stage(cfg, rt, sha);
@@ -43,6 +50,7 @@ fn take_over_path(cfg: &DaemonConfig, rt: &Runtimes, sha: &str) -> PathBuf {
     stable_app::executable(staged.as_ref(), rt, sha)
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn two_takeovers_run_masond_from_the_same_stable_bundle_path() {
     let d = tempfile::tempdir().unwrap();
@@ -116,4 +124,46 @@ fn two_takeovers_run_masond_from_the_same_stable_bundle_path() {
     )
     .unwrap();
     assert!(stable_app::stage(&cfg, &rt, "aaaa").is_none());
+}
+
+/// Off macOS a takeover never stages a bundle, even with `app_dir` set: it execs
+/// `runtimes/<sha>/masond`, the same path for the same runtime, and nothing is written under
+/// `app_dir`.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn two_takeovers_run_masond_from_the_same_stable_bundle_path() {
+    let d = tempfile::tempdir().unwrap();
+    let (data, config, apps) = (
+        d.path().join("data"),
+        d.path().join("c"),
+        d.path().join("apps"),
+    );
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("update.toml"),
+        format!(
+            "repo = \"/nonexistent\"\napp_dir = \"{}\"\n",
+            apps.display()
+        ),
+    )
+    .unwrap();
+    let cfg = DaemonConfig::new(
+        &data,
+        &config,
+        "/nonexistent/step-host".into(),
+        "/nonexistent/mcp".into(),
+    );
+    let rt = Runtimes::new(&data);
+    for sha in ["aaaa", "bbbb"] {
+        let staged = stable_app::stage(&cfg, &rt, sha);
+        assert!(staged.is_none(), "a bundle was staged for {sha} off macOS");
+        let exe = stable_app::executable(staged.as_ref(), &rt, sha);
+        assert_eq!(exe, rt.masond(sha), "off macOS {sha} runs from its runtime directory");
+        assert_eq!(
+            stable_app::executable(None, &rt, sha),
+            exe,
+            "the path for {sha} changes between takeovers"
+        );
+    }
+    assert!(!apps.exists(), "something was written under app_dir off macOS");
 }
