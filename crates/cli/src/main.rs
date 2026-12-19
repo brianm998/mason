@@ -182,6 +182,8 @@ mason: command-line client for the MASON pipeline
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
   mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
+  mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
+  mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
   mason session list [--all] [--task N] | open <task> [--confirm] [--account A] [--model M] [--effort E] [--access read_only|write]
                                       | show <id> [--after N] | send <id> <text|-> [--no-wait] [--answers <msg>] | end <id> | reopen <id>
                                       | set <id> [--account A] [--model M] [--effort E] [--access read_only|write] | choices
@@ -2636,6 +2638,75 @@ fn main() {
                     }
                 }
                 Some(other) => die(&format!("unknown notify command {other:?}\n\n{HELP}")),
+            }
+        }
+        "diagnosis" => {
+            let sub = a
+                .pos()
+                .unwrap_or_else(|| die("usage: mason diagnosis show|chat <id>"));
+            let id = a
+                .pos()
+                .unwrap_or_else(|| die("which diagnosis? give its number or live key"));
+            match sub.as_str() {
+                "show" => {
+                    let follow = a.flag("--follow");
+                    finish(&a);
+                    let mut after = 0u64;
+                    let mut head = true;
+                    loop {
+                        let r =
+                            or_die(d.call("GET", &format!("/diagnoses/{id}?after={after}"), None));
+                        if json_out && !follow {
+                            return println!("{r:#}");
+                        }
+                        if head {
+                            head = false;
+                            println!(
+                                "diagnosis {} · {} · {} · task #{}\n  on {}",
+                                r["id"].as_str().unwrap_or("?"),
+                                r["subject"].as_str().unwrap_or("?"),
+                                r["state"].as_str().unwrap_or("?"),
+                                r["task"],
+                                r["ran_on"].as_str().unwrap_or("?")
+                            );
+                        }
+                        for l in r["transcript"].as_array().cloned().unwrap_or_default() {
+                            after = after.max(l["id"].as_u64().unwrap_or(0));
+                            println!(
+                                "{:>6} {}",
+                                l["kind"].as_str().unwrap_or("?"),
+                                l["text"].as_str().unwrap_or("")
+                            );
+                        }
+                        if !follow || r["running"] != true {
+                            if !r["card"].is_null() {
+                                println!("card: {}", r["card"]);
+                            }
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    }
+                }
+                "chat" => {
+                    act_as_owner();
+                    let access = a.opt("--access");
+                    finish(&a);
+                    let body = access.map_or(json!({}), |x| json!({"access": x}));
+                    let r = or_die(d.call("POST", &format!("/diagnoses/{id}/chat"), Some(&body)));
+                    if json_out {
+                        return println!("{r:#}");
+                    }
+                    println!(
+                        "session #{} ({})",
+                        r["session"]["id"],
+                        if r["session"]["created"] == true {
+                            "opened"
+                        } else {
+                            "already open"
+                        }
+                    );
+                }
+                other => die(&format!("unknown diagnosis command {other:?}\n\n{HELP}")),
             }
         }
         "session" => {
