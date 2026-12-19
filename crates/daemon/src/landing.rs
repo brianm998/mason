@@ -6062,6 +6062,7 @@ impl Runner {
                     &p,
                     &int_wt,
                     format!("task #{task}'s conflict resolution"),
+                    crate::trustreview::Subject::resolution_key(batch_id, task),
                     (1 << 62) | task,
                     crate::trustreview::Subject::task_text(d, task)
                         .into_iter()
@@ -14150,6 +14151,7 @@ impl Runner {
                 self.project(),
                 wt,
                 format!("batch #{batch_id}'s fix-forward repair"),
+                crate::trustreview::Subject::repair_key(batch_id),
                 u64::MAX - batch_id,
                 tasks,
                 context,

@@ -225,11 +225,13 @@ impl Subject {
 
     /// A landing change: the members' tasks, and where the change came from. `cache_id` keeps
     /// batch reviews apart from task reviews (a batch's is above every task number).
+    #[allow(clippy::too_many_arguments)]
     pub fn landing(
         d: &Arc<Daemon>,
         project: &ProjectCfg,
         wt: &Path,
         what: String,
+        key: String,
         cache_id: u64,
         tasks: Vec<TaskText>,
         context: String,
@@ -239,12 +241,22 @@ impl Subject {
             project: project.clone(),
             wt: wt.to_path_buf(),
             cache_id,
-            key: format!("{}trust{}", what.replace([' ', '#'], ""), crate::daemon::now_ms()),
+            key,
             budget: None,
             what,
             tasks,
             context,
         }
+    }
+
+    /// A landing resolution's run key: short and `[a-z0-9]` only, as it names a socket file.
+    pub fn resolution_key(batch: u64, task: u64) -> String {
+        format!("b{batch}c{task}trust")
+    }
+
+    /// A fix-forward repair's run key.
+    pub fn repair_key(batch: u64) -> String {
+        format!("b{batch}fixtrust")
     }
 
     /// The task as the world knows it, for a landing review of one task's change.
@@ -634,8 +646,13 @@ fn ask_session(
     match report.end {
         StepEnd::Accepted { submission, .. } => parse(&submission, model)
             .ok_or_else(|| "the reviewer's answer was not a verdict".to_string()),
-        _ => Err("the reviewer session ended without a verdict".into()),
+        end => Err(no_verdict(&end)),
     }
+}
+
+/// The error for a session that ended without a submission, naming how it ended.
+fn no_verdict(end: &StepEnd) -> String {
+    format!("the reviewer session ended without a verdict ({end:?})")
 }
 
 /// What the reviewer decided about a change outside a task's own gate.
@@ -699,6 +716,31 @@ mod tests {
             path: p.into(),
             added: false,
         }
+    }
+
+    #[test]
+    fn a_landing_subject_key_is_short_and_plain() {
+        let dir = "/Volumes/x".to_string() + &"d".repeat(50);
+        assert_eq!(dir.len(), 60);
+        for key in [
+            Subject::resolution_key(1963, 3200),
+            Subject::repair_key(1963),
+        ] {
+            assert!(
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                "{key}"
+            );
+            let sock = Path::new(&dir).join("s").join(format!("{key}.sock"));
+            assert!(sock.as_os_str().len() < 90, "{sock:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_ends_without_a_submission_says_how_it_ended() {
+        let end = StepEnd::Failed(mason_adapters::runner::FailReason::NoResult { nudges: 2 });
+        let said = no_verdict(&end);
+        assert!(said.contains("without a verdict"), "{said}");
+        assert!(said.contains("NoResult"), "{said}");
     }
 
     #[test]
