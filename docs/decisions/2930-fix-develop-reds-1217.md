@@ -311,3 +311,45 @@ needed a code change: each merge's change was its purpose. All were run on marmo
 - `s723.sh` (timed out waiting for task 0 to be landed): 59bb839c10 (decision 2343) holds
   `.github/workflows/**` and `.mason/**` for the owner in every project; the scripted agent edits
   both. The script runs `mason task approve-protected 0`; the runner-pool assertions are unchanged.
+## 2026-12-18 part E
+
+Six exit scripts red in the full runs 50414273728 and 50076788609. In each the code is right and the
+script was out of date; no assertion was loosened and no check was dropped. No open task covered any
+of them (#3157 is the daemon tests).
+
+### `s1471.sh`
+
+Its three `ci_schedule::` tests checked that a batch kept whole asks the schedule for a full test.
+9a8728e292 ("Narrowing no longer depends on the last full test") removed that path on purpose and
+added `nightly_no_narrow_gate.rs`, which checks the opposite as tightly: a red full test with an
+unticketed job, one with no jobs on record, and none at all each leave the batch narrowed. The script
+names those three tests in place of the removed ones; its `mason-core` `full_test::tests::` line stays.
+
+### `s2279.sh`
+
+`autoquarantine` is a module of the daemon library since e2f1fde650 (generated module lists), so
+`cargo test --bin masond -- autoquarantine::` matched nothing and decision 2657 flags it vacuous. The
+line now uses `--lib`; the same tests run.
+
+### `s756.sh`
+
+be2501ee21 moved `park_extra` from the definition to the project registration, so
+`cargo test -p mason-definition park_extra` matches nothing. The line runs `-p mason-daemon --lib
+park_extra`, which picks `park_extra_caps_tasks_in_agent_steps` and
+`the_default_park_extra_is_half_the_limit`.
+
+### `s2311.sh`
+
+02420426b4 split `suites.rs`; `narrow_batch_tests` is now `suites::narrow::narrow_batch_tests`, so the
+two required test names never matched. The script names the new path.
+
+### `s2428.sh`
+
+The `executed_proof_tests` module holds six tests (the starved-world and zero-count ones were added
+after the script's `4 passed` check). The check says `6 passed`.
+
+### `s2236.sh`
+
+3f6902ba32 reworded the `usage-top-bar` description in `clients/features.toml` from "over one small
+card per account" to "and one small card per account"; the script's first grep failed with no output.
+It now greps `one small card per account`.
