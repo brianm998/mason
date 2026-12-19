@@ -3746,6 +3746,23 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
 }
 
 impl ProjectCfg {
+    /// A warning when the project is locked to one adapter or one account, so a task waiting at
+    /// its limit cannot move. Never a refusal (task 3111).
+    pub fn lock_warning(&self) -> Option<String> {
+        let a = self.agent();
+        let what = if let Some(acc) = &a.account {
+            format!("account {acc}")
+        } else if a.agents_explicit && a.adapters().len() == 1 {
+            a.adapters()[0].name().to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
+            self.id, self.id
+        ))
+    }
+
     /// One line per adapter the project's steps may run on, preferred first, saying which
     /// protections its steps run under (task 2195). For `mason doctor` and `mason project show`.
     pub fn agents_report(&self) -> Vec<String> {
