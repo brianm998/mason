@@ -366,6 +366,12 @@ async fn debts_list(
         return Ok(Json(v));
     }
     let d2 = d.clone();
+    let budget = d
+        .pool
+        .run(move || crate::repay::current_share(&d2).line())
+        .await
+        .map_err(pool_err)?;
+    let d2 = d.clone();
     let rows = d
         .pool
         .run(move || {
@@ -384,7 +390,7 @@ async fn debts_list(
         .await
         .map_err(pool_err)?
         .map_err(store_err)?;
-    Ok(Json(json!({"debts": rows})))
+    Ok(Json(json!({"debts": rows, "budget": budget})))
 }
 
 /// Write a debt off (#1568). Owner only, and a reason is required: it is recorded with who and
