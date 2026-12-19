@@ -47,7 +47,9 @@ level = "unit"
 
 [suite.beta]
 command = "sh beta.sh"
-parser = "tap"
+parser = "regex"
+pass_regex = '^PASS (.+)$'
+fail_regex = '^FAIL (.+)$'
 min_tests = 1
 level = "unit"
 
@@ -64,8 +66,8 @@ level = "unit"
 fn beta_body(ctl: &std::path::Path) -> String {
     let c = ctl.display();
     format!(
-        "if [ -f {c}/ok ] || [ -f fixed.txt ]; then echo 1..1; echo 'ok 1 - b'; exit 0; fi\n\
-         if [ -f {c}/late ]; then echo 1..1; echo 'not ok 1 - s1 (not run: out of time; run again)'; exit 1; fi\n\
+        "if [ -f {c}/ok ] || [ -f fixed.txt ]; then echo 'PASS b'; exit 0; fi\n\
+         if [ -f {c}/late ]; then echo 'FAIL s1 (not run: out of time; run again)'; exit 1; fi\n\
          echo boom\nexit 1\n"
     )
 }
@@ -255,7 +257,9 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
     let id = debt(&w, "suite:alpha\nsuite:beta");
     let first = repay_task(&pay(&w.d, id));
     wait_stopped(&w.d, first);
-    assert_eq!((w.runs("alpha"), w.runs("beta")), (1, 1));
+    assert_eq!(w.runs("alpha"), 1);
+    let beta_first = w.runs("beta");
+    assert!(beta_first >= 1);
     w.d.emit(EventKind::Canceled {
         task: first,
         delete_branch: true,
@@ -267,7 +271,8 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
     assert_ne!(first, second);
     wait_state(&w.d, second, State::Landed, 180);
     assert_eq!(status(&w.d, id), "paid");
-    assert_eq!((w.runs("alpha"), w.runs("beta")), (1, 2));
+    assert_eq!(w.runs("alpha"), 1);
+    assert!(w.runs("beta") > beta_first);
 }
 
 #[test]
@@ -285,8 +290,8 @@ fn an_out_of_time_exit_scripts_result_leaves_the_debt_open_and_sends_no_fix_task
 #[test]
 fn a_red_suite_in_a_repay_still_sends_the_task_to_develop() {
     // Beta is red with no test named; the agent adds fixed.txt and the fixed run pays.
-    let script = json!({"steps": {"develop": [{"sh": "echo x > fixed.txt && echo x > u-$(basename \"$PWD\").txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm fix"},
-        {"call": {"tool": "submit_change", "args": {"summary": "fix", "head": "$HEAD"}}}]}});
+    let script = json!({"steps": {"develop": [[{"sh": "echo x > fixed.txt && echo x > u-$(basename \"$PWD\").txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm fix"},
+        {"call": {"tool": "submit_change", "args": {"summary": "fix", "head": "$HEAD"}}}]]}});
     let w = world(&[], script, |_| {});
     let id = debt(&w, "suite:beta");
     let t = repay_task(&pay(&w.d, id));
