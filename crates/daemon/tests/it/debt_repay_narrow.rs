@@ -277,7 +277,11 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
     });
     // Alpha passed on this tree already; only beta ran again.
     assert_eq!(w.runs("alpha"), 1);
-    assert!(w.runs("beta") > beta_first);
+    assert!(
+        w.runs("beta") > beta_first,
+        "{}",
+        describe_task(&w.d, second)
+    );
 }
 
 #[test]
