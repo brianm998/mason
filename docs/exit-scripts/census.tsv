@@ -624,7 +624,7 @@ s2197.sh	text-lint	-	-	n	n	-	hand-checked
 s2198.sh	cargo+text	-p mason-daemon --test it -- ci_jobs_pay	^ci_jobs =	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s22-manual.sh	e2e	-	Retry loop	y	n	-	-
 s22-real.sh	e2e	-p mason-adapters --test real_claude -- --ignored"	-	y	n	-	-
-s22.sh	e2e	-	Retry loop on a permanent error ;; "route": "pipeline" ;; step_attempts ;; retry_loop_rate ;; crates/daemon/src/jobs.rs ;; ^docs/fix- ;; this fix worked ;; fix worked	y	y:300	-	-
+s22.sh	e2e	-	Retry loop on a permanent error ;; ^docs/fix- ;; this fix worked ;; fix worked ;; \"task\" ;; this fix didn't help\ ;; didn't help ;; this fix didn't help\	y	y:300	-	-
 s220.sh	e2e	-	-	n	n	-	-
 s2200.sh	cargo+text	-p mason-adapter-api a_follow_up_is_optional_and_needs_project_file_and_change ;; -p mason-daemon --test it follow_up_filing ;; -p mason-daemon --test it unused_keys	-	n	n	-	-
 s2202.sh	text-lint	-	variants_without_sample	n	n	-	-
@@ -1166,7 +1166,7 @@ s3107.sh	cargo-manifest	-p mason-daemon --test it -- --exact standalone_targets:
 s3110.sh	e2e	-	ExpressDialog ;; ExpressDialog	n	n	-	-
 s3111.sh	e2e	-p mason-store --test test_greens -- --exact credited_returns_greens_and_not_the_red another_host_kind_tree_or_definitio ;; -p mason-daemon --lib -- --exact suites::evidence::credit_tests::a_narrowed_run_records_its_passes_and_its_reds suites:: ;; -p mason-daemon --test it -- --exact evidence_retry::the_second_run_on_a_tree_receives_the_first_runs_passed_names_as_it	-	n	n	-	-
 s312.sh	cargo-manifest	-p mason-definition --lib -- worktree_setup_is_the_command_steps_before_the_first_agent_change ;; -p mason-daemon --test it -- paying_a_debt_runs_the_worktree_setup_first	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s3128.sh	e2e	-p mason-daemon --test it -- trust_review_view	^Summary:  ;; review-objection ;; review-objection ;; review-objection ;; ^\[feature.trust-review-card\]	n	n	-	mentions docs/stages
+s3128.sh	e2e	-p mason-daemon --test it -- trust_review_view	review-objection ;; review-objection ;; review-objection ;; ^\[feature.trust-review-card\]	n	n	-	-
 s313.sh	text-lint	-	return windows_free_memory_mb ;; drop(first)	n	n	-	-
 s3135.sh	e2e	-	ConflictPlan.badges ;; ConflictPlan.badges ;; ^\[feature.landing-conflict-plan\]	n	n	-	-
 s3138.sh	e2e	-	groups ;; graph_layout\|pickGraphLayout	n	n	-	-
@@ -1176,6 +1176,7 @@ s317.sh	wrapper	-	fn llm_holders ;; llm_holders ;; failed on all 2 runs: alpha ;
 s318.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/tests/portable-timeout.sh
 s320.sh	cargo-manifest	-p mason-pipeline --bin mason open_session_tests ;; -p mason-daemon --test it the_resume_command_is_the_providers_own	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s321.sh	cargo+text	-p mason-daemon --test it views_are_stamped_and_none_for_the_old_project	string project = 10;	n	n	-	-
+s3217.sh	e2e	-	-	n	n	-	-
 s322.sh	cargo-manifest	-p mason-daemon --lib batch_phase_tests	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s324.sh	cargo-manifest	-p mason-core --lib -- notify::tests::spoken_subject_is_project_issue notify::tests::no_all_capitals	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s325.sh	cargo-manifest	-p mason-engine --test behaviour -- deferred_is_not_admitted a_priority_chosen_at_approval ;; -p mason-store codec ;; -p mason-daemon --test it -- a_deferred_task_raises_no_alert	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only

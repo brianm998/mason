@@ -4,6 +4,13 @@ package mason.monitor.ui
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import mason.v1.HeaderView
+import mason.v1.Placement
+import mason.v1.ProjectPlacement
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
@@ -15,6 +22,7 @@ import mason.v1.ProjectReleaseCard
 import mason.v1.StateCount
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 /** Decision 2889: the Project view drawn offscreen by Compose's test rule (nothing appears on the screen). */
 @OptIn(ExperimentalTestApi::class)
@@ -25,6 +33,9 @@ class ProjectsPageTest {
         counts = listOf(StateCount(state = "developing", count = 2, label = "Developing")),
         release = ProjectReleaseCard(configured = false),
     )
+
+    @androidx.compose.runtime.Composable
+    private fun ProjectCardCompose(m: MonitorModel, c: ProjectCard, w: androidx.compose.ui.unit.Dp = 360.dp) = ProjectCardView(m, c, w)
 
     @Test fun oneCardPerToneDrawsInLightAndDark() {
         for (dark in listOf(false, true)) runComposeUiTest {
@@ -53,5 +64,61 @@ class ProjectsPageTest {
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectViewButton(m) } }
         onNodeWithTag("nav:projects").performClick()
         assertEquals(Page.Projects, m.page)
+    }
+
+    /** Task 3061: each CI state draws a card tagged by its tone; the link shows only when the run has an address. */
+    @Test fun ciCardDrawsForEachStateAndLinksOnlyWithAnUrl() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val states = listOf("green", "running", "red", "rerunning", "unknown", "none")
+        val cards = states.map { s ->
+            card("p-$s", true, "ok").copy(ci = mason.v1.CiStatus(state = s, sha = "0374173abcdef", url = if (s == "green" || s == "none") "" else "https://github.com/o/r/actions/runs/7"))
+        }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, cards) } }
+        for (s in states) onNodeWithTag("project-card:ci:p-$s:$s").assertIsDisplayed()
+        onNodeWithTag("project-card:ci-link:p-red").assertIsDisplayed()
+        onNodeWithTag("project-card:ci-link:p-green").assertDoesNotExist()
+        onNodeWithTag("project-card:ci-link:p-none").assertDoesNotExist()
+    }
+
+    private fun ownerModel(mode: String = "remote") = MonitorModel().also {
+        it.connected = true; it.isOwner = true
+        it.header = HeaderView(project_placements = listOf(
+            ProjectPlacement(project = "mason", placement = Placement(mode = mode, source = "project", own = true, settable = true)),
+        ))
+    }
+
+    /** The band: Runs on at the top, the pills under it, Pause bottom left and Express bottom right. */
+    @Test fun bottomBandPlacesParts() = runComposeUiTest {
+        val m = ownerModel()
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardCompose(m, card("mason", true, "ok")) } }
+        val pause = onNodeWithTag("project-card:pause:mason").getBoundsInRoot()
+        val express = onNodeWithTag("express:mason").getBoundsInRoot()
+        val pill = onNodeWithTag("placement:project:mason:local").getBoundsInRoot()
+        val text = onNodeWithTag("placement:project:mason:text").getBoundsInRoot()
+        val cardB = onNodeWithTag("project-card:mason:ok").getBoundsInRoot()
+        assertTrue(pause.left < cardB.left + 40.dp, "pause at the left: $pause $cardB")
+        assertTrue(express.right > cardB.right - 40.dp, "express at the right: $express $cardB")
+        assertTrue(pause.top >= pill.bottom && express.top >= pill.bottom, "buttons below the pills")
+        assertTrue(pill.left <= text.left || pill.left < cardB.left + 40.dp, "pills start at the left edge")
+        assertTrue(pill.top >= text.top, "pills are under the text")
+    }
+
+    @Test fun placementTextWrapsByWords() = runComposeUiTest {
+        val m = ownerModel()
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardCompose(m, card("mason", true, "ok"), 200.dp) } }
+        val t = onNodeWithTag("placement:project:mason:text").getBoundsInRoot()
+        assertTrue(t.height.value <= 2 * 24f, "at most two lines: ${t.height}")
+        assertTrue(t.width.value > 60f, "wider than one word: ${t.width}")
+    }
+
+    @Test fun manyTilesStayInsideTheCard() = runComposeUiTest {
+        val m = ownerModel()
+        val names = (1..12).map { "state$it" }
+        val c = card("mason", true, "ok").copy(counts = names.map { StateCount(state = it, count = 10, label = it) })
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardCompose(m, c, 200.dp) } }
+        val cardB = onNodeWithTag("project-card:mason:ok").getBoundsInRoot()
+        val tiles = names.map { onNodeWithTag("project-card:tile:mason:$it").getBoundsInRoot() }
+        assertTrue(tiles.all { it.right <= cardB.right }, "tiles inside the card")
+        assertTrue(tiles.map { it.top }.distinct().size > 1, "more than one tile row")
     }
 }

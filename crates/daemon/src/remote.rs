@@ -135,6 +135,17 @@ pub fn executor_global(d: &Daemon, project: &str) -> Executor {
     Executor::of_place(crate::place::global_place(d, project))
 }
 
+/// Where a landing check of batch `batch` goes: its home node first (#3169), else as
+/// [`executor_global`].
+pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
+    if forced_for_tests() {
+        if let Some(r) = remote_cfg(d, project) {
+            return Executor::GitHub { runs_on: r.runs_on };
+        }
+    }
+    Executor::of_place(crate::place::batch_place(d, project, batch))
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {
@@ -915,6 +926,7 @@ impl AccountJobs {
                             macos: r.macos_live,
                             jobs_read: r.jobs_read,
                             ghost: r.ghost,
+                            ..Default::default()
                         },
                     )
                 })
@@ -1191,6 +1203,8 @@ pub struct OwnJobs {
     pub jobs_read: bool,
     /// Queued with no job for [`GHOST_AGE_S`]: GitHub will never run it.
     pub ghost: bool,
+    /// GitHub says the run is completed (asked by run id): its hold goes to 0.
+    pub completed: bool,
 }
 
 impl OwnJobs {
@@ -1290,9 +1304,14 @@ pub fn reconcile_plan(
             continue;
         };
         let mut after = held_gha;
-        if j.counts() {
+        if j.counts() || j.completed {
             let mut want = std::collections::BTreeMap::new();
-            for (pool, live) in [(GHA, j.live()), (GHA_MACOS, j.macos)] {
+            let (gha_live, macos_live) = if j.completed {
+                (0, 0)
+            } else {
+                (j.live(), j.macos)
+            };
+            for (pool, live) in [(GHA, gha_live), (GHA_MACOS, macos_live)] {
                 if h.units.get(pool).copied().unwrap_or(0) > live {
                     want.insert(pool.to_string(), live);
                 }
@@ -1310,7 +1329,7 @@ pub fn reconcile_plan(
             }
         }
         plan.held += after;
-        if j.jobs_read && !j.ghost && after != j.live() {
+        if j.jobs_read && !j.ghost && !j.completed && after != j.live() {
             plan.mismatches.push(format!(
                 "run {rid} ({}): held {after}, jobs {}",
                 h.label,
@@ -1379,6 +1398,8 @@ pub struct ReconcileView {
     pub unowned: Vec<String>,
     /// The `gha_drift` alert text, while it is up.
     pub drift: Option<String>,
+    /// The broker and the reconcile disagree on the runner units held, two passes running.
+    pub holder_mismatch: Option<String>,
 }
 
 static RECONCILE_VIEW: Mutex<Option<ReconcileView>> = Mutex::new(None);
@@ -1397,6 +1418,12 @@ pub fn gha_drift_alert() -> Option<(String, String, String)> {
     Some(("gha_drift".into(), "environment".into(), text))
 }
 
+/// The `gha_holders` alert, while it is up: `(key, kind, text)`.
+pub fn gha_holder_alert() -> Option<(String, String, String)> {
+    let text = reconcile_view()?.holder_mismatch?;
+    Some(("gha_holders".into(), "environment".into(), text))
+}
+
 /// What the reconcile asks of the outside world.
 pub trait ReconcileEnv {
     /// The remote holds: leases' and adopted runs'.
@@ -1405,6 +1432,10 @@ pub trait ReconcileEnv {
     fn records(&self, full: bool) -> std::collections::BTreeSet<u64>;
     /// Cancel an unowned run of `repo` and delete its ref; the ref, when it was cancelled.
     fn cancel(&self, repo: &str, run: u64) -> Option<String>;
+    /// Of the run ids GitHub's live list does not show, the ones GitHub says are completed.
+    fn completed(&self, _runs: &[u64]) -> std::collections::BTreeSet<u64> {
+        Default::default()
+    }
 }
 
 /// The reconcile's memory between passes.
@@ -1412,6 +1443,14 @@ pub trait ReconcileEnv {
 pub struct Reconciler {
     since: std::collections::BTreeMap<u64, u64>,
     drift: DriftWatch,
+    /// When each holder with no run id was first seen, by label.
+    orphan_since: std::collections::BTreeMap<String, u64>,
+    /// How long a holder with no run id is kept; 0: [`ORPHAN_WINDOW_MS`].
+    pub orphan_ms: u64,
+    /// Passes in a row the broker's runner units and the reconcile's holds differed.
+    holder_mismatch_passes: u32,
+    /// The jobs of other workflows the broker was last told of.
+    last_other_running: u32,
     /// How long a run is unowned before it is cancelled; 0: [`RECONCILE_GRACE_MS`].
     pub grace_ms: u64,
 }
@@ -1420,6 +1459,38 @@ pub struct Reconciler {
 pub const RECONCILE_GRACE_MS: u64 = 30 * 60 * 1000;
 
 impl Reconciler {
+    /// Release the holders that name no run once they have been seen for longer than the
+    /// orphan window. `true`: one was released.
+    fn release_orphans(&mut self, b: &crate::sched::Broker, holds: &[HoldRef], now_ms: u64) -> bool {
+        let window = if self.orphan_ms == 0 {
+            ORPHAN_WINDOW_MS
+        } else {
+            self.orphan_ms
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut released = false;
+        for h in holds.iter().filter(|h| h.run_id.is_none()) {
+            if h.units.values().all(|n| *n == 0) {
+                continue;
+            }
+            seen.insert(h.label.clone());
+            let first = *self.orphan_since.entry(h.label.clone()).or_insert(now_ms);
+            if now_ms.saturating_sub(first) <= window {
+                continue;
+            }
+            let want: std::collections::BTreeMap<String, u32> =
+                h.units.keys().map(|k| (k.clone(), 0)).collect();
+            let cut = match &h.target {
+                HoldTarget::Lease(g) => g.shrink_to(&want),
+                HoldTarget::Adopted(id) => b.shrink_remote_to(*id, &want),
+            };
+            tracing::warn!(key = %h.label, "a runner hold names no run past the orphan window: released it");
+            released |= !cut.is_empty();
+        }
+        self.orphan_since.retain(|l, _| seen.contains(l));
+        released
+    }
+
     /// A reconcile that cancels a run once it has been unowned for longer than `grace_ms`.
     pub fn with_grace(grace_ms: u64) -> Self {
         Reconciler {
@@ -1444,7 +1515,39 @@ impl Reconciler {
         } else {
             self.grace_ms
         };
-        let holds = env.holds();
+        let mut holds = env.holds();
+        if self.release_orphans(b, &holds, now_ms) {
+            holds = env.holds();
+        }
+        // A held run GitHub's live list lacks is asked about: a completed one goes to 0 units.
+        let missing: Vec<u64> = holds
+            .iter()
+            .filter_map(|h| h.run_id)
+            .filter(|r| !own.contains_key(r))
+            .collect();
+        let owned;
+        let own = if complete && !missing.is_empty() {
+            let done = env.completed(&missing);
+            if done.is_empty() {
+                own
+            } else {
+                let mut m = own.clone();
+                for r in done {
+                    m.insert(
+                        r,
+                        OwnJobs {
+                            jobs_read: true,
+                            completed: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                owned = m;
+                &owned
+            }
+        } else {
+            own
+        };
         let mut plan = reconcile_plan(
             &holds,
             own,
@@ -1468,6 +1571,9 @@ impl Reconciler {
                 }
             }
         }
+        let unowned_live: u32 = plan.unowned.iter().map(|u| u.queued + u.running).sum();
+        let held_only = plan.held.saturating_sub(unowned_live);
+        let broker_own = b.used(mason_scheduler::GHA).saturating_sub(self.last_other_running);
         // A cancel is made only after a full walk of the records still names nothing.
         if !plan.cancel.is_empty() {
             let fresh = env.records(true);
@@ -1521,6 +1627,29 @@ impl Reconciler {
         for j in own.values().filter(|j| j.jobs_read && !j.ghost) {
             view.github_running += j.running;
             view.github_queued += j.queued;
+        }
+        self.last_other_running = other.gha_running;
+        if broker_own != held_only {
+            self.holder_mismatch_passes = self.holder_mismatch_passes.saturating_add(1);
+        } else {
+            self.holder_mismatch_passes = 0;
+        }
+        if self.holder_mismatch_passes >= 2 {
+            let names: Vec<String> = holds
+                .iter()
+                .map(|h| {
+                    format!(
+                        "{} ({} units, run {})",
+                        h.label,
+                        h.units.get(mason_scheduler::GHA).copied().unwrap_or(0),
+                        h.run_id.map_or("none".to_string(), |r| r.to_string())
+                    )
+                })
+                .collect();
+            view.holder_mismatch = Some(format!(
+                "the broker holds {broker_own} runner units and the reconcile's holds are {held_only}; holders: {}",
+                if names.is_empty() { "none".into() } else { names.join(", ") }
+            ));
         }
         if self.drift.pass(plan.held, plan.jobs) {
             let runs: Vec<String> = plan
@@ -1592,6 +1721,17 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
             standing_record_roots(&self.d.cfg.landing_dir(), &self.d.cfg.data_dir),
         );
         named_run_ids(&roots)
+    }
+
+    fn completed(&self, runs: &[u64]) -> std::collections::BTreeSet<u64> {
+        runs.iter()
+            .copied()
+            .filter(|run| {
+                self.sources.iter().any(|(_, gh)| {
+                    matches!(gh.run_changed(*run, None), Ok(Some((r, _))) if r.status == "completed")
+                })
+            })
+            .collect()
     }
 
     fn cancel(&self, repo: &str, run: u64) -> Option<String> {
@@ -3102,27 +3242,45 @@ fn part_log(log: &Path, shard: u32) -> PathBuf {
     log.with_extension(format!("shard-{shard}.log"))
 }
 
+/// What [`ensure_units_held`] decided.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    /// The grant holds the units: push.
+    Yes,
+    /// Told to stop while it waited for them again.
+    Stopped,
+    /// The grant holds none and has no lease to ask with: nothing is pushed (#3116).
+    NoLease,
+}
+
 /// A run is pushed only while its grant holds its units (#1957): a grant that has a lease behind
-/// it and gave them back asks again first. `false`: told to stop while it waited. A grant with
-/// no lease behind it cannot ask; that is logged, so the path is findable.
+/// it and gave them back asks again first. [`Held::Stopped`]: told to stop while it waited. A grant
+/// with no lease behind it cannot ask, and its run is not pushed: an unheld run oversubscribes the
+/// pool until the reconcile finds it. The refusal is logged with the caller that made the grant.
 fn ensure_units_held(
     grant: &Grant,
     st: &State,
     id: &str,
     stop: &dyn Fn() -> Option<StopWhy>,
-) -> bool {
+) -> Held {
     let units = units_for(&st.runs_on, st.shards.len().max(1) as u32);
     if grant.holds_for(&units) {
-        return true;
+        return Held::Yes;
     }
     if grant.giver().is_some() {
-        return grant.regain(units, stop);
+        return if grant.regain(units, stop) {
+            Held::Yes
+        } else {
+            Held::Stopped
+        };
     }
     tracing::warn!(
         id,
-        "pushing a run whose grant holds no runner units and has no lease to ask with"
+        caller = grant.origin(),
+        ?units,
+        "refusing to push a run whose grant holds no runner units and has no lease to ask with"
     );
-    true
+    Held::NoLease
 }
 
 /// Run `spec` on GitHub, or collect the run a record in `dir` says is already made. `stop` is
@@ -3217,9 +3375,21 @@ pub fn execute(
             let _ = std::fs::remove_file(&rec);
             return Ok(Outcome::Stopped(why));
         }
-        if !ensure_units_held(grant, &st, &spec.id, stop) {
-            let _ = std::fs::remove_file(&rec);
-            return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Skipped)));
+        match ensure_units_held(grant, &st, &spec.id, stop) {
+            Held::Yes => {}
+            Held::Stopped => {
+                let _ = std::fs::remove_file(&rec);
+                return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Skipped)));
+            }
+            Held::NoLease => {
+                let _ = std::fs::remove_file(&rec);
+                return Err(Fail::Environmental(format!(
+                    "no node or GitHub runner can take the run yet: not pushing {}, no runner \
+                     units are held for it and there is no lease to ask for them (made by {})",
+                    spec.id,
+                    grant.origin()
+                )));
+            }
         }
         if let Err(e) = push(site, &st) {
             let _ = std::fs::remove_file(&rec);
@@ -4640,6 +4810,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
+    origin: &'static str,
 }
 
 impl std::fmt::Debug for Grant {
@@ -4662,18 +4834,33 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                origin: "lease",
             })),
         }
     }
     /// A run that is already out (its record exists) or is collected, or one that takes local
     /// slots: nothing new is pushed.
     pub fn attached() -> Self {
-        Grant::default()
+        Grant::unplumbed("attached")
     }
     /// A caller whose lease is not passed down to the push yet: its units are held by an
     /// enclosing hold that this function cannot see. Each use is a remaining gap of #818.
-    pub fn unplumbed(_why: &'static str) -> Self {
-        Grant::default()
+    pub fn unplumbed(why: &'static str) -> Self {
+        Grant {
+            inner: Arc::new(std::sync::Mutex::new(GrantInner {
+                origin: why,
+                ..Default::default()
+            })),
+        }
+    }
+    /// Which constructor or caller made this grant (for the log of a refused push).
+    pub fn origin(&self) -> &'static str {
+        let o = self.lock().origin;
+        if o.is_empty() {
+            "default"
+        } else {
+            o
+        }
     }
     /// The units of a lease someone else keeps (the test step's): this grant can give them
     /// back and ask for them again, but does not own the lease (#820).
@@ -4901,10 +5088,17 @@ impl Grant {
             .filter(|l| l.holds_local_slot())
             .map(|l| l.id())
     }
-    /// For the tests of the push itself.
+    /// For the tests of the push itself: a grant that holds the runner units of any run a test
+    /// makes, since a run whose grant holds none and has no lease is not pushed (#3116).
     #[cfg(test)]
     pub fn test() -> Self {
-        Grant::attached()
+        Grant::borrowed(
+            None,
+            std::collections::BTreeMap::from([
+                (mason_scheduler::GHA.to_string(), 64),
+                (mason_scheduler::GHA_MACOS.to_string(), 64),
+            ]),
+        )
     }
 }
 
@@ -5070,6 +5264,27 @@ pub fn fallback_lease_for_batch(
     batch_lease(d, project, owner, crate::sched::needs_of(uses, None), label)
 }
 
+/// The grant a run bound for GitHub pushes under when its caller has no lease behind it (#3116):
+/// `grant` itself when it holds `units` or can ask for them; else a lease for `units` asked of the
+/// broker, waiting as the run's task does. `Err`: the wait was ended.
+pub fn grant_for_push(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    units: &std::collections::BTreeMap<String, u32>,
+    label: &str,
+    grant: Grant,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Grant, String> {
+    if grant.giver().is_some() || grant.holds_for(units) {
+        return Ok(grant);
+    }
+    match fallback_lease_under(d, project, task, units, label, &grant, stopped)? {
+        Some(l) => Ok(Grant::of(l)),
+        None => Ok(grant),
+    }
+}
+
 /// The rank of a fallback run: its task's own when the task is in a step, else the debts band
 /// (a landed, failed or canceled task, or none: owed work, never the landing band, #835).
 pub fn fallback_rank(
@@ -5213,6 +5428,24 @@ fn fallback_lease_as(
         return Ok(Some(l));
     }
     let short = grant.shortfall(uses);
+    // A coordinator-only Mac grants none of its own slots: what is short there is never served
+    // here, so only what a node or the GitHub pool can grant is queued for (#3189).
+    let short = if crate::place::coordinator_only(d) {
+        let asked = !short.is_empty();
+        let kept = coordinator_shortfall(&short, |c| d.broker.limit(c));
+        if asked && kept.is_empty() {
+            return Err(format!(
+                "{label}: needs only this machine's slots, which a coordinator-only Mac never \
+                 grants; waiting for a node or GitHub"
+            ));
+        }
+        kept
+    } else {
+        short
+    };
+    let _wait = (crate::place::coordinator_only(d) && !short.is_empty())
+        .then(|| task.map(|t| crate::remote_runs::waiting(d, t.0, "test_step", "place:units")))
+        .flatten();
     let Some((needs, rank, who)) = fallback_request(d, project, task, &short, flexible) else {
         if !uses.is_empty() {
             tracing::info!(project, %label, ?uses, "running here under the slots the run already holds");
@@ -5237,6 +5470,19 @@ fn fallback_lease_as(
             format!("{label}: the wait for this machine's slots was ended")
         }
     })
+}
+
+/// Under `[nodes] coordinator_only`, the part of a shortfall that can ever be granted: the
+/// classes whose limit on this Mac is 0 are left out, since no wait here serves them. Pure.
+pub(crate) fn coordinator_shortfall(
+    short: &std::collections::BTreeMap<String, u32>,
+    limit: impl Fn(&str) -> Option<u32>,
+) -> std::collections::BTreeMap<String, u32> {
+    short
+        .iter()
+        .filter(|(c, _)| limit(c) != Some(0))
+        .map(|(c, n)| (c.clone(), *n))
+        .collect()
 }
 
 fn task_alive(d: &Daemon, task: Option<mason_core::TaskId>) -> bool {
@@ -6746,8 +6992,6 @@ pub fn reap_adopted(d: &Arc<Daemon>) {
     }
     reconcile_out_runs(d);
     reap_stale_holds(d);
-    // Debt runs give way to waiting work (see `debtyield`).
-    crate::debtyield::yield_debts(d);
     // Runs a newer check took over are no longer counted but still owe a verdict (#1253); one
     // whose record and hold are both gone is forgotten.
     let holds_now = holds_dir(&d.cfg.hosts_dir());
@@ -7554,6 +7798,18 @@ pub(crate) fn run_retrying_check(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn coordinator_only_never_falls_back_to_this_machine() {
+        let short: std::collections::BTreeMap<String, u32> =
+            [("test-suite".to_string(), 1), ("gha".to_string(), 2)].into();
+        let limit = |c: &str| Some(if c == "test-suite" { 0 } else { 8 });
+        let kept = super::coordinator_shortfall(&short, limit);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["gha"]);
+        // Only this machine's slots short: nothing is left to queue for.
+        let only: std::collections::BTreeMap<String, u32> = [("compile".to_string(), 1)].into();
+        assert!(super::coordinator_shortfall(&only, |_| Some(0)).is_empty());
+    }
+
     #[test]
     fn client_unit_suites_get_their_toolchains() {
         assert_eq!(super::toolchains("android-unit"), vec!["java"]);
@@ -9127,7 +9383,7 @@ mod tests {
                 &spec("x6"),
                 logs.path(),
                 &|| (clk.now_ms() - start >= skip_after_s * 1000).then_some(StopWhy::Skipped),
-                &Grant::test(),
+                &Grant::borrowed(None, units_for("ubuntu-latest", 1)),
             )
             .unwrap();
             assert!(matches!(out, Outcome::Stopped(StopWhy::Skipped)));
@@ -10033,7 +10289,7 @@ mod tests {
             ..Default::default()
         };
         let held = Grant::borrowed(None, units_for("ubuntu-latest", 2));
-        assert!(ensure_units_held(&held, &st, "x", &|| None));
+        assert_eq!(ensure_units_held(&held, &st, "x", &|| None), Held::Yes);
         assert!(!Grant::attached().holds_for(&units_for("ubuntu-latest", 2)));
     }
 
@@ -10885,7 +11141,7 @@ mod tests {
             let clk = clock();
             let s = site(&r, gh, clk.clone(), false);
             let logs = tempfile::tempdir().unwrap();
-            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::test())
+            let e = execute(&s, &spec("x8"), logs.path(), &|| None, &Grant::borrowed(None, units_for("ubuntu-latest", 1)))
                 .err()
                 .unwrap();
             assert!(matches!(e, Fail::Environmental(_)), "{code}: {e:?}");
@@ -11634,11 +11890,11 @@ mod tests {
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 7)]));
         assert_eq!(b.used("gha"), 1, "7 of 8 jobs done: one runner still in use");
         assert_eq!(b.adopted_remote().len(), 1, "the run is still counted");
-        // A smaller count read later does not grow it, and every job done keeps one unit until
-        // the reconcile sees the run end.
+        // A smaller count read later does not grow it, and every job done gives the last unit back.
         shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 2)]));
-        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
         assert_eq!(b.used("gha"), 1);
+        shrink_adopted(&b, &std::collections::BTreeMap::from([(4242, 8)]));
+        assert_eq!(b.used("gha"), 0);
     }
 
     #[test]
@@ -14039,6 +14295,7 @@ mod tests {
                 macos,
                 jobs_read: true,
                 ghost: false,
+                completed: false,
             },
         )
     }

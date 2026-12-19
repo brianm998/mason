@@ -90,6 +90,7 @@ func phoneTitle(_ page: Page, model: MonitorModel) -> String {
     case .graph: return "Task graph"
     case .timeline: return "Timeline"
     case .projects: return "Projects"
+    case .hosts: return "Hosts"
     case .section(let name): return MonitorModel.sectionTitle(name)
     }
 }

@@ -43,17 +43,15 @@ pub fn waves(shards: u32, width: u32) -> Vec<Vec<u32>> {
     all.chunks(width as usize).map(|c| c.to_vec()).collect()
 }
 
-/// The runner units of `runs_on`'s pools that are free now: what each pool's limit leaves after
-/// what is in use, none while other requests already wait for them (those are promised). The
-/// second number is the `gha` pool's limit.
+/// The runner units of `runs_on`'s pools that are free for a landing run now: what each pool's
+/// limit leaves after the units held by work below the landing band. A landing batch ranks ahead
+/// of that work, so units that other requests merely wait for do not count as busy, and each
+/// wave reads this again. The second number is the `gha` pool's limit.
 pub fn pool_now(d: &Daemon, runs_on: &str) -> (u32, u32) {
     let pool = d.broker.limit(mason_scheduler::GHA).unwrap_or(0);
-    if d.broker.waiting_for(mason_scheduler::GHA) > 0 {
-        return (pool, 0);
-    }
     let free = crate::remote::units_for(runs_on, 1)
         .keys()
-        .filter_map(|k| Some(d.broker.limit(k)?.saturating_sub(d.broker.used(k))))
+        .filter_map(|k| Some(d.broker.limit(k)?.saturating_sub(d.broker.units_held_below_landing(k))))
         .min()
         .unwrap_or(u32::MAX);
     (pool, free)

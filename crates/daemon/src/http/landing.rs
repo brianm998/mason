@@ -46,6 +46,7 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
         "reason": x.reason, "owner": x.owner, "deferred": x.deferred,
         "status": x.status, "at": x.at, "how": x.how, "landed": x.landed,
         "owed": x.owed, "head": x.head,
+        "repay_task": crate::repay::open_task_for(d, x.id),
     })
 }
 
@@ -80,6 +81,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             _ => json!("whole suite"),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
+                        "in_base_marked": d2.landing().in_base_marked(*pid),
                         "running_batches": d2.landing().running_batches(*pid),
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
@@ -293,7 +295,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     let lands = crate::landing_eta::queue_texts(
                         &d2,
                         &name,
-                        groups.as_ref().map_or(0, Vec::len),
+                        &pid.map_or_else(Vec::new, |pid| {
+                            crate::landing::group_kinds(&d2, pid, groups.as_deref().unwrap_or(&[]))
+                        }),
                         &running,
                         now,
                     );

@@ -170,6 +170,65 @@ pub fn effective(
     }
 }
 
+/// What the pipeline is waiting on right now, as numbers the caller measured (`[flow]`, #3139).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Task requests waiting for GitHub runner units.
+    pub runners_waiting: usize,
+    /// Requests of any kind waiting for a slot.
+    pub tasks_waiting: usize,
+}
+
+/// The load the daemon sees now.
+pub fn load_of(d: &crate::daemon::Daemon) -> Load {
+    Load {
+        runners_waiting: d.broker.gha_task_waiting(),
+        tasks_waiting: d.broker.waiting_total(),
+    }
+}
+
+/// Why the pipeline counts as overloaded, or `None`. A level of 0 is off. Pure.
+pub fn overload(cfg: &crate::config::FlowCfg, load: &Load) -> Option<String> {
+    if cfg.runners_waiting > 0 && load.runners_waiting >= cfg.runners_waiting {
+        return Some(format!(
+            "{} requests wait for runners, level {}",
+            load.runners_waiting, cfg.runners_waiting
+        ));
+    }
+    if cfg.tasks_waiting > 0 && load.tasks_waiting >= cfg.tasks_waiting {
+        return Some(format!(
+            "{} requests wait for a slot, level {}",
+            load.tasks_waiting, cfg.tasks_waiting
+        ));
+    }
+    None
+}
+
+/// The budget under load: while the pipeline is overloaded the test step runs the direct tests
+/// only (a limit of 0 defers every indirect pick) and owes the rest as a `tests:list` debt. A
+/// brake that runs every pick wins: it exists so the backstop is seen. Returns the effective
+/// budget and the overload reason when it applied.
+pub fn under_load(
+    eff: Effective,
+    cfg: &crate::config::FlowCfg,
+    load: &Load,
+) -> (Effective, Option<String>) {
+    if eff.braked.is_some() {
+        return (eff, None);
+    }
+    match overload(cfg, load) {
+        Some(why) => (
+            Effective {
+                limit: Some(std::time::Duration::ZERO),
+                owed: true,
+                ..eff
+            },
+            Some(why),
+        ),
+        None => (eff, None),
+    }
+}
+
 /// The scope of the debt that owes a task's deferred tests: `tests:list:` and the hash of the
 /// names, so the same deferral is one debt.
 pub fn list_scope(names: &[String]) -> String {
@@ -204,6 +263,19 @@ pub fn owe_deferred(
     tier: Option<mason_definition::code_tiers::Tier>,
     now_ms: u64,
 ) -> Option<u64> {
+    owe_deferred_why(d, project, task, names, tier, None, now_ms)
+}
+
+/// [`owe_deferred`] naming the overload (`[flow]`) that deferred them, when it was one.
+pub fn owe_deferred_why(
+    d: &crate::daemon::Daemon,
+    project: &str,
+    task: u64,
+    names: &[String],
+    tier: Option<mason_definition::code_tiers::Tier>,
+    overload: Option<&str>,
+    now_ms: u64,
+) -> Option<u64> {
     if names.is_empty() {
         return None;
     }
@@ -216,8 +288,12 @@ pub fn owe_deferred(
             return Some(x.id);
         }
     }
+    let by = match overload {
+        Some(why) => format!("the pipeline load ({why})"),
+        None => "the tier budget".to_string(),
+    };
     let reason = format!(
-        "{} impact-selected tests deferred by the tier budget{}: a whole batch or the nightly full test runs them",
+        "{} impact-selected tests deferred by {by}{}: a whole batch or the nightly full test runs them",
         names.len(),
         tier.map_or(String::new(), |t| format!(" ({} change)", t.name()))
     );

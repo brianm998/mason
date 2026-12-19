@@ -522,6 +522,7 @@ pub fn scan_literals(
             || head.ends_with("->")
             || head.ends_with('>')
             || returns_a_reference(before)
+            || returns_a_reference(head)
         {
             i = j;
             continue;

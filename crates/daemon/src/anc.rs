@@ -109,14 +109,53 @@ thread_local! {
     static GIT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
+#[track_caller]
 fn git_run(repo: &Path, args: &[&str]) -> Result<String, git::GitError> {
     GIT_CALLS.with(|c| c.set(c.get() + 1));
     git::run(repo, args)
 }
 
+#[track_caller]
 fn git_is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
     GIT_CALLS.with(|c| c.set(c.get() + 1));
     git::is_ancestor(repo, a, b)
+}
+
+/// How long a "this commit is missing" answer is believed when no ref change was seen: a backstop
+/// for refs changed outside MASON.
+const MISSING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Most missing commits kept; the set is cleared when it fills.
+const MISSING_MAX: usize = 100_000;
+
+/// Commits git lacked, per repo, with the repository's ref generation and the time it was seen.
+type MissingMap = HashMap<(u16, Key), (u64, std::time::Instant)>;
+static MISSING: Mutex<Option<MissingMap>> = Mutex::new(None);
+
+fn is_missing(repo: &Path, rid: Option<u16>, k: Key) -> bool {
+    let Some(r) = rid else { return false };
+    let generation = git::ref_generation(repo);
+    let mut g = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = g.as_mut() else { return false };
+    match m.get(&(r, k)) {
+        Some((gen_, at)) if *gen_ == generation && at.elapsed() < MISSING_TTL => true,
+        Some(_) => {
+            m.remove(&(r, k));
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_missing(repo: &Path, rid: Option<u16>, k: Key) {
+    let Some(r) = rid else { return };
+    let generation = git::ref_generation(repo);
+    let mut g = MISSING.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if m.len() >= MISSING_MAX {
+        m.clear();
+    }
+    m.insert((r, k), (generation, std::time::Instant::now()));
 }
 
 struct Entry {
@@ -152,14 +191,21 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
     if let Some(v) = mk.as_ref().and_then(memo_get) {
         return v;
     }
+    if is_missing(repo, rid, ka) || is_missing(repo, rid, kb) {
+        return false;
+    }
     let Some(set) = ancestors(repo, b) else {
-        return git_is_ancestor(repo, a, b);
+        // `rev-list` failed: `b` is not here. Remember it until the refs change.
+        note_missing(repo, rid, kb);
+        return false;
     };
     let ans = set.contains(&ka);
     if let Some(mk) = mk {
         if ans || commit_exists(repo, rid, a, ka) {
             memo_put(mk, ans);
         }
+    } else if !ans {
+        commit_exists(repo, rid, a, ka);
     }
     ans
 }
@@ -183,6 +229,7 @@ fn commit_exists(repo: &Path, rid: Option<u16>, a: &str, ka: Key) -> bool {
         .iter()
         .any(|e| e.repo == repo && e.set.contains(&ka));
     if !held && git_run(repo, &["cat-file", "-e", &format!("{a}^{{commit}}")]).is_err() {
+        note_missing(repo, rid, ka);
         return false;
     }
     if let Some(id) = id {
@@ -348,6 +395,49 @@ mod tests {
         assert!(!is_ancestor(t.path(), &none, &c));
         assert!(is_ancestor(t.path(), "main~1", "main"));
         assert!(!is_ancestor(t.path(), "main", "main~1"));
+    }
+
+    #[test]
+    fn a_missing_tip_is_asked_of_git_once_until_the_refs_change() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let missing = "1".repeat(40);
+        let before = git_calls();
+        assert!(!is_ancestor(t.path(), &a, &missing));
+        let first = git_calls() - before;
+        assert!(first >= 1);
+        assert!(!is_ancestor(t.path(), &a, &missing));
+        assert_eq!(git_calls() - before, first, "second question started git");
+        git::bump_ref_generation(t.path());
+        assert!(!is_ancestor(t.path(), &a, &missing));
+        assert!(git_calls() - before > first, "no new question after refs changed");
+    }
+
+    #[test]
+    fn a_missing_ancestor_is_remembered_as_not_an_ancestor() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let missing = "2".repeat(40);
+        assert!(is_ancestor(t.path(), &a, &a)); // the tip's set is now kept
+        let before = git_calls();
+        assert!(!is_ancestor(t.path(), &missing, &a));
+        assert_eq!(git_calls() - before, 1, "one cat-file");
+        assert!(!is_ancestor(t.path(), &missing, &a));
+        assert_eq!(git_calls() - before, 1, "cat-file ran again");
+    }
+
+    #[test]
+    fn a_commit_that_arrives_after_a_ref_change_is_found() {
+        let src = repo();
+        let a = commit(src.path(), "a");
+        let dst = tempfile::tempdir().unwrap();
+        g(dst.path(), &["init", "-q", "-b", "main"]);
+        g(dst.path(), &["fetch", "-q", src.path().to_str().unwrap(), "main"]);
+        let b = commit(src.path(), "b");
+        assert!(!is_ancestor(dst.path(), &a, &b), "b is not in dst yet");
+        g(dst.path(), &["fetch", "-q", src.path().to_str().unwrap(), "main"]);
+        git::bump_ref_generation(dst.path());
+        assert!(is_ancestor(dst.path(), &a, &b));
     }
 
     #[test]

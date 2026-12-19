@@ -106,3 +106,30 @@ fn a_second_never_polled_run_in_one_attempt_raises_stuck_host() {
         .iter()
         .any(|f| f.key == format!("stuck:host:{}", t.0)));
 }
+
+#[test]
+fn a_never_polled_restart_is_automatic() {
+    let (_s, d, t, _gate) = testing();
+    let before = test_runs(&d, t);
+    go_out(&d, t, &format!("t{}r1-u", t.0));
+    assert_eq!(pass(&d, late(&d)), vec![t.0]);
+    wait_for("the step to run again", 60, || test_runs(&d, t) > before);
+    let retried: Vec<bool> = d
+        .store
+        .read_since(0, 100_000)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event.kind {
+            EventKind::Retried { task, auto, .. } if *task == t => Some(*auto),
+            _ => None,
+        })
+        .collect();
+    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(!d.task_dir(t).join("owner-notes").exists());
+    assert!(d
+        .store
+        .interventions(0)
+        .unwrap()
+        .iter()
+        .all(|i| !(i.kind == "retry_note" && i.task == Some(t.0))));
+}

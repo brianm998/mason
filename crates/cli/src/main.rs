@@ -902,9 +902,10 @@ fn main() {
         let ag = p.agent();
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
+            let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
             );
             exit(0);
         }
@@ -3993,6 +3994,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                if let Some(n) = p["in_base_marked"].as_u64().filter(|n| *n > 0) {
+                    println!("  {n} marked landed: already on the base");
+                }
                 for w in c["ignored"].as_array().into_iter().flatten() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
@@ -4194,6 +4198,9 @@ fn main() {
                     }
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
+                    }
+                    if let Some(t) = x["repay_task"].as_u64() {
+                        println!("      repay task: #{t}");
                     }
                     if let Some(how) = x["how"].as_str().filter(|h| !h.is_empty()) {
                         println!("      paid: {how}");
@@ -6238,6 +6245,20 @@ fn print_report(r: &serde_json::Value) {
             ms(&w["total_ms"]),
             ms(&w["median_ms"])
         );
+    }
+    if let Some(n) = r["host_switches"]["switches"].as_u64() {
+        println!("home host switches: {n}");
+        for t in r["host_switches"]["tasks"].as_array().into_iter().flatten() {
+            println!(
+                "  #{} ({}): {} switch(es)",
+                t["task"],
+                t["project"].as_str().unwrap_or(""),
+                t["count"]
+            );
+            for why in t["reasons"].as_array().into_iter().flatten() {
+                println!("      {}", why.as_str().unwrap_or(""));
+            }
+        }
     }
     println!("owner interventions: {}", r["interventions"]["total"]);
     for (k, v) in r["interventions"]["by_kind"]

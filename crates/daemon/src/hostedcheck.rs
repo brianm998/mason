@@ -847,7 +847,14 @@ pub fn stop_unwanted(d: &Arc<Daemon>) -> usize {
 /// Where `spec` runs, in words for the agent's result: "on GitHub Actions" or "on this Mac".
 pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     use crate::remote as rm;
-    let local = || "on this Mac".to_string();
+    // A coordinator runs nothing itself: never "this Mac" (#3155).
+    let local = || {
+        if crate::place::coordinator_only(d) {
+            "on a node or GitHub Actions (this Mac only coordinates)".to_string()
+        } else {
+            "on this Mac".to_string()
+        }
+    };
     if !may_leave(d) {
         return local();
     }
@@ -856,7 +863,7 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     let exec = match spec.place.as_ref() {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((*t, &**s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     };
     match exec {
@@ -879,6 +886,14 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     }
 }
 
+/// Where a landing check goes: its batch's home first when its id names a batch (#3169).
+fn global_executor(d: &Daemon, project: &str, spec: &CheckSpec) -> crate::remote::Executor {
+    match crate::batch_home::batch_of(&spec.id_prefix) {
+        Some(b) => crate::remote::executor_batch(d, project, b),
+        None => crate::remote::executor_global(d, project),
+    }
+}
+
 /// Can any run leave this machine at all: a project has `[remote_runs]`, or nodes are on or a
 /// project is nodes only? Cheap: lets a seam skip finding its project.
 fn may_leave(d: &Daemon) -> bool {
@@ -897,7 +912,7 @@ fn executor_of(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<crate::remote::Execu
     let place = spec.place.as_ref().map(|(t, s)| (*t, &**s));
     Some(match place {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((t, s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     })
 }
@@ -1110,6 +1125,13 @@ fn remote_check(
     if place.is_some_and(|(_, s)| s.github_only) {
         site = site.never_here();
     }
+    // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
+    site.node_move = crate::nodes::queued_check_move(
+        d,
+        &project,
+        place.and_then(|(t, _)| t).map(|t| t.0),
+        place.map(|(_, s)| s),
+    );
     if let Some(left) = pickup_left {
         site.pickup_timeout = site.pickup_timeout.min(left);
     }
@@ -1337,6 +1359,12 @@ fn node_check(
     let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
     let build = spec.build.as_deref().or(build);
     let mut rs = rm::with_build(check_run_spec(&project, id, spec, "node"), build);
+    // A landing batch's checks ask the node for the slot that built the batch (#3169).
+    if spec.global {
+        if let Some(b) = crate::batch_home::batch_of(&spec.id_prefix) {
+            rs.env.push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
+        }
+    }
     // The passes the coordinator kept of this tree go with the job (#1252).
     let kept = with_kept_passes(spec, &mut rs);
     // A suite with shards is one job per shard on the node, as it is one runner per shard on
@@ -1730,7 +1758,9 @@ fn github_shards(
     if stopped() {
         return Ok(rm::Outcome::Stopped(rm::StopWhy::Skipped));
     }
-    let grant = lease.map(rm::Grant::of).unwrap_or_default();
+    let grant = lease
+        .map(rm::Grant::of)
+        .unwrap_or_else(|| rm::Grant::unplumbed("node-split-shards"));
     // Runner granted: what is still open is GitHub's now, and the node can take none of it.
     let shards = open.claim();
     if shards.is_empty() {
@@ -1762,11 +1792,12 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
+    let mut site = if ps.github_only {
         site.never_here()
     } else {
         site
     };
+    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
@@ -2194,7 +2225,6 @@ fn collect_placed(
     let bound_remote = goes_remote(d, spec);
     // Attached to a node job without queueing: if the node gives it back, what the next place
     // needs is asked for then.
-    let attached = crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_some();
     let mut own: Option<crate::remote::Grant> = None;
     // The check left the runner queue for a node's free unit while it waited: that unit is held,
     // so it runs there, whatever placement would say now that its own unit is counted as used.
@@ -2207,7 +2237,13 @@ fn collect_placed(
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
-            if attached && own.is_none() && grant.units().is_empty() && grant.giver().is_none() {
+            // Also a check that was never on a node: a run bound for GitHub with no lease behind it
+            // asks for its runner units here, before anything is pushed (#3116).
+            if own.is_none()
+                && grant.units().is_empty()
+                && grant.giver().is_none()
+                && !out_run_recorded(spec)
+            {
                 if let (Some(units), Some(project)) =
                     (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
                 {
@@ -2275,6 +2311,16 @@ fn collect_placed(
                 }
             }
             let active_grant = own.as_ref().unwrap_or(grant);
+            // No runner units and no lease to ask for them: nothing is pushed. The check waits
+            // for a node slot or a GitHub runner like one that GitHub gave back.
+            if active_grant.units().is_empty()
+                && active_grant.giver().is_none()
+                && active_grant.node().is_none()
+                && runs_on_github(d, spec).is_some()
+                && !out_run_recorded(spec)
+            {
+                return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
+            }
             if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
                 return r;
             }

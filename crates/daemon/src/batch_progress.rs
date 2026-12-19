@@ -296,6 +296,14 @@ fn with_rounds(batch: u64, f: impl FnOnce(&mut Rounds)) {
     f(&mut w[at].1);
 }
 
+/// Batch `batch` starts its first round: nothing recorded under that id is its own. The ids come
+/// from one store per daemon and a process can run several daemons, so an earlier daemon's batch
+/// of the same id would otherwise read as a split that started here.
+pub fn start_rounds(batch: u64) {
+    let mut w = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+    w.retain(|r| r.0 != batch);
+}
+
 /// The most verification rounds batch `batch` may take (#2658).
 pub fn set_round_limit(batch: u64, limit: u32) {
     with_rounds(batch, |r| r.limit = limit);

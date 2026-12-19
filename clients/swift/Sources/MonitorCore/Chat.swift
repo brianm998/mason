@@ -406,6 +406,9 @@ public struct ChatComposer: Equatable, Sendable {
     }
 
     public var draft = ""
+    /// Bumped by `suggest`; the composer view takes the keyboard focus (cursor at the end) on each.
+    public private(set) var focusRequest = 0
+    private var suggested: String?
     public private(set) var queued: [Queued] = []
     /// How many messages the owner has sent or queued since the dialog opened (the transcript
     /// jumps to the bottom on each).
@@ -525,6 +528,16 @@ public struct ChatComposer: Equatable, Sendable {
         recalled = h[next]
         draft = h[next]
         return true
+    }
+
+    /// Put a suggested message in the draft for the owner to edit and send, and ask the composer
+    /// to take focus. An empty draft, or the previous suggestion untouched, is replaced; anything
+    /// the owner typed is kept and the suggestion goes on a new line after it.
+    public mutating func suggest(_ text: String) {
+        if draft.isEmpty || draft == suggested { draft = text }
+        else { draft += (draft.hasSuffix("\n") ? "" : "\n") + text }
+        suggested = draft
+        focusRequest += 1
     }
 
     /// Place a drafted first message for the owner to edit; never over what they have typed.

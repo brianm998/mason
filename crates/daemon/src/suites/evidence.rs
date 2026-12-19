@@ -578,6 +578,10 @@ pub(super) static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::ne
 
 pub(super) const LEDGER_RETRY_MS: u64 = 3_600_000;
 
+/// The re-runs still waiting for their lease: those of one project that wait together share one
+/// run (#3120).
+static LEDGER_GROUPS: RerunGroups = RerunGroups::new();
+
 /// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
 pub fn reopened_note_of(fix: u64) -> String {
     format!("task #{fix} landed but this test is still red")
@@ -624,22 +628,52 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
         l.retain(|r| !(r.0 == me && r.1 == task.0));
         l.push((me, task.0, now, true));
     }
+    // A re-run of the same project already waiting for its lease takes this one along.
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(|t| t.project))
+        .and_then(|pid| d.project(pid).map(|p| p.id.clone()))
+        .unwrap_or_default();
+    if !LEDGER_GROUPS.join_or_lead(me, &project, task.0) {
+        return true;
+    }
+    let project2 = project.clone();
     let d2 = d.clone();
     let started = std::thread::Builder::new()
         .name(format!("ledger-{}", task.0))
         .spawn(move || {
-            match ledger_run(&d2, task) {
+            let ran = Mutex::new(vec![task.0]);
+            let group = || {
+                let mut v = LEDGER_GROUPS.close(me, &project2);
+                if !v.contains(&task.0) {
+                    v.insert(0, task.0);
+                }
+                *ran.lock().unwrap_or_else(|e| e.into_inner()) = v.clone();
+                v
+            };
+            let res = ledger_run_tasks(&d2, task, &group);
+            // Closed already on every path that got a lease; this takes the joiners of one that
+            // failed before it.
+            let late = LEDGER_GROUPS.close(me, &project2);
+            match res {
                 Ok(m) => tracing::info!(task = task.0, "{m}"),
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
             }
+            let tasks = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == task.0) {
-                r.2 = now_ms();
-                r.3 = false;
+            for t in &tasks {
+                if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == *t) {
+                    r.2 = now_ms();
+                    r.3 = false;
+                }
             }
+            // Joined too late to be run: owed again on the next sweep.
+            l.retain(|r| !(r.0 == me && late.contains(&r.1) && !tasks.contains(&r.1)));
         })
         .is_ok();
     if !started {
+        LEDGER_GROUPS.close(me, &project);
         LEDGER_RERUNS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1059,6 +1093,18 @@ pub(super) fn ledger_env(floor_s: u64) -> Vec<(String, String)> {
 /// is lifted. One still red reopens its entry with a note beside the fix task and gets a
 /// follow-up task that links it. A test the run did not execute stays as it is.
 pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
+    ledger_run_tasks(d, task, &|| vec![task.0])
+}
+
+/// [`ledger_run`] for `leader` and the fix tasks `group` names once the lease is held: one
+/// lease, at most [`LEDGER_MAX_UNITS`] shards, one run per suite naming every entry's test, and
+/// each entry credited from that run (#3120).
+fn ledger_run_tasks(
+    d: &Arc<Daemon>,
+    leader: TaskId,
+    group: &dyn Fn() -> Vec<u64>,
+) -> Result<String, String> {
+    let task = leader;
     let rows: Vec<_> = d
         .store
         .ledger()
@@ -1088,9 +1134,10 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         .and_then(|r| def.testing.suite(&r.suite))
         .cloned()
         .map(|mut s| {
-            s.shards = s.shards.min(debt_units.max(1));
+            s.shards = shared_units(s.shards, debt_units);
             s
         });
+    let debt_units = shared_units(u32::MAX, debt_units);
     // While the project is frozen, a re-run that would lift it goes in the landing band, oldest
     // entry first (#2978).
     let frozen = d
@@ -1114,7 +1161,26 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         frozen,
         &|| !d.is_shutting_down(),
         None,
-    )?;
+    );
+    // Whoever waited with this re-run is in the run; the ones after it start another.
+    let tasks = group();
+    let _lease = _lease?;
+    let rows: Vec<_> = d
+        .store
+        .ledger()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|r| r.fix_task.is_some_and(|f| tasks.contains(&f)) && r.source != "owner")
+        .collect();
+    if rows.is_empty() {
+        return Ok("nothing in the ledger for these tasks".into());
+    }
+    let fix_of = |test: &str| {
+        rows.iter()
+            .find(|r| r.test == test)
+            .and_then(|r| r.fix_task)
+            .unwrap_or(task.0)
+    };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
     let _running = crate::update_plan::ledger_rerun_started();
     if p.remote.is_some() {
@@ -1174,6 +1240,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
     };
     let mut report = vec![];
     let mut suites: Vec<String> = rows.iter().map(|r| r.suite.clone()).collect();
+    suites.sort();
     suites.dedup();
     for name in suites {
         let tests: Vec<String> = rows
@@ -1192,6 +1259,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         let mut s = suite.clone();
         s.name = format!("{name}~ledger");
         s.min_tests = 1;
+        s.shards = shared_units(s.shards, debt_units);
         // What this suite still has to answer; an exit-scripts run that stops `out of time`
         // continues with the scripts it never ran (#2655).
         let mut remaining = tests.clone();
@@ -1306,14 +1374,15 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             continue;
         }
         for t in tests.iter().filter(|t| reopen.contains(t)) {
+            let fix = fix_of(t);
             let note = format!(
                 "{} at {}",
-                reopened_note_of(task.0),
+                reopened_note_of(fix),
                 &tip[..tip.len().min(10)]
             );
             let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
             let _ = std::fs::write(
-                d.cfg.task_dir(task.0).join(format!(
+                d.cfg.task_dir(fix).join(format!(
                     "ledger-reopened-{}.txt",
                     t.replace(['/', ':'], "_")
                 )),
@@ -1328,7 +1397,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 cmd: &suite.command,
                 log_tail: &seen_tail,
                 run: None,
-                follows: Some(task.0),
+                follows: Some(fix),
             };
             crate::basecheck::follow_up(d, &name, &seen, t);
         }
@@ -1467,12 +1536,14 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
+    // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
+    // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
+    // because the cargo suite ran beside them: those passes are not the test step's.
     if suite.name == "exit-scripts"
-        && (env
-            .iter()
-            .any(|(k, _)| k == "MASON_EXIT_CACHE" || k == "MASON_TASK_CACHE")
-            || suite.command.contains("MASON_EXIT_CACHE=")
-            || suite.command.contains("MASON_TASK_CACHE="))
+        && (env.iter().any(|(k, _)| {
+            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
+        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
+            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
     {
         return None;
     }
@@ -3005,14 +3076,16 @@ mod credit_tests {
     }
 
     #[test]
-    fn an_exit_scripts_run_that_read_a_cache_writes_nothing() {
+    fn an_exit_scripts_run_that_read_a_cache_leaves_evidence_unless_its_cargo_parts_were_left_out() {
         let s = suite("exit-scripts");
         let j = judged(vec![Case::pass("s1")], "");
         let r = ran("github", true);
         let cache = vec![("MASON_EXIT_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_some());
         let task = vec![("MASON_TASK_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_some());
+        let left_out = vec![("MASON_TESTS_ALREADY_RAN".to_string(), "1".to_string())];
+        assert!(evidence_of(&s, &left_out, &r, &j, &[], true).is_none());
         assert!(evidence_of(&s, &[], &r, &j, &[], true).is_some());
         // Cargo suites do not read the caches: the same env does not stop them.
         let cargo = suite("cargo-workspace");

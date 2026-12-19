@@ -287,6 +287,9 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             });
         }
         v["places"] = json!(crate::place::seen(Some(t.id.0)));
+        if let Some(p) = d.project(t.project) {
+            v["step_home"] = crate::step_home::view(&d.cfg.data_dir.to_string_lossy(), &p.id, t.id.0);
+        }
         let now = crate::daemon::now_ms();
         // Every host is read once for both uses below.
         let runs = crate::running::runs(d, w);
@@ -2868,6 +2871,7 @@ fn progress_runs(d: &Daemon, id: TaskId) -> Vec<Value> {
                 "percent": p.percent(),
                 "stale_after_ms": p.shown_times().1,
                 "message": p.message,
+                "live": p.live_lines(crate::daemon::now_ms()),
                 "output": {"lines": p.output.lines, "bytes": p.output.bytes,
                            "last_output_ms": p.output.last_output_ms},
                 "started_ms": p.started_ms, "updated_at_ms": p.shown_times().0,
@@ -2909,4 +2913,68 @@ async fn task_progress(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> R
         .await
         .map_err(pool_err)??;
     Ok(Json(v))
+}
+
+#[cfg(test)]
+mod retry_ask_tests {
+    /// Every `RetryAsk` literal outside `http/` says who asks (`auto` or `owner`), so a new
+    /// automated caller cannot fall back to being recorded as the owner (#3190).
+    #[test]
+    fn every_daemon_retry_ask_says_who_asks() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n == "http") {
+                        continue;
+                    }
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = vec![];
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        let (mut seen, mut bad) = (0, vec![]);
+        for f in files {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let mut rest = src.as_str();
+            while let Some(i) = rest.find("RetryAsk {") {
+                let body = &rest[i + "RetryAsk {".len()..];
+                rest = body;
+                // The literal ends at its matching close brace.
+                let (mut depth, mut end) = (1, body.len());
+                for (n, c) in body.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = n;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let lit = &body[..end];
+                if !lit.contains("..Default::default()") {
+                    continue; // a type or an exhaustive literal, not a defaulted one
+                }
+                seen += 1;
+                let says = |k: &str| {
+                    lit.lines().any(|l| {
+                        let l = l.trim_start();
+                        l.starts_with(&format!("{k}:")) || l.starts_with(&format!("{k},"))
+                    })
+                };
+                if !says("auto") && !says("owner") {
+                    bad.push(f.display().to_string());
+                }
+            }
+        }
+        assert!(seen >= 10, "the walk found only {seen} literals");
+        assert!(bad.is_empty(), "RetryAsk literals that do not say who asks: {bad:?}");
+    }
 }

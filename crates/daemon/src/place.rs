@@ -172,10 +172,6 @@ pub struct Warm {
 /// `remote` (where the run goes off this machine), `local` (always here), a nodes-only project, or
 /// a suite that must stay here. Pure.
 pub fn warm_place(f: &Facts) -> Option<Place> {
-    // This Mac is never a target, and the decision for a coordinator is the one for `remote`.
-    if f.coordinator_only {
-        return None;
-    }
     let w = f.warm.as_ref()?;
     let (mode, from) = f.effective();
     if mode == Mode::Remote
@@ -206,6 +202,10 @@ pub fn warm_place(f: &Facts) -> Option<Place> {
             n,
             format!("build/unit check: node {} had room", n.name),
         ));
+    }
+    // This Mac is never a target when it only coordinates (#3155).
+    if f.coordinator_only {
+        return None;
     }
     w.local.no_room(false).is_none().then(|| Place::Local {
         why: "build/unit check: this machine had room".into(),
@@ -1104,8 +1104,16 @@ fn decide_here_or_off(f: &Facts) -> Place {
         };
     }
     // A Windows or Linux suite never runs on this Mac: GitHub, or (with none) a wait that ends
-    // as "no result (infrastructure)" in the caller.
-    if let Some(r) = f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref()) {
+    // as "no result (infrastructure)" in the caller. A suite that must stay on this machine
+    // (`remote = false`, a device, `exclusive`) is not a Linux suite because the project's default
+    // runner is: only a runner the suite names itself says what it needs.
+    let stays = shared_stay(f).is_some();
+    let runner = if stays {
+        f.suite_runs_on.as_deref()
+    } else {
+        f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref())
+    };
+    if let Some(r) = runner {
         if let Some(os) = crate::nodes::os_of(r) {
             if os != crate::nodes::Os::Macos
                 && os != f.host_os
@@ -1151,7 +1159,7 @@ fn decide_here_or_off(f: &Facts) -> Place {
 }
 
 /// The rules a run answers to whatever off-machine target it would go to.
-fn shared_stay(f: &Facts) -> Option<String> {
+pub(crate) fn shared_stay(f: &Facts) -> Option<String> {
     if !f.suite_remote {
         Some("the suite says remote = false".into())
     } else if f.device {
@@ -1981,6 +1989,7 @@ pub fn last_warm_node(project: &str, task: u64) -> Option<String> {
 
 /// Drop what is remembered of `task`'s checks: its worktree, and so its warm build, is gone.
 pub fn forget_task(task: u64) {
+    crate::step_home::forget_task(task);
     LAST_WARM
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2080,7 +2089,44 @@ pub fn place_of(
     suite: &mason_testing::Suite,
     kind: &'static str,
 ) -> Place {
+    place_of_at(d, project, task, suite, kind, now_ms())
+}
+
+/// [`place_of`] at the given time: what the step home's waits are measured against, so a test
+/// fixes the clock.
+pub fn place_of_at(
+    d: &Daemon,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+    kind: &'static str,
+    now: u64,
+) -> Place {
     let f = facts_for(d, project, task, suite);
+    // A task's checks and suites share one home host (#3155).
+    if let Some(t) = task {
+        let data = d.cfg.data_dir.to_string_lossy().to_string();
+        let view = crate::step_home::View {
+            usable: crate::nodes::usable_nids(d),
+            full: crate::nodes::rooms_with_full(d, project, Some(suite)),
+            wait_ms: d.nodes.cfg(&d.cfg.config_dir).home_wait_s.saturating_mul(1000),
+        };
+        let home = crate::step_home::get(&data, project, t);
+        let (p, h) = crate::step_home::decide(&f, &view, home.as_ref(), now);
+        if let Some(h) = h {
+            crate::step_home::put(&data, project, t, h);
+        }
+        if let Some(p) = p {
+            if let Place::Node { nid, .. } = &p {
+                LAST_WARM
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert((project.to_string(), t), nid.clone());
+            }
+            note(project, task, &suite.name, kind, &p);
+            return p;
+        }
+    }
     let key = (
         project.to_string(),
         task.unwrap_or(0),
@@ -2099,7 +2145,6 @@ pub fn place_of(
         return p;
     }
     let balanced = !f.coordinator_only && (f.spill.is_some() || f.remote_spill.is_some());
-    let now = now_ms();
     let moved = MOVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2141,6 +2186,67 @@ pub fn place_of(
 /// Where a run goes that no task owns and no suite describes (a landing check, #702): the
 /// project's mode, else the global one, the project's `[remote_runs]`, and nothing of a suite's
 /// own.
+/// Where a check of landing batch `batch` goes (#3169): its home node while that has room (or is
+/// full for less than `[nodes] home_wait`), else as for any landing check. A batch with no home
+/// takes the node of its first placement as its home. Under `coordinator_only` too: only this Mac
+/// is excluded, not warmth.
+pub fn batch_place(d: &Daemon, project: &str, batch: u64) -> Place {
+    batch_place_at(d, project, batch, now_ms())
+}
+
+/// [`batch_place`] at the given time (what the home's wait is measured against).
+pub fn batch_place_at(d: &Daemon, project: &str, batch: u64, now: u64) -> Place {
+    use crate::batch_home as bh;
+    let data = d.cfg.data_dir.clone();
+    let mut left_now: Option<String> = None;
+    if let Some(h) = bh::get(&data, project, batch).filter(|h| !h.nid.is_empty()) {
+        let (rooms, _) = crate::nodes::rooms_for(d, project, None);
+        let full = crate::nodes::rooms_with_full(d, project, None);
+        let usable = crate::nodes::usable_nids(d);
+        let wait = d
+            .nodes
+            .cfg(&d.cfg.config_dir)
+            .home_wait_s
+            .saturating_mul(1000);
+        let step = bh::decide(&h, &rooms, &full, &usable, now, wait);
+        bh::apply(&data, project, batch, &h, &step, now);
+        match step {
+            bh::Step::Stay { why, .. } => {
+                let p = Place::Node {
+                    nid: h.nid,
+                    name: h.name,
+                    from: Source::Global,
+                    why,
+                };
+                note(project, None, "landing", "check", &p);
+                return p;
+            }
+            bh::Step::Leave { why } => left_now = Some(why),
+        }
+    }
+    let mut p = plain_place(d, project, None);
+    let kept = bh::left(&data, project, batch);
+    if let Some(l) = &left_now {
+        let t = format!("batch left its home: {l}");
+        match &mut p {
+            Place::Node { why, .. } | Place::GitHub { why, .. } => {
+                *why = if why.is_empty() {
+                    t
+                } else {
+                    format!("{t}; {why}")
+                }
+            }
+            Place::Local { why, .. } => *why = format!("{t}; {why}"),
+        }
+    }
+    let homeless = bh::get(&data, project, batch).is_none_or(|h| h.nid.is_empty());
+    if let (Place::Node { nid, name, .. }, true) = (&p, homeless) {
+        bh::put(&data, project, batch, bh::Home::new(nid, name, now, kept));
+    }
+    note(project, None, "landing", "check", &p);
+    p
+}
+
 pub fn global_place(d: &Daemon, project: &str) -> Place {
     let p = plain_place(d, project, None);
     note(project, None, "landing", "check", &p);
@@ -2949,6 +3055,18 @@ mod tests {
             };
             assert_eq!(decide(&f), gh("macos-latest", Source::Global), "{host:?}");
         }
+    }
+
+    #[test]
+    fn a_suite_that_must_stay_here_is_not_moved_by_the_projects_linux_runner() {
+        use crate::nodes::Os;
+        // `remote = false` on a Mac, the project's runner an ubuntu one: the suite stays.
+        let f = Facts {
+            host_os: Os::Macos,
+            suite_remote: false,
+            ..test_plain(Mode::Remote)
+        };
+        assert!(matches!(decide(&f), Place::Local { .. }), "{:?}", decide(&f));
     }
 
     #[test]

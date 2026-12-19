@@ -9,6 +9,7 @@ use crate::config::CiKind;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget;
 use mason_adapter_api::http::Curl;
+use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
 use mason_adapters::github::{ActionsJob, ActionsRun, GitHub};
 use mason_core::ci_watch::{
     self as rules, Ctx, File, Filed, JobRec, JobState, RecentTask, RunRec, RunRef, Why,
@@ -38,6 +39,15 @@ pub trait Source {
     fn log_long(&self, job: u64) -> Option<String> {
         self.log_tail(job)
     }
+    /// Every run of a commit, finished or not, for the project card's CI reading (task 3061).
+    /// A source that cannot say has none.
+    fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, String> {
+        Ok(vec![])
+    }
+    /// The red jobs of a finished run, each judged, for telling a runner-less red from a real one.
+    fn red_jobs(&self, _run: &str, _workflow: &str) -> Vec<JobFailure> {
+        vec![]
+    }
 }
 
 impl Source for GitHub {
@@ -52,6 +62,12 @@ impl Source for GitHub {
     }
     fn log_long(&self, job: u64) -> Option<String> {
         self.job_log_tail(job, 4000)
+    }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        BuildSystemAdapter::commit_runs(self, sha).map_err(|e| e.to_string())
+    }
+    fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
+        BuildSystemAdapter::red_jobs(self, run, workflow).unwrap_or_default()
     }
     fn annotations(&self, job: u64) -> Option<String> {
         self.job_annotations(job)
@@ -74,6 +90,12 @@ impl Source for OnceLog<'_> {
     }
     fn annotations(&self, job: u64) -> Option<String> {
         self.inner.annotations(job)
+    }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        self.inner.commit_runs(sha)
+    }
+    fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
+        self.inner.red_jobs(run, workflow)
     }
     fn log_long(&self, job: u64) -> Option<String> {
         self.logs
@@ -194,6 +216,8 @@ pub struct Saved {
     pub checked_at: u64,
     /// The newest run of the base branch seen in the last pass, finished or not.
     pub latest: Option<LatestRun>,
+    /// The project card's CI reading of the newest push commit (task 3061).
+    pub card: Option<crate::ci_card::Reading>,
 }
 
 /// The newest CI run on the base branch: shown on a freeze as what may lift it.
@@ -257,8 +281,12 @@ pub fn encode(s: &Saved) -> String {
     let latest = s.latest.as_ref().map(|l| {
         json!({"sha": l.sha, "url": l.url, "created_ms": l.created_ms, "conclusion": l.conclusion})
     });
+    let card = s.card.as_ref().map(|c| {
+        json!({"state": c.state, "line": c.line, "url": c.url, "sha": c.sha,
+               "since_ms": c.since_ms, "read_ms": c.read_ms})
+    });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
-           "latest": latest})
+           "latest": latest, "card": card})
     .to_string()
 }
 
@@ -273,6 +301,14 @@ pub fn decode(text: &str) -> Saved {
             url: v["latest"]["url"].as_str().unwrap_or_default().to_string(),
             created_ms: u(&v["latest"]["created_ms"]),
             conclusion: v["latest"]["conclusion"].as_str().map(String::from),
+        }),
+        card: v["card"].as_object().map(|_| crate::ci_card::Reading {
+            state: v["card"]["state"].as_str().unwrap_or_default().to_string(),
+            line: v["card"]["line"].as_str().unwrap_or_default().to_string(),
+            url: v["card"]["url"].as_str().unwrap_or_default().to_string(),
+            sha: v["card"]["sha"].as_str().unwrap_or_default().to_string(),
+            since_ms: u(&v["card"]["since_ms"]),
+            read_ms: u(&v["card"]["read_ms"]),
         }),
         ..Saved::default()
     };
@@ -397,6 +433,11 @@ pub fn spawn(d: &Arc<Daemon>) {
         }
         let mut every = 20;
         for (pid, p) in &d.projects() {
+            // A freeze on suites no CI job covers (lint) lifts when they are green on a newer
+            // base (task 3178).
+            if let Ok(base) = mason_landing::git::run(&p.path, &["rev-parse", &p.base]) {
+                crate::base_red_lift::spawn_suite_lift(&d, *pid, base.trim());
+            }
             // Suites the CI jobs cover are recorded green from its runs, at most every five
             // minutes (#774); it needs no `[watch.ci]`.
             if d.current_def(*pid)
@@ -525,6 +566,95 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
     (red.url, red.sha, s.latest)
 }
 
+/// The CI card's reading of the newest push commit, from one request for that commit's runs
+/// (and the jobs of its red runs). `None` when the host could not say: the old reading stays and
+/// goes stale on its own.
+fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) -> Option<crate::ci_card::Reading> {
+    let Some(newest) = runs
+        .iter()
+        .filter(|a| a.event == "push")
+        .max_by_key(|a| a.created_ms)
+    else {
+        return Some(crate::ci_card::Reading {
+            state: "unknown".into(),
+            line: "No CI runs on the base branch".into(),
+            read_ms: now,
+            ..Default::default()
+        });
+    };
+    let which = crate::releases::ci_read::Which {
+        only: r.workflows.clone(),
+        never: vec![],
+    };
+    let set = src.commit_runs(&newest.sha).ok()?;
+    let (mut sha, mut since, mut set) = (newest.sha.clone(), newest.created_ms, set);
+    let mut superseded = None;
+    if card_superseded(src, &set, &which) {
+        // Only cancelled by a newer push: nothing failed. Read the newest commit whose runs
+        // finished any other way; when there is none, the newest stays as read.
+        let mut seen = vec![newest.sha.clone()];
+        let mut older: Vec<&ActionsRun> = runs.iter().filter(|a| a.event == "push").collect();
+        older.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        for a in older {
+            if seen.contains(&a.sha) {
+                continue;
+            }
+            seen.push(a.sha.clone());
+            let Ok(prev) = src.commit_runs(&a.sha) else {
+                continue;
+            };
+            if card_superseded(src, &prev, &which) {
+                continue;
+            }
+            superseded = Some(newest.sha.clone());
+            (sha, since, set) = (a.sha.clone(), a.created_ms, prev);
+            break;
+        }
+    }
+    let mut infra = BTreeMap::new();
+    for run in crate::releases::ci_read::red_runs(&set, &which) {
+        if !run.id.is_empty() {
+            infra.insert(run.id.clone(), src.red_jobs(&run.id, &run.workflow));
+        }
+    }
+    let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
+    if let Some(s) = superseded {
+        card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
+    }
+    Some(card)
+}
+
+/// Whether the runs that count for a commit were all cancelled and none of them was cut off at
+/// its time limit: a newer push superseded them and nothing failed. The judge for releases
+/// (`judge_runs`) is unchanged; only the card reads this.
+fn card_superseded(
+    src: &dyn Source,
+    set: &[CommitRun],
+    which: &crate::releases::ci_read::Which,
+) -> bool {
+    let mine: Vec<&CommitRun> = set
+        .iter()
+        .filter(|r| crate::releases::ci_read::counts(r, which))
+        .collect();
+    if mine.is_empty()
+        || !mine
+            .iter()
+            .all(|r| r.status == "completed" && r.conclusion.as_deref() == Some("cancelled"))
+    {
+        return false;
+    }
+    // A run that says "cancelled" with a job at its time limit is a timeout, not a supersede.
+    !mine.iter().any(|r| {
+        let Ok(id) = r.id.parse::<u64>() else {
+            return false;
+        };
+        src.jobs(id).unwrap_or_default().iter().any(|j| {
+            j.conclusion.as_deref() == Some("cancelled")
+                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
+        })
+    })
+}
+
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
 /// follow. State is kept only when everything it decided was done, so a failed pass is repeated.
 pub fn pass(
@@ -549,6 +679,9 @@ pub fn pass(
         created_ms: a.created_ms,
         conclusion: a.conclusion.clone(),
     });
+    if let Some(card) = read_card(src, r, &runs, now) {
+        saved.card = Some(card);
+    }
     let mut recs: Vec<RunRec> = runs
         .iter()
         .map(|a| RunRec {
@@ -1645,5 +1778,114 @@ mod tests {
         // Only a cancelled job is looked at.
         let c = job_conclusion(Some("failure"), Some("failure"), || panic!("not read"));
         assert_eq!(c.as_deref(), Some("failure"));
+    }
+
+    struct CardSrc {
+        by_sha: Vec<(&'static str, Vec<CommitRun>)>,
+        timeout: bool,
+    }
+    impl Source for CardSrc {
+        fn runs(&self, _: &str) -> Result<Vec<ActionsRun>, String> {
+            Ok(vec![])
+        }
+        fn jobs(&self, _: u64) -> Result<Vec<ActionsJob>, String> {
+            Ok(vec![ActionsJob {
+                id: 7,
+                name: "j".into(),
+                conclusion: Some("cancelled".into()),
+                status: "completed".into(),
+            }])
+        }
+        fn log_tail(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn annotations(&self, _: u64) -> Option<String> {
+            self.timeout.then(|| NOTE.to_string())
+        }
+        fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+            Ok(self
+                .by_sha
+                .iter()
+                .find(|(s, _)| *s == sha)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    fn crun(wf: &str, status: &str, conc: Option<&str>, id: &str) -> CommitRun {
+        CommitRun {
+            workflow: wf.into(),
+            path: String::new(),
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conc.map(String::from),
+            url: format!("https://github.com/o/r/actions/runs/{id}"),
+            id: id.into(),
+            attempt: 1,
+        }
+    }
+
+    fn arun(id: u64, sha: &str, at: u64) -> ActionsRun {
+        ActionsRun {
+            id,
+            workflow: "CI".into(),
+            sha: sha.into(),
+            url: String::new(),
+            created_ms: at,
+            conclusion: None,
+            event: "push".into(),
+        }
+    }
+
+    fn card(prev: &str, timeout: bool) -> crate::ci_card::Reading {
+        let cancelled = vec![
+            crun("CI", "completed", Some("cancelled"), "1"),
+            crun("mason-cache", "completed", Some("cancelled"), "2"),
+        ];
+        let src = CardSrc {
+            by_sha: vec![
+                ("e600873217", cancelled),
+                ("6fe2f5fe9f", vec![crun("CI", "completed", Some(prev), "3")]),
+            ],
+            timeout,
+        };
+        let runs = vec![arun(1, "e600873217", 200), arun(3, "6fe2f5fe9f", 100)];
+        let r = rules::Rules {
+            workflows: vec![],
+            exclude: vec![],
+            gate: None,
+            agreement: 2,
+            red_ticket_after_ms: 0,
+            max_open_auto: 0,
+            freeze_on_gate: false,
+            auto_approve: false,
+            auto_approve_max: 0,
+            auto_revert: false,
+            dry_run: true,
+            max_reverts_per_day: 0,
+        };
+        read_card(&src, &r, &runs, 500).unwrap()
+    }
+
+    #[test]
+    fn a_superseded_commit_shows_the_last_finished_reading() {
+        let c = card("success", false);
+        assert_eq!(c.state, "green");
+        assert_eq!(c.line, "CI green on 6fe2f5f (e600873 superseded)");
+        assert_eq!(c.sha, "6fe2f5fe9f");
+    }
+
+    #[test]
+    fn a_superseded_commit_after_a_red_shows_red() {
+        let c = card("failure", false);
+        assert_eq!(c.state, "red");
+        assert!(c.line.contains("(e600873 superseded)"), "{}", c.line);
+    }
+
+    #[test]
+    fn a_cancel_at_the_time_limit_is_still_red() {
+        let c = card("success", true);
+        assert_eq!(c.state, "red");
+        assert_eq!(c.sha, "e600873217");
     }
 }

@@ -29,6 +29,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.topbar-page-shortcuts]
+description = "Five icon buttons right after Home in the top bar: Needs you (exclamationmark.bubble, red with the count as a badge while anything needs the owner; opens the Needs you list), Task graph, Task timeline, Project view and Hosts, each shown as selected while its page is current"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The phone's tab bar and the iPad's split view have their own navigation; a follow-up"
+android = "todo"
+android_reason = "The phone's tab bar has its own navigation; a follow-up"
+
 [feature.attention-sound]
 description = "A sound when a task newly needs the owner (a question, an approval, a proposal, a failure); silent when muted, on first load, and when the project filter changes"
 swift = "done"
@@ -572,7 +581,7 @@ ios = "done"
 android = "done"
 
 [feature.landing-testing-pause]
-description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards; while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first)"
+description = "A Testing pause button on the landing queue (the running batch, each project's landing card, Home's landing queue; always in the card's menu for owners), where the daemon offers it: a dialog asks whether to pause testing for the project, with scope, which tasks (each with its count and important tasks), batch size and hours, and a required full test afterwards (the task lists scroll inside the dialog, so the buttons stay in view); while it is on, a banner on Home and the Landing page shows progress with End the testing pause (confirmed first), and each paused project's landing card carries a yellow Testing paused label and a Resume testing button (the Express button) that opens its own confirmation dialog (how far the pause got, what resuming does, Resume testing / Keep paused)"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -581,7 +590,7 @@ platform_reason = "Owner-side landing control built on the desktop monitors firs
 android_reason = "The Android monitor has no testing pause dialog yet; a later task adds it"
 
 [feature.landing-express]
-description = "One Express button per project landing card (Home's landing queue, the Landing page, the Landing stage view) for owners, replacing the per-item and per-batch Land now buttons, Land now for all and the separate Testing pause button: a dialog asks whether to land some of the current batch now (a checkbox list of the running batch and the queued tasks with Check all and each task's outcome; one land_now_batch when the whole batch is checked, else one land_now per task) or to pause testing (the testing pause dialog); emphasised where the queue looks stuck, it shows the pause banner state while a pause is on, and the dialog offers End the testing pause; a task's own page keeps a Land now that opens the list with only that task checked"
+description = "One Express button per project landing card, at the top beside the project name, on every landing surface (Home's landing queue, the Landing page, the Landing stage view) for owners, replacing the per-item and per-batch Land now buttons, Land now for all and the separate Testing pause button: a dialog asks whether to land some of the current batch now (a checkbox list of the running batch and the queued tasks with Check all and each task's outcome, scrolling inside the dialog so the buttons stay in view; one land_now_batch when the whole batch is checked, else one land_now per task) or to pause testing (the testing pause dialog); emphasised where the queue looks stuck, while a pause is on it reads Resume testing and opens the resume dialog instead of this one (the Express dialog's End the testing pause opens it too); a task's own page keeps a Land now that opens the list with only that task checked"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -610,9 +619,18 @@ description = "The Project view (mason://projects): one card per registered proj
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
-android_reason = "The page is desktop-first: the Android phone app gets it in a follow-up"
-platform_reason = "The page is desktop-first: the phones (iPhone, iPad and Android) get it in a follow-up; the Mac and Compose desktop monitors have it"
+android = "done"
+android_reason = "The Android phone has the page read-only: counts (tiles wrap), health, CI, releases and the placement text; no Express, Pause or placement change"
+platform_reason = "The iPhone and iPad get the page in a follow-up; the Mac and Compose desktop monitors have it with its controls, and the Android phone has it read-only (no Express, Pause or placement change)"
+
+[feature.project-ci-card]
+description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red, and a project with no CI says so"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "done"
+android_reason = "The Android phone's read-only Project view shows the CI card line"
+platform_reason = "The iPhone and iPad get the Project view in a follow-up; the Mac, Compose desktop and Android phone have the CI card"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
@@ -964,6 +982,15 @@ android = "n/a"
 platform_reason = "The iPad's NavigationSplitView already has the system sidebar button and the iPhone has no sidebar"
 android_reason = "A phone has no side panel: the sidebar is its own screen"
 
+[feature.independent-windows]
+description = "File > New Window (Cmd+N on a Mac, Ctrl+N elsewhere) opens an independent desktop window with its own page, history, project filter, sidebar state and subscription; only the first window speaks; View, Go and Add Project act on the focused window"
+swift = "done"
+compose = "done"
+ios = "todo"
+android = "n/a"
+platform_reason = "iPad multi-window scenes are a follow-up; the desktop apps are done"
+android_reason = "A phone shows one window"
+
 [feature.phone-tab-layout]
 description = "On an iPhone the app is a tab bar (Home, Tasks, Landing, More) with search and an attention badge on the tab"
 swift = "n/a"
@@ -1313,6 +1340,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "done"
+
+[feature.hosts-page]
+description = "The Hosts page (mason://hosts): the node accept toggle and Nodes, the Hosts cards, then the CPU and Disk row, the same view Home shows, opened by a top-bar button"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The phone's tab bar and the iPad's split view have their own navigation; a follow-up"
+android = "todo"
+android_reason = "The phone's tab bar has its own navigation; a follow-up"
 
 [feature.runner-limit]
 description = "Home's Compilation section shows the GitHub runner pools (gha, gha-macos): in use, the limit with minus and plus (kept between 0 and the account ceiling, sent as SetLimit), MASON's share and other workflows', the ceiling and the number waiting; at 0 it says no check goes to GitHub; a refusal shows the daemon's reason"

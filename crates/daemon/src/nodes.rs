@@ -754,6 +754,15 @@ async fn poll_one(
                     "node protocol {proto} here, {NODE_PROTO} on this coordinator"
                 ))
             });
+            // Each job's quiet time goes to the run registry, for the restart refusal and
+            // stuck:long evidence. Display only: nothing here stops a run.
+            if let Some(list) = s["jobs"]["list"].as_array() {
+                for j in list {
+                    if let (Some(id), Some(q)) = (j["id"].as_str(), j["quiet_s"].as_u64()) {
+                        crate::remote_runs::set_quiet(id, q);
+                    }
+                }
+            }
             v.status = Some(s);
         }
         Ok(r) if r.status == 403 => {
@@ -1578,6 +1587,73 @@ pub fn queued_move(
     })
 }
 
+/// The nodes that are up (paired, polled, not lost or incompatible), whatever a suite needs.
+pub fn usable_nids(d: &Daemon) -> Vec<String> {
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    if !cfg.enabled {
+        return vec![];
+    }
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .filter(|r| {
+            g.views
+                .get(&r.nid)
+                .is_some_and(|v| state_of(v, cfg.lost_after_polls).usable())
+        })
+        .map(|r| r.nid.clone())
+        .collect()
+}
+
+/// A check queued on GitHub that no runner has picked up moves to a node with room for its suite
+/// once the step's home allows it (#3155): the home is a node and it is that node, or there is no
+/// home node to prefer. The step's home then moves with it, once, with the reason.
+pub fn queued_check_move(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: Option<&mason_testing::Suite>,
+) -> Option<crate::remote::NodeMove> {
+    let cfg = d.nodes.cfg(&d.cfg.config_dir);
+    let suite = suite?.clone();
+    if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
+        return None;
+    }
+    let (d, project) = (d.clone(), project.to_string());
+    let after = Duration::from_secs(cfg.queued_move_after_s);
+    Some(crate::remote::NodeMove {
+        after,
+        room: Arc::new(move || {
+            let data = d.cfg.data_dir.to_string_lossy().to_string();
+            let Some(room) = crate::place::node_room_for(&d, &project, task, &suite) else {
+                return Some("no node has room".to_string());
+            };
+            if let Some(t) = task {
+                if let Some(h) = crate::step_home::get(&data, &project, t) {
+                    if let crate::step_home::Host::Node { nid, .. } = &h.host {
+                        if *nid != room.nid {
+                            return Some("the step's home node has no room".to_string());
+                        }
+                    }
+                }
+                crate::step_home::move_to_node(
+                    &data,
+                    &project,
+                    t,
+                    &room.nid,
+                    &room.name,
+                    &format!(
+                        "a check queued on GitHub for {} s and node {} had room",
+                        after.as_secs(),
+                        room.name
+                    ),
+                );
+            }
+            None
+        }),
+    })
+}
+
 /// The node with the most room for a run of `project`, if any: where a run that waited too long
 /// for GitHub goes instead.
 pub fn best_room(
@@ -1876,13 +1952,14 @@ fn rooms_inner(
                     .unwrap_or_default(),
                 d.broker.oldest_gha_wait_ms(now_ms()),
             );
-            let (kept, said) = crate::placetimes::without_slow_waiting(
+            let (kept, said) = crate::placetimes::without_later_finish(
                 rooms,
                 k,
                 gh,
                 &|nid| crate::placetimes::samples(d, project, k, nid),
-                cfg.slower_max_pct,
+                &|r| u64::from(r.free == 0),
                 pool_wait,
+                cfg.slower_max_pct > 0,
             );
             notes.extend(said);
             kept

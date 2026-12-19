@@ -385,6 +385,14 @@ impl Daemon {
         )?;
         // The runner units kept for landing, before anything is adopted or granted.
         broker.set_landing_units(landing_units_of(projects.values()));
+        {
+            let n = crate::config::load_nodes(&cfg.config_dir).unwrap_or_default();
+            broker.set_reserve_policy(crate::sched::ReservePolicy {
+                cap: n.reserve_max_units,
+                landing_ms: n.landing_lookahead_s * 1000,
+                release_ms: n.release_lookahead_s * 1000,
+            });
+        }
         // Lease ids carry this boot's number, so a client of an earlier daemon can neither
         // release nor collide with a lease of this one (decision 2570).
         let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
@@ -594,6 +602,10 @@ impl Daemon {
             crate::https_credentials::spawn_refresh(&d);
             d.spawn_compile_watch();
             d.spawn_red_watch();
+            // A test's daemon runs the pass by hand, on its own clock.
+            if measures_machine {
+                d.spawn_outside_push_watch();
+            }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
             crate::health::on_start(&d);
@@ -1987,6 +1999,8 @@ impl Daemon {
             .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold_for(w, t).is_none())
+            // New work waits while tasks wait downstream for a runner or landing (#3129).
+            .filter(|t| self.flow_hold(w, t).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
             // an account's state for the proxy above, #1526.)
             // Priority, then most queued dependents, then age (`blockers::AdmissionKey`).
@@ -2272,6 +2286,22 @@ impl Daemon {
                 return false;
             };
             crate::redwatch::pass(&d);
+            true
+        });
+    }
+
+    /// Test a push to the base that no landing made, at once (#3172).
+    fn spawn_outside_push_watch(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "outside-push", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            crate::outside_push::pass(&d);
             true
         });
     }

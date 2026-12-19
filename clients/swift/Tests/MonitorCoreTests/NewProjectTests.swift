@@ -364,4 +364,25 @@ final class NewProjectTests: XCTestCase {
         f.model.openNewProjectPlanChat()
         XCTAssertEqual(f.model.ownerSessionDialog, 9)
     }
+
+    func testBriefPencilFillsTheNewProjectComposerAndAsksForFocus() {
+        let f = Fake()
+        f.model.resumeNewProject(7)
+        f.reply("np-show", Self.show)
+        let summary = f.model.newProject!.brief.fields.first { $0.key == "summary" }!
+        let before = f.model.chatComposer.focusRequest
+        f.model.editNewProjectField(summary)
+        XCTAssertEqual(f.model.chatComposer.draft, "Change the what it is from \"A hiking log\" to ")
+        XCTAssertEqual(f.model.chatComposer.focusRequest, before + 1)
+        XCTAssertEqual(f.model.ownerSessionDialog, 7, "the composer belongs to the New Project session")
+        // A second pencil replaces the untouched suggestion.
+        f.model.editNewProjectField(f.model.newProject!.brief.fields[0])
+        XCTAssertEqual(f.model.chatComposer.draft, "Change the name from \"Trail\" to ")
+        // What the owner typed is kept.
+        f.model.chatComposer.draft += "Trailhead"
+        f.model.editNewProjectField(summary)
+        XCTAssertTrue(f.model.chatComposer.draft.hasPrefix("Change the name from \"Trail\" to Trailhead\n"))
+        XCTAssertTrue(f.model.chatComposer.draft.hasSuffix("to "))
+        XCTAssertEqual(NewProjectWords.change(field: "Folder", from: ""), "Set the folder to ")
+    }
 }

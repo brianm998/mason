@@ -52,17 +52,21 @@ fn units_free_one_at_a_time_go_landing_then_by_priority_then_start_and_debt_last
 
 #[test]
 fn a_younger_check_does_not_pass_an_older_test_step() {
-    // A task's checks and test steps share its place (its start), whatever the kind of request.
+    // A check ranks in the develop class, after test steps; among them the older start goes first.
     let got = granted_in_order(vec![
         ("younger check", rank(3, 2, 20, 7).check()),
         ("older test step", rank(1, 2, 10, 8)),
     ]);
     assert_eq!(got, ["older test step", "younger check"]);
+}
+
+#[test]
+fn a_test_step_goes_before_an_older_check_by_class() {
     let got = granted_in_order(vec![
-        ("younger test step", rank(1, 2, 20, 7)),
         ("older check", rank(3, 2, 10, 8).check()),
+        ("younger test step", rank(1, 2, 20, 7)),
     ]);
-    assert_eq!(got, ["older check", "younger test step"]);
+    assert_eq!(got, ["younger test step", "older check"]);
 }
 
 #[test]

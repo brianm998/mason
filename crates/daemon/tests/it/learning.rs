@@ -66,13 +66,13 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
             ..Default::default()
         })
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    std::thread::sleep(std::time::Duration::from_millis(50));
     for i in 0..6 {
         d.store
             .record_attempt(&permanent_retry(t.0, now_ms() + i))
             .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(100));
     let out = introspect::close_loops(d);
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["verdict"], "didnt_help");

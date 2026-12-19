@@ -92,6 +92,14 @@ public enum NewProjectWords {
     /// The composer text a field's pencil puts in.
     public static func change(_ field: String) -> String { "Change \(field) to " }
 
+    /// The suggested message a brief field's pencil puts in the composer: the owner finishes the
+    /// sentence and sends it, and the agent updates the brief (the daemon has no direct setter).
+    public static func change(field label: String, from value: String) -> String {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let l = label.lowercased()
+        return v.isEmpty ? "Set the \(l) to " : "Change the \(l) from \"\(v)\" to "
+    }
+
     public static func verdict(_ v: MachineVerdict) -> String {
         switch v {
         case .buildsAndTests: return "builds and tests"
@@ -667,6 +675,12 @@ extension MonitorModel {
         let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let body = (p.isEmpty ? "{" : "{\"prompt\":\(Self.jsonString(p)),") + "\"mode\":\"\(mode.rawValue)\"}"
         raw("POST", "/newproject", json: body, id: "np-open")
+    }
+
+    /// A brief field's pencil: suggest the change in the window's own composer (the one bound to the
+    /// New Project session), focused so the owner edits the sentence and sends it.
+    public func editNewProjectField(_ f: BriefField) {
+        chatComposer.suggest(NewProjectWords.change(field: f.label, from: f.value))
     }
 
     /// Approve the proposed STARTUP.md.

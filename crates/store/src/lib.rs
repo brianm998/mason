@@ -6016,6 +6016,46 @@ impl Store {
         })
     }
 
+    /// A task found on the base after its batch was abandoned (a restart while the batch was
+    /// promoting) landed through that batch: add it to the landed list of the newest abandoned
+    /// batch of `project` that held it. Returns that batch's id, `None` if there is none or the
+    /// task is already listed.
+    pub fn credit_abandoned_batch(
+        &self,
+        project: &str,
+        task: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, tasks, landed, parked FROM batches
+                 WHERE project=?1 AND phase='abandoned' ORDER BY id DESC LIMIT 50",
+            )?;
+            let rows: Vec<(i64, String, String, String)> = st
+                .query_map(params![p], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let has = |s: &str| s.split(',').any(|x| x.trim().parse::<u64>() == Ok(task));
+            for (id, tasks, landed, _parked) in rows {
+                if !has(&tasks) {
+                    continue;
+                }
+                if has(&landed) {
+                    return Ok(None);
+                }
+                let now = if landed.is_empty() {
+                    task.to_string()
+                } else {
+                    format!("{landed},{task}")
+                };
+                c.execute("UPDATE batches SET landed=?2 WHERE id=?1", params![id, now])?;
+                return Ok(Some(id as u64));
+            }
+            Ok(None)
+        })
+    }
+
     /// Add `text` to the end of a batch's note.
     pub fn append_batch_note(&self, id: u64, text: &str) -> Result<(), StoreError> {
         let t = text.to_string();

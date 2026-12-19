@@ -1775,6 +1775,7 @@ pub(crate) fn act_from(
                 task,
                 crate::http::RetryAsk {
                     seen: Some(latest),
+                    auto: true,
                     ..Default::default()
                 },
             )
@@ -1803,6 +1804,7 @@ pub(crate) fn act_from(
                     seen: Some(latest),
                     restart: true,
                     message: Some(reason.to_string()),
+                    auto: true,
                     ..Default::default()
                 },
             )
