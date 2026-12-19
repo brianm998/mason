@@ -23,11 +23,11 @@ s1321 mason-daemon --test it health_facts_total_a_steps_capacity_waits_from_the_
 s1323 mason-core --lib full_test::tests::
 s1343 mason-daemon --lib triageguard:: introspect::tests::
 s1343 mason-adapter-api --lib triage
-s1349 mason-daemon --bin masond max_runners the_dispatch_carries the_scheduled_full_test_is_shown
+s1349 mason-daemon --lib max_runners the_dispatch_carries the_scheduled_full_test_is_shown
 s1471 mason-core --lib full_test::tests::
 s1518 mason-daemon --lib agentwait::tests
 s1518 mason-pipeline --bin mason agents_and_github_lines
-s1631 mason-daemon --bin masond max_macos_runners a_waiting_macos_request
+s1631 mason-daemon --lib max_macos_runners a_waiting_macos_request
 s1631 mason-daemon --test it a_full_run_goes_without_its_macos_legs a_full_run_keeps_its_macos_legs
 s1646 mason-daemon --test it run_check_kinds
 s1646 mason-daemon --lib check_view_tests affected::tests::unit_picks
