@@ -76,6 +76,10 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
 
   /// One card per registered project (decision 2889), whatever `Subscribe.project` says.
   case projects // = 17
+
+  /// One diagnosis session: its subject, state, model, transcript and card; `Subscribe.diagnosis`
+  /// picks it (task 3291).
+  case diagnosis // = 18
   case UNRECOGNIZED(Int)
 
   public init() {
@@ -102,6 +106,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     case 15: self = .timeline
     case 16: self = .testingPauseOptions
     case 17: self = .projects
+    case 18: self = .diagnosis
     default: self = .UNRECOGNIZED(rawValue)
     }
   }
@@ -126,6 +131,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     case .timeline: return 15
     case .testingPauseOptions: return 16
     case .projects: return 17
+    case .diagnosis: return 18
     case .UNRECOGNIZED(let i): return i
     }
   }
@@ -150,6 +156,7 @@ public nonisolated enum Mason_V1_ViewKind: SwiftProtobuf.Enum, Swift.CaseIterabl
     .timeline,
     .testingPauseOptions,
     .projects,
+    .diagnosis,
   ]
 
 }
@@ -516,6 +523,10 @@ public nonisolated struct Mason_V1_Subscribe: Sendable {
   /// The folds of the task graph the owner opened (`GraphFold.key`s). A fold not listed is closed;
   /// sending it again after a second click leaves it out. Additive (#2759).
   public var graphExpanded: [UInt64] = []
+
+  /// The diagnosis for DIAGNOSIS: its number, or its `live-..` key while it runs (empty: none).
+  /// Additive (task 3291).
+  public var diagnosis: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1905,6 +1916,14 @@ public nonisolated struct Mason_V1_View: Sendable {
     set {body = .projects(newValue)}
   }
 
+  public var diagnosis: Mason_V1_DiagnosisView {
+    get {
+      if case .diagnosis(let v)? = body {return v}
+      return Mason_V1_DiagnosisView()
+    }
+    set {body = .diagnosis(newValue)}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Body: Equatable, Sendable {
@@ -1925,6 +1944,7 @@ public nonisolated struct Mason_V1_View: Sendable {
     case timeline(Mason_V1_TimelineView)
     case testingPauseOptions(Mason_V1_TestingPauseOptionsView)
     case projects(Mason_V1_ProjectsView)
+    case diagnosis(Mason_V1_DiagnosisView)
 
   }
 
@@ -8665,6 +8685,54 @@ public nonisolated struct Mason_V1_ReleaseHistoryRow: Sendable {
   public init() {}
 }
 
+/// One diagnosis session (task 3291): who it is about, how it stands, and what the agent said and
+/// did, newest lines last (the newest 400; `GET /v1/diagnoses/{id}` has all).
+public nonisolated struct Mason_V1_DiagnosisView: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// The number, or the live key while the session has none.
+  public var id: String = String()
+
+  public var task: UInt64 = 0
+
+  /// The task, or the problem key or cause key it is about.
+  public var subject: String = String()
+
+  /// `running`, `ended`, or the verdict's name.
+  public var state: String = String()
+
+  public var verdict: String = String()
+
+  /// The model and effort it ran on, in words.
+  public var ranOn: String = String()
+
+  public var startedMs: UInt64 = 0
+
+  /// 0 while it runs.
+  public var endedMs: UInt64 = 0
+
+  /// kind is agent | tool | status.
+  public var transcript: [Mason_V1_OwnerMessage] = []
+
+  /// The decision card as JSON text; empty when there is none.
+  public var card: String = String()
+
+  /// The open owner chat about this diagnosis (0: none).
+  public var chatSession: UInt64 = 0
+
+  /// task | cause | slowdown.
+  public var kind: String = String()
+
+  /// Whether no diagnosis was found under `Subscribe.diagnosis`.
+  public var missing: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
 public nonisolated struct Mason_V1_ReleaseView: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -9082,7 +9150,7 @@ public nonisolated struct Mason_V1_BuildDownloads: Sendable {
 fileprivate nonisolated let _protobuf_package = "mason.v1"
 
 nonisolated extension Mason_V1_ViewKind: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0VIEW_UNSPECIFIED\0\u{1}HEADER\0\u{1}SIDEBAR\0\u{1}HOME\0\u{1}TASK_DETAIL\0\u{1}LANDING\0\u{1}USAGE\0\u{1}EDITOR\0\u{1}CPU_HISTORY\0\u{1}DISK_HISTORY\0\u{1}RELEASES\0\u{1}RELEASE\0\u{1}DOWNLOADS\0\u{1}TASK_GRAPH\0\u{1}LANDED\0\u{1}TIMELINE\0\u{1}TESTING_PAUSE_OPTIONS\0\u{1}PROJECTS\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0VIEW_UNSPECIFIED\0\u{1}HEADER\0\u{1}SIDEBAR\0\u{1}HOME\0\u{1}TASK_DETAIL\0\u{1}LANDING\0\u{1}USAGE\0\u{1}EDITOR\0\u{1}CPU_HISTORY\0\u{1}DISK_HISTORY\0\u{1}RELEASES\0\u{1}RELEASE\0\u{1}DOWNLOADS\0\u{1}TASK_GRAPH\0\u{1}LANDED\0\u{1}TIMELINE\0\u{1}TESTING_PAUSE_OPTIONS\0\u{1}PROJECTS\0\u{1}DIAGNOSIS\0")
 }
 
 nonisolated extension Mason_V1_ResumeKind: SwiftProtobuf._ProtoNameProviding {
@@ -9294,7 +9362,7 @@ nonisolated extension Mason_V1_Hello: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Subscribe"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0\u{1}projects\0\u{1}session\0\u{1}release\0\u{3}downloads_by\0\u{3}downloads_other\0\u{3}timeline_span_ms\0\u{3}graph_layout\0\u{3}graph_expanded\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}views\0\u{1}project\0\u{1}task\0\u{3}editor_step\0\u{3}cpu_span_ms\0\u{3}disk_span_ms\0\u{3}row_bodies\0\u{1}projects\0\u{1}session\0\u{1}release\0\u{3}downloads_by\0\u{3}downloads_other\0\u{3}timeline_span_ms\0\u{3}graph_layout\0\u{3}graph_expanded\0\u{1}diagnosis\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -9317,6 +9385,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
       case 13: try { try decoder.decodeSingularUInt64Field(value: &self.timelineSpanMs) }()
       case 14: try { try decoder.decodeSingularStringField(value: &self.graphLayout) }()
       case 15: try { try decoder.decodeRepeatedUInt64Field(value: &self.graphExpanded) }()
+      case 16: try { try decoder.decodeSingularStringField(value: &self.diagnosis) }()
       default: break
       }
     }
@@ -9368,6 +9437,9 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if !self.graphExpanded.isEmpty {
       try visitor.visitPackedUInt64Field(value: self.graphExpanded, fieldNumber: 15)
     }
+    if !self.diagnosis.isEmpty {
+      try visitor.visitSingularStringField(value: self.diagnosis, fieldNumber: 16)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -9387,6 +9459,7 @@ nonisolated extension Mason_V1_Subscribe: SwiftProtobuf.Message, SwiftProtobuf._
     if lhs.timelineSpanMs != rhs.timelineSpanMs {return false}
     if lhs.graphLayout != rhs.graphLayout {return false}
     if lhs.graphExpanded != rhs.graphExpanded {return false}
+    if lhs.diagnosis != rhs.diagnosis {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -11819,7 +11892,7 @@ nonisolated extension Mason_V1_Error: SwiftProtobuf.Message, SwiftProtobuf._Mess
 
 nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".View"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}header\0\u{1}sidebar\0\u{1}home\0\u{3}task_detail\0\u{1}landing\0\u{1}usage\0\u{1}editor\0\u{3}cpu_history\0\u{3}disk_history\0\u{1}releases\0\u{1}release\0\u{1}downloads\0\u{3}task_graph\0\u{1}landed\0\u{1}timeline\0\u{3}testing_pause_options\0\u{1}projects\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}header\0\u{1}sidebar\0\u{1}home\0\u{3}task_detail\0\u{1}landing\0\u{1}usage\0\u{1}editor\0\u{3}cpu_history\0\u{3}disk_history\0\u{1}releases\0\u{1}release\0\u{1}downloads\0\u{3}task_graph\0\u{1}landed\0\u{1}timeline\0\u{3}testing_pause_options\0\u{1}projects\0\u{1}diagnosis\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12048,6 +12121,19 @@ nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._Messa
           self.body = .projects(v)
         }
       }()
+      case 18: try {
+        var v: Mason_V1_DiagnosisView?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .diagnosis(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .diagnosis(v)
+        }
+      }()
       default: break
       }
     }
@@ -12126,6 +12212,10 @@ nonisolated extension Mason_V1_View: SwiftProtobuf.Message, SwiftProtobuf._Messa
     case .projects?: try {
       guard case .projects(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 17)
+    }()
+    case .diagnosis?: try {
+      guard case .diagnosis(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 18)
     }()
     case nil: break
     }
@@ -24107,6 +24197,96 @@ nonisolated extension Mason_V1_ReleaseHistoryRow: SwiftProtobuf.Message, SwiftPr
     if lhs.version != rhs.version {return false}
     if lhs.builds != rhs.builds {return false}
     if lhs.publicBuild != rhs.publicBuild {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_DiagnosisView: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".DiagnosisView"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}task\0\u{1}subject\0\u{1}state\0\u{1}verdict\0\u{3}ran_on\0\u{3}started_ms\0\u{3}ended_ms\0\u{1}transcript\0\u{1}card\0\u{3}chat_session\0\u{1}kind\0\u{1}missing\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.id) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.task) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.subject) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.state) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.verdict) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.ranOn) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.startedMs) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.endedMs) }()
+      case 9: try { try decoder.decodeRepeatedMessageField(value: &self.transcript) }()
+      case 10: try { try decoder.decodeSingularStringField(value: &self.card) }()
+      case 11: try { try decoder.decodeSingularUInt64Field(value: &self.chatSession) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 13: try { try decoder.decodeSingularBoolField(value: &self.missing) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.id.isEmpty {
+      try visitor.visitSingularStringField(value: self.id, fieldNumber: 1)
+    }
+    if self.task != 0 {
+      try visitor.visitSingularUInt64Field(value: self.task, fieldNumber: 2)
+    }
+    if !self.subject.isEmpty {
+      try visitor.visitSingularStringField(value: self.subject, fieldNumber: 3)
+    }
+    if !self.state.isEmpty {
+      try visitor.visitSingularStringField(value: self.state, fieldNumber: 4)
+    }
+    if !self.verdict.isEmpty {
+      try visitor.visitSingularStringField(value: self.verdict, fieldNumber: 5)
+    }
+    if !self.ranOn.isEmpty {
+      try visitor.visitSingularStringField(value: self.ranOn, fieldNumber: 6)
+    }
+    if self.startedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.startedMs, fieldNumber: 7)
+    }
+    if self.endedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.endedMs, fieldNumber: 8)
+    }
+    if !self.transcript.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.transcript, fieldNumber: 9)
+    }
+    if !self.card.isEmpty {
+      try visitor.visitSingularStringField(value: self.card, fieldNumber: 10)
+    }
+    if self.chatSession != 0 {
+      try visitor.visitSingularUInt64Field(value: self.chatSession, fieldNumber: 11)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 12)
+    }
+    if self.missing != false {
+      try visitor.visitSingularBoolField(value: self.missing, fieldNumber: 13)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_DiagnosisView, rhs: Mason_V1_DiagnosisView) -> Bool {
+    if lhs.id != rhs.id {return false}
+    if lhs.task != rhs.task {return false}
+    if lhs.subject != rhs.subject {return false}
+    if lhs.state != rhs.state {return false}
+    if lhs.verdict != rhs.verdict {return false}
+    if lhs.ranOn != rhs.ranOn {return false}
+    if lhs.startedMs != rhs.startedMs {return false}
+    if lhs.endedMs != rhs.endedMs {return false}
+    if lhs.transcript != rhs.transcript {return false}
+    if lhs.card != rhs.card {return false}
+    if lhs.chatSession != rhs.chatSession {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.missing != rhs.missing {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
