@@ -1095,6 +1095,8 @@ fn diagnose(
     let (agent, eff) = crate::jobs::session_agent(&c);
     let (spec, mut ran_on) = session_spec(&text, wt, &c.project, &eff, agent.provider);
     mark.ran_on(&ran_on);
+    // The agent's messages and calls, kept as they happen for the DIAGNOSIS view (task 3291).
+    let rec = crate::diagview::Recorder::begin(d, task.0, "task", "", &ran_on);
     let adapter = crate::jobs::adapter(&c);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // The quote must be in what the agent was given or can read: the failure, the task and
@@ -1155,6 +1157,7 @@ fn diagnose(
         spec.tool_timeout = std::time::Duration::from_secs(120);
         spec.deadline = Some(std::time::Duration::from_secs(900));
         spec.run_key = Some(key);
+        spec.on_agent_event = Some(rec.hook());
         // The same session slot an agent step takes; the diagnosis waits for it like any request
         // (until the task closes or the wait is too long) and gives it back when it ends.
         let Ok(slot) = crate::jobs::acquire_llm(&c) else {
@@ -1199,6 +1202,7 @@ fn diagnose(
             let (spec2, ran2) =
                 repeat_session_spec(&text, wt, &c.project, &eff, agent.provider);
             mark.ran_on(&ran2);
+            rec.ran_on(&ran2);
             match attempt(spec2, "alt") {
                 Ok(r) => {
                     if let Some(said) = crate::agentbin::could_not_start(&r.end) {
@@ -2171,6 +2175,65 @@ fn applied_alerts(d: &Daemon) -> Vec<(String, String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use mason_adapter_api::AgentEvent;
+    use std::sync::{Arc, Mutex};
+
+    fn writer_in(dir: &std::path::Path) -> Arc<Mutex<crate::diagview::Writer>> {
+        Arc::new(Mutex::new(crate::diagview::Writer::new(dir)))
+    }
+
+    #[test]
+    fn a_diagnosis_session_appends_its_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = Arc::new(Mutex::new(0usize));
+        let s2 = seen.clone();
+        let hook = crate::diagview::sink(
+            writer_in(dir.path()),
+            Arc::new(move |_| *s2.lock().unwrap() += 1),
+        );
+        hook(&AgentEvent::Text("I will read the log".into()));
+        hook(&AgentEvent::Model("opus".into()));
+        hook(&AgentEvent::ToolCall {
+            name: "Read".into(),
+            summary: "build.log".into(),
+        });
+        hook(&AgentEvent::ToolError {
+            tool: "Bash".into(),
+            command: "cargo".into(),
+            exit: Some(101),
+            line: "error[E0308]".into(),
+        });
+        let lines = crate::diagview::read_lines(dir.path());
+        let kinds: Vec<(&str, u64)> = lines.iter().map(|l| (l.kind.as_str(), l.id)).collect();
+        assert_eq!(kinds, [("agent", 1), ("tool", 2), ("tool", 3)]);
+        assert_eq!(lines[1].text, "Read: build.log");
+        assert!(lines[2].text.contains("exit 101"));
+        assert_eq!(*seen.lock().unwrap(), 3);
+        // One JSON line per event in the file, appended.
+        let raw = std::fs::read_to_string(dir.path().join("transcript.jsonl")).unwrap();
+        assert_eq!(raw.lines().count(), 3);
+    }
+
+    #[test]
+    fn transcript_tool_output_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = crate::diagview::sink(writer_in(dir.path()), Arc::new(|_| {}));
+        let big = format!(
+            "HEAD-MARK{}TAIL-MARK",
+            "x".repeat(5 * crate::diagview::TOOL_MAX)
+        );
+        hook(&AgentEvent::ToolCall {
+            name: "Bash".into(),
+            summary: big,
+        });
+        let lines = crate::diagview::read_lines(dir.path());
+        assert_eq!(lines.len(), 1);
+        let t = &lines[0].text;
+        assert!(t.len() <= crate::diagview::TOOL_MAX + 100, "{}", t.len());
+        assert!(t.starts_with("Bash: HEAD-MARK") && t.ends_with("TAIL-MARK"));
+        assert!(t.contains("bytes dropped"));
+    }
+
     #[test]
     fn diagnose_model_is_the_preferred_providers_only() {
         use crate::config::Provider;
