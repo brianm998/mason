@@ -444,10 +444,11 @@ mod tests {
                 "{}: the default allowlist lacks its API host",
                 a.name
             );
-            // The bin key the entry names must be one the project file reads.
+            // The bin key the entry names must be one the project file reads. It goes before
+            // `text`, which ends inside the `[agent_env]` table.
             let keyed = crate::config::parse_project(
                 "fx",
-                &format!("{text}\n{} = \"/x/{}\"\n", a.bin_key, a.name),
+                &format!("{} = \"/x/{}\"\n{text}", a.bin_key, a.name),
             )
             .unwrap();
             assert_eq!(

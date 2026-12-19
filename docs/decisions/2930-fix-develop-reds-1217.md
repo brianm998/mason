@@ -253,3 +253,13 @@ script's scripted agent filed its owner-action task without one, so only the cod
 tasks". The fake agent's `file_task` call now carries a `summary`; the script's checks are unchanged
 (two tasks listed, both by title, the session survives a restart). Reproduced on marmot before the
 change; it passes after.
+
+## 2026-12-18 part C
+
+### Red 7: `adapter_registry::tests::every_registered_adapter_works_for_a_default_project`
+
+Merge: b3f76ebcdb (the test's text, via the t3151 develop merges 3a5c07eed4 and 81fc07cc8e). The test
+builds a project text ending `[agent_env]\nPATH = ...` and appended `claude_bin = "/x/claude"` after it,
+so TOML read the key as an `agent_env` entry and `ProjectCfg.claude_bin` was None (left None, right
+Some). The code is right and the test was wrong from the start. The key is now put before the text,
+at the top level. The assertion is unchanged and as tight as before. It passes on marmot.
