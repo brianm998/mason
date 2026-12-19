@@ -9724,6 +9724,7 @@ mod tests {
         let roots = tempfile::tempdir().unwrap();
         let rec = roots.path().join("covmap-x.remote");
         State {
+            sha: "abc".into(),
             ref_name: "mason/run/proj/cabc-orphan".into(),
             run_id: Some(2),
             released: true,
@@ -9750,6 +9751,7 @@ mod tests {
         let rec = roots.path().join("covmap-y.remote");
         let other = roots.path().join("covmap-z.remote");
         State {
+            sha: "abc".into(),
             ref_name: "mason/run/proj/c-y".into(),
             run_id: Some(7),
             released: true,
@@ -9757,6 +9759,7 @@ mod tests {
         }
         .save(&rec);
         State {
+            sha: "abc".into(),
             ref_name: "mason/run/proj/c-z".into(),
             run_id: Some(8),
             ..Default::default()
@@ -9778,6 +9781,7 @@ mod tests {
         let logs = tempfile::tempdir().unwrap();
         let rec = logs.path().join("covmap-abc.remote");
         let mut st = State {
+            sha: "abc".into(),
             ref_name: "mason/run/proj/c-covmap-abc".into(),
             run_id: Some(5),
             released: true,
