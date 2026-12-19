@@ -67,6 +67,10 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: what the daemon and the exit-scripts suite run to tell a cargo-only change",
     ),
     (
+        "docs/exit-scripts/cargo-manifest*.txt",
+        "gates: exit-test cargo manifest",
+    ),
+    (
         "scripts/record-exit-weights.sh",
         "gates: the exit-scripts suite's timing record",
     ),

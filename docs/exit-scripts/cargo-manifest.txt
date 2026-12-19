@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The cargo test lines of exit scripts, one row each (#2882, step F2 of docs/exit-scripts/plan.md).
+#   sNNNN <package> <target> <filter...>
+# <package>: the `-p` values, joined with commas. <target>: the rest of the target selection
+# (`--lib`, `--test it`, `--bin x`), `-` for none. <filter>: the words after `--`, each of which must
+# match a `test NAME ... ok` line of the cargo-workspace run and none that failed or was ignored
+# (scripts/cargo-only.sh manifest). A row whose script was deleted is checked while its id is in
+# docs/exit-scripts/cargo-manifest-retired.txt. A line that cannot be a row stays in its script.
+s244 mason-daemon --lib a_slot_held_outside_the_broker_is_not_granted_again
+s1055 mason-daemon --lib config:: node_serve:: nodes:: thermal:: node_doctor:: node_runtime:: node_client::
+s1056 mason-daemon --lib node_run:: node_exec:: node_serve:: nodes:: place::
+s1058 mason-daemon --test nodes remote_runs
+s1059 mason-daemon --lib update_plan::
+s1063 mason-daemon --lib a_304_changes_nothing_and_asks_for_nothing_more
+s1115 mason-daemon --lib node_doctor:: node_run:: node_runtime::
+s1187 mason-daemon --lib green_runs_do_not_spend reds_add_up conflict_runs_do_not_count an_approval_step_counts_only
+s1206 mason-daemon --lib recovery::tests diagnose::tests
+s1206 mason-adapter-api --lib contract::tests
+s1287 mason-daemon --lib agentbin:: diagnose::
+s1287 mason-adapters --lib start_failure_tests::
+s1287 mason-pipeline --bin mason doctor::
+s1321 mason-daemon --test it health_facts_total_a_steps_capacity_waits_from_the_log
+s1323 mason-core --lib full_test::tests::
+s1343 mason-daemon --lib triageguard:: introspect::tests::
+s1343 mason-adapter-api --lib triage
+s1349 mason-daemon --bin masond max_runners the_dispatch_carries the_scheduled_full_test_is_shown
+s1471 mason-core --lib full_test::tests::
+s1518 mason-daemon --lib agentwait::tests
+s1518 mason-pipeline --bin mason agents_and_github_lines
+s1631 mason-daemon --bin masond max_macos_runners a_waiting_macos_request
+s1631 mason-daemon --test it a_full_run_goes_without_its_macos_legs a_full_run_keeps_its_macos_legs
+s1646 mason-daemon --test it run_check_kinds
+s1646 mason-daemon --lib check_view_tests affected::tests::unit_picks
+s1752 mason-daemon --lib notices::
+s1752 mason-plugins --lib manifest::
+s1752 mason-plugins --test kit notice
+s1752 mason-pipeline --bin mason notice_tests::
+s1822 mason-daemon --lib node_mem::tests memory_readings_refuse
+s1822 mason-daemon --lib settings_travel_as_json
+s1822 mason-daemon --test it node_leftovers
+s2046 mason-daemon --test it branch_manifest
+s2047 mason-releases --lib assets:: visibility::
+s2099 mason-daemon --lib diagnose::tests::the_prompt_lists_related diagnose::tests::needles_are diagnose::tests::a_duplicate_refusal
+s2113 mason-daemon --lib replies::tests
+s2180 mason-adapter-api --lib card::tests
+s2180 mason-daemon --lib stepcheck::tests newproject_steps::tests
+s2198 mason-daemon --test it ci_jobs_pay
+s2207 mason-daemon --test it weakening_answer
+s2211 mason-daemon --test it weakening_answer
+s2228 mason-daemon --lib provider_level:: pressure:: providers::
+s2242 mason-daemon --lib proxy:: providers::
+s2279 mason-daemon --lib autoquarantine::
+s2279 mason-daemon --test it flaky_probation::
+s2285 mason-daemon --test it landing_client_tier::
+s2312 mason-daemon --test it landing_split_recheck::
+s554 mason-core --lib health::
+s559 mason-daemon --lib taskcache::tests
+s594 mason-step-host --test host launch
+s644 mason-daemon --lib sched::tests
+s666 mason-daemon --test it a_scoped_run_check an_unscoped_run_check after_a_red_full_run
+s746 mason-daemon --lib iso_times_and_ref_names a_skip_while_queued_or_running a_second_task_changing_only_crate_b
+s746 mason-daemon --test it a_pr_wait_shows_the_hosts_checks a_draining_update_stops_a_red_batch a_hot_die_holds_further_machine_work
+s746 mason-pipeline --bin mason no_tracked_file_but_the_definition_is_unmapped a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names
+s754 mason-daemon --test scheduling an_agent_whose_check_is_on_github
+s754 mason-pipeline --bin mason agents_and_github_lines
+s800 mason-core --lib ci_watch::
+s807 mason-pipeline - doctor_reports_missing_llvm_tools
+s871 mason-testing --lib narrow::tests::file_and_path_placeholders narrow::tests::a_split_unit_gives
+s871 mason-definition --test testing_tables a_pytest_suite_narrowed
+s930 mason-daemon --test it suites_schedule::
+s989 mason-store --test store partial_baseline red_sightings
+s989 mason-daemon --lib redwatch::tests knownred::tests rerun::tests fixsync::tests
+s989 mason-daemon --test it red_develop
+s2402 mason-daemon --test it files_already_at_the_values_bump_nothing_and_tag_the_base
+s2402 mason-daemon --test it a_ready_build_bumps_pushes_and_leaves_a_draft_made_before_the_tag
+s2405 mason-store --lib codec::tests
+s2405 mason-daemon --lib update::tests
+s2405 mason-daemon --test it schema_rollback
+s2457 mason-daemon --lib protect::tests::the_protected_hash_follows_only_the_protected_hunks
+s2470 mason-daemon --lib node_serve::tests::swap_over_limit
+s2470 mason-daemon --lib node_serve::tests::memory_readings_refuse
+s2470 mason-daemon --test it node_leftovers
+s2576 mason-daemon --test it weakening_reask
+s2576 mason-daemon --test it reask_hold
+s263 mason-daemon --test it a_skip_ends_the_wait_for_a_build_slot_and_takes_no_slot
+s264 mason-daemon --test scheduling skipping_the_test_step_ends_a_waiting_run_check_and_runs_nothing
+s271 mason-daemon --test it paying_a_debt_writes_in_the_projects_test_command
+s2760 mason-daemon --test it split_delta_after_early_land::
+s2780 mason-adapters --test codex a_refused_effort a_supported_effort a_second_refusal
+s2780 mason-adapters --lib refused_effort the_efforts_are_the_current
+s2802 mason-daemon --lib whole_every::tests
+s2802 mason-daemon --test it whole_once_per_split::
+s2849 mason-daemon --lib git_credentials_tests
+s2849 mason-daemon --test it git_credentials::
+s2881 mason-daemon --lib infra_no_result_tests
+s2899 mason-daemon --test it settings_in_flight
+s2903 mason-daemon --test it landing_config_hold
+s2909 mason-daemon --test it trust_review
+s2948 mason-daemon --test it landing_abandon::
+s2948 mason-core - access::
+s3068 mason-daemon --test it trust_review_paths
+s422 mason-scheduler --test properties short_work_runs_while_the_machine_drains_and_long_or_unknown_work_waits nothing_passes_a_waiting_exclusive_request_when_a_holder_has_no_estimate
+s502 mason-scheduler --test properties a_busy_syspolicyd_holds_only_a_further_compile
+s502 mason-daemon --test it limits::a_busy_syspolicyd_holds_further_compiles_but_never_the_first
+s502 mason-daemon --lib policyd::tests
+s521 mason-daemon --lib lint_places
+s525 mason-daemon --lib fixsync::tests
+s527 mason-scheduler --lib explain::tests
+s527 mason-daemon --lib sched::tests::ten_compiles_behind_a_waiting_exclusive_lease_all_name_it sched::tests::a_gate_holding_most_waiting_work_is_the_queue_summary
+s527 mason-daemon --lib waitview
+s527 mason-pipeline - the_hook_wraps_builds_and_leaves_everything_else
+s3128 mason-daemon --test it trust_review_view

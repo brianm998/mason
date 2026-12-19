@@ -1736,6 +1736,15 @@ impl ReconcileEnv for DaemonReconcileEnv<'_> {
 
     fn cancel(&self, repo: &str, run: u64) -> Option<String> {
         let gh = &self.sources.iter().find(|(r, _)| r.repo == repo)?.1;
+        // A record that still names the run (a released one) learns who cancels it, so its
+        // no-artifact message does not say "not by MASON".
+        let roots = record_roots(
+            self.d,
+            self.now,
+            true,
+            standing_record_roots(&self.d.cfg.landing_dir(), &self.d.cfg.data_dir),
+        );
+        note_cancel(&roots, Some(run), None, RECONCILE_CANCEL_BY);
         let r = cancel_unowned_run(gh, run)?;
         // The ref goes with it, through a project whose remote is this repository.
         for p in self.d.projects().values() {
@@ -2877,8 +2886,18 @@ pub fn live_run_ids(dir: &Path, prefix: &str) -> Vec<String> {
                 return None;
             }
             let st = State::load(&p)?;
-            (!st.collected && !st.cancel_pending && !st.ref_deleted && !st.ref_name.is_empty())
-                .then_some((st.pushed_ms, id))
+            // A coverage-map run the reaper released after GitHub finished it, before anyone
+            // read its shard artifacts, is still to be collected: they outlive the ref. A run
+            // that was cancelled (by anyone MASON recorded) has no artifacts to read.
+            let unread_map = id.starts_with("covmap-")
+                && st.released
+                && st.run_id.is_some()
+                && st.cancelled_by.is_empty();
+            (!st.collected
+                && !st.cancel_pending
+                && (!st.ref_deleted || unread_map)
+                && !st.ref_name.is_empty())
+            .then_some((st.pushed_ms, id))
         })
         .collect();
     found.sort();
@@ -6558,6 +6577,41 @@ pub fn reap_unrecorded(
     now_s: u64,
     grace_s: u64,
 ) -> Vec<String> {
+    reap_unrecorded_in(site, project, recorded, now_s, grace_s, &[])
+}
+
+/// `cancelled_by` of a run the backstop cancels.
+pub const REAP_UNRECORDED_CANCEL_BY: &str = "backstop (reap_unrecorded)";
+
+/// `cancelled_by` of a run the reconcile cancels.
+pub const RECONCILE_CANCEL_BY: &str = "reconcile (own run no record names)";
+
+/// Write `by` into every record under `roots` that names run `run_id` or ref `ref_name`, so the
+/// no-artifact message of that run says who cancelled it. Returns how many were written.
+fn note_cancel(roots: &[PathBuf], run_id: Option<u64>, ref_name: Option<&str>, by: &str) -> usize {
+    let mut n = 0;
+    for (p, mut st) in load_records(roots) {
+        let hit = run_id.is_some_and(|r| st.run_id == Some(r))
+            || ref_name.is_some_and(|r| !r.is_empty() && st.ref_name == r);
+        if hit {
+            st.cancelled_by = by.into();
+            st.save(&p);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// [`reap_unrecorded`], writing `cancelled_by=backstop` into any record under `roots` that still
+/// names a run before that run is cancelled.
+pub fn reap_unrecorded_in(
+    site: &Site,
+    project: &str,
+    recorded: &std::collections::HashSet<String>,
+    now_s: u64,
+    grace_s: u64,
+    roots: &[PathBuf],
+) -> Vec<String> {
     let tag = &site.owner_tag;
     if tag.is_empty() {
         return vec![];
@@ -6585,6 +6639,7 @@ pub fn reap_unrecorded(
         if !old {
             continue;
         }
+        note_cancel(roots, Some(r.id), Some(&r.branch), REAP_UNRECORDED_CANCEL_BY);
         match site.gh.cancel_own_run(&r) {
             Ok(()) => {
                 tracing::info!(
@@ -6899,7 +6954,7 @@ pub fn reap_untracked(d: &Arc<Daemon>) {
                 continue;
             };
             let grace_s = orphan_after_ms(&site) / 1000;
-            for line in reap_unrecorded(&site, &id, &recorded, now / 1000, grace_s) {
+            for line in reap_unrecorded_in(&site, &id, &recorded, now / 1000, grace_s, &roots) {
                 tracing::info!(project = %id, "backstop cancelled {line}");
             }
         }
@@ -9650,6 +9705,99 @@ mod tests {
         assert!(reap_unrecorded(&s, "proj", &recorded, now_s, 1800).is_empty());
         assert!(reap_unrecorded(&s, "proj", &recorded, now_s, 1800).is_empty());
         assert!(gh.cancels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reap_unrecorded_records_who_cancelled_the_run() {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let mut s = site(&r, gh.clone(), clock(), false);
+        s.owner_tag = "cabc".into();
+        let now_s = parse_iso("2026-11-27T12:00:00Z").unwrap();
+        *gh.status_runs.lock().unwrap() = vec![serde_json::json!({"id": 2,
+            "status": "in_progress", "head_branch": "mason/run/proj/cabc-orphan",
+            "html_url": "", "created_at": "2026-11-27T10:00:00Z"})];
+        // A released record still names the run: it is told who cancels it.
+        let roots = tempfile::tempdir().unwrap();
+        let rec = roots.path().join("covmap-x.remote");
+        State {
+            sha: "abc".into(),
+            ref_name: "mason/run/proj/cabc-orphan".into(),
+            run_id: Some(2),
+            released: true,
+            ref_deleted: true,
+            ..Default::default()
+        }
+        .save(&rec);
+        let recorded = std::collections::HashSet::new();
+        let gone = reap_unrecorded_in(
+            &s,
+            "proj",
+            &recorded,
+            now_s,
+            1800,
+            &[roots.path().to_path_buf()],
+        );
+        assert_eq!(gone.len(), 1);
+        assert_eq!(State::load(&rec).unwrap().cancelled_by, REAP_UNRECORDED_CANCEL_BY);
+    }
+
+    #[test]
+    fn a_reconcile_cancel_records_who_cancelled_the_run() {
+        let roots = tempfile::tempdir().unwrap();
+        let rec = roots.path().join("covmap-y.remote");
+        let other = roots.path().join("covmap-z.remote");
+        State {
+            sha: "abc".into(),
+            ref_name: "mason/run/proj/c-y".into(),
+            run_id: Some(7),
+            released: true,
+            ..Default::default()
+        }
+        .save(&rec);
+        State {
+            sha: "abc".into(),
+            ref_name: "mason/run/proj/c-z".into(),
+            run_id: Some(8),
+            ..Default::default()
+        }
+        .save(&other);
+        let n = note_cancel(
+            &[roots.path().to_path_buf()],
+            Some(7),
+            None,
+            RECONCILE_CANCEL_BY,
+        );
+        assert_eq!(n, 1);
+        assert_eq!(State::load(&rec).unwrap().cancelled_by, RECONCILE_CANCEL_BY);
+        assert!(State::load(&other).unwrap().cancelled_by.is_empty());
+    }
+
+    #[test]
+    fn a_covmap_run_the_reaper_released_unread_is_still_live_until_collected() {
+        let logs = tempfile::tempdir().unwrap();
+        let rec = logs.path().join("covmap-abc.remote");
+        let mut st = State {
+            sha: "abc".into(),
+            ref_name: "mason/run/proj/c-covmap-abc".into(),
+            run_id: Some(5),
+            released: true,
+            ref_deleted: true,
+            ..Default::default()
+        };
+        st.save(&rec);
+        assert_eq!(live_run_ids(logs.path(), "covmap-"), vec!["covmap-abc"]);
+        // Cancelled by MASON, or collected: nothing to read.
+        st.cancelled_by = "limit".into();
+        st.save(&rec);
+        assert!(live_run_ids(logs.path(), "covmap-").is_empty());
+        st.cancelled_by.clear();
+        st.collected = true;
+        st.save(&rec);
+        assert!(live_run_ids(logs.path(), "covmap-").is_empty());
     }
 
     #[test]

@@ -11,7 +11,6 @@ test -s docs/nodes.md
 grep -q 'mason node add' docs/nodes.md
 grep -q 'mason node doctor' docs/nodes.md
 grep -q 'export-runtime' docs/nodes.md
-cargo test -q -p mason-daemon --lib -- config:: node_serve:: nodes:: thermal:: node_doctor:: node_runtime:: node_client::
 cargo test -q -p mason-store --test nodes
 # The exit test proper: two daemons, separate data and configuration directories.
 cargo test -q -p mason-daemon --test nodes

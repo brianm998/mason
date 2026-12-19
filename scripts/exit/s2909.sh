@@ -5,7 +5,6 @@
 # for the owner.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -p mason-daemon --test it -- trust_review
 f=crates/daemon/src/selfguard.rs
 gate=$(grep -n '^fn gate_with' "$f" | cut -d: -f1)
 review=$(grep -n 'agent_review(c, &cfg' "$f" | head -1 | cut -d: -f1)

@@ -5,6 +5,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q 'fn comments' crates/adapter-api/src/service.rs
-cargo test -q -p mason-daemon --lib -- replies::tests
 cargo test -q -p mason-daemon --test it replies::
 echo "s2113 passed"

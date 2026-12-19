@@ -26,6 +26,20 @@
 #                              not run: the same tree and the same test name answer the line. The
 #                              others run with MASON_CARGO_ONLY_CARGO_ARGS (the suite's runner
 #                              `--config`) right after `cargo test`, to reuse the suite's build.
+#   cargo-only.sh manifest [--retired] [--narrowed] ID_OR_PATH...
+#                              checks the rows of docs/exit-scripts/cargo-manifest.txt (#2882) of the
+#                              named exit scripts: `sNNNN <package> <target> <filter>`, the cargo test
+#                              lines moved out of mixed scripts. With a log (MASON_CARGO_ONLY_RUN_LOG,
+#                              else MASON_CARGO_RUN_LOG) a row passes only when each filter matches a
+#                              `test NAME ... ok` line and no failed or ignored one (covered_by_run); a
+#                              row with no such line is `MASON-CARGO-ONLY sNNNN FAILED (manifest row
+#                              ... matched no passing test)`, never a pass. With no log each row runs
+#                              once through `cargo test` (the shim on PATH in the runners). A script
+#                              whose rows all pass prints `test cargo-manifest/sNNNN ... ok`. With
+#                              --retired the rows of ids in cargo-manifest-retired.txt whose script no
+#                              longer exists are checked too, when there is a log; one the log lacks (a narrowed run) runs through cargo. The file is read
+#                              from this script's own tree (the base commit's, under MASON_GATES).
+#                              `run` checks the rows of the scripts it selected and the retired ones.
 #   cargo-only.sh shim DIR     writes an executable `cargo` into DIR (decision 2657). It runs the real
 #                              cargo (MASON_REAL_CARGO, else the first other `cargo` on PATH) and, for
 #                              `cargo [+toolchain] test` without --no-run/--list/--help/--version, adds up
@@ -65,6 +79,15 @@ covered_by_run() {
   return 0
 }
 
+# Does the manifest hold rows of script FILE (#2882)? Such a script is not only cargo lines any more:
+# `valid` and `covers` say no, so a runner never passes it as answered by the cargo run without its rows.
+has_rows() {
+  local mf id
+  mf=${MASON_CARGO_MANIFEST:-$(cd "$(dirname "$0")" && pwd)/../docs/exit-scripts/cargo-manifest.txt}
+  id=$(basename "$1" .sh)
+  [ -f "$mf" ] && awk -v id="$id" '$1 == id {f = 1} END {exit !f}' "$mf"
+}
+
 # `covers FILE`: a valid marked script every cargo line of which is answered by the log named by
 # MASON_CARGO_RUN_LOG (decision 2751). Exit 0 when so. The log must exist and be non-empty.
 covers() {
@@ -72,6 +95,7 @@ covers() {
   tab=$(printf '\t')
   [ -n "$log" ] && [ -s "$log" ] || return 1
   [ -z "$(problems "$f")" ] || return 1
+  ! has_rows "$f" || return 1
   while IFS= read -r l; do
     [ -n "$l" ] || continue
     n=$((n + 1))
@@ -180,7 +204,7 @@ run_line() {
   out=$(mktemp)
   l=$(printf '%s\n' "$l" | sed -E 's/ (-q|--quiet)( |$)/ /g')
   l=$(with_args "$l")
-  eval "$l" > "$out" 2>&1; rc=$?
+  eval "$l" > "$out" 2>&1 </dev/null; rc=$?
   cat "$out"
   if [ $rc -ne 0 ]; then echo "a cargo test line failed: $l" >> "$bad"
   else
@@ -232,6 +256,79 @@ EOT
 $again
 EOT
   return 0
+}
+
+# `manifest [--retired] ID_OR_PATH...` (#2882): see the header. Exit 1 when a row failed.
+manifest() {
+  local top here mf rf want= a id log retired=0 narrowed=0 bad=0 pk tg filt row f l work rows rid
+  here=$(cd "$(dirname "$0")" && pwd)
+  mf=${MASON_CARGO_MANIFEST:-$here/../docs/exit-scripts/cargo-manifest.txt}
+  if [ ! -f "$mf" ] && [ -z "${MASON_CARGO_MANIFEST:-}" ]; then
+    # A gate snapshot may hold only scripts/: fall back to the checkout's own manifest.
+    top=$(git rev-parse --show-toplevel 2>/dev/null) || top=
+    [ -n "$top" ] && [ -f "$top/docs/exit-scripts/cargo-manifest.txt" ] && mf=$top/docs/exit-scripts/cargo-manifest.txt
+  fi
+  rf=${MASON_CARGO_MANIFEST_RETIRED:-$(dirname "$mf")/cargo-manifest-retired.txt}
+  if [ ! -f "$mf" ]; then
+    # A manifest named by MASON_CARGO_MANIFEST that is not there is an error, never a pass; a tree
+    # with no manifest at all (a scratch repository) has no rows.
+    [ -z "${MASON_CARGO_MANIFEST:-}" ] && return 0
+    echo "MASON-CARGO-ONLY manifest FAILED (no manifest file at $mf)"
+    return 1
+  fi
+  cd "$(git rev-parse --show-toplevel)" || { echo "MASON-CARGO-ONLY manifest FAILED (not in a git tree)"; return 1; }
+  log=${MASON_CARGO_ONLY_RUN_LOG:-${MASON_CARGO_RUN_LOG:-}}
+  [ -n "$log" ] && [ -s "$log" ] || log=
+  for a in "$@"; do
+    if [ "$a" = --retired ]; then retired=1; continue; fi
+    if [ "$a" = --narrowed ]; then narrowed=1; continue; fi
+    id=$(basename "$a" .sh)
+    case " $want " in *" $id "*) ;; *) want="$want $id" ;; esac
+  done
+  if [ $retired -eq 1 ] && [ -n "$log" ] && [ -f "$rf" ]; then
+    while IFS= read -r id; do
+      case "$id" in ''|'#'*) continue ;; esac
+      [ -e "scripts/exit/$id.sh" ] && continue
+      case " $want " in *" $id "*) ;; *) want="$want $id" ;; esac
+    done < "$rf"
+  fi
+  work=$(mktemp -d)
+  for id in $want; do
+    rows=$(awk -v id="$id" '$1 == id' "$mf")
+    [ -n "$rows" ] || continue
+    : > "$work/bad.$id"
+    while read -r rid pk tg filt; do
+      [ -n "$pk" ] || continue
+      [ "$tg" = - ] && tg=
+      # `--test NAME` and `--bin NAME` are two words of the target.
+      case "$tg" in --test|--bin) tg="$tg ${filt%% *}"; filt=${filt#* } ;; esac
+      row="$rid $pk ${tg:--} $filt"
+      if [ -n "$log" ] && covered_by_run "$filt" "$log"; then
+        :
+      elif [ $narrowed -eq 0 ] && [ -n "$log" ] && [ -e "scripts/exit/$id.sh" ]; then
+        # A selected script's row the cargo run did not pass is red, never a pass (#2882).
+        echo "manifest row $row matched no passing test" >> "$work/bad.$id"
+      else
+        # No log, a retired row (its script is deleted) or, with --narrowed (the cargo suite's own
+        # hook, whose run may be narrowed to the change), a row the log lacks: run it. A row that
+        # runs no test is red there too (run_line).
+        l="cargo test"
+        for f in ${pk//,/ }; do l="$l -p $f"; done
+        l="$l${tg:+ $tg} -- $filt"
+        run_line "$l" "$work/bad.$id"
+      fi
+    done <<EOT
+$rows
+EOT
+    if [ -s "$work/bad.$id" ]; then
+      echo "MASON-CARGO-ONLY $id FAILED ($(head -1 "$work/bad.$id"))"
+      bad=1
+    else
+      echo "test cargo-manifest/$id ... ok"
+    fi
+  done
+  rm -rf "$work"
+  return $bad
 }
 
 run() {
@@ -302,6 +399,7 @@ EOT
   done <<EOT
 $keys
 EOT
+  manifest --retired --narrowed $selected || all=1
   while IFS= read -r id; do
     if [ -s "$work/bad.$id" ]; then
       echo "MASON-CARGO-ONLY $id FAILED ($(head -1 "$work/bad.$id"))"
@@ -367,10 +465,11 @@ SHIM
 
 case "${1:-}" in
   shim) shim "${2:?dir}" ;;
-  valid) [ -z "$(problems "${2:?file}")" ] ;;
+  valid) [ -z "$(problems "${2:?file}")" ] && ! has_rows "$2" ;;
   problems) problems "${2:?file}" ;;
   run) run ;;
+  manifest) shift; manifest "$@" ;;
   covers) covers "${2:?file}" ;;
   answer) shift; answer "$@" ;;
-  *) echo "usage: cargo-only.sh valid|problems|covers FILE | run | shim DIR | answer ARGS" >&2; exit 2 ;;
+  *) echo "usage: cargo-only.sh valid|problems|covers FILE | run | manifest [--retired] ID... | shim DIR | answer ARGS" >&2; exit 2 ;;
 esac

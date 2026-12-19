@@ -6,5 +6,4 @@ cd "$(git rev-parse --show-toplevel)"
 if grep -n 'launcher::launching()' crates/daemon/src/attention.rs crates/daemon/src/health.rs; then
   echo "daemon reads the process-wide launcher list"; exit 1
 fi
-cargo test -q -p mason-step-host --test host -- launch
 cargo test -q -p mason-daemon launch_frozen

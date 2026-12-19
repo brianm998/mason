@@ -47,6 +47,8 @@ HAND = {
     PREFIX + "NO_OPEN": ("test hook", "stops `init` opening the monitor; set by tests and an exit script only; checked by hand", "make test-only"),
     PREFIX + "GIT": ("path", "overrides the git program landing runs (git.rs doc comment); set by one test only; checked by hand", "make test-only"),
     PREFIX + "AS": ("trust", "CLI identity sent with a request, beside the `x-mason-as` header review section A says must stop being authority; read in crates/cli; checked by hand", "merge into the principal of P2's plan"),
+    PREFIX + "CARGO_MANIFEST": ("gate", "names the cargo manifest file `cargo-only.sh manifest` reads, so a scratch repository in a test is checked against its own rows (#2882); checked by hand", "make test-only"),
+    PREFIX + "CARGO_MANIFEST_RETIRED": ("gate", "names the list of deleted scripts whose manifest rows still run, for the same scratch repositories (#2882); checked by hand", "make test-only"),
     PREFIX + "TESTS_ALREADY_RAN": ("gate", "set by the daemon for a child so a step does not run the tests twice; a step that sets it skips tests; checked by hand", "keep"),
     PREFIX + "NO_UNHELD_PUSH_TOKEN": ("test hook", "names the token variable gha_no_unheld_push.rs gives the GitHub client to prove a push with no runner units is refused (#3116); a test-only credential name no typed default can hold; checked by hand", "keep"),
     PREFIX + "SLOT_KEY": ("path", "names the node slot a landing batch's checks reuse, `landing-batch-<n>`, sent by the coordinator so they land on the slot that built the batch (s3244); the batch number exists only at run time, so no typed default can hold it; checked by hand", "keep"),

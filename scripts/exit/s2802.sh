@@ -4,7 +4,5 @@
 # its other sub-batches take the normal pick and say so in the batch note.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-daemon --lib -- whole_every::tests
-cargo test -q -p mason-daemon --test it -- whole_once_per_split::
 grep -q 'covers the forced whole_every run for this batch' crates/daemon/src/whole_every.rs
 echo "s2802: all checks passed"

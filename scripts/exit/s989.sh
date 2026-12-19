@@ -8,9 +8,6 @@
 # in three tasks is run at the tip and filed once, or folds the tasks when it passes there.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-store --test store -- partial_baseline red_sightings
-cargo test -q -p mason-daemon --lib -- redwatch::tests knownred::tests rerun::tests fixsync::tests
-cargo test -q -p mason-daemon --test it -- red_develop
 grep -q 'spawn_red_watch' crates/daemon/src/daemon.rs
 grep -q 'redwatch::alerts' crates/daemon/src/attention.rs
 grep -q 'take_red_notes' crates/daemon/src/jobs.rs

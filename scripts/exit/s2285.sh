@@ -13,4 +13,3 @@ awk '
   intier && /^suites *=/ && name ~ /"clients"/ && /"swift-clients"/ && /"compose-clients"/ { found = 1 }
   END { exit found ? 0 : 1 }
 ' "$toml" || { echo "FAIL: $toml has no clients tier naming swift-clients and compose-clients"; exit 1; }
-cargo test -p mason-daemon --test it -- landing_client_tier::

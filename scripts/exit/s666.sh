@@ -10,4 +10,3 @@ for s in "The test step runs the whole workspace" "the full run comes before you
     fi
 done
 cargo test -q -p mason-adapter-api full_with_why_reaches_the_handler_and_why_is_optional
-cargo test -q -p mason-daemon --test it -- a_scoped_run_check an_unscoped_run_check after_a_red_full_run
