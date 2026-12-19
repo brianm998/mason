@@ -70,7 +70,7 @@ s1081.sh	text-lint	-	fn reached ;; !demo && views >= 3 ;; fn a_demo_wait_leaves_
 s1082.sh	cargo-manifest	-p mason-core a_planned_start_is_not_a_restart	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1083.sh	cargo-manifest	-p mason-core health::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1086.sh	text-lint	-	adhoc_exit_start=9960 ;; 'ceiling is 9999'	n	n	-	-
-s1088.sh	cargo-manifest	-p mason-daemon --test it "$name" -- --exact 2>&1) || { echo "$out" >&2; echo "FAILED: $name" >&2; exit 1; } ;; run "ci_cancel::$t"	-	n	n	-	cargo via helper function
+s1088.sh	cargo+text	-p mason-daemon --test it -- --exact "${filters[@]}" 2>&1) || { echo "$out" >&2; echo "FAILED: ci_cancel" >&2; exit 1; }	-	n	n	-	hand-checked
 s1089.sh	cargo-manifest	-p mason-daemon --test it protocol::an_unchanged_view_is_not_sent_again_and_a_changed_one_is	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s109.sh	e2e	-	^! needs_you +.*waits for your approval.*\[$1\]	y	n	-	-
 s1092.sh	e2e	-	$want	y	n	-	mentions docs/stages

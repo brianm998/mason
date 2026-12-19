@@ -284,6 +284,11 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     match crate::suites::pay_repay(d, debt, &run) {
         Ok(how) => closed_or_green(c, fixed, &how),
         Err(e) if e == crate::suites::PAY_CANCELLED => {}
+        // Scripts that never started are no red: the debt stays open, no fix task is sent.
+        Err(e) if e.starts_with(crate::suites::PAY_UNFINISHED) => {
+            c.release_lease();
+            c.fail(e);
+        }
         Err(e) if e.starts_with("still owed") => {
             // Red only on tests the known-red ledger holds with an open fix task: the task
             // waits for that fix instead of going to develop (#3126).
