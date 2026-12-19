@@ -627,24 +627,38 @@ pub(super) fn failing_at_base(
     template: &str,
     tests: &[String],
 ) -> AtBase {
+    let cmd = base_check_command(template, tests);
+    for _ in 0..2 {
+        let tag = format!("t{}", now_ms());
+        let run = run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag);
+        if let Some(answer) = base_answer(run) {
+            return answer;
+        }
+    }
+    AtBase::Unknown
+}
+
+/// The base check's command for named tests: the template with every crash boundary visited, so
+/// a sampled boundary is run, not skipped (#3283).
+pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
     let cmd = template.replace(
         "{tests}",
         &tests.iter().map(|x| quote(x)).collect::<Vec<_>>().join(" "),
     );
-    for _ in 0..2 {
-        let tag = format!("t{}", now_ms());
-        if let Some((failing, _, executed, clean)) =
-            run_on_base(who, c_repo, def, suite, base, lock, dev, &cmd, &tag)
-        {
-            if executed > 0 {
-                return AtBase::Failing(failing);
-            }
-            if clean {
-                return AtBase::NoneSelected;
-            }
-        }
+    with_crash_all(&cmd)
+}
+
+/// What one base run says: `None` when it says nothing (no result, or a skipped crash boundary,
+/// which `run_on_base` reports as no result) and the check must be tried again.
+pub(super) fn base_answer(run: Option<BaseRun>) -> Option<AtBase> {
+    let (failing, _, executed, clean) = run?;
+    if executed > 0 {
+        Some(AtBase::Failing(failing))
+    } else if clean {
+        Some(AtBase::NoneSelected)
+    } else {
+        None
     }
-    AtBase::Unknown
 }
 
 /// The excerpt a ledger-filed task quotes: the captured output of the first failing test (its
@@ -1715,5 +1729,35 @@ mod compiler_errors_block_tests {
         let cut = compiler_errors_block(&log, Some(Path::new("/logs/x.log")));
         assert!(cut.contains("`/logs/x.log`"));
         assert_eq!(compiler_errors_block("ok\n", None), "");
+    }
+}
+
+#[cfg(test)]
+mod crash_base_tests {
+    use super::*;
+
+    #[test]
+    fn a_base_check_of_named_failures_runs_every_crash_boundary() {
+        let cmd = base_check_command(
+            "cargo test -- --exact {tests}",
+            &["a::b".to_string(), "c::d".to_string()],
+        );
+        assert!(cmd.contains("MASON_CRASH_ALL=1"), "{cmd}");
+        assert!(cmd.ends_with("cargo test -- --exact 'a::b' 'c::d'"), "{cmd}");
+    }
+
+    #[test]
+    fn a_skipped_crash_boundary_at_the_base_is_unknown_not_green() {
+        let out = "running 1 test\ncrash boundary host-queue@batch_after_promote is not in this run's sample (MASON_CRASH_ALL=1 visits all)\ntest ok ... ok\n";
+        assert!(skipped_crash_boundary(out));
+        assert!(!skipped_crash_boundary("test x ... ok\n"));
+        // run_on_base gives no result for such a run; twice in a row is Unknown.
+        let answers: Vec<Option<AtBase>> = (0..2).map(|_| base_answer(None)).collect();
+        assert!(answers.iter().all(Option::is_none));
+        // A real result still answers.
+        assert!(matches!(
+            base_answer(Some((vec![], vec![], 1, true))),
+            Some(AtBase::Failing(f)) if f.is_empty()
+        ));
     }
 }
