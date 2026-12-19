@@ -4,6 +4,4 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-exit-guards.sh
-cargo test -q -p mason-daemon --test it -- weakening_reask
-cargo test -q -p mason-daemon --test it -- reask_hold
 echo "s2576 OK"

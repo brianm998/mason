@@ -5,6 +5,4 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || { echo "OK s2780"; exit 0; }
 ! grep -q '"minimal"' crates/definition/src/tiers.rs
-cargo test -p mason-adapters --test codex -- a_refused_effort a_supported_effort a_second_refusal
-cargo test -p mason-adapters --lib -- refused_effort the_efforts_are_the_current
 echo "OK s2780"

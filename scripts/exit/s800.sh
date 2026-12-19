@@ -4,7 +4,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 echo "== 1. the CI watch tests (jobs absent from a push run, full-only reds and fixes)"
-cargo test -q -p mason-core --lib -- ci_watch::
 echo "== 2. the workflow's triggers"
 cargo test -q -p mason-conformance --test ci_gates
 f=.github/workflows/ci.yml

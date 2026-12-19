@@ -13,5 +13,4 @@ if grep -q '\.local/bin/masond' docs/nodes.md; then
 fi
 # The test gives the doctor PATH=/usr/bin:/bin and a temporary HOME, and expects the cargo line ok.
 cargo test -q -p mason-daemon --test nodes the_doctor_finds_cargo_on_the_path_a_job_gets
-cargo test -q -p mason-daemon --lib -- node_doctor:: node_run:: node_runtime::
 echo "OK s1115"

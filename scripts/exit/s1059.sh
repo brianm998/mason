@@ -7,7 +7,6 @@
 #  - an urgent-marked change: takes over without waiting for the check
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- update_plan::
 cargo test -q -p mason-daemon --test it -- \
   update::a_docs_only_commit_causes_no_takeover \
   update::a_daemon_change_waits_for_a_check \

@@ -5,7 +5,6 @@
 # `split-delta|` key; a moved base or an unfinished red round gets the whole narrowed pick.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --test it -- landing_split_recheck::
 grep -q '"split-delta|' crates/daemon/src/landing.rs
 grep -q 'fn verify_split_delta' crates/daemon/src/landing.rs
 grep -rq 'pub fn narrow_for_split_delta' crates/daemon/src/suites

@@ -56,6 +56,7 @@ paths = [
   "scripts/run-*exit-scripts.sh",
   "scripts/select-exit-scripts.sh",
   "scripts/cargo-only.sh",
+  "docs/exit-scripts/cargo-manifest*.txt",
   "scripts/run-regression-tests.sh",
   "scripts/rustdoc-bootstrap.sh",
   "scripts/lib-target-dir.sh",

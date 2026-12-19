@@ -11,5 +11,4 @@ hold_line=$(echo "$refused" | grep -n 'landing_hold' | head -1 | cut -d: -f1)
 fail_line=$(echo "$refused" | grep -n 'Verdict::Failed' | head -1 | cut -d: -f1)
 [ "$hold_line" -lt "$fail_line" ] || { echo "FAIL: failure before the hold"; exit 1; }
 grep -q 'check_once' crates/daemon/src/update_plan.rs || { echo "FAIL: landing_hold does not refresh the check"; exit 1; }
-cargo test -q -p mason-daemon --test it -- landing_config_hold
 echo "s2903 OK"

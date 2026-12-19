@@ -3,7 +3,6 @@
 # s521 exit test: every landing batch runs the lint tier, tests skipped or not; a red lint parks the batch.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- lint_places
 # Only the named lint tests, exactly: the substring `lint` selected every test of the `it` binary
 # with that word in its path, and the run outlasted its 900 s limit (#880).
 cargo test -q -p mason-daemon --test it -- --exact \

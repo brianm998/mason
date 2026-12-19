@@ -151,6 +151,8 @@ impl Haystack {
     }
 
     fn has(&self, line: &str) -> bool {
+        // A CRLF file's diff lines keep their `\r`; `text.lines()` strips it.
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if self.exact.contains(line) {
             return true;
         }
@@ -824,6 +826,27 @@ mod tests {
             assert_eq!(with, plain);
         }
         assert_eq!(plain.len(), 1);
+    }
+
+    #[test]
+    fn a_crlf_file_kept_whole_drops_nothing() {
+        let diff = "diff --git a/gradlew.bat b/gradlew.bat\n--- a/gradlew.bat\n+++ b/gradlew.bat\n@@ -0,0 +1,3 @@\n+@rem x\r\n+goto fail\r\n+:end\r\n";
+        let ch = parse_diff(diff);
+        let text = "@rem x\r\ngoto fail\r\n:end\r\n".to_string();
+        let read = |_: &str| Some(text.clone());
+        assert!(unkept(&ch.added, &BTreeMap::new(), &[], &read).is_empty());
+    }
+
+    #[test]
+    fn a_crlf_line_really_removed_is_still_flagged() {
+        let diff = "diff --git a/gradlew.bat b/gradlew.bat\n--- a/gradlew.bat\n+++ b/gradlew.bat\n@@ -0,0 +1,3 @@\n+@rem x\r\n+goto fail\r\n+:end\r\n";
+        let ch = parse_diff(diff);
+        let text = "@rem x\r\n:end\r\n".to_string();
+        let read = |_: &str| Some(text.clone());
+        let d = unkept(&ch.added, &BTreeMap::new(), &[], &read);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].file, "gradlew.bat");
+        assert_eq!(d[0].line.trim_end_matches('\r'), "goto fail");
     }
 
     #[test]

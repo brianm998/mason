@@ -11,6 +11,4 @@ cd "$(dirname "$0")/../.."
 grep -q 'self.recover_failed(failing);' crates/daemon/src/daemon.rs
 grep -q 'recovery::alerts' crates/daemon/src/diagnose.rs
 cargo test -q -p mason-daemon --test it recovery::
-cargo test -q -p mason-daemon --lib -- recovery::tests diagnose::tests
-cargo test -q -p mason-adapter-api --lib -- contract::tests
 echo "OK s1206"

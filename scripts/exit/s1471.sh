@@ -5,7 +5,6 @@
 # no newer one. The ci_schedule:: tests of the old whole-until-newer path were removed with that path.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-core --lib -- full_test::tests::
 cargo test -q -p mason-daemon --test it -- \
   nightly_no_narrow_gate::an_old_red_full_test_with_an_unticketed_job_does_not_reduce_narrowing \
   nightly_no_narrow_gate::a_red_full_test_with_no_jobs_on_record_does_not_reduce_narrowing \
