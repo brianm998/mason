@@ -141,6 +141,9 @@ pub struct Rank {
     band: u8,
     /// Lower is more urgent (0 = urgent); 0 for a debt.
     priority_key: u8,
+    /// 0 for work with no other host (its project has no GitHub route, or the suite is
+    /// node-only), 1 for work that could also go to GitHub: a freed node slot goes to the first.
+    host_key: u8,
     /// The task's effective start (a debt: when it was owed).
     start: u64,
     id: u64,
@@ -154,6 +157,8 @@ pub struct Rank {
     order: ClassOrder,
     /// Maintenance work owed its minimum runner sorts just after the landing class.
     guaranteed: bool,
+    /// Work that has no host but a node.
+    node_only: bool,
 }
 
 impl Rank {
@@ -173,6 +178,7 @@ impl Rank {
             class_key: 0,
             band: WORK_BAND,
             priority_key: priority,
+            host_key: 1,
             start: enqueued,
             id,
             steps: steps_remaining,
@@ -183,12 +189,14 @@ impl Rank {
             class: Class::Test,
             order: ClassOrder::default(),
             guaranteed: false,
+            node_only: false,
         }
         .recompute()
     }
 
     fn recompute(mut self) -> Rank {
         self.priority_key = self.priority;
+        self.host_key = if self.node_only { 0 } else { 1 };
         let class = if self.landing {
             Class::Landing
         } else {
@@ -295,6 +303,19 @@ impl Rank {
             self.guaranteed = true;
         }
         self.recompute()
+    }
+
+    /// The same rank for work that has no host but a node (its project has no GitHub route, or
+    /// the suite is node-only). Inside a band and priority it goes ahead of work that could also
+    /// run on GitHub, whatever their start; the others keep their order among themselves.
+    pub fn node_only(mut self) -> Rank {
+        self.node_only = true;
+        self.recompute()
+    }
+
+    /// Is this work that no host but a node can take?
+    pub fn is_node_only(&self) -> bool {
+        self.node_only
     }
 
     /// Is this a debt payment's rank?

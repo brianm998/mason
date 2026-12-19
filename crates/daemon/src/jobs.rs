@@ -2790,7 +2790,8 @@ impl TestChecks {
         if !crate::hostedcheck::goes_remote(&self.slots.d, spec) {
             return run();
         }
-        self.edit_check(|c, _| c.github = true);
+        let github = crate::hostedcheck::waits_on_github(&self.slots.d, spec);
+        self.edit_check(|c, _| c.github = github);
         credit_remote_wait(&self.extra, CHECK_CREDIT_EVERY, run)
     }
 

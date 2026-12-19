@@ -21,6 +21,7 @@ const TIMERS: &[Timer] = &[
     ("sweep_interval", |c| vec![c.sweep_interval]),
     ("debt_interval", |c| vec![c.debt_interval]),
     ("debt_red_backoff", |c| vec![c.debt_red_backoff]),
+    ("repay_after", |c| vec![c.repay_after]),
     ("force_ttl", |c| vec![c.force_ttl]),
     ("host_grace", |c| vec![c.host_grace]),
     ("launch_frozen", |c| vec![c.launch_frozen]),
@@ -60,6 +61,7 @@ const TIMERS: &[Timer] = &[
 const PRODUCTION_ON_PURPOSE: &[(&str, &str)] = &[
     ("debt_interval", "An hourly pass that no test waits for; tests that exercise debts call the debt routes directly."),
     ("debt_red_backoff", "A 24 h back-off compared with landing times, never waited out; the debt tests set their own when they need it."),
+    ("repay_after", "A 24 h age before an open debt gets a repay task, compared with landing times and never waited out; debt_auto_repay sets it itself."),
     ("force_ttl", "A 24 h mark lifetime that is only read, never waited on."),
     ("host_grace", "A day that is only compared with file ages; tests of the move set host_grace_ms themselves."),
     ("launch_frozen", "A threshold of 2 minutes that a launch must exceed to alert; the alert is off in test worlds (launch_frozen_alert)."),

@@ -44,4 +44,5 @@
 -p mason-engine --test dependency_rule
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
+-p mason-daemon --test it -- test_timers::every_daemon_timer_field_is_classified
 -p mason-daemon --test it -- gha_no_unheld_push::a_push_without_units_is_refused_and_logged
