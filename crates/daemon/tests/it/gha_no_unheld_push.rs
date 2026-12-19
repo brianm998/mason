@@ -190,7 +190,8 @@ fn a_push_without_units_is_refused_and_logged() {
     let grant = Grant::unplumbed("the-test-caller");
     let r = execute(&site(&wt), &spec("t7r1-check-ios-unit0"), &logs, &|| None, &grant);
     match r {
-        Err(Fail::Error(m)) => {
+        // The refusal is a wait charged to no task (51c1264f42), not a hard error.
+        Err(Fail::Environmental(m)) => {
             assert!(m.contains("no runner units are held"), "{m}");
             assert!(m.contains("the-test-caller"), "the caller is named: {m}");
         }
