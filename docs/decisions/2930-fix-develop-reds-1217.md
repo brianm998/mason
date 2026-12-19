@@ -263,3 +263,11 @@ builds a project text ending `[agent_env]\nPATH = ...` and appended `claude_bin 
 so TOML read the key as an `agent_env` entry and `ProjectCfg.claude_bin` was None (left None, right
 Some). The code is right and the test was wrong from the start. The key is now put before the text,
 at the top level. The assertion is unchanged and as tight as before. It passes on marmot.
+
+### Red 8: `config_census::a_name_added_after_the_census_states_a_reason`
+
+Merge: #3244 (e5034b8751, "Keep a landing batch's checks on the node slot that built it") added
+`MASON_SLOT_KEY`, and 042cecfccb regenerated the census with `none found`. The variable is the key of
+the node slot a landing batch's checks reuse (`landing-batch-<n>`); the batch number exists only at run
+time, so no typed default can hold it. A hand row in `config-census.py` says so and `census.tsv` is
+regenerated with it. The test is unchanged.
