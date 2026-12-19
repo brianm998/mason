@@ -147,6 +147,10 @@ pub struct Daemon {
     /// Agents that are silent past their alert limit: run -> (task, step, silent since, ms).
     pub(crate) silent: Mutex<HashMap<u64, SilentAgent>>,
     worst_stall_ms: AtomicU64,
+    /// The last work marked on the loop, and the worst stall since the last health check with
+    /// the label it saw.
+    work_label: Mutex<&'static str>,
+    late_window: Mutex<(u64, &'static str)>,
     /// When the last stall of alert size ended (ms since epoch; 0: none) and how long it was.
     last_big_stall_at: AtomicU64,
     last_big_stall_ms: AtomicU64,
@@ -494,6 +498,8 @@ impl Daemon {
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
+            work_label: Mutex::new("none"),
+            late_window: Mutex::new((0, "none")),
             last_big_stall_at: AtomicU64::new(0),
             last_big_stall_ms: AtomicU64::new(0),
             sweep: Mutex::default(),
@@ -1084,11 +1090,31 @@ impl Daemon {
         self.worst_stall_ms
             .fetch_max(late.as_millis() as u64, Ordering::SeqCst);
         tracing::warn!(late_ms = late.as_millis() as u64, "the event loop stalled");
+        let ms = late.as_millis() as u64;
+        let label = *self.work_label.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = self.late_window.lock().unwrap_or_else(|e| e.into_inner());
+        if ms > w.0 {
+            *w = (ms, label);
+        }
+        drop(w);
         if late.as_millis() as u64 >= crate::attention::STALL_ALERT_MS {
             self.last_big_stall_ms
                 .store(late.as_millis() as u64, Ordering::SeqCst);
             self.last_big_stall_at.store(now_ms(), Ordering::SeqCst);
         }
+    }
+
+    /// Note the work now running on the loop, so a stall recorded next names it.
+    pub fn mark_work(&self, label: &'static str) {
+        *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = label;
+    }
+
+    /// The worst stall (ms, last marked work) since the previous call; resets the window.
+    pub fn take_late_window(&self) -> (u64, &'static str) {
+        std::mem::replace(
+            &mut *self.late_window.lock().unwrap_or_else(|e| e.into_inner()),
+            (0, "none"),
+        )
     }
 
     /// `(when, how long in ms)` of the latest stall long enough to alert on, if any.
