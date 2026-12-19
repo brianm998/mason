@@ -76,6 +76,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         spill_after: None,
         local_room: None,
         node_move: node_room.then(|| NodeMove {
+            key: "grant-wait-test".into(),
             after: Duration::from_secs(1),
             room: Arc::new(|| None),
         }),
