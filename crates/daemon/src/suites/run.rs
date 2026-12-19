@@ -1323,7 +1323,9 @@ pub(super) fn run_on_node(
         Err(rm::Fail::Environmental(why)) => {
             tracing::warn!(run = %id, "{why}; not on this node");
             // A node without the run's base is no passing fault: a wait would not mend it (#1197).
-            if crate::node_exec::is_base_failure(&why) {
+            // A refused start request is as permanent: the same request would be refused again,
+            // and GitHub would be dispatched to and cancelled in a loop.
+            if crate::node_exec::is_base_failure(&why) || crate::node_exec::is_start_refusal(&why) {
                 *refused = Some(why);
             }
             Ok(None)

@@ -202,9 +202,10 @@ pub fn clear_results(dir: &Path, id: &str) {
 pub fn drop_jobs(d: &Arc<Daemon>, dir: &Path, id: &str) {
     for job in jobs_with(dir, id, "node") {
         let path = record_path(dir, &job);
+        let jid = node_job_id(&job);
         if let Some((_, client, _)) = load(&path).and_then(|r| d.nodes.client_for(d, &r.nid)) {
-            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{job}"), None));
-            let _ = block_on(client.request("POST", &format!("/node/jobs/{job}/ack"), None));
+            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
         }
         let _ = std::fs::remove_file(path);
     }
@@ -266,17 +267,18 @@ pub fn keep_alive_pass(d: &Arc<Daemon>, over: &dyn Fn(u64, u64) -> bool) {
             let Some((_, client, _)) = d.nodes.client_for(d, &rec.nid) else {
                 continue;
             };
+            let jid = node_job_id(&id);
             let check = dir.join(format!("{}.check", check_of(&id)));
             let ended = mason_step_host::registry::read_kv(&check)
                 .is_ok_and(|kv| kv.get("delivered").map(String::as_str) == Some("1"));
             if ended || over(task, run) {
-                let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
-                let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+                let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
+                let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
                 let _ = std::fs::remove_file(&path);
                 tracing::info!(run = %id, "cancelled a node job nobody can collect");
             } else {
                 // The answer is not used: asking is what renews the lease.
-                let _ = block_on(client.request("GET", &format!("/node/jobs/{id}"), None));
+                let _ = block_on(client.request("GET", &format!("/node/jobs/{jid}"), None));
             }
         }
     }
@@ -305,6 +307,13 @@ const NOT_SET: &str = " not set on node ";
 /// can fix?
 pub fn is_base_failure(why: &str) -> bool {
     why.contains(NOT_SET)
+}
+
+/// Is `why` a node refusing the start request itself (`StartReq::parse`: a bad `id`, `project`
+/// or `sha`)? Asking again, here or on GitHub, gets the same answer: waiting for a place and
+/// dispatching to GitHub again only ping-pongs the run (the `~ledger` loop of 2026-12-16).
+pub fn is_start_refusal(why: &str) -> bool {
+    why.contains("would not start the job: `")
 }
 
 /// What a job's record keeps of the base it is sent with.
@@ -510,6 +519,63 @@ pub(crate) fn ref_component(id: &str) -> String {
         out.push('_');
     }
     out
+}
+
+/// The `POST /node/jobs` body for `spec`, its job id made node-safe by [`node_job_id`].
+fn start_body(
+    id: &str,
+    project: &str,
+    limit_s: u64,
+    sha: &str,
+    run: &Value,
+    lease_s: u64,
+    base: Option<&(String, String)>,
+) -> Value {
+    let mut body = json!({
+        "id": node_job_id(id), "project": project, "sha": sha, "run": run,
+        "limit_s": limit_s, "lease_s": lease_s,
+    });
+    // Additive: a node that does not know `base` ignores it.
+    if let Some((name, tip)) = base {
+        body["base"] = json!({"name": name, "sha": tip});
+    }
+    body
+}
+
+/// The id a node knows the job of run `id` by. A node takes only `[A-Za-z0-9._-]`, 1 to 120
+/// characters, not starting with a dot ([`crate::node_run::safe_name`]); a run id may hold more
+/// (the `~` of a `<suite>~ledger` re-run was refused every time, so the re-run never ran
+/// anywhere). Each other character becomes `-`. An id that is already safe is unchanged; one
+/// that had to change or is too long ends in a short hash of the original, so two ids never
+/// share one. Pure; every `/node/jobs` call of a run uses it.
+pub(crate) fn node_job_id(id: &str) -> String {
+    if crate::node_run::safe_name(id) {
+        return id.to_string();
+    }
+    let mut s: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if s.starts_with('.') {
+        s.replace_range(..1, "_");
+    }
+    // FNV-1a over the original id.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail = format!("-{:08x}", h & 0xffff_ffff);
+    while s.len() > 120 - tail.len() {
+        s.pop();
+    }
+    s.push_str(&tail);
+    s
 }
 
 impl<'a> TempRef<'a> {
@@ -881,14 +947,15 @@ pub fn start(
             base: base_record(base.as_ref()),
         };
         save(&rec_path, &rec);
-        let mut body = json!({
-            "id": spec.id, "project": spec.project, "sha": sha, "run": run,
-            "limit_s": spec.limit.as_secs(), "lease_s": c.lease_s,
-        });
-        // Additive: a node that does not know `base` ignores it.
-        if let Some((name, tip)) = &base {
-            body["base"] = json!({"name": name, "sha": tip});
-        }
+        let body = start_body(
+            &spec.id,
+            &spec.project,
+            spec.limit.as_secs(),
+            &sha,
+            &run,
+            c.lease_s,
+            base.as_ref(),
+        );
         let mut full = false;
         for attempt in 0..2 {
             if let Err(e) = send_snapshot(
@@ -1254,6 +1321,8 @@ pub fn follow(
     };
     let name = row.name.clone();
     let id = spec.id.clone();
+    // The id the node knows the job by.
+    let jid = node_job_id(&id);
     // Shown in the monitor's "Remote runs" until it ends, however it ends.
     let hosts = d.cfg.hosts_dir();
     crate::remote_runs::node_started(&hosts, &id, &spec.suite, &name, &rec_path);
@@ -1293,11 +1362,11 @@ pub fn follow(
     let mut answered_once = false;
     let end = loop {
         if let Some(why) = stop() {
-            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
             let _ = std::fs::remove_file(&rec_path);
             return Ok(Outcome::Stopped(why));
         }
-        let st = block_on(client.request("GET", &format!("/node/jobs/{id}"), None));
+        let st = block_on(client.request("GET", &format!("/node/jobs/{jid}"), None));
         match st {
             Ok(r) if r.status == 200 => {
                 misses = 0;
@@ -1306,9 +1375,10 @@ pub fn follow(
                 crate::remote_runs::polled(&rec_path, None, now_ms());
                 let job = r.json()["job"].clone();
                 // The slot that builds a landing batch is its home (#3169).
-                if let (Some(b), Some(slot)) =
-                    (crate::batch_home::batch_of(&id), job["slot"].as_u64().filter(|s| *s > 0))
-                {
+                if let (Some(b), Some(slot)) = (
+                    crate::batch_home::batch_of(&id),
+                    job["slot"].as_u64().filter(|s| *s > 0),
+                ) {
                     crate::batch_home::record_slot(
                         &d.cfg.data_dir,
                         &spec.project,
@@ -1322,8 +1392,9 @@ pub fn follow(
                 let base = job["base"].as_str().unwrap_or_default();
                 if let Some(why) = base_failure(&name, &spec.project, base_ref, &rec.base, base) {
                     // Cancelled while it runs; a job that has ended is collected away.
-                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
-                    let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
+                    let _ =
+                        block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
                     let _ = std::fs::remove_file(&rec_path);
                     let _ = std::fs::write(dir.join(format!("{id}.where")), format!("{why}\n"));
                     return Err(Fail::Environmental(why));
@@ -1335,7 +1406,7 @@ pub fn follow(
                     }
                     let l = block_on(client.request(
                         "GET",
-                        &format!("/node/jobs/{id}/log?from={off}"),
+                        &format!("/node/jobs/{jid}/log?from={off}"),
                         None,
                     ));
                     match l {
@@ -1380,14 +1451,14 @@ pub fn follow(
                 }
                 misses += 1;
                 if !answered_once && (misses >= lost_after || now_ms() > never_answered_by) {
-                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
                     let _ = std::fs::remove_file(&rec_path);
                     return Err(Fail::Environmental(format!(
                         "node {name} never answered for run {id}"
                     )));
                 }
                 if misses >= lost_after {
-                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+                    let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
                     let _ = std::fs::remove_file(&rec_path);
                     return Err(Fail::Environmental(format!(
                         "node {name} went away ({misses} polls without an answer)"
@@ -1396,7 +1467,7 @@ pub fn follow(
             }
         }
         if now_ms() > give_up {
-            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{id}"), None));
+            let _ = block_on(client.request("DELETE", &format!("/node/jobs/{jid}"), None));
             let _ = std::fs::remove_file(&rec_path);
             return Err(Fail::Environmental(format!(
                 "node {name} did not finish within the limit of {} s",
@@ -1411,7 +1482,7 @@ pub fn follow(
             .as_str()
             .unwrap_or("it did not say why")
             .to_string();
-        let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+        let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
         let _ = std::fs::remove_file(&rec_path);
         return Err(Fail::Environmental(format!(
             "node {name} {state} the job: {why}"
@@ -1420,7 +1491,7 @@ pub fn follow(
     // The result, and the results files where a local run would have left them.
     let art = answered(block_on(client.request(
         "GET",
-        &format!("/node/jobs/{id}/artifact"),
+        &format!("/node/jobs/{jid}/artifact"),
         None,
     )))
     .map_err(Fail::Environmental)?;
@@ -1433,7 +1504,7 @@ pub fn follow(
     let a = art.json();
     // Whatever of the output has not arrived yet.
     loop {
-        match block_on(client.request("GET", &format!("/node/jobs/{id}/log?from={off}"), None)) {
+        match block_on(client.request("GET", &format!("/node/jobs/{jid}/log?from={off}"), None)) {
             Ok(l) if l.status == 200 && !l.body.is_empty() => {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -1538,7 +1609,7 @@ pub fn follow(
             _ended.outcome.set("cancelled");
             let why = format!("node {name} cannot run `{key}`: {what}");
             let _ = std::fs::write(dir.join(format!("{}.where", spec.id)), format!("{why}\n"));
-            let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
             let _ = std::fs::remove_file(&rec_path);
             return Err(Fail::Environmental(why));
         }
@@ -1585,7 +1656,7 @@ pub fn follow(
             );
             let _ = std::fs::write(dir.join(format!("{}.where", spec.id)), format!("{why}\n"));
             _ended.outcome.set("cancelled");
-            let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+            let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
             let _ = std::fs::remove_file(&rec_path);
             return Err(Fail::Environmental(why));
         }
@@ -1597,7 +1668,7 @@ pub fn follow(
     // Kept on disk before the node is told it may forget the job: a replay of the call after a
     // takeover (the agent has no answer yet) takes this instead of running the check again.
     save_result(dir, &spec.id, &rec.nid, &finished);
-    let _ = block_on(client.request("POST", &format!("/node/jobs/{id}/ack"), None));
+    let _ = block_on(client.request("POST", &format!("/node/jobs/{jid}/ack"), None));
     let _ = std::fs::remove_file(&rec_path);
     Ok(Outcome::Done(finished))
 }
@@ -2231,6 +2302,62 @@ mod tests {
         // A valid id is left as it is.
         assert_eq!(ref_component("s2230-d"), "s2230-d");
         assert_eq!(ref_component("s2230-e-base"), "s2230-e-base");
+    }
+
+    #[test]
+    fn a_refused_start_request_is_a_permanent_refusal() {
+        let why = "no node had room: node marmot would not start the job: `id` must be letters, digits, `.`, `_` and `-` (at most 120)";
+        assert!(is_start_refusal(why));
+        assert!(!is_start_refusal(
+            "no node had room: node marmot: all 4 slots busy"
+        ));
+        assert!(!is_start_refusal(
+            "node m would not start the job: internal error"
+        ));
+    }
+
+    #[test]
+    fn a_ledger_run_id_becomes_an_id_a_node_accepts() {
+        use crate::node_run::safe_name;
+        let id = "ledger3157-u1797710531504-cargo-workspace~ledger";
+        let j = node_job_id(id);
+        assert!(safe_name(&j), "{j}");
+        assert!(
+            j.starts_with("ledger3157-u1797710531504-cargo-workspace-ledger"),
+            "{j}"
+        );
+        // Another id that maps to the same characters does not share the job.
+        assert_ne!(
+            j,
+            node_job_id("ledger3157-u1797710531504-cargo-workspace+ledger")
+        );
+        // Deterministic: every call of a run finds the same job.
+        assert_eq!(j, node_job_id(id));
+        // An id that is already safe is unchanged.
+        for ok in ["s2230-d", "t7r2-check-fmt0", "update-build-ab-1-2", "x-j3"] {
+            assert_eq!(node_job_id(ok), ok);
+        }
+        // Too long, or leading dot, or empty: capped and accepted.
+        for bad in [
+            &"a".repeat(300),
+            &format!("{}~x", "b".repeat(119)),
+            ".hid",
+            "",
+        ] {
+            let j = node_job_id(bad);
+            assert!(safe_name(&j), "{bad:?} -> {j}");
+            assert!(j.len() <= 120);
+        }
+    }
+
+    #[test]
+    fn the_start_body_of_a_ledger_run_passes_the_nodes_check() {
+        let id = "ledger3157-u1797710531504-cargo-workspace~ledger";
+        let run = json!({"command": "true"});
+        let base = ("develop".to_string(), "b".repeat(40));
+        let body = start_body(id, "mason", 600, &"a".repeat(40), &run, 300, Some(&base));
+        let req = crate::node_run::StartReq::parse(&body).expect("the node takes the id");
+        assert_eq!(req.id, node_job_id(id));
     }
 
     #[test]
