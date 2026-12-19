@@ -85,6 +85,7 @@ fn disk_probe_ms(d: &Daemon) -> u64 {
         .cfg
         .data_dir
         .join(format!(".mason-health-probe-{}", std::process::id()));
+    d.mark_work("disk-probe");
     let t = std::time::Instant::now();
     if std::fs::write(&f, b"x").is_ok() {
         let _ = std::fs::remove_file(&f);
@@ -579,6 +580,14 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
     let seq: Vec<&str> = rows.iter().map(|r| r.kind.as_str()).collect();
     x.restarts = health::unplanned_starts(&seq);
     x.late_loops = rows.iter().filter(|r| r.kind == "late").count() as u32;
+    x.late_work = "none".into();
+    for r in rows.iter().filter(|r| r.kind == "late") {
+        let (_, worst, work) = parse_late_detail(&r.detail);
+        if worst > x.late_worst_ms {
+            x.late_worst_ms = worst;
+            x.late_work = work;
+        }
+    }
     let mut fails = 0;
     for r in rows.iter().filter(|r| r.kind.starts_with("update_")) {
         fails = if r.kind == "update_failed" {
@@ -925,8 +934,28 @@ pub fn tick(d: &Arc<Daemon>, now: u64) -> Tick {
     out
 }
 
+/// A `late` row's detail: `<count> worst_ms=<ms> work=<label>`.
+pub fn late_detail(count: u64, worst_ms: u64, work: &str) -> String {
+    format!("{count} worst_ms={worst_ms} work={}", work.replace(' ', "_"))
+}
+
+/// Read a `late` row's detail as (count, worst ms, label). A bare count is worst 0, label `none`.
+pub fn parse_late_detail(s: &str) -> (u64, u64, String) {
+    let mut it = s.split_whitespace();
+    let count = it.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let (mut worst, mut work) = (0, "none".to_string());
+    for t in it {
+        if let Some(v) = t.strip_prefix("worst_ms=") {
+            worst = v.parse().unwrap_or(0);
+        } else if let Some(v) = t.strip_prefix("work=") {
+            work = v.to_string();
+        }
+    }
+    (count, worst, work)
+}
+
 /// A late event loop since the last check is one `late` row.
-fn note_late_loop(d: &Daemon, now: u64) {
+pub fn note_late_loop(d: &Daemon, now: u64) {
     let (n, _) = d.stall_stats();
     let last: u64 = d
         .store
@@ -935,10 +964,15 @@ fn note_late_loop(d: &Daemon, now: u64) {
         .last()
         .and_then(|r| r.detail.parse().ok())
         .unwrap_or(0);
+    let (worst, work) = d.take_late_window();
     if n > last {
-        let _ = d
-            .store
-            .add_health("late", "", None, &format!("{}", n - last), now);
+        let _ = d.store.add_health(
+            "late",
+            "",
+            None,
+            &late_detail(n - last, worst, work),
+            now,
+        );
     }
     if n != last {
         let _ = d.store.add_health("stalls", "", None, &n.to_string(), now);

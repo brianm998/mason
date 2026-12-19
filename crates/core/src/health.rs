@@ -372,6 +372,10 @@ pub struct Facts {
     pub update_failures: u32,
     pub restarts: u32,
     pub late_loops: u32,
+    /// The worst stall in the late rows of the last day (ms, 0 = unknown) and the last work
+    /// marked on the loop when it was recorded.
+    pub late_worst_ms: u64,
+    pub late_work: String,
     /// Tasks whose landing failed lately and tasks that landed lately (MASON's own project).
     pub landing_failed: u32,
     pub landed: u32,
@@ -1190,7 +1194,14 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             "daemon",
             Severity::Warn,
             format!("the event loop woke late {} times lately", x.late_loops),
-            vec![],
+            if x.late_worst_ms > 0 {
+                vec![format!(
+                    "worst stall {} ms, last work marked: {}",
+                    x.late_worst_ms, x.late_work
+                )]
+            } else {
+                vec![]
+            },
         ));
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
@@ -2509,6 +2520,33 @@ mod tests {
         assert!(!judge(&x, &off)
             .iter()
             .any(|f| f.key == "failures:handed-off"));
+    }
+
+    #[test]
+    fn the_late_loop_finding_names_the_worst_stall() {
+        let mut x = Facts {
+            late_loops: 3,
+            late_worst_ms: 900,
+            late_work: "disk-probe".into(),
+            ..Default::default()
+        };
+        let found = judge(&x, &l());
+        let ev = &found
+            .iter()
+            .find(|f| f.key == "daemon:late-loop")
+            .unwrap()
+            .evidence;
+        assert!(ev
+            .iter()
+            .any(|e| e.contains("900 ms") && e.contains("disk-probe")));
+        x.late_worst_ms = 0;
+        let found = judge(&x, &l());
+        assert!(found
+            .iter()
+            .find(|f| f.key == "daemon:late-loop")
+            .unwrap()
+            .evidence
+            .is_empty());
     }
 
     #[test]
