@@ -79,6 +79,8 @@ mod resources;
 mod service;
 mod submit;
 mod testing;
+#[cfg(test)]
+mod testing_words;
 mod tiers;
 
 use client::{CallError, Daemon};
@@ -7970,19 +7972,5 @@ mod landing_progress_tests {
                 "estimates: batches landed a median of 5 min late (last 8)"
             ]
         );
-    }
-}
-
-#[cfg(test)]
-mod testing_help_tests {
-    #[test]
-    fn task_add_help_lists_the_testing_words() {
-        for w in [
-            "--testing none|smoke|medium|full",
-            "--testing-override",
-            "mason task testing",
-        ] {
-            assert!(super::HELP.contains(w), "{w}");
-        }
     }
 }
