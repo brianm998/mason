@@ -2029,6 +2029,44 @@ fn is_credit_note(line: &str) -> bool {
 /// that states an error, else the last line of its output, with the lint tier's own header
 /// ("the batch is not lint clean ...") and its notes on checks it left out left out. `None` when
 /// the notes say nothing of the suite.
+/// What a repair that stayed red says: the red suites, the failing tests by name and the first
+/// error lines of the output, with cargo's carriage-return progress lines dropped first.
+pub(crate) fn still_red_detail(
+    failed: &BTreeSet<String>,
+    failing: &BTreeMap<String, Vec<String>>,
+    notes: &[String],
+) -> String {
+    let text = notes.join("\n");
+    let clean: Vec<&str> = text
+        .lines()
+        .map(|l| l.rsplit('\r').find(|s| !s.trim().is_empty()).unwrap_or(""))
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("Building ["))
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    if !failed.is_empty() {
+        out.push(format!(
+            "red: {}",
+            failed.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    for (suite, tests) in failing {
+        out.push(format!("{suite}: {}", tests.join(", ")));
+    }
+    let errors: Vec<&str> = clean
+        .iter()
+        .copied()
+        .filter(|l| looks_like_error(l.trim()))
+        .take(5)
+        .collect();
+    if errors.is_empty() {
+        out.extend(clean[clean.len().saturating_sub(12)..].iter().map(|l| l.to_string()));
+    } else {
+        out.extend(errors.iter().map(|l| l.to_string()));
+    }
+    out.join("\n")
+}
+
 fn suite_error(notes: &[String], suite: &str) -> Option<String> {
     let pre = format!("{suite}:");
     let lines: Vec<&str> = notes
@@ -14254,7 +14292,7 @@ impl Runner {
                     || !self.lint_only_red(&result.failed.iter().cloned().collect::<Vec<_>>())
                     || self.take_service_error().is_some()
                 {
-                    return Err(Failure::Unrepaired(mason_landing::judge::tail(&result.notes.join("\n"), 12)));
+                    return Err(Failure::Unrepaired(still_red_detail(&result.failed, &result.failing, &result.notes)));
                 }
                 mechanical_notes = mason_landing::judge::tail(&result.notes.join("\n"), 30);
             }
@@ -14306,7 +14344,7 @@ impl Runner {
                 return Err(Failure::Refused("verification changed the fix commit".into()));
             }
             if !result.green || self.forced() || self.land_now() {
-                return Err(Failure::Unrepaired(mason_landing::judge::tail(&result.notes.join("\n"), 12)));
+                return Err(Failure::Unrepaired(still_red_detail(&result.failed, &result.failing, &result.notes)));
             }
             Ok(head)
         })
@@ -19221,6 +19259,25 @@ mod base_red_verdict_tests {
     }
 
     const NOTE: &str = "narrowed to 28 test groups (-p mason-daemon --test daemon_threads) over the batch's 8 changed file(s); the filtered pick is split across runners: estimated 37 min, over 15";
+
+    #[test]
+    fn a_still_red_detail_names_the_failures_not_the_progress_bar() {
+        let failed = BTreeSet::from(["cargo-workspace".to_string()]);
+        let failing = BTreeMap::from([(
+            "cargo-workspace".to_string(),
+            vec!["a::b".to_string(), "c::d".to_string()],
+        )]);
+        let notes = vec![
+            "cargo-workspace:     Building [==>   ] 1/488: axum\r    Building [=====>  ] 305/488: axum, mason-onboard"
+                .to_string(),
+            "    Building [=======>] 306/488: x".to_string(),
+            "error[E0425]: cannot find value `x`".to_string(),
+        ];
+        let d = still_red_detail(&failed, &failing, &notes);
+        assert!(!d.contains("Building ["), "{d}");
+        assert!(d.contains("cargo-workspace: a::b, c::d"), "{d}");
+        assert!(d.contains("error[E0425]"), "{d}");
+    }
 
     #[test]
     fn suite_error_skips_the_lint_notes_on_checks_left_out() {
