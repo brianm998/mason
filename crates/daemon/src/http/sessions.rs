@@ -17,6 +17,8 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             "/cards/{task}/{option}/steps-session",
             post(steps_session_open),
         )
+        .route("/diagnoses/{id}", get(diagnosis_show))
+        .route("/diagnoses/{id}/chat", post(diagnosis_chat))
         .route("/sessions", get(owner_sessions_list))
         .route("/sessions/choices", get(owner_session_choices))
         .route("/sessions/review", post(review_session_open))
@@ -50,6 +52,53 @@ async fn steps_session_open(
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
             msg,
         )),
+    }
+}
+
+/// One diagnosis, by its number or its live key: subject, state, model, times, the transcript
+/// (`?after=N` keeps the lines past line N) and the card (task 3291).
+async fn diagnosis_show(
+    Shared(d): Shared<Arc<Daemon>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Res {
+    let after: u64 = q.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::diagview::view(&d2, &id, after, usize::MAX).ok_or(id))
+        .await
+        .map_err(pool_err)?;
+    match v {
+        Ok(v) => Ok(Json(v)),
+        Err(id) => Err(fail(StatusCode::NOT_FOUND, format!("no diagnosis {id}"))),
+    }
+}
+
+/// Open the owner session about a diagnosis, or return the one open (owner only): read-only unless
+/// the body says `"access": "write"`. A running diagnosis is not stopped.
+async fn diagnosis_chat(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "chat about a diagnosis")?;
+    let b = body.map_or(json!({}), |Json(b)| b);
+    let d2 = d.clone();
+    let r = d
+        .pool
+        .run(move || crate::diagview::chat(&d2, &id, &who, &b))
+        .await
+        .map_err(pool_err)?;
+    match r {
+        Ok((s, created)) => {
+            let mut v = crate::usersession::session_json_in(&d, &s);
+            v["created"] = json!(created);
+            Ok(Json(json!({"session": v})))
+        }
+        Err((c, msg)) => Err(fail(code(c), msg)),
     }
 }
 

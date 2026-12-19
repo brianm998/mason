@@ -103,6 +103,8 @@ pub struct Ctx<'a> {
     pub row_bodies: bool,
     /// The release build for the Release view (0: none).
     pub release: u64,
+    /// The diagnosis for the Diagnosis view (empty: none).
+    pub diagnosis: String,
     /// The bucket width for the Downloads view (empty: day) and whether it lists other releases.
     pub downloads_by: String,
     pub downloads_other: bool,
@@ -317,6 +319,7 @@ impl<'a> Ctx<'a> {
             waits: d.broker.waits_snapshot(),
             row_bodies: true,
             release: 0,
+            diagnosis: String::new(),
             downloads_by: String::new(),
             downloads_other: false,
             timeline_span_ms: 0,
@@ -3825,6 +3828,7 @@ impl<'a> Ctx<'a> {
                     snap.as_ref().and_then(|s| s.downloads.as_ref()),
                 ))
             }
+            ViewKind::Diagnosis => Body::Diagnosis(diagnosis_view(self.d, &self.diagnosis)),
             ViewKind::Downloads => Body::Downloads(crate::releases::downloads::downloads_view(
                 self.d,
                 project,
@@ -3834,6 +3838,49 @@ impl<'a> Ctx<'a> {
             _ => return None,
         };
         Some(View { body: Some(body) })
+    }
+}
+
+/// The DIAGNOSIS view of `id` (task 3291): the JSON of `diagview::view` as the protocol's message.
+fn diagnosis_view(d: &Daemon, id: &str) -> mason_protocol::DiagnosisView {
+    let Some(v) = crate::diagview::view(d, id, 0, crate::diagview::VIEW_LINES) else {
+        return mason_protocol::DiagnosisView {
+            id: id.to_string(),
+            missing: true,
+            ..Default::default()
+        };
+    };
+    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    mason_protocol::DiagnosisView {
+        id: s("id"),
+        task: v["task"].as_u64().unwrap_or(0),
+        subject: s("subject"),
+        state: s("state"),
+        verdict: s("verdict"),
+        ran_on: s("ran_on"),
+        started_ms: v["started_ms"].as_u64().unwrap_or(0),
+        ended_ms: v["ended_ms"].as_u64().unwrap_or(0),
+        transcript: v["transcript"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| mason_protocol::OwnerMessage {
+                id: l["id"].as_u64().unwrap_or(0),
+                role: if l["kind"] == "agent" { "agent" } else { "tool" }.into(),
+                text: l["text"].as_str().unwrap_or_default().into(),
+                at_ms: l["at_ms"].as_u64().unwrap_or(0),
+                kind: l["kind"].as_str().unwrap_or("status").into(),
+                meta: String::new(),
+            })
+            .collect(),
+        card: if v["card"].is_null() {
+            String::new()
+        } else {
+            v["card"].to_string()
+        },
+        chat_session: v["chat_session"].as_u64().unwrap_or(0),
+        kind: s("kind"),
+        missing: false,
     }
 }
 
