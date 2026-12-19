@@ -691,7 +691,7 @@ s2271.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-assets.sh
 s2272.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/tests/ios-testflight-workflow.sh
 s2277.sh	cargo-manifest	-p mason-daemon --lib -- targettimes:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2278.sh	text-lint	-	mason_it_modules::it_modules!(); ;; fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() ;; fn a_second_identical_outside_landing_failure_starts_a_diagnosis() ;; fn an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry()	n	n	-	-
-s2279.sh	cargo+text	-p mason-daemon --bin masond -- autoquarantine:: ;; -p mason-daemon --test it -- flaky_probation::	fn a_landed_fix_puts_the_quarantine_on_probation ;; fn flakes_before_a_landed_fix_do_not_count	n	n	-	-
+s2279.sh	cargo+text	-p mason-daemon --lib -- autoquarantine:: ;; -p mason-daemon --test it -- flaky_probation::	fn a_landed_fix_puts_the_quarantine_on_probation ;; fn flakes_before_a_landed_fix_do_not_count	n	n	-	-
 s2280.sh	e2e	-	-	n	n	-	-
 s2281.sh	cargo-manifest	-p mason-daemon --test it batch_own_files_only 2>&1) || { echo "$out"; exit 1; } ;; -p mason-daemon --test it batch_own_files_only 2>&1)	-	n	n	-	-
 s2282.sh	e2e	-	object SidebarCard ;; aFullRowKeepsEveryPieceOnTheCard	n	n	-	-
