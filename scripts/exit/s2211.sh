@@ -6,5 +6,4 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-exit-guards.sh
 cargo test -q -p mason-daemon --lib waive_labels
-cargo test -q -p mason-daemon --test it -- weakening_answer
 echo "s2211 OK"

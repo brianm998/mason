@@ -205,6 +205,11 @@ while IFS= read -r -u 3 s; do
   start=$SECONDS
   log=$(mktemp)
   run_limited "$s" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}
+  # The cargo test lines moved to docs/exit-scripts/cargo-manifest.txt (#2882) are part of the script.
+  if [ "$rc" -eq 0 ]; then
+    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$(dirname "$0")/cargo-only.sh" manifest "$s" 2>&1 | tee -a "$log"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+  fi
   echo "$name: $((SECONDS - start)) s"
   echo "MASON-EXIT-TIME $name $((SECONDS - start))"
   case $rc in

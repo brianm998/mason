@@ -3,8 +3,6 @@
 # s871 exit test: narrow_each takes {file} and {path}; `definition check` warns for pytest with plain {}.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-cargo test -q -p mason-testing --lib -- narrow::tests::file_and_path_placeholders narrow::tests::a_split_unit_gives
-cargo test -q -p mason-definition --test testing_tables -- a_pytest_suite_narrowed
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 mkdir -p "$dir/.mason"

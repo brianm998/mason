@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s1035 exit test: the three scripts red on ubuntu shard 5/6 (s22, s244, s728) pass, are named in
+# s1035 exit test: the scripts red on ubuntu shard 5/6 (s22, s728; s244 was deleted by #2882) pass, are named in
 # weights.txt, and none of them asserts on elapsed time.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-for n in 22 244 728; do
+for n in 22 728; do
     grep -q "^s$n " scripts/exit/weights.txt || { echo "weights.txt has no entry for s$n" >&2; exit 1; }
     # wait loops bounded by $SECONDS are timeouts, not assertions; flag only a measured duration compared to a limit
     if grep -nE '(elapsed|took|duration|dur)[a-z_]* *-(lt|le|gt|ge)' "scripts/exit/s$n.sh" | grep -q .; then
@@ -15,7 +15,7 @@ done
 # the first line matching FAIL or "error" as the cause, and s22 prints "error" in a section header.
 log=$(mktemp); trap 'rm -f "$log"' EXIT
 t=""; command -v timeout >/dev/null && t="timeout -k 10 1200"
-for n in 22 244 728; do
+for n in 22 728; do
     echo "== scripts/exit/s$n.sh"
     rc=0; $t bash "scripts/exit/s$n.sh" >"$log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then

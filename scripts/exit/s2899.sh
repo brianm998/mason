@@ -7,7 +7,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-cargo test -p mason-daemon --test it -- settings_in_flight
 
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then
   swift test --package-path clients/swift --filter 'SettingsModelTests'

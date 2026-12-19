@@ -4,4 +4,3 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash scripts/exit/s799.sh
-cargo test -q -p mason-daemon --test it -- suites_schedule::

@@ -5,8 +5,6 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-cargo test -p mason-daemon --test it -- landing_abandon::
-cargo test -p mason-core -- access::
 
 cargo build -q --workspace --bins
 bin=target/debug/mason
