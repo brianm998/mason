@@ -287,3 +287,27 @@ match after `basered::normalise` (an entry with no error matches by name). A mis
 line that cannot be read, leaves the base `Unknown` and the search runs as before; the cost of a
 wrong "no" is one probe. Its unit test checks the same, different, missing, extra-test and
 no-error cases.
+
+## 2026-12-18 part F
+
+Five exit scripts left out of date by merges, red in full runs 50076788609 and 50414273728. None
+needed a code change: each merge's change was its purpose. All were run on marmot before and after.
+
+- `s759.sh` (`wanted PASS s001`): `run-changed-exit-scripts.sh` now calls `scripts/cargo-only.sh`
+  (decision 2657), which the script's one-commit repo did not have, so bash's "No such file" line
+  reached the exact comparison of the runner's output. The script copies `cargo-only.sh` too.
+- `s2313.sh` (no output: a `grep -q` failed): 967d2128a4 (decision 2132) replaced the Home strip
+  with the mini task graph and deleted `stripHoldDash`. The grep for it became `e.isHold` on the
+  graph page plus a check that `stripHoldDash` is gone from the Swift sources. With swift here
+  the script passes, including `TaskGraphGeometryTests`.
+- `s2514.sh` (1 key generation, want 2): f4a47a9854 made the macOS key `minisign -G -E`. The count
+  stays 2 and matches `-G( -E)?`.
+- `s1064.sh` (`nix is in the Windows dependency tree`): e2f1fde650 made `mason-modlist` a
+  build-dependency of the daemon; cargo builds those for the host, so `cargo tree --target
+  x86_64-pc-windows-msvc -e build` shows nix (through the workspace-hack, which gates nix on
+  `cfg(unix)`) on any unix host. `s193.sh` walks `-e normal,dev` (what is built for Windows: 0 nix),
+  and a second walk for a Linux target must find nix (4), so the check is not vacuous. Marmot has
+  no `rustup`; the run used a stub that lists the windows target. Whole `s1064.sh` passed.
+- `s723.sh` (timed out waiting for task 0 to be landed): 59bb839c10 (decision 2343) holds
+  `.github/workflows/**` and `.mason/**` for the owner in every project; the scripted agent edits
+  both. The script runs `mason task approve-protected 0`; the runner-pool assertions are unchanged.
