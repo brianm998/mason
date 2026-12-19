@@ -201,7 +201,7 @@ impl RepoState {
                 if p.is_dir() {
                     out.push((p.clone(), stamp(&p)));
                     walk(&p, out);
-                } else if !p.extension().is_some_and(|x| x == "lock") {
+                } else if p.extension().is_none_or(|x| x != "lock") {
                     out.push((p.clone(), stamp(&p)));
                 }
             }
