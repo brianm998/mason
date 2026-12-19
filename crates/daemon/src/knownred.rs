@@ -227,7 +227,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("s.db")).unwrap();
         store
-            .ledger_seen_red("exit-scripts", "s1", "base", "abc", 1)
+            .ledger_seen_red("exit-scripts", "s1", "base", "abc", crate::daemon::now_ms())
             .unwrap();
         let fix = |s: &Store| {
             s.ledger()

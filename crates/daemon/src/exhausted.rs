@@ -755,7 +755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
         store
-            .ledger_seen_red("exit-scripts", "s1", "base", "abc", 1)
+            .ledger_seen_red("exit-scripts", "s1", "base", "abc", crate::daemon::now_ms())
             .unwrap();
         record_fix(&store, "exit-scripts", "s1", &basecheck::Fix::Task(5));
         assert_eq!(store.ledger().unwrap()[0].fix_task, Some(5));
