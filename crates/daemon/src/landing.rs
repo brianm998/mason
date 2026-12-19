@@ -18501,7 +18501,7 @@ mod tests {
                 );
             }
         }
-        assert!(super::CONFIG_TEXT_KEPT >= 2 * 9);
+        const { assert!(super::CONFIG_TEXT_KEPT >= 2 * 9) };
     }
 
     #[test]
