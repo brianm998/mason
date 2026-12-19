@@ -145,6 +145,17 @@ fn a_row_whose_filter_matches_no_passing_test_fails() {
 }
 
 #[test]
+fn a_narrowed_run_runs_the_row_its_log_lacks_through_cargo() {
+    let f = fx(MANIFEST);
+    f.script("s1");
+    let log = f.log("test x::alpha_test ... ok\ntest beta::one ... ok\n");
+    let (_ok, out) = f.manifest(Some(&log), &["--narrowed", "s1"]);
+    assert_eq!(f.cargo_calls(), 1, "only the uncovered row runs: {out}");
+    let calls = fs::read_to_string(&f.calls).unwrap();
+    assert!(calls.contains("-- gamma"), "{calls}");
+}
+
+#[test]
 fn a_matching_failed_test_fails_the_row() {
     let f = fx(MANIFEST);
     let log = f.log("test a::delta_one ... ok\ntest a::delta_two ... FAILED\n");

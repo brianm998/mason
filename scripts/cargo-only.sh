@@ -26,7 +26,7 @@
 #                              not run: the same tree and the same test name answer the line. The
 #                              others run with MASON_CARGO_ONLY_CARGO_ARGS (the suite's runner
 #                              `--config`) right after `cargo test`, to reuse the suite's build.
-#   cargo-only.sh manifest [--retired] ID_OR_PATH...
+#   cargo-only.sh manifest [--retired] [--narrowed] ID_OR_PATH...
 #                              checks the rows of docs/exit-scripts/cargo-manifest.txt (#2882) of the
 #                              named exit scripts: `sNNNN <package> <target> <filter>`, the cargo test
 #                              lines moved out of mixed scripts. With a log (MASON_CARGO_ONLY_RUN_LOG,
@@ -260,7 +260,7 @@ EOT
 
 # `manifest [--retired] ID_OR_PATH...` (#2882): see the header. Exit 1 when a row failed.
 manifest() {
-  local top here mf rf want= a id log retired=0 bad=0 pk tg filt row f l work rows rid
+  local top here mf rf want= a id log retired=0 narrowed=0 bad=0 pk tg filt row f l work rows rid
   here=$(cd "$(dirname "$0")" && pwd)
   mf=${MASON_CARGO_MANIFEST:-$here/../docs/exit-scripts/cargo-manifest.txt}
   if [ ! -f "$mf" ] && [ -z "${MASON_CARGO_MANIFEST:-}" ]; then
@@ -281,6 +281,7 @@ manifest() {
   [ -n "$log" ] && [ -s "$log" ] || log=
   for a in "$@"; do
     if [ "$a" = --retired ]; then retired=1; continue; fi
+    if [ "$a" = --narrowed ]; then narrowed=1; continue; fi
     id=$(basename "$a" .sh)
     case " $want " in *" $id "*) ;; *) want="$want $id" ;; esac
   done
@@ -304,11 +305,13 @@ manifest() {
       row="$rid $pk ${tg:--} $filt"
       if [ -n "$log" ] && covered_by_run "$filt" "$log"; then
         :
-      elif [ -n "$log" ] && [ -e "scripts/exit/$id.sh" ]; then
+      elif [ $narrowed -eq 0 ] && [ -n "$log" ] && [ -e "scripts/exit/$id.sh" ]; then
         # A selected script's row the cargo run did not pass is red, never a pass (#2882).
         echo "manifest row $row matched no passing test" >> "$work/bad.$id"
       else
-        # No log, or a retired row (its script is deleted) a narrowed run's log lacks: run it.
+        # No log, a retired row (its script is deleted) or, with --narrowed (the cargo suite's own
+        # hook, whose run may be narrowed to the change), a row the log lacks: run it. A row that
+        # runs no test is red there too (run_line).
         l="cargo test"
         for f in ${pk//,/ }; do l="$l -p $f"; done
         l="$l${tg:+ $tg} -- $filt"
@@ -396,7 +399,7 @@ EOT
   done <<EOT
 $keys
 EOT
-  manifest --retired $selected || all=1
+  manifest --retired --narrowed $selected || all=1
   while IFS= read -r id; do
     if [ -s "$work/bad.$id" ]; then
       echo "MASON-CARGO-ONLY $id FAILED ($(head -1 "$work/bad.$id"))"
