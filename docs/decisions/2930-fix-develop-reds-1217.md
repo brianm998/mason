@@ -271,3 +271,19 @@ Merge: #3244 (e5034b8751, "Keep a landing batch's checks on the node slot that b
 the node slot a landing batch's checks reuse (`landing-batch-<n>`); the batch number exists only at run
 time, so no typed default can hold it. A hand row in `config-census.py` says so and `census.tsv` is
 regenerated with it. The test is unchanged.
+
+### Red 9: `known_red_debt::the_same_test_red_with_another_message_goes_back_to_its_task`
+
+Merge: #3138 (32d23997de, bounded search). `pin_red` asks the ledger whether the base is known red
+for the failing tests, and when it is, `pin_sub_batches_bounded` returns `Pin::Base` with no run.
+The check looked at the test names only. The ledger excuses by error (#2387), and a test red with a
+different message than the entry records is not excused, so the batch was red, the shortcut called
+it the base's and the search never found the culprit: the innocent task never landed. Not
+load-dependent: on this tree the test fails every time (240 s wait on marmot, 900 s in CI) and passes
+in about 7 s with the fix. The code was wrong, so it is fixed there and the test is unchanged:
+`knownred::base_red_as_recorded` takes the ledger's `(test, error)` rows and the batch's own first
+failure lines (`batch_red_tests::read`), and the base is known red only when every test's lines
+match after `basered::normalise` (an entry with no error matches by name). A mismatch, or a batch
+line that cannot be read, leaves the base `Unknown` and the search runs as before; the cost of a
+wrong "no" is one probe. Its unit test checks the same, different, missing, extra-test and
+no-error cases.

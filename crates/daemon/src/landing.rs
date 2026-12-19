@@ -15318,11 +15318,18 @@ impl Runner {
             let known = match alone {
                 Some(a) if !a.is_empty() => {
                     let now = now_ms();
+                    // What this batch's own run said of each red test: an entry whose
+                    // recorded error reads differently is not this red.
+                    let seen = crate::batch_red_tests::read(&self.d.store, batch_id);
                     let all = a.iter().all(|(suite, tests)| {
-                        !tests.is_empty()
-                            && self.d.store.ledger_base_reds(suite, now).is_ok_and(|rows| {
-                                tests.iter().all(|t| rows.iter().any(|(n, _)| n == t))
-                            })
+                        let seen: Vec<(String, String)> = seen
+                            .iter()
+                            .filter(|r| &r.suite == suite)
+                            .map(|r| (r.name.clone(), r.first_failure_line.clone()))
+                            .collect();
+                        self.d.store.ledger_base_reds(suite, now).is_ok_and(|rows| {
+                            crate::knownred::base_red_as_recorded(&rows, tests, &seen)
+                        })
                     });
                     if all {
                         plan::BaseKnown::Red
