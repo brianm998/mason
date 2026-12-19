@@ -2934,6 +2934,21 @@ enum Which {
 /// runner share exists (#3122).
 const CHECK_LANES: usize = 4;
 
+/// The quick suites of a develop check that go to GitHub share one runner (#3266): the first lane
+/// to reach one runs them all as one bundle and leaves each member's outcome here, with the command
+/// it was bundled under (a member whose command changed since runs on its own).
+#[derive(Default)]
+struct BundleState {
+    tried: bool,
+    got: std::collections::BTreeMap<
+        String,
+        (
+            String,
+            Result<crate::hostedcheck::CheckOutcome, String>,
+        ),
+    >,
+}
+
 /// What one pass of `run_suites` found.
 #[derive(Default)]
 struct PartOut {
@@ -3540,6 +3555,7 @@ impl TestChecks {
                 .collect()
         };
         let lint_n = lint_pos.iter().flatten().count();
+        let bundle_state: std::sync::Mutex<BundleState> = std::sync::Mutex::new(BundleState::default());
         // One pass over the suites a part owns: all of them, or the cargo side or the exit side
         // when `run_check` runs the two at the same time (#1609).
         let part = |which: Which,
@@ -4274,66 +4290,209 @@ impl TestChecks {
                     ),
                     &suite,
                 ));
-                // Older runs of this suite that are not this run are cancelled before this one
-                // queues, so their units are free for it (#1284).
+                // The quick suites of a develop check that go to GitHub are one run (#3266).
+                let mut bundled: Option<Result<crate::hostedcheck::CheckOutcome, String>> = None;
+                if develop_check
+                    && !light
+                    && !diag
+                    && lint_n >= 2
+                    && folded.is_none()
+                    && matches!(which, Which::Lint(..))
+                    && crate::hostedcheck::pool_units(&self.slots.d, &rspec).is_some()
                 {
-                    // The second attempt's runs are listed apart (`alt-<suite>`, from their ids),
-                    // so neither attempt cancels the other's.
-                    let live = if self.slots.beside {
-                        format!("alt-{name}")
-                    } else {
-                        name.clone()
-                    };
-                    let ids = crate::hostedcheck::cancel_superseded(
-                        &self.slots.d,
-                        self.task,
-                        &live,
-                        &rspec,
-                    );
-                    self.calls
-                        .cancelled
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .extend(ids);
+                    let mut st = bundle_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.tried {
+                        st.tried = true;
+                        let mut members: Vec<(crate::checkbundle::QuickCheck, mason_testing::Suite)> =
+                            vec![];
+                        for (j, s2) in sels.iter().enumerate() {
+                            if lint_pos.get(j).copied().flatten().is_none() {
+                                continue;
+                            }
+                            let Ok(s2) = crate::suites::with_project_test(&s2.suite, project_test)
+                            else {
+                                continue;
+                            };
+                            let probe = placed(
+                                spec(
+                                    format!("{}-{}", self.id_prefix, s2.name),
+                                    &s2.command,
+                                    &BTreeMap::new(),
+                                    limit,
+                                ),
+                                &s2,
+                            );
+                            if crate::hostedcheck::pool_units(&self.slots.d, &probe).is_none() {
+                                continue;
+                            }
+                            members.push((
+                                crate::checkbundle::QuickCheck {
+                                    task: self.task,
+                                    suite: s2.name.clone(),
+                                    cmd: s2.command.clone(),
+                                    est_secs: self.estimate(&s2.name, "run").unwrap_or(0) / 1000,
+                                },
+                                s2,
+                            ));
+                        }
+                        let quick: Vec<crate::checkbundle::QuickCheck> =
+                            members.iter().map(|(q, _)| q.clone()).collect();
+                        if let Some(b) = crate::checkbundle::plan(&quick).0.into_iter().next() {
+                            let first = members
+                                .iter()
+                                .find(|(q, _)| q.suite == b.checks[0].suite)
+                                .map(|(_, s)| s.clone())
+                                .unwrap_or_else(|| suite.clone());
+                            let make = || {
+                                crate::checkbundle::spec_of(
+                                    placed(
+                                        spec(
+                                            format!("{}-bundle", self.id_prefix),
+                                            "",
+                                            &b.units(),
+                                            limit,
+                                        ),
+                                        &first,
+                                    ),
+                                    &b,
+                                )
+                            };
+                            let bspec = make();
+                            {
+                                let live = if self.slots.beside { "alt-bundle" } else { "bundle" };
+                                let ids = crate::hostedcheck::cancel_superseded(
+                                    &self.slots.d,
+                                    self.task,
+                                    live,
+                                    &bspec,
+                                );
+                                self.calls
+                                    .cancelled
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .extend(ids);
+                            }
+                            let want = want_of(&self.slots.d, &bspec);
+                            self.phase(mason_core::checks::CheckPhase::Waiting);
+                            let merges = self.merges();
+                            let swapped = self.queued(|| {
+                                self.slots
+                                    .swap_for(want, &bspec.id_prefix, &b.units(), None)
+                            });
+                            let Ok(lease) = swapped else {
+                                return PartOut {
+                                    early: Some(over()),
+                                    cargo_ran,
+                                    cargo_passed,
+                                    ..PartOut::default()
+                                };
+                            };
+                            let bspec = if self.merges() == merges { bspec } else { make() };
+                            self.phase(mason_core::checks::CheckPhase::Running);
+                            let pr = self.check_progress(
+                                &format!(
+                                    "check {}",
+                                    b.checks
+                                        .iter()
+                                        .map(|c| c.suite.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("+")
+                                ),
+                                None,
+                                gen,
+                            );
+                            let grant = grant_of(lease);
+                            let began = Instant::now();
+                            let res = self.remote_credited(&bspec, || {
+                                crate::hostedcheck::run_with(
+                                    &self.slots.d,
+                                    &bspec,
+                                    pr.as_ref(),
+                                    &grant,
+                                )
+                            });
+                            drop(grant);
+                            self.calls
+                                .add_used("bundle", began.elapsed().as_millis() as u64);
+                            for (member, r) in crate::checkbundle::member_outcomes(&b, &self.log_dir, &res) {
+                                if let Some(c) = b.checks.iter().find(|c| c.suite == member) {
+                                    st.got.insert(member, (c.cmd.clone(), r));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((cmd, r)) = st.got.remove(&name) {
+                        if cmd == suite.command {
+                            bundled = Some(r);
+                        }
+                    }
                 }
-                let want = want_of(&self.slots.d, &rspec);
-                self.phase(mason_core::checks::CheckPhase::Waiting);
-                let merges = self.merges();
-                let swapped = self.queued(|| {
-                    self.slots
-                        .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
-                });
-                let Ok(lease) = swapped else {
-                    return PartOut {
-                        early: Some(over()),
-                        cargo_ran,
-                        cargo_passed,
-                        ..PartOut::default()
-                    };
-                };
-                let rspec = if self.merges() == merges {
-                    rspec
-                } else {
-                    with_build(placed(
-                        spec(
-                            format!("{}-{name}", self.id_prefix),
-                            &suite.command,
-                            &uses,
-                            limit,
-                        ),
-                        &suite,
-                    ))
-                };
-                self.phase(mason_core::checks::CheckPhase::Running);
-                let usual = self.estimate(&name, "run").unwrap_or(0);
-                self.edit_check(|c, _| c.usual_ms = usual);
-                let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
-                let grant = grant_of(lease);
                 let began = Instant::now();
-                let res = self.remote_credited(&rspec, || {
-                    crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
-                });
-                drop(grant);
+                let (res, rspec) = if let Some(r) = bundled {
+                    self.phase(mason_core::checks::CheckPhase::Running);
+                    (r, rspec)
+                } else {
+                    // Older runs of this suite that are not this run are cancelled before this one
+                    // queues, so their units are free for it (#1284).
+                    {
+                        // The second attempt's runs are listed apart (`alt-<suite>`, from their ids),
+                        // so neither attempt cancels the other's.
+                        let live = if self.slots.beside {
+                            format!("alt-{name}")
+                        } else {
+                            name.clone()
+                        };
+                        let ids = crate::hostedcheck::cancel_superseded(
+                            &self.slots.d,
+                            self.task,
+                            &live,
+                            &rspec,
+                        );
+                        self.calls
+                            .cancelled
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(ids);
+                    }
+                    let want = want_of(&self.slots.d, &rspec);
+                    self.phase(mason_core::checks::CheckPhase::Waiting);
+                    let merges = self.merges();
+                    let swapped = self.queued(|| {
+                        self.slots
+                            .swap_for(want, &rspec.id_prefix, &uses, self.estimate(&name, "run"))
+                    });
+                    let Ok(lease) = swapped else {
+                        return PartOut {
+                            early: Some(over()),
+                            cargo_ran,
+                            cargo_passed,
+                            ..PartOut::default()
+                        };
+                    };
+                    let rspec = if self.merges() == merges {
+                        rspec
+                    } else {
+                        with_build(placed(
+                            spec(
+                                format!("{}-{name}", self.id_prefix),
+                                &suite.command,
+                                &uses,
+                                limit,
+                            ),
+                            &suite,
+                        ))
+                    };
+                    self.phase(mason_core::checks::CheckPhase::Running);
+                    let usual = self.estimate(&name, "run").unwrap_or(0);
+                    self.edit_check(|c, _| c.usual_ms = usual);
+                    let pr = self.check_progress(&format!("check {name}"), Some(suite.clone()), gen);
+                    let grant = grant_of(lease);
+                    let res = self.remote_credited(&rspec, || {
+                        crate::hostedcheck::run_with(&self.slots.d, &rspec, pr.as_ref(), &grant)
+                    });
+                    drop(grant);
+                    (res, rspec)
+                };
                 self.calls
                     .add_used(&name, began.elapsed().as_millis() as u64);
                 // Ended early by the agent: unfinished, so no green, no red sighting, no proof.
