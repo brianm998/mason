@@ -52,7 +52,7 @@ pub use self::debts::*;
 pub use self::evidence::*;
 pub use self::full::*;
 pub use self::green::*;
-use self::judge::base_red;
+use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
@@ -1605,15 +1605,17 @@ fn run_suite_credited(
                     None
                 } else if let (Some(tpl), false) = (suite.rerun.as_deref(), cached) {
                     // Only the tests that failed, not the suite (#494).
-                    let ask: Vec<String> = persistent
-                        .iter()
-                        .filter(|t| {
-                            !quarantined.contains(t)
-                                && !ledger_red.contains(t)
-                                && !is_synthetic_case(t)
-                        })
-                        .cloned()
-                        .collect();
+                    let ask: Vec<String> = base_ask(
+                        persistent
+                            .iter()
+                            .filter(|t| {
+                                !quarantined.contains(t)
+                                    && !ledger_red.contains(t)
+                                    && !is_synthetic_case(t)
+                            })
+                            .cloned()
+                            .collect(),
+                    );
                     if ask.is_empty() {
                         None
                     } else {
@@ -1905,8 +1907,8 @@ fn run_suite_credited(
                         if tests.iter().any(|t| unknown_at_base.contains(t)) {
                             env_down(who, def, suite, cwd, dev.as_ref());
                             let line = format!(
-                                "{BASE_UNKNOWN_MARK}`{}` failed and the run of those tests on develop ({}) did not finish twice",
-                                tests.join("`, `"),
+                                "{BASE_UNKNOWN_MARK}{} failed and the run of those tests on develop ({}) did not finish twice",
+                                reason_names(&tests),
                                 &tree.base[..tree.base.len().min(10)]
                             );
                             if base_unknown_reds < BASE_UNKNOWN_RERUNS {
