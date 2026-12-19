@@ -4,7 +4,9 @@ package mason.monitor.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -72,7 +74,7 @@ internal fun ProjectCardsGrid(model: MonitorModel, cards: List<ProjectCard>) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: androidx.compose.ui.unit.Dp) {
     val theme = LocalTheme.current
@@ -81,6 +83,9 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
     val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier.width(width).clip(shape).border(BorderStroke(1.dp, theme.muted.copy(alpha = 0.3f)), shape)
+            // A double-click anywhere on the card shows only this project; a single click on empty
+            // space does nothing, and the inner controls take their own single click at once.
+            .combinedClickable(onDoubleClickLabel = "Double-click to show only this project", onDoubleClick = { model.showProject(c.project) }, onClick = {})
             .testTag("project-card:${c.project}:${c.tone.name.lowercase()}"),
     ) {
         Column(
