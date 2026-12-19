@@ -71,7 +71,7 @@ fn beta_body(ctl: &std::path::Path) -> String {
 }
 
 struct World {
-    s: Scratch,
+    _s: Scratch,
     d: Arc<Daemon>,
     log: PathBuf,
     ctl: PathBuf,
@@ -113,7 +113,7 @@ fn world(
     before_start(&s);
     let d = s.start();
     World {
-        s,
+        _s: s,
         d,
         log,
         ctl: dir.path().to_path_buf(),
