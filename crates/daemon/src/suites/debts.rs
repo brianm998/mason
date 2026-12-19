@@ -133,6 +133,9 @@ pub fn owed_bullets(owed: &str) -> Vec<String> {
         .collect()
 }
 
+/// Why `skip` refuses a repay task, and the three ways out.
+pub(super) const REPAY_SKIP_REFUSED: &str = "a repay task's run is the payment and cannot be skipped: cancel the task to leave the debt open, `mason debt waive` it, or wait for the run";
+
 /// Skip a suite or a whole step by force, now or ahead of time. The task's
 /// running suite is stopped within a moment, green lanes keep their results,
 /// the closing verdict is downgraded, and a debt is recorded. `tests:all` makes the
@@ -150,8 +153,7 @@ pub fn skip(
     let project = d.project(t.project).ok_or("no such project")?.id.clone();
     if crate::repay::is_repay(d, task.0) {
         return Err(
-            "a repay task's run is the payment; cancel it to leave the debt open, or `mason debt waive`"
-                .into(),
+            REPAY_SKIP_REFUSED.into(),
         );
     }
     if scope == ALL_TESTS {
@@ -1651,6 +1653,106 @@ pub fn debt_yielded(debt: u64) -> Option<String> {
     YIELDED.lock().ok().and_then(|g| g.get(&debt).cloned())
 }
 
+/// Starts the error of a repay run whose suites ended only in scripts that never started.
+pub const PAY_UNFINISHED: &str = "unfinished:";
+
+/// What a repay run records, per tree, for a suite that passed (kept across a restart).
+fn repay_credit_key(s: &Suite) -> String {
+    format!("repay:{}:{}", s.name, s.command)
+}
+
+/// How many scripts a red suite's notes excuse as failing at the base, when every note is such an
+/// excusal and every name excused is a script that never started (`not run: out of time`); 0
+/// otherwise.
+fn only_unrun_excused(notes: &[String]) -> usize {
+    let mut names: Vec<String> = vec![];
+    for n in notes {
+        let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) else {
+            return 0;
+        };
+        let Some((_, list)) = rest.split_once("): ") else {
+            return 0;
+        };
+        names.extend(
+            list.split(" Fix: ")
+                .next()
+                .unwrap_or("")
+                .split(", ")
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        );
+    }
+    unrun_only(&names)
+}
+
+/// Keep of `suites` only those the owed list names (`suite:` lines; a name no longer in the
+/// definition is dropped), and run the exit-scripts suite on the `exit:` scripts alone. An empty
+/// or unreadable list leaves the scope as it is.
+pub(super) fn narrow_to_owed(suites: &mut Vec<Suite>, owed: &str) {
+    let lines = |kind: &str| -> Vec<String> {
+        owed.lines()
+            .filter_map(|l| l.trim().strip_prefix(kind)?.strip_prefix(':'))
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .collect()
+    };
+    let names = lines("suite");
+    if !names.is_empty() {
+        suites.retain(|s| names.contains(&s.name));
+    }
+    let exits: Vec<String> = lines("exit").into_iter().filter(|i| is_script_id(i)).collect();
+    if !exits.is_empty() {
+        let paths: Vec<String> = exits.iter().map(|i| format!("scripts/exit/{i}.sh")).collect();
+        for s in suites.iter_mut().filter(|s| is_exit_runner(s)) {
+            *s = narrowed_exit_step(s, &paths);
+        }
+    }
+}
+
+/// The paths the merge that brought `landed` into `tip` changed (its diff against the first
+/// parent); `landed` itself when it is a merge.
+fn landing_paths(repo: &std::path::Path, landed: &str, tip: &str) -> Option<Vec<String>> {
+    let parents = git::run(repo, &["rev-list", "--parents", "-n", "1", landed]).ok()?;
+    let merge = if parents.split_whitespace().count() > 2 {
+        landed.to_string()
+    } else {
+        let out = git::run(
+            repo,
+            &[
+                "log",
+                "--first-parent",
+                "--merges",
+                "--ancestry-path",
+                "--reverse",
+                "--format=%H",
+                &format!("{landed}..{tip}"),
+            ],
+        )
+        .ok()?;
+        out.lines().next()?.trim().to_string()
+    };
+    if merge.is_empty() {
+        return None;
+    }
+    crate::definition_selection::diff_paths(repo, &[&format!("{merge}^1"), &merge]).ok()
+}
+
+/// What an old debt (one with no owed list) owes, worked out from its task's landing diff.
+fn owed_from_landing(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    def: &Definition,
+) -> Option<String> {
+    let tip = base_tip(p)?;
+    let landed = debt_landed(d, p, row, &tip)?;
+    let paths = landing_paths(&p.path, &landed, &tip)?;
+    if paths.is_empty() {
+        return None;
+    }
+    Some(owed_list(def, &row.scope, Some(&paths), &[]))
+}
+
 pub fn pay(d: &Arc<Daemon>, debt: u64) -> Result<String, String> {
     pay_with(d, debt, None)
 }
@@ -1706,6 +1808,15 @@ fn pay_inner(
     let mut suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
     if let Some(name) = only {
         suites.retain(|s| s.name == name);
+    }
+    // A repay pays only what the skip left owed (an old debt: what its task's landing touched).
+    if repay.is_some() {
+        let owed = if row.owed.trim().is_empty() {
+            owed_from_landing(d, &p, &row, &def).unwrap_or_default()
+        } else {
+            row.owed.clone()
+        };
+        narrow_to_owed(&mut suites, &owed);
     }
     if suites.is_empty() {
         return Err("the debt's suite no longer exists in the definition".into());
@@ -1844,7 +1955,21 @@ fn pay_inner(
     let mut excused_tests: Vec<String> = vec![];
     let mut red_suite: Option<String> = None;
     let mut network: Option<String> = None;
+    // A suite of a repay run that ended only in scripts that never started (out of time).
+    let mut unfinished: Option<String> = None;
     for s in &suites {
+        // A repay keeps what an earlier attempt proved on this very tree: a restart goes on at
+        // the first suite not yet green.
+        let credit_key = repay_credit_key(s);
+        if repay.is_some()
+            && matches!(d.store.command_run(&tree.tree, &credit_key), Ok(Some((true, _, _))))
+        {
+            verdicts.push(format!(
+                "{}: green on this exact tree in an earlier attempt",
+                s.name
+            ));
+            continue;
+        }
         let r = run_suite(&who, &p.path, &lock, &def, s, &wt, &tree, &mut |_| {});
         match r {
             SuiteRun::Done {
@@ -1856,7 +1981,27 @@ fn pay_inner(
                 if let Some(r) = &results {
                     lift_proven(d, &s.name, r);
                 }
+                if repay.is_some() {
+                    let _ = d.store.put_command_run(
+                        &tree.tree,
+                        &credit_key,
+                        true,
+                        "repay",
+                        &[],
+                        now_ms(),
+                    );
+                }
                 verdicts.push(notes.join("; "))
+            }
+            SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
+                // The same scripts never started at the base either: unfinished, not red.
+                all_green = false;
+                unfinished.get_or_insert(format!(
+                    "{}: {} script(s) never started (out of time), none that ran failed",
+                    s.name,
+                    only_unrun_excused(&notes)
+                ));
+                verdicts.push(notes.join("; "));
             }
             SuiteRun::Done { notes, .. } => {
                 all_green = false;
@@ -1876,6 +2021,18 @@ fn pay_inner(
                     }
                 }
                 verdicts.push(notes.join("; "));
+            }
+            SuiteRun::Product {
+                feedback, failing, ..
+            } if repay.is_some() && unrun_only(&failing) > 0 => {
+                // Scripts that never started are no failure: nothing to fix, nothing red.
+                all_green = false;
+                let n = unrun_only(&failing);
+                unfinished.get_or_insert(format!(
+                    "{}: {n} script(s) never started (out of time), none that ran failed",
+                    s.name
+                ));
+                verdicts.push(feedback.lines().next().unwrap_or("unfinished").to_string());
             }
             SuiteRun::Product {
                 feedback, failing, ..
@@ -1909,6 +2066,11 @@ fn pay_inner(
     } else if let Some(why) = network {
         // Neither paid nor red: it is tried again, as a run that could not start is.
         return Err(why);
+    } else if let Some(why) = unfinished {
+        // Out of time is no red: the debt stays open, and what passed is kept for the next run.
+        return Err(format!(
+            "{PAY_UNFINISHED} {why}; the debt stays open and the suites already green are kept"
+        ));
     }
     if all_green {
         for s in &suites {
@@ -2332,5 +2494,17 @@ mod settle_single_flight_tests {
         assert_eq!(r, (2, 5));
         // Idle again: the next call runs a pass.
         assert_eq!(single_flight_settle(me, || (3, 4)), (3, 4));
+    }
+}
+
+#[cfg(test)]
+mod repay_skip_tests {
+    use super::*;
+
+    #[test]
+    fn skip_message_for_a_repay_task_names_cancel_waive_and_wait() {
+        for word in ["cancel", "mason debt waive", "wait"] {
+            assert!(REPAY_SKIP_REFUSED.contains(word), "{REPAY_SKIP_REFUSED}");
+        }
     }
 }
