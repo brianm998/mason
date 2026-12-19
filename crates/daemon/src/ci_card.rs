@@ -26,6 +26,88 @@ pub struct Reading {
     pub since_ms: u64,
     /// When the watch took the reading, in ms.
     pub read_ms: u64,
+    /// The newest finished full run on the base branch (task 3324), kept apart from the push
+    /// runs above; `None` when there is none.
+    pub full: Option<FullRun>,
+}
+
+/// The newest finished full run (`workflow_dispatch`) of the base branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FullRun {
+    /// `green` or `red`.
+    pub state: String,
+    pub sha: String,
+    pub url: String,
+    pub since_ms: u64,
+    /// How many push commits newer than the run's commit were seen on the branch.
+    pub behind: u32,
+    /// A newer full run has not finished.
+    pub running: bool,
+}
+
+/// One run of the base branch as `read_full` needs it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchRun {
+    pub sha: String,
+    pub url: String,
+    pub created_ms: u64,
+    /// `None`: not finished.
+    pub conclusion: Option<String>,
+    pub event: String,
+}
+
+/// Read the full run: the newest finished `workflow_dispatch` run, passing over one cancelled
+/// only because a newer dispatch started (`timed_out` says whether a cancelled run was cut off
+/// at its time limit, which is a failure). Push runs are never read here.
+pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> Option<FullRun> {
+    let mut full: Vec<&BranchRun> = runs.iter().filter(|r| r.event == "workflow_dispatch").collect();
+    full.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
+    let mut running = false;
+    for (i, r) in full.iter().enumerate() {
+        let state = match r.conclusion.as_deref() {
+            None => {
+                running = true;
+                continue;
+            }
+            Some("success" | "neutral" | "skipped") => "green",
+            Some("cancelled") => {
+                // A newer dispatch cancelled it, or it was stopped by hand: nothing failed.
+                if i > 0 || !timed_out(r) {
+                    continue;
+                }
+                "red"
+            }
+            Some(_) => "red",
+        };
+        let behind = runs
+            .iter()
+            .filter(|p| p.event == "push" && p.created_ms > r.created_ms && p.sha != r.sha)
+            .map(|p| p.sha.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u32;
+        return Some(FullRun {
+            state: state.into(),
+            sha: r.sha.clone(),
+            url: r.url.clone(),
+            since_ms: r.created_ms,
+            behind,
+            running,
+        });
+    }
+    None
+}
+
+/// Put the full run on a push reading: a red full run makes the card red.
+pub fn with_full(mut card: Reading, full: Option<FullRun>) -> Reading {
+    if let Some(f) = &full {
+        if f.state == "red" && card.state != "red" {
+            card.line = format!("CI red: full run on {} failed", short(&f.sha));
+            card.state = "red".into();
+            card.url = f.url.clone();
+        }
+    }
+    card.full = full;
+    card
 }
 
 fn short(sha: &str) -> &str {
@@ -135,6 +217,7 @@ pub fn present(
             sha: r.sha.clone(),
             since_ms: r.since_ms,
             read_ms: r.read_ms,
+            full: r.full.clone(),
         };
     }
     r.clone()
@@ -171,6 +254,33 @@ mod tests {
             log: None,
             url: None,
         }
+    }
+
+    #[test]
+    fn fold_keeps_the_full_run_apart_from_the_push_runs() {
+        let mut dispatch = run("CI", "completed", Some("failure"), "9", 1);
+        dispatch.event = "workflow_dispatch".into();
+        let r = f(
+            &[run("Lint", "completed", Some("success"), "1", 1), dispatch],
+            &BTreeMap::new(),
+        );
+        assert_eq!(r.state, "green");
+        assert_eq!(r.full, None);
+        let b = |ev: &str, sha: &str, at: u64, c: Option<&str>| BranchRun {
+            sha: sha.into(),
+            url: format!("u/{sha}"),
+            created_ms: at,
+            conclusion: c.map(String::from),
+            event: ev.into(),
+        };
+        let runs = [
+            b("push", "p2", 30, Some("success")),
+            b("push", "p1", 20, Some("success")),
+            b("workflow_dispatch", "d1", 10, Some("failure")),
+        ];
+        let full = read_full(&runs, &|_| false).unwrap();
+        assert_eq!((full.state.as_str(), full.sha.as_str(), full.behind), ("red", "d1", 2));
+        assert_eq!(with_full(r, Some(full)).state, "red");
     }
 
     #[test]

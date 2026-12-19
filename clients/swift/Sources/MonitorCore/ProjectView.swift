@@ -65,6 +65,10 @@ public struct CiCardContent: Equatable, Sendable {
     public var age: String
     public var line: String
     public var link: URL?
+    /// "Full CI: red a1ad6d7 2 h ago, 2 behind"; empty when no full run has finished.
+    public var fullLine: String
+    public var fullTone: CiCardTone
+    public var fullLink: URL?
 
     public static let linkTitle = "Open on GitHub"
 
@@ -75,6 +79,17 @@ public struct CiCardContent: Equatable, Sendable {
         age = c.sinceMs == 0 ? "" : CiCardContent.ago(now.timeIntervalSince1970 - Double(c.sinceMs) / 1000)
         line = c.line
         link = tone == .none || c.url.isEmpty ? nil : URL(string: c.url)
+        fullTone = CiCardTone.of(state: c.fullState)
+        fullLink = c.fullURL.isEmpty ? nil : URL(string: c.fullURL)
+        if c.fullState.isEmpty {
+            fullLine = ""
+        } else {
+            var t = "Full CI: \(c.fullState) \(c.fullSha.prefix(7))"
+            if c.fullSinceMs != 0 { t += " " + CiCardContent.ago(now.timeIntervalSince1970 - Double(c.fullSinceMs) / 1000) }
+            if c.fullBehind > 0 { t += ", \(c.fullBehind) behind" }
+            if c.fullRunning { t += ", another running" }
+            fullLine = t
+        }
     }
 
     static func ago(_ seconds: Double) -> String {

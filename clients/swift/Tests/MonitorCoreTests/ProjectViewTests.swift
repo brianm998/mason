@@ -135,6 +135,18 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(CiCardContent(ci("none")).word, "No CI configured")
     }
 
+    func testCiCardCarriesTheFullRunLine() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        var s = ci("red")
+        s.fullState = "red"; s.fullSha = "a1ad6d7abcdef"; s.fullURL = "https://github.com/o/r/actions/runs/9"
+        s.fullSinceMs = (1_000_000 - 7200) * 1000; s.fullBehind = 2; s.fullRunning = true
+        let c = CiCardContent(s, now: now)
+        XCTAssertEqual(c.fullLine, "Full CI: red a1ad6d7 2 h ago, 2 behind, another running")
+        XCTAssertEqual(c.fullLink?.absoluteString, "https://github.com/o/r/actions/runs/9")
+        XCTAssertTrue(c.fullTone.redBackground)
+        XCTAssertEqual(CiCardContent(ci("green")).fullLine, "")
+    }
+
     func testCiCardAgeAndCardWithoutCiField() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         var s = ci("green")

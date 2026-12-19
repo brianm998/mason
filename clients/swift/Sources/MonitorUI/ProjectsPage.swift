@@ -124,7 +124,8 @@ struct ProjectCardView: View {
     /// for a red CI; "No CI configured" is muted, with no link.
     private var ciCard: some View {
         let ci = content.ci
-        return HStack(spacing: theme.spacingSmall) {
+        return VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: theme.spacingSmall) {
             if ci.tone == .none {
                 Text(ci.word).font(theme.small()).foregroundStyle(theme.ciMuted)
             } else {
@@ -137,6 +138,16 @@ struct ProjectCardView: View {
                         .accessibilityIdentifier("project-card:ci-link:\(content.project)")
                 }
             }
+        }
+        if !ci.fullLine.isEmpty {
+            HStack(spacing: theme.spacingSmall) {
+                Text(ci.fullLine).font(theme.small()).foregroundStyle(ci.fullTone.redBackground ? theme.ciRed : theme.ciMuted)
+                    .accessibilityIdentifier("project-card:ci-full:\(content.project)")
+                if let url = ci.fullLink {
+                    Link(CiCardContent.linkTitle, destination: url).font(theme.small())
+                }
+            }
+        }
         }
         .padding(theme.spacingSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
