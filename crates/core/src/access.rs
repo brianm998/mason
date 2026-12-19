@@ -283,6 +283,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/views/home", Read),
     ("GET", "/views/task_graph", Read),
     ("GET", "/views/landed", Read),
+    ("GET", "/views/projects", Read),
     ("GET", "/views/timeline", Read),
     ("GET", "/targets", Read),
     ("GET", "/health", Read),
