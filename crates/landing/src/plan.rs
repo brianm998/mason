@@ -156,7 +156,14 @@ pub struct Footprint {
     /// The change removes most of a `sorted_lines` file (it replaces the list with a generated
     /// root): no resolver can merge that with another task's additions, so it lands alone.
     pub solo: bool,
+    /// The coverage-map tests that run any file the change touches, when the map knows every one
+    /// of its files; `None` when it does not (then the whole suite is assumed hit). Two footprints
+    /// that both have it overlap on [`COVERED_SUITE`] only if these sets share a test (#3136).
+    pub covered: Option<BTreeSet<String>>,
 }
+
+/// The suite the coverage map speaks for: sharing it says nothing when the covered tests are disjoint.
+pub const COVERED_SUITE: &str = "cargo-workspace";
 
 /// Does a change that removed `removed` of a file's `base_lines` lines delete most of it?
 pub fn deletes_most(base_lines: usize, removed: usize) -> bool {
@@ -204,7 +211,14 @@ impl Footprint {
             lane: Lane::Rust,
             lists: BTreeSet::new(),
             solo: false,
+            covered: None,
         }
+    }
+
+    /// The same footprint with the coverage-map tests its files run.
+    pub fn with_covered<'a>(mut self, covered: impl IntoIterator<Item = &'a str>) -> Self {
+        self.covered = Some(covered.into_iter().map(String::from).collect());
+        self
     }
 
     /// The same footprint touching these `sorted_lines` files, solo when `solo`.
@@ -241,8 +255,20 @@ impl Footprint {
 
     pub fn overlaps(&self, other: &Footprint) -> bool {
         !self.files.is_disjoint(&other.files)
-            || !self.suites.is_disjoint(&other.suites)
+            || self.suites_overlap(other)
             || self.same_behaviour(other)
+    }
+
+    /// Do the two share a suite that matters? [`COVERED_SUITE`] counts only when the tests the
+    /// map says each change runs share one (or the map does not know a side).
+    fn suites_overlap(&self, other: &Footprint) -> bool {
+        let both_covered = match (&self.covered, &other.covered) {
+            (Some(a), Some(b)) => Some(!a.is_disjoint(b)),
+            _ => None,
+        };
+        self.suites
+            .intersection(&other.suites)
+            .any(|s| s != COVERED_SUITE || both_covered.unwrap_or(true))
     }
 
     pub fn union(&self, other: &Footprint) -> Footprint {
@@ -257,6 +283,10 @@ impl Footprint {
             },
             lists: self.lists.union(&other.lists).cloned().collect(),
             solo: self.solo || other.solo,
+            covered: match (&self.covered, &other.covered) {
+                (Some(a), Some(b)) => Some(a.union(b).cloned().collect()),
+                _ => None,
+            },
         }
     }
 }
