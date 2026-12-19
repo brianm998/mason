@@ -181,11 +181,18 @@ fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
         crate::daemon::now_ms(),
         interval,
     );
+    let f = r.full.unwrap_or_default();
     CiStatus {
         state: r.state,
         line: r.line,
         url: r.url,
         sha: r.sha,
         since_ms: r.since_ms,
+        full_state: f.state,
+        full_url: f.url,
+        full_sha: f.sha,
+        full_since_ms: f.since_ms,
+        full_behind: f.behind,
+        full_running: f.running,
     }
 }

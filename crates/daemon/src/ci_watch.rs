@@ -283,7 +283,10 @@ pub fn encode(s: &Saved) -> String {
     });
     let card = s.card.as_ref().map(|c| {
         json!({"state": c.state, "line": c.line, "url": c.url, "sha": c.sha,
-               "since_ms": c.since_ms, "read_ms": c.read_ms})
+               "since_ms": c.since_ms, "read_ms": c.read_ms,
+               "full": c.full.as_ref().map(|f| json!({"state": f.state, "sha": f.sha,
+                   "url": f.url, "since_ms": f.since_ms, "behind": f.behind,
+                   "running": f.running}))})
     });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
            "latest": latest, "card": card})
@@ -309,6 +312,14 @@ pub fn decode(text: &str) -> Saved {
             sha: v["card"]["sha"].as_str().unwrap_or_default().to_string(),
             since_ms: u(&v["card"]["since_ms"]),
             read_ms: u(&v["card"]["read_ms"]),
+            full: v["card"]["full"].as_object().map(|_| crate::ci_card::FullRun {
+                state: v["card"]["full"]["state"].as_str().unwrap_or_default().to_string(),
+                sha: v["card"]["full"]["sha"].as_str().unwrap_or_default().to_string(),
+                url: v["card"]["full"]["url"].as_str().unwrap_or_default().to_string(),
+                since_ms: u(&v["card"]["full"]["since_ms"]),
+                behind: u(&v["card"]["full"]["behind"]) as u32,
+                running: v["card"]["full"]["running"].as_bool().unwrap_or(false),
+            }),
         }),
         ..Saved::default()
     };
@@ -575,12 +586,15 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
         .filter(|a| a.event == "push")
         .max_by_key(|a| a.created_ms)
     else {
-        return Some(crate::ci_card::Reading {
-            state: "unknown".into(),
-            line: "No CI runs on the base branch".into(),
-            read_ms: now,
-            ..Default::default()
-        });
+        return Some(crate::ci_card::with_full(
+            crate::ci_card::Reading {
+                state: "unknown".into(),
+                line: "No CI runs on the base branch".into(),
+                read_ms: now,
+                ..Default::default()
+            },
+            read_card_full(src, runs),
+        ));
     };
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
@@ -621,7 +635,34 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
     }
-    Some(card)
+    Some(crate::ci_card::with_full(card, read_card_full(src, runs)))
+}
+
+/// The newest finished full run of the base branch, from the runs the pass already has (task 3324).
+fn read_card_full(src: &dyn Source, runs: &[ActionsRun]) -> Option<crate::ci_card::FullRun> {
+    let id_of: BTreeMap<(String, u64), u64> = runs
+        .iter()
+        .map(|a| ((a.sha.clone(), a.created_ms), a.id))
+        .collect();
+    let branch: Vec<crate::ci_card::BranchRun> = runs
+        .iter()
+        .map(|a| crate::ci_card::BranchRun {
+            sha: a.sha.clone(),
+            url: a.url.clone(),
+            created_ms: a.created_ms,
+            conclusion: a.conclusion.clone(),
+            event: a.event.clone(),
+        })
+        .collect();
+    crate::ci_card::read_full(&branch, &|r| {
+        let Some(id) = id_of.get(&(r.sha.clone(), r.created_ms)) else {
+            return false;
+        };
+        src.jobs(*id).unwrap_or_default().iter().any(|j| {
+            j.conclusion.as_deref() == Some("cancelled")
+                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
+        })
+    })
 }
 
 /// Whether the runs that count for a commit were all cancelled and none of them was cut off at
