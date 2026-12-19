@@ -23,6 +23,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.MasonTokens
@@ -85,7 +87,8 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
         Modifier.width(width).clip(shape).border(BorderStroke(1.dp, theme.muted.copy(alpha = 0.3f)), shape)
             // A double-click anywhere on the card shows only this project; a single click on empty
             // space does nothing, and the inner controls take their own single click at once.
-            .combinedClickable(onDoubleClickLabel = "Double-click to show only this project", onDoubleClick = { model.showProject(c.project) }, onClick = {})
+            .combinedClickable(onDoubleClick = { model.showProject(c.project) }, onClick = {})
+            .semantics { stateDescription = "Double-click to show only this project" }
             .testTag("project-card:${c.project}:${c.tone.name.lowercase()}"),
     ) {
         Column(
