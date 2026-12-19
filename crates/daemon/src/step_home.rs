@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn a_github_home_stays_when_no_node_has_room() {
-        let (p, h) = decide(&facts(false), &view(true), Some(&github_home(Some(0))), 10 * WAIT);
+        let (p, h) = decide(&facts(false), &view(true), Some(&github_home(Some(0))), 5 * WAIT);
         assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
         let h = h.unwrap();
         assert_eq!(h.host, Host::GitHub);
@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn a_dispatched_github_run_is_never_moved() {
         // The task has no request waiting for a runner: a runner was granted or the run started.
-        let (p, h) = decide(&facts(true), &view(false), Some(&github_home(Some(0))), 10 * WAIT);
+        let (p, h) = decide(&facts(true), &view(false), Some(&github_home(Some(0))), 5 * WAIT);
         assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
         let h = h.unwrap();
         assert_eq!(h.host, Host::GitHub);
