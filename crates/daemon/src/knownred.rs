@@ -61,10 +61,15 @@ pub const AUTO_ENTRY_DAYS: u64 = 30;
 /// here; #280's ledger replaces it with `source = exhausted` and a `fix_task`.
 pub fn add(store: &Store, scope: &str, test: &str, fix: &str) {
     let now = crate::daemon::now_ms();
-    if known_for(store, scope).iter().any(|k| k.test == test) {
+    let rows = store.ledger().unwrap_or_default();
+    if let Some(r) = rows.iter().find(|r| r.suite == scope && r.test == test) {
         // The caller found or filed this fix just now, so it is the live one: an entry still
-        // naming a fix that landed moves to it (#3285). A no-op for an owner's quarantine.
-        if let Some(n) = fix.strip_prefix("task #").and_then(|n| n.parse::<u64>().ok()) {
+        // naming a fix that landed moves to it (#3285). An owner's quarantine is left alone.
+        if r.source == "owner" && r.owner == "mason:exhausted" {
+            if r.reason != fix {
+                let _ = store.put_quarantine(scope, test, &r.owner, r.expires_at, fix, now);
+            }
+        } else if let Some(n) = fix.strip_prefix("task #").and_then(|n| n.parse::<u64>().ok()) {
             let _ = store.ledger_set_fix(scope, test, n);
         }
         return;
@@ -241,7 +246,19 @@ mod tests {
         assert_eq!(fix(&store), Some(10));
         add(&store, "exit-scripts", "s1", "task #11");
         assert_eq!(fix(&store), Some(11));
-        assert_eq!(known_for(&store, "exit-scripts").len(), 1);
+        // An entry MASON added itself carries its fix in the reason.
+        add(&store, "exit-scripts", "s2", "task #12");
+        add(&store, "exit-scripts", "s2", "task #13");
+        let k = known_for(&store, "exit-scripts");
+        assert_eq!(k.len(), 1);
+        assert_eq!(k[0].fix.as_deref(), Some("task #13"));
+        // An owner's quarantine keeps its reason.
+        store
+            .put_quarantine("exit-scripts", "s3", "owner", u64::MAX / 4, "mine", 1)
+            .unwrap();
+        add(&store, "exit-scripts", "s3", "task #14");
+        let k = known_for(&store, "exit-scripts");
+        assert!(k.iter().any(|k| k.test == "s3" && k.fix.as_deref() == Some("mine")));
     }
 
     #[test]
