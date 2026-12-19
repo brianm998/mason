@@ -624,7 +624,7 @@ android_reason = "The Android phone has the page read-only: counts (tiles wrap),
 platform_reason = "The iPhone and iPad get the page in a follow-up; the Mac and Compose desktop monitors have it with its controls, and the Android phone has it read-only (no Express, Pause or placement change)"
 
 [feature.project-ci-card]
-description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red, and a project with no CI says so"
+description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red (the push runs or the newest finished full run), a Full CI line under it shows that full run with its commit, age and how many commits behind it is, and a project with no CI says so"
 swift = "done"
 compose = "done"
 ios = "todo"

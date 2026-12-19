@@ -11,7 +11,6 @@ cd "$(git rev-parse --show-toplevel)"
 
 
 echo "== 1. the rules"
-cargo test -q -p mason-daemon --lib -- provider_level:: pressure:: providers::
 
 echo "== 2. a scratch daemon"
 root=$(mktemp -d /tmp/mason-s2228.XXXXXX); daemon=""

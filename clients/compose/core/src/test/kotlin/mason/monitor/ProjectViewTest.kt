@@ -127,6 +127,18 @@ class ProjectViewTest {
         assertEquals("No CI configured", CiCardContent.of(ci("none")).word)
     }
 
+    @Test fun ciCardCarriesTheFullRunLine() {
+        val s = ci("red").copy(
+            full_state = "red", full_sha = "a1ad6d7abcdef", full_url = "https://github.com/o/r/actions/runs/9",
+            full_since_ms = 1_000_000_000L - 7_200_000L, full_behind = 2, full_running = true,
+        )
+        val c = CiCardContent.of(s, nowMs = 1_000_000_000L)
+        assertEquals("Full CI: red a1ad6d7 2 h ago, 2 behind, another running", c.fullLine)
+        assertEquals("https://github.com/o/r/actions/runs/9", c.fullLink)
+        assertTrue(c.fullTone.redBackground)
+        assertEquals("", CiCardContent.of(ci("green")).fullLine)
+    }
+
     @Test fun ciCardAgeAndCardWithoutCiField() {
         val c = CiCardContent.of(ci("green").copy(since_ms = 1_000_000_000L - 300_000L), nowMs = 1_000_000_000L)
         assertEquals("5 min ago", c.age)

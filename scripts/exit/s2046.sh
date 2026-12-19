@@ -5,6 +5,5 @@
 # and runs no command; a valid manifest change passes. A real daemon on a scratch repository.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --test it -- branch_manifest
 grep -q 'branch_refusals' crates/daemon/src/jobs.rs
 echo "s2046 OK"

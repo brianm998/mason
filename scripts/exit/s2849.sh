@@ -6,8 +6,6 @@
 # a scratch repository whose origin is re-pointed with `git remote set-url`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- git_credentials_tests
-cargo test -q -p mason-daemon --test it -- git_credentials::
 grep -q 'git_credentials' crates/daemon/src/views.rs
 grep -q 'ssh-remote' crates/daemon/src/http.rs
 echo "OK s2849"

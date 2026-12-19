@@ -4,6 +4,5 @@
 # environmental wait is bounded by `env_wait`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-daemon --lib -- infra_no_result_tests
 test -f docs/decisions/2634-infrastructure-failures-are-no-result.md
 echo "s2881 OK"

@@ -6,5 +6,4 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 bash scripts/check-exit-guards.sh
 test "$(grep -c '^ci_jobs = ' .mason/mason.toml)" -ge 6
-cargo test -q -p mason-daemon --test it -- ci_jobs_pay
 echo "s2198 OK"

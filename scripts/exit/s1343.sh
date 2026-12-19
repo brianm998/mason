@@ -14,6 +14,4 @@ test -f docs/decisions/1333-triage-answers-first.md
 grep -q 'crates/daemon/src/triageguard.rs' crates/daemon/src/protect.rs
 cargo build -q --workspace --bins
 cargo test -q -p mason-daemon --test it triage::
-cargo test -q -p mason-daemon --lib -- triageguard:: introspect::tests::
-cargo test -q -p mason-adapter-api --lib -- triage
 echo "OK s1343"

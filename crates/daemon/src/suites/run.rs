@@ -2010,6 +2010,10 @@ pub(super) fn run_on_base(
         if !j.results.starved.is_empty() {
             return None;
         }
+        // A named run whose crash boundary was skipped by the sample proved nothing (#3283).
+        if tag != "b" && skipped_crash_boundary(&j.output) {
+            return None;
+        }
         let failed = j.results.failed_names();
         Some((
             failure_errors(&j.results, &j.output, &failed),
@@ -2179,6 +2183,22 @@ pub(super) fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> St
     cmd
 }
 
+/// The line a sampled crash-boundary test prints when the run's sample skips it (and passes).
+const CRASH_SKIP_MARK: &str = "is not in this run's sample";
+
+/// `cmd` with every crash boundary visited (`MASON_CRASH_ALL=1`). A run that names failing tests
+/// must really run them: the sample rotates with the run id and would skip them (#3283).
+pub(super) fn with_crash_all(cmd: &str) -> String {
+    format!("export MASON_CRASH_ALL=1 && {cmd}")
+}
+
+/// Whether `output` shows a sampled crash boundary that was skipped, so its green says nothing.
+pub(super) fn skipped_crash_boundary(output: &str) -> bool {
+    output
+        .lines()
+        .any(|l| l.contains("crash boundary ") && l.contains(CRASH_SKIP_MARK))
+}
+
 /// Run `tests` of a suite alone with its `rerun` template (the whole suite when it has none)
 /// under log `id`. What still fails, or `None` when the run could not tell.
 #[allow(clippy::too_many_arguments)]
@@ -2233,6 +2253,11 @@ fn rerun_tests_inner(
     report: Option<&mut crate::batch_red_tests::Report>,
 ) -> Rerun {
     let cmd = rerun_command(suite, tests, serial);
+    let cmd = if suite.rerun.is_some() {
+        with_crash_all(&cmd)
+    } else {
+        cmd
+    };
     let cmd = crate::jobs::pty_wrap(suite.pty, &lifecycle::with_device(&cmd, dev_id(dev)));
     // A host that is there already may have finished while the daemon was down: it keeps its
     // results file (#2927).

@@ -235,6 +235,10 @@ pub fn run_gated_outcome(
     Ok(outcome)
 }
 
+/// The refusal for a session that made no commit at all: nothing was repaired, and nothing was
+/// refused by the gate either.
+pub const NO_REPAIR: &str = "no repair was made";
+
 /// Gate the history and size of a fix commit before checking what it changed.
 /// Return the pinned fix head for all subsequent checks and verification.
 pub fn fix_commit(
@@ -249,6 +253,9 @@ pub fn fix_commit(
     }
     let head = run(&["rev-parse", "HEAD"])?.trim().to_string();
     let parents = run(&["rev-list", "--parents", "-n", "1", &head])?;
+    if head == before {
+        return Err(NO_REPAIR.into());
+    }
     if !parents.split_whitespace().eq([head.as_str(), before]) {
         return Err("the repair must be exactly one commit on top of the assembled batch".into());
     }
@@ -284,4 +291,48 @@ pub fn fix_commit(
         ));
     }
     Ok(head)
+}
+
+#[cfg(test)]
+mod fix_commit_tests {
+    use super::*;
+
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        git::run(dir, args).unwrap()
+    }
+
+    fn repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        git_in(wt, &["init", "--quiet", "-b", "batch"]);
+        git_in(wt, &["config", "user.email", "t@example.com"]);
+        git_in(wt, &["config", "user.name", "t"]);
+        std::fs::write(wt.join("a"), "0\n").unwrap();
+        git_in(wt, &["add", "."]);
+        git_in(wt, &["commit", "--quiet", "-m", "base"]);
+        let before = git_in(wt, &["rev-parse", "HEAD"]).trim().to_string();
+        (dir, before)
+    }
+
+    fn commit(wt: &Path, text: &str) {
+        std::fs::write(wt.join("a"), text).unwrap();
+        git_in(wt, &["commit", "--quiet", "-am", text]);
+    }
+
+    #[test]
+    fn a_session_with_no_commit_is_no_repair_not_a_gate_refusal() {
+        let (dir, before) = repo();
+        let err = fix_commit(dir.path(), "batch", &before, 100).unwrap_err();
+        assert_eq!(err, NO_REPAIR);
+    }
+
+    #[test]
+    fn two_commits_are_still_refused() {
+        let (dir, before) = repo();
+        commit(dir.path(), "1\n");
+        commit(dir.path(), "2\n");
+        let err = fix_commit(dir.path(), "batch", &before, 100).unwrap_err();
+        assert!(err.contains("exactly one commit"), "{err}");
+        assert_ne!(err, NO_REPAIR);
+    }
 }

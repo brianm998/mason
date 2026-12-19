@@ -79,6 +79,8 @@ pub(crate) enum Failure {
     Refused(String),
     TimedOut,
     Unrepaired(String),
+    /// The session ended without a commit: it found nothing to repair. Carries its own summary.
+    NoFix(String),
     /// The owner stopped the batch (abandon, Force, Land now) while the repair ran.
     Stopped(String),
 }
@@ -89,6 +91,7 @@ impl Failure {
             Self::Refused(why) => ("refused by gate", why),
             Self::TimedOut => ("timed out", "the repair exceeded its time limit"),
             Self::Unrepaired(why) => ("still red", why),
+            Self::NoFix(why) => ("no fix", why),
             Self::Stopped(why) => ("stopped", why),
         }
     }
@@ -155,6 +158,10 @@ pub(crate) fn session(
     {
         return Err(Failure::Unrepaired(decision.chars().take(500).collect()));
     }
+    if matches!((&before, &after), (Some(b), Some(a)) if a == b) {
+        let summary = text.last().map_or("", String::as_str);
+        return Err(Failure::NoFix(summary.chars().take(300).collect()));
+    }
     Ok(())
 }
 
@@ -216,8 +223,13 @@ pub(crate) fn gate(
     max_lines: usize,
     review: Reviewer,
 ) -> Result<String, Failure> {
-    let head = mason_landing::agent::fix_commit(wt, branch, before, max_lines)
-        .map_err(Failure::Refused)?;
+    let head = mason_landing::agent::fix_commit(wt, branch, before, max_lines).map_err(|e| {
+        if e == mason_landing::agent::NO_REPAIR {
+            Failure::NoFix(String::new())
+        } else {
+            Failure::Refused(e)
+        }
+    })?;
     let change =
         crate::selfguard::read_change(wt, format!("{before}..{head}")).map_err(Failure::Refused)?;
     let protects = p

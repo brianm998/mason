@@ -95,7 +95,7 @@ pub fn script(b: &Bundle) -> String {
     let mut s = String::from("set +e\n");
     for c in &b.checks {
         s.push_str(&format!(
-            "( {} )\necho \"MASON_BUNDLE_EXIT {} $?\"\n",
+            "( {} )\nrc=$?\necho\necho \"MASON_BUNDLE_EXIT {} $rc\"\n",
             c.cmd, c.suite
         ));
     }
@@ -118,4 +118,117 @@ pub fn parse_results(output: &str) -> Vec<MemberResult> {
             })
         })
         .collect()
+}
+
+/// What a member's output is: the lines its command printed before the marker that records its
+/// exit, and that exit. Members whose marker is missing (the run ended before them) are absent.
+pub fn member_outputs(output: &str) -> Vec<(MemberResult, String)> {
+    let mut out = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for l in output.lines() {
+        if let Some(rest) = l.strip_prefix("MASON_BUNDLE_EXIT ") {
+            if let Some((suite, code)) = rest.rsplit_once(' ') {
+                if let Ok(exit) = code.trim().parse::<i32>() {
+                    let mut text = cur.join("\n");
+                    text.push('\n');
+                    out.push((
+                        MemberResult {
+                            suite: suite.to_string(),
+                            passed: exit == 0,
+                            exit,
+                        },
+                        text,
+                    ));
+                    cur.clear();
+                    continue;
+                }
+            }
+        }
+        cur.push(l);
+    }
+    out
+}
+
+/// The id a member's own result and log go by: the bundle run's id and the suite's name.
+pub fn member_id(run_id: &str, suite: &str) -> String {
+    format!("{run_id}-{suite}")
+}
+
+/// The bundle's one run as a check spec of its own: `base` (what a single suite's spec carries)
+/// with the script as its command, one runner unit, and a label naming the members
+/// ("#7 check fmt+guards+exit-census").
+pub fn spec_of(
+    mut base: crate::hostedcheck::CheckSpec,
+    b: &Bundle,
+) -> crate::hostedcheck::CheckSpec {
+    base.cmd = script(b);
+    base.holds = b.units();
+    let names: Vec<&str> = b.checks.iter().map(|c| c.suite.as_str()).collect();
+    base.label = format!("{} {}", base.label, names.join("+"));
+    base
+}
+
+/// Each member's own outcome, read from the bundle run's `outcome`: its exit, its output slice as
+/// its log (`<run id>-<suite>.log` in `log_dir`) and its tail, so everything that reads a run's
+/// log by id finds the member's alone. A member the run never reached (the run timed out, was
+/// stopped or lost) gets the run's own outcome, red unless the run was stopped. A run that gave
+/// no result at all gives every member that error.
+pub fn member_outcomes(
+    b: &Bundle,
+    log_dir: &std::path::Path,
+    res: &Result<crate::hostedcheck::CheckOutcome, String>,
+) -> Vec<(String, Result<crate::hostedcheck::CheckOutcome, String>)> {
+    let o = match res {
+        Ok(o) => o,
+        Err(e) => {
+            return b
+                .checks
+                .iter()
+                .map(|c| (c.suite.clone(), Err(e.clone())))
+                .collect()
+        }
+    };
+    let text = std::fs::read_to_string(log_dir.join(format!("{}.log", o.id)))
+        .unwrap_or_else(|_| o.full.clone());
+    let found = member_outputs(&text);
+    b.checks
+        .iter()
+        .map(|c| {
+            let r = match found.iter().find(|(m, _)| m.suite == c.suite) {
+                Some((m, seg)) if o.stopped.is_none() => {
+                    let id = member_id(&o.id, &c.suite);
+                    let _ = std::fs::write(log_dir.join(format!("{id}.log")), seg);
+                    Ok(crate::hostedcheck::CheckOutcome {
+                        passed: m.passed,
+                        timed_out: false,
+                        output: crate::jobs::tail(seg, 40),
+                        full: seg.clone(),
+                        id,
+                        stopped: None,
+                        phase: None,
+                        reused: o.reused.clone(),
+                    })
+                }
+                _ => Ok(crate::hostedcheck::CheckOutcome {
+                    passed: false,
+                    ..o.clone()
+                }),
+            };
+            (c.suite.clone(), r)
+        })
+        .collect()
+}
+
+/// Runs the bundle as one hosted check (`base` is a member's spec; see [`spec_of`]) and gives
+/// each member its own outcome. One run, one runner unit, whatever the number of members.
+pub fn run_hosted(
+    d: &std::sync::Arc<crate::daemon::Daemon>,
+    base: crate::hostedcheck::CheckSpec,
+    b: &Bundle,
+    progress: Option<&crate::hostedcheck::CheckProgress>,
+    grant: &crate::remote::Grant,
+) -> Vec<(String, Result<crate::hostedcheck::CheckOutcome, String>)> {
+    let spec = spec_of(base, b);
+    let res = crate::hostedcheck::run_with(d, &spec, progress, grant);
+    member_outcomes(b, &spec.log_dir, &res)
 }

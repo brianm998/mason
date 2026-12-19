@@ -57,6 +57,10 @@ data class CiCardContent(
     val age: String,
     val line: String,
     val link: String?,
+    /** "Full CI: red a1ad6d7 2 h ago, 2 behind"; empty when no full run has finished. */
+    val fullLine: String = "",
+    val fullTone: CiCardTone = CiCardTone.NONE,
+    val fullLink: String? = null,
 ) {
     companion object {
         const val LINK_TITLE = "Open on GitHub"
@@ -70,7 +74,19 @@ data class CiCardContent(
                 age = if (c == null || c.since_ms == 0L) "" else ago((nowMs - c.since_ms) / 1000),
                 line = c?.line.orEmpty(),
                 link = c?.url?.takeIf { it.isNotEmpty() && tone != CiCardTone.NONE },
+                fullLine = fullLine(c, nowMs),
+                fullTone = CiCardTone.of(c?.full_state.orEmpty()),
+                fullLink = c?.full_url?.takeIf { it.isNotEmpty() },
             )
+        }
+
+        private fun fullLine(c: mason.v1.CiStatus?, nowMs: Long): String {
+            if (c == null || c.full_state.isEmpty()) return ""
+            var t = "Full CI: ${c.full_state} ${c.full_sha.take(7)}"
+            if (c.full_since_ms != 0L) t += " " + ago((nowMs - c.full_since_ms) / 1000)
+            if (c.full_behind > 0) t += ", ${c.full_behind} behind"
+            if (c.full_running) t += ", another running"
+            return t
         }
 
         fun ago(seconds: Long): String {

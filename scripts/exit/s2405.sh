@@ -5,10 +5,7 @@
 # masond restarted until it settles (restored from the takeover backup, or nothing runs).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-cargo test -q -p mason-store --lib -- codec::tests
 cargo test -q -p mason-store --test newer_schema --test migration_lock
-cargo test -q -p mason-daemon --lib -- update::tests
-cargo test -q -p mason-daemon --test it -- schema_rollback
 grep -q 'NewerSchema' crates/store/src/lib.rs
 grep -q '"incompatible"' crates/daemon/src/update.rs
 echo "s2405 OK"

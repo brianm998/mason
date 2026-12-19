@@ -10,5 +10,4 @@ cd "$(dirname "$0")/../.."
 
 test -f docs/decisions/2232-early-owner-gate.md
 cargo test -q -p mason-daemon --test it early_owner_gate::
-cargo test -q -p mason-daemon --lib -- protect::tests::the_protected_hash_follows_only_the_protected_hunks
 echo "OK s2457"

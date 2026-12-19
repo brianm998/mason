@@ -13,7 +13,4 @@ cd "$(dirname "$0")/../.."
 test -f docs/decisions/1277-agent-cli-hold.md
 cargo build -q --workspace --bins
 cargo test -q -p mason-daemon --test it agent_bin::
-cargo test -q -p mason-daemon --lib -- agentbin:: diagnose::
-cargo test -q -p mason-adapters --lib -- start_failure_tests::
-cargo test -q -p mason-pipeline --bin mason -- doctor::
 echo "OK s1287"

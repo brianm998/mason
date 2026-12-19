@@ -6368,6 +6368,22 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   /// When the newest run was created, in ms; 0: not known.
   public var sinceMs: UInt64 = 0
 
+  /// The newest finished full run on the base branch (task 3324): `green`, `red`, or empty when
+  /// there is none. A red one makes `state` red.
+  public var fullState: String = String()
+
+  public var fullURL: String = String()
+
+  public var fullSha: String = String()
+
+  public var fullSinceMs: UInt64 = 0
+
+  /// Push commits newer than the full run's commit.
+  public var fullBehind: UInt32 = 0
+
+  /// A newer full run has not finished.
+  public var fullRunning: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -19827,7 +19843,7 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CiStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -19840,6 +19856,12 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
       case 3: try { try decoder.decodeSingularStringField(value: &self.url) }()
       case 4: try { try decoder.decodeSingularStringField(value: &self.sha) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.sinceMs) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.fullState) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.fullURL) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.fullSha) }()
+      case 9: try { try decoder.decodeSingularUInt64Field(value: &self.fullSinceMs) }()
+      case 10: try { try decoder.decodeSingularUInt32Field(value: &self.fullBehind) }()
+      case 11: try { try decoder.decodeSingularBoolField(value: &self.fullRunning) }()
       default: break
       }
     }
@@ -19861,6 +19883,24 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if self.sinceMs != 0 {
       try visitor.visitSingularUInt64Field(value: self.sinceMs, fieldNumber: 5)
     }
+    if !self.fullState.isEmpty {
+      try visitor.visitSingularStringField(value: self.fullState, fieldNumber: 6)
+    }
+    if !self.fullURL.isEmpty {
+      try visitor.visitSingularStringField(value: self.fullURL, fieldNumber: 7)
+    }
+    if !self.fullSha.isEmpty {
+      try visitor.visitSingularStringField(value: self.fullSha, fieldNumber: 8)
+    }
+    if self.fullSinceMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.fullSinceMs, fieldNumber: 9)
+    }
+    if self.fullBehind != 0 {
+      try visitor.visitSingularUInt32Field(value: self.fullBehind, fieldNumber: 10)
+    }
+    if self.fullRunning != false {
+      try visitor.visitSingularBoolField(value: self.fullRunning, fieldNumber: 11)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -19870,6 +19910,12 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.url != rhs.url {return false}
     if lhs.sha != rhs.sha {return false}
     if lhs.sinceMs != rhs.sinceMs {return false}
+    if lhs.fullState != rhs.fullState {return false}
+    if lhs.fullURL != rhs.fullURL {return false}
+    if lhs.fullSha != rhs.fullSha {return false}
+    if lhs.fullSinceMs != rhs.fullSinceMs {return false}
+    if lhs.fullBehind != rhs.fullBehind {return false}
+    if lhs.fullRunning != rhs.fullRunning {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

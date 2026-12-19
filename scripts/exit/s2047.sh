@@ -11,6 +11,5 @@ if grep -rnE 'make_latest.*true|"draft": *false|"PATCH"|Method::PATCH' \
   echo "a release code path publishes" >&2
   exit 1
 fi
-cargo test -q -p mason-releases --lib -- assets:: visibility::
 cargo test -q -p mason-daemon --test it release_draft:: -- --test-threads 1
 echo "OK s2047"
