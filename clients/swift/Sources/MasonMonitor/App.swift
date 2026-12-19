@@ -6,50 +6,73 @@ import MonitorCore
 import MonitorUI
 import SwiftUI
 
-/// The model and its connection to `masond`, kept for the life of the app.
+/// The app-wide part of the monitor: the window registry and what every window shares. Each window
+/// has its own model and connection (see WindowSession); the sound comes from the primary only.
 @MainActor
 final class Session: ObservableObject {
-    let model = MonitorModel(preferences: DefaultsPreferences())
-    private var connection: MonitorConnection?
-    private var finder: Task<Void, Never>?
-
+    let registry: WindowRegistry
+    /// The model the New Project window shows (see NewProjectModelPin).
+    let newProjectPin: NewProjectModelPin
     private var pulse: Timer?
     /// Keeps the monitor out of App Nap for the life of the app (see AppActivity).
     private let activity = AppActivity()
+    #if MASON_APP_STORE
+    private let flavour = Flavour.store
+    #else
+    private let flavour = Flavour.direct
+    #endif
 
     init() {
         // Sounds and sentences come from the daemon's announcements, spoken by this sink when this
         // monitor is the one that speaks. The plain chime stays for a daemon that sends none.
         let sink = SystemSink()
-        model.announcer.sink = sink
-        // The commit stamped on this build by scripts/bundle-monitor.sh.
-        if model.ownVersion == "dev", let build = Bundle.main.object(forInfoDictionaryKey: "MasonBuild") as? String, !build.isEmpty {
-            model.ownVersion = build
-        }
-        model.ownPath = Bundle.main.executablePath ?? ""
-        model.onAttention = { sink.chime() }
-        model.copier = { copyToPasteboard($0) }
-        #if MASON_APP_STORE
-        // The sandbox cannot run the CLI or replace the app: copy the line, and let the store update.
-        model.flavour = .store
-        #else
-        model.launcher = { [weak model] argv in
-            Self.openTerminal(running: argv) { line in
-                // Terminal refused the file after the launcher said yes: fall back to copying.
-                model?.copier?(line)
-                model?.sessionNotice = OpenSession.copiedNotice(line)
+        let registry = WindowRegistry(shared: DefaultsPreferences(), voice: sink, chime: { sink.chime() })
+        self.registry = registry
+        self.newProjectPin = NewProjectModelPin(registry: registry)
+        let build = Bundle.main.object(forInfoDictionaryKey: "MasonBuild") as? String
+        registry.configure = { model in
+            // The commit stamped on this build by scripts/bundle-monitor.sh.
+            if model.ownVersion == "dev", let build, !build.isEmpty { model.ownVersion = build }
+            model.ownPath = Bundle.main.executablePath ?? ""
+            model.copier = { copyToPasteboard($0) }
+            model.onOpenURL = { NSWorkspace.shared.open($0) }
+            #if MASON_APP_STORE
+            // The sandbox cannot run the CLI or replace the app: copy the line, and let the store update.
+            model.flavour = .store
+            #else
+            model.launcher = { [weak model] argv in
+                Self.openTerminal(running: argv) { line in
+                    // Terminal refused the file after the launcher said yes: fall back to copying.
+                    model?.copier?(line)
+                    model?.sessionNotice = OpenSession.copiedNotice(line)
+                }
             }
+            #endif
+        }
+        #if !MASON_APP_STORE
+        // Only the primary window installs a new monitor; every window would start one otherwise.
+        registry.roleChanged = { [weak self] model, primary in
+            model.onInstall = primary ? { [weak self] in self?.install($0) } : nil
+            // Hold the new monitor while any window has something a restart would lose.
+            model.restartWouldInterrupt = primary ? { [weak self] in
+                guard let windows = self?.registry.windows else { return nil }
+                let found = windows.compactMap { $0.model.localInterruption }
+                return found.isEmpty ? nil : found.joined(separator: "; ")
+            } : nil
         }
         #endif
         activity.hold()
         #if !MASON_APP_STORE
         Self.claimURLScheme()
         #endif
-        MainThreadWatchdog.shared.start(flavour: model.flavour)
-        pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak model] _ in
-            Task { @MainActor in model?.pulse() }
+        MainThreadWatchdog.shared.start(flavour: flavour)
+        pulse = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak registry] _ in
+            Task { @MainActor in for w in registry?.windows ?? [] { w.model.pulse() } }
         }
     }
+
+    /// The model that reports problems of the app as a whole (an update that would not start).
+    var primaryModel: MonitorModel? { registry.primary?.model }
 
     /// Make this bundle the `mason://` handler when another one is (URLSchemeClaim). Off the main
     /// thread: Launch Services reads its database from disk. Skipped under XCTest, with
@@ -112,7 +135,7 @@ final class Session: ObservableObject {
                 NSWorkspace.shared.openApplication(at: target, configuration: launch) { _, error in
                     DispatchQueue.main.async {
                         if error == nil { NSApp.terminate(nil) }
-                        else { self.model.monitorUpdateFailed("The new monitor would not start; this one keeps running.") }
+                        else { self.primaryModel?.monitorUpdateFailed("The new monitor would not start; this one keeps running.") }
                     }
                 }
             }
@@ -130,7 +153,7 @@ final class Session: ObservableObject {
             try p.run()
             NSApp.terminate(nil)
         } catch {
-            model.monitorUpdateFailed("The new monitor would not start; this one keeps running.")
+            primaryModel?.monitorUpdateFailed("The new monitor would not start; this one keeps running.")
         }
     }
 
@@ -163,29 +186,156 @@ final class Session: ObservableObject {
         return Discovery.info(arguments: args)
         #endif
     }
+}
+
+/// One window: its model, and its own connection to `masond` (each is one more subscriber).
+@MainActor
+final class WindowSession: ObservableObject {
+    let app: Session
+    let window: MonitorWindow
+    var model: MonitorModel { window.model }
+    private var connection: MonitorConnection?
+    private var finder: Task<Void, Never>?
+
+    init(app: Session) {
+        self.app = app
+        // A new window opens where the one in front of it is.
+        window = app.registry.open(from: app.registry.lastFocused?.model)
+        app.registry.focus(window)
+    }
 
     func start() {
-        #if !MASON_APP_STORE
-        model.onInstall = { [weak self] in self?.install($0) }
-        #endif
-        model.onOpenURL = { NSWorkspace.shared.open($0) }
         guard connection == nil, finder == nil else { return }
         #if MASON_APP_STORE
         if StoreBookmark.discovery.load() == nil { StoreBookmark.choose() }
         #endif
+        let model = model
         // The daemon may not be up yet: look for it until it is.
-        finder = Task { @MainActor in
+        finder = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 // daemon.json is read off the main actor.
                 let args = CommandLine.arguments
-                if await Task.detached(operation: { Self.discover(args) }).value != nil {
-                    let c = MonitorConnection(model: model, discover: { Self.discover(CommandLine.arguments) })
-                    connection = c
+                if await Task.detached(operation: { Session.discover(args) }).value != nil {
+                    let c = MonitorConnection(model: model, discover: { Session.discover(CommandLine.arguments) })
+                    self?.connection = c
                     c.start()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
+        }
+    }
+
+    /// The window closed: stop its subscription and let the registry pick the next primary.
+    func close() {
+        finder?.cancel()
+        finder = nil
+        connection?.stop()
+        connection = nil
+        app.registry.close(window)
+    }
+
+    func focused() { app.registry.focus(window) }
+}
+
+/// What a window's content publishes for the menus: the model of the window that has the focus.
+struct FocusedModelKey: FocusedValueKey { typealias Value = MonitorModel }
+extension FocusedValues {
+    var monitorModel: MonitorModel? {
+        get { self[FocusedModelKey.self] }
+        set { self[FocusedModelKey.self] = newValue }
+    }
+}
+
+/// Tells the window session when its NSWindow becomes key and when it closes.
+struct WindowLifecycle: NSViewRepresentable {
+    let onKey: () -> Void
+    let onClose: () -> Void
+
+    func makeNSView(context: Context) -> Probe { Probe(onKey: onKey, onClose: onClose) }
+    func updateNSView(_ view: Probe, context: Context) {}
+
+    final class Probe: NSView {
+        let onKey: () -> Void
+        let onClose: () -> Void
+        private var tokens: [NSObjectProtocol] = []
+        init(onKey: @escaping () -> Void, onClose: @escaping () -> Void) {
+            self.onKey = onKey; self.onClose = onClose
+            super.init(frame: .zero)
+        }
+        required init?(coder: NSCoder) { nil }
+        deinit { for t in tokens { NotificationCenter.default.removeObserver(t) } }
+
+        override func viewDidMoveToWindow() {
+            for t in tokens { NotificationCenter.default.removeObserver(t) }
+            tokens = []
+            guard let w = window else { return }
+            let nc = NotificationCenter.default
+            tokens.append(nc.addObserver(forName: NSWindow.didBecomeKeyNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onKey() }
+            })
+            tokens.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.onClose() }
+            })
+            if w.isKeyWindow { onKey() }
+        }
+    }
+}
+
+/// A window's content: its own session, so every window (File > New Window) is independent.
+struct WindowRoot: View {
+    let app: Session
+    @StateObject private var session: WindowSession
+
+    init(app: Session) {
+        self.app = app
+        _session = StateObject(wrappedValue: WindowSession(app: app))
+    }
+
+    var body: some View {
+        RootView(model: session.model, handlesURLs: false)
+            .frame(minWidth: 1000, minHeight: 640)
+            .focusedSceneValue(\.monitorModel, session.model)
+            .background(WindowLifecycle(onKey: { session.focused() }, onClose: { session.close() }))
+            // A `mason://` link opens in the window that had the focus last.
+            .onOpenURL { url in (app.registry.lastFocused?.model ?? session.model).open(url: url) }
+            .onAppear {
+                session.start()
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            }
+    }
+}
+
+/// The menu commands, which act on the focused window's model.
+struct WindowCommands: Commands {
+    @FocusedValue(\.monitorModel) private var model: MonitorModel?
+
+    private func item(_ title: String, _ c: WindowCommand) -> some View {
+        Button(title) { c.perform(on: model) }.disabled(!c.isEnabled(on: model))
+    }
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            item("Add Project…", .addProject).keyboardShortcut("n", modifiers: [.command, .shift])
+            NewProjectMenuItem(model: model)
+        }
+        #if MASON_APP_STORE
+        CommandGroup(after: .newItem) {
+            Button("Choose MASON Data Folder…") { StoreBookmark.choose() }
+        }
+        #endif
+        CommandMenu("View") {
+            item(model?.sidebarToggleTitle ?? "Hide Sidebar", .toggleSidebar).keyboardShortcut("s", modifiers: [.command, .control])
+            Divider()
+            item("Bigger Text", .zoomIn).keyboardShortcut("+", modifiers: .command)
+            item("Bigger Text", .zoomIn).keyboardShortcut("=", modifiers: .command)
+            item("Smaller Text", .zoomOut).keyboardShortcut("-", modifiers: .command)
+            item("Actual Size", .zoomReset).keyboardShortcut("0", modifiers: .command)
+        }
+        CommandMenu("Go") {
+            item("Back", .back).keyboardShortcut("[", modifiers: .command)
+            item("Forward", .forward).keyboardShortcut("]", modifiers: .command)
+            item("Home", .home).keyboardShortcut("h", modifiers: [.command, .shift])
         }
     }
 }
@@ -207,44 +357,15 @@ struct MasonMonitorApp: App {
     }
 
     var body: some Scene {
+        // File > New Window (⌘N) makes another window: each one builds its own WindowRoot, with its
+        // own model, page, project filter, sidebar state and subscription.
         WindowGroup("MASON") {
-            RootView(model: session.model)
-                .frame(minWidth: 1000, minHeight: 640)
-                .onAppear {
-                    session.start()
-                    NSApplication.shared.activate(ignoringOtherApps: true)
-                }
+            WindowRoot(app: session)
         }
         .defaultSize(width: 1360, height: 860)
-        .commands {
-            CommandGroup(after: .newItem) {
-                Button("Add Project…") { session.model.openAddProject() }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(!session.model.canAddProject)
-                NewProjectMenuItem(model: session.model)
-            }
-            #if MASON_APP_STORE
-            CommandGroup(after: .newItem) {
-                Button("Choose MASON Data Folder…") { StoreBookmark.choose() }
-            }
-            #endif
-            CommandMenu("View") {
-                Button(session.model.sidebarToggleTitle) { session.model.toggleSidebar() }
-                    .keyboardShortcut("s", modifiers: [.command, .control])
-                Divider()
-                Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("+", modifiers: .command)
-                Button("Bigger Text") { session.model.zoomIn() }.keyboardShortcut("=", modifiers: .command)
-                Button("Smaller Text") { session.model.zoomOut() }.keyboardShortcut("-", modifiers: .command)
-                Button("Actual Size") { session.model.zoomReset() }.keyboardShortcut("0", modifiers: .command)
-            }
-            CommandMenu("Go") {
-                Button("Back") { session.model.goBack() }.keyboardShortcut("[", modifiers: .command)
-                Button("Forward") { session.model.goForward() }.keyboardShortcut("]", modifiers: .command)
-                Button("Home") { session.model.goHome() }.keyboardShortcut("h", modifiers: [.command, .shift])
-            }
-        }
+        .commands { WindowCommands() }
         Window(NewProjectWords.title, id: NewProjectWindowID) {
-            NewProjectWindow(model: session.model)
+            NewProjectHost(pin: session.newProjectPin)
         }
         .defaultSize(width: 1180, height: 760)
     }
@@ -253,11 +374,11 @@ struct MasonMonitorApp: App {
 /// File > New Project…: opens the wizard's window.
 struct NewProjectMenuItem: View {
     @Environment(\.openWindow) private var openWindow
-    let model: MonitorModel
+    let model: MonitorModel?
 
     var body: some View {
         Button(NewProjectWords.menuItem) { openWindow(id: NewProjectWindowID) }
-            .disabled(!model.canStartNewProject)
+            .disabled(!(model?.canStartNewProject ?? false))
     }
 }
 

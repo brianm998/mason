@@ -80,6 +80,8 @@ enum ViewKind {
   // What a testing pause would cover for one project, per set kind (#2814); `Subscribe.project`
   // (or the only selected project) picks it. Asked for only while the pause dialog is open.
   TESTING_PAUSE_OPTIONS = 16;
+  // One card per registered project (decision 2889), whatever `Subscribe.project` says.
+  PROJECTS = 17;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -558,6 +560,7 @@ message View {
     LandedView landed = 14;
     TimelineView timeline = 15;
     TestingPauseOptionsView testing_pause_options = 16;
+    ProjectsView projects = 17;
   }
 }
 
@@ -620,6 +623,10 @@ message ProgressCell {
   // What the step is doing, made by the daemon: the open check first, then the tool call,
   // or plainly idle ("idle, no check running; last action ...").
   string doing = 25;
+  // A step out on GitHub: one line per job (queued, running M min on a runner, done with its
+  // count) after a line saying what the test count is as of; while failed tests are rerun, the
+  // one line saying so with its elapsed time. Empty otherwise.
+  repeated string live = 26;
 }
 
 // One `run_check` call of a develop step.
@@ -769,6 +776,11 @@ message TaskRow {
   // provider limit), `other` (a start time, a red base, the daemon's own command), or empty (not
   // waiting, waiting for the owner, or held only by `--after` blockers). Additive.
   string waiting_on = 38;
+  // A session waiting at a provider limit: the account "Move to another provider" would start it
+  // on now ("" when no move is offered), and, when none is, the daemon's own reason (the text
+  // `task move` refuses with). Both empty when the task does not wait at a limit. Additive.
+  string move_offered = 39;
+  string move_refusal = 40;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -2367,6 +2379,67 @@ message TestingPauseState {
   // Why it was started, and how it ended when it is not active.
   string reason = 11;
   string end_reason = 12;
+}
+
+// The Project view: one card per registered project, the self project first (decision 2889).
+message ProjectsView {
+  repeated ProjectCard cards = 1;
+}
+
+message ProjectCard {
+  string project = 1;
+  // MASON's own repository.
+  bool is_self = 2;
+  // A pause is in force for this project (or for everything).
+  bool paused = 3;
+  // The modes of the pauses in force.
+  repeated string pause_modes = 4;
+  // False when paused, or when no task is in flight and no release is in progress.
+  bool active = 5;
+  // One per state, zeros left out.
+  repeated StateCount counts = 6;
+  ProjectReleaseCard release = 7;
+  Placement placement = 8;
+  ProjectHealth health = 9;
+  // What the Express button needs, as in `ProjectLanding`.
+  bool offer_testing_pause = 10;
+  string offer_reason = 11;
+  TestingPauseState testing_pause = 12;
+  // The base branch's latest CI (task 3061).
+  CiStatus ci = 13;
+}
+
+// `green`, `running`, `red`, `rerunning`, `unknown` or `none` (no CI configured).
+message CiStatus {
+  string state = 1;
+  // One sentence ("CI green on 0374173").
+  string line = 2;
+  // The newest run on GitHub (the failing one when red); empty when none.
+  string url = 3;
+  string sha = 4;
+  // When the newest run was created, in ms; 0: not known.
+  uint64 since_ms = 5;
+}
+
+message ProjectReleaseCard {
+  bool configured = 1;
+  bool in_progress = 2;
+  string train = 3;
+  string version = 4;
+  // The step a running build is at.
+  string step = 5;
+  // The latest result in words ("1.2.0 build 4", "failed"); empty: none.
+  string latest = 6;
+  bool failed = 7;
+}
+
+message ProjectHealth {
+  // `ok`, `warn` or `error`.
+  string level = 1;
+  // One sentence naming the worst thing; empty when ok.
+  string line = 2;
+  // A `mason://` address that opens it; empty when ok.
+  string open = 3;
 }
 
 // What the testing pause dialog shows for one project (#2814).

@@ -17,7 +17,10 @@ pub const COMMANDS: &str = "  mason provider bench <account> [--bin PATH] [--dea
 \x20                             [--deadline SECS] [--env K=V]...\n\
 \x20     one real explore session on the account in a scratch repository: CLI, login, MCP, events,\n\
 \x20     submit_plan, tokens and usage. Exit 0 only if the plan was accepted. --record DIR writes the\n\
-\x20     scrubbed raw stream to DIR/<adapter>/real_*.jsonl (use crates/adapters/fixtures)";
+\x20     scrubbed raw stream to DIR/<adapter>/real_*.jsonl (use crates/adapters/fixtures)\n\
+\x20 mason provider test --all\n\
+\x20     the project x provider matrix: binary, account, egress host and tier files for every\n\
+\x20     project and registered adapter, no session started. Exit 1 if any pair is failing";
 
 pub(crate) fn opt(rest: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     let Some(i) = rest.iter().position(|a| a == name) else {
@@ -119,6 +122,7 @@ pub(crate) fn build(
         env_file,
         api_key_only,
         local_endpoint: place.map(|p| mason_daemon::localmodel::base_url(&p.endpoint)),
+        bin: None,
     }))
 }
 
@@ -214,6 +218,14 @@ pub(crate) fn cli_path(acct: &providers::Account, given: Option<String>, config_
 }
 
 fn go(rest: &mut Vec<String>, config_dir: &Path, data_dir: &Path) -> Result<i32, String> {
+    if flag(rest, "--all") {
+        // Every project against every provider, from the files; starts no session.
+        let (lines, code) = crate::doctor::matrix_report(config_dir)?;
+        for l in lines {
+            println!("{l}");
+        }
+        return Ok(code);
+    }
     let keep = flag(rest, "--keep");
     let record = opt(rest, "--record")?.map(PathBuf::from);
     let bin = opt(rest, "--bin")?;

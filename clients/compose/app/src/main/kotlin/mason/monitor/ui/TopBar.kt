@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.layout.ContentScale
 import mason.monitor.NewProjectWords
+import mason.monitor.ProjectCardContent
 import mason.monitor.ReviewPopup
 import mason.monitor.canStartNewProject
 import mason.monitor.openNewProjectWindow
@@ -38,6 +39,7 @@ import mason.monitor.topBarMascotTooltip
 import mason.monitor.topBarMascotClicked
 import mason.monitor.MonitorModel
 import mason.monitor.Page
+import mason.monitor.TopBarShortcut
 import mason.monitor.SpeechSettings
 import mason.monitor.ProviderTone
 import mason.monitor.TopBarProvider
@@ -107,9 +109,12 @@ private fun TopBarRow(
         modifier = Modifier.padding(theme.spacing),
     ) {
         TopBarMascot(model, mascot)
-        // Home on top; back and forward in a row under it.
+        // Home on top with the page shortcuts after it; back and forward in a row under it.
         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-            NavButton("⌂ Home", "nav:home", true) { model.goHome() }
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically) {
+                NavButton("⌂ Home", "nav:home", true) { model.goHome() }
+                TopBarShortcut.all.forEach { PageShortcutButton(model, it) }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 NavButton("←", "nav:back", model.canGoBack) { model.goBack() }
                 NavButton("→", "nav:forward", model.canGoForward) { model.goForward() }
@@ -137,6 +142,7 @@ private fun TopBarRow(
                 NavButton(NewProjectWords.addExistingButton, "add-project", true) { model.openAddProject() }
                 NavButton(NewProjectWords.newProjectButton, "new-project", model.canStartNewProject) { model.openNewProjectWindow() }
             }
+            ProjectViewButton(model)
         }
 
         TopBarProviders(
@@ -973,6 +979,108 @@ internal fun SidebarToggle(model: MonitorModel) {
             )
             val x = size.width * 0.38f
             drawLine(color, androidx.compose.ui.geometry.Offset(x, 0f), androidx.compose.ui.geometry.Offset(x, size.height), stroke)
+        }
+    }
+}
+
+/** Opens the Project view: a drawn 2x2 grid of squares, the counterpart of the SF Symbol `square.grid.2x2`. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ProjectViewButton(model: MonitorModel) {
+    val theme = LocalTheme.current
+    val color = theme.text
+    TooltipArea(tooltip = {
+        Text(ProjectCardContent.BUTTON_HINT, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+    }) {
+        androidx.compose.foundation.Canvas(
+            Modifier
+                .size(28.dp)
+                .clickable { model.go(Page.Projects) }
+                .padding(5.dp)
+                .semantics { contentDescription = ProjectCardContent.BUTTON_HINT }
+                .testTag(ProjectCardContent.BUTTON_TAG),
+        ) {
+            val gap = 2.dp.toPx()
+            val cell = (size.width - gap) / 2f
+            val r = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx(), 2.dp.toPx())
+            for (i in 0..1) for (j in 0..1) {
+                drawRoundRect(
+                    color, topLeft = androidx.compose.ui.geometry.Offset(i * (cell + gap), j * (cell + gap)),
+                    size = androidx.compose.ui.geometry.Size(cell, cell), cornerRadius = r,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx()),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * One page shortcut after Home (#3056): a drawn glyph standing for the SF Symbol in [TopBarShortcut.symbol], the help as a
+ * tooltip and description, a ring while its page is the current one. The needs-you glyph is red with the count as a badge
+ * while anything needs the owner.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun PageShortcutButton(model: MonitorModel, sc: TopBarShortcut) {
+    val theme = LocalTheme.current
+    val look = if (sc.tag == "nav:needs-you") TopBarShortcut.needsYouLook(model.attention.toInt()) else null
+    val color = if (look?.useAttentionColour == true) theme.attention else theme.text
+    val selected = sc.isSelected(model.page)
+    val shape = RoundedCornerShape(theme.radius)
+    TooltipArea(tooltip = {
+        Text(sc.help, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+    }) {
+        Box(
+            Modifier
+                .background(if (selected) theme.surface else theme.background, shape)
+                .border(if (selected) 2.dp else 1.dp, if (selected) theme.text else theme.border, shape)
+                .clickable { model.go(sc.page) }
+                .semantics { contentDescription = sc.help }
+                .testTag(sc.tag),
+        ) {
+            androidx.compose.foundation.Canvas(Modifier.padding(theme.spacingSmall).size(18.dp)) { drawShortcutGlyph(sc.tag, color) }
+            look?.badge?.let {
+                Text(it, style = theme.small(FontWeight.SemiBold, theme.attention), maxLines = 1, softWrap = false,
+                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 1.dp).testTag("nav:needs-you:badge"))
+            }
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawShortcutGlyph(tag: String, color: Color) {
+    val w = size.width
+    val st = androidx.compose.ui.graphics.drawscope.Stroke(1.5.dp.toPx())
+    fun o(x: Float, y: Float) = androidx.compose.ui.geometry.Offset(x * w, y * w)
+    when (tag) {
+        "nav:needs-you" -> {
+            drawRoundRect(color, o(0.05f, 0.05f), androidx.compose.ui.geometry.Size(0.9f * w, 0.7f * w),
+                androidx.compose.ui.geometry.CornerRadius(3.dp.toPx()), style = st)
+            drawLine(color, o(0.5f, 0.2f), o(0.5f, 0.45f), 1.5.dp.toPx())
+            drawCircle(color, 1.1.dp.toPx(), o(0.5f, 0.6f))
+        }
+        "nav:graph" -> {
+            val pts = listOf(o(0.2f, 0.25f), o(0.8f, 0.3f), o(0.5f, 0.8f))
+            drawLine(color, pts[0], pts[1], 1.dp.toPx()); drawLine(color, pts[1], pts[2], 1.dp.toPx()); drawLine(color, pts[0], pts[2], 1.dp.toPx())
+            pts.forEach { drawCircle(color, 2.5.dp.toPx(), it) }
+        }
+        "nav:timeline" -> {
+            drawLine(color, o(0.1f, 0.9f), o(0.9f, 0.9f), 1.dp.toPx())
+            for ((i, span) in listOf(0.1f to 0.5f, 0.3f to 0.8f, 0.2f to 0.6f).withIndex()) {
+                drawLine(color, o(span.first, 0.2f + i * 0.25f), o(span.second, 0.2f + i * 0.25f), 3.dp.toPx())
+            }
+        }
+        "nav:projects" -> {
+            val gap = 2.dp.toPx(); val cell = (w - gap) / 2f
+            for (i in 0..1) for (j in 0..1) drawRoundRect(color, androidx.compose.ui.geometry.Offset(i * (cell + gap), j * (cell + gap)),
+                androidx.compose.ui.geometry.Size(cell, cell), androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()), style = st)
+        }
+        else -> {
+            for (j in 0..2) {
+                val y = 0.05f + j * 0.33f
+                drawRoundRect(color, o(0.1f, y), androidx.compose.ui.geometry.Size(0.8f * w, 0.26f * w),
+                    androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()), style = androidx.compose.ui.graphics.drawscope.Stroke(1.dp.toPx()))
+                drawCircle(color, 1.dp.toPx(), o(0.25f, y + 0.13f))
+            }
         }
     }
 }

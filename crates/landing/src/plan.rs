@@ -59,7 +59,7 @@ pub fn lane_of<'a>(selected: impl IntoIterator<Item = Option<&'a [String]>>) -> 
 }
 
 /// How likely a waiting task is to turn a batch red (#3025). `Maybe` is an ordinary task, a batch
-/// takes at most one `Iffy` one, and a `Never` task lands in a batch of one.
+/// takes at most one `Iffy` one, and a `Never` (untested) task batches only with other `Never` ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Risk {
     #[default]
@@ -294,7 +294,7 @@ pub fn form_batch(
 }
 
 /// [`form_batch`] with `[plan] difficult_max`: a batch that holds a difficult task has at most
-/// that many tasks, and a batch led by a clean task takes no difficult one (#3052).
+/// that many tasks, and a batch led by a clean task takes at most one difficult one (#3052, #3135).
 pub fn form_batch_d(
     waiting: &[Candidate],
     now: u64,
@@ -371,7 +371,7 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
         }
         return Some(KeptApartKind::Predicted);
     }
-    if a.risk_class() == Risk::Never || b.risk_class() == Risk::Never {
+    if (a.risk_class() == Risk::Never) != (b.risk_class() == Risk::Never) {
         return Some(KeptApartKind::Alone);
     }
     if apart(a, b) {
@@ -405,14 +405,28 @@ pub fn apart_kind(a: &Candidate, b: &Candidate) -> Option<KeptApartKind> {
 /// Must these two not share a batch? Yes when a merge of them needed a conflict resolved, or
 /// they change the same behaviour (see [`Footprint::same_behaviour`]).
 fn apart(a: &Candidate, b: &Candidate) -> bool {
-    a.risk_class() == Risk::Never
-        || b.risk_class() == Risk::Never
+    (a.risk_class() == Risk::Never) != (b.risk_class() == Risk::Never)
         || (a.risk_class() == Risk::Iffy && b.risk_class() == Risk::Iffy)
         || a.apart_from.contains(&b.id)
         || b.apart_from.contains(&a.id)
         || a.predicted_apart.contains(&b.id)
         || b.predicted_apart.contains(&a.id)
         || a.footprint.same_behaviour(&b.footprint)
+        || a.footprint.solo
+        || b.footprint.solo
+        || !a.footprint.lists.is_disjoint(&b.footprint.lists)
+}
+
+/// [`apart`] for a batch of untested tasks (#3168): only a task that is not untested, a resolved
+/// or predicted textual conflict, a task that lands alone and a shared list file keep two apart;
+/// a change of the same behaviour does not.
+fn apart_untested(a: &Candidate, b: &Candidate) -> bool {
+    a.risk_class() != Risk::Never
+        || b.risk_class() != Risk::Never
+        || a.apart_from.contains(&b.id)
+        || b.apart_from.contains(&a.id)
+        || a.predicted_apart.contains(&b.id)
+        || b.predicted_apart.contains(&a.id)
         || a.footprint.solo
         || b.footprint.solo
         || !a.footprint.lists.is_disjoint(&b.footprint.lists)
@@ -435,32 +449,48 @@ fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u
         return vec![];
     };
     let mut cap = if max_size == 0 { usize::MAX } else { max_size };
-    if first.difficult {
-        // A small batch for a difficult task (#3052); a clean batch never takes one.
+    // A batch of untested tasks runs no suite whose red needs a search (#3168): the difficult cap
+    // and the meaning/hotspot rule are off; lanes and real textual conflicts stay.
+    let untested = first.risk_class() == Risk::Never;
+    let apart = |a: &Candidate, b: &Candidate| {
+        if untested {
+            apart_untested(a, b)
+        } else {
+            apart(a, b)
+        }
+    };
+    if first.difficult && !untested {
+        // A small batch for a difficult task (#3052); A clean-led batch may take one (#3135).
         cap = cap.min(difficult_max.max(1));
     }
+    // The most difficult tasks the others may add: a difficult-led batch takes any number of
+    // them that fit its small cap; a clean-led one takes one; a batch of untested tasks any.
+    let hard_room = if first.difficult || untested {
+        usize::MAX
+    } else {
+        1
+    };
     let pool: Vec<&Candidate> = v
         .iter()
         .copied()
-        .filter(|c| {
-            c.id != first.id
-                && c.lane == first.lane
-                && (first.difficult || !c.difficult)
-                && !apart(first, c)
-        })
+        .filter(|c| c.id != first.id && c.lane == first.lane && !apart(first, c))
         .collect();
     let degree: Vec<usize> = pool
         .iter()
         .map(|c| pool.iter().filter(|o| o.id != c.id && apart(c, o)).count())
         .collect();
     let mut order: Vec<usize> = (0..pool.len()).collect();
-    order.sort_by_key(|&i| (degree[i], pool[i].rank, pool[i].id));
+    // Clean tasks fill the batch first: a difficult one only takes what is left.
+    order.sort_by_key(|&i| (pool[i].difficult, degree[i], pool[i].rank, pool[i].id));
+    let hard_in = |set: &[usize]| set.iter().filter(|&&j| pool[j].difficult).count();
     let mut chosen: Vec<usize> = vec![];
     for i in order {
         if 1 + chosen.len() >= cap {
             break;
         }
-        if chosen.iter().all(|&j| !apart(pool[i], pool[j])) {
+        if chosen.iter().all(|&j| !apart(pool[i], pool[j]))
+            && hard_in(&chosen) + usize::from(pool[i].difficult) <= hard_room
+        {
             chosen.push(i);
         }
     }
@@ -479,7 +509,12 @@ fn select(waiting: &[Candidate], max_size: usize, difficult_max: usize) -> Vec<u
                 .collect();
             for (x, &a) in free.iter().enumerate() {
                 for &b in &free[x + 1..] {
-                    if !apart(pool[a], pool[b]) {
+                    if !apart(pool[a], pool[b])
+                        && hard_in(&rest)
+                            + usize::from(pool[a].difficult)
+                            + usize::from(pool[b].difficult)
+                            <= hard_room
+                    {
                         chosen = rest;
                         chosen.push(a);
                         chosen.push(b);
@@ -878,7 +913,11 @@ pub fn batch_size(max_size: usize, recent: &[bool]) -> usize {
         return max_size;
     }
     let green = recent.iter().filter(|red| !**red).count();
-    (max_size.saturating_mul(green) / recent.len()).clamp(1, max_size)
+    // Rounded up: one red in twenty keeps the full size (#3134).
+    max_size
+        .saturating_mul(green)
+        .div_ceil(recent.len())
+        .clamp(1, max_size)
 }
 
 /// May a verification result be used? Only for the exact commit it was built on: `result_base`
@@ -1320,6 +1359,70 @@ pub fn pin_sub_batches(
     }
 }
 
+/// The most test runs a red batch's search may use before it hands over to the blame by the
+/// model (the probes of base, halves and members; the finishes that land what proved green are not counted).
+pub const SEARCH_RUN_CAP: usize = 6;
+
+/// The largest batch whose members are probed side by side, each alone, instead of halved.
+pub const MEMBER_PROBE_MAX: usize = 8;
+
+/// What the known-red ledger already says of the base tip the search runs over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseKnown {
+    /// The ledger has nothing: the base is probed when the search needs it.
+    Unknown,
+    /// Every red test is already recorded red on this tip: no probe of the base alone is run,
+    /// and the red is the base's.
+    Red,
+}
+
+/// [`pin_sub_batches`] with the ledger's word on the base and a cap on the runs. A base the
+/// ledger knows red is answered at once, with no run. Past `cap` runs the search stops and
+/// `handed_over` is set: what is still unproven is left to the model's blame.
+pub fn pin_sub_batches_bounded(
+    ids: &[u64],
+    suspect: Option<u64>,
+    base_first: bool,
+    known: BaseKnown,
+    cap: usize,
+    ops: &mut SubOps,
+) -> (SubFound, bool) {
+    if known == BaseKnown::Red && ids.len() > 1 {
+        let found = SubFound {
+            pin: Pin::Base,
+            landed: vec![],
+            interacts: vec![],
+        };
+        return (found, false);
+    }
+    let used = std::cell::Cell::new(0usize);
+    let cut = std::cell::Cell::new(false);
+    let SubOps {
+        probe,
+        finish,
+        halt,
+    } = ops;
+    let mut p = |sets: &[Vec<u64>]| {
+        used.set(used.get() + sets.len());
+        probe(sets)
+    };
+    // A finish lands what the probes proved green: it is not part of the search's budget.
+    let mut f = |set: &[u64]| finish(set);
+    let h = || {
+        if used.get() >= cap {
+            cut.set(true);
+        }
+        cut.get() || halt()
+    };
+    let mut bounded = SubOps {
+        probe: &mut p,
+        finish: &mut f,
+        halt: &h,
+    };
+    let found = pin_sub_batches(ids, suspect, base_first, &mut bounded);
+    (found, cut.get())
+}
+
 struct SubSearch<'a, 'b> {
     ops: &'b mut SubOps<'a>,
     groups: Vec<Vec<u64>>,
@@ -1673,7 +1776,14 @@ mod tests {
             .into_iter()
             .map(|g| g.tasks)
             .collect();
-        assert_eq!(g, vec![vec![5, 6], vec![7]]);
+        // A clean-led batch takes the one difficult task that is left (#3135).
+        assert_eq!(g, vec![vec![5, 6, 7]]);
+    }
+
+    #[test]
+    fn a_clean_led_batch_takes_at_most_one_difficult_task() {
+        let w = vec![cand(1, 1, 0), hard(2), hard(3), cand(4, 4, 0)];
+        assert_eq!(select(&w, 32, 3), vec![1, 2, 4]);
     }
 
     #[test]
@@ -1745,7 +1855,7 @@ mod tests {
             cand(3, 3, 0),
             risky(4, 4, Risk::Never),
         ];
-        assert_eq!(batches(&w), vec![vec![1, 3], vec![2], vec![4]]);
+        assert_eq!(batches(&w), vec![vec![1, 3], vec![2, 4]]);
         let first = [risky(1, 1, Risk::Never), cand(2, 2, 0)];
         assert_eq!(select(&first, 0, 3), vec![1]);
     }
@@ -1803,12 +1913,13 @@ mod tests {
     fn select_skips_an_untested_task_behind_a_tested_one_and_takes_the_rest() {
         let w = [cand(1, 1, 0), untested(2, 2), cand(3, 3, 0), untested(4, 4)];
         assert_eq!(select(&w, 0, 3), vec![1, 3]);
+        assert_eq!(select(&w[1..], 0, 3), vec![2, 4]);
     }
 
     #[test]
     fn an_untested_first_task_still_drains_the_queue() {
         let w = [untested(1, 1), untested(2, 2), cand(3, 3, 0)];
-        assert_eq!(batches(&w), vec![vec![1], vec![2], vec![3]]);
+        assert_eq!(batches(&w), vec![vec![1, 2], vec![3]]);
     }
 
     fn laned(id: u64, lane: Lane) -> Candidate {

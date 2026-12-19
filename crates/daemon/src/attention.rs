@@ -217,6 +217,47 @@ pub fn is_waive_label(label: &str) -> bool {
     }
 }
 
+/// Does the owner's pick on a `weakening` card waive? Either the strict [`is_waive_label`], or a
+/// label that uses "waive" as a word that is not negated ("Yes, waive all: ..."). "No, do not
+/// waive", "Don't waive", "Never waive" stay no. The agent's wording of the option no longer
+/// decides it.
+pub fn is_weakening_waive_pick(label: &str) -> bool {
+    if is_waive_label(label) {
+        return true;
+    }
+    let l = label.trim();
+    let l = l.strip_prefix("Choose:").unwrap_or(l).trim().to_lowercase();
+    let l = l.replace('\u{2019}', "'");
+    let words: Vec<&str> = l
+        .split(|c: char| !(c.is_alphanumeric() || c == '\''))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let negated = |w: &str| matches!(w, "no" | "not" | "never" | "dont" | "don't" | "cannot" | "won't");
+    if words.first().is_some_and(|w| negated(w)) {
+        return false;
+    }
+    words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| *w == "waive" && !(i > 0 && negated(words[i - 1])))
+        && !words.iter().any(|w| negated(w))
+}
+
+/// The note left when an owner answer on a `weakening` card recorded no waiver.
+pub fn not_a_waiver_text(task: TaskId, picked: Option<&str>) -> String {
+    match picked {
+        Some(l) => format!(
+            "your answer on #{} was not taken as a waiver: the option \"{}\" does not read as a waive. Nothing was waived.",
+            task.0,
+            l.trim()
+        ),
+        None => format!(
+            "your answer on #{} was not taken as a waiver: it picks no option on the weakening card. Nothing was waived.",
+            task.0
+        ),
+    }
+}
+
 /// The owner picked "Waive" and no waiver could be recorded: tell the owner, on the task and in
 /// the alerts, instead of leaving it in stderr.
 fn waiver_failed(d: &Arc<Daemon>, task: TaskId, code: u16, why: &str) {
@@ -267,22 +308,33 @@ fn answer_by(
     actor: Actor,
 ) -> Result<String, Refusal> {
     // The card's key and picked label, read before the answer settles it.
-    let waive = actor == Actor::Owner && {
+    // (is a weakening card, picked label, waives)
+    let (weak, picked, waive) = if actor == Actor::Owner {
         let w = d.world().ok();
         w.as_ref()
             .and_then(|w| w.tasks.get(&task))
             .and_then(|t| card_of(d, t))
-            .is_some_and(|(c, _)| {
-                c.key == "weakening"
-                    && c.pick(answer).is_some_and(|o| {
-                        let l = o.label.trim();
-                        // A card made over by the fallback prefixes its labels.
-                        let l = l.strip_prefix("Choose:").unwrap_or(l).trim();
-                        is_waive_label(l)
-                    })
+            .filter(|(c, _)| c.key == "weakening")
+            .map(|(c, _)| {
+                let l = c.pick(answer).map(|o| o.label.clone());
+                let waives = l.as_deref().is_some_and(is_weakening_waive_pick);
+                (true, l, waives)
             })
+            .unwrap_or((false, None, false))
+    } else {
+        (false, None, false)
     };
     let r = answer_inner(d, task, answer, hash, who, context, steps_run, actor);
+    if r.is_ok() && weak && !waive {
+        crate::ownernotes::append_as(
+            &d.task_dir(task),
+            now_ms(),
+            crate::ownernotes::NOTE_STEP,
+            &not_a_waiver_text(task, picked.as_deref()),
+            "system",
+            "daemon",
+        );
+    }
     if r.is_ok() && waive {
         // The owner's "Waive" on a weakening card is the waiver for the diff as it stands.
         if let Err((code, why)) = crate::selfguard::waive_weakening(d, task, who) {
@@ -1163,16 +1215,34 @@ fn entry_project_name(
     }
 }
 
-/// Unexpired base-red ledger entries per project name that count toward `known_red_max`. An
-/// entry from before the ledger kept its project is placed by [`entry_project`]; one that cannot
-/// be placed counts for none. An entry whose fix landed more than `ledger_rerun_grace` ago and
-/// whose re-run is still owed does not count (#2978); a re-run that fails restores it.
-pub fn known_red_counts(
+/// The cause an entry counts under: its fix task when it has one, else its normalised
+/// `first_error` signature; an entry with neither is a cause of its own.
+fn cause_key(r: &mason_store::LedgerRow) -> String {
+    if let Some(n) = r.fix_task {
+        return format!("fix:{n}");
+    }
+    let e = r.first_error.trim();
+    if e.is_empty() {
+        format!("test:{}/{}", r.suite, r.test)
+    } else {
+        format!("err:{e}")
+    }
+}
+
+/// Unexpired base-red ledger entries per project name that count toward `known_red_max`, as
+/// `(causes, tests)`: tests sharing a fix task (or, without one, a `first_error` signature) are
+/// one cause (#3171). An entry from before the ledger kept its project is placed by
+/// [`entry_project`]; one that cannot be placed counts for none. An entry whose fix landed more
+/// than `ledger_rerun_grace` ago and whose re-run is still owed does not count (#2978); a re-run
+/// that fails restores it.
+pub fn known_red_tally(
     d: &Daemon,
     w: &mason_engine::World,
     now: u64,
-) -> std::collections::BTreeMap<String, usize> {
-    let mut out = std::collections::BTreeMap::new();
+) -> std::collections::BTreeMap<String, (usize, usize)> {
+    let mut causes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    let mut tests: std::collections::BTreeMap<String, usize> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
         if r.source != "base" || r.expires_at <= now {
             continue;
@@ -1181,10 +1251,29 @@ pub fn known_red_counts(
             if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(&n)) {
                 continue;
             }
-            *out.entry(n).or_insert(0) += 1;
+            causes.entry(n.clone()).or_default().insert(cause_key(&r));
+            *tests.entry(n).or_insert(0) += 1;
         }
     }
-    out
+    causes
+        .into_iter()
+        .map(|(n, c)| {
+            let t = tests.get(&n).copied().unwrap_or(0);
+            (n, (c.len(), t))
+        })
+        .collect()
+}
+
+/// Distinct known-red causes per project name; what `known_red_max` is compared with.
+pub fn known_red_counts(
+    d: &Daemon,
+    w: &mason_engine::World,
+    now: u64,
+) -> std::collections::BTreeMap<String, usize> {
+    known_red_tally(d, w, now)
+        .into_iter()
+        .map(|(n, (c, _))| (n, c))
+        .collect()
 }
 
 /// Per project name: the counted entries whose landed fix still owes its re-run, and the same
@@ -1268,9 +1357,9 @@ pub fn is_freeze_fix(d: &Daemon, w: &mason_engine::World, t: &Task, now: u64) ->
 /// fixes can pass it.
 pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
     let Ok(w) = d.world() else { return };
-    let counts = known_red_counts(d, &w, now);
+    let tally = known_red_tally(d, &w, now);
     for (pid, p) in d.projects() {
-        let n = counts.get(&p.id).copied().unwrap_or(0);
+        let (n, tests) = tally.get(&p.id).copied().unwrap_or((0, 0));
         let cached = KNOWN_RED_MAX
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1301,10 +1390,10 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
             let waiting = known_red_owed(d, &w, now).get(&p.id).map_or(0, |o| o.0);
             let reason = if waiting > 0 {
                 format!(
-                    "{n} known-red entries exceed known_red_max = {max} ({n} entries, {waiting} waiting on a re-run of a landed fix)"
+                    "{n} known-red causes ({tests} tests) exceed known_red_max = {max} ({waiting} waiting on a re-run of a landed fix)"
                 )
             } else {
-                format!("{n} known-red entries exceed known_red_max = {max}")
+                format!("{n} known-red causes ({tests} tests) exceed known_red_max = {max}")
             };
             let moving_fix = |w: &mason_engine::World| {
                 d.store
@@ -1971,6 +2060,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     ));
     out.extend(stall_alert(d.last_big_stall(), now_ms()));
     out.extend(crate::remote::gha_drift_alert());
+    out.extend(crate::remote::gha_holder_alert());
     let threshold = d.cfg.launch_frozen.as_millis() as u64;
     if d.cfg.launch_frozen_alert {
         out.extend(launch_frozen_alert(
@@ -2475,6 +2565,43 @@ mod launch_frozen_tests {
 mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn a_yes_waive_all_label_on_a_weakening_card_records_the_waiver() {
+        for l in [
+            "Yes, waive all: every removal has a replacement holding every case",
+            "Waive: all",
+            "Choose: Yes, waive all",
+            "Yes — waive these removals",
+        ] {
+            assert!(is_weakening_waive_pick(l), "{l}");
+        }
+    }
+
+    #[test]
+    fn a_no_option_mentioning_waive_is_not_a_waiver() {
+        for l in [
+            "No, do not waive",
+            "No: don't waive; add the missing test",
+            "Don't waive",
+            "Never waive this",
+            "Do not waive; drop the change",
+            "Waived earlier",
+            "Add a replacement test",
+            "",
+        ] {
+            assert!(!is_weakening_waive_pick(l), "{l}");
+        }
+    }
+
+    #[test]
+    fn a_weakening_answer_that_waives_nothing_says_so() {
+        let t = not_a_waiver_text(TaskId(2902), Some("No, do not waive"));
+        assert!(t.contains("your answer on #2902 was not taken as a waiver"), "{t}");
+        assert!(t.contains("Nothing was waived"), "{t}");
+        let t = not_a_waiver_text(TaskId(7), None);
+        assert!(t.contains("#7 was not taken as a waiver"), "{t}");
+    }
 
     fn task(id: u64, state: State, activity: Activity) -> Task {
         Task {

@@ -16,7 +16,7 @@ use mason_store::state_name;
 
 /// The sections of the sidebar, in order. Needs-you comes first and is not a
 /// state of its own: it is `needs_attention`.
-const ORDER: [State; 11] = [
+pub(crate) const ORDER: [State; 11] = [
     State::NeedsAttention,
     State::Queued,
     State::Exploring,
@@ -55,14 +55,14 @@ fn title_of(s: State) -> &'static str {
 
 /// The text on a count tile: the state name with spaces, except that
 /// needs_attention reads "stuck". The sidebar title is separate (`title_of`).
-fn tile_label_of(s: State) -> String {
+pub(crate) fn tile_label_of(s: State) -> String {
     match s {
         State::NeedsAttention => "stuck".into(),
         _ => state_name(s).replace('_', " "),
     }
 }
 
-fn tooltip_of(s: State) -> &'static str {
+pub(crate) fn tooltip_of(s: State) -> &'static str {
     match s {
         State::NeedsAttention => {
             "A task has asked you a question, waits for your approval of a change, or waits for steps only you can do."
@@ -81,7 +81,7 @@ fn tooltip_of(s: State) -> &'static str {
     }
 }
 
-fn wants_you(s: State) -> bool {
+pub(crate) fn wants_you(s: State) -> bool {
     matches!(s, State::NeedsAttention | State::Failed | State::Proposed)
 }
 
@@ -640,7 +640,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// Does the task belong in sidebar section `s`? Each task is in exactly one.
-    fn in_section(&self, t: &Task, s: State) -> bool {
+    pub(crate) fn in_section(&self, t: &Task, s: State) -> bool {
         if s == State::NeedsAttention {
             self.needs_you(t)
         } else {
@@ -996,6 +996,9 @@ impl<'a> Ctx<'a> {
                 activity = format!("Force {state} {head}{time} · {activity}");
             }
         }
+        // What "Move to another provider" would do for a session waiting at a limit, decided
+        // here by the same code the move command uses.
+        let move_offer = crate::moves::offer_in(self.d, self.w, t.id.0);
         TaskRow {
             id: t.id.0,
             key: format!("#{}", t.id.0),
@@ -1096,6 +1099,8 @@ impl<'a> Ctx<'a> {
                 .get(&t.id.0)
                 .map_or_else(String::new, |n| issue_page(self.d, t.project, *n)),
             active_github,
+            move_offered: move_offer.offered,
+            move_refusal: move_offer.refusal,
         }
     }
 
@@ -1442,21 +1447,24 @@ impl<'a> Ctx<'a> {
         }
         // Known-red debt: the count, and a banner when it is over the ceiling (#2387).
         let (known_red, known_red_max) = {
-            let counts = crate::attention::known_red_counts(self.d, self.w, now_ms());
+            let counts = crate::attention::known_red_tally(self.d, self.w, now_ms());
             let mut n = 0u32;
             let mut max = 0u32;
             for p in self.d.projects().values() {
                 if !(project.is_empty() || p.id == project) {
                     continue;
                 }
-                let c = counts.get(&p.id).copied().unwrap_or(0);
+                let (c, tests) = counts.get(&p.id).copied().unwrap_or((0, 0));
                 let m = crate::attention::known_red_max_of(&p.id);
                 n += c as u32;
                 max += m as u32;
                 if c > m {
                     banners.push(Banner {
                         kind: "known_red_ceiling".into(),
-                        text: format!("{} tests are known red in {} (ceiling {m})", c, p.id),
+                        text: format!(
+                            "{c} known-red causes ({tests} tests) in {} (ceiling {m})",
+                            p.id
+                        ),
                         detail: "Landing is frozen until the count is back at the ceiling: fix the tests, or quarantine them as the owner.".into(),
                         ..Default::default()
                     });
@@ -2416,9 +2424,14 @@ impl<'a> Ctx<'a> {
     }
 
     pub fn landing(&self, project: &str) -> LandingView {
+        self.landing_scoped(project, &self.projects)
+    }
+
+    /// The landing view for `project` among the selected `projects` (empty: all of them).
+    pub(crate) fn landing_scoped(&self, project: &str, projects: &[String]) -> LandingView {
         let in_scope = |p: &str| {
             (project.is_empty() || p == project)
-                && (self.projects.is_empty() || self.projects.iter().any(|x| x == p))
+                && (projects.is_empty() || projects.iter().any(|x| x == p))
         };
         let freezes: Vec<FreezeLine> = self
             .d
@@ -2906,7 +2919,29 @@ impl<'a> Ctx<'a> {
         let forming = (b.phase == "forming" && b.finished_at.is_none())
             .then(|| self.d.landing().forming_of(b.id))
             .flatten();
-        describe_batch_with(b, h, live.as_ref(), frozen, &held, self.now, forming)
+        // A batch waiting for the one ahead has no time of its own to judge (#3231).
+        let waiting_ahead = b.finished_at.is_none()
+            && self
+                .d
+                .store
+                .batch_steps(b.id)
+                .ok()
+                .map(|rows| crate::landing::step_entries(&rows))
+                .and_then(|e| {
+                    mason_core::landing_step::current(&e)
+                        .map(|c| c.step == mason_core::landing_step::StepId::WaitingAhead)
+                })
+                .unwrap_or(false);
+        describe_batch_with(
+            b,
+            h,
+            live.as_ref(),
+            frozen,
+            &held,
+            self.now,
+            forming,
+            waiting_ahead,
+        )
     }
 
     /// Each landing task's status: in a running batch (phase, CI, time) or queued (position and
@@ -3152,7 +3187,7 @@ impl<'a> Ctx<'a> {
             let lands = crate::landing_eta::queue_texts(
                 self.d,
                 &c.project,
-                c.planned.len(),
+                &crate::landing::group_kinds(self.d, pid, &groups),
                 &running,
                 crate::daemon::now_ms(),
             );
@@ -3724,6 +3759,7 @@ impl<'a> Ctx<'a> {
             ViewKind::TestingPauseOptions => Body::TestingPauseOptions(
                 crate::testing_pause_view::options(self, self.single_project(project)),
             ),
+            ViewKind::Projects => Body::Projects(crate::projects_view::projects(self)),
             ViewKind::Usage => Body::Usage(self.usage()),
             ViewKind::Editor => Body::Editor(self.editor(project, step)),
             ViewKind::CpuHistory => Body::CpuHistory(self.d.cpu_history(
@@ -4416,12 +4452,13 @@ fn describe_batch(
     held: &[mason_store::HeldBackRow],
     now: u64,
 ) -> BatchInfo {
-    describe_batch_with(b, h, live, frozen, held, now, None)
+    describe_batch_with(b, h, live, frozen, held, now, None, false)
 }
 
 /// [`describe_batch`] with how far a forming batch's assembly has got: its words, and when it
 /// last merged or resolved something. A forming batch is stuck when nothing has happened for
 /// the limit, not when the phase as a whole is long (task 2818).
+#[allow(clippy::too_many_arguments)]
 fn describe_batch_with(
     b: &mason_store::BatchRow,
     h: &PhaseHistory,
@@ -4430,6 +4467,7 @@ fn describe_batch_with(
     held: &[mason_store::HeldBackRow],
     now: u64,
     forming: Option<(String, u64)>,
+    waiting_ahead: bool,
 ) -> BatchInfo {
     let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
     let phase_ms = now.saturating_sub(entered_phase(b, h));
@@ -4457,6 +4495,7 @@ fn describe_batch_with(
         frozen,
         run: live,
         now,
+        waiting_ahead,
     });
     if let Some((words, _)) = &forming {
         state.text = format!("{}: {words}", state.text);
@@ -4500,6 +4539,8 @@ struct BatchFacts<'a> {
     /// What the batch's runs say, in a phase that has runs to watch.
     run: Option<&'a crate::batch_progress::Live>,
     now: u64,
+    /// The batch's current step is waiting for the batch ahead: its time is that batch's.
+    waiting_ahead: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4694,7 +4735,7 @@ fn batch_state(f: &BatchFacts) -> BatchState {
         }
         None => {
             let limit = stuck_after(f.typical_ms);
-            if live && f.phase_ms > limit {
+            if live && !f.waiting_ahead && f.phase_ms > limit {
                 stuck.push(format!(
                     "no progress for {} min in this phase (limit {} min)",
                     f.phase_ms / 60_000,
@@ -5414,6 +5455,7 @@ mod batch_state_tests {
             frozen: false,
             run: None,
             now: 0,
+            waiting_ahead: false,
         }
     }
 
@@ -5445,7 +5487,7 @@ mod batch_state_tests {
         let words = "resolving conflicts: 2 of 3, now #3 (a.rs); merged 2 of 4".to_string();
         let now = 35 * MIN;
         // Nothing reported, 35 minutes in the phase (no history: 30): the old judgement.
-        let old = describe_batch_with(&b, &h, None, false, &[], now, None);
+        let old = describe_batch_with(&b, &h, None, false, &[], now, None, false);
         assert_eq!(old.state.severity, "stuck");
         // The last resolution ended a minute ago.
         let moving = describe_batch_with(
@@ -5456,6 +5498,7 @@ mod batch_state_tests {
             &[],
             now,
             Some((words.clone(), now - MIN)),
+            false,
         );
         assert_eq!(moving.state.severity, "ok", "{}", moving.state.reason);
         assert!(
@@ -5465,7 +5508,7 @@ mod batch_state_tests {
         );
         // A resolver that never returns: nothing for 31 minutes.
         let quiet =
-            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)));
+            describe_batch_with(&b, &h, None, false, &[], now, Some((words, now - 31 * MIN)), false);
         assert_eq!(quiet.state.severity, "stuck");
         assert!(
             quiet.state.reason.contains("no progress for 31 min"),
@@ -6447,5 +6490,91 @@ mod freeze_tests {
         assert!(lifting_text("aaaa", Some(&run(Some("success")))).contains("finished success"));
         assert_eq!(lifting_text("bbbbbbbbbb", Some(&run(None))), "");
         assert_eq!(lifting_text("aaaa", None), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_batch_waiting_ahead_is_never_stuck() {
+        // No run to watch, an hour in the phase: a merging batch is stuck, one whose current
+        // step waits for the batch ahead is not (#3231).
+        let state = |waiting_ahead| {
+            batch_state(&BatchFacts {
+                phase: "merging",
+                note: "",
+                round: 1,
+                total: 1,
+                landed: &[],
+                parked: &[],
+                phase_ms: 60 * 60_000,
+                typical_ms: None,
+                frozen: false,
+                run: None,
+                now: 0,
+                waiting_ahead,
+            })
+        };
+        let stuck = state(false);
+        assert_eq!(stuck.severity, "stuck", "{}", stuck.reason);
+        let waiting = state(true);
+        assert_eq!(waiting.severity, "ok", "{}", waiting.reason);
+        assert!(!waiting.reason.contains("no progress"), "{}", waiting.reason);
+    }
+
+    use super::{batch_state, BatchFacts};
+    use crate::config::Provider;
+    use crate::moves::{pick, MoveOffer};
+    use crate::providers::{Account, Billing};
+    use crate::proxy::{AccountState, Request};
+    use std::collections::BTreeMap;
+
+    fn accounts() -> [Account; 2] {
+        let mut a = Account::plain("codex", Provider::Claude, Billing::Subscription);
+        a.priority = Some(1);
+        let mut b = Account::plain("claude", Provider::Claude, Billing::Subscription);
+        b.priority = Some(2);
+        [a, b]
+    }
+
+    fn states() -> BTreeMap<String, AccountState> {
+        ["codex", "claude"]
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    AccountState {
+                        free: 1,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_waiting_row_has_no_move_offer_when_the_project_is_pinned() {
+        // Claude accepts, but the project is pinned to the account the session waits on: an
+        // unattended (unforced) move stays inside the pin.
+        let req = Request {
+            step: "develop".into(),
+            adapters: vec![Provider::Claude],
+            pin: Some("codex".into()),
+            ..Default::default()
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, false));
+        assert!(o.offered.is_empty(), "{o:?}");
+        assert!(!o.refusal.is_empty());
+        // The owner's Move (what the row's button does, decision 2907) sets the pin aside, so
+        // the row offers it.
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &req, "codex", None, true));
+        assert_eq!(o.offered, "claude", "{o:?}");
+        // Not pinned: the same accounts offer the move either way.
+        let free = Request {
+            pin: None,
+            ..req
+        };
+        let o = MoveOffer::from_target(pick(&accounts(), &states(), &free, "codex", None, false));
+        assert_eq!(o.offered, "claude");
     }
 }

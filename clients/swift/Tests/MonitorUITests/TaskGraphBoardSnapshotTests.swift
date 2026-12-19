@@ -60,7 +60,7 @@ final class TaskGraphBoardSnapshotTests: XCTestCase {
     func testBoardDrawsGroupLabelsAndSeparatorsInBothOrientations() throws {
         let v = board()
         for vertical in [false, true] {
-            let g = TaskGraphGeometry(v, vertical: vertical, textZoom: theme.scale)
+            let g = TaskGraphGeometry(v, vertical: vertical, textZoom: theme.scale, size: .s)
             let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: vertical).background(Color.white)))
             XCTAssertEqual(CGFloat(rep.pixelsWide), g.canvasSize.width.rounded(.up), accuracy: 1)
             XCTAssertEqual(CGFloat(rep.pixelsHigh), g.canvasSize.height.rounded(.up), accuracy: 1)
@@ -76,6 +76,24 @@ final class TaskGraphBoardSnapshotTests: XCTestCase {
         }
     }
 
+    func testBoardDrawsBandLabelsOutsideGroupLabelsAndAStrongBandRule() throws {
+        var v = board()
+        var a = Mason_V1_GraphBand(); a.priority = "high"; a.firstLane = 0; a.lastLane = v.groups[1].lastLane
+        var b = Mason_V1_GraphBand(); b.priority = "normal"; b.firstLane = v.groups[2].firstLane; b.lastLane = v.groups[2].lastLane
+        v.bands = [a, b]
+        for vertical in [false, true] {
+            let g = TaskGraphGeometry(v, vertical: vertical, textZoom: theme.scale, size: .s)
+            let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v, vertical: vertical).background(Color.white)))
+            for band in v.bands {
+                XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: Int(band.firstLane), lastLane: Int(band.lastLane))),
+                              "band \(band.priority) vertical=\(vertical)")
+            }
+            let rule = g.bandRuleRect(firstLane: Int(b.firstLane))
+            XCTAssertTrue(inked(rep, CGRect(x: rule.midX - 1, y: rule.midY - 1, width: 2, height: 2).intersection(rule)),
+                          "band rule vertical=\(vertical)")
+        }
+    }
+
     func testGroupTitles() {
         let v = board()
         XCTAssertEqual(groupTitle(v.groups[0]), "#10 · 4\nmason, star")
@@ -88,7 +106,7 @@ final class TaskGraphBoardSnapshotTests: XCTestCase {
         v.groups = []; v.layout = "timeline"
         var b = Mason_V1_GraphBand(); b.priority = "high"; b.firstLane = 0; b.lastLane = 3
         v.bands = [b]
-        let g = TaskGraphGeometry(v)
+        let g = TaskGraphGeometry(v, size: .s)
         XCTAssertEqual(g.gutter, TaskGraphGeometry.bandGutterWidth)
         let rep = try XCTUnwrap(render(TaskGraphCanvas(graph: v).background(Color.white)))
         XCTAssertTrue(inked(rep, g.bandLabelRect(firstLane: 0)))

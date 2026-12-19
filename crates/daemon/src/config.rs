@@ -24,6 +24,11 @@ pub struct DaemonConfig {
     /// How often open debts are looked at: closed when their suite has been green since, the
     /// rest run when the machine is idle (s393).
     pub debt_interval: Duration,
+    /// A debt still open this long after its task landed gets a repay task (default 24 h;
+    /// `repay_after_h` in `[debts]` of `daemon.toml`).
+    pub repay_after: Duration,
+    /// At most this many repay tasks are open at once (default 3; `max_repay_tasks`).
+    pub max_repay_tasks: usize,
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
     /// debts until a landing touched a module of the red tests or this long has passed (#774).
     pub debt_red_backoff: Duration,
@@ -156,6 +161,9 @@ pub struct DaemonConfig {
     pub filer_storm_limit: usize,
     /// The pipeline health check (`[health]` in `daemon.toml`, s432).
     pub health: HealthCfg,
+    /// How loaded the pipeline must be before a test step defers its indirect tests (`[flow]`
+    /// in `daemon.toml`, #3139).
+    pub flow: FlowCfg,
     /// The per-task LLM budget (`[task_budget]` in `daemon.toml`, task 2171).
     pub task_budget: TaskBudgetCfg,
     /// Second-stage recovery sessions, red-base auto-apply and denied-write cards (`[recovery]
@@ -910,11 +918,30 @@ pub struct NodesCfg {
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
     pub queued_move_after_s: u64,
+    /// `[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's
+    /// expected finish is within this many percent of GitHub's (#3127).
+    pub node_prefer_pct: u32,
+    /// `[order] landing_lookahead_s`: a task whose test step should end within this many
+    /// seconds reserves the runner units its landing is expected to need (#3142).
+    pub landing_lookahead_s: u64,
+    /// `[order] release_lookahead_s`: the same for a release.
+    pub release_lookahead_s: u64,
+    /// `[order] reserve_max_units`: the most units the dynamic reserve holds. 0 (the default)
+    /// keeps the static `[remote_runs] landing_units`.
+    pub reserve_max_units: u32,
+    /// `home_wait = 300`: how long a step's home node may stay full before the step moves its
+    /// home (to another node, else GitHub) for the rest of the step (#3155).
+    pub home_wait_s: u64,
 }
+
+/// The default of [`NodesCfg::node_prefer_pct`].
+pub const NODE_PREFER_PCT: u32 = 25;
 
 /// The defaults of [`NodesCfg::stale_hold_grace_s`] and [`NodesCfg::queued_move_after_s`].
 pub const STALE_HOLD_GRACE_S: u64 = 180;
 pub const QUEUED_MOVE_AFTER_S: u64 = 120;
+/// The default of [`NodesCfg::home_wait_s`].
+pub const HOME_WAIT_S: u64 = 300;
 
 /// The default of [`NodesCfg::slower_max_pct`].
 pub const SLOWER_MAX_PCT: u32 = 150;
@@ -938,6 +965,11 @@ impl Default for NodesCfg {
             slower_max_pct: SLOWER_MAX_PCT,
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
+            node_prefer_pct: NODE_PREFER_PCT,
+            landing_lookahead_s: 600,
+            release_lookahead_s: 600,
+            reserve_max_units: 0,
+            home_wait_s: HOME_WAIT_S,
         }
     }
 }
@@ -1008,6 +1040,37 @@ pub fn valid_host_port(h: &str) -> bool {
 pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
     let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
     let mut cfg = NodesCfg::default();
+    if let Some(o) = doc.get("order") {
+        let t = o
+            .as_table_like()
+            .ok_or("daemon.toml: `order` must be a table: [order]")?;
+        if let Some(v) = t.get("node_prefer_pct") {
+            cfg.node_prefer_pct = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
+                as u32;
+        }
+        for (key, slot) in [
+            ("landing_lookahead_s", &mut cfg.landing_lookahead_s),
+            ("release_lookahead_s", &mut cfg.release_lookahead_s),
+        ] {
+            if let Some(v) = t.get(key) {
+                *slot = v
+                    .as_integer()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| format!("daemon.toml: order.{key} must be a whole number of seconds"))?
+                    as u64;
+            }
+        }
+        if let Some(v) = t.get("reserve_max_units") {
+            cfg.reserve_max_units = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.reserve_max_units must be a whole number from 0 to 1000")?
+                as u32;
+        }
+    }
     let Some(item) = doc.get("nodes") else {
         return Ok(cfg);
     };
@@ -1085,6 +1148,11 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
             "queued_move_after" => {
                 cfg.queued_move_after_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
                     "daemon.toml: nodes.queued_move_after must be a whole number of seconds from 0 to 86400 (0: never move a queued run)",
+                )? as u64
+            }
+            "home_wait" => {
+                cfg.home_wait_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
+                    "daemon.toml: nodes.home_wait must be a whole number of seconds from 0 to 86400",
                 )? as u64
             }
             "coordinator_only" => {
@@ -1248,6 +1316,41 @@ pub fn parse_retention_days(text: &str) -> Result<Option<u64>, String> {
                 "daemon.toml: daemon.retention_days must be a whole number of days (0 keeps them for ever)"
                     .to_string()
             }),
+    }
+}
+
+/// `repay_after_h` and `max_repay_tasks` from `[debts]` in `daemon.toml` (#3141).
+pub fn parse_debts(text: &str) -> Result<(Option<u64>, Option<usize>), String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("debts") else {
+        return Ok((None, None));
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: debts must be a table")?;
+    let (mut after, mut max) = (None, None);
+    for (k, v) in t.iter() {
+        let n = v.as_integer().and_then(|n| u64::try_from(n).ok());
+        match k {
+            "repay_after_h" => {
+                after = Some(n.ok_or("daemon.toml: debts.repay_after_h must be a whole number of hours")?)
+            }
+            "max_repay_tasks" => {
+                max = Some(
+                    n.ok_or("daemon.toml: debts.max_repay_tasks must be a whole number")? as usize,
+                )
+            }
+            other => return Err(format!("daemon.toml: unknown setting debts.{other}")),
+        }
+    }
+    Ok((after, max))
+}
+
+pub fn load_debts(config_dir: &std::path::Path) -> Result<(Option<u64>, Option<usize>), String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_debts(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
 
@@ -1450,6 +1553,48 @@ pub fn load_newproject(config_dir: &Path) -> Result<NewProjectCfg, String> {
     match std::fs::read_to_string(config_dir.join("daemon.toml")) {
         Ok(t) => parse_newproject(&t),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(NewProjectCfg::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
+/// `[flow]` in `daemon.toml`: the load at which a task's test step runs only its direct tests and
+/// owes the rest as a deferred debt (#3139). A level of 0 turns that signal off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlowCfg {
+    /// Requests waiting for GitHub runner units, task work only; at or over this the step defers.
+    pub runners_waiting: usize,
+    /// Requests of any kind waiting for a slot; at or over this the step defers.
+    pub tasks_waiting: usize,
+}
+
+/// `[flow]`: `runners_waiting` and `tasks_waiting`, whole numbers.
+pub fn parse_flow(text: &str) -> Result<Option<FlowCfg>, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("flow") else {
+        return Ok(None);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [flow] must be a table")?;
+    let mut c = FlowCfg::default();
+    for (k, v) in t.iter() {
+        let n = v
+            .as_integer()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("daemon.toml: flow.{k} must be a whole number"))?;
+        match k {
+            "runners_waiting" => c.runners_waiting = n,
+            "tasks_waiting" => c.tasks_waiting = n,
+            other => return Err(format!("daemon.toml: flow.{other} is not a known key")),
+        }
+    }
+    Ok(Some(c))
+}
+
+pub fn load_flow(config_dir: &std::path::Path) -> Result<Option<FlowCfg>, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_flow(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
@@ -1710,6 +1855,8 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
                 | "telemetry"
                 | "recovery"
                 | "llm"
+                | "debts"
+                | "agents"
         ) {
             continue; // each read by its own `parse_…`
         }
@@ -1764,6 +1911,8 @@ impl DaemonConfig {
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
             debt_red_backoff: Duration::from_secs(24 * 3600),
+            repay_after: Duration::from_secs(24 * 3600),
+            max_repay_tasks: 3,
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
             host_grace: crate::testcfg::num("host_grace_ms")
@@ -1832,6 +1981,7 @@ impl DaemonConfig {
             idle_end_h: DEFAULT_IDLE_END_H,
             filer_storm_limit: 5,
             health: HealthCfg::default(),
+            flow: FlowCfg::default(),
             task_budget: TaskBudgetCfg::default(),
             second_stage: false,
             move_after_ms: None,
@@ -1980,6 +2130,12 @@ pub struct ProjectCfg {
     /// Tasks admitted and not yet landed, failed or canceled, leaving out those waiting to land,
     /// that a project may have at once (`max_in_flight`; 0 or absent: no cap) (#1275, #1715).
     pub max_in_flight: Option<u32>,
+    /// `[flow] max_waiting_downstream`: new explore/develop work is admitted only while fewer
+    /// tasks than this wait for a test runner or for landing (absent or 0: off) (#3129).
+    pub flow_max_waiting_downstream: Option<u32>,
+    /// `[flow] max_demand_factor`: ... and while the waiting runner demand is under this many
+    /// times the runner pool (absent or 0: off) (#3129).
+    pub flow_max_demand_factor: Option<u32>,
     /// Hours the oldest in-flight task of a priority may go without finishing a step while
     /// younger ones of the same priority do, before an alert (`stuck_after_h`, default 6;
     /// 0 turns it off) (#1275).
@@ -2010,9 +2166,6 @@ pub struct ProjectCfg {
     pub card_rewriter: Option<String>,
     /// The overlay file's text, for the configuration layers.
     pub overlay_text: String,
-    /// The daemon's accounts (name, adapter) in the owner's order, filled by the loaders; the
-    /// default adapter list reads it (task 3111).
-    pub account_pool: Vec<(String, Provider)>,
     /// The outside services: git host, build system, issue tracker.
     pub services: ServicesCfg,
     /// Present when this project is MASON's own repository (`[self]`): its changes
@@ -2027,6 +2180,9 @@ pub struct ProjectCfg {
     /// The machine's config dir (where approvals are kept), filled by `load_project(s)`;
     /// empty for a project parsed from text. A `plugin:<name>` service needs it.
     pub config_dir: PathBuf,
+    /// Adapters of the default set that no account serves, filled by `load_project(s)`; `agent()`
+    /// leaves them out so nothing waits on a provider that cannot run here (task 3150).
+    pub skipped_adapters: Vec<Provider>,
 }
 
 /// Which agent CLI runs a project's agent steps.
@@ -2073,11 +2229,12 @@ pub struct AgentCfg {
     /// `agents_ack` in the overlay: acknowledgements of protections a listed adapter lacks
     /// (`codex-without-guard-hook`).
     pub agents_ack: Vec<String>,
-    /// The file names no `agents`, `provider` or `account` and the list is every configured
-    /// adapter (task 3111), not the owner's.
-    pub agents_default: bool,
-    /// With `agents_default`: configured adapters left out, and why.
-    pub agents_skipped: Vec<(Provider, String)>,
+    /// `agents_deny` in the overlay (else the daemon's `[agents] deny`): providers this project
+    /// never uses.
+    pub agents_deny: Vec<Provider>,
+    /// `true` when `agents` was given; otherwise the list is every registered adapter minus
+    /// `agents_deny`, the default first, and an adapter without an account is skipped.
+    pub agents_explicit: bool,
     /// `account` in the overlay: a name from providers.toml.
     pub account: Option<String>,
     /// `accounts` in the overlay: the accounts the provider proxy may pick from; empty means
@@ -2131,21 +2288,135 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
     vec![api.into(), "github.com".into()]
 }
 
-/// What `agents` and `agents_ack` of the project file say (task 2195): the adapters its steps
-/// may run on, preferred first, and the acknowledgements. A lone `provider` stays valid and is a
-/// list of one. Refused: an empty or repeated list, an unknown adapter, `provider` disagreeing
-/// with the first entry, and any later entry whose adapter lacks the command guard hook (a
-/// Claude step runs under MASON's guard, such a step only under its sandbox) without the
-/// acknowledgement `<adapter>-without-guard-hook`.
-type Skipped = Vec<(Provider, String)>;
-type ParsedAgents = (Vec<Provider>, Vec<String>, bool, Skipped);
+/// The daemon-wide provider defaults: `[agents] default` and `[agents] deny` of `daemon.toml`.
+/// A project's own `provider` and `agents_deny` override them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentDefaults {
+    /// `[agents] default` of `daemon.toml`: the default provider of a project that names none.
+    pub default: Option<Provider>,
+    /// `[agents] deny` of `daemon.toml`: providers no project uses unless its own `agents_deny` says otherwise.
+    pub deny: Vec<Provider>,
+}
+
+static AGENT_DEFAULTS: std::sync::RwLock<Option<AgentDefaults>> = std::sync::RwLock::new(None);
+
+/// Set the daemon-wide defaults that [`parse_agent`] reads (the project loaders do it from
+/// `daemon.toml` before they parse a project).
+pub fn set_agent_defaults(d: AgentDefaults) {
+    *AGENT_DEFAULTS.write().unwrap_or_else(|e| e.into_inner()) = Some(d);
+}
+
+fn agent_defaults() -> AgentDefaults {
+    AGENT_DEFAULTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+fn provider_list(
+    ctx: &str,
+    key: &str,
+    v: &toml_edit::Item,
+) -> Result<Vec<Provider>, String> {
+    let list = v.as_array().ok_or_else(|| {
+        format!(
+            "{ctx}`{key}` is a list of adapters: {}",
+            crate::adapter_registry::names_text()
+        )
+    })?;
+    let mut out: Vec<Provider> = vec![];
+    for x in list {
+        let name = x.as_str().ok_or_else(|| {
+            format!(
+                "{ctx}`{key}` holds adapter names (strings): {}",
+                crate::adapter_registry::names_text()
+            )
+        })?;
+        let p = crate::adapter_registry::lookup(name).ok_or_else(|| {
+            format!(
+                "{ctx}`{key}` names {name:?}, an adapter that is not registered; the adapters are {}",
+                crate::adapter_registry::names_text()
+            )
+        })?;
+        if out.contains(&p) {
+            return Err(format!("{ctx}`{key}` lists {name:?} twice"));
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
+/// `[agents] default = "<adapter>"` and `deny = [...]` of `daemon.toml`. Refused: an unknown
+/// adapter, a default that is denied, every adapter denied.
+pub fn parse_agents_defaults(text: &str) -> Result<AgentDefaults, String> {
+    let doc: DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(item) = doc.get("agents") else {
+        return Ok(AgentDefaults::default());
+    };
+    let t = item
+        .as_table_like()
+        .ok_or("daemon.toml: `agents` must be a table: [agents]")?;
+    let mut out = AgentDefaults::default();
+    for (k, v) in t.iter() {
+        match k {
+            "default" => {
+                let n = v
+                    .as_str()
+                    .ok_or("daemon.toml: agents.default is an adapter name")?;
+                out.default = Some(crate::adapter_registry::lookup(n).ok_or_else(|| {
+                    format!(
+                        "daemon.toml: agents.default is {}, not {n:?}",
+                        crate::adapter_registry::names_text()
+                    )
+                })?);
+            }
+            "deny" => out.deny = provider_list("daemon.toml: agents.", "deny", v)?,
+            other => return Err(format!("daemon.toml: unknown setting agents.{other}")),
+        }
+    }
+    if let Some(d) = out.default {
+        if out.deny.contains(&d) {
+            return Err(format!(
+                "daemon.toml: agents.deny lists {}, the default adapter",
+                d.name()
+            ));
+        }
+    }
+    if out.deny.len() == crate::adapter_registry::ADAPTERS.len() {
+        return Err("daemon.toml: agents.deny lists every adapter".into());
+    }
+    Ok(out)
+}
+
+pub fn load_agents_defaults(config_dir: &std::path::Path) -> Result<AgentDefaults, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_agents_defaults(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
+}
+
+/// What the agent keys of the project file say (tasks 2195, 3150): the adapters its steps may
+/// run on, preferred first, the acknowledgements, the denied adapters and whether `agents` was
+/// given. Without `agents` every registered adapter but the denied ones is allowed, the default
+/// first (`provider`, else the daemon's `[agents] default`, else `claude`). With it the list is an
+/// explicit narrowing: refused for an empty or repeated list, an unknown adapter, `provider`
+/// disagreeing with the first entry, an entry also in `agents_deny`, and any later entry whose
+/// adapter lacks the command guard hook (a Claude step runs under MASON's guard, such a step only
+/// under its sandbox) without the acknowledgement `<adapter>-without-guard-hook`. An adapter that
+/// only the default set includes needs no acknowledgement: it runs under its OS sandbox as an
+/// acknowledged one does.
+/// The adapters, acknowledgements, denied adapters and whether `agents` was explicit.
+type ParsedAgents = (Vec<Provider>, Vec<String>, Vec<Provider>, bool);
 
 fn parse_agents(
     id: &str,
     doc: &DocumentMut,
     provider: Option<Provider>,
-    pool: &[(String, Provider)],
+    defaults: &AgentDefaults,
 ) -> Result<ParsedAgents, String> {
+    let ctx = format!("{id}: ");
     let ack: Vec<String> = match doc.get("agents_ack") {
         None => vec![],
         Some(v) => v
@@ -2159,42 +2430,62 @@ fn parse_agents(
             })
             .collect::<Result<_, _>>()?,
     };
+    let own_deny = match doc.get("agents_deny") {
+        Some(v) => Some(provider_list(&ctx, "agents_deny", v)?),
+        None => None,
+    };
+    let deny: Vec<Provider> = own_deny.clone().unwrap_or_else(|| defaults.deny.clone());
+    if own_deny.is_some() && deny.len() == crate::adapter_registry::ADAPTERS.len() {
+        return Err(format!("{id}: `agents_deny` lists every adapter"));
+    }
     let Some(item) = doc.get("agents") else {
-        if provider.is_none() && doc.get("account").is_none() {
-            if let Some((agents, skipped)) = default_agents(doc, pool, &ack) {
-                return Ok((agents, ack, true, skipped));
+        let default = match provider {
+            Some(p) => p,
+            None => {
+                let d = defaults.default.unwrap_or_default();
+                if deny.contains(&d) {
+                    if own_deny.is_some() && defaults.default.is_none() {
+                        return Err(format!(
+                            "{id}: `agents_deny` lists {}, the default adapter; name another with `provider`",
+                            d.name()
+                        ));
+                    }
+                    // The daemon's default is denied here: the first adapter that is not.
+                    crate::adapter_registry::ADAPTERS
+                        .iter()
+                        .map(|a| Provider::from_registered(a.name))
+                        .find(|p| !deny.contains(p))
+                        .ok_or_else(|| format!("{id}: `agents_deny` lists every adapter"))?
+                } else {
+                    d
+                }
+            }
+        };
+        if own_deny.is_some() && deny.contains(&default) {
+            return Err(format!(
+                "{id}: `agents_deny` lists {}, the project's default adapter (`provider`)",
+                default.name()
+            ));
+        }
+        let mut all = vec![default];
+        for a in crate::adapter_registry::ADAPTERS {
+            let p = Provider::from_registered(a.name);
+            if p != default && !deny.contains(&p) {
+                all.push(p);
             }
         }
-        return Ok((vec![provider.unwrap_or_default()], ack, false, vec![]));
+        return Ok((all, ack, deny, false));
     };
-    let list = item.as_array().ok_or_else(|| {
-        format!(
-            "{id}: `agents` is a list of adapters: {}",
-            crate::adapter_registry::names_text()
-        )
-    })?;
-    let mut agents: Vec<Provider> = vec![];
-    for x in list {
-        let name = x.as_str().ok_or_else(|| {
-            format!(
-                "{id}: `agents` holds adapter names (strings): {}",
-                crate::adapter_registry::names_text()
-            )
-        })?;
-        let p = crate::adapter_registry::lookup(name).ok_or_else(|| {
-            format!(
-                "{id}: `agents` names {name:?}, an adapter that is not registered; the adapters are {}",
-                crate::adapter_registry::names_text()
-            )
-        })?;
-        if agents.contains(&p) {
-            return Err(format!("{id}: `agents` lists {name:?} twice"));
-        }
-        agents.push(p);
-    }
+    let agents = provider_list(&ctx, "agents", item)?;
     if agents.is_empty() {
         return Err(format!(
             "{id}: `agents` is empty; list at least one adapter"
+        ));
+    }
+    if let Some(p) = own_deny.as_ref().and_then(|d| agents.iter().find(|a| d.contains(a))) {
+        return Err(format!(
+            "{id}: `agents` and `agents_deny` both list {}",
+            p.name()
         ));
     }
     if let Some(p) = provider {
@@ -2216,51 +2507,7 @@ fn parse_agents(
             ));
         }
     }
-    Ok((agents, ack, false, vec![]))
-}
-
-/// The default list of a project that pins nothing (task 3111): every adapter with an account
-/// in `pool` (name, adapter; narrowed by the file's `accounts`), in account order. The first
-/// stays whatever it lacks, as a lone `provider` does; a later one that runs without the command
-/// guard hook is left out unless `agents_ack` accepts it, and the reason is returned. `None`
-/// when the pool is empty (no daemon accounts known: the single Claude default).
-fn default_agents(
-    doc: &DocumentMut,
-    pool: &[(String, Provider)],
-    ack: &[String],
-) -> Option<(Vec<Provider>, Skipped)> {
-    let narrow: Vec<&str> = doc
-        .get("accounts")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
-    let mut agents: Vec<Provider> = vec![];
-    let mut skipped = vec![];
-    for (name, p) in pool {
-        if (!narrow.is_empty() && !narrow.contains(&name.as_str()))
-            || agents.contains(p)
-            || skipped.iter().any(|(s, _)| s == p)
-        {
-            continue;
-        }
-        if !agents.is_empty() {
-            let caps = (crate::adapter_registry::desc(*p).bare)().capabilities();
-            let key = format!("{}-without-guard-hook", p.name());
-            if !caps.guard_hook && !ack.contains(&key) {
-                skipped.push((
-                    *p,
-                    format!("its steps run without the command guard hook; add `agents_ack = [\"{key}\"]` to accept that"),
-                ));
-                continue;
-            }
-        }
-        agents.push(*p);
-    }
-    if agents.is_empty() {
-        None
-    } else {
-        Some((agents, skipped))
-    }
+    Ok((agents, ack, deny, true))
 }
 
 /// `network` and `network_hosts` of the project file.
@@ -2335,15 +2582,14 @@ fn parse_user_skills_off(id: &str, doc: &DocumentMut) -> Result<bool, String> {
 }
 
 pub fn parse_agent(id: &str, doc: &DocumentMut) -> Result<AgentCfg, String> {
-    parse_agent_with(id, doc, &[])
+    parse_agent_with(id, doc, &agent_defaults())
 }
 
-/// [`parse_agent`] knowing the daemon's accounts (name, adapter, in the owner's order), which
-/// give the default adapter list of a project that pins nothing (task 3111).
+/// [`parse_agent`] with the daemon-wide defaults given.
 pub fn parse_agent_with(
     id: &str,
     doc: &DocumentMut,
-    pool: &[(String, Provider)],
+    defaults: &AgentDefaults,
 ) -> Result<AgentCfg, String> {
     let s = |k: &str| doc.get(k).and_then(|v| v.as_str()).map(String::from);
     // `provider = "codex"`, or, when the file also holds `[provider.claude]`
@@ -2365,8 +2611,8 @@ pub fn parse_agent_with(
             )
         })?,
     };
-    let (agents, agents_ack, agents_default, agents_skipped) =
-        parse_agents(id, doc, chosen.is_some().then_some(provider), pool)?;
+    let (agents, agents_ack, agents_deny, agents_explicit) =
+        parse_agents(id, doc, chosen.is_some().then_some(provider), defaults)?;
     let provider = agents[0];
     let account = match doc.get("account") {
         None => None,
@@ -2469,8 +2715,8 @@ pub fn parse_agent_with(
     Ok(AgentCfg {
         agents,
         agents_ack,
-        agents_default,
-        agents_skipped,
+        agents_deny,
+        agents_explicit,
         develop_attempts,
         llm_policy,
         llm_routing,
@@ -3500,6 +3746,23 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
 }
 
 impl ProjectCfg {
+    /// A warning when the project is locked to one adapter or one account, so a task waiting at
+    /// its limit cannot move. Never a refusal (task 3111).
+    pub fn lock_warning(&self) -> Option<String> {
+        let a = self.agent();
+        let what = if let Some(acc) = &a.account {
+            format!("account {acc}")
+        } else if a.agents_explicit && a.adapters().len() == 1 {
+            a.adapters()[0].name().to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
+            self.id, self.id
+        ))
+    }
+
     /// One line per adapter the project's steps may run on, preferred first, saying which
     /// protections its steps run under (task 2195). For `mason doctor` and `mason project show`.
     pub fn agents_report(&self) -> Vec<String> {
@@ -3513,6 +3776,11 @@ impl ProjectCfg {
         } else {
             "egress open"
         };
+        let denied: Vec<String> = a
+            .agents_deny
+            .iter()
+            .map(|p| format!("{}: denied (`agents_deny`)", p.name()))
+            .collect();
         a.adapters()
             .iter()
             .enumerate()
@@ -3524,6 +3792,9 @@ impl ProjectCfg {
                     let key = format!("{}-without-guard-hook", p.name());
                     if a.agents_ack.contains(&key) {
                         format!("no command guard hook (accepted by agents_ack {key:?})")
+                    } else if !a.agents_explicit {
+                        "no command guard hook (allowed by default; runs under its OS sandbox)"
+                            .to_string()
                     } else {
                         "no command guard hook".to_string()
                     }
@@ -3536,45 +3807,11 @@ impl ProjectCfg {
                 format!(
                     "{}{}: {hook}; {read_only}; {sandbox}; {egress}",
                     p.name(),
-                    if i == 0 { " (preferred)" } else { "" }
+                    if i == 0 { " (preferred, default)" } else { "" }
                 )
             })
+            .chain(denied)
             .collect()
-    }
-
-    /// Whether the adapter list is the default (every configured adapter) or the owner's, and
-    /// the adapters the default left out with why (task 3111). For `mason project show` and
-    /// `mason doctor`.
-    pub fn agents_origin_report(&self) -> Vec<String> {
-        let a = self.agent();
-        let names: Vec<&str> = a.adapters().iter().map(|p| p.name()).collect();
-        let mut v = vec![if a.agents_default {
-            format!("adapters: {} (the default: every configured adapter)", names.join(", "))
-        } else {
-            format!("adapters: {} (the owner's: set in the project file)", names.join(", "))
-        }];
-        for (p, why) in &a.agents_skipped {
-            v.push(format!("left out of the default: {}: {why}", p.name()));
-        }
-        v
-    }
-
-    /// A warning when the project is locked to one adapter or one account, so a task waiting at
-    /// its limit cannot move. Never a refusal (task 3111).
-    pub fn lock_warning(&self) -> Option<String> {
-        let a = self.agent();
-        let adapters = a.adapters();
-        let what = if let Some(acc) = &a.account {
-            format!("account {acc}")
-        } else if adapters.len() == 1 && self.account_pool.iter().any(|(_, p)| *p != adapters[0]) {
-            adapters[0].name().to_string()
-        } else {
-            return None;
-        };
-        Some(format!(
-            "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
-            self.id, self.id
-        ))
     }
 
     /// Provider, retry ladder and sandbox, from the overlay.
@@ -3582,7 +3819,14 @@ impl ProjectCfg {
         self.overlay_text
             .parse::<DocumentMut>()
             .ok()
-            .and_then(|d| parse_agent_with(&self.id, &d, &self.account_pool).ok())
+            .and_then(|d| parse_agent(&self.id, &d).ok())
+            .map(|mut a| {
+                if !a.agents_explicit {
+                    let skip = &self.skipped_adapters;
+                    a.agents.retain(|p| !skip.contains(p));
+                }
+                a
+            })
             .unwrap_or_default()
     }
     pub fn branch(&self, task: u64) -> String {
@@ -3942,6 +4186,16 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .get("max_in_flight")
             .and_then(|v| v.as_integer())
             .map(|n| n.clamp(0, u32::MAX as i64) as u32),
+        flow_max_waiting_downstream: doc
+            .get("flow")
+            .and_then(|f| f.get("max_waiting_downstream"))
+            .and_then(|v| v.as_integer())
+            .map(|n| n.clamp(0, u32::MAX as i64) as u32),
+        flow_max_demand_factor: doc
+            .get("flow")
+            .and_then(|f| f.get("max_demand_factor"))
+            .and_then(|v| v.as_integer())
+            .map(|n| n.clamp(0, u32::MAX as i64) as u32),
         stuck_after_h: doc
             .get("stuck_after_h")
             .and_then(|v| v.as_integer())
@@ -3975,8 +4229,8 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         config_dir: PathBuf::new(),
+        skipped_adapters: vec![],
         overlay_text: text.to_string(),
-        account_pool: vec![],
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
         protect_minimal: doc
@@ -4051,22 +4305,18 @@ pub fn changed_keys(old: &str, new: &str) -> Vec<String> {
     keys
 }
 
-/// The accounts as the default adapter list reads them: name and adapter, in file order.
-pub fn account_pool(accounts: &[crate::providers::Account]) -> Vec<(String, Provider)> {
-    accounts.iter().map(|a| (a.name.clone(), a.adapter)).collect()
-}
-
 /// One project's registration file, parsed and its account resolved.
 pub fn load_project(config_dir: &Path, id: &str) -> Result<ProjectCfg, String> {
     let file = config_dir.join("projects").join(format!("{id}.toml"));
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    set_agent_defaults(load_agents_defaults(config_dir)?);
     let mut c = parse_project(id, &text)?;
     c.config_dir = config_dir.to_path_buf();
     let accounts = crate::providers::load(config_dir)?;
-    c.account_pool = account_pool(&accounts);
     let a = c.agent();
     c.account = crate::providers::resolve_project_account(&accounts, &a)
         .map_err(|e| format!("{}: {e}", c.id))?;
+    c.skipped_adapters = crate::providers::skipped_adapters(&accounts, &a);
     Ok(c)
 }
 
@@ -4087,6 +4337,10 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
         Ok(a) => a,
         Err(e) => return Err(vec![e]),
     };
+    match load_agents_defaults(config_dir) {
+        Ok(d) => set_agent_defaults(d),
+        Err(e) => return Err(vec![e]),
+    }
     for p in files {
         let id = p
             .file_stem()
@@ -4097,11 +4351,12 @@ pub fn load_projects(config_dir: &Path) -> Result<Vec<ProjectCfg>, Vec<String>> 
             Ok(t) => match parse_project(&id, &t) {
                 Ok(mut c) => {
                     c.config_dir = config_dir.to_path_buf();
-                    c.account_pool = account_pool(&accounts);
                     let a = c.agent();
                     match crate::providers::resolve_project_account(&accounts, &a) {
                         Ok(n) => {
                             c.account = n;
+                            c.skipped_adapters =
+                                crate::providers::skipped_adapters(&accounts, &a);
                             out.push(c);
                         }
                         Err(e) => errs.push(format!("{}: {e}", c.id)),
@@ -4361,80 +4616,112 @@ mod tests {
     }
 
     fn agents_of(extra: &str) -> Result<AgentCfg, String> {
-        parse_agent("p", &extra.parse::<DocumentMut>().unwrap())
-    }
-
-    fn pooled(extra: &str, pool: &[(&str, Provider)]) -> ProjectCfg {
-        let mut p = parse_project(
+        parse_agent_with(
             "p",
-            &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n{extra}"),
+            &extra.parse::<DocumentMut>().unwrap(),
+            &AgentDefaults::default(),
         )
-        .unwrap();
-        p.account_pool = pool.iter().map(|(n, a)| (n.to_string(), *a)).collect();
-        p
     }
 
-    const POOL: &[(&str, Provider)] = &[
-        ("cx", Provider::Codex),
-        ("claude", Provider::Claude),
-    ];
-
-    #[test]
-    fn a_project_with_no_agent_keys_accepts_every_configured_adapter() {
-        let p = pooled("agents_ack=[\"codex-without-guard-hook\"]\n", POOL);
-        let a = p.agent();
-        assert!(a.agents_default);
-        assert_eq!(a.adapters(), vec![Provider::Codex, Provider::Claude]);
-        assert!(p.agents_origin_report()[0].contains("the default"));
-        // No accounts known: the single Claude default, as before.
-        assert_eq!(pooled("", &[]).agent().adapters(), vec![Provider::Claude]);
-        // `accounts` narrows the pool.
-        let n = pooled("accounts=[\"claude\"]\n", POOL).agent();
-        assert_eq!(n.adapters(), vec![Provider::Claude]);
+    fn all_adapters() -> Vec<Provider> {
+        crate::adapter_registry::names()
+            .into_iter()
+            .map(|n| crate::adapter_registry::lookup(n).unwrap())
+            .collect()
     }
 
     #[test]
-    fn the_default_skips_an_adapter_whose_ack_is_missing() {
-        let pool = [("claude", Provider::Claude), ("cx", Provider::Codex)];
-        let p = pooled("", &pool);
-        let a = p.agent();
-        assert_eq!(a.adapters(), vec![Provider::Claude]);
-        assert_eq!(a.agents_skipped.len(), 1);
-        let r = p.agents_origin_report().join("\n");
-        assert!(r.contains("left out of the default: codex"), "{r}");
-        assert!(r.contains("codex-without-guard-hook"), "{r}");
+    fn no_agents_key_allows_every_registered_adapter() {
+        let a = agents_of("").unwrap();
+        assert_eq!(a.provider, Provider::Claude);
+        assert!(!a.agents_explicit);
+        let mut got = a.adapters();
+        assert_eq!(got[0], Provider::Claude);
+        got.sort_by_key(|p| p.name());
+        let mut want = all_adapters();
+        want.sort_by_key(|p| p.name());
+        assert_eq!(got, want);
+        // A non-Claude default goes first; the guard hook needs no acknowledgement.
+        let a = agents_of("provider = \"codex\"").unwrap();
+        assert_eq!(a.adapters()[0], Provider::Codex);
+        assert_eq!(a.adapters().len(), want.len());
     }
 
     #[test]
-    fn an_explicit_single_agent_keeps_its_meaning() {
-        for extra in ["provider=\"codex\"\n", "agents=[\"codex\"]\n"] {
-            let a = pooled(extra, POOL).agent();
-            assert!(!a.agents_default);
-            assert_eq!(a.adapters(), vec![Provider::Codex]);
-        }
-        let a = pooled("account=\"claude\"\n", POOL).agent();
-        assert!(!a.agents_default);
-        assert_eq!(a.adapters(), vec![Provider::Claude]);
+    fn agents_deny_removes_adapters_and_keeps_default_first() {
+        let a = agents_of("agents_deny = [\"codex\"]").unwrap();
+        assert!(!a.adapters().contains(&Provider::Codex));
+        assert_eq!(a.adapters()[0], Provider::Claude);
+        assert_eq!(a.adapters().len(), all_adapters().len() - 1);
+        assert_eq!(a.agents_deny, vec![Provider::Codex]);
+        let a = agents_of("provider = \"codex\"\nagents_deny = [\"claude\"]").unwrap();
+        assert_eq!(a.adapters()[0], Provider::Codex);
+        assert!(!a.adapters().contains(&Provider::Claude));
+        let report = parse_project(
+            "p",
+            "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nagents_deny = [\"codex\"]\n",
+        )
+        .unwrap()
+        .agents_report();
+        assert!(report.iter().any(|l| l.starts_with("codex: denied")), "{report:?}");
     }
 
     #[test]
-    fn a_single_agent_or_pinned_project_gets_a_lock_warning() {
-        let w = pooled("agents=[\"codex\"]\n", POOL).lock_warning().unwrap();
-        assert!(w.contains("only runs on codex") && w.contains("cannot move"), "{w}");
-        let w = pooled("account=\"claude\"\n", POOL).lock_warning().unwrap();
-        assert!(w.contains("only runs on account claude"), "{w}");
-        assert_eq!(pooled("", POOL).lock_warning(), None);
-        assert_eq!(pooled("agents=[\"claude\"]\n", &[("claude", Provider::Claude)]).lock_warning(), None);
+    fn agents_deny_refuses_default_all_unknown_and_overlap() {
+        let e = agents_of("agents_deny = [\"claude\"]").unwrap_err();
+        assert!(e.contains("default"), "{e}");
+        let e = agents_of("provider = \"codex\"\nagents_deny = [\"codex\"]").unwrap_err();
+        assert!(e.contains("default"), "{e}");
+        let all = all_adapters()
+            .iter()
+            .map(|p| format!("\"{}\"", p.name()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let e = agents_of(&format!("agents_deny = [{all}]")).unwrap_err();
+        assert!(e.contains("every adapter"), "{e}");
+        let e = agents_of("agents_deny = [\"nosuch\"]").unwrap_err();
+        assert!(e.contains("not registered"), "{e}");
+        let e = agents_of(
+            "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]\nagents_deny = [\"codex\"]",
+        )
+        .unwrap_err();
+        assert!(e.contains("both"), "{e}");
+        // An explicit list still needs its acknowledgement.
+        assert!(agents_of("agents = [\"claude\", \"codex\"]").is_err());
+    }
+
+    #[test]
+    fn daemon_default_and_deny_apply_and_project_overrides() {
+        let d = parse_agents_defaults("[agents]\ndefault = \"codex\"\ndeny = [\"opencode\"]\n")
+            .unwrap();
+        assert_eq!(d.default, Some(Provider::Codex));
+        let with = |t: &str| parse_agent_with("p", &t.parse::<DocumentMut>().unwrap(), &d).unwrap();
+        let a = with("");
+        assert_eq!(a.provider, Provider::Codex);
+        assert!(!a.adapters().iter().any(|p| p.name() == "opencode"));
+        // The project's own keys override.
+        let a = with("provider = \"claude\"\nagents_deny = [\"codex\"]");
+        assert_eq!(a.provider, Provider::Claude);
+        assert!(!a.adapters().contains(&Provider::Codex));
+        assert!(a.adapters().iter().any(|p| p.name() == "opencode"));
+        // A project that denies the daemon's default gets another one.
+        let a = with("agents_deny = [\"codex\"]");
+        assert_ne!(a.provider, Provider::Codex);
+        // Bad daemon files.
+        assert!(parse_agents_defaults("[agents]\ndefault = \"nosuch\"\n").is_err());
+        assert!(parse_agents_defaults("[agents]\ndefault = \"codex\"\ndeny = [\"codex\"]\n").is_err());
+        assert!(parse_agents_defaults("[agents]\nfoo = 1\n").is_err());
+        assert_eq!(parse_agents_defaults("").unwrap(), AgentDefaults::default());
     }
 
     #[test]
     fn agents_is_a_list_of_adapters_preferred_first_and_one_provider_is_a_list_of_one() {
-        let a = agents_of("").unwrap();
+        let a = agents_of("agents = [\"claude\"]").unwrap();
         assert_eq!(
             (a.provider, a.adapters()),
             (Provider::Claude, vec![Provider::Claude])
         );
-        let a = agents_of("provider = \"codex\"").unwrap();
+        let a = agents_of("provider = \"codex\"\nagents = [\"codex\"]").unwrap();
         assert_eq!(a.adapters(), vec![Provider::Codex]);
         let a = agents_of(
             "agents = [\"claude\", \"codex\"]\nagents_ack = [\"codex-without-guard-hook\"]",
@@ -4499,13 +4786,19 @@ mod tests {
         assert_eq!(allow("network=\"none\""), None);
         assert_eq!(allow("network_hosts=[\"crates.io\"]"), None);
         assert_eq!(
-            allow(&format!("{sx}network=\"allowlist\"")),
+            allow(&format!("{sx}network=\"allowlist\"\nagents=[\"claude\"]")),
             list(&["api.anthropic.com", "github.com"])
         );
         assert_eq!(
-            allow(&format!("{sx}network=\"allowlist\"\nprovider=\"codex\"")),
+            allow(&format!(
+                "{sx}network=\"allowlist\"\nprovider=\"codex\"\nagents=[\"codex\"]"
+            )),
             list(&["api.openai.com", "github.com"])
         );
+        // No `agents` key: every allowed adapter's model API is on the list (task 3150).
+        let all = allow(&format!("{sx}network=\"allowlist\"")).unwrap();
+        assert!(all.contains(&"api.anthropic.com".to_string()));
+        assert!(all.contains(&"api.openai.com".to_string()));
         assert_eq!(
             allow(&format!(
                 "{sx}network=\"allowlist\"\nnetwork_hosts=[\"api.anthropic.com\",\"crates.io\"]"
@@ -4865,6 +5158,14 @@ mod tests {
             .unwrap_err()
             .contains("`[remote_runs] prefer`"));
         assert_eq!(parse_nodes("").unwrap().slower_max_pct, 150);
+        assert_eq!(parse_nodes("").unwrap().node_prefer_pct, 25);
+        assert_eq!(
+            parse_nodes("[order]\nnode_prefer_pct = 40\n")
+                .unwrap()
+                .node_prefer_pct,
+            40
+        );
+        assert!(parse_nodes("[order]\nnode_prefer_pct = \"x\"\n").is_err());
         assert_eq!(
             parse_nodes("[nodes]\nslower_max = 2.5\n")
                 .unwrap()

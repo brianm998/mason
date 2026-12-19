@@ -74,6 +74,8 @@ fn a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task() {
     let t = now();
     for i in 0..21 {
         let test = format!("t_{i}");
+        // Causes are counted by first_error (#3171): 21 distinct errors are 21 causes.
+        let err = format!("e{i}");
         d.store
             .ledger_seen_red_with(
                 "integration",
@@ -81,7 +83,7 @@ fn a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task() {
                 "base",
                 "0123456789abcdef",
                 t,
-                "e",
+                &err,
                 "scratch",
                 t + mason_store::KNOWN_RED_TTL_MS,
             )
@@ -100,8 +102,9 @@ fn a_frozen_project_admits_its_fix_task_past_the_cap_and_holds_a_normal_task() {
 
 #[test]
 fn a_rerun_of_a_landed_fix_ranks_ahead_of_task_checks_only_while_frozen() {
-    let check = Rank::new(false, 3, 0, 100, 7, false).check();
-    let older_check = Rank::new(false, 3, 0, 1, 2, false).check();
+    // Task test steps; a debt payment is in the same work class, so it still ranks behind them.
+    let check = Rank::new(false, 3, 0, 100, 7, false);
+    let older_check = Rank::new(false, 3, 0, 1, 2, false);
     let frozen = mason_daemon::suites::debt_rank(true, now(), 9);
     let calm = mason_daemon::suites::debt_rank(false, 1, 9);
     assert!(frozen < check && frozen < older_check);
@@ -146,10 +149,9 @@ fn an_entry_whose_fix_landed_past_the_grace_stops_counting_and_a_failed_rerun_re
     let world = w.d.world().unwrap();
     let t = now();
     let count = |at: u64| {
-        mason_daemon::attention::known_red_counts(&w.d, &w.d.world().unwrap(), at)
+        mason_daemon::attention::known_red_tally(&w.d, &w.d.world().unwrap(), at)
             .get("scratch")
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |t| t.1)
     };
     let _ = world;
     // Inside the grace both count (the sweep may have lifted them already: then none do).

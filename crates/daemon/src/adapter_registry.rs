@@ -39,6 +39,9 @@ pub struct Build<'a> {
     /// A local model account's base URL (task 1635): the Claude adapter points at it, gives
     /// a placeholder token and reads no default env file.
     pub local_endpoint: Option<String>,
+    /// A binary to run instead of the project's own key or the bare name: the one another
+    /// project uses for the adapter, when this project has none that resolves.
+    pub bin: Option<PathBuf>,
 }
 
 /// One adapter's description.
@@ -91,7 +94,7 @@ fn agy_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_agy(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::antigravity::AntigravityAdapter;
-    let bin = agy_bin(b.project).unwrap_or_else(|| PathBuf::from("agy"));
+    let bin = b.bin.clone().or_else(|| agy_bin(b.project)).unwrap_or_else(|| PathBuf::from("agy"));
     let mut a = AntigravityAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -107,7 +110,7 @@ fn copilot_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_copilot(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::copilot::CopilotAdapter;
-    let bin = copilot_bin(b.project).unwrap_or_else(|| PathBuf::from("copilot"));
+    let bin = b.bin.clone().or_else(|| copilot_bin(b.project)).unwrap_or_else(|| PathBuf::from("copilot"));
     let mut a = CopilotAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -123,7 +126,7 @@ fn opencode_bin(p: &ProjectCfg) -> Option<PathBuf> {
 
 fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::claude::ClaudeAdapter;
-    let bin = claude_bin(b.project).unwrap_or_else(|| PathBuf::from("claude"));
+    let bin = b.bin.clone().or_else(|| claude_bin(b.project)).unwrap_or_else(|| PathBuf::from("claude"));
     let mut a = ClaudeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -147,7 +150,7 @@ fn build_claude(b: &Build) -> Box<dyn AgentAdapter> {
 
 fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::codex::CodexAdapter;
-    let bin = codex_bin(b.project).unwrap_or_else(|| PathBuf::from("codex"));
+    let bin = b.bin.clone().or_else(|| codex_bin(b.project)).unwrap_or_else(|| PathBuf::from("codex"));
     let mut a = CodexAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -159,7 +162,7 @@ fn build_codex(b: &Build) -> Box<dyn AgentAdapter> {
 
 fn build_opencode(b: &Build) -> Box<dyn AgentAdapter> {
     use mason_adapters::opencode::OpencodeAdapter;
-    let bin = opencode_bin(b.project).unwrap_or_else(|| PathBuf::from("opencode"));
+    let bin = b.bin.clone().or_else(|| opencode_bin(b.project)).unwrap_or_else(|| PathBuf::from("opencode"));
     let mut a = OpencodeAdapter::new(bin, b.mcp_bin.clone(), b.state_dir.clone());
     if let Some(h) = b.host.clone() {
         a = a.with_host(h);
@@ -400,5 +403,63 @@ mod tests {
         let doc: toml_edit::DocumentMut = "provider = \"nope\"\n".parse().unwrap();
         let e = crate::config::parse_agent("p", &doc).unwrap_err();
         assert!(e.contains(&names_text()), "{e}");
+    }
+
+    /// A project that sets no provider keys, with a stand-in CLI for every registered adapter
+    /// on its PATH and an account for each: every adapter must work for it, so a new entry
+    /// without its binary key, host, tier map or account support fails here.
+    #[test]
+    fn every_registered_adapter_works_for_a_default_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = tempfile::tempdir().unwrap();
+        for a in ADAPTERS {
+            let f = dir.path().join(a.name);
+            std::fs::write(&f, "#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let text = format!(
+            "path = \"/tmp\"\nbase = \"main\"\ntest = \"true\"\n[agent_env]\nPATH = \"{}\"\n",
+            dir.path().display()
+        );
+        let p = crate::config::parse_project("fx", &text).unwrap();
+        let accounts: Vec<crate::providers::Account> = ADAPTERS
+            .iter()
+            .map(|a| {
+                crate::providers::Account::plain(
+                    a.name,
+                    lookup(a.name).unwrap(),
+                    a.billing[0],
+                )
+            })
+            .collect();
+        for a in ADAPTERS {
+            let prov = lookup(a.name).unwrap();
+            assert!((a.bin)(&p).is_none(), "{} reads a key the fixture never set", a.name);
+            assert!(
+                crate::config::default_network_hosts(prov).contains(&a.default_host.to_string()),
+                "{}: the default allowlist lacks its API host",
+                a.name
+            );
+            // The bin key the entry names must be one the project file reads. It goes before
+            // `text`, which ends inside the `[agent_env]` table.
+            let keyed = crate::config::parse_project(
+                "fx",
+                &format!("{} = \"/x/{}\"\n{text}", a.bin_key, a.name),
+            )
+            .unwrap();
+            assert_eq!(
+                (a.bin)(&keyed),
+                Some(PathBuf::from(format!("/x/{}", a.name))),
+                "{}: `{}` is not read from the project file",
+                a.name,
+                a.bin_key
+            );
+            let pair = crate::agentbin::pair_readiness(&p, prov, &[&p], &accounts, cfg.path());
+            assert_eq!(pair, crate::agentbin::Pair::Ready, "{} is not usable: {}", a.name, pair.text());
+        }
     }
 }

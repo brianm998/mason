@@ -507,7 +507,6 @@ fn masons_own_impact_map_selects_suites_by_path() {
         let p: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
         d.testing.impact.select(&p, &all)
     };
-    let one = |n: &str| Selection::Some(vec![n.to_string()]);
     let two = |a: &str, b: &str| Selection::Some(vec![a.to_string(), b.to_string()]);
     // A client change also runs `guards` (the repository's own checks).
     assert_eq!(
@@ -533,28 +532,21 @@ fn masons_own_impact_map_selects_suites_by_path() {
             "rust-toolchain.toml"
         ]),
         Selection::Some(
-            [
-                "cargo-workspace",
-                "fmt",
-                "clippy",
-                "guards",
-                "windows-check"
-            ]
-            .map(String::from)
-            .to_vec()
+            ["cargo-workspace", "fmt", "clippy", "guards"]
+                .map(String::from)
+                .to_vec()
         )
     );
     assert_eq!(
         pick(&["Cargo.lock"]),
-        two("cargo-workspace", "windows-check")
+        Selection::Some(vec!["cargo-workspace".to_string()])
     );
-    // `windows-check` (#2648) runs in each task's test step for Rust and manifest changes, not
-    // for docs or clients.
+    // `windows-check` (#2648) is not a test-step suite (decision 2967): no path selects it there.
     let windows = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"windows-check".to_string()),
         Selection::All => true,
     };
-    assert!(windows(&["crates/store/src/lib.rs"]));
+    assert!(!windows(&["crates/store/src/lib.rs"]));
     assert!(!windows(&["docs/x.md"]));
     assert!(!windows(&["clients/swift/Sources/A.swift"]));
     // Shared client inputs run the build suites (and android-unit); `exit-scripts` (s249) runs only for a
@@ -600,7 +592,7 @@ fn masons_own_impact_map_selects_suites_by_path() {
     );
     // `scripts/*.sh` maps to exit-scripts (s249), so the probe sits under no glob.
     assert_eq!(pick(&["scripts/unmapped/tool.rs"]), Selection::All);
-    assert_eq!(pick(&["docs/x.md"]), one("cargo-workspace"));
+    assert_eq!(pick(&["docs/x.md"]), two("guards", "exit-census"));
     // `clippy` (s778) is picked for Rust paths only, not for client or docs changes.
     let picked = |paths: &[&str]| match pick(paths) {
         Selection::Some(v) => v.contains(&"clippy".to_string()),
@@ -613,11 +605,15 @@ fn masons_own_impact_map_selects_suites_by_path() {
     // `exit-census` joined the step's list so a task's test step runs what its impact map
     // selects (2026-12-15), as run_check already did (s998, decision 0991). This follows the
     // definition as written; a change to the bindings updates the number on purpose.
-    // `windows-check` is the thirteenth: its `portability` level is bound to the test step only,
-    // so development does not run it (2026-12-15).
-    assert_eq!(all.len(), 13);
+    // `windows-check` left the test step (2026-12-17, decision 2967): only landing runs it.
+    assert_eq!(all.len(), 12);
     assert_eq!(d.testing.bound(When::Development).len(), 12);
-    assert_eq!(d.testing.bound(When::TestStep).len(), 13);
+    assert_eq!(d.testing.bound(When::TestStep).len(), 12);
+    assert!(!d
+        .testing
+        .bound(When::TestStep)
+        .iter()
+        .any(|s| s.name == "windows-check"));
     assert!(!d
         .testing
         .bound(When::Development)

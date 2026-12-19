@@ -16,6 +16,7 @@ pub enum Level {
     Fail,
 }
 
+#[derive(Debug)]
 pub struct Finding {
     pub level: Level,
     pub text: String,
@@ -847,6 +848,41 @@ fn check_landing(p: &ProjectCfg, base: &str, out: &mut Vec<Finding>) {
     }
 }
 
+/// The project x provider matrix (task 3151): one line per project and registered adapter, and
+/// whether any pair is failing. Shared with `mason provider test --all`.
+pub fn matrix_lines(
+    ps: &[ProjectCfg],
+    accounts: &[mason_daemon::providers::Account],
+    config_dir: &Path,
+) -> Vec<(Finding, String)> {
+    use mason_daemon::agentbin::{matrix, Pair};
+    let peers: Vec<&ProjectCfg> = ps.iter().collect();
+    let mut out = vec![];
+    for p in ps {
+        for (a, pair) in matrix(p, &peers, accounts, config_dir) {
+            let text = format!("project {}: provider {}: {}", p.id, a.name(), pair.text());
+            let f = match &pair {
+                Pair::Ready => ok(text.clone()),
+                Pair::Denied | Pair::Idle(_) => note(text.clone()),
+                Pair::Failing(_) => warn(format!(
+                    "{text}. This is a MASON bug unless the provider is meant to be off (`agents_deny`)"
+                )),
+            };
+            out.push((f, text));
+        }
+    }
+    out
+}
+
+/// What `mason provider test --all` prints: the matrix; the code is 1 when a pair fails.
+pub fn matrix_report(config_dir: &Path) -> Result<(Vec<String>, i32), String> {
+    let accounts = mason_daemon::providers::load(config_dir)?;
+    let ps = load_projects(config_dir).map_err(|e| e.join("; "))?;
+    let rows = matrix_lines(&ps, &accounts, config_dir);
+    let bad = rows.iter().any(|(f, _)| matches!(f.level, Level::Warn));
+    Ok((rows.into_iter().map(|(_, t)| t).collect(), i32::from(bad)))
+}
+
 /// The effective tier mapping of the project's provider, entry by entry with
 /// where each came from, and anything wrong with the files behind it.
 fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
@@ -861,14 +897,19 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
         p.id,
         providers::name(provider)
     )));
-    for line in p.agents_origin_report() {
-        out.push(ok(format!("project {}: {line}", p.id)));
-    }
     if let Some(w) = p.lock_warning() {
         out.push(warn(w));
     }
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
+    }
+    if !p.skipped_adapters.is_empty() {
+        let names: Vec<&str> = p.skipped_adapters.iter().map(|a| a.name()).collect();
+        out.push(ok(format!(
+            "project {}: no account in providers.toml for {}; skipped until one is added",
+            p.id,
+            names.join(", ")
+        )));
     }
     for (tier, level, entry, source) in e.mapping.rows() {
         out.push(ok(format!(
@@ -1086,6 +1127,11 @@ pub fn run(data_dir: &Path, config_dir: &Path) -> Vec<Finding> {
         Ok(accounts) => {
             let ps = load_projects(config_dir).unwrap_or_default();
             check_accounts(&accounts, &ps, &mut out);
+            out.extend(
+                matrix_lines(&ps, &accounts, config_dir)
+                    .into_iter()
+                    .map(|r| r.0),
+            );
             check_bench(&accounts, data_dir, &mut out);
         }
         Err(e) => out.push(fail(e)),
@@ -1559,6 +1605,37 @@ mod tests {
             t[0].contains("30.0 tokens/s") && t[0].contains("explore 2/2"),
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn provider_matrix_lists_every_pair() {
+        let d = repo_with(&[("README", "x")]);
+        let cfg = tempfile::tempdir().unwrap();
+        let accts = mason_daemon::providers::parse_providers(
+            "[provider.a]\nadapter=\"claude\"\nbilling=\"api\"\n",
+        )
+        .unwrap();
+        let p = project(d.path(), "agents_deny = [\"codex\"]\n");
+        let rows = matrix_lines(&[p], &accts, cfg.path());
+        let n = mason_daemon::adapter_registry::names();
+        assert_eq!(rows.len(), n.len());
+        for name in n {
+            assert!(
+                rows.iter()
+                    .any(|(_, t)| t.starts_with(&format!("project p: provider {name}:"))),
+                "{name} missing: {rows:?}"
+            );
+        }
+        let codex = rows
+            .iter()
+            .find(|(_, t)| t.contains("provider codex:"))
+            .unwrap();
+        assert!(codex.1.ends_with("denied"), "{}", codex.1);
+        assert!(matches!(codex.0.level, Level::Note));
+        // Without a binary or account for the others, those pairs fail loudly.
+        assert!(rows
+            .iter()
+            .any(|(f, t)| matches!(f.level, Level::Warn) && t.contains("FAILING")));
     }
 
     #[test]

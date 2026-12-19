@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use crate::explain::{Ahead, HeldBy, Wait, WaitCause};
-use crate::rank::Rank;
+use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,8 @@ pub struct Holder {
     pub expected_ms: Option<u64>,
     /// Granted to an interactive caller (a person's run): counted against the interactive share.
     pub interactive: bool,
+    /// The work class of the request it was granted to (shown in `mason resources`).
+    pub class: Class,
 }
 
 /// What the plan is made against.
@@ -156,6 +158,17 @@ pub struct World<'a> {
     /// The most percent of a machine resource's units interactive holders may take while a
     /// pipeline request waits for it (at least one unit). `None`: no cap.
     pub interactive_share_pct: Option<u32>,
+    /// The order of the work classes (`[order] classes`).
+    pub class_order: ClassOrder,
+    /// Runner units that maintenance work is guaranteed while it waits (`[order]
+    /// maintenance_min`): with fewer than this held by maintenance, a waiting maintenance runner
+    /// request that needs no more than this sorts just after the landing class. 0: no guarantee.
+    pub maintenance_min: u32,
+    /// The share of the free runner units one flexible request may take while other runner
+    /// requests wait, in percent (`[order] gha_task_share_pct`). `None`: an equal share, the
+    /// free units divided by the runner requests still to be served. A pool nobody else waits
+    /// for is never capped.
+    pub gha_task_share_pct: Option<u32>,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -561,6 +574,28 @@ enum Fit {
     Full(WaitCause),
 }
 
+/// How a flexible grant is cut while other runner requests wait: `waiting` runner requests
+/// (this one included) are still to be served, and `pct` is the configured share.
+#[derive(Clone, Copy)]
+struct Share {
+    waiting: u32,
+    pct: Option<u32>,
+}
+
+impl Share {
+    /// The most of `free` units one flexible request takes: all of them when nobody else waits,
+    /// else `free / waiting` (or `pct` percent of `free`), at least one.
+    fn cap(self, free: u32) -> u32 {
+        if self.waiting <= 1 {
+            return free;
+        }
+        match self.pct {
+            Some(p) => (free.saturating_mul(p.min(100)) / 100).max(1),
+            None => (free / self.waiting).max(1),
+        }
+    }
+}
+
 /// What a request is granted if it fits now: itself, or for a flexible one its runner pool
 /// amounts cut to the fewest units free in any of its pools once earlier waiters' reservations
 /// are set aside (never below 1, never above what it asked).
@@ -569,12 +604,13 @@ fn flexed(
     usage: &Usage,
     blocked: &Blocked,
     n: &Needs,
+    share: Share,
 ) -> Needs {
     let mut out = n.clone();
     if !n.flex {
         return out;
     }
-    let free = n
+    let free_all = n
         .amounts
         .iter()
         .filter(|(r, _)| is_gha_pool(r) || *r == GHA_WORK)
@@ -587,6 +623,7 @@ fn flexed(
         .min()
         .unwrap_or(1)
         .max(1);
+    let free = free_all.min(share.cap(free_all)).max(1);
     for (r, a) in out.amounts.iter_mut() {
         if is_gha_pool(r) || r == GHA_WORK {
             *a = (*a).min(free);
@@ -639,9 +676,26 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     let capacity = world.capacity;
     // One rule for every queue (#1273): the rank alone orders requests.
     // Aging (when set) lowers the priority of ordinary work by one level per `age_step` waited.
-    let rank_of = |r: &Request| match world.age_step {
-        Some(step) => r.rank.aged(world.now.saturating_sub(r.since), step),
-        None => r.rank,
+    let maintenance_held: u32 = world
+        .holders
+        .iter()
+        .filter(|h| h.class == Class::Maintenance && is_runner_request(&h.needs))
+        .map(|h| h.needs.amounts.get(GHA).copied().unwrap_or(0))
+        .sum();
+    let owed = |r: &Request| {
+        r.rank.is_maintenance()
+            && world.maintenance_min > 0
+            && maintenance_held < world.maintenance_min
+            && is_runner_request(&r.needs)
+            && r.needs.least().amounts.get(GHA).copied().unwrap_or(0) <= world.maintenance_min
+    };
+    let rank_of = |r: &Request| {
+        let rank = r.rank.with_order(world.class_order);
+        let rank = if owed(r) { rank.guaranteed() } else { rank };
+        match world.age_step {
+            Some(step) => rank.aged(world.now.saturating_sub(r.since), step),
+            None => rank,
+        }
     };
     let mut order: Vec<&Request> = waiting.iter().collect();
     order.sort_by_key(|r| (rank_of(r), r.id));
@@ -661,9 +715,20 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
     // whatever the bound says. A debt is owed work, and waiting checks and test steps are not.
     let mut lapsed_for_work: Vec<String> = vec![];
 
+    // Runner requests not yet considered, this one included: a flexible grant is cut to its
+    // share of what is free while others still wait behind it.
+    let mut runners_left = order.iter().filter(|r| is_runner_request(&r.needs)).count() as u32;
     for r in order {
-        // A flexible request is taken at what is free for it now (at least its one unit).
-        let needs = flexed(capacity, &usage, &blocked, &r.needs);
+        // A flexible request is taken at what is free for it now (at least its one unit), and
+        // at its share of that while other runner requests wait.
+        let share = Share {
+            waiting: runners_left,
+            pct: world.gha_task_share_pct,
+        };
+        if is_runner_request(&r.needs) {
+            runners_left = runners_left.saturating_sub(1);
+        }
+        let needs = flexed(capacity, &usage, &blocked, &r.needs, share);
         let compiles = needs.amounts.contains_key(COMPILE);
         let touch = blocked.touches(
             capacity,
@@ -842,6 +907,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     since: world.now,
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
+                    class: r.rank.class(),
                 });
                 out.grants.push(r.id);
                 for (id, amounts) in &lapsed {

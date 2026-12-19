@@ -5,7 +5,7 @@ use crate::plan::{
     plan, Capacity, CompilePace, CpuGate, DiskGate, HeatCeiling, Holder, Kind, Needs, Plan,
     PolicyGate, Request, StallGate, ThermalGate, World, COMPILE,
 };
-use crate::rank::Rank;
+use crate::rank::{Class, ClassOrder, Rank};
 use std::collections::BTreeMap;
 
 const EPOCH_MASK: u64 = (1 << 21) - 1;
@@ -34,6 +34,9 @@ pub struct Ledger {
     pool_reserve_max_ms: Option<u64>,
     age_step_ms: Option<u64>,
     interactive_share_pct: Option<u32>,
+    class_order: ClassOrder,
+    maintenance_min: Option<u32>,
+    gha_task_share_pct: Option<u32>,
 }
 
 /// A wait the owner should hear about.
@@ -127,6 +130,32 @@ impl Ledger {
         self.interactive_share_pct = pct;
     }
 
+    /// The order of the work classes (`[order] classes`).
+    pub fn set_class_order(&mut self, order: ClassOrder) {
+        self.class_order = order;
+    }
+
+    /// The order of the work classes now.
+    pub fn class_order(&self) -> ClassOrder {
+        self.class_order
+    }
+
+    /// The runner units maintenance work is guaranteed (`[order] maintenance_min`, default 1).
+    pub fn set_maintenance_min(&mut self, n: u32) {
+        self.maintenance_min = Some(n);
+    }
+
+    /// The percent of the free runner units one flexible request takes while others wait
+    /// (`[order] gha_task_share_pct`). `None`: an equal share.
+    pub fn set_gha_task_share_pct(&mut self, pct: Option<u32>) {
+        self.gha_task_share_pct = pct;
+    }
+
+    /// The runner units maintenance work is guaranteed.
+    pub fn maintenance_min(&self) -> u32 {
+        self.maintenance_min.unwrap_or(1)
+    }
+
     pub fn set_exclusive_max_wait(&mut self, ms: Option<u64>) {
         self.exclusive_max_wait_ms = ms;
     }
@@ -217,6 +246,7 @@ impl Ledger {
             since: now,
             expected_ms: None,
             interactive: false,
+            class: Class::Test,
         });
         id
     }
@@ -281,6 +311,9 @@ impl Ledger {
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,
+                class_order: self.class_order,
+                maintenance_min: self.maintenance_min(),
+                gha_task_share_pct: self.gha_task_share_pct,
             },
             &self.waiting,
         );
@@ -303,6 +336,7 @@ impl Ledger {
                     since: now,
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
+                    class: r.rank.class(),
                 });
             }
         }
@@ -455,6 +489,9 @@ impl Ledger {
                 pool_reserve_max: self.pool_reserve_max_ms,
                 age_step: self.age_step_ms,
                 interactive_share_pct: self.interactive_share_pct,
+                class_order: self.class_order,
+                maintenance_min: self.maintenance_min(),
+                gha_task_share_pct: self.gha_task_share_pct,
             },
             &self.waiting,
         )
@@ -479,7 +516,8 @@ impl Ledger {
         }
         let mut waiting = self.waiting.clone();
         let _ = now;
-        waiting.sort_by_key(|r| (r.rank, r.id));
+        let order = self.class_order;
+        waiting.sort_by_key(|r| (r.rank.with_order(order), r.id));
         Snapshot {
             capacity: self.capacity.clone(),
             used,
@@ -833,6 +871,8 @@ mod tests {
     fn flexible_waiters_take_what_is_free_and_do_not_starve_one_unit_requests() {
         // The live case (2026-11-24): 20 units, 14 used, two sharded runs of 8 first in line.
         let (mut l, mut held) = gha_ledger(14);
+        // The whole free count, as with `gha_task_share_pct = 100`; the fair share is below.
+        l.set_gha_task_share_pct(Some(100));
         let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
         let b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
         let c = l.submit(rank(1, 3, 3), gha(1), "#c", 0);
@@ -854,6 +894,32 @@ mod tests {
         l.release(held.pop().unwrap());
         let p = l.schedule(3, None, None);
         assert_eq!(p.grants, vec![c, d]);
+    }
+
+    #[test]
+    fn a_flexible_waiter_takes_its_share_of_the_free_units_while_others_wait() {
+        // The same world with no configured share: 6 free and four requests waiting, so the
+        // first takes 6 / 4 = 1, and the others are served from what is left.
+        let (mut l, _held) = gha_ledger(14);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
+        let c = l.submit(rank(1, 3, 3), gha(1), "#c", 0);
+        let d = l.submit(rank(1, 4, 4), gha(1), "#d", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.grants, vec![a, b, c, d]);
+        assert_eq!(p.flexed[&a]["gha"], 1);
+        // Alone, a flexible request takes everything free.
+        let (mut l, _held) = gha_ledger(14);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.flexed[&a]["gha"], 6);
+        // A configured share of 50 % with two waiting.
+        let (mut l, _held) = gha_ledger(14);
+        l.set_gha_task_share_pct(Some(50));
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible(), "#a", 0);
+        let _b = l.submit(rank(1, 2, 2), gha(8).flexible(), "#b", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.flexed[&a]["gha"], 3);
     }
 
     #[test]

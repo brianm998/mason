@@ -26,7 +26,9 @@ fn world() -> (Scratch, Arc<Daemon>) {
 }
 
 fn failed(d: &Arc<Daemon>, reason: &str, cause: FailCause) -> TaskId {
-    let t = file_task(d, "x");
+    // A recovery session that ends with no verdict would send the task back to develop (decision
+    // 2842), a retry of its own; spent, only the automatic retries under test are counted.
+    let t = file_task_ladder_spent(d, "x");
     d.emit(EventKind::Admitted {
         task: t,
         entry: None,
@@ -113,6 +115,22 @@ fn a_second_identical_failure_on_the_same_head_and_base_is_not_retried() {
         Some(None),
         "no retry is pending, so the failed alert shows"
     );
+}
+
+/// The retry starts the step that makes the task's branch at the base tip, which may happen
+/// between two passes: that is not a change, whatever the speed of the machine.
+#[test]
+fn a_branch_the_retry_itself_made_at_the_base_is_not_a_change() {
+    let (_s, d) = world();
+    let t = failed(&d, "something went sideways", FailCause::LandingService);
+    pass(&d);
+    assert_eq!(retries(&d, t), 1);
+    let w = d.world().unwrap();
+    let p = d.project(w.tasks[&t].project).unwrap();
+    mason_landing::git::run(&p.path, &["branch", &p.branch(t.0), &p.base]).unwrap();
+    fail_again(&d, t, "something went sideways", FailCause::LandingService);
+    pass(&d);
+    assert_eq!(retries(&d, t), 1, "the branch is at the base: nothing changed");
 }
 
 #[test]

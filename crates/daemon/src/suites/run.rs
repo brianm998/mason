@@ -854,6 +854,12 @@ pub(super) fn off_machine_until_placed(
             return Err(rm::env_err(&why));
         }
         let coordinator = crate::place::coordinator_only(d);
+        // The step is waiting, and the restart guard must see it (#3189): a wait keyed by the
+        // task, held for as long as this round lasts.
+        let _given_back = (coordinator
+            .then(|| place.and_then(|(t, _)| t))
+            .flatten())
+        .map(|t| give_back_wait(d, t.0, suite.or(watch).map_or("", |s| s.name.as_str())));
         if coordinator {
             // Nothing here is run on this Mac: it waits for a node or GitHub, and says so.
             if let Some(r) = run {
@@ -900,6 +906,12 @@ pub(super) fn off_machine_until_placed(
             std::thread::sleep(Duration::from_millis(200).min(rest));
         }
     }
+}
+
+/// The wait a suite given back on a coordinator-only daemon records for its task, so the restart
+/// guard counts the step as waiting "for a place: node or GitHub for <suite>" (#3189).
+pub(crate) fn give_back_wait(d: &Daemon, task: u64, suite: &str) -> crate::remote_runs::WaitGuard {
+    crate::remote_runs::waiting(d, task, "test_step", &format!("place:{suite}"))
 }
 
 /// What the definition's test step `uses`: the slots a run that falls back to this machine takes.
@@ -1021,8 +1033,29 @@ pub(super) fn run_remote(
         None => (id.to_string(), id.to_string()),
     };
     // A landing batch that gave its units back asks for them before it pushes anything.
+    let units = rm::units_for(&spec.runs_on, spec.concurrent());
     let grant = if units_held {
-        rm::Grant::borrowed(giver, rm::units_for(&spec.runs_on, spec.concurrent()))
+        rm::Grant::borrowed(giver, units)
+    } else if giver.is_none() {
+        // No lease behind the run (a ledger re-run whose suite holds nothing at the start, say):
+        // it asks the broker for its units before anything is pushed (#3116).
+        let owner = task.or_else(|| {
+            id.strip_prefix("ledger")
+                .and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|n| n.parse().ok())
+                .map(mason_core::TaskId)
+        });
+        let ended = || !matches!(check(), Stop::No);
+        rm::grant_for_push(
+            d,
+            project,
+            owner,
+            &units,
+            &format!("{label} (GitHub run)"),
+            rm::Grant::unplumbed("suite-run-no-lease"),
+            &ended,
+        )
+        .map_err(|e| rm::env_err(&e))?
     } else {
         rm::Grant::borrowed_given_up(giver)
     };
@@ -2167,6 +2200,29 @@ pub(super) fn run_tests_alone(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_tests_alone_in(
+    who: &Who,
+    suite: &Suite,
+    cwd: &Path,
+    tests: &[String],
+    id: &str,
+    serial: bool,
+    dev: Option<&Dev>,
+    report: Option<&mut crate::batch_red_tests::Report>,
+) -> Rerun {
+    // The step's card says what is being run again and for how long, until it is over.
+    let run = who.run();
+    if let Some(r) = run {
+        who.d.progress_rerun(r, Some(tests.len() as u64));
+    }
+    let out = rerun_tests_inner(who, suite, cwd, tests, id, serial, dev, report);
+    if let Some(r) = run {
+        who.d.progress_rerun(r, None);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rerun_tests_inner(
     who: &Who,
     suite: &Suite,
     cwd: &Path,

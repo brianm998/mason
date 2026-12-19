@@ -72,3 +72,21 @@ fn the_split_state_of_a_red_batch_survives_a_store_reopen() {
         .unwrap()
         .is_some_and(|(green, _)| green));
 }
+
+#[test]
+fn a_task_found_on_the_base_is_credited_to_the_batch_a_restart_abandoned() {
+    let d = tempfile::tempdir().unwrap();
+    let s = Store::open(d.path().join("mason.db")).unwrap();
+    let a = s.add_batch("p", "0,1", 1).unwrap();
+    let live = s.add_batch("p", "5", 2).unwrap();
+    s.abandon_batch(a, "the daemon restarted", 9).unwrap();
+    assert_eq!(s.credit_abandoned_batch("p", 0).unwrap(), Some(a));
+    assert_eq!(s.batch(a).unwrap().unwrap().landed, "0");
+    // Credited once; a second task is appended; a task of no abandoned batch is not.
+    assert_eq!(s.credit_abandoned_batch("p", 0).unwrap(), None);
+    assert_eq!(s.credit_abandoned_batch("p", 1).unwrap(), Some(a));
+    assert_eq!(s.batch(a).unwrap().unwrap().landed, "0,1");
+    assert_eq!(s.credit_abandoned_batch("p", 5).unwrap(), None);
+    assert_eq!(s.credit_abandoned_batch("q", 0).unwrap(), None);
+    assert!(s.batch(live).unwrap().unwrap().landed.is_empty());
+}

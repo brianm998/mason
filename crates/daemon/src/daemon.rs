@@ -45,6 +45,8 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
+    /// The answers `mason report` and `mason digest` are served from (F2).
+    pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
     unblock_credit_ms: u64,
     /// `[owner_action] close_grace_s` in ms, read at start (#2328).
@@ -383,6 +385,14 @@ impl Daemon {
         )?;
         // The runner units kept for landing, before anything is adopted or granted.
         broker.set_landing_units(landing_units_of(projects.values()));
+        {
+            let n = crate::config::load_nodes(&cfg.config_dir).unwrap_or_default();
+            broker.set_reserve_policy(crate::sched::ReservePolicy {
+                cap: n.reserve_max_units,
+                landing_ms: n.landing_lookahead_s * 1000,
+                release_ms: n.release_lookahead_s * 1000,
+            });
+        }
         // Lease ids carry this boot's number, so a client of an earlier daemon can neither
         // release nor collide with a lease of this one (decision 2570).
         let epoch = next_lease_epoch(&cfg.data_dir.join("lease-epoch"))?;
@@ -436,6 +446,7 @@ impl Daemon {
         crate::ssh_keys::apply_registrations(&cfg.data_dir, registry.values().copied());
         let shutdown = Arc::new(crate::bg::Shutdown::default());
         let d = Arc::new(Daemon {
+            report_rollup: Default::default(),
             store,
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
@@ -591,6 +602,10 @@ impl Daemon {
             crate::https_credentials::spawn_refresh(&d);
             d.spawn_compile_watch();
             d.spawn_red_watch();
+            // A test's daemon runs the pass by hand, on its own clock.
+            if measures_machine {
+                d.spawn_outside_push_watch();
+            }
             crate::notices::spawn(&d);
             crate::usersession::on_start(&d);
             crate::health::on_start(&d);
@@ -806,6 +821,16 @@ impl Daemon {
             .copied()
     }
 
+    /// The registered projects as plain configurations, for the agent binary lookup.
+    pub(crate) fn registered(&self) -> Vec<&'static ProjectCfg> {
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .copied()
+            .collect()
+    }
+
     /// Every configured project as of now (a snapshot: a reload may replace entries after).
     pub fn projects(&self) -> BTreeMap<ProjectId, &ProjectCfg> {
         self.registry
@@ -851,7 +876,8 @@ impl Daemon {
         // A reload is a new look at the agent binary, whether the file changed or not, and
         // forgets what an earlier launch said. Looked at before the registration is current,
         // so nothing is claimed in between.
-        self.agent_holds.look(pid, &new, true);
+        let peers = self.registered();
+        self.agent_holds.look(pid, &new, true, &peers);
         if !changed.is_empty() {
             if let Some(t) = &new.services.tracker {
                 self.tracker.set_interval(pid, t.interval_s);
@@ -924,7 +950,8 @@ impl Daemon {
             }
         };
         let leaked: &'static ProjectCfg = Box::leak(Box::new(cfg));
-        self.agent_holds.look(pid, leaked, true);
+        let peers = self.registered();
+        self.agent_holds.look(pid, leaked, true, &peers);
         self.registry
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -1528,6 +1555,15 @@ impl Daemon {
             .unwrap_or_else(|| self.account_of(t.project).to_string())
     }
 
+    /// Forget the account recorded for a task: its next step is routed afresh.
+    pub(crate) fn forget_account(&self, task: TaskId) {
+        let _ = std::fs::remove_file(self.chosen_account_file(task));
+        self.task_accts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task, None);
+    }
+
     /// Record the proxy's choice for a task.
     pub(crate) fn record_account(&self, task: TaskId, account: &str) {
         if self.chosen_account(task).as_deref() == Some(account) {
@@ -1675,6 +1711,16 @@ impl Daemon {
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Agent);
         let name = step.map_or_else(String::new, |s| s.name.clone());
+        let resume_on = self
+            .chosen_account(t.id)
+            .filter(|a| self.accounts.iter().any(|x| &x.name == a));
+        // Only the adapters whose CLI can be started; a task that already has an account keeps
+        // its provider.
+        let adapters = if resume_on.is_some() {
+            agent.adapters()
+        } else {
+            crate::agentbin::startable(self, t.project, agent.adapters())
+        };
         crate::proxy::Request {
             min_tier: agent
                 .min_tier
@@ -1683,10 +1729,8 @@ impl Daemon {
             step: name,
             read_only: false,
             // A task that already has an account keeps it: provider sessions do not move.
-            resume_on: self
-                .chosen_account(t.id)
-                .filter(|a| self.accounts.iter().any(|x| &x.name == a)),
-            adapters: agent.adapters(),
+            resume_on,
+            adapters,
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),
@@ -1781,13 +1825,15 @@ impl Daemon {
     }
 
     /// Where a task whose session waits at a provider limit on `from` could go instead (task
-    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not.
+    /// 1645): `to` if named, else the account the proxy picks. `Err` says why not. `force`: the
+    /// owner's move, which sets aside the project's pin and agent list.
     pub fn move_target(
         &self,
         w: &mason_engine::World,
         t: &Task,
         from: &str,
         to: Option<&str>,
+        force: bool,
     ) -> Result<String, String> {
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
@@ -1802,7 +1848,7 @@ impl Daemon {
             &mut Default::default(),
             w,
         );
-        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to)
+        crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to, force)
     }
 
     /// The proxy's answer for each queued task that waits for a session: where it would go, or
@@ -1953,6 +1999,8 @@ impl Daemon {
             .filter(|t| self.file_hold_with(w, t, &in_flight).is_none())
             // A project at its `max_in_flight` starts nothing, urgent included (#1275).
             .filter(|t| self.in_flight_hold_for(w, t).is_none())
+            // New work waits while tasks wait downstream for a runner or landing (#3129).
+            .filter(|t| self.flow_hold(w, t).is_none())
             // (A usage window that will not last, or too much context parked on checks, is
             // an account's state for the proxy above, #1526.)
             // Priority, then most queued dependents, then age (`blockers::AdmissionKey`).
@@ -2046,7 +2094,7 @@ impl Daemon {
     pub fn entry_for(&self, t: &Task) -> Entry {
         let def = self.current_def(t.project);
         // A submitted branch (`mason task submit`) is finished work: it starts at the test step.
-        if crate::submit::is_submitted(self, t.id.0) {
+        if crate::submit::is_submitted(self, t.id.0) || crate::repay::is_repay(self, t.id.0) {
             if let Some(step) = def
                 .steps
                 .iter()
@@ -2238,6 +2286,22 @@ impl Daemon {
                 return false;
             };
             crate::redwatch::pass(&d);
+            true
+        });
+    }
+
+    /// Test a push to the base that no landing made, at once (#3172).
+    fn spawn_outside_push_watch(self: &Arc<Self>) {
+        let every = self
+            .cfg
+            .sweep_interval
+            .max(std::time::Duration::from_secs(60));
+        crate::bg::spawn_loop(self, "outside-push", move |weak| {
+            crate::bg::sleep(every);
+            let Some(d) = weak.upgrade() else {
+                return false;
+            };
+            crate::outside_push::pass(&d);
             true
         });
     }

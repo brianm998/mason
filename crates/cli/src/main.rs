@@ -902,18 +902,16 @@ fn main() {
         let ag = p.agent();
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
+            let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "adapters_default": ag.agents_default, "adapters": p.agents_origin_report(), "lock_warning": p.lock_warning(), "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
             );
             exit(0);
         }
         println!("project {}", p.id);
         println!("account: {}", p.account);
         println!("preferred adapter: {}", ag.provider.name());
-        for line in p.agents_origin_report() {
-            println!("{line}");
-        }
         if let Some(w) = p.lock_warning() {
             println!("warning: {w}");
         }
@@ -1813,14 +1811,6 @@ fn main() {
             ));
             if json_out {
                 return println!("{r:#}");
-            }
-            if r["result"].as_str() == Some("applied") {
-                if let Some(w) = mason_daemon::config::load_project(&config_dir, &project)
-                    .ok()
-                    .and_then(|p| p.lock_warning())
-                {
-                    eprintln!("warning: {w}");
-                }
             }
             match r["result"].as_str() {
                 Some("applied") => println!(
@@ -3005,7 +2995,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -3027,7 +3025,15 @@ fn main() {
             if let Some(p) = project {
                 path.push_str(&format!("&project={p}"));
             }
-            let r = or_die(d.call("GET", &path, None));
+            let mut r = or_die(d.call("GET", &path, None));
+            // The daemon makes the answer on its own thread: ask again until it is ready.
+            for _ in 0..120 {
+                if r["computing"] != true {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                r = or_die(d.call("GET", &path, None));
+            }
             if json_out {
                 return println!("{r:#}");
             }
@@ -3991,6 +3997,9 @@ fn main() {
                     p["running_batches"],
                     p["queue_idle_ms"].as_u64().unwrap_or(0) / 1000
                 );
+                if let Some(n) = p["in_base_marked"].as_u64().filter(|n| *n > 0) {
+                    println!("  {n} marked landed: already on the base");
+                }
                 for w in c["ignored"].as_array().into_iter().flatten() {
                     println!("  warning: {}", w.as_str().unwrap_or("?"));
                 }
@@ -4192,6 +4201,9 @@ fn main() {
                     }
                     if x["no_effect"] == json!(true) {
                         println!("      no effect: only a skip of the test step is honoured");
+                    }
+                    if let Some(t) = x["repay_task"].as_u64() {
+                        println!("      repay task: #{t}");
                     }
                     if let Some(how) = x["how"].as_str().filter(|h| !h.is_empty()) {
                         println!("      paid: {how}");
@@ -6168,6 +6180,41 @@ fn print_report(r: &serde_json::Value) {
         ms(&l["p90"]),
         l["samples"]
     );
+    if !r["runner_hours"].is_null() {
+        println!("runner hours: {}", r["runner_hours"]["hours"]);
+        for c in r["runner_hours"]["by_class"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            println!(
+                "  {:<16} {:>8} h  {} run(s)",
+                c["class"].as_str().unwrap_or(""),
+                c["hours"],
+                c["runs"]
+            );
+        }
+        for st in r["stage_times"].as_array().into_iter().flatten().take(12) {
+            println!(
+                "  stage {}/{}: {} run(s)  median {}  p90 {}",
+                st["class"].as_str().unwrap_or(""),
+                st["stage"].as_str().unwrap_or(""),
+                st["runs"],
+                ms(&st["median_ms"]),
+                ms(&st["p90_ms"])
+            );
+        }
+        println!(
+            "batch size: median {}  max {}  ({} batches)   debts made {}  paid {}  open {} (repay tasks open {})",
+            r["batch_size"]["median"],
+            r["batch_size"]["max"],
+            r["batch_size"]["batches"],
+            r["debts"]["made"],
+            r["debts"]["paid"],
+            r["debts"]["open"],
+            r["debts"]["repay_tasks_open"]
+        );
+    }
     println!("send-backs: {}", r["send_backs"]["total"]);
     for (k, v) in r["send_backs"]["by_reason"]
         .as_object()
@@ -6201,6 +6248,20 @@ fn print_report(r: &serde_json::Value) {
             ms(&w["total_ms"]),
             ms(&w["median_ms"])
         );
+    }
+    if let Some(n) = r["host_switches"]["switches"].as_u64() {
+        println!("home host switches: {n}");
+        for t in r["host_switches"]["tasks"].as_array().into_iter().flatten() {
+            println!(
+                "  #{} ({}): {} switch(es)",
+                t["task"],
+                t["project"].as_str().unwrap_or(""),
+                t["count"]
+            );
+            for why in t["reasons"].as_array().into_iter().flatten() {
+                println!("      {}", why.as_str().unwrap_or(""));
+            }
+        }
     }
     println!("owner interventions: {}", r["interventions"]["total"]);
     for (k, v) in r["interventions"]["by_kind"]
@@ -6471,7 +6532,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for o in r["open"].as_array().into_iter().flatten() {
         out.push(format!(
             "task #{:<4} REVIEWER {} ({}): {}",
-            o["task"],
+            o["task"].to_string(),
             plain(&o["verdict"]).to_uppercase(),
             plain(&o["model"]),
             plain(&o["summary"])
@@ -6488,7 +6549,7 @@ fn review_summary_lines(r: &serde_json::Value) -> Vec<String> {
     for a in approved {
         out.push(format!(
             "task #{:<4} approved by reviewer ({}): {}",
-            a["task"],
+            a["task"].to_string(),
             plain(&a["model"]),
             plain(&a["summary"])
         ));
@@ -7230,6 +7291,14 @@ fn agents_line(s: &Value) -> Option<String> {
 /// was queued or is paid, 1 when the request was refused.
 fn debt_run_report(id: u64, r: &Value) -> (String, i32) {
     let detail = r["detail"].as_str().unwrap_or("");
+    if let Some(t) = r["repay_task"].as_u64() {
+        let line = if r["filed"] == json!(true) {
+            format!("debt #{id}: filed repay task #{t}; it runs at the test step like any task (`mason task show {t}`)")
+        } else {
+            format!("debt #{id}: repay task #{t} is already open (`mason task show {t}`)")
+        };
+        return (line, 0);
+    }
     if r["queued"] == json!(true) {
         let line = if r["running"] == json!(true) {
             format!("debt #{id} is being paid now; `mason debt list` shows how it goes")
@@ -7523,6 +7592,15 @@ mod debt_run_report_tests {
             line,
             "debt #4 queued: 2 ahead of it; `mason debt list` shows how it goes"
         );
+    }
+
+    #[test]
+    fn a_repay_task_is_named_filed_or_open() {
+        let (line, code) = debt_run_report(4, &json!({"repay_task": 9, "filed": true}));
+        assert_eq!(code, 0);
+        assert!(line.contains("filed repay task #9"), "{line}");
+        let (line, _) = debt_run_report(4, &json!({"repay_task": 9, "filed": false}));
+        assert!(line.contains("repay task #9 is already open"), "{line}");
     }
 
     #[test]

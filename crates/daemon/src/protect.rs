@@ -24,6 +24,14 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the pipeline definition and landing rules",
     ),
     ("scripts/exit/**", "gates: the exit tests"),
+    (
+        "docs/exit-scripts/lint.toml",
+        "gates: exit-test lint table",
+    ),
+    (
+        "crates/daemon/tests/it/exit_lint.rs",
+        "gates: exit-test lint table",
+    ),
     ("scripts/check-*.sh", "gates: the repository checks"),
     (
         "scripts/gen-*.sh",
@@ -79,6 +87,7 @@ pub const PROTECTED: &[(&str, &str)] = &[
         "gates: the test sharder and the scripts the suites run (test-shard.py, test-parallel.py)",
     ),
     ("scripts/lib/**", "gates: helpers the gate scripts source"),
+    ("scripts/lib/e2e.sh", "gates: exit-test harness"),
     (
         "docs/config/census*",
         "gates: the config and variable census (census.tsv) and its baseline; a new row needs a reason a typed default cannot cover",

@@ -578,6 +578,10 @@ pub(super) static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::ne
 
 pub(super) const LEDGER_RETRY_MS: u64 = 3_600_000;
 
+/// The re-runs still waiting for their lease: those of one project that wait together share one
+/// run (#3120).
+static LEDGER_GROUPS: RerunGroups = RerunGroups::new();
+
 /// The note [`ledger_run`] leaves on an entry whose fix landed and whose test is still red.
 pub fn reopened_note_of(fix: u64) -> String {
     format!("task #{fix} landed but this test is still red")
@@ -624,22 +628,52 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
         l.retain(|r| !(r.0 == me && r.1 == task.0));
         l.push((me, task.0, now, true));
     }
+    // A re-run of the same project already waiting for its lease takes this one along.
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&task).map(|t| t.project))
+        .and_then(|pid| d.project(pid).map(|p| p.id.clone()))
+        .unwrap_or_default();
+    if !LEDGER_GROUPS.join_or_lead(me, &project, task.0) {
+        return true;
+    }
+    let project2 = project.clone();
     let d2 = d.clone();
     let started = std::thread::Builder::new()
         .name(format!("ledger-{}", task.0))
         .spawn(move || {
-            match ledger_run(&d2, task) {
+            let ran = Mutex::new(vec![task.0]);
+            let group = || {
+                let mut v = LEDGER_GROUPS.close(me, &project2);
+                if !v.contains(&task.0) {
+                    v.insert(0, task.0);
+                }
+                *ran.lock().unwrap_or_else(|e| e.into_inner()) = v.clone();
+                v
+            };
+            let res = ledger_run_tasks(&d2, task, &group);
+            // Closed already on every path that got a lease; this takes the joiners of one that
+            // failed before it.
+            let late = LEDGER_GROUPS.close(me, &project2);
+            match res {
                 Ok(m) => tracing::info!(task = task.0, "{m}"),
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
             }
+            let tasks = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == task.0) {
-                r.2 = now_ms();
-                r.3 = false;
+            for t in &tasks {
+                if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == *t) {
+                    r.2 = now_ms();
+                    r.3 = false;
+                }
             }
+            // Joined too late to be run: owed again on the next sweep.
+            l.retain(|r| !(r.0 == me && late.contains(&r.1) && !tasks.contains(&r.1)));
         })
         .is_ok();
     if !started {
+        LEDGER_GROUPS.close(me, &project);
         LEDGER_RERUNS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -921,6 +955,41 @@ pub(super) fn ledger_matches(
         .collect()
 }
 
+/// The note for failures the ledger excused without a rerun or a base run: each test with the
+/// fix task the ledger names for it. Empty when `tests` is.
+pub(super) fn ledger_excused_note(d: &Daemon, suite: &str, tests: &[String]) -> String {
+    if tests.is_empty() {
+        return String::new();
+    }
+    let rows = d.store.ledger().unwrap_or_default();
+    ledger_note_text(
+        tests,
+        &|t| {
+            rows.iter()
+                .find(|r| r.suite == suite && r.test == t && r.source == "base")
+                .and_then(|r| r.fix_task)
+        },
+    )
+}
+
+/// The pure part of [`ledger_excused_note`].
+pub(super) fn ledger_note_text(tests: &[String], fix_of: &dyn Fn(&str) -> Option<u64>) -> String {
+    if tests.is_empty() {
+        return String::new();
+    }
+    let named: Vec<String> = tests
+        .iter()
+        .map(|t| match fix_of(t) {
+            Some(n) => format!("{t} (fix task #{n})"),
+            None => format!("{t} (no fix task yet)"),
+        })
+        .collect();
+    format!(
+        " Excused by the known-red ledger, not rerun and not run at the base: {}.",
+        named.join(", ")
+    )
+}
+
 /// `base`, the tests that failed at the merge base, with the ledger's reds added: they are red
 /// on develop too, failing the way this run fails them. `None` stays `None` when the ledger
 /// adds nothing.
@@ -1024,6 +1093,18 @@ pub(super) fn ledger_env(floor_s: u64) -> Vec<(String, String)> {
 /// is lifted. One still red reopens its entry with a note beside the fix task and gets a
 /// follow-up task that links it. A test the run did not execute stays as it is.
 pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
+    ledger_run_tasks(d, task, &|| vec![task.0])
+}
+
+/// [`ledger_run`] for `leader` and the fix tasks `group` names once the lease is held: one
+/// lease, at most [`LEDGER_MAX_UNITS`] shards, one run per suite naming every entry's test, and
+/// each entry credited from that run (#3120).
+fn ledger_run_tasks(
+    d: &Arc<Daemon>,
+    leader: TaskId,
+    group: &dyn Fn() -> Vec<u64>,
+) -> Result<String, String> {
+    let task = leader;
     let rows: Vec<_> = d
         .store
         .ledger()
@@ -1053,9 +1134,10 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         .and_then(|r| def.testing.suite(&r.suite))
         .cloned()
         .map(|mut s| {
-            s.shards = s.shards.min(debt_units.max(1));
+            s.shards = shared_units(s.shards, debt_units);
             s
         });
+    let debt_units = shared_units(u32::MAX, debt_units);
     // While the project is frozen, a re-run that would lift it goes in the landing band, oldest
     // entry first (#2978).
     let frozen = d
@@ -1078,7 +1160,27 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         &format!("debt ledger re-run for #{}", task.0),
         frozen,
         &|| !d.is_shutting_down(),
-    )?;
+        None,
+    );
+    // Whoever waited with this re-run is in the run; the ones after it start another.
+    let tasks = group();
+    let _lease = _lease?;
+    let rows: Vec<_> = d
+        .store
+        .ledger()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|r| r.fix_task.is_some_and(|f| tasks.contains(&f)) && r.source != "owner")
+        .collect();
+    if rows.is_empty() {
+        return Ok("nothing in the ledger for these tasks".into());
+    }
+    let fix_of = |test: &str| {
+        rows.iter()
+            .find(|r| r.test == test)
+            .and_then(|r| r.fix_task)
+            .unwrap_or(task.0)
+    };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
     let _running = crate::update_plan::ledger_rerun_started();
     if p.remote.is_some() {
@@ -1138,6 +1240,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
     };
     let mut report = vec![];
     let mut suites: Vec<String> = rows.iter().map(|r| r.suite.clone()).collect();
+    suites.sort();
     suites.dedup();
     for name in suites {
         let tests: Vec<String> = rows
@@ -1156,6 +1259,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
         let mut s = suite.clone();
         s.name = format!("{name}~ledger");
         s.min_tests = 1;
+        s.shards = shared_units(s.shards, debt_units);
         // What this suite still has to answer; an exit-scripts run that stops `out of time`
         // continues with the scripts it never ran (#2655).
         let mut remaining = tests.clone();
@@ -1270,14 +1374,15 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
             continue;
         }
         for t in tests.iter().filter(|t| reopen.contains(t)) {
+            let fix = fix_of(t);
             let note = format!(
                 "{} at {}",
-                reopened_note_of(task.0),
+                reopened_note_of(fix),
                 &tip[..tip.len().min(10)]
             );
             let _ = d.store.ledger_reopen(&name, t, &note, now_ms());
             let _ = std::fs::write(
-                d.cfg.task_dir(task.0).join(format!(
+                d.cfg.task_dir(fix).join(format!(
                     "ledger-reopened-{}.txt",
                     t.replace(['/', ':'], "_")
                 )),
@@ -1292,7 +1397,7 @@ pub fn ledger_run(d: &Arc<Daemon>, task: TaskId) -> Result<String, String> {
                 cmd: &suite.command,
                 log_tail: &seen_tail,
                 run: None,
-                follows: Some(task.0),
+                follows: Some(fix),
             };
             crate::basecheck::follow_up(d, &name, &seen, t);
         }
@@ -1375,7 +1480,7 @@ pub(super) fn batch_reuse(
 /// What one daemon-run run of a suite says about its tests, for the store's `test_greens`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct TestEvidence {
-    /// `github` or `node`.
+    /// Always [`GREEN_KIND`]: the host that ran it is not part of the key (#3124).
     pub kind: &'static str,
     pub greens: Vec<String>,
     pub reds: Vec<String>,
@@ -1392,15 +1497,6 @@ pub fn evidence_hash_of(def: &Definition, suite: &Suite) -> String {
 /// As [`evidence_hash_of`], for this module's callers.
 pub(super) fn evidence_hash(def: &Definition, suite: &Suite) -> String {
     suite_def_hash(def, def.testing.suite(&suite.name).unwrap_or(suite))
-}
-
-/// `github` or `node` for the host that ran this, `None` for a run in this Mac's own worktree.
-pub(super) fn host_kind_of(host: &str) -> Option<&'static str> {
-    match host {
-        "local" | "" => None,
-        h if h == crate::placetimes::GITHUB => Some("github"),
-        _ => Some("node"),
-    }
 }
 
 /// How many tests the shards of this output left out because they were credited.
@@ -1440,13 +1536,14 @@ pub(super) fn evidence_of(
     whole: bool,
 ) -> Option<TestEvidence> {
     ran.ran_on.as_ref()?;
-    let kind = host_kind_of(&ran.host)?;
+    // A develop-side exit-scripts run leaves evidence (#3127): its cache is keyed on the tree, so
+    // a cached pass is a pass on this tree. Not when the scripts left out their cargo parts
+    // because the cargo suite ran beside them: those passes are not the test step's.
     if suite.name == "exit-scripts"
-        && (env
-            .iter()
-            .any(|(k, _)| k == "MASON_EXIT_CACHE" || k == "MASON_TASK_CACHE")
-            || suite.command.contains("MASON_EXIT_CACHE=")
-            || suite.command.contains("MASON_TASK_CACHE="))
+        && (env.iter().any(|(k, _)| {
+            k == TESTS_ALREADY_RAN_ENV || k == CARGO_ONLY_DEFER_ENV || k == CARGO_ONLY_PASSED_ENV
+        }) || suite.command.contains("MASON_TESTS_ALREADY_RAN=")
+            || suite.command.contains("MASON_CARGO_ONLY_DEFER="))
     {
         return None;
     }
@@ -1477,7 +1574,7 @@ pub(super) fn evidence_of(
         && reds.is_empty();
     let listing = complete.then(|| j.results.executed() + credited_not_run(&j.output));
     Some(TestEvidence {
-        kind,
+        kind: GREEN_KIND,
         greens,
         reds,
         listing,
@@ -1485,6 +1582,7 @@ pub(super) fn evidence_of(
 }
 
 /// Write `ev` to the store under the key (`def_hash`, `tree`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_evidence(
     store: &mason_store::Store,
@@ -1496,10 +1594,28 @@ pub(super) fn write_evidence(
     ev: &TestEvidence,
     now: u64,
 ) {
-    let _ = store.put_test_reds(project, def_hash, tree, &ev.reds, now);
-    let _ = store.put_test_greens(project, def_hash, tree, ev.kind, &ev.greens, task, now);
+    write_evidence_keyed(store, project, def_hash, def_hash, tree, task, run, ev, now);
+}
+
+/// [`write_evidence`] with the suite family's key for the per-test rows (`family`) apart from the
+/// suite's own key for the complete listing (`own`): a unit run's listing says nothing of what a
+/// workspace build holds, but its passes are the workspace's passes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_evidence_keyed(
+    store: &mason_store::Store,
+    project: &str,
+    own: &str,
+    family: &str,
+    tree: &str,
+    task: u64,
+    run: &str,
+    ev: &TestEvidence,
+    now: u64,
+) {
+    let _ = store.put_test_reds(project, family, tree, &ev.reds, now);
+    let _ = store.put_test_greens(project, family, tree, ev.kind, &ev.greens, task, now);
     if let Some(n) = ev.listing {
-        let _ = store.put_test_green_run(project, def_hash, tree, ev.kind, n, run, now);
+        let _ = store.put_test_green_run(project, own, tree, ev.kind, n, run, now);
     }
 }
 
@@ -1519,10 +1635,11 @@ pub(super) fn record_evidence(
     let Some(ev) = evidence_of(suite, &who.env, ran, j, known, whole) else {
         return;
     };
-    write_evidence(
+    write_evidence_keyed(
         &who.d.store,
         &who.project,
         &evidence_hash(def, suite),
+        &family_hash(def, suite),
         &tree.tree,
         who.task.map_or(0, |t| t.0 .0),
         run,
@@ -1552,6 +1669,10 @@ pub fn record_check_evidence(
     whole: bool,
     cwd: &Path,
 ) -> bool {
+    // A check run in the agent's own worktree runs uncommitted files: no tree to key it on.
+    if matches!(host, "local" | "") {
+        return false;
+    }
     let ran = Ran {
         code: if passed { 0 } else { 1 },
         signal: 0,
@@ -1570,10 +1691,11 @@ pub fn record_check_evidence(
     let Some(ev) = evidence_of(suite, env, &ran, &j, known, whole) else {
         return false;
     };
-    write_evidence(
+    write_evidence_keyed(
         store,
         project,
         &evidence_hash(def, suite),
+        &family_hash(def, suite),
         tree,
         task,
         run,
@@ -1599,12 +1721,19 @@ pub(super) fn credit_for(
     tree: &str,
     kind: &str,
 ) -> Option<Credit> {
-    let h = evidence_hash(def, suite);
-    let names = d.store.credited_all(project, &h, tree, kind).ok()?;
+    let _ = kind; // the host kind is not part of the key (#3124)
+    let names = d
+        .store
+        .credited_all(project, &family_hash(def, suite), tree, GREEN_KIND)
+        .ok()?;
     if names.is_empty() {
         return None;
     }
-    let listing = d.store.test_green_run(project, &h, tree, kind).ok().flatten();
+    let listing = d
+        .store
+        .test_green_run(project, &evidence_hash(def, suite), tree, GREEN_KIND)
+        .ok()
+        .flatten();
     Some(Credit { names, listing })
 }
 
@@ -2763,8 +2892,8 @@ mod credit_tests {
     fn credit_of(st: &mason_store::Store, tree: &str) -> Credit {
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
         Credit {
-            names: st.credited_all("p", &h, tree, "github").unwrap(),
-            listing: st.test_green_run("p", &h, tree, "github").unwrap(),
+            names: st.credited_all("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
+            listing: st.test_green_run("p", &h, tree, crate::suites::GREEN_KIND).unwrap(),
         }
     }
 
@@ -2782,7 +2911,7 @@ mod credit_tests {
         // A scoped run records its passes and no total.
         assert!(check_record(&st, "t3", "node-1", true, "test a ... ok\n", &[], false));
         let h = evidence_hash(&Definition::empty(), &regex_suite("cargo-workspace"));
-        assert_eq!(st.test_green_run("p", &h, "t3", "node").unwrap(), None);
+        assert_eq!(st.test_green_run("p", &h, "t3", crate::suites::GREEN_KIND).unwrap(), None);
     }
 
     #[test]
@@ -2836,12 +2965,12 @@ mod credit_tests {
             "",
         );
         let ev = evidence_of(&s, &[], &ran("github", true), &j, &[], false).expect("recorded");
-        assert_eq!((ev.kind, ev.greens.clone()), ("github", names(&["a", "b"])));
+        assert_eq!((ev.kind, ev.greens.clone()), (GREEN_KIND, names(&["a", "b"])));
         assert_eq!(ev.reds, names(&["c"]));
         // A narrowed run gives no complete listing.
         assert_eq!(ev.listing, None);
         write_evidence(&st, "p", "h", "t", 1, "r1", &ev, 100);
-        let got = st.credited_all("p", "h", "t", "github").unwrap();
+        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["a", "b"]));
     }
 
@@ -2861,7 +2990,7 @@ mod credit_tests {
         );
         let ev = evidence_of(&s, &[], &ran("node-1", true), &j, &names(&["known"]), true)
             .expect("recorded");
-        assert_eq!(ev.kind, "node");
+        assert_eq!(ev.kind, GREEN_KIND);
         assert_eq!(ev.greens, names(&["ok"]));
         assert_eq!(ev.reds, names(&["flaky"]));
         write_evidence(&st, "p", "h", "t", 1, "r1", &ev, 100);
@@ -2869,7 +2998,7 @@ mod credit_tests {
         let later = judged(vec![Case::pass("flaky"), Case::pass("ok")], "");
         let ev2 = evidence_of(&s, &[], &ran("node-1", true), &later, &[], true).unwrap();
         write_evidence(&st, "p", "h", "t", 2, "r2", &ev2, 200);
-        let got = st.credited_all("p", "h", "t", "node").unwrap();
+        let got = st.credited_all("p", "h", "t", crate::suites::GREEN_KIND).unwrap();
         assert_eq!(got.into_iter().collect::<Vec<_>>(), names(&["ok"]));
     }
 
@@ -2880,18 +3009,21 @@ mod credit_tests {
         assert!(evidence_of(&s, &[], &ran("local", false), &j, &[], true).is_none());
         // Even a host label with no `ran_on` is no snapshot run.
         assert!(evidence_of(&s, &[], &ran("github", false), &j, &[], true).is_none());
-        assert!(evidence_of(&s, &[], &ran("local", true), &j, &[], true).is_none());
+        // A snapshot run on this Mac is evidence too (#3124): the host kind is not a key.
+        assert!(evidence_of(&s, &[], &ran("local", true), &j, &[], true).is_some());
     }
 
     #[test]
-    fn an_exit_scripts_run_that_read_a_cache_writes_nothing() {
+    fn an_exit_scripts_run_that_read_a_cache_leaves_evidence_unless_its_cargo_parts_were_left_out() {
         let s = suite("exit-scripts");
         let j = judged(vec![Case::pass("s1")], "");
         let r = ran("github", true);
         let cache = vec![("MASON_EXIT_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &cache, &r, &j, &[], true).is_some());
         let task = vec![("MASON_TASK_CACHE".to_string(), "/c".to_string())];
-        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_none());
+        assert!(evidence_of(&s, &task, &r, &j, &[], true).is_some());
+        let left_out = vec![("MASON_TESTS_ALREADY_RAN".to_string(), "1".to_string())];
+        assert!(evidence_of(&s, &left_out, &r, &j, &[], true).is_none());
         assert!(evidence_of(&s, &[], &r, &j, &[], true).is_some());
         // Cargo suites do not read the caches: the same env does not stop them.
         let cargo = suite("cargo-workspace");
@@ -2918,11 +3050,11 @@ mod credit_tests {
     #[test]
     fn a_retry_on_the_same_tree_skips_exactly_the_credited_names_and_a_new_tree_none() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "t1", "github", &names(&["a", "b"]), 1, 10)
+        st.put_test_greens("p", "h", "t1", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 10)
             .unwrap();
         st.put_test_reds("p", "h", "t1", &names(&["b"]), 10).unwrap();
         let skip_for = |tree: &str| {
-            let got = st.credited_all("p", "h", tree, "github").unwrap();
+            let got = st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap();
             let all: Vec<String> = got.into_iter().collect();
             let mut spec = crate::remote::spec_for(
                 "p",
@@ -3005,8 +3137,8 @@ mod landing_credit_tests {
 
     fn credit(st: &mason_store::Store, tree: &str) -> Credit {
         Credit {
-            names: st.credited_all("p", "h", tree, "github").unwrap(),
-            listing: st.test_green_run("p", "h", tree, "github").unwrap(),
+            names: st.credited_all("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
+            listing: st.test_green_run("p", "h", tree, crate::suites::GREEN_KIND).unwrap(),
         }
     }
 
@@ -3014,7 +3146,7 @@ mod landing_credit_tests {
     fn a_rerun_on_the_same_tree_leaves_out_the_passes_and_runs_the_one_that_failed() {
         let (_d, st) = store();
         // The batch's first verification of tree T: three passes, one red.
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b", "c"]), 1, 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b", "c"]), 1, 1).unwrap();
         st.put_test_reds("p", "h", "T", &names(&["c"]), 2).unwrap();
         let planned = names(&["a", "b", "c", "d"]);
         let plan = plan_from(&credit(&st, "T"), "github", &planned, &[]).unwrap();
@@ -3030,8 +3162,8 @@ mod landing_credit_tests {
     #[test]
     fn a_known_red_name_is_run_whatever_a_row_says() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "k"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", "github", 2, "run-1", 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "k"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-1", 1).unwrap();
         let known = names(&["k"]);
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "k"]), &known).unwrap();
         assert_eq!(plan.names, names(&["a"]));
@@ -3042,14 +3174,38 @@ mod landing_credit_tests {
     #[test]
     fn a_suite_whose_every_test_is_credited_is_not_run_and_says_so() {
         let (_d, st) = store();
-        st.put_test_greens("p", "h", "T", "github", &names(&["a", "b"]), 1, 1).unwrap();
-        st.put_test_green_run("p", "h", "T", "github", 2, "run-9", 1).unwrap();
+        st.put_test_greens("p", "h", "T", crate::suites::GREEN_KIND, &names(&["a", "b"]), 1, 1).unwrap();
+        st.put_test_green_run("p", "h", "T", crate::suites::GREEN_KIND, 2, "run-9", 1).unwrap();
         let plan = plan_from(&credit(&st, "T"), "github", &names(&["a", "b"]), &[]).unwrap();
         assert_eq!(plan.whole_run.as_deref(), Some("run-9"));
         assert_eq!(plan.skip_env(), None);
         assert!(plan.note("s").contains("2 test(s) already green on this tree, not run again"));
         // A node run uses a credit only when nothing is left to run.
-        st.put_test_greens("p", "h", "T3", "github", &names(&["a"]), 1, 1).unwrap();
+        st.put_test_greens("p", "h", "T3", crate::suites::GREEN_KIND, &names(&["a"]), 1, 1).unwrap();
         assert_eq!(plan_from(&credit(&st, "T3"), "node", &names(&["a", "b"]), &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod ledger_note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_names_each_test_with_its_fix_task() {
+        let tests = vec!["a::x".to_string(), "b::y".to_string()];
+        let note = ledger_note_text(&tests, &|t| (t == "a::x").then_some(77));
+        assert!(note.contains("a::x (fix task #77)"), "{note}");
+        assert!(note.contains("b::y (no fix task yet)"), "{note}");
+        assert_eq!(ledger_note_text(&[], &|_| None), "");
+    }
+
+    #[test]
+    fn a_different_first_error_is_not_matched_and_the_same_one_is() {
+        let held = vec![("t".to_string(), "boom: at /a/b.rs:1:2".to_string())];
+        let same = vec![("t".to_string(), "boom: at /c/d.rs:9:9".to_string())];
+        let other = vec![("t".to_string(), "kaboom: elsewhere".to_string())];
+        let p = vec!["t".to_string()];
+        assert_eq!(ledger_matches(&held, &p, &same, &[]), p);
+        assert!(ledger_matches(&held, &p, &other, &[]).is_empty());
     }
 }

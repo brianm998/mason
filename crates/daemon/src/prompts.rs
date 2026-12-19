@@ -1104,6 +1104,8 @@ mod tests {
             park_context: None,
             pace_urgent: false,
             max_in_flight: None,
+            flow_max_waiting_downstream: None,
+            flow_max_demand_factor: None,
             stuck_after_h: 6,
             small_run_s: 180,
             reuse_green: false,
@@ -1113,12 +1115,12 @@ mod tests {
             credential_helper: None,
             card_rewriter: None,
             overlay_text: String::new(),
-            account_pool: vec![],
             services: Default::default(),
             self_cfg: None,
             protect_minimal: true,
             account: "claude".into(),
             config_dir: PathBuf::new(),
+            skipped_adapters: vec![],
         }
     }
 

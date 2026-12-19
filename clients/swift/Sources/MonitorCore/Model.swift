@@ -83,6 +83,8 @@ public final class MonitorModel {
     /// The project to reveal on the next visit from the Home preview.
     public var landingFocus: String?
     public var landed: LandedView?
+    /// The Project view's cards, one per registered project (decision 2889); sent only while that page shows.
+    public var projectCards: Mason_V1_ProjectsView?
     /// The Timeline page's view (#2621); sent only while that page shows.
     public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
@@ -196,6 +198,9 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The daemon's refusal of a click on "Move to another provider", by task: shown on that
+    /// task's row until the next sidebar poll replaces it.
+    public var moveRefusals: [UInt64: String] = [:]
     /// Projects with a standing approval of protected-file changes (#2497).
     public var standingApprovals: [StandingApproval] = []
     /// Always allow pressed, not yet confirmed.
@@ -241,6 +246,18 @@ public final class MonitorModel {
     /// Puts the finished build (a path on this machine) in place, launches it and quits.
     /// Only the desktop app sets this; a phone has no way to replace itself.
     @ObservationIgnored public var onInstall: ((String) -> Void)?
+    /// Says what a restart would interrupt, across every window (the app sets it on the primary
+    /// window's model); nil when nothing is in progress.
+    @ObservationIgnored public var restartWouldInterrupt: (() -> String?)?
+    /// The new monitor is built and waiting for the owner's say-so, because a restart would
+    /// interrupt something. `path` is what `onInstall` gets; `what` is what would be lost.
+    public struct PendingRestart: Equatable, Sendable {
+        public var path: String
+        public var what: String
+        /// The question is showing (Later hides it; the top bar keeps "Restart to update").
+        public var asking: Bool
+    }
+    public private(set) var pendingRestart: PendingRestart?
     /// The App Store build never updates itself (the store does) and copies the Open session line.
     @ObservationIgnored public var flavour: Flavour = .direct
     /// The daemon said this monitor's build is on its way.
@@ -336,6 +353,8 @@ public final class MonitorModel {
     public var testingPauseOptions: Mason_V1_TestingPauseOptionsView?
     /// The project whose End the testing pause the owner pressed and has not confirmed.
     public var endTestingPauseAsk: String?
+    /// The Resume testing dialog; nil when closed.
+    public var resumeTestingAsk: ResumeTestingDialog?
     /// The Close window the owner pressed and has not yet confirmed.
     public var closeWindowAsk: CloseWindowAsk?
     /// The Release now dialog and the release-plan picker (#1701); nil when closed.
@@ -383,6 +402,40 @@ public final class MonitorModel {
         let json = (try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         c.raw = .with { $0.method = "POST"; $0.path = "/update/monitor"; $0.json = json }
         send(c)
+    }
+
+    /// What a restart of this window alone would interrupt, in words; nil when nothing is.
+    public var localInterruption: String? {
+        var parts: [String] = []
+        if let np = newProject, np.created == nil { parts.append("a New Project in progress") }
+        if addProject != nil { parts.append("the Add Project wizard") }
+        if !chatComposer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent chat message") }
+        if let i = instructions, !i.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append("an unsent answer in the Instructions dialog") }
+        if parts.isEmpty { return nil }
+        return parts.joined(separator: ", ")
+    }
+
+    /// The question's text while a ready build is held.
+    public var restartPromptText: String? {
+        pendingRestart.map { "The new monitor is ready. Restart now? Restarting will interrupt \($0.what)." }
+    }
+
+    /// Restart Now: put the held build in place.
+    public func restartNow() {
+        guard let p = pendingRestart else { return }
+        pendingRestart = nil
+        updating = "Starting the new monitor…"
+        onInstall?(p.path)
+    }
+
+    /// Later: keep the build; the top bar offers "Restart to update".
+    public func restartLater() {
+        pendingRestart?.asking = false
+    }
+
+    /// The top bar's "Restart to update": ask again.
+    public func askRestart() {
+        pendingRestart?.asking = true
     }
 
     /// The build can be stopped: it is running and the daemon is the one doing it.
@@ -433,8 +486,14 @@ public final class MonitorModel {
             if let b = monitorBuild { updating = Self.buildText(b) }
         case "ready":
             monitorAsked = false
-            updating = "Starting the new monitor…"
-            onInstall?(monitorBuild?.path ?? "")
+            let path = monitorBuild?.path ?? ""
+            if let what = restartWouldInterrupt?() {
+                updating = nil
+                pendingRestart = PendingRestart(path: path, what: what, asking: true)
+            } else {
+                updating = "Starting the new monitor…"
+                onInstall?(path)
+            }
         case "failed":
             monitorUpdateFailed(Self.failureText(monitorBuild))
         default:
@@ -601,6 +660,10 @@ public final class MonitorModel {
         static let mute = "muted"
         static let sidebarWidth = "sidebarWidth"
         static let sidebarHidden = "sidebarHidden"
+        /// What one window keeps for itself (see WindowPreferences); everything else is shared.
+        public static func isPerWindow(_ key: String) -> Bool {
+            key == sidebarWidth || key == sidebarHidden || key.hasPrefix(LandingCards.widthKeyPrefix)
+        }
         static func section(_ s: String) -> String { "section.\(s).expanded" }
         static func pause(project: String, mode: String) -> String { "paused:\(project):\(mode)" }
         static let pauseIndex = "paused.collapsed.keys"
@@ -634,7 +697,7 @@ public final class MonitorModel {
         announcer.check(now: now)
         expireUnanswered(now: now)
         if daemonDown != announcer.daemonDown { daemonDown = announcer.daemonDown }
-        if connected, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
+        if connected, claimsToSpeak, now.timeIntervalSince(lastClaim) >= Self.claimEvery {
             lastClaim = now
             raw("POST", "/announce/claim", json: announcer.claimBody(client: clientId))
         }
@@ -643,6 +706,9 @@ public final class MonitorModel {
             refreshStandingApprovals()
         }
     }
+    /// False for a secondary window (task 3058): only the primary asks to speak, so the daemon
+    /// never picks a silent window as the speaker.
+    @ObservationIgnored public var claimsToSpeak = true
     @ObservationIgnored private var lastClaim = Date.distantPast
     static let claimEvery: TimeInterval = 3
 
@@ -713,6 +779,12 @@ public final class MonitorModel {
     /// and is saved into the history only when the page is left.
     @ObservationIgnored public private(set) var liveScroll: Double = 0
     public func reportScroll(_ y: Double) { liveScroll = max(0, y) }
+
+    /// A new window opens where `other` is (its page and project filter) and goes its own way from there.
+    public func adoptPlace(of other: MonitorModel) {
+        if project != other.project { project = other.project }
+        if other.page != .home { go(other.page) }
+    }
 
     private func navigate(_ f: (inout NavHistory, Double) -> Void) {
         let before = history.visit
@@ -1810,7 +1882,9 @@ public final class MonitorModel {
         case "prov-policy":
             if r.ok { refreshProviders() } else { providerNotice = r.error }
         default:
-            if !r.ok { providerNotice = r.error }
+            if r.id.hasPrefix("prov-move:"), let task = UInt64(r.id.dropFirst("prov-move:".count)) {
+                if r.ok { moveRefusals[task] = nil } else { moveRefusals[task] = r.error }
+            } else if !r.ok { providerNotice = r.error }
         }
     }
 
@@ -2104,6 +2178,7 @@ public final class MonitorModel {
             }
             noteMonitorBuild()
         case .sidebar(let x)?:
+            if !moveRefusals.isEmpty { moveRefusals = [:] }
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
                 heldSidebar = nil
@@ -2131,6 +2206,7 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
+        case .projects(let x)?: if projectCards != x { projectCards = x }
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }

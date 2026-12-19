@@ -26,6 +26,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         }
     var sidebar by mutableStateOf<SidebarView?>(null)
     var home by mutableStateOf<HomeView?>(null)
+    /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
+    var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
     /** The CPU shares, apart from `home` so the CPU section reads only this. Null from an older daemon. */
     var cpu by mutableStateOf<CpuUsage?>(null)
     /** Each task's colour in the CPU bar while it is among the shares. */
@@ -82,6 +84,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The daemon's refusal of a click on "Move to another provider", by task: shown on that task's row until the next sidebar replaces it. */
+    val moveRefusals = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     var editor by mutableStateOf<EditorView?>(null)
     var health by mutableStateOf<HealthSnapshot?>(null)
     var introspection by mutableStateOf<IntrospectionSnapshot?>(null)
@@ -286,6 +290,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var landNowAsk by mutableStateOf<LandNowTarget?>(null)
     /** The Express dialog (#2820); null when closed. */
     var expressAsk by mutableStateOf<ExpressDialog?>(null)
+    /** The Resume testing dialog; null when closed. */
+    var resumeTestingAsk by mutableStateOf<ResumeTestingDialog?>(null)
     /** The Close window the owner pressed and has not yet confirmed. */
     var closeWindowAsk by mutableStateOf<CloseWindowAsk?>(null)
     /** The Testing pause dialog (#2816); null when closed. Its options come from `TESTING_PAUSE_OPTIONS`. */
@@ -747,6 +753,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         graphVertical = !graphVertical
         prefs.setBool(KEY_GRAPH_VERTICAL, graphVertical)
     }
+    /** Take the stored, app-wide mute choice (a window that becomes the primary); nothing is written. */
+    fun adoptMute(v: Boolean) { muted = v }
     fun toggleMute() {
         muted = !muted
         prefs.setBool(KEY_MUTE, muted)
@@ -770,6 +778,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** This monitor's name when it asks to speak; one per launch. */
     val clientId: String = java.util.UUID.randomUUID().toString()
     private var lastClaim = 0L
+    /** False for a secondary window (task 3058): only the primary asks to speak, so the daemon
+     *  never picks a silent window as the speaker. */
+    var claimsToSpeak = true
+
+    /** A new window opens where [other] is (its page and project filter) and goes its own way from there. */
+    fun adoptPlace(other: MonitorModel) {
+        if (project != other.project) project = other.project
+        if (other.page != Page.Home) go(other.page)
+    }
 
     /**
      * Called about once a second by the app: the lost-connection clock, and every few seconds a
@@ -779,7 +796,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (clockMs != nowMs) clockMs = nowMs
         announcer.check(nowMs)
         expireUnanswered(nowMs)
-        if (connected && nowMs - lastClaim >= CLAIM_EVERY_MS) {
+        if (connected && claimsToSpeak && nowMs - lastClaim >= CLAIM_EVERY_MS) {
             lastClaim = nowMs
             raw("POST", "/announce/claim", id = "announce", json = announcer.claimBody(clientId))
         }
@@ -1679,7 +1696,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             } catch (e: org.json.JSONException) { }
             "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
-            else -> if (!r.ok) providerNotice = r.error
+            else -> {
+                val task = if (r.id.startsWith("prov-move:")) r.id.removePrefix("prov-move:").toLongOrNull() else null
+                if (task != null) {
+                    if (r.ok) moveRefusals.remove(task) else moveRefusals[task] = r.error
+                } else if (!r.ok) providerNotice = r.error
+            }
         }
     }
 
@@ -2041,7 +2063,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             home = it
             if (it.cpu != cpu) {
@@ -2061,6 +2083,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
+        v.projects?.let { if (projectCards != it) projectCards = it }
         v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
@@ -2165,6 +2188,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         const val KEY_HIDDEN_VOLUMES = "disk.hidden"
         const val KEY_SIDEBAR = "sidebarWidth"
         const val KEY_SIDEBAR_HIDDEN = "sidebarHidden"
+        /** What one window keeps for itself (see [WindowPreferences]); everything else is shared. */
+        fun isPerWindow(key: String) = key == KEY_SIDEBAR || key == KEY_SIDEBAR_HIDDEN ||
+            key.startsWith(LandingCards.WIDTH_KEY_PREFIX) || key.startsWith("taskCard.size.")
         /** Text zoom stops scaling the panel here, as before. */
         const val SIDEBAR_SCALE_CAP = 1.5
         fun clampSidebar(w: Double): Double =

@@ -87,10 +87,13 @@ private fun LandingCard(model: MonitorModel, c: ProjectLanding) {
             Modifier.weight(1f).background(theme.surface, RoundedCornerShape(theme.radius)).padding(theme.spacingLarge),
             verticalArrangement = Arrangement.spacedBy(theme.spacing),
         ) {
-            Text(c.project, style = theme.title(), modifier = Modifier.bringIntoViewRequester(requester)
-                .onGloballyPositioned { placed = true })
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                Text(c.project, style = theme.title(), modifier = Modifier.weight(1f).bringIntoViewRequester(requester)
+                    .onGloballyPositioned { placed = true })
+                ExpressButton(model, c.project)
+            }
             if (c.mode.isNotEmpty()) Text(c.mode, style = theme.small(color = theme.muted))
-            ExpressButton(model, c.project)
+            TestingPausedPill(model, c.project)
             LandingCards.drainHold(c)?.let { Text(it, style = theme.body(color = theme.attention), modifier = Modifier.testTag("landing:drain:${c.project}")) }
             c.freezes.forEach { f ->
                 Text("Frozen: ${f.reason}", style = theme.body(color = theme.attention))

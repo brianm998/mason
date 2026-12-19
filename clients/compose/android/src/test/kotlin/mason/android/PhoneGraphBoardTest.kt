@@ -4,6 +4,7 @@ package mason.android
 import mason.android.ui.phoneBandLabels
 import mason.android.ui.phoneGroupLabels
 import mason.monitor.GraphLayoutChoice
+import mason.monitor.TaskGraphGeometry
 import mason.monitor.MemoryPreferences
 import mason.monitor.MonitorConnection
 import mason.monitor.MonitorModel
@@ -27,9 +28,28 @@ class PhoneGraphBoardTest {
         layout = "board",
     )
 
-    @Test fun aBoardViewYieldsGroupLabelsAndNoBandLabels() {
+    @Test fun aBoardViewYieldsGroupLabelsAndBandLabelsOnlyWhenItHasBands() {
         assertEquals(listOf("#1 · 2", "No dependencies · mason"), phoneGroupLabels(board))
         assertTrue(phoneBandLabels(board).isEmpty())
+        assertEquals(listOf("High 2"), phoneBandLabels(banded.copy(bands = banded.bands.take(1))))
+    }
+
+    private val banded = board.copy(bands = listOf(
+        GraphBand(priority = "high", first_lane = 0, last_lane = 0, count = 2),
+        GraphBand(priority = "normal", first_lane = 1, last_lane = 1, count = 1),
+    ))
+
+    @Test fun bandLabelsSitOutsideGroupLabelsAndBandRulesAreThicker() {
+        for (vertical in listOf(false, true)) {
+            val g = TaskGraphGeometry.of(banded, vertical = vertical)
+            val br = g.bandLabelRect(banded.bands[1])
+            val gr = g.groupLabelRect(banded.groups[1])
+            if (vertical) assertTrue(br.maxY <= gr.minY) else assertTrue(br.maxX <= gr.minX)
+            val band = g.bandRule(banded.bands[1])
+            val group = g.groupRule(banded.groups[1])
+            if (vertical) assertTrue(band.width > group.width && group.minY > band.minY)
+            else assertTrue(band.height > group.height && group.minX > band.minX)
+        }
     }
 
     @Test fun aTimelineViewYieldsBandLabelsAndNoGroupLabels() {

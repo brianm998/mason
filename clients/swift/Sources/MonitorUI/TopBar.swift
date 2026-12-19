@@ -23,6 +23,35 @@ struct TopBar: View {
     nonisolated(unsafe) static var evaluations = 0
     #endif
 
+    /// The icon buttons after Home: needs you (red with a badge while anything does), graph, timeline, projects, hosts.
+    func pageShortcuts(columns: Int) -> some View {
+        let rows = stride(from: 0, to: TopBarShortcut.all.count, by: columns).map { Array(TopBarShortcut.all[$0..<min($0 + columns, TopBarShortcut.all.count)]) }
+        return VStack(alignment: .leading, spacing: theme.spacingSmall) { ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+          HStack(spacing: theme.spacingSmall) {
+            ForEach(row, id: \.identifier) { sc in
+                let look = sc.identifier == "nav:needs-you" ? TopBarShortcut.needsYouLook(attention: model.attention) : nil
+                Button { model.go(sc.page) } label: {
+                    Image(systemName: sc.symbol)
+                        .foregroundStyle(look?.useAttentionColour == true ? theme.attention : Color.primary)
+                        .overlay(alignment: .topTrailing) {
+                            if let b = look?.badge {
+                                Text(b).font(theme.small(.semibold)).foregroundStyle(theme.attention)
+                                    .lineLimit(1).fixedSize().offset(x: 8, y: -8)
+                            }
+                        }
+                        .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(sc.isSelected(current: model.page) ? Color.accentColor : Color.clear, lineWidth: 2))
+                .touchTarget().hint(sc.help)
+                .accessibilityIdentifier(sc.identifier)
+                .accessibilityAddTraits(sc.isSelected(current: model.page) ? .isSelected : [])
+            }
+          }
+        } }
+        .fixedSize()
+    }
+
     var body: some View {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
@@ -53,10 +82,22 @@ struct TopBar: View {
     @ViewBuilder private func barContent(twoRows: Bool, squeeze: Bool) -> some View {
         HStack(spacing: theme.spacing) {
             topBarMascot
-            // Home on top; back and forward in a row under it.
+            // Home on top; back and forward in a row under it; the page shortcuts after Home.
             VStack(alignment: .leading, spacing: theme.spacingSmall) {
-                Button { model.goHome() } label: { Label("Home", systemImage: "house") }
-                    .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                // One row after Home while there is room; two columns under Back and Forward in the
+                // narrowest form, so the bar still fits the window's minimum width.
+                if squeeze {
+                    Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                        .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                } else {
+                    HStack(spacing: theme.spacingSmall) {
+                        Button { model.goHome() } label: { Label("Home", systemImage: "house") }
+                            .touchTarget().hint("Home").accessibilityIdentifier("nav:home")
+                        #if os(macOS)
+                        pageShortcuts(columns: 5)
+                        #endif
+                    }
+                }
                 HStack(spacing: theme.spacingSmall) {
                     Button { model.goBack() } label: { Image(systemName: "chevron.left") }
                         .keyboardShortcut("[", modifiers: .command).disabled(!model.canGoBack).touchTarget().hint("Back (⌘[)")
@@ -65,6 +106,9 @@ struct TopBar: View {
                         .keyboardShortcut("]", modifiers: .command).disabled(!model.canGoForward).touchTarget().hint("Forward (⌘])")
                         .accessibilityIdentifier("nav:forward")
                 }
+                #if os(macOS)
+                if squeeze { pageShortcuts(columns: 2) }
+                #endif
             }
             .buttonStyle(.bordered)
 
@@ -116,6 +160,10 @@ struct TopBar: View {
                 #if os(macOS)
                 ProjectAddButtons(model: model)
                 #endif
+                Button { model.go(.projects) } label: { Image(systemName: "square.grid.2x2") }
+                    .buttonStyle(.bordered)
+                    .touchTarget().hint(ProjectCardContent.buttonHint)
+                    .accessibilityIdentifier(ProjectCardContent.buttonIdentifier)
             }
 
             TopBarProviders(model: model)
@@ -267,6 +315,16 @@ extension View {
         }
     }
 
+    /// The held monitor restart's question (a restart would interrupt something).
+    func monitorRestartAlert(model: MonitorModel) -> some View {
+        alert("Restart the monitor?", isPresented: Binding(get: { model.pendingRestart?.asking == true }, set: { if !$0 { model.restartLater() } })) {
+            Button("Restart Now") { model.restartNow() }
+            Button("Later", role: .cancel) { model.restartLater() }
+        } message: {
+            Text(model.restartPromptText ?? "")
+        }
+    }
+
     /// The masond update's confirmation, shared by the desktop bar and the phone bar.
     func daemonUpdateAlert(model: MonitorModel) -> some View {
         alert("Update masond now?", isPresented: Binding(get: { model.confirmingDaemonUpdate }, set: { if !$0 { model.cancelDaemonUpdate() } })) {
@@ -306,6 +364,7 @@ struct BannersView: View {
                     if let row = detailRow { detailSheet(row) }
                 }
                 .daemonUpdateAlert(model: model)
+                .monitorRestartAlert(model: model)
         }
     }
 
@@ -673,7 +732,7 @@ struct BannersView: View {
             } else if row.clientID == "daemon-update" {
                 if model.downloadURL.isEmpty { model.pressUpdateDaemon() } else { model.openDownloadPage() }
             } else if row.clientID == "monitor-update" {
-                if model.canCancelMonitorUpdate { model.cancelMonitorUpdate() } else { model.updateMonitor() }
+                if model.pendingRestart != nil { model.askRestart() } else if model.canCancelMonitorUpdate { model.cancelMonitorUpdate() } else { model.updateMonitor() }
             }
         }
     }

@@ -31,7 +31,7 @@ internal fun HomeLandingPreview(model: MonitorModel) {
     }
     if (preview.projects.isNotEmpty()) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val minimum = TaskCardSize.S.width.dp + theme.spacing * 2
+            val minimum = LandingPreview.cardMinimumWidth(theme.scale, theme.spacing.value.toDouble()).dp
             val columns = ((maxWidth + theme.spacing) / (minimum + theme.spacing)).toInt()
                 .coerceIn(1, preview.projects.size)
             val width = (maxWidth - theme.spacing * (columns - 1)) / columns
@@ -60,6 +60,7 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
             Text(project.name, style = theme.body(FontWeight.SemiBold), modifier = Modifier.weight(1f))
+            ExpressButton(model, project.name)
             Text("›", style = theme.small(color = theme.muted))
         }
         // A click on a batch line opens that batch's page (#2988).
@@ -69,8 +70,8 @@ private fun HomeLandingProject(model: MonitorModel, project: LandingPreview.Proj
                 .testTag("home:landing-batch:$id"))
         }
         project.batchesWithSteps.forEach { LandingStepStrip(it, model.daemonNow()) }
+        TestingPausedPill(model, project.name)
         Text("${project.queuedCount} queued", style = theme.small(color = theme.muted))
-        ExpressButton(model, project.name)
         project.attentionLines.forEach { Text(it, style = theme.small(color = theme.attention)) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val width = maxWidth

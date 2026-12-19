@@ -649,6 +649,16 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
     }
     let now = v["now_ms"].as_u64().unwrap_or(0);
     println!("Resources");
+    for f in v["flow"].as_array().into_iter().flatten() {
+        println!(
+            "  flow gate {}: {} waiting downstream, {} runner request(s) for {} slot(s): {}",
+            f["project"].as_str().unwrap_or("?"),
+            f["waiting"],
+            f["demand"],
+            f["pool"],
+            f["held"].as_str().unwrap_or("admitting")
+        );
+    }
     for r in v["resources"].as_array().into_iter().flatten() {
         println!(
             "  {:<18} {:<8} {}/{} in use",
@@ -690,6 +700,13 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
                     ago(now, s["since_ms"].as_u64().unwrap_or(0))
                 );
             }
+        }
+    }
+    let by_class = holder_class_lines(&v, now);
+    if !by_class.is_empty() {
+        println!("Holders by work class");
+        for l in by_class {
+            println!("  {l}");
         }
     }
     if let Some(l) = github_api_line(&v["github_api"], now) {
@@ -736,22 +753,56 @@ pub fn show(d: &Daemon, json_out: bool) -> Result<(), String> {
 
 /// A node pool's holders and waiters (`node` of a `node:` resource), in line order: who holds each
 /// unit and what kind of work it is, then what waits and in which rank, a landing batch first.
+/// `, class test`: the work class of a holder or waiter, when the daemon says it.
+fn class_suffix(h: &Value) -> String {
+    h["class"]
+        .as_str()
+        .map_or(String::new(), |c| format!(", class {c}"))
+}
+
+/// One line per holder with its work class (#3121): `holders` of `GET /resources`.
+pub fn holder_class_lines(v: &Value, now: u64) -> Vec<String> {
+    v["holders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["pipeline"].is_null())
+        .filter_map(|h| {
+            let class = h["class"].as_str()?;
+            let uses: Vec<String> = h["uses"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(k, n)| format!("{k} x{n}"))
+                .collect();
+            Some(format!(
+                "{} [{class}]: {} for {}",
+                h["label"].as_str().unwrap_or("?"),
+                uses.join(", "),
+                ago(now, h["since_ms"].as_u64().unwrap_or(0))
+            ))
+        })
+        .collect()
+}
+
 pub fn node_pool_lines(n: &Value, now: u64) -> Vec<String> {
     let mut out = vec![];
     for h in n["holders"].as_array().into_iter().flatten() {
         out.push(format!(
-            "held by {} ({}) for {}",
+            "held by {} ({}{}) for {}",
             h["label"].as_str().unwrap_or("?"),
             h["kind"].as_str().unwrap_or("?"),
+            class_suffix(h),
             ago(now, now.saturating_sub(h["held_ms"].as_u64().unwrap_or(0)))
         ));
     }
     for w in n["waiting"].as_array().into_iter().flatten() {
         out.push(format!(
-            "waiting #{}: {} ({}) for {}",
+            "waiting #{}: {} ({}{}) for {}",
             w["position"],
             w["label"].as_str().unwrap_or("?"),
             w["kind"].as_str().unwrap_or("?"),
+            class_suffix(w),
             ago(
                 now,
                 now.saturating_sub(w["waited_ms"].as_u64().unwrap_or(0))

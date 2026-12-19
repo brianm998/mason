@@ -146,7 +146,12 @@ fn fingerprint(d: &Daemon, project: ProjectId, task: u64, reason: &str) -> Strin
                 .map(|c| c.trim().to_string())
                 .unwrap_or_default()
         };
-        (rev(&p.branch(task)), rev(&p.base))
+        let base = rev(&p.base);
+        // A task with no branch yet is at the base: the retry itself starts the step that makes
+        // the branch there, and that is no change a repeat should count (a retry that began and
+        // failed again without a commit met the same head).
+        let head = Some(rev(&p.branch(task))).filter(|h| !h.is_empty());
+        (head.unwrap_or_else(|| base.clone()), base)
     });
     format!("{head}|{base}|{}", crate::health::signature(reason))
 }
@@ -416,9 +421,14 @@ pub fn spawn(d: &Arc<Daemon>) {
             return false;
         };
         let tick = d.cfg.auto_retry_tick;
-        pass(&d);
         drop(d);
+        // Wait one tick before the first pass, so a freshly started daemon (or a test world)
+        // is not raced by an asynchronous pass.
         crate::bg::sleep(tick);
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        pass(&d);
         true
     });
 }

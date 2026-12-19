@@ -29,6 +29,12 @@ other executable and no doc test runs, `test-shard: stopped at a red from the fi
 and the exit status is 1. Names a shard does not own run on their own shard. With no `first`, the
 order is the listing's.
 
+Several cargo commands (a narrowed pick of several test targets, decision 2924) come as one
+invocation, the commands in a row with a `+++` word between them. The executables of all of them
+are listed once each, the tests each command picks (its own name filters included) are united, and
+a test two commands pick runs once, on the shard the lists give it. So the shards share the union
+as they share a whole run.
+
 The exit status is 0 only when every executable run passed. Leading NAME=value words of the cargo
 command are set in the environment of everything this runs. Each executable runs in its package's
 directory with CARGO_MANIFEST_DIR set, as cargo does; RUSTC_BOOTSTRAP=1 is set for it when the
@@ -509,130 +515,65 @@ def doc_flags_from_list(flags, listed):
     return flags
 
 
-def main():
-    ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
-    ap.add_argument("--run-json", default=".mason/run.json")
-    ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
-    ap.add_argument("--shards", type=int, default=0)
-    ap.add_argument("--prebuilt", default=os.environ.get("MASON_PREBUILT") or None,
-                    help="run the executables a build job shipped in DIR; never calls cargo to build")
-    ap.add_argument("--emit-manifest", default=os.environ.get("MASON_EMIT_MANIFEST") or None,
-                    help="build, copy the test executables and helper binaries to DIR, write "
-                         "DIR/manifest.json and exit")
-    ap.add_argument("cargo", nargs=argparse.REMAINDER)
-    args = ap.parse_args()
-    words = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
-    if not words:
-        ap.error("give the cargo test command after --")
-    try:
-        with open(args.run_json, encoding="utf-8") as f:
-            plan = json.load(f)
-    except (OSError, ValueError) as e:
-        raise SystemExit(f"test-shard: cannot read {args.run_json}: {e}")
-    if args.emit_manifest:
-        helpers = []
-        penv0, flags0, _, _ = split_cargo(words)
-        env0 = dict(os.environ)
-        env0.update(penv0)
-        flags0 = [f for f in flags0 if f != "--doc"]
-        items0 = list_executables(flags0, os.getcwd(), env0, helpers)
-        man = emit_manifest(items0, helpers, args.emit_manifest)
-        print(f"test-shard: emitted {len(man['items'])} executables and {len(man['helpers'])} helpers "
-              f"to {args.emit_manifest}")
-        return 0
-    lists = plan.get("shard_lists") or []
-    shards = args.shards or int(plan.get("shards") or 0) or len(lists) or 1
-    shard = args.shard
-    if not 1 <= shard <= shards:
-        raise SystemExit(f"test-shard: shard {shard} is not one of 1..{shards} (set MASON_SHARD)")
-    lists = [set(l) for l in lists]
-    first = set(plan.get("first") or [])
-    # Tests the daemon already knows are green on this tree (decision 2864): left out of `mine`.
-    skip = set(plan.get("skip") or [])
-    credited_total = 0
+# Between the cargo commands of several groups (decision 2924). A pick of several test targets is
+# one invocation of this script with its groups' cargo commands in a row, so the executables of all
+# of them are listed once and each shard takes a balanced share of the union.
+GROUP_SEP = "+++"
 
+
+def split_groups(words):
+    """The cargo commands in `words`, one list of words each, split at GROUP_SEP."""
+    out, cur = [], []
+    for w in words:
+        if w == GROUP_SEP:
+            out.append(cur)
+            cur = []
+        else:
+            cur.append(w)
+    out.append(cur)
+    return [g for g in out if g] or [[]]
+
+
+def parse_group(words):
+    """One group's cargo command taken apart: its environment, cargo flags, filters, libtest
+    flags and name filters."""
     penv, flags, filters, libtest = split_cargo(words)
     lt_flags, wanted, exact = split_libtest(libtest)
-    matched = set()  # name filters that matched a listed test, in any binary this shard listed
     env = dict(os.environ)
     env.update(penv)
-    root = os.getcwd()
-    # Cargo refuses `--doc` with --no-run and with a target selector.
     doc_only = "--doc" in flags
     flags = [f for f in flags if f != "--doc"]
     selected = any(f.split("=", 1)[0] in TARGET_FLAGS for f in flags)
-    if args.prebuilt and not doc_only:
-        items, bins = load_prebuilt(args.prebuilt)
-        env["MASON_PREBUILT_BINS"] = bins
-    else:
-        items = [] if doc_only else list_executables(flags, root, env)
-    if not items and not doc_only:
-        print("test-shard: no test executable found", file=sys.stderr)
-        return 1
-    failed, ran_exes, kept_total, retried = [], 0, 0, 0
-    for item in items:
-        e = exe_env(item, env, libtest)
-        rc, out = run([item["exe"], "--list"], item["dir"], e)
-        names = listing(out) if rc == 0 else None
-        if names is None:
-            # It cannot filter by name: the whole executable, on one shard.
-            if shard_of([], "bin:" + item["name"], shards) != shard:
-                continue
-            cmd = [item["exe"]] + filters + libtest
-            kept = None
-        else:
-            cands = [n for n in names if all(f in n for f in filters)]
-            if wanted:
-                for w in wanted:
-                    if any(name_matches(n, [w], exact) for n in cands):
-                        matched.add(w)
-                cands = [n for n in cands if name_matches(n, wanted, exact)]
-            mine = [n for n in cands if shard_of(lists, n, shards) == shard]
-            if skip:
-                credited_total += sum(1 for n in mine if n in skip)
-                mine = [n for n in mine if n not in skip]
-            if not mine:
-                continue
-            kept = len(mine)
-            head = [n for n in mine if n in first]
-            if head:
-                # The task's own reds run first, in one invocation; a red stops the shard.
-                mine = [n for n in mine if n not in first]
-                rc, out = run([item["exe"], "--exact"] + head + (lt_flags if wanted else libtest),
-                              item["dir"], e, exe_limit())
-                emit(f"     Running {item['src']} ({item['exe']})")
-                emit(out)
-                ran_exes += 1
-                kept_total += len(head)
-                if rc != 0:
-                    emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
-                         + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
-                    failed.append(item["name"])
-                    print("test-shard: stopped at a red from the first list")
-                    print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
-                          f"0 unmatched names, {len(failed)} failed: " + ", ".join(failed))
-                    sys.stdout.flush()
-                    return 1
-                if not mine:
-                    continue
-                kept = len(mine)
-            cmd = [item["exe"], "--exact"] + mine + (lt_flags if wanted else libtest)
-        rc, out = run(cmd, item["dir"], e, exe_limit())
-        emit(f"     Running {item['src']} ({item['exe']})")
-        emit(out)
-        ran_exes += 1
-        kept_total += kept or 0
-        if rc != 0:
-            emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
-                 + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
-            failed.append(item["name"])
-            # A failed executable that listed its tests is run once more here, where it is built;
-            # the daemon reads the marks as its immediate rerun (decision 2754).
-            if rc != 124 and names is not None:
-                again = failed_names(out)
-                if 0 < len(again) <= IN_PLACE_MAX:
-                    retried += rerun_in_place(item, again, lt_flags if wanted else libtest, e, exe_limit())
-    # Doc tests, with cargo's own run so the lines are cargo's.
+    return {"env": env, "flags": flags, "filters": filters, "libtest": libtest, "lt_flags": lt_flags,
+            "wanted": wanted, "exact": exact, "doc_only": doc_only, "selected": selected}
+
+
+def list_group_executables(groups, root, helpers=None, doc_flag_drop=False):
+    """The test executables of all `groups`, once each. Every item says which groups reach it
+    (`groups`: indexes), which is what a shard filters it by. A `--doc` group has none."""
+    items, by_exe = [], {}
+    for k, g in enumerate(groups):
+        if g["doc_only"] and not doc_flag_drop:
+            continue
+        for item in list_executables(g["flags"], root, g["env"], helpers):
+            seen = by_exe.get(item["exe"])
+            if seen is None:
+                item["groups"] = [k]
+                by_exe[item["exe"]] = item
+                items.append(item)
+            elif k not in seen["groups"]:
+                seen["groups"].append(k)
+    return items
+
+
+def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
+    """The doc tests of group `g`, this shard's share, with cargo's own run so the lines are
+    cargo's. Returns (listed tests kept, credited tests, names of what failed). A doc command an
+    earlier group already ran (`doc_done`) does not run again."""
+    flags, filters, libtest, lt_flags = g["flags"], g["filters"], g["libtest"], g["lt_flags"]
+    wanted, exact, env, selected = g["wanted"], g["exact"], g["env"], g["selected"]
+    matched = g["matched"]
+    credited_total, kept_total = 0, 0
     docs = None
     no_lib = False
     doc_flags = list(flags)
@@ -651,6 +592,10 @@ def main():
     if not selected and no_doc_packages:
         docs, rc = [], 0
     elif not selected:
+        key = (tuple(doc_flags), tuple(filters), tuple(libtest))
+        if key in doc_done:
+            return 0, 0, []
+        doc_done.add(key)
         rc, out = run(doc_flags + ["--doc"] + filters + ["--", "--list"], root, env)
         docs = listing(out) if rc == 0 else None
         # A bin-only package named with `-p` has no doc tests and cargo refuses `--doc` for it:
@@ -686,12 +631,158 @@ def main():
             mine = [n for n in mine if n not in skip]
         doc_cmd = doc_flags + ["--doc"] + filters + ["--", "--exact"] + mine + (lt_flags if wanted else libtest) if mine else []
         kept_total += len(mine)
+    failed = []
     if doc_cmd:
         rc, out = run(doc_cmd, root, env, exe_limit())
         emit(out)
         if rc != 0:
             failed.append("doc tests")
-    unmatched = [w for w in dict.fromkeys(wanted) if w not in matched]
+    return kept_total, credited_total, failed
+
+
+def main():
+    ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
+    ap.add_argument("--run-json", default=".mason/run.json")
+    ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))
+    ap.add_argument("--shards", type=int, default=0)
+    ap.add_argument("--prebuilt", default=os.environ.get("MASON_PREBUILT") or None,
+                    help="run the executables a build job shipped in DIR; never calls cargo to build")
+    ap.add_argument("--emit-manifest", default=os.environ.get("MASON_EMIT_MANIFEST") or None,
+                    help="build, copy the test executables and helper binaries to DIR, write "
+                         "DIR/manifest.json and exit")
+    ap.add_argument("cargo", nargs=argparse.REMAINDER)
+    args = ap.parse_args()
+    words = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
+    if not words:
+        ap.error("give the cargo test command after --")
+    try:
+        with open(args.run_json, encoding="utf-8") as f:
+            plan = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"test-shard: cannot read {args.run_json}: {e}")
+    groups = [parse_group(w) for w in split_groups(words)]
+    if args.emit_manifest:
+        helpers = []
+        items0 = list_group_executables(groups, os.getcwd(), helpers, doc_flag_drop=True)
+        man = emit_manifest(items0, helpers, args.emit_manifest)
+        print(f"test-shard: emitted {len(man['items'])} executables and {len(man['helpers'])} helpers "
+              f"to {args.emit_manifest}")
+        return 0
+    lists = plan.get("shard_lists") or []
+    shards = args.shards or int(plan.get("shards") or 0) or len(lists) or 1
+    shard = args.shard
+    if not 1 <= shard <= shards:
+        raise SystemExit(f"test-shard: shard {shard} is not one of 1..{shards} (set MASON_SHARD)")
+    lists = [set(l) for l in lists]
+    first = set(plan.get("first") or [])
+    # Tests the daemon already knows are green on this tree (decision 2864): left out of `mine`.
+    skip = set(plan.get("skip") or [])
+    credited_total = 0
+
+    root = os.getcwd()
+    # A name filter that matched a listed test in any binary this shard listed, per group.
+    for g in groups:
+        g["matched"] = set()
+    # Executables of every group, once each (decision 2924). Cargo refuses `--doc` with --no-run
+    # and with a target selector.
+    if args.prebuilt and not all(g["doc_only"] for g in groups):
+        items, bins = load_prebuilt(args.prebuilt)
+        for i in items:
+            i.setdefault("groups", [0])
+        env_bins = bins
+    else:
+        items = list_group_executables(groups, root)
+        env_bins = None
+    if env_bins:
+        for g in groups:
+            g["env"]["MASON_PREBUILT_BINS"] = env_bins
+    if not items and not all(g["doc_only"] for g in groups):
+        print("test-shard: no test executable found", file=sys.stderr)
+        return 1
+    failed, ran_exes, kept_total, retried = [], 0, 0, 0
+    for item in items:
+        gs = [groups[k] for k in item.get("groups", [0]) if k < len(groups)] or [groups[0]]
+        g0 = gs[0]
+        env, libtest, lt_flags = g0["env"], g0["libtest"], g0["lt_flags"]
+        wanted_any = any(g["wanted"] for g in gs)
+        e = exe_env(item, env, libtest)
+        rc, out = run([item["exe"], "--list"], item["dir"], e)
+        names = listing(out) if rc == 0 else None
+        if names is None:
+            # It cannot filter by name: the whole executable, on one shard.
+            if shard_of([], "bin:" + item["name"], shards) != shard:
+                continue
+            cmd = [item["exe"]] + g0["filters"] + libtest
+            kept = None
+        else:
+            # What the groups that reach this executable pick, together: a test picked by two
+            # groups runs once.
+            picked = set()
+            for g in gs:
+                cands = [n for n in names if all(f in n for f in g["filters"])]
+                if g["wanted"]:
+                    for w in g["wanted"]:
+                        if any(name_matches(n, [w], g["exact"]) for n in cands):
+                            g["matched"].add(w)
+                    cands = [n for n in cands if name_matches(n, g["wanted"], g["exact"])]
+                picked.update(cands)
+            cands = [n for n in names if n in picked]
+            mine = [n for n in cands if shard_of(lists, n, shards) == shard]
+            if skip:
+                credited_total += sum(1 for n in mine if n in skip)
+                mine = [n for n in mine if n not in skip]
+            if not mine:
+                continue
+            kept = len(mine)
+            lt = next((g["lt_flags"] for g in gs if g["wanted"]), libtest)
+            head = [n for n in mine if n in first]
+            if head:
+                # The task's own reds run first, in one invocation; a red stops the shard.
+                mine = [n for n in mine if n not in first]
+                rc, out = run([item["exe"], "--exact"] + head + lt, item["dir"], e, exe_limit())
+                emit(f"     Running {item['src']} ({item['exe']})")
+                emit(out)
+                ran_exes += 1
+                kept_total += len(head)
+                if rc != 0:
+                    emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
+                         + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
+                    failed.append(item["name"])
+                    print("test-shard: stopped at a red from the first list")
+                    print(f"test-shard: shard {shard} of {shards}: {ran_exes} executables, {kept_total} listed tests, "
+                          f"0 unmatched names, {len(failed)} failed: " + ", ".join(failed))
+                    sys.stdout.flush()
+                    return 1
+                if not mine:
+                    continue
+                kept = len(mine)
+            cmd = [item["exe"], "--exact"] + mine + lt
+        rc, out = run(cmd, item["dir"], e, exe_limit())
+        emit(f"     Running {item['src']} ({item['exe']})")
+        emit(out)
+        ran_exes += 1
+        kept_total += kept or 0
+        if rc != 0:
+            emit(f"error: test failed, to rerun pass `-p {item['pkg']} --test {item['name']}` (exit status {rc})"
+                 + (f" (timed out after {exe_limit():g} s)" if rc == 124 and exe_limit() else ""))
+            failed.append(item["name"])
+            # A failed executable that listed its tests is run once more here, where it is built;
+            # the daemon reads the marks as its immediate rerun (decision 2754).
+            if rc != 124 and names is not None:
+                again = failed_names(out)
+                if 0 < len(again) <= IN_PLACE_MAX:
+                    retried += rerun_in_place(item, again, next((g["lt_flags"] for g in gs if g["wanted"]), libtest), e, exe_limit())
+    # Doc tests, with cargo's own run so the lines are cargo's; each group's own, a command two
+    # groups share runs once.
+    doc_done = set()
+    for g in groups:
+        kept_doc, credited, bad = run_doc_tests(g, root, shard, shards, lists, skip, doc_done)
+        kept_total += kept_doc
+        credited_total += credited
+        failed += bad
+    unmatched = []
+    for g in groups:
+        unmatched += [w for w in dict.fromkeys(g["wanted"]) if w not in g["matched"] and w not in unmatched]
     if credited_total:
         print(f"test-shard: {credited_total} credited test(s) not run")
     for w in unmatched:

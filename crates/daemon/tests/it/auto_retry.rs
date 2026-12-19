@@ -59,21 +59,22 @@ fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId, rows: usize) {
 }
 
 /// The failure is the same each time, so the daemon retries only when something changed since
-/// its last attempt (#2921): put one more commit on the task's branch, as a new head.
-fn new_head(d: &Arc<mason_daemon::Daemon>, t: TaskId) {
+/// its last attempt (#2921): move the base one commit on, as a new base tip. The task's own branch
+/// is left alone: landing sends a branch that moved after the self-guard approved it back to
+/// development, which is not the outside failure this test is about.
+fn new_base_tip(d: &Arc<mason_daemon::Daemon>, t: TaskId) {
     let w = d.world().unwrap();
     let p = d.project(w.tasks[&t].project).unwrap();
-    let br = p.branch(t.0);
     let git = |args: &[&str]| {
         mason_landing::git::run(&p.path, args)
             .unwrap()
             .trim()
             .to_string()
     };
-    let tree = git(&["rev-parse", &format!("{br}^{{tree}}")]);
-    let parent = git(&["rev-parse", &br]);
-    let c = git(&["commit-tree", &tree, "-p", &parent, "-m", "another head"]);
-    git(&["update-ref", &format!("refs/heads/{br}"), &c]);
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", p.base)]);
+    let parent = git(&["rev-parse", &p.base]);
+    let c = git(&["commit-tree", &tree, "-p", &parent, "-m", "the base moved"]);
+    git(&["update-ref", &format!("refs/heads/{}", p.base), &c]);
 }
 
 fn failed_outside(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> bool {
@@ -86,34 +87,44 @@ fn an_outside_failure_is_retried_twice_and_the_third_stays_failed() {
     let s = Scratch::new("test -f hello.txt", happy_script());
     hook(&s, true);
     let d = start(&s);
-    let t = file_task(&d, "Push is rejected");
+    let t = file_task_ladder_spent(&d, "Push is rejected");
     wait_for("the first outside failure", 180, || failed_outside(&d, t));
     // First retry.
     settled(&d, t, 1);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 1);
-    new_head(&d, t);
-    wait_for("the second outside failure", 180, || {
-        failed_outside(&d, t)
-            && steps_run(&d, t)
-                .iter()
-                .filter(|s| s.as_str() == "land")
-                .count()
-                >= 2
-    });
+    new_base_tip(&d, t);
+    wait_for_reporting(
+        "the second outside failure",
+        180,
+        || {
+            failed_outside(&d, t)
+                && steps_run(&d, t)
+                    .iter()
+                    .filter(|s| s.as_str() == "land")
+                    .count()
+                    >= 2
+        },
+        || describe_task(&d, t),
+    );
     // Second retry.
     settled(&d, t, 2);
     mason_daemon::autoretry::pass(&d);
     assert_eq!(auto_retries(&d, t), 2);
-    new_head(&d, t);
-    wait_for("the third outside failure", 180, || {
-        failed_outside(&d, t)
-            && steps_run(&d, t)
-                .iter()
-                .filter(|s| s.as_str() == "land")
-                .count()
-                >= 3
-    });
+    new_base_tip(&d, t);
+    wait_for_reporting(
+        "the third outside failure",
+        180,
+        || {
+            failed_outside(&d, t)
+                && steps_run(&d, t)
+                    .iter()
+                    .filter(|s| s.as_str() == "land")
+                    .count()
+                    >= 3
+        },
+        || describe_task(&d, t),
+    );
     // No retry is left in the window: it stays failed, and the usual alert is raised.
     settled(&d, t, 3);
     mason_daemon::autoretry::pass(&d);

@@ -27,6 +27,16 @@ fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     w.task("one", &[("x/one.txt", "1")]);
     let p = w.d.project_id_by_name("scratch").unwrap();
     wait_for("a batch to run", 90, || w.d.landing().running_batches(p) == 1);
+    // The batch counts as running before its row is written, and the coordinator rewrites the
+    // row's round and phase as it starts: wait until it sits in its first verification, where
+    // the blocking suite holds it and nothing writes the row again.
+    wait_for("the batch to be verifying in round 1", 60, || {
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .first()
+            .is_some_and(|b| b.phase == "verifying" && b.round >= 1)
+    });
     let b = w.d.store.batches(Some("scratch"), 10).unwrap().remove(0);
     w.d.store.set_batch_round(b.id, 2).unwrap();
     w.d.store
@@ -69,7 +79,25 @@ fn update_now_abandons_a_verifying_batch_and_a_restart_does_not_reopen_it() {
 
 #[test]
 fn update_now_abandons_a_red_batch_and_a_restart_does_not_reopen_it() {
-    update_now_then_restart("red");
+    // The name is kept for the ticket; the behaviour is #2970's: a takeover does not wait for a
+    // red batch, Update now has nothing to abandon, and a restart reopens its split.
+    red_batch_is_not_waited_for_and_a_restart_reopens_it();
+}
+
+fn red_batch_is_not_waited_for_and_a_restart_reopens_it() {
+    let (w, id, release) = held("red");
+    // A zero cap: were the red batch waited for, this would not return at once.
+    update::drain_within(&w.d, Duration::ZERO);
+    let after_drain = w.d.store.batch(id).unwrap().unwrap();
+    let heads = w.d.store.batch_resume(id).unwrap();
+    landing::abandon_left_behind(&w.d);
+    let after_restart = w.d.store.batch(id).unwrap().unwrap();
+    std::fs::write(release, "").unwrap();
+    w.d.landing().set_draining(false);
+    assert!(after_drain.finished_at.is_none(), "{after_drain:?}");
+    assert_eq!(after_drain.phase, "red", "{after_drain:?}");
+    assert!(format!("{heads:?}").contains("1:aa"), "{heads:?}");
+    assert!(after_restart.finished_at.is_none(), "{after_restart:?}");
 }
 
 #[test]

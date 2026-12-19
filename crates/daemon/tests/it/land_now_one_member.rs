@@ -21,6 +21,7 @@ fn checks(gate: &std::path::Path) -> String {
     format!(
         r#"#!/bin/sh
 n="$1"
+trap 'echo x > {g}/stopped; exit 143' TERM HUP INT
 echo "1..1"
 if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ]; do sleep 0.1; done; fi
 echo "$n" >> {g}/done
@@ -110,6 +111,10 @@ fn land_now_batch_still_skips_the_suites_for_every_member() {
         .expect("a running batch")
         .id;
     press(&w, &format!("/batches/{id}/land-now"));
+    // The suite must be stopped, not finished: release it only once the stop has reached it.
+    wait_for("Land now to stop the held suite", 180, || {
+        gate.path().join("stopped").exists()
+    });
     std::fs::write(gate.path().join("go"), "").unwrap();
     wait_for("both to land", 180, || w.landed(one) && w.landed(two));
     let landed_together = w
@@ -124,5 +129,10 @@ fn land_now_batch_still_skips_the_suites_for_every_member() {
                 && b.tasks.split(',').any(|x| x == two.0.to_string())
         });
     assert!(landed_together, "one batch landed both");
-    assert!(owed(&w, one) && owed(&w, two), "every member owes the stopped suites");
+    assert!(
+        owed(&w, one) && owed(&w, two),
+        "every member owes the stopped suites: {:?} / {:?}",
+        w.d.store.debts(Some(one.0), false).unwrap(),
+        w.d.store.debts(Some(two.0), false).unwrap()
+    );
 }

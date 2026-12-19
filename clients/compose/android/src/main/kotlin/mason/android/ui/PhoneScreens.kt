@@ -45,6 +45,7 @@ fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
         }
         // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
         item(key = "releases") { NavRow("Releases") { push(Page.Releases) } }
+        item(key = "projects") { NavRow("Projects") { push(Page.Projects) } }
         item(key = "timeline") { NavRow("Timeline") { push(Page.Timeline) } }
     }
 }
@@ -119,6 +120,8 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             is Page.Section -> SectionPage(model, page.name, onOpen)
             Page.Graph -> GraphPage(model, onOpen)
             Page.Timeline -> TimelinePage(model, onOpen)
+            Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
+            Page.Projects -> ProjectsPage(model, onOpen)
             Page.Pipeline, Page.Health -> Text("Not on a phone. Use the Mac or desktop monitor.", Modifier.padding(16.dp))
         }
     }

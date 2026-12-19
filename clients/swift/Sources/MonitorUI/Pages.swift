@@ -34,6 +34,8 @@ struct MainPane: View {
             case .health: HealthPage(model: model)
             case .graph: TaskGraphPage(model: model)
             case .timeline: TimelinePage(model: model)
+            case .projects: ProjectsPage(model: model)
+            case .hosts: HostsPage(model: model)
             case .settings: if let ios { ios.settings(model) } else { SettingsPage(model: model) }
             case .section(let name): SectionPage(model: model, name: name)
             }
@@ -206,18 +208,7 @@ struct HomePage: View {
                     PlacementControl(model: model, scope: .global)
                     if let p = model.home?.project, !p.isEmpty { PlacementControl(model: model, scope: .project(p)) }
                 }
-                // Read in views of their own, so the polling does not redraw this page.
-                NodeAcceptToggle(model: model)
-                NodesPoller(model: model)
-
-                CpuDiskRow(stacked: compact, spacing: theme.spacingLarge) {
-                    CpuSection(model: model, cpu: model.cpu, open: { model.go(.section("cpu")) })
-                    DiskSection(model: model, disk: model.disk, open: { model.go(.section("disk")) })
-                }
-
-                NodesSection(model: model)
-
-                HostsSection(model: model, compact: compact)
+                HostsContent(model: model, compact: compact)
 
                 if let h = model.home, h.hasCompilation {
                     CompilationSection(model: model, c: h.compilation, open: { model.go(.section("compilation")) })
@@ -1013,7 +1004,11 @@ struct ProjectLandingCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing) {
-            Text(card.project).font(theme.title())
+            HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+                Text(card.project).font(theme.title())
+                Spacer(minLength: 0)
+                ExpressButton(model: model, project: card.project)
+            }
             if let h = LandingCards.drainHold(card) {
                 Text(h).font(theme.body()).foregroundStyle(theme.attention)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1043,9 +1038,9 @@ struct ProjectLandingCard: View {
             if !card.mode.isEmpty && card.mode != "default" {
                 Text(card.mode).font(theme.small()).foregroundStyle(theme.muted)
             }
+            TestingPausedPill(model: model, project: card.project)
             ForEach(card.batches.filter { $0.running }, id: \.id) { b in batch(b) }
             planned
-            ExpressButton(model: model, project: card.project)
             Button("History") { model.go(.landingHistory(card.project)) }
                 .accessibilityIdentifier("landing-history:\(card.project)")
             if !card.debts.isEmpty {
@@ -1475,7 +1470,42 @@ func landNowBatches(_ batches: [Mason_V1_BatchLine]) -> [Mason_V1_BatchLine] {
 struct PlacementControl: View {
     let model: MonitorModel
     let scope: PlacementScope
+    /// The Projects card's layout: "Runs on" and the text wrap, Change sits under "Runs on".
+    var stacked = false
     @Environment(\.theme) private var theme
+
+    private var runsOn: some View {
+        Text("Runs on").font(theme.body(.semibold)).reportFrame("runs-on")
+    }
+
+    private func placementText(_ p: Mason_V1_Placement) -> some View {
+        Text(MonitorModel.placementText(p)).font(theme.body()).foregroundStyle(theme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .reportFrame("placement-text")
+            .accessibilityIdentifier("placement:\(id):text")
+    }
+
+    @ViewBuilder private func change(_ pending: String?) -> some View {
+        if model.canSetPlacement(scope) {
+            if let pending {
+                Text(pending).font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("placement:\(id):pending")
+            } else {
+                Menu("Change") {
+                    ForEach(placementModes, id: \.self) { m in
+                        Button(m) { model.askPlacement(scope, mode: m) }
+                    }
+                    if let follow = scope.followLabel, model.canFollow(scope) {
+                        Divider()
+                        Button(follow) { model.askPlacement(scope, mode: "default") }
+                    }
+                }
+                .fixedSize()
+                .reportFrame("change")
+                .accessibilityIdentifier("placement:\(id)")
+            }
+        }
+    }
 
     private var id: String {
         switch scope {
@@ -1491,25 +1521,21 @@ struct PlacementControl: View {
             let asking = Binding(
                 get: { model.placementAsk?.scope == scope },
                 set: { if !$0 { model.cancelPlacement() } })
-            HStack(spacing: theme.spacing) {
-                Text("Runs on").font(theme.body(.semibold))
-                Text(MonitorModel.placementText(p)).font(theme.body()).foregroundStyle(theme.muted)
-                    .accessibilityIdentifier("placement:\(id):text")
-                if model.canSetPlacement(scope) {
-                    if let pending {
-                        Text(pending).font(theme.small()).foregroundStyle(theme.muted)
-                            .accessibilityIdentifier("placement:\(id):pending")
-                    } else {
-                        Menu("Change") {
-                            ForEach(placementModes, id: \.self) { m in
-                                Button(m) { model.askPlacement(scope, mode: m) }
-                            }
-                            if let follow = scope.followLabel, model.canFollow(scope) {
-                                Divider()
-                                Button(follow) { model.askPlacement(scope, mode: "default") }
-                            }
+            Group {
+                if stacked {
+                    VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                        WrapLayout(spacing: theme.spacing) {
+                            runsOn
+                            placementText(p)
                         }
-                        .accessibilityIdentifier("placement:\(id)")
+                        change(pending)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: theme.spacing) {
+                        runsOn
+                        placementText(p)
+                        change(pending)
                     }
                 }
             }
@@ -1790,6 +1816,7 @@ extension EnvironmentValues {
 /// Auto (the default) the one `TaskCardGrid.autoSize` picks from the grid's width, the room the list
 /// may use and the number of cards (task #2990).
 struct TaskCardGridView<Card: View>: View {
+    @Environment(\.theme) private var theme
     let rows: [TaskRow]
     let model: MonitorModel
     let view: String
@@ -1816,7 +1843,7 @@ struct TaskCardGridView<Card: View>: View {
         share > 1 || minRows > 1 ? max(0, pageHeight - TaskCardGrid.homeFixedReserve) / CGFloat(max(1, share)) : pageHeight
     }
     private var choice: TaskCardSize {
-        TaskCardGrid.autoSize(count: rows.count, width: pageWidth, height: room, minRows: minRows)
+        TaskCardGrid.autoSize(count: rows.count, width: pageWidth, height: room, minRows: minRows, zoom: theme.scale)
     }
     private var size: TaskCardSize {
         isAuto ? (autoSize ?? model.taskCardShownSize(view: view, fallback: fallback, autoDefault: true)) : model.taskCardSize(view: view, fallback: fallback)
@@ -1834,11 +1861,11 @@ struct TaskCardGridView<Card: View>: View {
         Group {
             if compact {
                 VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
-                    ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box.width, size) }
+                    ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box(zoom: theme.scale).width, size) }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box.width, maximum: size.box.width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box(zoom: theme.scale).width, maximum: size.box(zoom: theme.scale).width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
                           alignment: .leading, spacing: TaskCardGrid.gap) {
                     ForEach(rows, id: \.id) { r in card(r, nil, size) }
                 }

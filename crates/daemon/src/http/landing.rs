@@ -45,6 +45,8 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
         "id": x.id, "task": x.task, "project": x.project, "scope": x.scope,
         "reason": x.reason, "owner": x.owner, "deferred": x.deferred,
         "status": x.status, "at": x.at, "how": x.how, "landed": x.landed,
+        "owed": x.owed, "head": x.head,
+        "repay_task": crate::repay::open_task_for(d, x.id),
     })
 }
 
@@ -79,6 +81,7 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                             _ => json!("whole suite"),
                         },
                         "queued": d2.landing().queued(*pid).iter().map(|t| t.0).collect::<Vec<_>>(),
+                        "in_base_marked": d2.landing().in_base_marked(*pid),
                         "running_batches": d2.landing().running_batches(*pid),
                         "queue_idle_ms": d2.landing().idle_ms(*pid),
                         "collecting_for": d2.landing().collecting(*pid),
@@ -292,7 +295,9 @@ async fn landing_status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     let lands = crate::landing_eta::queue_texts(
                         &d2,
                         &name,
-                        groups.as_ref().map_or(0, Vec::len),
+                        &pid.map_or_else(Vec::new, |pid| {
+                            crate::landing::group_kinds(&d2, pid, groups.as_deref().unwrap_or(&[]))
+                        }),
                         &running,
                         now,
                     );
@@ -472,9 +477,9 @@ async fn batch_detail(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Re
     Ok(Json(v))
 }
 
-/// Queue a debt to be paid on the base branch by the `debt-pay` thread and answer at once: a
-/// payment takes minutes to hours and must not hold a worker of the request pool. The queue is
-/// in memory; a restart drops it and the debt stays open.
+/// Pay a debt by filing a repay task (#3119) and answer at once with its id: the task travels the
+/// pipeline like any task, starting at its test step, and its run pays the debt. One repay task is
+/// open per debt: a second request names it.
 async fn debt_run(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
     let d2 = d.clone();
     let r = d
@@ -487,22 +492,7 @@ async fn debt_run(Shared(d): Shared<Arc<Daemon>>, Path(id): Path<u64>) -> Res {
 
 /// The route's answer for one request (see [`debt_run`]).
 pub(crate) fn debt_run_answer(d: &Arc<Daemon>, id: u64) -> Value {
-    let row = match d.store.debt(id) {
-        Ok(Some(r)) => r,
-        Ok(None) => return json!({"paid": false, "detail": "no such debt"}),
-        Err(e) => return json!({"paid": false, "detail": e.to_string()}),
-    };
-    if row.status == "waived" {
-        return json!({"paid": true, "detail": "already waived"});
-    }
-    if row.status != "open" {
-        return json!({"paid": true, "detail": "already paid"});
-    }
-    if !d.debt_pay_queue.enqueue_owner(id) {
-        return json!({"queued": true, "running": true, "detail": "being paid now"});
-    }
-    let ahead = d.debt_pay_queue.position(id).unwrap_or(0);
-    json!({"queued": true, "ahead": ahead, "detail": format!("queued: {ahead} ahead of it")})
+    crate::repay::request(d, id, "debt run")
 }
 
 async fn quarantine_list(Shared(d): Shared<Arc<Daemon>>) -> Res {

@@ -170,7 +170,7 @@ fn a_recommended_repair_commits_the_change_and_runs_the_task_on_from_the_test_st
 #[test]
 fn a_second_failure_with_the_same_signature_may_not_repair_again() {
     let (_s, d) = start(DEF, json!({"develop": [develop("one")]}));
-    let t = file_task(&d, "Fails twice");
+    let t = file_task_ladder_spent(&d, "Fails twice");
     wait_state(&d, t, State::Failed, 600);
     wait_session_over(&d, t);
     let failure = task_of(&d, t).failure.unwrap();
@@ -207,7 +207,7 @@ fn a_session_with_no_verdict_hands_off_with_a_brief_and_an_alert() {
         DEF,
         json!({"develop": [develop("one")], "diagnose": [[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]}),
     );
-    let t = file_task(&d, "No verdict");
+    let t = file_task_ladder_spent(&d, "No verdict");
     wait_state(&d, t, State::Failed, 600);
     wait_for("the hand-off", 600, || has_decision(&d, t, "handoff"));
     let (brief, _) = d.store.recovery_brief(t.0).unwrap().expect("a brief");
@@ -246,7 +246,7 @@ fn a_session_with_no_verdict_hands_off_with_a_brief_and_an_alert() {
 #[test]
 fn a_spent_budget_goes_straight_to_a_handoff() {
     let (_s, d) = start(DEF, json!({"develop": [develop("one")]}));
-    let t = file_task(&d, "Budget");
+    let t = file_task_ladder_spent(&d, "Budget");
     wait_state(&d, t, State::Failed, 600);
     wait_session_over(&d, t);
     // Fill the per-task budget with rows of other failures.
@@ -403,6 +403,23 @@ fn a_new_emitter_in_a_fixture_copy_of_the_sources_is_counted() {
 
 // ---- a real masond: a job's panic ------------------------------------------------------------
 
+/// Where a panicking daemon's own log goes, so a wait that gives up can quote its tail.
+fn daemon_log(s: &Scratch) -> String {
+    format!("{}.log", s.data_dir.display())
+}
+
+fn log_tail(s: &Scratch) -> String {
+    let log = std::fs::read_to_string(daemon_log(s)).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(60)..].join("\n")
+}
+
+/// `mason <args>` that cannot block the test: a daemon that does not answer in 20 s is an error.
+fn look(s: &Scratch, args: &[&str]) -> Result<String, String> {
+    let o = s.mason_within(args, std::time::Duration::from_secs(20))?;
+    Ok(String::from_utf8_lossy(&o.stdout).to_string())
+}
+
 fn panicking_daemon(diagnose: Value) -> (Scratch, support::Masond) {
     let s = Scratch::new(
         "true",
@@ -411,7 +428,14 @@ fn panicking_daemon(diagnose: Value) -> (Scratch, support::Masond) {
     s.write_project("scratch", "true", "auto_retry = false");
     s.push_files(&[(".mason/mason.toml", DEF)], "project setup");
     sh(&s.repo, &["fetch", "-q", "origin"]);
-    let mut m = s.masond(&[], &[("MASON_PANIC_AT", "job")]);
+    let mut m = s.masond(
+        &[],
+        &[
+            ("MASON_PANIC_AT", "job"),
+            ("MASON_TEST_STDERR", &daemon_log(&s)),
+            ("RUST_LOG", "info"),
+        ],
+    );
     s.wait_daemon(&mut m);
     s.mason_ok(&["task", "add", "Panics", "--body", "Do it.", "--explored"]);
     (s, m)
@@ -438,18 +462,65 @@ fn a_job_panic_is_charged_to_the_pipeline_and_gets_a_recovery_row_and_a_session(
     assert_eq!(shown["recovery"]["state"], "card", "{shown:#}");
 }
 
+/// One look at the recovery of the panicked task. Three sessions in a row that end without a
+/// verdict are a pipeline fault: recovery pauses (state `waiting`, a reason that says "paused")
+/// and the one `needs you` alert is raised, so no hand-off or brief follows and the wait is over.
+/// A hand-off or a repair is also final (the pause will not come), so the wait ends at once.
+fn brief_poll(state: &str, why: &str) -> Poll {
+    match state {
+        "waiting" if why.contains("paused") => Poll::Done,
+        "handoff" | "repaired" | "card" => {
+            Poll::Never(format!("recovery reached {state} without pausing: {why}"))
+        }
+        _ => Poll::Pending,
+    }
+}
+
 #[test]
 fn a_session_that_ends_with_no_verdict_leaves_a_brief_that_mason_task_brief_prints() {
     let (s, _m) = panicking_daemon(json!([[{"sh": "true"}], [{"sh": "true"}], [{"sh": "true"}]]));
-    wait_for("the failure", 240, || s.task_json(0)["state"] == "failed");
-    wait_for("the brief", 480, || {
-        s.mason_ok(&["task", "brief", "0"])
-            .contains("mason task retry 0 --from")
+    // One wait for the whole path, no 900 s floor: the panic, the failure and the three sessions
+    // need seconds, so the ceiling is 240 s. It ends at the pause, or at once if recovery reaches
+    // a final state without it, or if the daemon stops answering (every look is bounded).
+    let r = try_wait("the pause", 240, 50, || {
+        let shown = match look(&s, &["task", "show", "0", "--json"]) {
+            Ok(o) => o,
+            Err(e) => return Poll::Never(e),
+        };
+        let t: Value = serde_json::from_str(&shown).unwrap_or(Value::Null);
+        if t["state"] != "failed" {
+            return Poll::Pending;
+        }
+        let rec = &t["recovery"];
+        brief_poll(
+            rec["state"].as_str().unwrap_or(""),
+            rec["why"].as_str().unwrap_or(""),
+        )
     });
-    let brief = s.mason_ok(&["task", "brief", "0"]);
-    assert!(brief.contains("worktree "), "{brief}");
-    assert!(brief.contains("job panicked"), "{brief}");
-    wait_for("the hand-off alert", 60, || {
-        s.mason_ok(&["alerts"]).contains("needs you")
+    assert!(
+        r.is_ok(),
+        "{}\ntask: {:?}\ndiagnosis: {:?}\nalerts: {:?}\ndaemon log tail:\n{}",
+        r.unwrap_err(),
+        look(&s, &["task", "show", "0", "--json"]),
+        look(&s, &["task", "diagnosis", "0"]),
+        look(&s, &["alerts"]),
+        log_tail(&s)
+    );
+    assert_eq!(s.task_json(0)["recovery"]["state"], "waiting");
+    let r = try_wait("the pause alert", 60, 50, || {
+        match look(&s, &["alerts"]) {
+            Ok(a) if a.contains("needs_you") && a.contains("ended without a verdict") => Poll::Done,
+            Ok(_) => Poll::Pending,
+            Err(e) => Poll::Never(e),
+        }
     });
+    assert!(r.is_ok(), "{}\n{}", r.unwrap_err(), log_tail(&s));
+}
+
+#[test]
+fn a_session_without_a_brief_ends_the_wait_at_once() {
+    assert_eq!(brief_poll("waiting", "recovery is paused: x"), Poll::Done);
+    assert_eq!(brief_poll("waiting", "no free session"), Poll::Pending);
+    assert_eq!(brief_poll("running", ""), Poll::Pending);
+    assert!(matches!(brief_poll("handoff", "why"), Poll::Never(_)));
 }

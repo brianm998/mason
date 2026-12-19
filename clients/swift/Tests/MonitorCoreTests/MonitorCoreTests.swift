@@ -974,6 +974,66 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual(installed, ["/x/MASON.app"], "once")
     }
 
+    private func readyMonitor(busy: String?, installed: @escaping (String) -> Void) -> MonitorModel {
+        let m = MonitorModel()
+        m.sender = { _ in }
+        m.onInstall = installed
+        m.restartWouldInterrupt = { busy }
+        m.ownVersion = "aaa111"
+        m.apply(owner())
+        m.apply(update(latest: "bbb222"))
+        m.updateMonitor()
+        m.apply(result(id: "update-monitor", ok: true))
+        m.apply(update(latest: "bbb222", phase: "building"))
+        m.apply(update(latest: "bbb222", phase: "ready", path: "/x/MASON.app"))
+        return m
+    }
+
+    func testAReadyMonitorIsHeldWhileSomethingWouldBeInterrupted() {
+        var installed: [String] = []
+        let m = readyMonitor(busy: "a New Project in progress") { installed.append($0) }
+        XCTAssertEqual(installed, [])
+        XCTAssertEqual(m.pendingRestart?.path, "/x/MASON.app")
+        XCTAssertEqual(m.pendingRestart?.asking, true)
+        XCTAssertTrue(m.restartPromptText?.contains("a New Project in progress") == true)
+        m.apply(update(latest: "bbb222", phase: "ready", path: "/x/MASON.app"))
+        XCTAssertEqual(installed, [], "another header does not restart it")
+        m.restartNow()
+        XCTAssertEqual(installed, ["/x/MASON.app"])
+        XCTAssertNil(m.pendingRestart)
+    }
+
+    func testLaterKeepsTheHeldRestartAvailable() {
+        var installed: [String] = []
+        let m = readyMonitor(busy: "an unsent chat message") { installed.append($0) }
+        m.restartLater()
+        XCTAssertEqual(installed, [])
+        XCTAssertEqual(m.pendingRestart?.asking, false)
+        XCTAssertTrue(m.notificationRows().contains { $0.clientID == "monitor-update" && $0.button == "Restart to update" })
+        m.askRestart()
+        XCTAssertEqual(m.pendingRestart?.asking, true)
+        m.restartLater()
+        m.restartNow()
+        XCTAssertEqual(installed, ["/x/MASON.app"])
+    }
+
+    func testAReadyMonitorInstallsAtOnceWhenNothingIsInProgress() {
+        var installed: [String] = []
+        let m = readyMonitor(busy: nil) { installed.append($0) }
+        XCTAssertEqual(installed, ["/x/MASON.app"])
+        XCTAssertNil(m.pendingRestart)
+    }
+
+    func testAnOpenNewProjectDraftCountsAsInterruptible() {
+        let m = MonitorModel()
+        XCTAssertNil(m.localInterruption)
+        m.newProject = NewProjectState()
+        XCTAssertNotNil(m.localInterruption)
+        m.newProject = nil
+        m.chatComposer.draft = "half a thought"
+        XCTAssertNotNil(m.localInterruption)
+    }
+
     func testAMonitorBuildThatStopsSaysWhyAndCanBeTriedAgain() {
         let m = MonitorModel()
         m.sender = { _ in }

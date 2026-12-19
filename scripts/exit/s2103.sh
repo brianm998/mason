@@ -51,7 +51,7 @@ cat > "$root/script.json" <<'JSON'
 {"steps": {"release-setup": [[
   {"call": {"tool": "setup_progress", "args": {"step": "inventory", "state": "done"}}},
   {"call": {"tool": "file_task", "args": {"kind": "code", "title": "Add a release workflow", "body": "Add the release workflow the setup plan describes."}}},
-  {"call": {"tool": "file_task", "args": {"kind": "owner_action", "title": "Add the signing secret", "checklist": [{"name": "SIGNING_KEY", "scope": "repo", "how": "Add the signing key as a repository secret"}]}}},
+  {"call": {"tool": "file_task", "args": {"kind": "owner_action", "title": "Add the signing secret", "summary": "The release workflow signs its build with a key only the owner can add as a repository secret.", "checklist": [{"name": "SIGNING_KEY", "scope": "repo", "how": "Add the signing key as a repository secret"}]}}},
   {"say": "I filed one code task and one owner-action task."}
 ]]}}
 JSON

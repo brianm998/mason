@@ -19,7 +19,7 @@ enum LandedRules {
         return t
     }
     /// A column is as wide as its cards need: the size's width, at least 160 points.
-    static func columnWidth(_ size: TaskCardSize) -> CGFloat { max(160, size.box.width) }
+    static func columnWidth(_ size: TaskCardSize, zoom: Double = 1) -> CGFloat { max(160 * CGFloat(zoom), size.box(zoom: zoom).width) }
     static func hiddenText(_ n: UInt32) -> String? {
         n == 0 ? nil : "\(n) older landed task\(n == 1 ? "" : "s") not shown"
     }
@@ -104,7 +104,7 @@ struct LandedColumnView: View {
                         .accessibilityIdentifier(LandedRules.headingId(column.project, g.release))
                 }
                 ForEach(g.cards, id: \.id) { card in
-                    TaskCard(content: LandedRules.content(card, nowMs: nowMs), size: size, width: compact ? CGFloat(inner ?? Double(LandedRules.columnWidth(size))) : LandedRules.columnWidth(size),
+                    TaskCard(content: LandedRules.content(card, nowMs: nowMs), size: size, width: compact ? CGFloat(inner ?? Double(LandedRules.columnWidth(size, zoom: theme.scale))) : LandedRules.columnWidth(size, zoom: theme.scale),
                              model: model, open: { model.go(.task($0)) })
                         .accessibilityIdentifier(LandedRules.cardId(card.id))
                 }

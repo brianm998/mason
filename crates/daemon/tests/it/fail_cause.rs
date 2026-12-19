@@ -90,7 +90,6 @@ fn a_cause_about_the_code_is_not_retried() {
         FailCause::Weakening,
         FailCause::AgentError,
         FailCause::CodeOther,
-        FailCause::BaseRed,
         FailCause::Tampered,
         FailCause::Timeout { queue_pct: 20 },
     ] {
@@ -99,6 +98,15 @@ fn a_cause_about_the_code_is_not_retried() {
         let t = failed(&d, "the step host was lost 3 times", Some(cause), false);
         assert_eq!(pass_retries(&d, t), 0, "{cause:?}");
     }
+}
+
+/// A base-red failure is the one cause about the code that is retried (#2921): it is looked at
+/// again once the freeze on its project has lifted. This project is not frozen.
+#[test]
+fn a_base_red_failure_is_retried_when_its_project_is_not_frozen() {
+    let (_s, d) = world();
+    let t = failed(&d, "the step host was lost 3 times", Some(FailCause::BaseRed), false);
+    assert_eq!(pass_retries(&d, t), 1);
 }
 
 #[test]

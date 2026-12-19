@@ -92,8 +92,32 @@ fn the_layout_query_picks_the_board_and_fills_the_groups() {
         kinds.contains(&"cluster") && kinds.contains(&"pool"),
         "{kinds:?}"
     );
-    assert!(empty(&b["bands"]));
+    assert!(!empty(&b["bands"]));
 
     let t = get(&d, "/views/task_graph?project=scratch&layout=timeline");
     assert_eq!(t["layout"], "timeline");
+}
+
+#[test]
+fn the_board_sends_priority_bands_over_its_groups() {
+    let s = Scratch::new("true", json!({"steps": {}}));
+    s.write_project("scratch", "true", "");
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let a = file(&d, "first", vec![]);
+    file(&d, "second", vec![a]);
+    file(&d, "loose", vec![]);
+
+    let b = get(&d, "/views/task_graph?project=scratch&layout=board");
+    let bands = b["bands"].as_array().unwrap();
+    let groups = b["groups"].as_array().unwrap();
+    assert!(!bands.is_empty() && !groups.is_empty());
+    let lane = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    for g in groups {
+        assert!(
+            bands.iter().any(|x| lane(x, "first_lane") <= lane(g, "first_lane")
+                && lane(g, "last_lane") <= lane(x, "last_lane")),
+            "{g} is in no band"
+        );
+    }
 }

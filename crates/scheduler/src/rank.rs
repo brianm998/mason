@@ -10,10 +10,111 @@ const HOLDING_BAND: u8 = 1;
 /// The band of ordinary pipeline work.
 const WORK_BAND: u8 = 2;
 
+/// The work class of a request (#3121): the owner's order for runners is release, landing, test,
+/// development, then maintenance. The class sorts ahead of the band and the tracker priority, so
+/// an urgent request is first within its class and never across classes. The order itself is
+/// configurable ([`ClassOrder`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Class {
+    /// A release workflow.
+    Release,
+    /// A landing batch's verification.
+    Landing,
+    /// A test step, or a repay task.
+    Test,
+    /// An agent's `run_check` on its develop step.
+    Develop,
+    /// Coverage map, exit map, nightly and ledger work.
+    Maintenance,
+}
+
+impl Class {
+    /// Every class, in the default order.
+    pub const ALL: [Class; 5] = [
+        Class::Release,
+        Class::Landing,
+        Class::Test,
+        Class::Develop,
+        Class::Maintenance,
+    ];
+
+    /// The name the configuration and `mason resources` use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Class::Release => "release",
+            Class::Landing => "landing",
+            Class::Test => "test",
+            Class::Develop => "develop",
+            Class::Maintenance => "maintenance",
+        }
+    }
+
+    /// The class a name stands for.
+    pub fn parse(name: &str) -> Option<Class> {
+        Class::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The order of the classes, first goes first: `[order] classes`. Always holds each class once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClassOrder {
+    /// `positions[class as usize]` is the class's place, 0 first.
+    positions: [u8; 5],
+}
+
+impl Default for ClassOrder {
+    fn default() -> ClassOrder {
+        ClassOrder {
+            positions: [0, 1, 2, 3, 4],
+        }
+    }
+}
+
+impl ClassOrder {
+    /// The order of `names`; a class left out goes after the named ones in the default order.
+    /// Errors on an unknown or repeated name.
+    pub fn from_names<S: AsRef<str>>(names: &[S]) -> Result<ClassOrder, String> {
+        let mut seq: Vec<Class> = vec![];
+        for n in names {
+            let n = n.as_ref();
+            let c = Class::parse(n).ok_or_else(|| format!("unknown work class `{n}`"))?;
+            if seq.contains(&c) {
+                return Err(format!("work class `{n}` is listed twice"));
+            }
+            seq.push(c);
+        }
+        for c in Class::ALL {
+            if !seq.contains(&c) {
+                seq.push(c);
+            }
+        }
+        let mut positions = [0u8; 5];
+        for (i, c) in seq.iter().enumerate() {
+            positions[c.index()] = i as u8;
+        }
+        Ok(ClassOrder { positions })
+    }
+
+    /// The classes, first first.
+    pub fn classes(&self) -> Vec<Class> {
+        let mut v = Class::ALL.to_vec();
+        v.sort_by_key(|c| self.positions[c.index()]);
+        v
+    }
+
+    fn position(&self, c: Class) -> u8 {
+        self.positions[c.index()]
+    }
+}
+
 /// The ordering rule, one for every pipeline queue (#1273), as a tuple:
 ///
 /// ```text
-/// (person at a terminal first, band, tracker priority, effective start, task id)
+/// (person at a terminal first, class, band, tracker priority, effective start, task id)
 /// ```
 ///
 /// The band is 0 for a landing (a batch's verification unblocks every task in it), 1 for a
@@ -32,6 +133,9 @@ const WORK_BAND: u8 = 2;
 pub struct Rank {
     /// `false` sorts first: an interactive caller goes ahead of pipeline work.
     not_interactive: bool,
+    /// The place of the work class in the configured order (0 first). A request promoted to
+    /// the holding rank sits at the landing class's place, except release and maintenance work.
+    class_key: u8,
     /// 0 for a landing, 1 for a request that holds a slot while it waits, 2 for other work,
     /// the maximum for a debt.
     band: u8,
@@ -46,6 +150,10 @@ pub struct Rank {
     landing: bool,
     debt: bool,
     holding: bool,
+    class: Class,
+    order: ClassOrder,
+    /// Maintenance work owed its minimum runner sorts just after the landing class.
+    guaranteed: bool,
 }
 
 impl Rank {
@@ -62,6 +170,7 @@ impl Rank {
     ) -> Rank {
         Rank {
             not_interactive: !interactive,
+            class_key: 0,
             band: WORK_BAND,
             priority_key: priority,
             start: enqueued,
@@ -71,17 +180,36 @@ impl Rank {
             landing: false,
             debt: false,
             holding: false,
+            class: Class::Test,
+            order: ClassOrder::default(),
+            guaranteed: false,
         }
         .recompute()
     }
 
     fn recompute(mut self) -> Rank {
         self.priority_key = self.priority;
+        let class = if self.landing {
+            Class::Landing
+        } else {
+            self.class
+        };
+        self.class_key = self.order.position(class);
+        if !self.interactive() && self.holding && !self.landing {
+            // Holding promotion goes after a landing and ahead of the other classes; release
+            // keeps its place and maintenance work is never promoted.
+            if matches!(class, Class::Test | Class::Develop) {
+                self.class_key = self.order.position(Class::Landing);
+            }
+        }
+        if self.guaranteed && class == Class::Maintenance {
+            self.class_key = self.order.position(Class::Landing);
+        }
         self.band = if self.interactive() {
             WORK_BAND
         } else if self.landing {
             0
-        } else if self.holding {
+        } else if self.holding && class != Class::Maintenance {
             HOLDING_BAND
         } else if self.debt {
             // Owed work on landed code goes after all task work, oldest first, then by id;
@@ -117,10 +245,56 @@ impl Rank {
         self.recompute()
     }
 
-    /// The same rank for an agent's `run_check`. A check shares its task's place: it ranks as
-    /// the task's other requests do.
+    /// The same rank for an agent's `run_check`. A check ranks in the develop class: after test
+    /// steps, before maintenance.
     pub fn check(self) -> Rank {
-        self
+        self.with_class(Class::Develop)
+    }
+
+    /// The same rank in another work class. A landing's rank stays a landing's.
+    pub fn with_class(mut self, class: Class) -> Rank {
+        self.class = class;
+        self.recompute()
+    }
+
+    /// The same rank for maintenance work (coverage map, exit map, nightly, ledger): last class,
+    /// and never promoted to the holding rank.
+    pub fn maintenance(self) -> Rank {
+        self.with_class(Class::Maintenance)
+    }
+
+    /// The same rank for a release workflow.
+    pub fn release(self) -> Rank {
+        self.with_class(Class::Release)
+    }
+
+    /// The same rank with the classes in `order`.
+    pub fn with_order(mut self, order: ClassOrder) -> Rank {
+        self.order = order;
+        self.recompute()
+    }
+
+    /// The work class the rank orders by (a landing is [`Class::Landing`]).
+    pub fn class(&self) -> Class {
+        if self.landing {
+            Class::Landing
+        } else {
+            self.class
+        }
+    }
+
+    /// Is this maintenance work?
+    pub fn is_maintenance(&self) -> bool {
+        !self.interactive() && self.class() == Class::Maintenance
+    }
+
+    /// Maintenance work that is owed its minimum runner sorts just after the landing class for
+    /// this plan. Other ranks are unchanged.
+    pub fn guaranteed(mut self) -> Rank {
+        if self.is_maintenance() {
+            self.guaranteed = true;
+        }
+        self.recompute()
     }
 
     /// Is this a debt payment's rank?
@@ -133,7 +307,7 @@ impl Rank {
     /// all other pipeline work, so it cannot wait behind other tasks' step starts. A landing
     /// and an interactive caller keep their place. It is not exempt from any gate.
     pub fn holding(mut self) -> Rank {
-        if !self.interactive() {
+        if !self.interactive() && self.class != Class::Maintenance {
             self.holding = true;
         }
         self.recompute()
@@ -225,8 +399,10 @@ mod tests {
     fn a_task_keeps_one_place_for_every_kind_of_request() {
         let older = r(false, 2, 1, 1);
         let younger = r(false, 2, 2, 2);
-        assert!(older.check() < younger && older < younger.check());
-        assert_eq!(older.check(), older);
+        assert!(older.check() < younger.check() && older < younger);
+        // A check is the develop class: it keeps the task's place among checks.
+        assert_eq!(older.check().class(), Class::Develop);
+        assert_eq!(older.check().with_class(Class::Test), older);
     }
 
     #[test]
@@ -343,7 +519,7 @@ mod tests {
             "the older task goes first although it is further from landing"
         );
         assert!(Rank::new(false, 0, 2, 1, 1, true) == Rank::new(false, 0, 2, 1, 1, false));
-        assert_eq!(far.check(), far);
+        assert_eq!(far.check().with_class(Class::Test), far);
         assert!(far.check() < near.check());
         assert_eq!(far.priority(), 2);
     }
@@ -387,5 +563,30 @@ mod tests {
         assert_eq!(person.debt(), person);
         assert!(person < r(false, 0, 0, 0).landing());
         assert!(!r(false, 0, 0, 0).interactive());
+    }
+
+    #[test]
+    fn the_class_sorts_ahead_of_the_priority_and_follows_the_order() {
+        let urgent_check = r(false, 0, 1, 1).check();
+        let low_step = r(false, 3, 99, 2);
+        assert!(low_step < urgent_check, "test goes before develop");
+        assert!(r(false, 0, 1, 1).maintenance() > r(false, 3, 99, 2).check());
+        assert!(r(false, 3, 9, 3).release() < r(false, 0, 1, 4).landing());
+        let flipped = ClassOrder::from_names(&["develop"]).unwrap();
+        assert!(urgent_check.with_order(flipped) < low_step.with_order(flipped));
+        assert!(ClassOrder::from_names(&["x"]).is_err());
+        assert!(ClassOrder::from_names(&["test", "test"]).is_err());
+    }
+
+    #[test]
+    fn maintenance_is_not_promoted_and_a_guarantee_moves_it_after_landing() {
+        let m = r(false, 3, 99, 1).maintenance();
+        assert_eq!(m.holding(), m);
+        assert_eq!(m.holding().class(), Class::Maintenance);
+        assert!(m.guaranteed() < r(false, 0, 1, 2));
+        assert!(m.guaranteed() > r(false, 0, 1, 2).landing());
+        // The guarantee does not touch other classes.
+        let t = r(false, 3, 99, 1);
+        assert_eq!(t.guaranteed(), t);
     }
 }

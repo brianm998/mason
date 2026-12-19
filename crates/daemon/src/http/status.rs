@@ -259,20 +259,16 @@ async fn digest(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .unwrap_or(7)
         .max(1);
     let project = q.get("project").cloned();
-    let d2 = d.clone();
-    let v = d
-        .pool
-        .run(move || {
-            let now = now_ms();
-            crate::introspect::digest(
-                &d2,
-                project.as_deref(),
-                now.saturating_sub(days * 86_400_000),
-                now,
-            )
-        })
-        .await
-        .map_err(pool_err)?;
+    let key = format!("digest:{days}:{}", project.as_deref().unwrap_or(""));
+    let v = crate::report::cached(&d, key, move |d| {
+        let now = now_ms();
+        crate::introspect::digest(
+            d,
+            project.as_deref(),
+            now.saturating_sub(days * 86_400_000),
+            now,
+        )
+    });
     Ok(Json(v))
 }
 
@@ -283,12 +279,12 @@ async fn report(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
         .unwrap_or(7)
         .max(1);
     let project = q.get("project").cloned();
-    let d2 = d.clone();
-    let v = d
-        .pool
-        .run(move || crate::report::report(&d2, project.as_deref(), days))
-        .await
-        .map_err(pool_err)?;
+    let key = format!("report:{days}:{}", project.as_deref().unwrap_or(""));
+    let mut v = crate::report::cached(&d, key, move |d| {
+        crate::report::report(d, project.as_deref(), days)
+    });
+    // Where each step's checks ran and why its home host moved (#3155); live, so not cached.
+    v["host_switches"] = crate::step_home::report(&d.cfg.data_dir.to_string_lossy());
     Ok(Json(v))
 }
 

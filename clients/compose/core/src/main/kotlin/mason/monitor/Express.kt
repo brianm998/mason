@@ -79,7 +79,7 @@ fun MonitorModel.expressEmphasised(c: ProjectLanding): Boolean = canAct && c.off
 
 /** The button's words: the banner state while a pause is on. */
 fun MonitorModel.expressLabel(c: ProjectLanding): String =
-    activeTestingPause(c)?.let { "Testing paused: ${it.landed} of ${it.set_size} landed" } ?: "Express"
+    if (activeTestingPause(c) != null) TestingPauseText.RESUME_BUTTON else "Express"
 
 private fun expressOutcome(i: TaskLanding, c: ProjectLanding): String {
     val f = c.freezes.firstOrNull()
@@ -124,7 +124,7 @@ fun MonitorModel.expressChooseTestingPause() {
 fun MonitorModel.expressChooseEndPause() {
     val a = expressAsk ?: return
     expressAsk = null
-    askEndTestingPause(a.project)
+    askResumeTesting(a.project)
 }
 
 /** A task's own Land now: the Express list with only that task checked, or the plain confirm when no card holds it. */

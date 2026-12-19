@@ -64,6 +64,8 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Settings -> SettingsPage(model)
             Page.Graph -> TaskGraphPage(model)
             Page.Timeline -> TimelinePage(model)
+            Page.Projects -> ProjectsPage(model)
+            Page.Hosts -> HostsPage(model)
             is Page.Section -> SectionPage(model, p.name)
         }
       }
@@ -273,8 +275,7 @@ fun HomePage(model: MonitorModel) {
         TestingPauseHost(model)
         PlacementControl(model, PlacementScope.Global)
         h?.project?.takeIf { it.isNotEmpty() }?.let { PlacementControl(model, PlacementScope.Project(it)) }
-        CpuDiskRow(model)
-        HostsSection(model)
+        HostsContent(model)
         h?.compilation?.let { CompilationSection(model, it, open = { model.go(Page.Section("compilation")) }) }
     }
 }
@@ -878,8 +879,9 @@ internal fun LandingItems(model: MonitorModel, items: List<mason.v1.TaskLanding>
  * "Follow MASON" / "Follow project" to clear the level's own choice. Owner devices that can act
  * only; a one-line confirm, then the pending label until the next view arrives.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun PlacementControl(model: MonitorModel, scope: PlacementScope) {
+internal fun PlacementControl(model: MonitorModel, scope: PlacementScope, stacked: Boolean = false) {
     val theme = LocalTheme.current
     val p = model.placement(scope) ?: return
     val key = when (scope) {
@@ -888,13 +890,33 @@ internal fun PlacementControl(model: MonitorModel, scope: PlacementScope) {
         is PlacementScope.Task -> "task:${scope.id}"
     }
     val pending = model.placementPendingLabel(scope)
-    Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+    val canSet = model.canSetPlacement(scope) && pending == null
+    if (stacked) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall), horizontalAlignment = Alignment.Start) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                Text("Runs on", style = theme.body(FontWeight.SemiBold))
+                Text(placementText(p), style = theme.body(color = theme.muted), modifier = Modifier.testTag("placement:$key:text"))
+                if (pending != null) Text(pending, style = theme.small(color = theme.muted), modifier = Modifier.testTag("placement:$key:pending"))
+            }
+            if (canSet) {
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
+                    placementModes.forEach { m ->
+                        Pill(m, prominent = m == p.mode, modifier = Modifier.testTag("placement:$key:$m")) { model.askPlacement(scope, m) }
+                    }
+                    val follow = scope.followLabel
+                    if (follow != null && model.canFollow(scope)) {
+                        Pill(follow, modifier = Modifier.testTag("placement:$key:default")) { model.askPlacement(scope, "default") }
+                    }
+                }
+            }
+        }
+    } else Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
             Text("Runs on", style = theme.body(FontWeight.SemiBold))
             Text(placementText(p), style = theme.body(color = theme.muted), modifier = Modifier.testTag("placement:$key:text"))
             if (pending != null) Text(pending, style = theme.small(color = theme.muted), modifier = Modifier.testTag("placement:$key:pending"))
         }
-        if (model.canSetPlacement(scope) && pending == null) {
+        if (canSet) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
                 placementModes.forEach { m ->
                     Pill(m, prominent = m == p.mode, modifier = Modifier.testTag("placement:$key:$m")) { model.askPlacement(scope, m) }
@@ -1431,15 +1453,16 @@ internal fun StageCardGrid(
 ) {
     if (rows.isEmpty()) return
     val gap = TaskCardGrid.GAP.dp
+    val theme = LocalTheme.current
     val pageHeight = LocalCardPageHeight.current
     val hold = remember(view) { TaskCardAutoHold() }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = maxWidth.value.toDouble()
         val size = if (model.taskCardIsAuto(view, autoDefault = true)) {
             val room = if (minRows > 1 || share > 1) max(0.0, pageHeight - TaskCardGrid.HOME_FIXED_RESERVE) / max(1, share) else pageHeight
-            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows), rows.size).also { model.reportTaskCardAutoSize(view, it) }
+            hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows, theme.scale), rows.size).also { model.reportTaskCardAutoSize(view, it) }
         } else model.taskCardSize(view, fallback = fallback)
-        val cols = TaskCardGrid.columns(width, size)
+        val cols = TaskCardGrid.columns(width, size, theme.scale)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             rows.chunked(cols).forEach { line ->
                 Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Top) {

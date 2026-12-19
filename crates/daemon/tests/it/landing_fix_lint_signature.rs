@@ -4,6 +4,7 @@
 //! stop the fix rung from trying a different one in the same batch.
 
 use crate::support::{self, lw::W, *};
+use mason_core::{EventKind, TaskId};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -97,12 +98,16 @@ fn agent(edit: &str) -> Value {
     )}])
 }
 
+/// The batch of two is red in lint only when both halves are there. The first fix attempt is
+/// refused by the gate (it deletes a test) and leaves the second error behind. The search then
+/// splits the batch: the clean half lands, and the other, run again on top of it (the base moved
+/// since its probe), is red and goes back to its task. The lint red of that half is not tried a
+/// second time, because nothing is left of the batch to repair (the signature itself, a
+/// different error being a different red, is pinned by the `fixagent` unit tests).
 #[test]
-fn a_second_different_lint_red_gets_its_own_fix_attempt() {
+fn a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_without_a_second_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
-    // Attempt 1 fails (the gate refuses a deleted test) and leaves the second error behind;
-    // attempt 2 repairs it.
     let turns = vec![
         agent(&format!(
             "touch '{}' && git rm tests/batch.rs",
@@ -113,19 +118,26 @@ fn a_second_different_lint_red_gets_its_own_fix_attempt() {
     let w = fixture(turns, &marker);
     let a = w.task("left half", &[("left", "1")]);
     let b = w.task("right half", &[("right", "2")]);
-    let count = || {
+    let runs = || -> Vec<Value> {
         std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
-            .map(|t| t.lines().count())
-            .unwrap_or(0)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
     };
-    wait_for("the first fix attempt", 120, || count() >= 1);
-    wait_for("the second fix attempt", 120, || count() >= 2);
-    wait_for("both tasks to land", 240, || w.landed(a) && w.landed(b));
-    let runs: Vec<Value> = std::fs::read_to_string(w.s.data_dir.join("landing-fix-runs.jsonl"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(runs.len(), 2, "{runs:?}");
+    let sent_back = |t: TaskId| {
+        w.d.store
+            .read_since(0, 100_000)
+            .unwrap()
+            .iter()
+            .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == t))
+    };
+    wait_for("the first fix attempt", 120, || !runs().is_empty());
+    wait_for("the clean half to land", 240, || w.landed(a));
+    wait_for("the other half to be sent back", 240, || sent_back(b));
+    let runs = runs();
+    assert_eq!(runs.len(), 1, "one attempt, none for the half sent back: {runs:?}");
+    assert_eq!(runs[0]["outcome"], "refused by gate", "{runs:?}");
+    assert!(!w.landed(b), "the half that breaks lint on top of the other stays out");
     let _ = std::fs::remove_file(&marker);
 }

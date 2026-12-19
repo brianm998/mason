@@ -847,7 +847,14 @@ pub fn stop_unwanted(d: &Arc<Daemon>) -> usize {
 /// Where `spec` runs, in words for the agent's result: "on GitHub Actions" or "on this Mac".
 pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     use crate::remote as rm;
-    let local = || "on this Mac".to_string();
+    // A coordinator runs nothing itself: never "this Mac" (#3155).
+    let local = || {
+        if crate::place::coordinator_only(d) {
+            "on a node or GitHub Actions (this Mac only coordinates)".to_string()
+        } else {
+            "on this Mac".to_string()
+        }
+    };
     if !may_leave(d) {
         return local();
     }
@@ -856,7 +863,7 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     let exec = match spec.place.as_ref() {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((*t, &**s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     };
     match exec {
@@ -879,6 +886,14 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     }
 }
 
+/// Where a landing check goes: its batch's home first when its id names a batch (#3169).
+fn global_executor(d: &Daemon, project: &str, spec: &CheckSpec) -> crate::remote::Executor {
+    match crate::batch_home::batch_of(&spec.id_prefix) {
+        Some(b) => crate::remote::executor_batch(d, project, b),
+        None => crate::remote::executor_global(d, project),
+    }
+}
+
 /// Can any run leave this machine at all: a project has `[remote_runs]`, or nodes are on or a
 /// project is nodes only? Cheap: lets a seam skip finding its project.
 fn may_leave(d: &Daemon) -> bool {
@@ -897,7 +912,7 @@ fn executor_of(d: &Arc<Daemon>, spec: &CheckSpec) -> Option<crate::remote::Execu
     let place = spec.place.as_ref().map(|(t, s)| (*t, &**s));
     Some(match place {
         Some((t, s)) => rm::executor_for(d, &project, rm::Kind::Check, Some((t, s))),
-        None if spec.global => rm::executor_global(d, &project),
+        None if spec.global => global_executor(d, &project, spec),
         None => rm::executor_for(d, &project, rm::Kind::Check, None),
     })
 }
@@ -1110,6 +1125,13 @@ fn remote_check(
     if place.is_some_and(|(_, s)| s.github_only) {
         site = site.never_here();
     }
+    // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
+    site.node_move = crate::nodes::queued_check_move(
+        d,
+        &project,
+        place.and_then(|(t, _)| t).map(|t| t.0),
+        place.map(|(_, s)| s),
+    );
     if let Some(left) = pickup_left {
         site.pickup_timeout = site.pickup_timeout.min(left);
     }
@@ -1337,6 +1359,12 @@ fn node_check(
     let build = build_choice(place.map(|(_, s)| s), &spec.cmd);
     let build = spec.build.as_deref().or(build);
     let mut rs = rm::with_build(check_run_spec(&project, id, spec, "node"), build);
+    // A landing batch's checks ask the node for the slot that built the batch (#3169).
+    if spec.global {
+        if let Some(b) = crate::batch_home::batch_of(&spec.id_prefix) {
+            rs.env.push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
+        }
+    }
     // The passes the coordinator kept of this tree go with the job (#1252).
     let kept = with_kept_passes(spec, &mut rs);
     // A suite with shards is one job per shard on the node, as it is one runner per shard on
@@ -1474,7 +1502,7 @@ pub(crate) fn execute_on_node(
     let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
     let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
     let split = match (split, holds_node) {
-        (Some((jobs, width)), true) => {
+        (Some((jobs, width, sc)), true) => {
             let owner = spec
                 .place
                 .as_ref()
@@ -1493,18 +1521,30 @@ pub(crate) fn execute_on_node(
             Some((
                 jobs,
                 crate::node_split::units_width(width, 1 + extra_held(&extra, &res)),
+                sc,
             ))
         }
         (split, _) => split,
     };
-    let ways = split.as_ref().map_or(1, |(jobs, _)| jobs.len() as u32);
-    // One limit for the whole split check (#2031), counted from here.
-    let budget = crate::node_split::Budget::new(spec.limit);
+    let ways = split.as_ref().map_or(1, |(jobs, _, _)| jobs.len() as u32);
+    // One limit for the whole split check (#2031), counted from here. A suite that builds once
+    // has the build's own allowance beside it (decision 2925).
+    let builds_once = split
+        .as_ref()
+        .is_some_and(|(_, _, sc)| crate::node_split::builds_once(sc));
+    let budget = if builds_once {
+        crate::node_split::Budget::with_build(
+            spec.limit,
+            crate::node_split::build_allowance(recorded_build(d, project, &rs.suite, nid)),
+        )
+    } else {
+        crate::node_split::Budget::new(spec.limit)
+    };
     let github = split
         .as_ref()
         .and_then(|_| github_for_split(d, spec, project));
     let outcome = match (&split, github) {
-        (Some((jobs, width)), Some(runs_on)) => {
+        (Some((jobs, width, sc)), Some(runs_on)) => {
             // Only as many shards go to GitHub as it has runner units free now (#2596): a shard
             // sent there to wait would sit behind other work while the node has room.
             let plan =
@@ -1557,20 +1597,30 @@ pub(crate) fn execute_on_node(
                         .iter()
                         .map(|n| jobs[*n as usize - 1].clone())
                         .collect();
-                    crate::node_split::execute_split(
-                        d,
-                        nid,
+                    crate::node_split::run_node_share(
                         &mine,
                         *width,
-                        &spec.cwd,
-                        base_ref,
-                        &spec.log_dir,
+                        jobs.len() as u32,
+                        sc,
                         &budget,
-                        true,
-                        stop,
-                        &mut |n, b| {
-                            let mut f = feed.borrow_mut();
-                            f(n, b)
+                        &|js: &[rm::RunSpec], w: usize| {
+                            crate::node_split::execute_split(
+                                d,
+                                nid,
+                                js,
+                                w,
+                                &spec.cwd,
+                                base_ref,
+                                &spec.log_dir,
+                                &budget,
+                                true,
+                                stop,
+                                &mut |n, b| {
+                                    budget.note_output(b);
+                                    let mut f = feed.borrow_mut();
+                                    f(n, b)
+                                },
+                            )
                         },
                     )
                 },
@@ -1581,20 +1631,36 @@ pub(crate) fn execute_on_node(
                 Some(&seat),
             )
         }
-        (Some((jobs, width)), None) => crate::node_split::execute_split(
-            d,
-            nid,
-            jobs,
-            *width,
-            &spec.cwd,
-            base_ref,
-            &spec.log_dir,
-            &budget,
-            false,
-            stop,
-            live,
-        )
-        .map(|r| r.outcome),
+        (Some((jobs, width, sc)), None) => {
+            let feed = std::cell::RefCell::new(live);
+            crate::node_split::run_node_share(
+                jobs,
+                *width,
+                jobs.len() as u32,
+                sc,
+                &budget,
+                &|js: &[rm::RunSpec], w: usize| {
+                    crate::node_split::execute_split(
+                        d,
+                        nid,
+                        js,
+                        w,
+                        &spec.cwd,
+                        base_ref,
+                        &spec.log_dir,
+                        &budget,
+                        false,
+                        stop,
+                        &mut |n, b| {
+                            budget.note_output(b);
+                            let mut f = feed.borrow_mut();
+                            f(n, b)
+                        },
+                    )
+                },
+            )
+            .map(|r| r.outcome)
+        }
         (None, _) => crate::node_exec::execute(
             d,
             Some(nid),
@@ -1606,6 +1672,10 @@ pub(crate) fn execute_on_node(
             live,
         ),
     };
+    // How long the build took here, for the allowance of the next run.
+    if let Some(took) = budget.build_elapsed().filter(|_| builds_once) {
+        record_build(d, project, &rs.suite, nid, took);
+    }
     (outcome, ways)
 }
 
@@ -1688,7 +1758,9 @@ fn github_shards(
     if stopped() {
         return Ok(rm::Outcome::Stopped(rm::StopWhy::Skipped));
     }
-    let grant = lease.map(rm::Grant::of).unwrap_or_default();
+    let grant = lease
+        .map(rm::Grant::of)
+        .unwrap_or_else(|| rm::Grant::unplumbed("node-split-shards"));
     // Runner granted: what is still open is GitHub's now, and the node can take none of it.
     let shards = open.claim();
     if shards.is_empty() {
@@ -1720,11 +1792,12 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
+    let mut site = if ps.github_only {
         site.never_here()
     } else {
         site
     };
+    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
@@ -1811,6 +1884,27 @@ fn gha_free(d: &Arc<Daemon>, runs_on: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
+/// Where the last build time of a node's share of a suite is kept (decision 2925).
+fn build_time_file(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str) -> std::path::PathBuf {
+    d.cfg
+        .data_dir
+        .join("node-build-s")
+        .join(format!("{project}-{suite}-{nid}.txt"))
+}
+
+fn recorded_build(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str) -> Option<Duration> {
+    let t = std::fs::read_to_string(build_time_file(d, project, suite, nid)).ok()?;
+    Some(Duration::from_secs(t.trim().parse().ok()?))
+}
+
+fn record_build(d: &Arc<Daemon>, project: &str, suite: &str, nid: &str, took: Duration) {
+    let f = build_time_file(d, project, suite, nid);
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(f, format!("{}\n", took.as_secs()));
+}
+
 /// The jobs a suite with shards is split into on node `nid`, and how many run at once: `None`
 /// when the check is not the suite's own sharded command.
 fn node_split_plan(
@@ -1819,7 +1913,7 @@ fn node_split_plan(
     project: &str,
     rs: &crate::remote::RunSpec,
     nid: &str,
-) -> Option<(Vec<crate::remote::RunSpec>, usize)> {
+) -> Option<(Vec<crate::remote::RunSpec>, usize, String)> {
     let (_, ps) = spec.place.as_ref()?;
     if ps.shards <= 1 || spec.cmd != ps.command {
         return None;
@@ -1837,7 +1931,11 @@ fn node_split_plan(
         crate::suites::shard_lists(d, project, ps, ps.shards),
         crate::suites::lists_partial(ps),
     );
-    Some((jobs, crate::node_split::width(ps.shards, max, running)))
+    Some((
+        jobs,
+        crate::node_split::width(ps.shards, max, running),
+        sc.to_string(),
+    ))
 }
 
 /// What an error from [`run`] starts with when GitHub, not the code, kept the check from running.
@@ -2127,7 +2225,6 @@ fn collect_placed(
     let bound_remote = goes_remote(d, spec);
     // Attached to a node job without queueing: if the node gives it back, what the next place
     // needs is asked for then.
-    let attached = crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_some();
     let mut own: Option<crate::remote::Grant> = None;
     // The check left the runner queue for a node's free unit while it waited: that unit is held,
     // so it runs there, whatever placement would say now that its own unit is counted as used.
@@ -2140,7 +2237,13 @@ fn collect_placed(
             if let Some(r) = node_check(d, spec, id, progress, grant.node(), grant, node_failed) {
                 return r;
             }
-            if attached && own.is_none() && grant.units().is_empty() && grant.giver().is_none() {
+            // Also a check that was never on a node: a run bound for GitHub with no lease behind it
+            // asks for its runner units here, before anything is pushed (#3116).
+            if own.is_none()
+                && grant.units().is_empty()
+                && grant.giver().is_none()
+                && !out_run_recorded(spec)
+            {
                 if let (Some(units), Some(project)) =
                     (pool_units(d, spec), crate::remote::project_of(d, &spec.cwd))
                 {
@@ -2208,6 +2311,16 @@ fn collect_placed(
                 }
             }
             let active_grant = own.as_ref().unwrap_or(grant);
+            // No runner units and no lease to ask for them: nothing is pushed. The check waits
+            // for a node slot or a GitHub runner like one that GitHub gave back.
+            if active_grant.units().is_empty()
+                && active_grant.giver().is_none()
+                && active_grant.node().is_none()
+                && runs_on_github(d, spec).is_some()
+                && !out_run_recorded(spec)
+            {
+                return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
+            }
             if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
                 return r;
             }

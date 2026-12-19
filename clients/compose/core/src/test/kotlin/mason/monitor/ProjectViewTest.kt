@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package mason.monitor
+
+import mason.v1.ProjectCard
+import mason.v1.ProjectHealth
+import mason.v1.ProjectReleaseCard
+import mason.v1.StateCount
+import mason.v1.TestingPauseState
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** Decision 2889: the Project view's card content, colour and address. */
+class ProjectViewTest {
+    private fun card(active: Boolean = true, level: String = "ok", configured: Boolean = true, zero: Boolean = false) = ProjectCard(
+        project = "mason", active = active,
+        health = ProjectHealth(level = level, line = if (level == "ok") "" else "2 tasks failed", open_ = if (level == "ok") "" else "mason://section/failed"),
+        counts = listOf(StateCount(state = "developing", count = 3, label = "Developing"), StateCount(state = "failed", count = if (zero) 0 else 2, label = "Failed")),
+        release = ProjectReleaseCard(configured = configured),
+    )
+
+    private fun owner() = MonitorModel().also { it.connected = true; it.isOwner = true }
+
+    @Test fun toneForInactiveOkWarnAndError() {
+        assertEquals(ProjectCardTone.INACTIVE, ProjectCardTone.of(card(active = false, level = "error")))
+        assertEquals(ProjectCardTone.OK, ProjectCardTone.of(card()))
+        assertEquals(ProjectCardTone.WARN, ProjectCardTone.of(card(level = "warn")))
+        assertEquals(ProjectCardTone.ERROR, ProjectCardTone.of(card(level = "error")))
+    }
+
+    @Test fun zeroCountsAreHidden() {
+        assertEquals(listOf("developing"), ProjectCardContent.of(card(zero = true), true).tiles.map { it.state })
+    }
+
+    @Test fun healthLineOnlyForWarnAndError() {
+        assertEquals("", ProjectCardContent.of(card(), true).healthLine)
+        val e = ProjectCardContent.of(card(level = "error"), true)
+        assertEquals("2 tasks failed", e.healthLine)
+        assertEquals("mason://section/failed", e.healthOpen)
+        assertEquals("2 tasks failed", ProjectCardContent.of(card(active = false, level = "warn"), true).healthLine)
+    }
+
+    @Test fun setUpReleasesWhenNotConfigured() {
+        assertTrue(ProjectCardContent.of(card(configured = false), true).setUpReleases)
+        assertFalse(ProjectCardContent.of(card(configured = true), true).setUpReleases)
+    }
+
+    @Test fun controlsAreHiddenOnAViewerDevice() {
+        val v = ProjectCardContent.of(card(), false)
+        assertFalse(v.showExpress)
+        assertFalse(v.showPause)
+        assertTrue(ProjectCardContent.of(card(), true).showExpress)
+    }
+
+    @Test fun expressShowsAnActivePause() {
+        val c = card().copy(testing_pause = TestingPauseState(active = true, landed = 31, set_size = 84))
+        assertEquals("Resume testing", ProjectCardContent.of(c, true).expressLabel)
+    }
+
+    @Test fun pauseAndResumeSendTheExistingCommands() {
+        val m = owner()
+        val sent = mutableListOf<mason.v1.Command>()
+        m.sender = { sent += it }
+        m.togglePause("mason", paused = false)
+        assertEquals("mason", sent.last().pause?.project)
+        assertEquals("all", sent.last().pause?.mode)
+        m.togglePause("mason", paused = true)
+        assertEquals("mason", sent.last().resume?.project)
+    }
+
+    @Test fun titleFiltersAndGoesHomeAndTileOpensTheSection() {
+        val m = MonitorModel()
+        m.go(Page.Landing)
+        m.showProject("mason")
+        assertEquals("mason", m.project)
+        assertEquals(Page.Home, m.page)
+        m.openProjectState("mason", "failed")
+        assertEquals(Page.Section("failed"), m.page)
+    }
+
+    @Test fun projectsAddressRoundTrips() {
+        assertEquals("mason://projects", Page.Projects.url)
+        assertEquals(Page.Projects, Page.from("mason://projects"))
+        var h = NavHistory().go(Page.Projects)
+        assertEquals(Page.Projects, h.current)
+        h = h.goBack()
+        assertEquals(Page.Home, h.current)
+        h = h.goForward()
+        assertEquals(Page.Projects, h.current)
+    }
+
+    @Test fun thePageSubscribesToTheProjectsView() {
+        val m = MonitorModel()
+        m.go(Page.Projects)
+        assertTrue(mason.v1.ViewKind.PROJECTS in MonitorConnection.subscribeMessage(m).subscribe!!.views)
+    }
+
+    @Test fun theButtonHasItsTagAndHint() {
+        assertEquals("nav:projects", ProjectCardContent.BUTTON_TAG)
+        assertEquals("Project view: every project as a card, with its task counts, releases, health and controls", ProjectCardContent.BUTTON_HINT)
+    }
+
+    // Task 3061: the CI card.
+
+    private fun ci(state: String, url: String = "https://github.com/o/r/actions/runs/7") =
+        mason.v1.CiStatus(state = state, url = url, sha = "0374173abcdef", line = "CI $state")
+
+    @Test fun ciCardToneIsRedOnlyForRed() {
+        for (state in listOf("green", "running", "rerunning", "unknown", "none")) {
+            assertFalse(CiCardTone.of(state).redBackground, state)
+        }
+        assertTrue(CiCardTone.of("red").redBackground)
+        assertEquals(CiCardTone.GREEN, CiCardTone.of("green"))
+        assertEquals(CiCardTone.RERUNNING, CiCardTone.of("rerunning"))
+        assertEquals(CiCardTone.UNKNOWN, CiCardTone.of("something new"))
+    }
+
+    @Test fun ciCardLinkIsTheUrlAndAbsentWhenEmpty() {
+        val c = CiCardContent.of(ci("red"))
+        assertEquals("https://github.com/o/r/actions/runs/7", c.link)
+        assertEquals("0374173", c.sha)
+        assertEquals("Red", c.word)
+        assertNull(CiCardContent.of(ci("green", url = "")).link)
+        assertNull(CiCardContent.of(ci("none")).link)
+        assertEquals("No CI configured", CiCardContent.of(ci("none")).word)
+    }
+
+    @Test fun ciCardAgeAndCardWithoutCiField() {
+        val c = CiCardContent.of(ci("green").copy(since_ms = 1_000_000_000L - 300_000L), nowMs = 1_000_000_000L)
+        assertEquals("5 min ago", c.age)
+        // A card from a daemon that sends no `ci` reads as no CI, and the project card's tone is untouched.
+        val p = ProjectCardContent.of(card(), true)
+        assertEquals(CiCardTone.NONE, p.ci.tone)
+        assertEquals(ProjectCardTone.OK, p.tone)
+    }
+}

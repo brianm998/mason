@@ -81,29 +81,92 @@ fn a_skipped_batch_whose_unit_tests_pass_lands_and_a_batch_with_testing_does_not
     assert!(w.on_main("x/red.fast"));
 }
 
+/// What one look at a landing wait found: both landed, either was sent back (it never lands
+/// now, so the wait ends), or neither yet.
+fn landing_poll(w: &W, tasks: &[TaskId]) -> Poll {
+    if tasks.iter().all(|t| w.landed(*t)) {
+        return Poll::Done;
+    }
+    for t in tasks {
+        if let Some(why) = w.sent_back(*t) {
+            return Poll::Never(format!("task {t} was sent back: {why}"));
+        }
+    }
+    Poll::Pending
+}
+
+/// Every batch the world has run, with its phase, note and steps: what a wait that gave up says.
+fn batch_report(w: &W) -> String {
+    let mut out = String::new();
+    for b in w.d.store.batches(None, 20).unwrap_or_default() {
+        out.push_str(&format!(
+            "batch {}: phase {} tasks [{}] landed [{}] parked [{}] round {} note {:?}\n",
+            b.id, b.phase, b.tasks, b.landed, b.parked, b.round, b.note
+        ));
+        for st in w.d.store.batch_steps(b.id).unwrap_or_default() {
+            out.push_str(&format!(
+                "  step {} round {} outcome {:?} open {}\n",
+                st.step,
+                st.round,
+                st.outcome,
+                st.left_at.is_none()
+            ));
+        }
+    }
+    out
+}
+
+fn immune(w: &W, t: TaskId) {
+    mason_daemon::suites::skip(
+        &w.d,
+        t,
+        mason_daemon::suites::ALL_TESTS,
+        "fast track",
+        "brian",
+        false,
+    )
+    .unwrap();
+}
+
 #[test]
 fn an_immune_batch_runs_no_test_tier_and_lands_what_the_fast_tier_would_have_parked() {
     // The same pair as above, red together in the fast tier; both made immune to testing (a
     // fast track whose testing happens later), so no tier runs and the floor's build lands them.
-    let w = world_built_fast("window = \"20m\"\nmax_size = 2\n", &[], true);
-    let immune = |w: &W, t: TaskId| {
-        mason_daemon::suites::skip(
-            &w.d,
-            t,
-            mason_daemon::suites::ALL_TESTS,
-            "fast track",
-            "brian",
-            false,
-        )
-        .unwrap();
-    };
+    // One task per batch (max_size = 1): a batch of two waited for a second admission that the
+    // first batch's landing never matched, and the second task then sat out the 20 m window.
+    // The second batch is built on the first's push, so it still holds the whole pair. The
+    // ceiling is 300 s: landing needs seconds; the wait ends at once if either task is sent back.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
     let left = w.task_with("left", &[("x/joint.a", "1")], immune);
     let right = w.task_with("right", &[("x/joint.b", "1")], immune);
-    wait_for("both to land", 120, || w.landed(left) && w.landed(right));
+    let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
+    assert!(
+        r.is_ok(),
+        "{}\n{}\n{}\n{}\n{}",
+        r.unwrap_err(),
+        describe_task(&w.d, left),
+        describe_task(&w.d, right),
+        batch_report(&w),
+        w.fast_tier_logs()
+    );
     assert!(w.on_main("x/joint.a") && w.on_main("x/joint.b"));
     // The full run is still owed.
     for t in [left, right] {
         let debts = w.d.store.debts(Some(t.0), false).unwrap();
         assert!(debts.iter().any(|x| x.scope == "tests:all"), "{debts:?}");
     }
+}
+
+#[test]
+fn a_parked_batch_ends_the_wait_at_once() {
+    // Testing skipped (not immune): the second batch, built on the first's push, holds the pair
+    // and the fast tier is red, so it is sent back. The wait must say so instead of sitting out
+    // its ceiling.
+    let w = world_built_fast("window = \"20m\"\nmax_size = 1\n", &[], true);
+    let left = w.task_with("left", &[("x/joint.a", "1")], skip_testing);
+    let right = w.task_with("right", &[("x/joint.b", "1")], skip_testing);
+    let r = try_wait("both to land", 300, 50, || landing_poll(&w, &[left, right]));
+    let err = r.expect_err("a parked batch does not land");
+    assert!(err.contains("gave up waiting"), "{err}");
+    assert!(!err.contains("timed out"), "{err}");
 }
