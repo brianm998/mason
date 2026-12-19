@@ -921,6 +921,14 @@ pub struct NodesCfg {
     /// `[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's
     /// expected finish is within this many percent of GitHub's (#3127).
     pub node_prefer_pct: u32,
+    /// `[order] landing_lookahead_s`: a task whose test step should end within this many
+    /// seconds reserves the runner units its landing is expected to need (#3142).
+    pub landing_lookahead_s: u64,
+    /// `[order] release_lookahead_s`: the same for a release.
+    pub release_lookahead_s: u64,
+    /// `[order] reserve_max_units`: the most units the dynamic reserve holds. 0 (the default)
+    /// keeps the static `[remote_runs] landing_units`.
+    pub reserve_max_units: u32,
     /// `home_wait = 300`: how long a step's home node may stay full before the step moves its
     /// home (to another node, else GitHub) for the rest of the step (#3155).
     pub home_wait_s: u64,
@@ -958,6 +966,9 @@ impl Default for NodesCfg {
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
             node_prefer_pct: NODE_PREFER_PCT,
+            landing_lookahead_s: 600,
+            release_lookahead_s: 600,
+            reserve_max_units: 0,
             home_wait_s: HOME_WAIT_S,
         }
     }
@@ -1038,6 +1049,25 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 .as_integer()
                 .filter(|n| (0..=1000).contains(n))
                 .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
+                as u32;
+        }
+        for (key, slot) in [
+            ("landing_lookahead_s", &mut cfg.landing_lookahead_s),
+            ("release_lookahead_s", &mut cfg.release_lookahead_s),
+        ] {
+            if let Some(v) = t.get(key) {
+                *slot = v
+                    .as_integer()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| format!("daemon.toml: order.{key} must be a whole number of seconds"))?
+                    as u64;
+            }
+        }
+        if let Some(v) = t.get("reserve_max_units") {
+            cfg.reserve_max_units = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.reserve_max_units must be a whole number from 0 to 1000")?
                 as u32;
         }
     }
@@ -3716,6 +3746,23 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
 }
 
 impl ProjectCfg {
+    /// A warning when the project is locked to one adapter or one account, so a task waiting at
+    /// its limit cannot move. Never a refusal (task 3111).
+    pub fn lock_warning(&self) -> Option<String> {
+        let a = self.agent();
+        let what = if let Some(acc) = &a.account {
+            format!("account {acc}")
+        } else if a.agents_explicit && a.adapters().len() == 1 {
+            a.adapters()[0].name().to_string()
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
+            self.id, self.id
+        ))
+    }
+
     /// One line per adapter the project's steps may run on, preferred first, saying which
     /// protections its steps run under (task 2195). For `mason doctor` and `mason project show`.
     pub fn agents_report(&self) -> Vec<String> {

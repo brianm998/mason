@@ -582,18 +582,77 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
             ..Default::default()
         });
     };
-    let set = src.commit_runs(&newest.sha).ok()?;
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
         never: vec![],
     };
+    let set = src.commit_runs(&newest.sha).ok()?;
+    let (mut sha, mut since, mut set) = (newest.sha.clone(), newest.created_ms, set);
+    let mut superseded = None;
+    if card_superseded(src, &set, &which) {
+        // Only cancelled by a newer push: nothing failed. Read the newest commit whose runs
+        // finished any other way; when there is none, the newest stays as read.
+        let mut seen = vec![newest.sha.clone()];
+        let mut older: Vec<&ActionsRun> = runs.iter().filter(|a| a.event == "push").collect();
+        older.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        for a in older {
+            if seen.contains(&a.sha) {
+                continue;
+            }
+            seen.push(a.sha.clone());
+            let Ok(prev) = src.commit_runs(&a.sha) else {
+                continue;
+            };
+            if card_superseded(src, &prev, &which) {
+                continue;
+            }
+            superseded = Some(newest.sha.clone());
+            (sha, since, set) = (a.sha.clone(), a.created_ms, prev);
+            break;
+        }
+    }
     let mut infra = BTreeMap::new();
     for run in crate::releases::ci_read::red_runs(&set, &which) {
         if !run.id.is_empty() {
             infra.insert(run.id.clone(), src.red_jobs(&run.id, &run.workflow));
         }
     }
-    Some(crate::ci_card::fold(&newest.sha, &set, &which, &infra, newest.created_ms, now))
+    let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
+    if let Some(s) = superseded {
+        card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
+    }
+    Some(card)
+}
+
+/// Whether the runs that count for a commit were all cancelled and none of them was cut off at
+/// its time limit: a newer push superseded them and nothing failed. The judge for releases
+/// (`judge_runs`) is unchanged; only the card reads this.
+fn card_superseded(
+    src: &dyn Source,
+    set: &[CommitRun],
+    which: &crate::releases::ci_read::Which,
+) -> bool {
+    let mine: Vec<&CommitRun> = set
+        .iter()
+        .filter(|r| crate::releases::ci_read::counts(r, which))
+        .collect();
+    if mine.is_empty()
+        || !mine
+            .iter()
+            .all(|r| r.status == "completed" && r.conclusion.as_deref() == Some("cancelled"))
+    {
+        return false;
+    }
+    // A run that says "cancelled" with a job at its time limit is a timeout, not a supersede.
+    !mine.iter().any(|r| {
+        let Ok(id) = r.id.parse::<u64>() else {
+            return false;
+        };
+        src.jobs(id).unwrap_or_default().iter().any(|j| {
+            j.conclusion.as_deref() == Some("cancelled")
+                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
+        })
+    })
 }
 
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
@@ -1719,5 +1778,114 @@ mod tests {
         // Only a cancelled job is looked at.
         let c = job_conclusion(Some("failure"), Some("failure"), || panic!("not read"));
         assert_eq!(c.as_deref(), Some("failure"));
+    }
+
+    struct CardSrc {
+        by_sha: Vec<(&'static str, Vec<CommitRun>)>,
+        timeout: bool,
+    }
+    impl Source for CardSrc {
+        fn runs(&self, _: &str) -> Result<Vec<ActionsRun>, String> {
+            Ok(vec![])
+        }
+        fn jobs(&self, _: u64) -> Result<Vec<ActionsJob>, String> {
+            Ok(vec![ActionsJob {
+                id: 7,
+                name: "j".into(),
+                conclusion: Some("cancelled".into()),
+                status: "completed".into(),
+            }])
+        }
+        fn log_tail(&self, _: u64) -> Option<String> {
+            None
+        }
+        fn annotations(&self, _: u64) -> Option<String> {
+            self.timeout.then(|| NOTE.to_string())
+        }
+        fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+            Ok(self
+                .by_sha
+                .iter()
+                .find(|(s, _)| *s == sha)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    fn crun(wf: &str, status: &str, conc: Option<&str>, id: &str) -> CommitRun {
+        CommitRun {
+            workflow: wf.into(),
+            path: String::new(),
+            event: "push".into(),
+            status: status.into(),
+            conclusion: conc.map(String::from),
+            url: format!("https://github.com/o/r/actions/runs/{id}"),
+            id: id.into(),
+            attempt: 1,
+        }
+    }
+
+    fn arun(id: u64, sha: &str, at: u64) -> ActionsRun {
+        ActionsRun {
+            id,
+            workflow: "CI".into(),
+            sha: sha.into(),
+            url: String::new(),
+            created_ms: at,
+            conclusion: None,
+            event: "push".into(),
+        }
+    }
+
+    fn card(prev: &str, timeout: bool) -> crate::ci_card::Reading {
+        let cancelled = vec![
+            crun("CI", "completed", Some("cancelled"), "1"),
+            crun("mason-cache", "completed", Some("cancelled"), "2"),
+        ];
+        let src = CardSrc {
+            by_sha: vec![
+                ("e600873217", cancelled),
+                ("6fe2f5fe9f", vec![crun("CI", "completed", Some(prev), "3")]),
+            ],
+            timeout,
+        };
+        let runs = vec![arun(1, "e600873217", 200), arun(3, "6fe2f5fe9f", 100)];
+        let r = rules::Rules {
+            workflows: vec![],
+            exclude: vec![],
+            gate: None,
+            agreement: 2,
+            red_ticket_after_ms: 0,
+            max_open_auto: 0,
+            freeze_on_gate: false,
+            auto_approve: false,
+            auto_approve_max: 0,
+            auto_revert: false,
+            dry_run: true,
+            max_reverts_per_day: 0,
+        };
+        read_card(&src, &r, &runs, 500).unwrap()
+    }
+
+    #[test]
+    fn a_superseded_commit_shows_the_last_finished_reading() {
+        let c = card("success", false);
+        assert_eq!(c.state, "green");
+        assert_eq!(c.line, "CI green on 6fe2f5f (e600873 superseded)");
+        assert_eq!(c.sha, "6fe2f5fe9f");
+    }
+
+    #[test]
+    fn a_superseded_commit_after_a_red_shows_red() {
+        let c = card("failure", false);
+        assert_eq!(c.state, "red");
+        assert!(c.line.contains("(e600873 superseded)"), "{}", c.line);
+    }
+
+    #[test]
+    fn a_cancel_at_the_time_limit_is_still_red() {
+        let c = card("success", true);
+        assert_eq!(c.state, "red");
+        assert_eq!(c.sha, "e600873217");
     }
 }

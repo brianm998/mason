@@ -14,8 +14,8 @@ need=(
   scope::tests::s2311_expand_build_folds_plain_package_groups_into_one_no_run
   scope::tests::s2311_only_name_only_groups_are_plain
   scope::tests::s2311_member_names_are_the_workspace_members
-  suites::narrow_batch_tests::s2311_a_batch_touching_every_members_manifest_runs_whole
-  suites::narrow_batch_tests::s2311_a_batch_of_two_of_three_crates_runs_them_in_one_command
+  suites::narrow::narrow_batch_tests::s2311_a_batch_touching_every_members_manifest_runs_whole
+  suites::narrow::narrow_batch_tests::s2311_a_batch_of_two_of_three_crates_runs_them_in_one_command
 )
 for t in "${need[@]}"; do
   grep -qE "^test ${t} \.\.\. ok$" "$tmp/out" || { echo "did not run or did not pass: $t" >&2; exit 1; }

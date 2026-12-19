@@ -619,18 +619,18 @@ description = "The Project view (mason://projects): one card per registered proj
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
-android_reason = "The page is desktop-first: the Android phone app gets it in a follow-up"
-platform_reason = "The page is desktop-first: the phones (iPhone, iPad and Android) get it in a follow-up; the Mac and Compose desktop monitors have it"
+android = "done"
+android_reason = "The Android phone has the page read-only: counts (tiles wrap), health, CI, releases and the placement text; no Express, Pause or placement change"
+platform_reason = "The iPhone and iPad get the page in a follow-up; the Mac and Compose desktop monitors have it with its controls, and the Android phone has it read-only (no Express, Pause or placement change)"
 
 [feature.project-ci-card]
 description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red, and a project with no CI says so"
 swift = "done"
 compose = "done"
 ios = "todo"
-android = "todo"
-android_reason = "The Project view is desktop-first: the Android phone app gets it in a follow-up"
-platform_reason = "The Project view is desktop-first: the phones (iPhone, iPad and Android) get it in a follow-up; the Mac and Compose desktop monitors have it"
+android = "done"
+android_reason = "The Android phone's read-only Project view shows the CI card line"
+platform_reason = "The iPhone and iPad get the Project view in a follow-up; the Mac, Compose desktop and Android phone have the CI card"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"

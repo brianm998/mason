@@ -27,6 +27,16 @@ fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     w.task("one", &[("x/one.txt", "1")]);
     let p = w.d.project_id_by_name("scratch").unwrap();
     wait_for("a batch to run", 90, || w.d.landing().running_batches(p) == 1);
+    // The batch counts as running before its row is written, and the coordinator rewrites the
+    // row's round and phase as it starts: wait until it sits in its first verification, where
+    // the blocking suite holds it and nothing writes the row again.
+    wait_for("the batch to be verifying in round 1", 60, || {
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .first()
+            .is_some_and(|b| b.phase == "verifying" && b.round >= 1)
+    });
     let b = w.d.store.batches(Some("scratch"), 10).unwrap().remove(0);
     w.d.store.set_batch_round(b.id, 2).unwrap();
     w.d.store

@@ -49,7 +49,7 @@ s2207 mason-daemon --test it weakening_answer
 s2211 mason-daemon --test it weakening_answer
 s2228 mason-daemon --lib provider_level:: pressure:: providers::
 s2242 mason-daemon --lib proxy:: providers::
-s2279 mason-daemon --bin masond autoquarantine::
+s2279 mason-daemon --lib autoquarantine::
 s2279 mason-daemon --test it flaky_probation::
 s2285 mason-daemon --test it landing_client_tier::
 s2312 mason-daemon --test it landing_split_recheck::

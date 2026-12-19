@@ -20,9 +20,17 @@ if [ -z "${CC_x86_64_pc_windows_msvc:-}" ] && [ "$(uname -s)" != MINGW64_NT ] &&
 fi
 cargo check -q --workspace --all-targets --target "$target"
 
-# nix is Unix-only: it must not appear in the Windows dependency tree.
-if cargo tree --workspace --target "$target" -e normal,build,dev --prefix none 2>/dev/null | grep -q '^nix '; then
+# nix is Unix-only: it must not appear in the Windows dependency tree. Build-dependencies are left
+# out of the walk: a build script runs on the machine that builds, so cargo compiles its
+# dependencies (mason-modlist, and the workspace-hack beneath it) for that host, and on a Linux or
+# macOS machine that host has nix. What is built for Windows is the normal and dev edges.
+if cargo tree --workspace --target "$target" -e normal,dev --prefix none 2>/dev/null | grep -q '^nix '; then
   echo "FAILED: nix is in the Windows dependency tree" >&2
+  exit 1
+fi
+# The same walk for a Unix target finds nix, so the check above cannot pass by finding nothing.
+if ! cargo tree --workspace --target x86_64-unknown-linux-gnu -e normal,dev --prefix none 2>/dev/null | grep -q '^nix '; then
+  echo "FAILED: nix is missing from the Linux dependency tree: the Windows check proves nothing" >&2
   exit 1
 fi
 # The platform crate's Unsupported errors and helpers are tested on every system.

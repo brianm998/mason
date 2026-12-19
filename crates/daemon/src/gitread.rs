@@ -43,86 +43,267 @@ fn safe_path(p: &str) -> Result<&str, String> {
     }
 }
 
-const FORMS: &str = "git_read forms: `show <rev>:<path>`, `log [-n N] [<rev>] [-- <path>]`, \
-                     `diff <rev>..<rev> [-- <path>]`, `blame <rev> -- <path>`, `grep <pattern> <rev>`";
+const FORMS: &str = "git_read forms: `show <rev>:<path>`, \
+`log [-n N | -N] [--oneline] [--format=<fixed>] [<rev>] [-- <path>...]`, \
+`diff <rev>..<rev> [--stat] [-- <path>...]`, `blame <rev> -- <path>`, \
+`grep [-i] [-w] [-l] [-e <pattern> | <pattern>] <rev> [-- <path>...]`";
+
+const SHOW_FORM: &str = "show <rev>:<path>";
+const LOG_FORM: &str = "log [-n N | -N] [--oneline] [--format=<fixed>] [<rev>] [-- <path>...]";
+const DIFF_FORM: &str = "diff <rev>..<rev> [--stat] [-- <path>...]";
+const BLAME_FORM: &str = "blame <rev> -- <path>";
+const GREP_FORM: &str = "grep [-i] [-w] [-l] [-e <pattern> | <pattern>] <rev> [-- <path>...]";
+
+/// The most paths one call holds.
+const MAX_PATHS: usize = 10;
+
+/// The `--format=` values `log` accepts.
+const LOG_FORMATS: &[&str] = &[
+    "oneline", "short", "medium", "%h", "%H", "%s", "%h %s", "%H %s", "%h %an %s", "%h %ad %s",
+];
+
+/// Split like a shell would, with quotes and backslashes but no expansion of any kind.
+fn split_shell(s: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut has = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if has {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            '\'' => {
+                has = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => return Err("an unterminated quote".into()),
+                    }
+                }
+            }
+            '"' => {
+                has = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(c @ ('"' | '\\')) => cur.push(c),
+                            Some(c) => {
+                                cur.push('\\');
+                                cur.push(c);
+                            }
+                            None => return Err("an unterminated quote".into()),
+                        },
+                        Some(c) => cur.push(c),
+                        None => return Err("an unterminated quote".into()),
+                    }
+                }
+            }
+            '\\' => {
+                has = true;
+                match chars.next() {
+                    Some(c) => cur.push(c),
+                    None => cur.push('\\'),
+                }
+            }
+            c => {
+                has = true;
+                cur.push(c);
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// Push `--` and the checked paths, if there are any.
+fn push_paths(out: &mut Vec<String>, paths: &[String]) -> Result<(), String> {
+    if paths.len() > MAX_PATHS {
+        return Err(format!("at most {MAX_PATHS} paths"));
+    }
+    if !paths.is_empty() {
+        out.push("--".into());
+        for p in paths {
+            out.push(safe_path(p)?.into());
+        }
+    }
+    Ok(())
+}
 
 /// The git arguments of one `command`, or why it is refused.
 pub fn parse(command: &str) -> Result<Vec<String>, String> {
-    let t: Vec<&str> = command.split_whitespace().collect();
-    let Some((&sub, rest)) = t.split_first() else {
+    let t = match split_shell(command) {
+        Ok(t) => t,
+        Err(e) => return Err(format!("{e}. {FORMS}")),
+    };
+    let Some((sub, rest)) = t.split_first() else {
         return Err(FORMS.into());
     };
-    let refuse = |why: String| Err(format!("{why}. {FORMS}"));
-    let mut out: Vec<String> = vec![sub.into()];
-    match (sub, rest) {
-        ("show", [spec]) => {
-            let Some((rev, path)) = spec.split_once(':') else {
-                return refuse("show takes <rev>:<path>".into());
-            };
-            let rev = safe_rev(rev)?;
-            let path = safe_path(path)?;
-            out.push(format!("{rev}:{path}"));
+    let sub = sub.as_str();
+    let form = match sub {
+        "show" => SHOW_FORM,
+        "log" => LOG_FORM,
+        "diff" => DIFF_FORM,
+        "blame" => BLAME_FORM,
+        "grep" => GREP_FORM,
+        other => {
+            return Err(format!("`{other}` is refused: git_read only reads. {FORMS}"));
         }
-        ("log", rest) => {
-            let mut i = 0;
+    };
+    let bad = |why: &str| -> String { format!("{sub}: {why}. Accepted form: `{form}`") };
+    let mut out: Vec<String> = vec![sub.into()];
+    // Split at the first `--`: before it flags and words, after it paths.
+    let (head, paths): (&[String], &[String]) = match rest.iter().position(|a| a == "--") {
+        Some(i) => (&rest[..i], &rest[i + 1..]),
+        None => (rest, &[]),
+    };
+    match sub {
+        "show" => {
+            let [spec] = rest else {
+                return Err(bad("wrong arguments"));
+            };
+            let Some((rev, path)) = spec.split_once(':') else {
+                return Err(bad("takes <rev>:<path>"));
+            };
+            out.push(format!("{}:{}", safe_rev(rev)?, safe_path(path)?));
+        }
+        "log" => {
             out.push("--no-color".into());
-            let mut n = 50;
-            if rest.first() == Some(&"-n") {
-                n = rest
-                    .get(1)
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .filter(|v| *v >= 1)
-                    .ok_or("log -n takes a number")?
-                    .min(MAX_LOG);
-                i = 2;
-            }
-            out.push(format!("-n{n}"));
-            if let Some(r) = rest.get(i).filter(|r| **r != "--") {
-                out.push(safe_rev(r)?.into());
+            let mut n: Option<u32> = None;
+            let mut fmt: Option<String> = None;
+            let mut rev: Option<&str> = None;
+            let mut i = 0;
+            while i < head.len() {
+                let a = head[i].as_str();
+                if a == "-n" {
+                    i += 1;
+                    n = Some(
+                        head.get(i)
+                            .and_then(|v| v.parse::<u32>().ok())
+                            .filter(|v| *v >= 1)
+                            .ok_or_else(|| bad("-n takes a number"))?
+                            .min(MAX_LOG),
+                    );
+                } else if a.len() > 1
+                    && a.starts_with('-')
+                    && a[1..].bytes().all(|b| b.is_ascii_digit())
+                {
+                    n = Some(
+                        a[1..]
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|v| *v >= 1)
+                            .ok_or_else(|| bad("-N takes a positive number"))?
+                            .min(MAX_LOG),
+                    );
+                } else if a == "--oneline" {
+                    fmt = Some("--oneline".into());
+                } else if let Some(f) = a.strip_prefix("--format=") {
+                    if !LOG_FORMATS.contains(&f) {
+                        return Err(bad(&format!(
+                            "--format takes one of {}",
+                            LOG_FORMATS.join(" | ")
+                        )));
+                    }
+                    fmt = Some(a.to_string());
+                } else if a.starts_with('-') {
+                    return Err(bad(&format!("`{a}` is not accepted")));
+                } else if rev.is_none() {
+                    rev = Some(a);
+                } else {
+                    return Err(bad("unexpected arguments"));
+                }
                 i += 1;
             }
-            match &rest[i.min(rest.len())..] {
-                [] => {}
-                ["--", path] => {
-                    out.push("--".into());
-                    out.push(safe_path(path)?.into());
-                }
-                _ => return refuse("log: unexpected arguments".into()),
+            out.push(format!("-n{}", n.unwrap_or(50)));
+            out.extend(fmt);
+            if let Some(r) = rev {
+                out.push(safe_rev(r)?.into());
             }
+            push_paths(&mut out, paths).map_err(|e| bad(&e))?;
         }
-        ("diff", [range, tail @ ..]) => {
-            let Some((a, b)) = range.split_once("..") else {
-                return refuse("diff takes <rev>..<rev>".into());
+        "diff" => {
+            let mut range: Option<&str> = None;
+            let mut stat = false;
+            for a in head {
+                if a == "--stat" {
+                    stat = true;
+                } else if a.starts_with('-') || range.is_some() {
+                    return Err(bad("unexpected arguments"));
+                } else {
+                    range = Some(a);
+                }
+            }
+            let Some((a, b)) = range.and_then(|r| r.split_once("..")) else {
+                return Err(bad("takes <rev>..<rev>"));
             };
             if b.starts_with('.') {
-                return refuse("diff takes <rev>..<rev>".into());
+                return Err(bad("takes <rev>..<rev>"));
+            }
+            if stat {
+                out.push("--stat".into());
             }
             out.push(format!("{}..{}", safe_rev(a)?, safe_rev(b)?));
-            match tail {
-                [] => {}
-                ["--", path] => {
-                    out.push("--".into());
-                    out.push(safe_path(path)?.into());
-                }
-                _ => return refuse("diff: unexpected arguments".into()),
-            }
+            push_paths(&mut out, paths).map_err(|e| bad(&e))?;
         }
-        ("blame", [rev, "--", path]) => {
+        "blame" => {
+            let ([rev], [path]) = (head, paths) else {
+                return Err(bad("wrong arguments"));
+            };
             out.push(safe_rev(rev)?.into());
             out.push("--".into());
             out.push(safe_path(path)?.into());
         }
-        ("grep", [pattern, rev]) => {
-            if pattern.starts_with('-') {
-                return refuse("a grep pattern cannot start with `-`".into());
+        _ => {
+            // grep
+            let mut flags = String::new();
+            let mut pattern: Option<&str> = None;
+            let mut words: Vec<&str> = Vec::new();
+            let mut i = 0;
+            while i < head.len() {
+                let a = head[i].as_str();
+                if a == "-e" {
+                    i += 1;
+                    let Some(p) = head.get(i).filter(|_| pattern.is_none()) else {
+                        return Err(bad("-e takes one pattern"));
+                    };
+                    pattern = Some(p);
+                } else if a.len() > 1
+                    && a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a[1..].chars().all(|c| "iwln".contains(c))
+                {
+                    for c in a[1..].chars() {
+                        if c != 'n' && !flags.contains(c) {
+                            flags.push(c);
+                        }
+                    }
+                } else if a.starts_with('-') {
+                    return Err(bad(&format!(
+                        "`{a}` is not accepted; a pattern that starts with `-` goes after -e"
+                    )));
+                } else {
+                    words.push(a);
+                }
+                i += 1;
             }
-            out.extend(["-n".into(), "-I".into(), "-e".into(), (*pattern).into()]);
-            out.push(safe_rev(rev)?.into());
+            let (pat, rev) = match (pattern, words.as_slice()) {
+                (Some(p), [rev]) => (p, *rev),
+                (None, [p, rev]) => (*p, *rev),
+                _ => return Err(bad("wrong arguments")),
+            };
+            out.extend(["-n".into(), "-I".into()]);
+            out.extend(flags.chars().map(|c| format!("-{c}")));
+            out.extend(["-e".into(), pat.into(), safe_rev(rev)?.into()]);
+            push_paths(&mut out, paths).map_err(|e| bad(&e))?;
         }
-        ("show" | "diff" | "blame" | "grep", _) => {
-            return refuse(format!("{sub}: wrong arguments"))
-        }
-        (other, _) => return refuse(format!("`{other}` is refused: git_read only reads")),
     }
     Ok(out)
 }
@@ -170,6 +351,58 @@ mod tests {
             "grep foo origin/develop",
         ] {
             assert!(parse(c).is_ok(), "{c}: {:?}", parse(c));
+        }
+    }
+
+    #[test]
+    fn grep_takes_flags_paths_and_a_quoted_pattern() {
+        let a = parse("grep -n -i \"fn foo\" origin/develop -- crates/a.rs crates/b.rs").unwrap();
+        assert_eq!(
+            a,
+            [
+                "grep", "-n", "-I", "-i", "-e", "fn foo", "origin/develop", "--", "crates/a.rs",
+                "crates/b.rs"
+            ]
+        );
+        let b = parse("grep -w -l -e '-x y' HEAD").unwrap();
+        assert_eq!(b, ["grep", "-n", "-I", "-w", "-l", "-e", "-x y", "HEAD"]);
+        assert!(parse("grep foo HEAD -- ../x").is_err());
+        assert!(parse("grep '\"unterminated HEAD").is_err());
+        let e = parse("grep -P foo HEAD").unwrap_err();
+        assert!(e.contains("grep ["), "{e}");
+        assert!(!e.contains("blame"), "{e}");
+    }
+
+    #[test]
+    fn log_takes_oneline_a_count_and_several_paths() {
+        let a = parse("log --oneline -5 origin/develop -- a.rs b.rs").unwrap();
+        assert_eq!(
+            a,
+            ["log", "--no-color", "-n5", "--oneline", "origin/develop", "--", "a.rs", "b.rs"]
+        );
+        assert!(parse("log origin/develop --format=%h").is_ok());
+        assert!(parse("log --format=%x00").is_err());
+        let d = parse("diff --stat a..b -- x y").unwrap();
+        assert_eq!(d, ["diff", "--stat", "a..b", "--", "x", "y"]);
+        let many = format!("log -- {}", ["p"; 11].join(" "));
+        assert!(parse(&many).is_err());
+    }
+
+    #[test]
+    fn nothing_that_writes_or_pages_is_accepted() {
+        for c in [
+            "log --output=/tmp/x",
+            "log -O/tmp/x",
+            "diff a..b --ext-diff",
+            "diff --no-index a b",
+            "diff a..b --output /tmp/x",
+            "grep -O foo HEAD",
+            "grep --open-files-in-pager=x foo HEAD",
+            "-c core.pager=x log",
+            "log -c core.pager=x",
+            "show -c:a",
+        ] {
+            assert!(parse(c).is_err(), "{c}");
         }
     }
 

@@ -5,4 +5,4 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo test -q -p mason-daemon --lib park_tests
-cargo test -q -p mason-definition park_extra
+cargo test -q -p mason-daemon --lib park_extra
