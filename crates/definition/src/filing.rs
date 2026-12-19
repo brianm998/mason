@@ -5,7 +5,12 @@
 
 use std::collections::BTreeMap;
 
+use mason_core::testing_level::TestingLevel;
+
 pub const LABEL_EXPLORED: &str = "mason:explored";
+/// Front matter keys for the testing level (#3302).
+pub const TESTING: &str = "testing";
+pub const TESTING_OVERRIDE: &str = "testing_override";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Filing {
@@ -71,6 +76,32 @@ pub fn refuse_run_on_claim(filing: &Filing) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// The testing level a filing asks for in its front matter (`testing: smoke`), if any. An
+/// unknown word is refused with the vocabulary (#3302).
+pub fn testing_claim(filing: &Filing) -> Result<Option<TestingLevel>, String> {
+    match filing.front_matter.get(TESTING) {
+        None => Ok(None),
+        Some(v) => TestingLevel::parse(v).map(Some),
+    }
+}
+
+/// Whether the filing claims `testing_override: true` in its front matter. Only the owner's own
+/// filing may (`from_owner`); from a tracker or an agent it is refused, while the level itself is
+/// accepted. The owner's CLI and requests use `--testing-override` / `testing_override`.
+pub fn testing_override_claim(filing: &Filing, from_owner: bool) -> Result<bool, String> {
+    match filing.front_matter.get(TESTING_OVERRIDE) {
+        None => Ok(false),
+        Some(v) if !truthy(v) => Ok(false),
+        Some(_) if from_owner => Ok(true),
+        Some(_) => Err(
+            "`testing_override` cannot be claimed in a filing from a tracker or an agent; \
+             only the owner sets it, with `mason task add --testing-override` or \
+             `mason task testing <id> <level> --override`"
+                .into(),
+        ),
+    }
 }
 
 /// Remove fenced code blocks and inline code spans: text in them is quoted, not said.
@@ -268,6 +299,23 @@ a task's own. If it changes `.github/workflows/**` (or any other protected path)
 waits for the owner (`mason task approve-protected <id>`), and then its own checks run
 the workflows it changed. Nothing pushes to a base branch outside the pipeline.
 
+TESTING
+Say how much testing a task needs, with one word:
+
+  none     lint and the build only; no test targets
+  smoke    lint, build and the smoke set (.mason/smoke-tests.txt)
+  medium   the default: tests selected for the changed files, plus the smoke set
+  full     full regression: the whole workspace, the regression set, all exit scripts
+
+  mason task add --testing smoke \"Title\"        or  testing: smoke  in front matter
+  mason task testing <id> <level> [--override]   the owner changes it before testing starts
+
+The selector may widen a level from the changed files, never narrow it below what was
+filed. `--testing-override` (the owner only) makes the level exact. Pick the level from
+what the task changes: a typo in one label is `smoke`; a change to landing's merge rule is
+`full`. If it is not clear, ask before filing; a filer that cannot ask uses `medium`.
+See docs/testing-levels.md.
+
 ORDER
 Say a task waits for others:  mason task add --after 3,4 \"Title\"
 On a tracker, GitHub's \"blocked by\" relationship counts, and so does a body line
@@ -284,6 +332,10 @@ approach and the acceptance criteria), mark it explored so the pipeline skips
 its exploring step: pass `explored: true` to `file_proposal`, or `--explored` to
 `mason task add`, or put `explored: true` in the task's front matter. Only do
 this when the task body really is the plan. Run `mason help filing` for details.
+
+Say how much testing the task needs with `testing: none|smoke|medium|full` (front
+matter, `--testing` on `mason task add`). Pick it from what the task changes; use
+`medium` when you cannot tell. See `docs/testing-levels.md`.
 ";
 
 #[cfg(test)]
@@ -296,6 +348,42 @@ mod tests {
         assert!(refuse_run_on_claim(&f).unwrap_err().contains("run_on"));
         assert!(refuse_run_on_claim(&parse("---\nexplored: true\n---\nx")).is_ok());
         assert!(refuse_run_on_claim(&parse("no front matter")).is_ok());
+    }
+
+    #[test]
+    fn testing_level_is_read_from_front_matter() {
+        let f = parse("---\ntesting: Smoke\nexplored: true\n---\nx");
+        assert_eq!(testing_claim(&f), Ok(Some(TestingLevel::Smoke)));
+        assert_eq!(
+            testing_claim(&parse("---\nexplored: true\n---\nx")),
+            Ok(None)
+        );
+        assert_eq!(testing_claim(&parse("no front matter")), Ok(None));
+        let f = parse("---\ntesting: full\ntesting_override: true\n---\nx");
+        assert_eq!(testing_override_claim(&f, true), Ok(true));
+        assert_eq!(
+            testing_override_claim(&parse("---\ntesting: full\n---\nx"), false),
+            Ok(false)
+        );
+        assert!(HELP.contains("--testing") && AGENT_NOTES.contains("testing:"));
+    }
+
+    #[test]
+    fn an_unknown_testing_level_is_refused_with_the_vocabulary() {
+        let e = testing_claim(&parse("---\ntesting: heavy\n---\nx")).unwrap_err();
+        assert!(
+            e.contains("heavy") && e.contains("none, smoke, medium, full"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn testing_override_is_refused_from_a_tracker_or_agent() {
+        let f = parse("---\ntesting: full\ntesting_override: true\n---\nx");
+        let e = testing_override_claim(&f, false).unwrap_err();
+        assert!(e.contains("testing_override") && e.contains("owner"), "{e}");
+        // The level itself is accepted from anyone.
+        assert_eq!(testing_claim(&f), Ok(Some(TestingLevel::Full)));
     }
 
     #[test]

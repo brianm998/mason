@@ -40,6 +40,7 @@ pub mod restart;
 mod task;
 pub mod task_badge;
 pub mod task_graph;
+pub mod testing_level;
 pub mod usage_text;
 
 pub use entities::*;
