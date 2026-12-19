@@ -1475,7 +1475,7 @@ s752.sh	text-lint	-	-	n	n	-	-
 s753.sh	text-lint	-	fn duration_edge_cases ;; fn duration_overflow_is_none_not_a_panic ;; checked_mul	n	n	-	-
 s754.sh	e2e	-p mason-daemon --test scheduling -- an_agent_whose_check_is_on_github ;; -p mason-pipeline --bin mason -- agents_and_github_lines	-	n	n	-	-
 s755.sh	e2e	-	-	n	n	-	-
-s756.sh	cargo-manifest	-p mason-daemon --lib park_tests ;; -p mason-definition park_extra	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s756.sh	cargo-manifest	-p mason-daemon --lib park_tests ;; -p mason-daemon --lib park_extra	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s757.sh	cargo-manifest	-p mason-daemon --lib -- a_landing_lint_gets_the_next_runner_unit other_workflows	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s758.sh	cargo-manifest	-p mason-daemon --test it -- remote_runs::	-	n	y:90	cargo suite (cargo-only.sh)	marked cargo-only
 s759.sh	e2e	-	PASS s001 ;; FAIL s002 ;; ^exit-scripts: no selection from the daemon; running all 2 ;; ^MASON-EXIT-TIME  ;; ^exit-scripts:  ;; FAIL s002 ;; PASS s001 ;; PASS s001	n	n	-	-
