@@ -754,7 +754,11 @@ mod tests {
     fn a_new_fix_for_a_known_red_whose_fix_landed_is_written_to_the_ledger() {
         let dir = tempfile::tempdir().unwrap();
         let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+        store
+            .ledger_seen_red("exit-scripts", "s1", "base", "abc", 1)
+            .unwrap();
         record_fix(&store, "exit-scripts", "s1", &basecheck::Fix::Task(5));
+        assert_eq!(store.ledger().unwrap()[0].fix_task, Some(5));
         record_fix(&store, "exit-scripts", "s1", &basecheck::Fix::Task(9));
         let rows = store.ledger().unwrap();
         let r = rows.iter().find(|r| r.test == "s1").unwrap();

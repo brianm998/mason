@@ -226,7 +226,9 @@ mod tests {
     fn adding_an_existing_entry_with_a_landed_fix_points_it_at_the_new_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("s.db")).unwrap();
-        add(&store, "exit-scripts", "s1", "task #10");
+        store
+            .ledger_seen_red("exit-scripts", "s1", "base", "abc", 1)
+            .unwrap();
         let fix = |s: &Store| {
             s.ledger()
                 .unwrap()
