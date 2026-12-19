@@ -723,7 +723,7 @@ s231.sh	text-lint	-	fetching the remote	n	n	-	calls repo gate: cargo check -q -p
 s2310.sh	cargo-manifest	-p mason-core --lib -- health::tests::a_full_pool_draining_behind_an_urgent_task_is_a_note health::tests::a_pool_wait_pa ;; -p mason-daemon --lib -- remote_runs::tests::on_github_of_counts_only_open_github_runs	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2311.sh	e2e	-p mason-daemon --lib s2311_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test ${t} \.\.\. ok$	n	n	-	-
 s2312.sh	cargo+text	-p mason-daemon --test it -- landing_split_recheck::	"split-delta| ;; fn verify_split_delta ;; pub fn narrow_for_split_delta	n	n	-	-
-s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; dash: stripHoldDash	n	n	-	-
+s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; e.isHold ;; stripHoldDash	n	n	-	-
 s2314.sh	e2e	-	^data class ChatFollow( ;; fun historyDown( ;; chat-jump-latest ;; Key.DirectionDown ;; ^\[feature.chat-follow-history\] ;; ^compose = "done"	n	n	-	-
 s2315.sh	text-lint	-	val kind: String ;; dashPathEffect ;; dashPathEffect ;; holdEdgeKeepsItsKind	n	n	-	-
 s2318.sh	e2e	-	OwnerActionChecklist ;; feature.owner-action-checklist ;; func testOwnerAction	n	n	-	-
@@ -1443,7 +1443,7 @@ s72.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exi
 s720.sh	e2e	' scripts/exit/s664.sh || { echo "s664 calls cargo in its loop" >&2; exit 1; }	--no-run ;; MASON_EXIT_SHARD ;; MASON_EXIT_REPEAT	n	n	-	hand-checked
 s721.sh	e2e	-	daemon-shard.sh	n	n	-	calls repo gate: bash scripts/check-daemon-shards.sh 3
 s722.sh	e2e	-	^mode local ;; ^mode remote ;; ^changed_by ;; localonly .*remote = false ;; ^# my note ;; ^extra = 1 # keep this ;; ^mode = "local" ;; suite checks: on this Mac: the global switch is off	y	y:90	-	-
-s723.sh	e2e	-	head_sha=	y	y:60	-	-
+s723.sh	e2e	-	approve protected file changes on ;; head_sha=	y	y:60	-	-
 s724.sh	e2e	-	mason/run/\*\* ;; cache-on-failure: true ;; toolchain: 1.96.0	n	n	-	-
 s725.sh	cargo-manifest	-p mason-daemon --lib views::banner_level_tests::ci_watch_banners ;; -p mason-core ci_watch	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s727.sh	e2e	-	^mode local ;; runs on: GitHub (task choice) ;; suite checks: on GitHub (ubuntu-latest), from the task ;; runs on: this Mac (global switch) ;; runs on: GitHub (task choice) ;; this Mac (task choice) ;; runs on: this Mac (task choice) ;; this Mac (global switch)	y	y:90	-	-
