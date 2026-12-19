@@ -227,9 +227,10 @@ for p in asker worker; do
   m definition reload --project "$p" | grep -qE 'Applied|Nothing changed' \
     || { echo "the $p definition did not apply" >&2; m definition show --project "$p" >&2; exit 1; }
 done
-dport=$(port)
 touch "$root/slow.flag"
 
+# The monitors take the daemon's port and its owner secret from the data directory: `--port` alone
+# carries no secret, which the loopback listener refuses (554f1babd2).
 # Answers: one task answered from each monitor.
 a=$(m task add "Answered from SwiftUI" --project asker --explored --body x | task_id)
 b=$(m task add "Answered from Compose" --project asker --explored --body x | task_id)
@@ -253,13 +254,13 @@ done
 rm -f "$root/slow.flag"
 
 if [ $swift_ok = 1 ]; then
-  "$sw" answer --port "$dport" --task "$a" --option 1 | tail -1
-  "$sw" cancel --port "$dport" --task "$c1"
-  "$sw" skip --port "$dport" --task "$s1" --step test
+  "$sw" answer --data-dir "$root/d" --task "$a" --option 1 | tail -1
+  "$sw" cancel --data-dir "$root/d" --task "$c1"
+  "$sw" skip --data-dir "$root/d" --task "$s1" --step test
 fi
-"$kt" answer --port "$dport" --task "$b" --option 1 | tail -1
-"$kt" cancel --port "$dport" --task "$c2"
-"$kt" skip --port "$dport" --task "$s2" --step test
+"$kt" answer --data-dir "$root/d" --task "$b" --option 1 | tail -1
+"$kt" cancel --data-dir "$root/d" --task "$c2"
+"$kt" skip --data-dir "$root/d" --task "$s2" --step test
 
 for t in $b $s2; do wait_state "$t" landed 120; done
 wait_state "$c2" canceled 30
