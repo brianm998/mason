@@ -202,3 +202,54 @@ task was filed (900 s wait). The behaviour change was the merge's stated purpose
 updated: its definition tweak maps `a/**` to `alpha` and `integration`, as `postland_narrow.rs`
 does for its control case. The assertions are unchanged (landed, one fix task, nothing reverted,
 no reopen).
+
+## 2026-12-18 part D
+
+Full CI run 50414273728 on a1ad6d7ace. Each of these was already red in the full run 50076788609
+of 2026-12-17; none follows from the 21 tasks landed by hand. Each is a script that a merge left
+out of date, and the change was the merge's purpose, so the script changes, not the code.
+
+### `monitor-compose` / `monitor-compose-macos`: `scripts/exit/s13.sh` step 4
+
+The `row:testing:1: offers [... "delete" ...]` line in both logs is not a failure. Step 2 plants a
+`delete` offer to check that conformance catches it and prints the expected message
+(`checkpoint-7.json ... conformance failed: 1 difference(s)`); the step continues and "3. every
+feature is done" passes. No merge added a `delete` offer, and the conformance expectation is right.
+
+The red is step 4: `monitor-tool: timed out waiting for a connection (connected=false ...)` on
+Linux and `timed out waiting for a connection` on macOS (the SwiftUI tool, run first, fails the
+same way), so it is not specific to Compose. Merge 554f1babd2 (2026-12-11) made the loopback
+listener require `x-mason-secret`; both monitors read the secret from `owner.secret` beside
+`daemon.json`, but only when found through a data directory. `--port N` gives `DaemonInfo(port)`
+with no secret, so the daemon refuses the socket and no `welcome` arrives. Step 4 used
+`--port "$dport"`. Fix: `--data-dir "$root/d"` for all six tool calls (the monitors and the
+daemon are unchanged). Verified on marmot with the SwiftUI tool against the real daemon of step 4:
+`--port` reproduces `timed out waiting for a connection`; `--data-dir` answers, cancels and skips.
+The Compose half could not be run (marmot has no Gradle); it uses the same `Discovery` rule
+(`Discovery.kt`), so it needs a CI run. `s18.sh` (`editor`) and `s64.sh` (`usage`) also pass
+`--port` to the tools against a real daemon; they were not in the failed shards seen so far and
+are left as they are.
+
+### `s1174.sh`
+
+Merge 51466c6b7b (Hosts page) moved `HostsSection(model: model` from `Pages.swift` to
+`HostsPage.swift`. The script's first grep failed with no output. It now names `HostsPage.swift`.
+On marmot the script passes, including `swift test --filter 'HostsTests|HostsSnapshotTests'`.
+
+### `s1688.sh`
+
+Merge e7e7f94a79 folded `bundle_relaunch` into the `it` target, where the module is
+`#![cfg(target_os = "macos")]`. On Linux the four `--exact` lines match nothing and
+decision 2657's shim reports `MASON-VACUOUS`. The script ran them unconditionally; they now run
+under `[ "$(uname)" = Darwin ]` (as `s1174.sh` does for Swift), and the `# mason: cargo-only` mark
+is gone because a marked script may hold only `cargo test` lines. The `mason-core` line still runs
+everywhere. On marmot (macOS) all five pass. The census row for it is regenerated.
+
+### `s2103.sh`
+
+`owneraction::file` refuses a filing with no `summary` (9b316fbe6a, #2249, `NO_SUMMARY`), and the
+script's scripted agent filed its owner-action task without one, so only the code task existed
+(the daemon log shows only task #0) and the 90 s wait ended in "the agent did not file two
+tasks". The fake agent's `file_task` call now carries a `summary`; the script's checks are unchanged
+(two tasks listed, both by title, the session survives a restart). Reproduced on marmot before the
+change; it passes after.
