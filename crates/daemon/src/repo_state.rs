@@ -334,7 +334,7 @@ impl RepoState {
         let new: Vec<Key> = g
             .refs
             .values()
-            .filter(|k| !g.tips_done.contains(k))
+            .filter(|k| !g.tips_done.contains(*k))
             .copied()
             .collect::<HashSet<_>>()
             .into_iter()
