@@ -1994,7 +1994,10 @@ pub fn candidates_for(
         .iter()
         .map(|r| {
             let v = views.get(&r.nid);
-            let usable = v.is_some_and(|v| state_of(v, cfg.lost_after_polls).usable());
+            // A full node says it is not accepting; it still takes work when a slot frees.
+            let usable = v.is_some_and(|v| {
+                crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls))
+            });
             let status = v.and_then(|v| v.status.as_ref());
             let covers = status.is_some_and(|s| covers_run(s, suite_name, command, &needs))
                 && !d.nodes.refused(&r.nid, project, key, now_ms());
