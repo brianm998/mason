@@ -13,6 +13,9 @@ import mason.v1.Placement
 import mason.v1.ProjectPlacement
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.doubleClick
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.MonitorModel
 import mason.monitor.Page
@@ -57,6 +60,23 @@ class ProjectsPageTest {
         assertEquals(Page.Section("developing"), m.page)
         onNodeWithTag("project-card:title:mason").performClick()
         assertEquals(Page.Home, m.page)
+    }
+
+    @Test fun doubleClickOnACardFiltersToItsProjectAndGoesHome() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true; it.go(Page.Landing) }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(card("mason", true, "ok"))) } }
+        onNodeWithTag("project-card:mason:ok").performTouchInput { doubleClick(topLeft + androidx.compose.ui.geometry.Offset(4f, 4f)) }
+        assertEquals("mason", m.project)
+        assertEquals(Page.Home, m.page)
+    }
+
+    @Test fun innerButtonsStillTakeOneClick() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true; it.go(Page.Landing) }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(card("mason", true, "ok"))) } }
+        onNodeWithTag("project-card:mason:ok").performTouchInput { click(topLeft + androidx.compose.ui.geometry.Offset(4f, 4f)) }
+        assertEquals(Page.Landing, m.page)
+        onNodeWithTag("project-card:tile:mason:developing").performClick()
+        assertEquals(Page.Section("developing"), m.page)
     }
 
     @Test fun theTopBarButtonOpensTheProjectView() = runComposeUiTest {

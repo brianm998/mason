@@ -623,6 +623,15 @@ android = "done"
 android_reason = "The Android phone has the page read-only: counts (tiles wrap), health, CI, releases and the placement text; no Express, Pause or placement change"
 platform_reason = "The iPhone and iPad get the page in a follow-up; the Mac and Compose desktop monitors have it with its controls, and the Android phone has it read-only (no Express, Pause or placement change)"
 
+[feature.project-card-double-click]
+description = "A double-click (double-tap) anywhere on a Project view card sets the project selector to just that project and goes Home; the card's own controls still take a single click at once, and a single click on empty card space does nothing"
+swift = "done"
+compose = "done"
+ios = "todo"
+platform_reason = "The iPhone and iPad get the Project view in a follow-up"
+android = "todo"
+android_reason = "The Android phone has the Project view read-only; its cards are not given the gesture yet"
+
 [feature.project-ci-card]
 description = "A CI card inside each project card on the Project view: whether the base branch's latest CI is green, running, red or rerunning (runner-less jobs), the commit and its age, and an Open on GitHub link to the run; the card turns red only when CI is red (the push runs or the newest finished full run), a Full CI line under it shows that full run with its commit, age and how many commits behind it is, and a project with no CI says so"
 swift = "done"
