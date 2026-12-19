@@ -7,7 +7,10 @@ cd "$(git rev-parse --show-toplevel)"
 
 grep -q 'public var kind: String' clients/swift/Sources/MonitorCore/TaskGraphGeometry.swift
 grep -q 'dash: holdDash' clients/swift/Sources/MonitorUI/TaskGraphPage.swift
-grep -q 'dash: stripHoldDash' clients/swift/Sources/MonitorUI/TaskGraphPage.swift
+# The home strip that drew holds with stripHoldDash is gone (decision 2132: the mini task graph
+# replaced it); the graph page's own draw still strokes an `isHold` edge with holdDash.
+grep -q 'e.isHold' clients/swift/Sources/MonitorUI/TaskGraphPage.swift
+! grep -rq 'stripHoldDash' clients/swift/Sources
 if [ "$(uname)" = Darwin ] && command -v swift >/dev/null && [ -z "${MASON_SKIP_SWIFT:-}" ]; then
   swift test --package-path clients/swift --filter 'TaskGraphGeometryTests'
 else

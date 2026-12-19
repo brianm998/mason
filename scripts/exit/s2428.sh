@@ -17,7 +17,7 @@ out=$(cd "$tmp" && git init -q . && MASON_EXIT_ONLY='scripts/exit/(none)' bash s
 printf '%s\n' "$out" | grep -q '^PASS' && fail "a PASS line with nothing run: $out"
 out=$(cargo test -q -p mason-testing credit 2>&1) || { echo "$out" >&2; fail "testing crate"; }
 out=$(cargo test -q -p mason-daemon --lib executed_proof_tests 2>&1) || { echo "$out" >&2; fail "daemon unit tests"; }
-echo "$out" | grep -q '4 passed' || fail "unit tests did not run"
+echo "$out" | grep -q '6 passed' || fail "unit tests did not run"
 out=$(cargo test -q -p mason-daemon --test it selected_means_executed 2>&1) || { echo "$out" >&2; fail "selected_means_executed"; }
 echo "$out" | grep -q '5 passed' || fail "selected_means_executed did not run"
 echo "s2428 OK"
