@@ -287,3 +287,69 @@ match after `basered::normalise` (an entry with no error matches by name). A mis
 line that cannot be read, leaves the base `Unknown` and the search runs as before; the cost of a
 wrong "no" is one probe. Its unit test checks the same, different, missing, extra-test and
 no-error cases.
+
+## 2026-12-18 part F
+
+Five exit scripts left out of date by merges, red in full runs 50076788609 and 50414273728. None
+needed a code change: each merge's change was its purpose. All were run on marmot before and after.
+
+- `s759.sh` (`wanted PASS s001`): `run-changed-exit-scripts.sh` now calls `scripts/cargo-only.sh`
+  (decision 2657), which the script's one-commit repo did not have, so bash's "No such file" line
+  reached the exact comparison of the runner's output. The script copies `cargo-only.sh` too.
+- `s2313.sh` (no output: a `grep -q` failed): 967d2128a4 (decision 2132) replaced the Home strip
+  with the mini task graph and deleted `stripHoldDash`. The grep for it became `e.isHold` on the
+  graph page plus a check that `stripHoldDash` is gone from the Swift sources. With swift here
+  the script passes, including `TaskGraphGeometryTests`.
+- `s2514.sh` (1 key generation, want 2): f4a47a9854 made the macOS key `minisign -G -E`. The count
+  stays 2 and matches `-G( -E)?`.
+- `s1064.sh` (`nix is in the Windows dependency tree`): e2f1fde650 made `mason-modlist` a
+  build-dependency of the daemon; cargo builds those for the host, so `cargo tree --target
+  x86_64-pc-windows-msvc -e build` shows nix (through the workspace-hack, which gates nix on
+  `cfg(unix)`) on any unix host. `s193.sh` walks `-e normal,dev` (what is built for Windows: 0 nix),
+  and a second walk for a Linux target must find nix (4), so the check is not vacuous. Marmot has
+  no `rustup`; the run used a stub that lists the windows target. Whole `s1064.sh` passed.
+- `s723.sh` (timed out waiting for task 0 to be landed): 59bb839c10 (decision 2343) holds
+  `.github/workflows/**` and `.mason/**` for the owner in every project; the scripted agent edits
+  both. The script runs `mason task approve-protected 0`; the runner-pool assertions are unchanged.
+## 2026-12-18 part E
+
+Six exit scripts red in the full runs 50414273728 and 50076788609. In each the code is right and the
+script was out of date; no assertion was loosened and no check was dropped. No open task covered any
+of them (#3157 is the daemon tests).
+
+### `s1471.sh`
+
+Its three `ci_schedule::` tests checked that a batch kept whole asks the schedule for a full test.
+9a8728e292 ("Narrowing no longer depends on the last full test") removed that path on purpose and
+added `nightly_no_narrow_gate.rs`, which checks the opposite as tightly: a red full test with an
+unticketed job, one with no jobs on record, and none at all each leave the batch narrowed. The script
+names those three tests in place of the removed ones; its `mason-core` `full_test::tests::` line stays.
+
+### `s2279.sh`
+
+`autoquarantine` is a module of the daemon library since e2f1fde650 (generated module lists), so
+`cargo test --bin masond -- autoquarantine::` matched nothing and decision 2657 flags it vacuous. The
+line now uses `--lib`; the same tests run.
+
+### `s756.sh`
+
+be2501ee21 moved `park_extra` from the definition to the project registration, so
+`cargo test -p mason-definition park_extra` matches nothing. The line runs `-p mason-daemon --lib
+park_extra`, which picks `park_extra_caps_tasks_in_agent_steps` and
+`the_default_park_extra_is_half_the_limit`.
+
+### `s2311.sh`
+
+02420426b4 split `suites.rs`; `narrow_batch_tests` is now `suites::narrow::narrow_batch_tests`, so the
+two required test names never matched. The script names the new path.
+
+### `s2428.sh`
+
+The `executed_proof_tests` module holds six tests (the starved-world and zero-count ones were added
+after the script's `4 passed` check). The check says `6 passed`.
+
+### `s2236.sh`
+
+3f6902ba32 reworded the `usage-top-bar` description in `clients/features.toml` from "over one small
+card per account" to "and one small card per account"; the script's first grep failed with no output.
+It now greps `one small card per account`.

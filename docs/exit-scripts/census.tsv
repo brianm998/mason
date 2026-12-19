@@ -266,7 +266,7 @@ s1468.sh	e2e	-	missing need env:MASON_S1468_SDK ;; ^kotlin here$ ;; ^kotlin node
 s1469.sh	cargo-manifest	-p mason-daemon --lib -- exhausted::tests ;; -p mason-daemon --test it -- testing::a_build_red_at_the_base testing::a_location_that_builds_at_the_base testing::a_sta	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s147.sh	e2e	-	testRowAndHeaderFitAtTheFloorWidth	n	n	-	-
 s1470.sh	cargo-manifest	-p mason-core --lib -- ci_stuck:: ;; -p mason-daemon --test it -- ci_stuck:: ;; -p mason-adapters --test github -- disowned ;; -p mason-daemon --test exit_runner_budget -- a_script_past_the_extras_budget	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1471.sh	cargo-manifest	-p mason-core --lib -- full_test::tests:: ;; -p mason-daemon --test it -- ci_schedule::a_red_with_no_jobs_on_record ci_schedule::forming_a_batch_past_an_unrecorded_r	-	n	n	-	-
+s1471.sh	cargo-manifest	-p mason-core --lib -- full_test::tests:: ;; -p mason-daemon --test it -- nightly_no_narrow_gate::an_old_red_full_test_with_an_unticketed_job_does_not_reduce_narrowi	-	n	n	-	-
 s1472.sh	cargo-manifest	-p mason-daemon --lib prompts::tests::develop_carries_the_plan_and_the_failure_feedback	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1478.sh	cargo-manifest	-p mason-daemon --lib a_project_without_the_cargo_only_helper ;; -p mason-daemon --lib the_cargo_run_is_followed_by_the_cargo_only_scripts ;; -p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1479.sh	e2e	-	fn a_symlinked_directory_is_mapped_under_both_names ;;  *#\[cfg(unix)\] ;; claude_bin = "$bin/fake-claude"	n	n	-	-
@@ -657,7 +657,7 @@ s2232.sh	e2e	-	test-suite ;; coordinator_only ;; exits 78 ;; mason:  ;; coordina
 s2233.sh	e2e	-	CFBundleURLSchemes</key><array><string>mason</string></array> ;; URLSchemeClaim.atLaunch ;; scripts/tests/lsunregister.sh ;; Executed .* tests	n	n	-	-
 s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
-s2236.sh	e2e	-	string level_text = 42; ;; over one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
+s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
 s2237.sh	cargo+text	-p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2238.sh	cargo-manifest	-p mason-core buildcount:: ;; -p mason-core a_building_check_says_how_many_units_are_built ;; -p mason-daemon --test it build_count::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it landing >/dev/null 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	hand-checked
@@ -691,7 +691,7 @@ s2271.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-assets.sh
 s2272.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/tests/ios-testflight-workflow.sh
 s2277.sh	cargo-manifest	-p mason-daemon --lib -- targettimes:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2278.sh	text-lint	-	mason_it_modules::it_modules!(); ;; fn a_first_outside_landing_failure_is_retried_with_no_diagnosis() ;; fn a_second_identical_outside_landing_failure_starts_a_diagnosis() ;; fn an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry()	n	n	-	-
-s2279.sh	cargo+text	-p mason-daemon --bin masond -- autoquarantine:: ;; -p mason-daemon --test it -- flaky_probation::	fn a_landed_fix_puts_the_quarantine_on_probation ;; fn flakes_before_a_landed_fix_do_not_count	n	n	-	-
+s2279.sh	cargo+text	-p mason-daemon --lib -- autoquarantine:: ;; -p mason-daemon --test it -- flaky_probation::	fn a_landed_fix_puts_the_quarantine_on_probation ;; fn flakes_before_a_landed_fix_do_not_count	n	n	-	-
 s2280.sh	e2e	-	-	n	n	-	-
 s2281.sh	cargo-manifest	-p mason-daemon --test it batch_own_files_only 2>&1) || { echo "$out"; exit 1; } ;; -p mason-daemon --test it batch_own_files_only 2>&1)	-	n	n	-	-
 s2282.sh	e2e	-	object SidebarCard ;; aFullRowKeepsEveryPieceOnTheCard	n	n	-	-
@@ -723,7 +723,7 @@ s231.sh	text-lint	-	fetching the remote	n	n	-	calls repo gate: cargo check -q -p
 s2310.sh	cargo-manifest	-p mason-core --lib -- health::tests::a_full_pool_draining_behind_an_urgent_task_is_a_note health::tests::a_pool_wait_pa ;; -p mason-daemon --lib -- remote_runs::tests::on_github_of_counts_only_open_github_runs	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2311.sh	e2e	-p mason-daemon --lib s2311_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test ${t} \.\.\. ok$	n	n	-	-
 s2312.sh	cargo+text	-p mason-daemon --test it -- landing_split_recheck::	"split-delta| ;; fn verify_split_delta ;; pub fn narrow_for_split_delta	n	n	-	-
-s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; dash: stripHoldDash	n	n	-	-
+s2313.sh	e2e	-	public var kind: String ;; dash: holdDash ;; e.isHold ;; stripHoldDash	n	n	-	-
 s2314.sh	e2e	-	^data class ChatFollow( ;; fun historyDown( ;; chat-jump-latest ;; Key.DirectionDown ;; ^\[feature.chat-follow-history\] ;; ^compose = "done"	n	n	-	-
 s2315.sh	text-lint	-	val kind: String ;; dashPathEffect ;; dashPathEffect ;; holdEdgeKeepsItsKind	n	n	-	-
 s2318.sh	e2e	-	OwnerActionChecklist ;; feature.owner-action-checklist ;; func testOwnerAction	n	n	-	-
@@ -1443,7 +1443,7 @@ s72.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exi
 s720.sh	e2e	' scripts/exit/s664.sh || { echo "s664 calls cargo in its loop" >&2; exit 1; }	--no-run ;; MASON_EXIT_SHARD ;; MASON_EXIT_REPEAT	n	n	-	hand-checked
 s721.sh	e2e	-	daemon-shard.sh	n	n	-	calls repo gate: bash scripts/check-daemon-shards.sh 3
 s722.sh	e2e	-	^mode local ;; ^mode remote ;; ^changed_by ;; localonly .*remote = false ;; ^# my note ;; ^extra = 1 # keep this ;; ^mode = "local" ;; suite checks: on this Mac: the global switch is off	y	y:90	-	-
-s723.sh	e2e	-	head_sha=	y	y:60	-	-
+s723.sh	e2e	-	approve protected file changes on ;; head_sha=	y	y:60	-	-
 s724.sh	e2e	-	mason/run/\*\* ;; cache-on-failure: true ;; toolchain: 1.96.0	n	n	-	-
 s725.sh	cargo-manifest	-p mason-daemon --lib views::banner_level_tests::ci_watch_banners ;; -p mason-core ci_watch	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s727.sh	e2e	-	^mode local ;; runs on: GitHub (task choice) ;; suite checks: on GitHub (ubuntu-latest), from the task ;; runs on: this Mac (global switch) ;; runs on: GitHub (task choice) ;; this Mac (task choice) ;; runs on: this Mac (task choice) ;; this Mac (global switch)	y	y:90	-	-
@@ -1475,7 +1475,7 @@ s752.sh	text-lint	-	-	n	n	-	-
 s753.sh	text-lint	-	fn duration_edge_cases ;; fn duration_overflow_is_none_not_a_panic ;; checked_mul	n	n	-	-
 s754.sh	e2e	-p mason-daemon --test scheduling -- an_agent_whose_check_is_on_github ;; -p mason-pipeline --bin mason -- agents_and_github_lines	-	n	n	-	-
 s755.sh	e2e	-	-	n	n	-	-
-s756.sh	cargo-manifest	-p mason-daemon --lib park_tests ;; -p mason-definition park_extra	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s756.sh	cargo-manifest	-p mason-daemon --lib park_tests ;; -p mason-daemon --lib park_extra	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s757.sh	cargo-manifest	-p mason-daemon --lib -- a_landing_lint_gets_the_next_runner_unit other_workflows	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s758.sh	cargo-manifest	-p mason-daemon --test it -- remote_runs::	-	n	y:90	cargo suite (cargo-only.sh)	marked cargo-only
 s759.sh	e2e	-	PASS s001 ;; FAIL s002 ;; ^exit-scripts: no selection from the daemon; running all 2 ;; ^MASON-EXIT-TIME  ;; ^exit-scripts:  ;; FAIL s002 ;; PASS s001 ;; PASS s001	n	n	-	-
