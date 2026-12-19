@@ -1053,6 +1053,12 @@ pub fn goes_remote(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
         || undelivered(spec).any(|id| recorded_off_mac(d, spec, &id))
 }
 
+/// Is `spec` a check that waits on GitHub while it is out? Not when its only host is a node: a
+/// project with no GitHub route is never said to wait on GitHub (#3268).
+pub fn waits_on_github(d: &Arc<Daemon>, spec: &CheckSpec) -> bool {
+    runs_on_github(d, spec).is_some() || node_for(d, spec).is_none()
+}
+
 /// The check on GitHub Actions, when the one function that decides where runs go says so
 /// (#697); `None` for the local path, which is every run until #698. The result is the same
 /// `CheckOutcome`: `passed` is what the command's exit says. A remote run that is lost is run
