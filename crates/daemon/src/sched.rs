@@ -4028,6 +4028,14 @@ impl Broker {
             .collect()
     }
 
+    /// Does a request of `task` in `project` wait for runner units and hold none yet? A run GitHub
+    /// has been given a runner for (or a dispatched one) is not waiting.
+    pub fn task_waits_for_runner(&self, project: &str, task: u64) -> bool {
+        self.hop_candidates()
+            .iter()
+            .any(|c| c.target.project == project && c.target.task.is_some_and(|t| t.0 == task))
+    }
+
     /// How many requests wait for units of `resource` (a node's, say).
     pub fn waiting_for(&self, resource: &str) -> u32 {
         let st = lock(&self.st);
