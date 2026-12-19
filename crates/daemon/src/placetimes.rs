@@ -287,6 +287,116 @@ pub fn without_later_finish(
     (kept, said)
 }
 
+/// What a host was carrying when a run started (#3144): GitHub runner units in use, and the
+/// jobs the host itself held (a node's broker units).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    pub gha: u64,
+    pub jobs: u64,
+}
+
+/// One finished run with the load it started under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedSample {
+    pub ms: u64,
+    pub hit: bool,
+    pub picked: u64,
+    pub load: Load,
+}
+
+/// The load that counts for `host`: GitHub's units for GitHub, the node's jobs for a node.
+fn load_of(host: &str, l: Load) -> u64 {
+    if host == GITHUB {
+        l.gha
+    } else {
+        l.jobs
+    }
+}
+
+/// The run time on `host` at `load` (units or jobs in use at the start), fitted by least squares
+/// to the runs of one band that did not hit their limit: `ms = a + b * load`, with `b` never
+/// below 0. `None` when fewer than [`MIN_RUNS`] runs are like it. With no spread in the loads
+/// seen the fit is the median. Pure.
+pub fn fit_ms(host: &str, runs: &[LoadedSample], band: Band, load: u64) -> Option<u64> {
+    let like: Vec<(f64, f64)> = runs
+        .iter()
+        .filter(|s| !s.hit && band_of(s.picked) == band)
+        .map(|s| (load_of(host, s.load) as f64, s.ms as f64))
+        .collect();
+    if like.len() < MIN_RUNS {
+        return None;
+    }
+    let n = like.len() as f64;
+    let (mx, my) = (
+        like.iter().map(|p| p.0).sum::<f64>() / n,
+        like.iter().map(|p| p.1).sum::<f64>() / n,
+    );
+    let sxx: f64 = like.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    let sxy: f64 = like.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    if sxx <= f64::EPSILON {
+        return median(like.iter().map(|p| p.1 as u64).collect());
+    }
+    let b = (sxy / sxx).max(0.0);
+    Some((my + b * (load as f64 - mx)).max(0.0).round() as u64)
+}
+
+/// The expected run time for the load now, as samples [`without_later_finish`] can take: the
+/// recorded ones when too few runs are like it, else the fitted time in place of each run's own.
+/// Pure.
+pub fn at_load(
+    host: &str,
+    loaded: &[LoadedSample],
+    plain: Vec<Sample>,
+    now: Load,
+) -> Vec<Sample> {
+    let Some(ms) = fit_ms(host, loaded, Band::Whole, load_of(host, now)) else {
+        return plain;
+    };
+    plain
+        .into_iter()
+        .map(|s| Sample { ms, hit: false, ..s })
+        .collect()
+}
+
+/// The load on the host now: GitHub units in use and the broker units a node holds. Zero for
+/// what is not known.
+pub fn load_now(d: &Daemon, host: &str) -> Load {
+    Load {
+        gha: u64::from(d.broker.used(mason_scheduler::GHA)),
+        jobs: if host == GITHUB {
+            0
+        } else {
+            u64::from(d.broker.used(&crate::nodes::resource(host)))
+        },
+    }
+}
+
+/// The runs of `key` on `host` in the window with the load each started under, newest first.
+pub fn loaded_samples(d: &Daemon, project: &str, key: &str, host: &str) -> Vec<LoadedSample> {
+    let since = now_ms().saturating_sub(WINDOW_MS);
+    d.store
+        .placement_loads(project, key, host, since)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(ms, hit, picked, gha, jobs)| LoadedSample {
+            ms,
+            hit,
+            picked,
+            load: Load { gha, jobs },
+        })
+        .collect()
+}
+
+/// The runs of `host` with their run time moved to the load now ([`at_load`]).
+pub fn samples_at_load(d: &Daemon, project: &str, key: &str, host: &str) -> Vec<Sample> {
+    at_load(
+        host,
+        &loaded_samples(d, project, key, host),
+        samples(d, project, key, host),
+        load_now(d, host),
+    )
+}
+
 /// The preference in force: the project's `[remote_runs] prefer` over `[nodes] prefer`. Pure.
 pub fn effective_prefer(
     project: Option<crate::config::Prefer>,
@@ -416,6 +526,22 @@ pub fn record(
     wait_ms: u64,
     hit: bool,
 ) {
+    record_loaded(d, project, key, host, node_name, ms, wait_ms, hit, load_now(d, host));
+}
+
+/// [`record`] with the load the run started under (#3144).
+#[allow(clippy::too_many_arguments)]
+pub fn record_loaded(
+    d: &Daemon,
+    project: &str,
+    key: &str,
+    host: &str,
+    node_name: &str,
+    ms: u64,
+    wait_ms: u64,
+    hit: bool,
+    load: Load,
+) {
     if key.is_empty() {
         return;
     }
@@ -423,6 +549,9 @@ pub fn record(
     let _ = d
         .store
         .record_placement_time(project, key, host, ms, wait_ms, hit, now);
+    let _ = d
+        .store
+        .record_placement_load(project, key, host, load.gha, load.jobs);
     if hit && host != GITHUB && limit_streak(&samples(d, project, key, host)) {
         d.nodes.refuse_limit(
             host,

@@ -393,6 +393,8 @@ pub struct DebtRow {
 
 /// One recorded run of a suite on a host: `(ms, wait_ms, hit, at_ms, picked)`.
 pub type PlacementRun = (u64, u64, bool, u64, u64);
+/// `(ms, hit, picked, load_gha, load_jobs)` of a recorded run (#3144).
+pub type PlacementLoad = (u64, bool, u64, u64, u64);
 
 /// A batch the landing engine formed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2740,6 +2742,57 @@ impl Store {
                     r.get::<_, i64>(0)?.max(0) as u64,
                     r.get::<_, i64>(1)?.max(0) as u64,
                     r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Set the load a host's newest run of `suite` started under: GitHub units in use and the
+    /// host's jobs (#3144).
+    pub fn record_placement_load(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        gha: u64,
+        jobs: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE placement_times SET load_gha = ?4, load_jobs = ?5 WHERE rowid = (SELECT rowid \
+                 FROM placement_times WHERE project = ?1 AND suite = ?2 AND host = ?3 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT 1)",
+                params![p, s, h, gha as i64, jobs as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The runs of [`Store::placement_runs`] with the load each started under, as `(ms, hit,
+    /// picked, load_gha, load_jobs)`, newest first (#3144).
+    pub fn placement_loads(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        since_ms: u64,
+    ) -> Result<Vec<PlacementLoad>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT ms, hit, picked, load_gha, load_jobs FROM placement_times \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND at_ms >= ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT 10",
+            )?;
+            let rows = st.query_map(params![p, s, h, since_ms as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?.max(0) as u64,
                     r.get::<_, i64>(3)?.max(0) as u64,
                     r.get::<_, i64>(4)?.max(0) as u64,
                 ))

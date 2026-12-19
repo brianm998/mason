@@ -1235,6 +1235,8 @@ pub fn follow(
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
     let rec_path = record_path(dir, &spec.id);
+    // What the node carried when the run began, for the run-time fit (#3144).
+    let start_load = crate::placetimes::load_now(d, &rec.nid);
     following()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1548,7 +1550,7 @@ pub fn follow(
     if !bound && whole {
         let key = crate::nodes::refusal_key(&spec.suite, &spec.command);
         let limit_ms = spec.limit.as_millis() as u64;
-        crate::placetimes::record(
+        crate::placetimes::record_loaded(
             d,
             &spec.project,
             key,
@@ -1561,6 +1563,7 @@ pub fn follow(
             },
             0,
             finished.timed_out,
+            start_load,
         );
     }
     // A job cut off at its limit that named no failing test and left none running says nothing

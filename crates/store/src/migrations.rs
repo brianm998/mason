@@ -1587,6 +1587,10 @@ const STEPS: &[&str] = &[
     // Empty on an older debt, which owes its scope.
     "ALTER TABLE debts ADD COLUMN owed TEXT NOT NULL DEFAULT '';
      ALTER TABLE debts ADD COLUMN head TEXT NOT NULL DEFAULT '';",
+    // (#3144) The load when a run started: GitHub runner units in use and the jobs the host held,
+    // so run time can be fitted against concurrency. Rows from before this say 0. Additive.
+    "ALTER TABLE placement_times ADD COLUMN load_gha INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE placement_times ADD COLUMN load_jobs INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
