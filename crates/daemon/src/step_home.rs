@@ -57,6 +57,9 @@ pub struct View {
     pub usable: Vec<String>,
     pub full: Vec<NodeRoom>,
     pub wait_ms: u64,
+    /// MASON's runner queue holds a request of this task that has no unit yet (GitHub is full for
+    /// it). False once a runner is granted or the run is dispatched: that run is never moved.
+    pub github_queued: bool,
 }
 
 fn github_usable(f: &Facts) -> bool {
@@ -174,6 +177,30 @@ pub fn decide(
     match h.host.clone() {
         Host::GitHub => {
             if github_for_suite(f) {
+                if !v.github_queued {
+                    h.full_since = None;
+                } else {
+                    let since = *h.full_since.get_or_insert(now);
+                    let waited = now.saturating_sub(since);
+                    if waited > v.wait_ms && !f.prefer_github {
+                        if let Some(n) = best_node(&f.nodes) {
+                            let host = Host::Node {
+                                nid: n.nid.clone(),
+                                name: n.name.clone(),
+                            };
+                            let reason = format!(
+                                "GitHub had no runner for {} s; node {} has room",
+                                waited / 1000,
+                                n.name
+                            );
+                            h.switches.push(format!("GitHub -> {}: {reason}", host.text()));
+                            h.host = host.clone();
+                            h.full_since = None;
+                            let why = format!("step home moved to {}: {reason}", host.text());
+                            return (Some(place_at(f, &host, why)), Some(h));
+                        }
+                    }
+                }
                 let why = "step home: GitHub".to_string();
                 return (Some(place_at(f, &Host::GitHub, why)), Some(h));
             }
@@ -335,4 +362,98 @@ pub fn report(data: &str) -> serde_json::Value {
         "switches": v.iter().map(|x| x.0).sum::<usize>(),
         "tasks": v.into_iter().map(|x| x.1).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::place::Mode;
+
+    const WAIT: u64 = 300_000;
+
+    fn room() -> NodeRoom {
+        NodeRoom {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            free: 2,
+            warm: false,
+            die_c: None,
+        }
+    }
+
+    fn facts(with_room: bool) -> Facts {
+        Facts {
+            nodes: if with_room { vec![room()] } else { vec![] },
+            ..Facts::plain(Mode::Remote)
+        }
+    }
+
+    fn view(queued: bool) -> View {
+        View {
+            usable: vec!["n1".into()],
+            full: vec![],
+            wait_ms: WAIT,
+            github_queued: queued,
+        }
+    }
+
+    fn github_home(full_since: Option<u64>) -> Home {
+        Home {
+            host: Host::GitHub,
+            last_ms: 0,
+            full_since,
+            switches: vec![],
+        }
+    }
+
+    #[test]
+    fn a_github_home_with_no_runner_past_the_wait_moves_to_a_node_with_room() {
+        let f = facts(true);
+        let v = view(true);
+        // First look at the empty queue starts the clock; the home stays.
+        let (p, h) = decide(&f, &v, Some(&github_home(None)), 1_000);
+        assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
+        let h = h.unwrap();
+        assert_eq!(h.full_since, Some(1_000));
+        // Past the wait: it moves, with the reason.
+        let (p, h) = decide(&f, &v, Some(&h), 1_001 + WAIT);
+        assert!(matches!(p, Some(Place::Node { .. })), "{p:?}");
+        let h = h.unwrap();
+        assert_eq!(h.host.text(), "node marmot");
+        assert_eq!(h.switches.len(), 1);
+        assert!(
+            h.switches[0].contains("GitHub had no runner for 300 s; node marmot has room"),
+            "{:?}",
+            h.switches
+        );
+    }
+
+    #[test]
+    fn a_github_home_stays_when_no_node_has_room() {
+        let (p, h) = decide(&facts(false), &view(true), Some(&github_home(Some(0))), 5 * WAIT);
+        assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
+        let h = h.unwrap();
+        assert_eq!(h.host, Host::GitHub);
+        assert!(h.switches.is_empty());
+    }
+
+    #[test]
+    fn a_github_home_stays_inside_the_wait() {
+        let (p, h) = decide(&facts(true), &view(true), Some(&github_home(Some(0))), WAIT);
+        assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
+        let h = h.unwrap();
+        assert_eq!(h.host, Host::GitHub);
+        assert!(h.switches.is_empty());
+    }
+
+    #[test]
+    fn a_dispatched_github_run_is_never_moved() {
+        // The task has no request waiting for a runner: a runner was granted or the run started.
+        let (p, h) = decide(&facts(true), &view(false), Some(&github_home(Some(0))), 5 * WAIT);
+        assert!(matches!(p, Some(Place::GitHub { .. })), "{p:?}");
+        let h = h.unwrap();
+        assert_eq!(h.host, Host::GitHub);
+        assert_eq!(h.full_since, None);
+        assert!(h.switches.is_empty());
+    }
 }

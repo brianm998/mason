@@ -2104,6 +2104,16 @@ impl Daemon {
             t.id.0,
             jump,
         );
+        // No `[remote_runs]`: a node is the only other host, so a freed node slot goes to this
+        // task before work that could have gone to GitHub.
+        let rank = if self
+            .project(t.project)
+            .is_some_and(|p| p.services.remote.is_none())
+        {
+            rank.node_only()
+        } else {
+            rank
+        };
         let landing = def
             .step(step)
             .is_some_and(|s| s.kind == mason_definition::StepType::Landing);

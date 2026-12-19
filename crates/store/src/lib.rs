@@ -3099,6 +3099,48 @@ impl Store {
         })
     }
 
+    /// The trees (newest first, at most `limit`) with a green row for this project, suite
+    /// definition and host kind.
+    pub fn green_trees(
+        &self,
+        project: &str,
+        def_hash: &str,
+        host_kind: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let (p, d, h) = (
+            project.to_string(),
+            def_hash.to_string(),
+            host_kind.to_string(),
+        );
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT tree FROM test_greens \
+                 WHERE project = ?1 AND def_hash = ?2 AND host_kind = ?3 \
+                 GROUP BY tree ORDER BY MAX(at_ms) DESC LIMIT ?4",
+            )?;
+            let rows = q.query_map(params![p, d, h, limit as i64], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        })
+    }
+
+    /// The names seen red on this tree under this suite definition.
+    pub fn red_names(
+        &self,
+        project: &str,
+        def_hash: &str,
+        tree: &str,
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        let (p, d, t) = (project.to_string(), def_hash.to_string(), tree.to_string());
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT test FROM test_reds WHERE project = ?1 AND def_hash = ?2 AND tree = ?3",
+            )?;
+            let rows = q.query_map(params![p, d, t], |r| r.get::<_, String>(0))?;
+            rows.collect()
+        })
+    }
+
     /// A run of this key finished every shard and executed `executed` tests: the complete
     /// listing that lets a caller know nothing is left to run (#2871).
     #[allow(clippy::too_many_arguments)]
