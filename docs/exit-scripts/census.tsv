@@ -266,7 +266,7 @@ s1468.sh	e2e	-	missing need env:MASON_S1468_SDK ;; ^kotlin here$ ;; ^kotlin node
 s1469.sh	cargo-manifest	-p mason-daemon --lib -- exhausted::tests ;; -p mason-daemon --test it -- testing::a_build_red_at_the_base testing::a_location_that_builds_at_the_base testing::a_sta	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s147.sh	e2e	-	testRowAndHeaderFitAtTheFloorWidth	n	n	-	-
 s1470.sh	cargo-manifest	-p mason-core --lib -- ci_stuck:: ;; -p mason-daemon --test it -- ci_stuck:: ;; -p mason-adapters --test github -- disowned ;; -p mason-daemon --test exit_runner_budget -- a_script_past_the_extras_budget	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
-s1471.sh	cargo-manifest	-p mason-core --lib -- full_test::tests:: ;; -p mason-daemon --test it -- ci_schedule::a_red_with_no_jobs_on_record ci_schedule::forming_a_batch_past_an_unrecorded_r	-	n	n	-	-
+s1471.sh	cargo-manifest	-p mason-core --lib -- full_test::tests:: ;; -p mason-daemon --test it -- nightly_no_narrow_gate::an_old_red_full_test_with_an_unticketed_job_does_not_reduce_narrowi	-	n	n	-	-
 s1472.sh	cargo-manifest	-p mason-daemon --lib prompts::tests::develop_carries_the_plan_and_the_failure_feedback	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1478.sh	cargo-manifest	-p mason-daemon --lib a_project_without_the_cargo_only_helper ;; -p mason-daemon --lib the_cargo_run_is_followed_by_the_cargo_only_scripts ;; -p mason-daemon --test it suite_builds::exit_scripts_beside_the_cargo_suite	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1479.sh	e2e	-	fn a_symlinked_directory_is_mapped_under_both_names ;;  *#\[cfg(unix)\] ;; claude_bin = "$bin/fake-claude"	n	n	-	-
