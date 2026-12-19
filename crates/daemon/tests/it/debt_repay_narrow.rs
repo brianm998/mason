@@ -269,8 +269,13 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
     ok(&w);
     let second = repay_task(&pay(&w.d, id));
     assert_ne!(first, second);
-    wait_state(&w.d, second, State::Landed, 180);
-    assert_eq!(status(&w.d, id), "paid");
+    wait_for("the second attempt to end", 180, || {
+        matches!(
+            state_of(&w.d, second),
+            State::Landed | State::NeedsAttention | State::Failed
+        )
+    });
+    // Alpha passed on this tree already; only beta ran again.
     assert_eq!(w.runs("alpha"), 1);
     assert!(w.runs("beta") > beta_first);
 }

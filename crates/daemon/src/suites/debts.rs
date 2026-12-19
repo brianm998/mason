@@ -1661,6 +1661,30 @@ fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
 }
 
+/// How many scripts a red suite's notes excuse as failing at the base, when every note is such an
+/// excusal and every name excused is a script that never started (`not run: out of time`); 0
+/// otherwise.
+fn only_unrun_excused(notes: &[String]) -> usize {
+    let mut names: Vec<String> = vec![];
+    for n in notes {
+        let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) else {
+            return 0;
+        };
+        let Some((_, list)) = rest.split_once("): ") else {
+            return 0;
+        };
+        names.extend(
+            list.split(" Fix: ")
+                .next()
+                .unwrap_or("")
+                .split(", ")
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        );
+    }
+    unrun_only(&names)
+}
+
 /// Keep of `suites` only those the owed list names (`suite:` lines; a name no longer in the
 /// definition is dropped), and run the exit-scripts suite on the `exit:` scripts alone. An empty
 /// or unreadable list leaves the scope as it is.
@@ -1968,6 +1992,16 @@ fn pay_inner(
                     );
                 }
                 verdicts.push(notes.join("; "))
+            }
+            SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
+                // The same scripts never started at the base either: unfinished, not red.
+                all_green = false;
+                unfinished.get_or_insert(format!(
+                    "{}: {} script(s) never started (out of time), none that ran failed",
+                    s.name,
+                    only_unrun_excused(&notes)
+                ));
+                verdicts.push(notes.join("; "));
             }
             SuiteRun::Done { notes, .. } => {
                 all_green = false;
