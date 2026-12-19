@@ -73,6 +73,12 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
     let Ok(w) = d.world() else {
         return vec![];
     };
+    // A testing pause of scope `all` starts no new repay task while it is on (#3233).
+    let paused = |project: &str| {
+        d.project_id_by_name(project)
+            .and_then(|pid| crate::testing_pause::active(d, pid))
+            .is_some_and(|p| p.scope == "all")
+    };
     let tasks: Vec<(u64, String)> = d.store.task_overrides_for_key(DEBT).unwrap_or_default();
     let is_open = |t: u64| {
         w.tasks
@@ -88,6 +94,9 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
     for row in rows {
         if open >= d.cfg.max_repay_tasks {
             break;
+        }
+        if paused(&row.project) {
+            continue;
         }
         let want = row.id.to_string();
         // Open already, or tried before and left to the owner.

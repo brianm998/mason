@@ -60,6 +60,22 @@ impl Why {
     }
 }
 
+/// Does a node's `why_not` say only that every job slot is in use (`node_serve::why_not`)? Such
+/// a node is full, not away: it takes work again when a slot frees. Pure.
+pub fn is_full_why(why: &str) -> bool {
+    why.starts_with("all ") && why.ends_with("job slots are in use")
+}
+
+/// Is a node in `state` one that takes work, now or when a slot frees? An accepting node is;
+/// so is one whose only reason for not accepting is that every slot is in use. Pure.
+pub fn takes_work(state: &crate::nodes::NodeState) -> bool {
+    match state {
+        crate::nodes::NodeState::Accepting => true,
+        crate::nodes::NodeState::NotAccepting(why) => is_full_why(why),
+        _ => false,
+    }
+}
+
 /// Why nothing is running, or `None` when a node has a job free for the run. Pure.
 pub fn diagnose(enabled: bool, allowed: bool, cands: &[Cand]) -> Option<Why> {
     if !enabled {
@@ -508,6 +524,42 @@ pub fn waiting_of(d: &crate::daemon::Daemon, task: u64, now: u64) -> Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_node_that_covers_the_suite_reads_full() {
+        use crate::nodes::NodeState;
+        // A full node says it is not accepting; that is still a node taking work.
+        let full = NodeState::NotAccepting("all 6 job slots are in use".into());
+        assert!(takes_work(&full));
+        let cand = Cand {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            usable: takes_work(&full),
+            covers: true,
+            free: 0,
+        };
+        assert_eq!(diagnose(true, true, &[cand]), Some(Why::Full));
+        // A node that is away for another reason is still off.
+        assert!(!takes_work(&NodeState::NotAccepting(
+            "the owner turned remote work off".into()
+        )));
+        assert!(!takes_work(&NodeState::Lost(3)));
+    }
+
+    #[test]
+    fn a_node_without_the_toolchain_still_reads_toolchain_missing() {
+        use crate::nodes::NodeState;
+        let full = NodeState::NotAccepting("all 6 job slots are in use".into());
+        let cand = Cand {
+            nid: "n1".into(),
+            name: "marmot".into(),
+            usable: takes_work(&full),
+            covers: false,
+            free: 0,
+        };
+        assert_eq!(diagnose(true, true, &[cand]), Some(Why::NoToolchain));
+    }
+
 
     #[test]
     fn a_holder_that_waits_for_a_node_reads_as_running_nothing() {
