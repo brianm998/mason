@@ -139,6 +139,10 @@ until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log"
 touch "$root/gh/run-hold"
 echo "== a task runs its test step; the fake keeps the run queued"
 m task add "Remote suite" --project alpha --body "x" > /dev/null
+# The scripted agent's change touches .github/workflows/** and .mason/**, which every project holds
+# for its owner (decision 2343). The owner approves the protected files up front so the task can
+# land once the run completes; what the runner is sent is what this script checks.
+m task approve-protected 0 | grep -q "approve protected file changes on"
 res() { m resources --json; }
 end=$((SECONDS + 120))
 until res | python3 -I -c '
