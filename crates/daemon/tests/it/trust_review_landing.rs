@@ -5,7 +5,6 @@
 //! ([`trustreview::script`]); state is polled, never timed.
 
 use crate::support;
-use mason_core::*;
 use mason_daemon::trustreview;
 use serde_json::json;
 use std::path::PathBuf;
