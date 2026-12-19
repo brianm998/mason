@@ -62,6 +62,11 @@ pub const AUTO_ENTRY_DAYS: u64 = 30;
 pub fn add(store: &Store, scope: &str, test: &str, fix: &str) {
     let now = crate::daemon::now_ms();
     if known_for(store, scope).iter().any(|k| k.test == test) {
+        // The caller found or filed this fix just now, so it is the live one: an entry still
+        // naming a fix that landed moves to it (#3285). A no-op for an owner's quarantine.
+        if let Some(n) = fix.strip_prefix("task #").and_then(|n| n.parse::<u64>().ok()) {
+            let _ = store.ledger_set_fix(scope, test, n);
+        }
         return;
     }
     let _ = store.put_quarantine(
@@ -215,6 +220,26 @@ mod tests {
     }
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn adding_an_existing_entry_with_a_landed_fix_points_it_at_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("s.db")).unwrap();
+        add(&store, "exit-scripts", "s1", "task #10");
+        let fix = |s: &Store| {
+            s.ledger()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.suite == "exit-scripts" && r.test == "s1")
+                .unwrap()
+                .fix_task
+        };
+        store.ledger_set_fix("exit-scripts", "s1", 10).unwrap();
+        assert_eq!(fix(&store), Some(10));
+        add(&store, "exit-scripts", "s1", "task #11");
+        assert_eq!(fix(&store), Some(11));
+        assert_eq!(known_for(&store, "exit-scripts").len(), 1);
     }
 
     #[test]

@@ -294,6 +294,15 @@ fn file_fix(c: &Ctx, test: &str, base: &str, body: &str) -> Option<basecheck::Fi
     })
 }
 
+/// Write `fix` to the ledger entry of `test`: a new entry, or the existing one whose earlier
+/// fix has landed (#3285).
+fn record_fix(store: &mason_store::Store, scope: &str, test: &str, fix: &basecheck::Fix) {
+    crate::knownred::add(store, scope, test, &fix.text());
+    if let basecheck::Fix::Task(n) = fix {
+        let _ = store.ledger_set_fix(scope, test, *n);
+    }
+}
+
 /// The fix of the suite's `build` ledger entry, which a red at the base of its compiler
 /// locations is (s1469): the entry's task while it is open, else the one filed for it now.
 /// `None` when the suite has no such entry.
@@ -576,7 +585,7 @@ fn check_at_base(
                     None
                 };
                 if let Some(f) = &fix {
-                    crate::knownred::add(&c.d.store, scope, t, &f.text());
+                    record_fix(&c.d.store, scope, t, f);
                 }
                 (fix, "added to the known-red ledger")
             }
@@ -739,6 +748,18 @@ mod tests {
         assert!(!is_own(&own, "a::test"));
         assert!(!is_own(&[], "a/b.swift:6"));
         assert!(is_own(&s(&["a::test"]), "a::test"));
+    }
+
+    #[test]
+    fn a_new_fix_for_a_known_red_whose_fix_landed_is_written_to_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = mason_store::Store::open(dir.path().join("s.db")).unwrap();
+        record_fix(&store, "exit-scripts", "s1", &basecheck::Fix::Task(5));
+        record_fix(&store, "exit-scripts", "s1", &basecheck::Fix::Task(9));
+        let rows = store.ledger().unwrap();
+        let r = rows.iter().find(|r| r.test == "s1").unwrap();
+        assert_eq!(r.fix_task, Some(9));
+        assert_eq!(rows.iter().filter(|r| r.test == "s1").count(), 1);
     }
 
     #[test]
