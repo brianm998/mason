@@ -4721,6 +4721,45 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_run_with_some_shard_artifacts_is_read_as_a_partial_map_before_release() {
+        let d = tempfile::tempdir().unwrap();
+        // 7 of 10 shards uploaded; the other 3 jobs failed.
+        for k in 1..=7u32 {
+            std::fs::write(
+                d.path().join(results_name(k)),
+                shard_map(&format!("m::t{k}")).encode(),
+            )
+            .unwrap();
+        }
+        let m = read_map(finished(1, false), d.path(), "abc1234def", 10).unwrap();
+        assert_eq!(m.test_count(), 7);
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = RunState::default();
+        for i in 0..4 {
+            s.ended(i, Err("run ended without a result artifact".into()));
+        }
+        save_state(dir.path(), &s);
+        assert_eq!(load_state(dir.path()).failures, 4);
+        note(dir.path(), &Made::Partial);
+        let after = load_state(dir.path());
+        assert_eq!(after.failures, 0);
+        assert!(after.last_error.is_empty());
+    }
+
+    #[test]
+    fn a_run_released_without_a_map_counts_one_failure_with_its_reason() {
+        let d = tempfile::tempdir().unwrap();
+        let e = read_map(finished(1, false), d.path(), "abc1234def", 10).unwrap_err();
+        assert!(e.contains("left no covmap-shard-*.kv"), "{e}");
+        let dir = tempfile::tempdir().unwrap();
+        note(dir.path(), &Made::Failed(e.clone()));
+        let st = load_state(dir.path());
+        assert_eq!(st.failures, 1);
+        assert_eq!(st.last_error, e);
+        assert_eq!(st.out_since, 0);
+    }
+
+    #[test]
     fn two_failures_alert_and_a_partial_map_clears_them() {
         let mut s = RunState::default();
         s.ended(10, Err("x (0 of 9 shards kept)".into()));
