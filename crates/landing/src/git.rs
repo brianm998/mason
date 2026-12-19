@@ -679,6 +679,60 @@ pub fn spawn_total() -> u64 {
 }
 static SPAWN_TOTAL: AtomicU64 = AtomicU64::new(0);
 
+/// Subcommands that may move a ref or add objects.
+fn writes_refs(sub: &str) -> bool {
+    matches!(
+        sub,
+        "fetch"
+            | "push"
+            | "pull"
+            | "merge"
+            | "update-ref"
+            | "branch"
+            | "tag"
+            | "clone"
+            | "reset"
+            | "checkout"
+            | "switch"
+            | "commit"
+            | "rebase"
+            | "cherry-pick"
+            | "worktree"
+            | "symbolic-ref"
+            | "am"
+            | "revert"
+            | "gc"
+            | "remote"
+            | "replace"
+            | "notes"
+    )
+}
+
+type Generations = std::collections::HashMap<PathBuf, u64>;
+static REF_GENERATIONS: std::sync::Mutex<Option<Generations>> = std::sync::Mutex::new(None);
+
+/// A counter for the repository at `repo` (the path callers pass), raised after each git
+/// command run here that may write refs or objects. A cache of "this commit is missing"
+/// answers is valid only for the generation it was made in.
+pub fn ref_generation(repo: &Path) -> u64 {
+    REF_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(repo).copied())
+        .unwrap_or(0)
+}
+
+/// Raise the generation of `repo`: its refs or objects changed.
+pub fn bump_ref_generation(repo: &Path) {
+    *REF_GENERATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .entry(repo.to_path_buf())
+        .or_insert(0) += 1;
+}
+
 /// Like [`run`], with a deadline of the caller's choosing.
 #[track_caller]
 pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, GitError> {
@@ -724,6 +778,9 @@ pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, Git
             ))
         }
     };
+    if sub.is_some_and(writes_refs) {
+        bump_ref_generation(cwd);
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -830,10 +887,12 @@ pub fn texts_at(
     out
 }
 
+#[track_caller]
 pub fn ok(cwd: &Path, args: &[&str]) -> bool {
     run(cwd, args).is_ok()
 }
 
+#[track_caller]
 pub fn rev_parse(cwd: &Path, rev: &str) -> Result<String, GitError> {
     run(
         cwd,
@@ -846,10 +905,12 @@ pub fn rev_parse(cwd: &Path, rev: &str) -> Result<String, GitError> {
     )
 }
 
+#[track_caller]
 pub fn is_ancestor(cwd: &Path, ancestor: &str, of: &str) -> bool {
     ok(cwd, &["merge-base", "--is-ancestor", ancestor, of])
 }
 
+#[track_caller]
 pub fn branch_exists(cwd: &Path, branch: &str) -> bool {
     ok(
         cwd,
@@ -862,6 +923,7 @@ pub fn branch_exists(cwd: &Path, branch: &str) -> bool {
     )
 }
 
+#[track_caller]
 pub fn commits_ahead(cwd: &Path, base: &str, head: &str) -> Result<u32, GitError> {
     Ok(
         run(cwd, &["rev-list", "--count", &format!("{base}..{head}")])?
@@ -872,6 +934,7 @@ pub fn commits_ahead(cwd: &Path, base: &str, head: &str) -> Result<u32, GitError
 
 /// Every worktree path of the repository at `cwd`, with its checked-out branch
 /// (if any).
+#[track_caller]
 pub fn worktrees(cwd: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError> {
     let out = run(cwd, &["worktree", "list", "--porcelain"])?;
     let mut v = vec![];
@@ -893,6 +956,7 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError>
 
 /// Create (or find again, after a restart) a worktree on `branch`, starting
 /// from `start` when the branch doesn't exist yet. Idempotent.
+#[track_caller]
 pub fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, start: &str) -> Result<(), GitError> {
     if wt.join(".git").exists() {
         return Ok(());
@@ -910,6 +974,7 @@ pub fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, start: &str) -> Res
     Ok(())
 }
 
+#[track_caller]
 pub fn remove_worktree(repo: &Path, wt: &Path) {
     let w = wt.display().to_string();
     let _ = run(repo, &["worktree", "remove", "--force", &w]);
@@ -1032,6 +1097,31 @@ pub fn valid_remote(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawns_are_counted_at_the_caller_of_ok_and_is_ancestor() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        let here = line!() + 1;
+        let _ = is_ancestor(d.path(), "HEAD", "HEAD");
+        let _ = ok(d.path(), &["status"]);
+        let seen = spawns_per_minute();
+        let file = file!();
+        assert!(
+            seen.iter().any(|(k, _)| *k == format!("{file}:{here}")),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|(k, _)| *k == format!("{file}:{}", here + 1)),
+            "{seen:?}"
+        );
+    }
 }
 
 #[cfg(test)]

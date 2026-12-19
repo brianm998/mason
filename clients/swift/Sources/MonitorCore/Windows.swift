@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import Foundation
+import Observation
 
 /// One desktop window: its own model (page, history, project filter, sidebar, subscription).
 public final class MonitorWindow {
@@ -14,20 +15,21 @@ public final class MonitorWindow {
 /// A secondary window gets a silent sink, no attention sound and no claim to speak, so nothing is
 /// said or shown twice. When the primary closes, the oldest remaining window takes over.
 @MainActor
+@Observable
 public final class WindowRegistry {
-    public let shared: Preferences
+    @ObservationIgnored public let shared: Preferences
     /// What the primary speaks with, and its attention sound.
-    public var voice: SpeechSink
-    public var chime: (() -> Void)?
+    @ObservationIgnored public var voice: SpeechSink
+    @ObservationIgnored public var chime: (() -> Void)?
     /// Hooks for every window (copier, launcher, URL opener, ...), called once per new model.
-    public var configure: ((MonitorModel) -> Void)?
+    @ObservationIgnored public var configure: ((MonitorModel) -> Void)?
     /// Called when a window becomes or stops being the primary.
-    public var roleChanged: ((MonitorModel, Bool) -> Void)?
+    @ObservationIgnored public var roleChanged: ((MonitorModel, Bool) -> Void)?
 
     private var open: [MonitorWindow] = []
     private var focusOrder: [Int] = []
-    private var nextId = 1
-    private var lastPrimary: MonitorWindow?
+    @ObservationIgnored private var nextId = 1
+    @ObservationIgnored private var lastPrimary: MonitorWindow?
 
     public init(shared: Preferences = MemoryPreferences(), voice: SpeechSink? = nil, chime: (() -> Void)? = nil) {
         self.shared = shared
@@ -89,6 +91,33 @@ public final class WindowRegistry {
         if let old, old !== now { roleChanged?(old.model, false) }
         if let now, lastPrimary !== now { roleChanged?(now.model, true) }
         lastPrimary = now
+    }
+}
+
+/// The model the New Project window shows. The window is a single scene that can be built before
+/// any main window has registered (the system restores it at launch), so it asks the registry
+/// every time it draws, and the registry is observable: the window fills in as soon as a model
+/// exists. The first model found is kept, so a change of focus does not swap the wizard's model
+/// under the owner; it is dropped only when that model's window closes.
+@MainActor
+@Observable
+public final class NewProjectModelPin {
+    @ObservationIgnored private let registry: WindowRegistry
+    @ObservationIgnored private var pinned: MonitorWindow?
+
+    public init(registry: WindowRegistry) { self.registry = registry }
+
+    /// The primary window's model: the one that installs monitor updates, so the New Project
+    /// window can ask about a held restart too.
+    public var primaryModel: MonitorModel? { registry.primary?.model }
+
+    /// The model to show, or nil while no window is open.
+    public var model: MonitorModel? {
+        if let p = pinned, registry.windows.contains(where: { $0 === p }) { return p.model }
+        // Reading the registry here is what makes the caller re-draw when a window opens.
+        let found = registry.lastFocused
+        pinned = found
+        return found?.model
     }
 }
 

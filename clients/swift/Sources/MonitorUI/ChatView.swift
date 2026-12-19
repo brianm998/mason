@@ -596,6 +596,7 @@ struct ChatComposerView: View {
     @Environment(\.theme) var theme
     let model: MonitorModel
     let session: OwnerSessionTranscript
+    @FocusState private var composerFocused: Bool
 
     private var suggestion: String? {
         model.chatComposer.draft.isEmpty ? ChatControls.currentSuggestion(session) : nil
@@ -641,6 +642,18 @@ struct ChatComposerView: View {
                 }
                 .onKeyPress(.downArrow, phases: .down) { _ in
                     model.chatComposer.historyDown(session.messages) ? .handled : .ignored
+                }
+                .focused($composerFocused)
+                .onChange(of: model.chatComposer.focusRequest) {
+                    composerFocused = true
+                    #if os(macOS)
+                    // Cursor after the suggestion, once the new text has reached the text view.
+                    DispatchQueue.main.async {
+                        if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
+                            tv.setSelectedRange(NSRange(location: (tv.string as NSString).length, length: 0))
+                        }
+                    }
+                    #endif
                 }
                 .accessibilityIdentifier("session-input")
             HStack(spacing: theme.spacing) {

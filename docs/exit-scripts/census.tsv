@@ -624,7 +624,7 @@ s2197.sh	text-lint	-	-	n	n	-	hand-checked
 s2198.sh	cargo+text	-p mason-daemon --test it -- ci_jobs_pay	^ci_jobs =	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s22-manual.sh	e2e	-	Retry loop	y	n	-	-
 s22-real.sh	e2e	-p mason-adapters --test real_claude -- --ignored"	-	y	n	-	-
-s22.sh	e2e	-	Retry loop on a permanent error ;; "route": "pipeline" ;; step_attempts ;; retry_loop_rate ;; crates/daemon/src/jobs.rs ;; ^docs/fix- ;; this fix worked ;; fix worked	y	y:300	-	-
+s22.sh	e2e	-	Retry loop on a permanent error ;; ^docs/fix- ;; this fix worked ;; fix worked ;; \"task\" ;; this fix didn't help\ ;; didn't help ;; this fix didn't help\	y	y:300	-	-
 s220.sh	e2e	-	-	n	n	-	-
 s2200.sh	cargo+text	-p mason-adapter-api a_follow_up_is_optional_and_needs_project_file_and_change ;; -p mason-daemon --test it follow_up_filing ;; -p mason-daemon --test it unused_keys	-	n	n	-	-
 s2202.sh	text-lint	-	variants_without_sample	n	n	-	-

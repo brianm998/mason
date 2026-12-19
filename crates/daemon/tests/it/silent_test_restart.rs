@@ -118,3 +118,35 @@ fn a_second_silence_in_the_same_attempt_is_left_to_health() {
             .any(|f| f.key == format!("stuck:host:{}", t.0))
     );
 }
+
+/// The automatic restart is not the owner's: `Retried { auto: true }`, no owner note kept and no
+/// owner `retry_note` intervention (#3190).
+fn assert_automatic_only(d: &Arc<Daemon>, t: TaskId) {
+    let retried: Vec<bool> = d
+        .store
+        .read_since(0, 100_000)
+        .unwrap()
+        .iter()
+        .filter_map(|e| match &e.event.kind {
+            EventKind::Retried { task, auto, .. } if *task == t => Some(*auto),
+            _ => None,
+        })
+        .collect();
+    assert!(!retried.is_empty() && retried.iter().all(|a| *a), "{retried:?}");
+    assert!(!d.task_dir(t).join("owner-notes").exists());
+    assert!(d
+        .store
+        .interventions(0)
+        .unwrap()
+        .iter()
+        .all(|i| !(i.kind == "retry_note" && i.task == Some(t.0))));
+}
+
+#[test]
+fn a_silent_restart_is_automatic_and_leaves_no_owner_note() {
+    let (_s, d, t, _gate) = testing();
+    let before = test_runs(&d, t);
+    assert_eq!(pass(&d, late(&d)), vec![t.0]);
+    wait_for("the step to run again", 60, || test_runs(&d, t) > before);
+    assert_automatic_only(&d, t);
+}

@@ -1389,6 +1389,70 @@ pub fn pin_sub_batches(
     }
 }
 
+/// The most test runs a red batch's search may use before it hands over to the blame by the
+/// model (the probes of base, halves and members; the finishes that land what proved green are not counted).
+pub const SEARCH_RUN_CAP: usize = 6;
+
+/// The largest batch whose members are probed side by side, each alone, instead of halved.
+pub const MEMBER_PROBE_MAX: usize = 8;
+
+/// What the known-red ledger already says of the base tip the search runs over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseKnown {
+    /// The ledger has nothing: the base is probed when the search needs it.
+    Unknown,
+    /// Every red test is already recorded red on this tip: no probe of the base alone is run,
+    /// and the red is the base's.
+    Red,
+}
+
+/// [`pin_sub_batches`] with the ledger's word on the base and a cap on the runs. A base the
+/// ledger knows red is answered at once, with no run. Past `cap` runs the search stops and
+/// `handed_over` is set: what is still unproven is left to the model's blame.
+pub fn pin_sub_batches_bounded(
+    ids: &[u64],
+    suspect: Option<u64>,
+    base_first: bool,
+    known: BaseKnown,
+    cap: usize,
+    ops: &mut SubOps,
+) -> (SubFound, bool) {
+    if known == BaseKnown::Red && ids.len() > 1 {
+        let found = SubFound {
+            pin: Pin::Base,
+            landed: vec![],
+            interacts: vec![],
+        };
+        return (found, false);
+    }
+    let used = std::cell::Cell::new(0usize);
+    let cut = std::cell::Cell::new(false);
+    let SubOps {
+        probe,
+        finish,
+        halt,
+    } = ops;
+    let mut p = |sets: &[Vec<u64>]| {
+        used.set(used.get() + sets.len());
+        probe(sets)
+    };
+    // A finish lands what the probes proved green: it is not part of the search's budget.
+    let mut f = |set: &[u64]| finish(set);
+    let h = || {
+        if used.get() >= cap {
+            cut.set(true);
+        }
+        cut.get() || halt()
+    };
+    let mut bounded = SubOps {
+        probe: &mut p,
+        finish: &mut f,
+        halt: &h,
+    };
+    let found = pin_sub_batches(ids, suspect, base_first, &mut bounded);
+    (found, cut.get())
+}
+
 struct SubSearch<'a, 'b> {
     ops: &'b mut SubOps<'a>,
     groups: Vec<Vec<u64>>,

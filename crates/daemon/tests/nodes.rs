@@ -1665,7 +1665,7 @@ fn node_job(p: &Pair, id: &str) -> Arc<mason_daemon::node_run::Handle> {
 /// check wrongly placed again would be bound there.
 fn takeover_pair() -> Pair {
     let p = working_pair(1);
-    p.sa.write_project("scratch", "true", SPILL_REMOTE_RUNS);
+    p.sa.write_project("scratch", "true", spill_runs());
     p.a.reload_registration("scratch").unwrap();
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
     poll(&p);
@@ -3532,6 +3532,17 @@ fn a_node_without_origin_base_is_a_node_failure_and_node_sync_restores_it() {
 const SPILL_REMOTE_RUNS: &str =
     "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\n";
 
+/// The runner of a project whose checks a node of this machine may take: a node runs the OS of the
+/// machine the tests run on, and a suite of another OS is never placed on it (decision 2632), so a
+/// Linux runner fits a Linux host and a Mac one a Mac.
+fn spill_runs() -> &'static str {
+    if cfg!(target_os = "macos") {
+        SPILL_MAC_RUNS
+    } else {
+        SPILL_REMOTE_RUNS
+    }
+}
+
 /// Like `SPILL_REMOTE_RUNS`, but the runner is a Mac one: a Linux runner is never kept on a Mac
 /// host, and a `macos-latest` one is the only kind this Mac may stand in for.
 const SPILL_MAC_RUNS: &str = "[remote_runs]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NODE_SPILL_TOKEN\"\nruns_on = \"macos-latest\"\n";
@@ -3638,7 +3649,14 @@ fn a_check_waiting_for_a_full_runner_pool_takes_a_node_that_has_room_and_runs_th
 #[test]
 fn a_suite_that_must_not_leave_this_mac_never_takes_a_nodes_unit_while_it_waits() {
     use mason_daemon::jobs::{want_of, Want};
-    let p = github_project_with_a_node_off();
+    let p = working_pair(1);
+    // A Mac runner: a Linux one is never kept on a Mac host, so the suite would be placed on
+    // GitHub with no node to hop to there.
+    p.sa.write_project("scratch", "true", SPILL_MAC_RUNS);
+    p.a.reload_registration("scratch").unwrap();
+    mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
+    set_switch(&p, false);
+    poll(&p);
     let logs = tempfile::tempdir().unwrap();
     let suite_of =
         |name: &str| mason_testing::Suite::new(name, "true", mason_testing::ParserKind::Tap);

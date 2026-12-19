@@ -48,6 +48,7 @@ HAND = {
     PREFIX + "GIT": ("path", "overrides the git program landing runs (git.rs doc comment); set by one test only; checked by hand", "make test-only"),
     PREFIX + "AS": ("trust", "CLI identity sent with a request, beside the `x-mason-as` header review section A says must stop being authority; read in crates/cli; checked by hand", "merge into the principal of P2's plan"),
     PREFIX + "TESTS_ALREADY_RAN": ("gate", "set by the daemon for a child so a step does not run the tests twice; a step that sets it skips tests; checked by hand", "keep"),
+    PREFIX + "NO_UNHELD_PUSH_TOKEN": ("test hook", "names the token variable gha_no_unheld_push.rs gives the GitHub client to prove a push with no runner units is refused (#3116); a test-only credential name no typed default can hold; checked by hand", "keep"),
     PREFIX + "TASK": ("trust", "set by the daemon for an agent; shims (xcodebuild, caffeinate) key on it; a step that unsets it escapes the shims; checked by hand", "keep"),
     PREFIX + "GITHUB_TOKEN": ("trust", "credential for GitHub calls; never to reach a step's environment; checked by hand", "keep"),
     PREFIX + "NODE_SECURITY_BIN": ("test hook", "a test's own `security` program for the node signing-keychain check (node_doctor.rs doc comment); checked by hand", "make test-only"),

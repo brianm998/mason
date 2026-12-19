@@ -150,6 +150,10 @@ pub fn judge(f: &Facts) -> Option<Verdict> {
             });
         }
     }
+    // Its time belongs to the batch ahead, which has its own rule (#3231).
+    if f.step == "waiting_ahead" {
+        return None;
+    }
     let now = f.now;
     let said = if f.detail.is_empty() {
         f.name.as_str()

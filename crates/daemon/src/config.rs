@@ -24,6 +24,11 @@ pub struct DaemonConfig {
     /// How often open debts are looked at: closed when their suite has been green since, the
     /// rest run when the machine is idle (s393).
     pub debt_interval: Duration,
+    /// A debt still open this long after its task landed gets a repay task (default 24 h;
+    /// `repay_after_h` in `[debts]` of `daemon.toml`).
+    pub repay_after: Duration,
+    /// At most this many repay tasks are open at once (default 3; `max_repay_tasks`).
+    pub max_repay_tasks: usize,
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
     /// debts until a landing touched a module of the red tests or this long has passed (#774).
     pub debt_red_backoff: Duration,
@@ -916,6 +921,14 @@ pub struct NodesCfg {
     /// `[order] node_prefer_pct = 25`: an agent's `run_check` goes to a node when the node's
     /// expected finish is within this many percent of GitHub's (#3127).
     pub node_prefer_pct: u32,
+    /// `[order] landing_lookahead_s`: a task whose test step should end within this many
+    /// seconds reserves the runner units its landing is expected to need (#3142).
+    pub landing_lookahead_s: u64,
+    /// `[order] release_lookahead_s`: the same for a release.
+    pub release_lookahead_s: u64,
+    /// `[order] reserve_max_units`: the most units the dynamic reserve holds. 0 (the default)
+    /// keeps the static `[remote_runs] landing_units`.
+    pub reserve_max_units: u32,
     /// `home_wait = 300`: how long a step's home node may stay full before the step moves its
     /// home (to another node, else GitHub) for the rest of the step (#3155).
     pub home_wait_s: u64,
@@ -953,6 +966,9 @@ impl Default for NodesCfg {
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
             node_prefer_pct: NODE_PREFER_PCT,
+            landing_lookahead_s: 600,
+            release_lookahead_s: 600,
+            reserve_max_units: 0,
             home_wait_s: HOME_WAIT_S,
         }
     }
@@ -1033,6 +1049,25 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                 .as_integer()
                 .filter(|n| (0..=1000).contains(n))
                 .ok_or("daemon.toml: order.node_prefer_pct must be a whole number from 0 to 1000")?
+                as u32;
+        }
+        for (key, slot) in [
+            ("landing_lookahead_s", &mut cfg.landing_lookahead_s),
+            ("release_lookahead_s", &mut cfg.release_lookahead_s),
+        ] {
+            if let Some(v) = t.get(key) {
+                *slot = v
+                    .as_integer()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| format!("daemon.toml: order.{key} must be a whole number of seconds"))?
+                    as u64;
+            }
+        }
+        if let Some(v) = t.get("reserve_max_units") {
+            cfg.reserve_max_units = v
+                .as_integer()
+                .filter(|n| (0..=1000).contains(n))
+                .ok_or("daemon.toml: order.reserve_max_units must be a whole number from 0 to 1000")?
                 as u32;
         }
     }
@@ -1281,6 +1316,41 @@ pub fn parse_retention_days(text: &str) -> Result<Option<u64>, String> {
                 "daemon.toml: daemon.retention_days must be a whole number of days (0 keeps them for ever)"
                     .to_string()
             }),
+    }
+}
+
+/// `repay_after_h` and `max_repay_tasks` from `[debts]` in `daemon.toml` (#3141).
+pub fn parse_debts(text: &str) -> Result<(Option<u64>, Option<usize>), String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let Some(t) = doc.get("debts") else {
+        return Ok((None, None));
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: debts must be a table")?;
+    let (mut after, mut max) = (None, None);
+    for (k, v) in t.iter() {
+        let n = v.as_integer().and_then(|n| u64::try_from(n).ok());
+        match k {
+            "repay_after_h" => {
+                after = Some(n.ok_or("daemon.toml: debts.repay_after_h must be a whole number of hours")?)
+            }
+            "max_repay_tasks" => {
+                max = Some(
+                    n.ok_or("daemon.toml: debts.max_repay_tasks must be a whole number")? as usize,
+                )
+            }
+            other => return Err(format!("daemon.toml: unknown setting debts.{other}")),
+        }
+    }
+    Ok((after, max))
+}
+
+pub fn load_debts(config_dir: &std::path::Path) -> Result<(Option<u64>, Option<usize>), String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_debts(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(e) => Err(format!("daemon.toml: {e}")),
     }
 }
 
@@ -1785,6 +1855,7 @@ pub fn parse_daemon_port(text: &str) -> Result<Option<u16>, String> {
                 | "telemetry"
                 | "recovery"
                 | "llm"
+                | "debts"
                 | "agents"
         ) {
             continue; // each read by its own `parse_…`
@@ -1840,6 +1911,8 @@ impl DaemonConfig {
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
             debt_red_backoff: Duration::from_secs(24 * 3600),
+            repay_after: Duration::from_secs(24 * 3600),
+            max_repay_tasks: 3,
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
             host_grace: crate::testcfg::num("host_grace_ms")
