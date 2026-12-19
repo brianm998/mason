@@ -19,7 +19,7 @@ git init -q -b main repo
 cd repo
 g() { git -c user.name=t -c user.email=t@t "$@"; }
 mkdir -p scripts/exit .mason
-cp "$root/scripts/run-changed-exit-scripts.sh" "$root/scripts/select-exit-scripts.sh" scripts/
+cp "$root/scripts/run-changed-exit-scripts.sh" "$root/scripts/select-exit-scripts.sh" "$root/scripts/cargo-only.sh" scripts/
 printf '#!/bin/bash\nexit 0\n' > scripts/exit/s001.sh
 printf '#!/bin/bash\nexit 1\n' > scripts/exit/s002.sh
 g add -A && g commit -qm one

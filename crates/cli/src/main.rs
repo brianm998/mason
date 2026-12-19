@@ -912,6 +912,9 @@ fn main() {
         println!("project {}", p.id);
         println!("account: {}", p.account);
         println!("preferred adapter: {}", ag.provider.name());
+        if let Some(w) = p.lock_warning() {
+            println!("warning: {w}");
+        }
         println!("agents:");
         for line in p.agents_report() {
             println!("  {line}");

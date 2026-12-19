@@ -155,6 +155,32 @@ pub fn red_on_develop_header(
     )
 }
 
+/// True when every one of `tests` is on the ledger as red on the base and the batch's own red of
+/// it reads the way the entry records (#2387): `held` is the ledger's `(test, recorded error)`,
+/// `seen` the batch run's `(test, first failure line)`. An entry with no error recorded matches
+/// by name; a test with an entry but a different message is the batch's, so the base is not
+/// known red for it and the search must run (#3138 skipped the search on the name alone).
+pub fn base_red_as_recorded(
+    held: &[(String, String)],
+    tests: &[String],
+    seen: &[(String, String)],
+) -> bool {
+    !tests.is_empty()
+        && tests.iter().all(|t| {
+            let Some((_, was)) = held.iter().find(|(n, _)| n == t) else {
+                return false;
+            };
+            if was.trim().is_empty() {
+                return true;
+            }
+            let was = mason_testing::basered::normalise(was.lines().next().unwrap_or(""));
+            !was.is_empty()
+                && seen
+                    .iter()
+                    .any(|(n, e)| n == t && mason_testing::basered::normalise(e) == was)
+        })
+}
+
 fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -189,6 +215,21 @@ mod tests {
     }
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn the_base_is_known_red_only_for_the_error_the_entry_records() {
+        let held = vec![("t".to_string(), "thread 't' panicked at x.rs:1:1: red".to_string())];
+        let tests = s(&["t"]);
+        let same = vec![("t".to_string(), "thread 't' panicked at x.rs:9:2: red".to_string())];
+        let other = vec![("t".to_string(), "thread 't' panicked at x.rs:1:1: other".to_string())];
+        assert!(base_red_as_recorded(&held, &tests, &same));
+        assert!(!base_red_as_recorded(&held, &tests, &other));
+        assert!(!base_red_as_recorded(&held, &tests, &[]));
+        assert!(!base_red_as_recorded(&held, &s(&["t", "u"]), &same));
+        assert!(!base_red_as_recorded(&held, &[], &same));
+        let bare = vec![("t".to_string(), String::new())];
+        assert!(base_red_as_recorded(&bare, &tests, &other));
     }
 
     #[test]
