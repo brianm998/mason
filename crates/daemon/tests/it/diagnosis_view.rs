@@ -78,7 +78,9 @@ fn world() -> World {
         "cause": "environment",
         "evidence_lines": ["rejected by the hook"],
         "options": [
-            {"label": "Retry now", "recommended": true, "action": "retry", "note": "again"},
+            {"label": "Retry now", "recommended": true, "actions": [
+                {"action": "retry", "note": "again"},
+                {"action": "wait_for", "task": 999}]},
             {"label": "Cancel", "recommended": false, "action": "cancel"}]
     });
     let mut script = happy_script();
