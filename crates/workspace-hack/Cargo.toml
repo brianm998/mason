@@ -9,6 +9,7 @@ description = "Unifies the features of shared dependencies so every `-p` group b
 
 [dependencies]
 bitflags = { version = "2.13", default-features = false, features = ["std"] }
+digest = { version = "0.10", default-features = false, features = ["alloc", "block-buffer", "core-api", "default", "mac", "std", "subtle"] }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 indexmap = { version = "2.14", default-features = false, features = ["default", "std"] }

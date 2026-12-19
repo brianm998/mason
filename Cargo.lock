@@ -1048,6 +1048,7 @@ name = "mason-workspace-hack"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
+ "digest",
  "getrandom 0.4.3",
  "hashbrown 0.17.1",
  "indexmap",
