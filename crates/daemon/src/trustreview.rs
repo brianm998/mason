@@ -225,6 +225,7 @@ impl Subject {
 
     /// A landing change: the members' tasks, and where the change came from. `cache_id` keeps
     /// batch reviews apart from task reviews (a batch's is above every task number).
+    #[allow(clippy::too_many_arguments)]
     pub fn landing(
         d: &Arc<Daemon>,
         project: &ProjectCfg,

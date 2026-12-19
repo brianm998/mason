@@ -185,6 +185,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("testing_pause_start.rs", LAND_NOW),
     ("testing_pause_suggest.rs", LAND_NOW),
     ("testing_pause_view.rs", LAND_NOW),
+    ("trust_review_landing.rs", BATCHING),
     ("trust_review_paths.rs", BATCHING),
     ("untested_hotspot_batch.rs", BATCHING),
     ("update_finished_build.rs", NOT_LANDING),
