@@ -4028,6 +4028,14 @@ impl Broker {
             .collect()
     }
 
+    /// Does a request of `task` in `project` wait for runner units and hold none yet? A run GitHub
+    /// has been given a runner for (or a dispatched one) is not waiting.
+    pub fn task_waits_for_runner(&self, project: &str, task: u64) -> bool {
+        self.hop_candidates()
+            .iter()
+            .any(|c| c.target.project == project && c.target.task.is_some_and(|t| t.0 == task))
+    }
+
     /// How many requests wait for units of `resource` (a node's, say).
     pub fn waiting_for(&self, resource: &str) -> u32 {
         let st = lock(&self.st);
@@ -8114,6 +8122,60 @@ pub(crate) mod tests {
         drop(second);
         let again = rx.recv_timeout(Duration::from_secs(60)).unwrap();
         assert_eq!(again.units(), gha(1));
+    }
+
+    /// A repay task's run is task work: it asks for `gha` units only, so a full `gha-debt` pool
+    /// (other debt runs at the cap) does not keep it waiting (#3233).
+    #[test]
+    fn a_repay_lease_is_not_counted_against_the_debt_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 8, 1, 0);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 4);
+        let debt_rank = Rank::new(false, 0, 0, 1, 1, false).debt();
+        let maintenance = b
+            .acquire(
+                TaskId(1),
+                "debt run",
+                debt_rank,
+                Needs::of(&[("gha", 1), (mason_scheduler::GHA_DEBT, 1)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        // A maintenance debt asking for the whole cap waits behind the one unit held.
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                let lease = b
+                    .acquire(
+                        TaskId(2),
+                        "debt run 2",
+                        Rank::new(false, 0, 0, 2, 2, false).debt(),
+                        Needs::of(&[("gha", 4), (mason_scheduler::GHA_DEBT, 4)]),
+                        &|| true,
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                let _ = tx.send(lease);
+            });
+        }
+        wait_for_waiting(&b, 1);
+        assert!(rx.try_recv().is_err(), "the maintenance run waits on the cap");
+        // The repay task's 4-unit request, at a task's rank, is granted at once.
+        let repay = b
+            .acquire(
+                TaskId(3),
+                "repay #9",
+                Rank::new(false, 0, 0, 3, 3, false),
+                Needs::of(&[("gha", 4)]),
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(repay.units(), gha(4));
+        drop(repay);
+        drop(maintenance);
     }
 
     #[test]

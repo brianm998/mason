@@ -148,6 +148,12 @@ pub fn skip(
     let w = d.world().map_err(|e| e.to_string())?;
     let t = w.tasks.get(&task).ok_or("no such task")?;
     let project = d.project(t.project).ok_or("no such project")?.id.clone();
+    if crate::repay::is_repay(d, task.0) {
+        return Err(
+            "a repay task's run is the payment; cancel it to leave the debt open, or `mason debt waive`"
+                .into(),
+        );
+    }
     if scope == ALL_TESTS {
         if matches!(t.state, State::Landed | State::Canceled) {
             return Err("the task is done; there is no testing left to skip".into());
@@ -1131,14 +1137,22 @@ pub(super) fn hold_for_debt(
         Some(s) => crate::remote::suite_pool_needs(d, project, Some(task), &needs, s, false),
         None => crate::remote::pool_needs(d, project, &needs, Some(task)),
     };
+    // A repay task's run is task work: its wait is labelled as the task's, and it holds no share
+    // of the `gha-debt` cap (#3233).
+    let task_work = as_task.is_some();
     let needs = match pooled {
         Some(n) => {
-            _waiting = Some(crate::remote_runs::waiting(
-                d,
-                task.0,
-                "debt payment",
-                &format!("debt #{}", task.0),
-            ));
+            let (kind, owner) = if task_work {
+                let name = suite.map_or("", |s| s.name.as_str());
+                let units = n.amounts.get(mason_scheduler::GHA).copied().unwrap_or(0);
+                (
+                    format!("repay #{debt}: {name} waiting for {units} runners"),
+                    format!("repay #{debt}"),
+                )
+            } else {
+                ("debt payment".to_string(), format!("debt #{}", task.0))
+            };
+            _waiting = Some(crate::remote_runs::waiting(d, task.0, &kind, &owner));
             n
         }
         None => needs,
@@ -1146,7 +1160,7 @@ pub(super) fn hold_for_debt(
     // Debt payments together hold at most `debt_units` runner units: each asks for its `gha`
     // units from the `gha-debt` pool too, which has that size.
     let mut needs = needs;
-    if let Some(g) = needs.amounts.get(mason_scheduler::GHA).copied() {
+    if let (false, Some(g)) = (task_work, needs.amounts.get(mason_scheduler::GHA).copied()) {
         d.broker
             .set_pool_units(mason_scheduler::GHA_DEBT, debt_units);
         needs
@@ -1167,7 +1181,6 @@ pub(super) fn hold_for_debt(
     }
     // The debts band: behind all task work, the landing band and every step, oldest first.
     // A repay task's payment is task work: it takes the rank of the task's test step.
-    let task_work = as_task.is_some();
     let rank = as_task.unwrap_or_else(|| debt_rank(frozen, at, debt));
     let place = if task_work {
         "as task work"
@@ -1701,7 +1714,10 @@ fn pay_inner(
     // most that many shards, and its shard lists are made for that many.
     let debt_units =
         crate::remote::remote_cfg(d, &row.project).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
-    cap_debt_shards(&mut suites, debt_units);
+    // A repay task is task work: its suites keep their own shards.
+    if repay.is_none() {
+        cap_debt_shards(&mut suites, debt_units);
+    }
     // One payment at a time in this daemon. The wait ends when the daemon shuts down or the
     // debt is closed meanwhile; there is no fixed timeout.
     let _one = if repay.is_some() {

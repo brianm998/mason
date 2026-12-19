@@ -2110,6 +2110,7 @@ pub fn place_of_at(
             usable: crate::nodes::usable_nids(d),
             full: crate::nodes::rooms_with_full(d, project, Some(suite)),
             wait_ms: d.nodes.cfg(&d.cfg.config_dir).home_wait_s.saturating_mul(1000),
+            github_queued: d.broker.task_waits_for_runner(project, t),
         };
         let home = crate::step_home::get(&data, project, t);
         let (p, h) = crate::step_home::decide(&f, &view, home.as_ref(), now);
