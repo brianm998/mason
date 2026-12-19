@@ -24,6 +24,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/views/home", get(home_view))
         .route("/views/task_graph", get(task_graph_view))
         .route("/views/landed", get(landed_view))
+        .route("/views/projects", get(projects_view))
         .route("/views/timeline", get(timeline_view))
         .route("/health", get(health))
         .route("/digest", get(digest))
@@ -413,6 +414,23 @@ async fn task_graph_view(
 }
 
 /// The landed tasks per project, grouped by release (debugging and tooling): `?project=` filters.
+/// The Project view's cards as JSON (`mason project problems`): every red problem of each
+/// project with who is on it.
+async fn projects_view(Shared(d): Shared<Arc<Daemon>>) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || {
+            let w = d2.world().map_err(store_err)?;
+            let g = crate::projects_view::projects(&crate::views::Ctx::new(&d2, &w));
+            serde_json::to_value(&g)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
 async fn landed_view(
     Shared(d): Shared<Arc<Daemon>>,
     Query(q): Query<HashMap<String, String>>,
