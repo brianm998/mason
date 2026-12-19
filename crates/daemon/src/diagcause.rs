@@ -1288,6 +1288,7 @@ fn run_slowdown(
     let (mut spec, ran_on) =
         crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
     guard.ran_on(&ran_on);
+    let rec = crate::diagview::Recorder::begin(d, f.task, "slowdown", key, &ran_on);
     let materials = vec![("the facts it was given".to_string(), facts.clone())];
     let validator: mason_adapter_api::contract::Validator =
         Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
@@ -1315,6 +1316,7 @@ fn run_slowdown(
     spec.tool_timeout = std::time::Duration::from_secs(120);
     spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
     spec.run_key = Some(sock);
+    spec.on_agent_event = Some(rec.hook());
     let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&project.account));
     let rank = mason_scheduler::Rank::new(false, 0, 3, now, f.task, false).debt();
     let slot = d.broker.acquire(
@@ -1668,6 +1670,7 @@ fn run_cause(
     let (agent, eff) = crate::jobs::session_agent(&c);
     let (_, ran_on) = crate::diagnose::session_spec(&text, &wt, &c.project, &eff, agent.provider);
     guard.ran_on(&ran_on);
+    let rec = crate::diagview::Recorder::begin(d, primary, "cause", key, &ran_on);
     let adapter = crate::jobs::adapter_for(d, &c.project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // The quote must be in what the agent was given or can read: the facts of the prompt, the
@@ -1734,6 +1737,10 @@ fn run_cause(
         spec.tool_timeout = std::time::Duration::from_secs(120);
         spec.deadline = Some(std::time::Duration::from_secs(SESSION_DEADLINE_S));
         spec.run_key = Some(sock);
+        spec.on_agent_event = Some(rec.hook());
+        if n > 0 {
+            rec.push("status", "a second answer was asked for after the challenge");
+        }
         let Ok(slot) = crate::jobs::acquire_llm(&c) else {
             contract.shutdown();
             return None;
@@ -2904,6 +2911,40 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cause_session_keeps_a_transcript() {
+        use crate::diagview::{read_lines, sink, Writer};
+        use mason_adapter_api::AgentEvent;
+        let dir = tempfile::tempdir().unwrap();
+        // The first session of the cause, then the one the challenge asks for: one transcript.
+        for (round, said) in [(0, "the CI hung"), (1, "the retry hung too")] {
+            let w = std::sync::Arc::new(Mutex::new(Writer::new(dir.path())));
+            let hook = sink(w.clone(), std::sync::Arc::new(|_| {}));
+            w.lock().unwrap().push("status", &format!("session {round}"));
+            hook(&AgentEvent::Text(said.into()));
+            hook(&AgentEvent::ToolCall {
+                name: "submit_diagnosis".into(),
+                summary: String::new(),
+            });
+        }
+        let lines = read_lines(dir.path());
+        let got: Vec<(u64, &str, &str)> = lines
+            .iter()
+            .map(|l| (l.id, l.kind.as_str(), l.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, "status", "session 0"),
+                (2, "agent", "the CI hung"),
+                (3, "tool", "submit_diagnosis"),
+                (4, "status", "session 1"),
+                (5, "agent", "the retry hung too"),
+                (6, "tool", "submit_diagnosis"),
+            ]
+        );
+    }
 
     fn wtask(id: u64, state: State) -> Task {
         Task {

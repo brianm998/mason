@@ -162,7 +162,11 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         // A diagnosis session is running: when it started and on what model and effort.
         v["diagnosis_running"] = crate::diagnose::running(d, t.id.0).map_or(
             Value::Null,
-            |(at, on)| json!({"started_ms": at, "ran_on": on}),
+            |(at, on)| {
+                // `diagnosis` is the id the DIAGNOSIS view opens as `mason://diagnosis/<id>`.
+                json!({"started_ms": at, "ran_on": on,
+                       "diagnosis": crate::diagview::running_key(d, t.id.0)})
+            },
         );
     }
     // What the recovery entry point decided for this failure or stall (task 1111).

@@ -82,6 +82,9 @@ enum ViewKind {
   TESTING_PAUSE_OPTIONS = 16;
   // One card per registered project (decision 2889), whatever `Subscribe.project` says.
   PROJECTS = 17;
+  // One diagnosis session: its subject, state, model, transcript and card; `Subscribe.diagnosis`
+  // picks it (task 3291).
+  DIAGNOSIS = 18;
 }
 
 // Which views to keep sending. Replaces any earlier subscription.
@@ -120,6 +123,9 @@ message Subscribe {
   // The folds of the task graph the owner opened (`GraphFold.key`s). A fold not listed is closed;
   // sending it again after a second click leaves it out. Additive (#2759).
   repeated uint64 graph_expanded = 15;
+  // The diagnosis for DIAGNOSIS: its number, or its `live-..` key while it runs (empty: none).
+  // Additive (task 3291).
+  string diagnosis = 16;
 }
 
 message Ping {
@@ -561,6 +567,7 @@ message View {
     TimelineView timeline = 15;
     TestingPauseOptionsView testing_pause_options = 16;
     ProjectsView projects = 17;
+    DiagnosisView diagnosis = 18;
   }
 }
 
@@ -3178,6 +3185,34 @@ message ReleaseHistoryRow {
   repeated ReleaseRef builds = 2;
   // The build of this version that is public (0: none).
   uint64 public_build = 3;
+}
+
+// One diagnosis session (task 3291): who it is about, how it stands, and what the agent said and
+// did, newest lines last (the newest 400; `GET /v1/diagnoses/{id}` has all).
+message DiagnosisView {
+  // The number, or the live key while the session has none.
+  string id = 1;
+  uint64 task = 2;
+  // The task, or the problem key or cause key it is about.
+  string subject = 3;
+  // `running`, `ended`, or the verdict's name.
+  string state = 4;
+  string verdict = 5;
+  // The model and effort it ran on, in words.
+  string ran_on = 6;
+  uint64 started_ms = 7;
+  // 0 while it runs.
+  uint64 ended_ms = 8;
+  // kind is agent | tool | status.
+  repeated OwnerMessage transcript = 9;
+  // The decision card as JSON text; empty when there is none.
+  string card = 10;
+  // The open owner chat about this diagnosis (0: none).
+  uint64 chat_session = 11;
+  // task | cause | slowdown.
+  string kind = 12;
+  // Whether no diagnosis was found under `Subscribe.diagnosis`.
+  bool missing = 13;
 }
 
 message ReleaseView {
