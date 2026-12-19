@@ -908,6 +908,41 @@ pub(super) const BASE_UNKNOWN_RERUNS: usize = 2;
 
 pub(super) const BASE_UNKNOWN_MARK: &str = "base unknown: ";
 
+/// More persistent failures than this are a cut or broken run, not that many real reds: develop
+/// is asked about a sample only (#3284).
+pub(super) const BASE_ASK_BOUND: usize = 200;
+/// The size of that sample.
+pub(super) const BASE_ASK_SAMPLE: usize = 20;
+/// The most names a failure reason lists; the rest are counted, the log has them all.
+pub(super) const REASON_NAMES: usize = 50;
+
+/// The names to ask develop about: those that ran and failed (an unfinished `(not run: ...)`
+/// entry is rerun, never asked), and only a sample when there are more than the bound.
+pub(super) fn base_ask(names: Vec<String>) -> Vec<String> {
+    let mut ran: Vec<String> = names
+        .into_iter()
+        .filter(|t| !t.contains("(not run:"))
+        .collect();
+    if ran.len() > BASE_ASK_BOUND {
+        ran.truncate(BASE_ASK_SAMPLE);
+    }
+    ran
+}
+
+/// A failure reason's test names, in backticks: at most [`REASON_NAMES`], then the count of the
+/// rest.
+pub(super) fn reason_names(names: &[String]) -> String {
+    let shown = names.len().min(REASON_NAMES);
+    let mut s = format!("`{}`", names[..shown].join("`, `"));
+    if names.len() > shown {
+        s.push_str(&format!(
+            " and {} more (the log has all of them)",
+            names.len() - shown
+        ));
+    }
+    s
+}
+
 /// The line of a `SuiteRun::Network` (or `Built::Network`) that is "no result (infrastructure)":
 /// the command could not be run or collected, which says nothing about the change (#2927).
 pub(super) const INFRA_MARK: &str = "infrastructure: ";
@@ -1759,5 +1794,35 @@ mod crash_base_tests {
             base_answer(Some((vec![], vec![], 1, true))),
             Some(AtBase::Failing(f)) if f.is_empty()
         ));
+    }
+}
+
+#[cfg(test)]
+mod cut_run_tests {
+    use super::*;
+
+    fn names(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("t::n{i}")).collect()
+    }
+
+    #[test]
+    fn a_cut_run_asks_develop_about_the_failures_before_the_cut_only() {
+        let mut v = names(3);
+        v.push("t::late (not run: out of time)".into());
+        assert_eq!(base_ask(v), names(3));
+    }
+
+    #[test]
+    fn more_failures_than_the_bound_asks_develop_about_a_sample() {
+        assert_eq!(base_ask(names(BASE_ASK_BOUND)).len(), BASE_ASK_BOUND);
+        assert_eq!(base_ask(names(BASE_ASK_BOUND + 1)), names(BASE_ASK_SAMPLE));
+    }
+
+    #[test]
+    fn a_failure_reason_lists_at_most_fifty_names_and_the_count() {
+        let r = reason_names(&names(11_000));
+        assert!(r.contains("t::n49") && !r.contains("`t::n50`"));
+        assert!(r.contains("10950 more"));
+        assert_eq!(reason_names(&names(2)), "`t::n0`, `t::n1`");
     }
 }
