@@ -582,8 +582,6 @@ pub struct WaitRuns {
     pub longest_task: u64,
 }
 
-/// Note every wait that `before` had and `after` no longer has (it ended, or was replaced by a
-/// newer one), clipped to `[from, to)`.
 /// The waits of `before`, each with the project name it resolves to now, so they can be closed
 /// after the world has moved on in place.
 fn waits_of(before: &World) -> Vec<(mason_core::Wait, Option<String>)> {
@@ -601,6 +599,8 @@ fn wait_project(w: &World, wait: &mason_core::Wait) -> Option<String> {
         .map(|p| p.name.clone())
 }
 
+/// Note every wait that `before` had and `after` no longer has (it ended, or was replaced by a
+/// newer one), clipped to `[from, to)`.
 fn close_waits(
     before: &[(mason_core::Wait, Option<String>)],
     after: &World,
