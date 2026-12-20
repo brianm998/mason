@@ -598,6 +598,14 @@ pub(crate) const EXIT_IN_CHECK_ENV: &str = "MASON_EXIT_IN_CHECK";
 /// is skipped for it, from develop's checks to landing, and the full run is owed.
 pub const ALL_TESTS: &str = "tests:all";
 
+/// The debt scope of a task whose testing level is below `medium` (#3303): its test step and its
+/// batch ran less than the whole suite, and the full test is owed. Unlike [`ALL_TESTS`] it skips
+/// nothing: the level decides what runs.
+pub const LEVEL_TESTS: &str = "tests:level";
+
+/// The file in a task's directory that holds the effective testing level line of its last test step.
+pub const LEVEL_FILE: &str = "testing-effective.txt";
+
 /// The landing flag Land now sets on a task that is already in a running batch.
 pub const LAND_NOW_RUNNING: &str = "now_running";
 
@@ -1014,11 +1022,33 @@ fn run_suite_credited(
                 dev_id(dev.as_ref()),
             ),
         );
-        let key = run_key_for(cwd, &run_cmd);
+        // What the command is made of, apart from the skip list: a restart that only moves the
+        // skip list does not throw away a run of the same tree that left out no more.
+        let selected = suite.selected_tests.join("\n");
+        let want = Wanted::new(
+            cwd,
+            RunInfo {
+                cmd: run_cmd.clone(),
+                sel: sel_hash(&[
+                    &suite.command,
+                    &selected,
+                    dev_id(dev.as_ref()).unwrap_or(""),
+                    if suite.pty { "pty" } else { "" },
+                ]),
+                skips: if skipped_cmd.is_some() {
+                    quarantined.clone()
+                } else {
+                    vec![]
+                },
+            },
+            true,
+        );
         // The first time round after a restart: find what the earlier job started (#1074).
         let recovered =
-            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &key));
+            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want));
         let reattaching = recovered.attach.is_some();
+        // Same tree, other command: the attempt is attached to under the command it ran.
+        let run_cmd = recovered.old_cmd.take().unwrap_or(run_cmd);
         let id = match recovered.attach.take() {
             Some(id) => id,
             None if attempt == 0 && !recovered.had_any => {
@@ -1032,7 +1062,7 @@ fn run_suite_credited(
                 remove_results(cwd, f);
             }
         }
-        note_attempt(who, "u", &suite.name, &id, &key);
+        note_attempt(who, "u", &suite.name, &id, &want);
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
             crate::resume::template(suite)
@@ -1365,6 +1395,18 @@ fn run_suite_credited(
                         line,
                         feedback: out(""),
                     };
+                }
+                // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
+                // no test ran for real. No rerun, no base check, not charged to the task (#3327).
+                if all_failures_missing_helper(&j.output, failures) {
+                    env_down(who, def, suite, cwd, dev.as_ref());
+                    return infra_run(
+                        "the prebuilt pack lacks a helper binary",
+                        format!(
+                            "`{}`: every failed test panicked because a helper binary was missing from the pack; no result.\n",
+                            suite.name
+                        ),
+                    );
                 }
                 // A red target is never reused on these inputs, even if a rerun is green (s707).
                 if let Some(plan) = &who.reuse {

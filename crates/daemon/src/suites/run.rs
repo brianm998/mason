@@ -224,23 +224,138 @@ pub(super) fn attempts_file(who: &Who, tag: &str, suite: &str) -> PathBuf {
         .join(format!("{}-{tag}-{suite}.attempts", who.id_prefix))
 }
 
-pub(super) fn read_attempts(path: &Path) -> Vec<(String, String)> {
+/// One attempt on record: its id, the key it was started under (tree and command together),
+/// the tree alone and a hash of the command. A line written before the tree and command were
+/// kept apart has only the id and key; its tree is unknown (empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Attempt {
+    pub(super) id: String,
+    pub(super) key: String,
+    pub(super) tree: String,
+    pub(super) cmd: String,
+}
+
+impl Attempt {
+    #[cfg(test)]
+    pub(super) fn old(id: &str, key: &str) -> Attempt {
+        Attempt {
+            id: id.into(),
+            key: key.into(),
+            tree: String::new(),
+            cmd: String::new(),
+        }
+    }
+}
+
+pub(super) fn read_attempts(path: &Path) -> Vec<Attempt> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| {
-            let (id, key) = l.split_once('\t').unwrap_or((l, ""));
-            (!id.is_empty()).then(|| (id.to_string(), key.to_string()))
+            let mut f = l.split('\t');
+            let id = f.next().unwrap_or("");
+            let field = |o: Option<&str>| o.unwrap_or("").to_string();
+            let a = Attempt {
+                id: id.to_string(),
+                key: field(f.next()),
+                tree: field(f.next()),
+                cmd: field(f.next()),
+            };
+            (!id.is_empty()).then_some(a)
         })
         .collect()
 }
 
-pub(super) fn write_attempts(path: &Path, list: &[(String, String)]) {
+pub(super) fn write_attempts(path: &Path, list: &[Attempt]) {
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let text: String = list.iter().map(|(i, k)| format!("{i}\t{k}\n")).collect();
+    let text: String = list
+        .iter()
+        .map(|a| {
+            if a.tree.is_empty() && a.cmd.is_empty() {
+                format!("{}\t{}\n", a.id, a.key)
+            } else {
+                format!("{}\t{}\t{}\t{}\n", a.id, a.key, a.tree, a.cmd)
+            }
+        })
+        .collect();
     let _ = std::fs::write(path, text);
+}
+
+/// What a run was asked to run, kept beside its attempt so a later process can tell which part
+/// of the command changed: the command itself, a hash of the selection (the suite's command,
+/// the picked tests, the device, the pty wrap) and the tests the skip list left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RunInfo {
+    pub(super) cmd: String,
+    pub(super) sel: String,
+    pub(super) skips: Vec<String>,
+}
+
+impl RunInfo {
+    fn to_json(&self) -> String {
+        serde_json::json!({"cmd": self.cmd, "sel": self.sel, "skips": self.skips}).to_string()
+    }
+
+    fn from_json(text: &str) -> Option<RunInfo> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(RunInfo {
+            cmd: v["cmd"].as_str()?.to_string(),
+            sel: v["sel"].as_str()?.to_string(),
+            skips: v["skips"]
+                .as_array()?
+                .iter()
+                .filter_map(|s| s.as_str().map(str::to_string))
+                .collect(),
+        })
+    }
+
+    /// Can a finished or running attempt that ran with `self` stand for one wanting `now`? Only
+    /// when it was asked for the same selection and left out no test `now` would run: it ran
+    /// everything `now` wants, and a test `now` excuses is judged under the current skip list.
+    pub(super) fn covers(&self, now: &RunInfo) -> bool {
+        self.sel == now.sel && self.skips.iter().all(|t| now.skips.contains(t))
+    }
+
+    /// Which part of the command differs from `now`'s, in words.
+    pub(super) fn what_changed(old: Option<&RunInfo>, now: &RunInfo) -> &'static str {
+        let Some(old) = old else { return "other" };
+        let skip = old.skips != now.skips;
+        let sel = old.sel != now.sel;
+        match (skip, sel) {
+            (true, true) => "skip list and selection",
+            (true, false) => "skip list",
+            (false, true) => "selection",
+            (false, false) => "other",
+        }
+    }
+}
+
+fn info_path(who: &Who, id: &str) -> PathBuf {
+    who.log_dir.join(format!("{id}.runinfo"))
+}
+
+fn read_info(who: &Who, id: &str) -> Option<RunInfo> {
+    RunInfo::from_json(&std::fs::read_to_string(info_path(who, id)).ok()?)
+}
+
+/// A hash of what a command's selection is made of.
+pub(super) fn sel_hash(parts: &[&str]) -> String {
+    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+    for p in parts {
+        sha2::Digest::update(&mut h, p.as_bytes());
+        sha2::Digest::update(&mut h, [0]);
+    }
+    sha2::Digest::finalize(h)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The hash of a command as the attempts file keeps it.
+pub(super) fn cmd_hash(cmd: &str) -> String {
+    sel_hash(&[cmd])
 }
 
 /// What a recovered step finds of the runs its earlier job started.
@@ -249,90 +364,243 @@ pub(super) struct Recovered {
     pub(super) attach: Option<String>,
     /// There were attempts on record, so the plain first id may be a stale one.
     pub(super) had_any: bool,
+    /// The command the attached attempt ran, where it is not the current one (same tree, only
+    /// the command changed): the attempt is attached to under it, since its host and its
+    /// collected result are filed under that command.
+    pub(super) old_cmd: Option<String>,
 }
 
 /// What recovery decided about the attempts on record for `key`: the one to attach to (the
-/// latest for this key), the ones to cancel (another key, or replaced by a newer attempt),
-/// and whether any of those was for another key.
+/// latest for this key, or else the latest for this tree whose command `compat` accepts), the
+/// ones to cancel (another tree or command, or replaced by a newer attempt), and whether any of
+/// those was for another tree.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Plan {
     pub(super) attach: Option<String>,
+    /// The attach is to an attempt of another command on the same tree.
+    pub(super) command_changed: bool,
     pub(super) cancel: Vec<String>,
     pub(super) tree_changed: bool,
 }
 
-pub(super) fn plan_recovery(all: &[(String, String)], key: &str) -> Plan {
-    let latest = all.iter().rposition(|(_, k)| k == key);
+pub(super) fn plan_recovery(
+    all: &[Attempt],
+    key: &str,
+    tree: &str,
+    compat: &dyn Fn(&Attempt) -> bool,
+) -> Plan {
+    let same_tree = |a: &Attempt| !tree.is_empty() && a.tree == tree;
+    let exact = all.iter().rposition(|a| a.key == key);
+    let reuse = if exact.is_none() {
+        all.iter().rposition(|a| same_tree(a) && compat(a))
+    } else {
+        None
+    };
+    let latest = exact.or(reuse);
     let mut plan = Plan {
-        attach: latest.map(|i| all[i].0.clone()),
+        attach: latest.map(|i| all[i].id.clone()),
+        command_changed: reuse.is_some(),
         cancel: vec![],
         tree_changed: false,
     };
-    for (i, (id, k)) in all.iter().enumerate() {
+    for (i, a) in all.iter().enumerate() {
         if Some(i) == latest {
             continue;
         }
-        plan.tree_changed |= k != key;
-        plan.cancel.push(id.clone());
+        plan.tree_changed |= a.key != key && !same_tree(a);
+        plan.cancel.push(a.id.clone());
     }
     plan
 }
 
+/// The progress line for what recovery did; none when there was nothing to say.
+pub(super) fn progress_text(plan: &Plan, suite: &str, changed: &str) -> Option<String> {
+    if plan.attach.is_some() {
+        Some(if plan.command_changed {
+            format!("reattached to {suite} (same tree; command changed: {changed})")
+        } else {
+            format!("reattached to {suite} (same tree)")
+        })
+    } else if plan.tree_changed {
+        Some(format!("{suite} started again: the tree changed"))
+    } else if !plan.cancel.is_empty() {
+        Some(format!(
+            "{suite} started again: same tree, the command changed ({changed})"
+        ))
+    } else {
+        None
+    }
+}
+
+/// What this process wants to run: the key, its two parts and what the command is made of.
+pub(super) struct Wanted {
+    pub(super) key: String,
+    pub(super) tree: String,
+    pub(super) info: RunInfo,
+    /// May an attempt for another command on this tree be taken over (a suite's own run: yes;
+    /// a rerun of named failures: no).
+    pub(super) reuse: bool,
+}
+
+impl Wanted {
+    pub(super) fn new(cwd: &Path, info: RunInfo, reuse: bool) -> Wanted {
+        let key = run_key_for(cwd, &info.cmd);
+        // Where git cannot be asked the key is empty and there is no tree to compare.
+        let tree = if key.is_empty() {
+            String::new()
+        } else {
+            crate::hostedcheck::tree_key(cwd)
+        };
+        Wanted {
+            key,
+            tree,
+            info,
+            reuse,
+        }
+    }
+}
+
 /// A step that starts its job again after a restart: read the attempts on record, cancel every
-/// run that is for another key or was replaced by a newer attempt (giving its runner unit
-/// back), and name the one to attach to. The record keeps only that one.
-pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, key: &str) -> Recovered {
+/// run that is for another tree, another command that cannot stand for this one, or was replaced
+/// by a newer attempt (giving its runner unit back), and name the one to attach to. A run of
+/// the same tree whose command differs only in what the current one covers is kept: it is
+/// attached to, or its collected result is taken, and judged under the current command. The
+/// record keeps only that one.
+pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted) -> Recovered {
     let path = attempts_file(who, tag, suite);
     let all = read_attempts(&path);
     if all.is_empty() {
         return Recovered {
             attach: None,
             had_any: false,
+            old_cmd: None,
         };
     }
-    let plan = plan_recovery(&all, key);
+    let compat = |a: &Attempt| {
+        want.reuse
+            && read_info(who, &a.id)
+                .map(|old| old.covers(&want.info))
+                .unwrap_or(false)
+    };
+    let plan = plan_recovery(&all, &want.key, &want.tree, &compat);
     for id in &plan.cancel {
-        tracing::info!(%id, new = %key, "not reusing an earlier run: another tree, command or a newer attempt");
+        let same_tree = all
+            .iter()
+            .find(|a| &a.id == id)
+            .is_some_and(|a| !want.tree.is_empty() && a.tree == want.tree);
+        let why = if all.iter().find(|a| &a.id == id).is_some_and(|a| a.key == want.key) {
+            "a newer attempt replaced it".to_string()
+        } else if same_tree {
+            format!(
+                "same tree, command differs: {}",
+                RunInfo::what_changed(read_info(who, id).as_ref(), &want.info)
+            )
+        } else {
+            "another tree".to_string()
+        };
+        tracing::info!(%id, new = %want.key, %why, "not reusing an earlier run");
         crate::remote::cancel_record(
             &who.d,
             &who.log_dir.join(format!("{id}.remote")),
             "superseded",
         );
         discard_host(&who.d.cfg.hosts_dir(), id, &who.log_dir);
+        let _ = std::fs::remove_file(info_path(who, id));
     }
-    let keep: Vec<(String, String)> = all
+    let keep: Vec<Attempt> = all
         .iter()
-        .filter(|(i, _)| plan.attach.as_ref() == Some(i))
+        .filter(|a| plan.attach.as_ref() == Some(&a.id))
         .cloned()
         .collect();
     write_attempts(&path, &keep);
+    let old_info = plan
+        .attach
+        .as_ref()
+        .filter(|_| plan.command_changed)
+        .and_then(|id| read_info(who, id));
+    let changed = RunInfo::what_changed(old_info.as_ref(), &want.info);
     if let Some(run) = who.run() {
-        let text = if plan.attach.is_some() {
-            Some(format!("reattached to {suite} (same tree)"))
-        } else if plan.tree_changed {
-            Some(format!("{suite} started again: the tree changed"))
-        } else {
-            None
-        };
-        if let Some(t) = text {
+        if let Some(t) = progress_text(&plan, suite, changed) {
             who.d.progress_report(run, |p, now| p.set_message(&t, now));
         }
     }
+    crate::takeover_cost::suite_runs(
+        &who.d,
+        plan.cancel.len() as u64,
+        u64::from(plan.attach.is_some()),
+    );
     Recovered {
         attach: plan.attach,
         had_any: true,
+        old_cmd: old_info.map(|i| i.cmd),
     }
 }
 
-/// Record attempt `id` for `key` before it starts.
-pub(super) fn note_attempt(who: &Who, tag: &str, suite: &str, id: &str, key: &str) {
+/// One run as the restart decision sees it (see [`restart_decision`]).
+pub struct RestartRun<'a> {
+    pub id: &'a str,
+    pub tree: &'a str,
+    pub cmd: &'a str,
+    /// A hash of what the command selects, apart from the skip list.
+    pub sel: &'a str,
+    pub skips: &'a [&'a str],
+}
+
+/// What a restart does with the runs on record, given the run now wanted: the id to attach to
+/// (or whose collected result is taken), the ids to cancel, whether a cancelled one was for
+/// another tree, and whether the attached one ran another command. Only a run of the same tree
+/// that was asked for the same selection and left out no test the current command runs is kept;
+/// a failure on another tree is never carried over.
+pub fn restart_decision(
+    old: &[RestartRun<'_>],
+    now: &RestartRun<'_>,
+) -> (Option<String>, Vec<String>, bool, bool) {
+    let info = |r: &RestartRun<'_>| RunInfo {
+        cmd: r.cmd.to_string(),
+        sel: r.sel.to_string(),
+        skips: r.skips.iter().map(|s| s.to_string()).collect(),
+    };
+    let key = |r: &RestartRun<'_>| crate::hostedcheck::key_of(r.tree, r.cmd);
+    let want = info(now);
+    let all: Vec<(Attempt, RunInfo)> = old
+        .iter()
+        .map(|r| {
+            (
+                Attempt {
+                    id: r.id.into(),
+                    key: key(r),
+                    tree: r.tree.into(),
+                    cmd: cmd_hash(r.cmd),
+                },
+                info(r),
+            )
+        })
+        .collect();
+    let attempts: Vec<Attempt> = all.iter().map(|(a, _)| a.clone()).collect();
+    let compat = |a: &Attempt| {
+        all.iter()
+            .find(|(x, _)| x.id == a.id)
+            .is_some_and(|(_, i)| i.covers(&want))
+    };
+    let plan = plan_recovery(&attempts, &key(now), now.tree, &compat);
+    (plan.attach, plan.cancel, plan.tree_changed, plan.command_changed)
+}
+
+/// Record attempt `id` for the wanted run before it starts.
+pub(super) fn note_attempt(who: &Who, tag: &str, suite: &str, id: &str, want: &Wanted) {
     let path = attempts_file(who, tag, suite);
     let mut all = read_attempts(&path);
-    if all.iter().any(|(i, _)| i == id) {
+    if all.iter().any(|a| a.id == id) {
         return;
     }
-    all.push((id.to_string(), key.to_string()));
+    all.push(Attempt {
+        id: id.to_string(),
+        key: want.key.clone(),
+        tree: want.tree.clone(),
+        cmd: cmd_hash(&want.info.cmd),
+    });
     write_attempts(&path, &all);
+    let _ = std::fs::write(info_path(who, id), want.info.to_json());
 }
 
 /// Run a suite command under a step host. If the host is lost before the command
@@ -2044,7 +2312,15 @@ pub(super) fn rerun_failing(
         suite.pty,
         &lifecycle::with_device(&rerun_command(suite, failures, false), dev_id(dev)),
     );
-    let key = run_key_for(cwd, &cmd);
+    // A rerun's command is made of the named failures: a run of another command is not taken over.
+    let want = Wanted::new(
+        cwd,
+        RunInfo {
+            cmd: cmd.clone(),
+            ..Default::default()
+        },
+        false,
+    );
     // Only the first rung of this suite in this process looks for what an earlier process
     // started; a later one (after a retry) is a new run.
     static LOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -2058,11 +2334,12 @@ pub(super) fn rerun_failing(
         fresh
     };
     let rec = if first_here {
-        recover_attempts(who, "r", &suite.name, &key)
+        recover_attempts(who, "r", &suite.name, &want)
     } else {
         Recovered {
             attach: None,
             had_any: false,
+            old_cmd: None,
         }
     };
     let id = match rec.attach {
@@ -2070,7 +2347,7 @@ pub(super) fn rerun_failing(
         None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
-    note_attempt(who, "r", &suite.name, &id, &key);
+    note_attempt(who, "r", &suite.name, &id, &want);
     let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
         Rerun::Ran(v) => v,
         other => return other,
@@ -3221,6 +3498,12 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // What the submit gate proved on this very tree (#1670): the same suites with the same
     // commands, so the step has nothing new to prove for them.
     let gate_greens = crate::greenreuse::load(&c.task_dir());
+    // The effective testing level and why, on the step (#3303).
+    if let Some(line) = level_line(c) {
+        let _ = std::fs::write(c.task_dir().join(LEVEL_FILE), &line);
+        details.push(line.clone());
+        notes.push(line);
+    }
     for sel in &sels {
         who.fresh = sel.whole;
         who.candidate = sel.candidate;
@@ -5577,14 +5860,30 @@ mod raise_total_tests {
 #[cfg(test)]
 mod attempts_tests {
     use super::{
-        discard_host, host_is_stale, host_key_file, plan_recovery, read_attempts, run_key_for,
-        write_attempts, Plan,
+        discard_host, host_is_stale, host_key_file, plan_recovery, progress_text, read_attempts,
+        restart_decision, run_key_for, write_attempts, Attempt, Plan, RestartRun, RunInfo,
     };
 
-    fn at(list: &[(&str, &str)]) -> Vec<(String, String)> {
-        list.iter()
-            .map(|(i, k)| (i.to_string(), k.to_string()))
-            .collect()
+    fn at(list: &[(&str, &str)]) -> Vec<Attempt> {
+        list.iter().map(|(i, k)| Attempt::old(i, k)).collect()
+    }
+
+    /// An attempt with its tree and command parts on record.
+    fn full(id: &str, tree: &str, cmd: &str) -> Attempt {
+        Attempt {
+            id: id.into(),
+            key: format!("{tree}+{cmd}"),
+            tree: tree.into(),
+            cmd: cmd.into(),
+        }
+    }
+
+    fn yes(_: &Attempt) -> bool {
+        true
+    }
+
+    fn no(_: &Attempt) -> bool {
+        false
     }
 
     #[test]
@@ -5593,10 +5892,11 @@ mod attempts_tests {
         // the daemon went: the retry is the one to attach to, the first is cancelled.
         let all = at(&[("t1r1-u-unit", "A"), ("t1r1-u99-unit", "A")]);
         assert_eq!(
-            plan_recovery(&all, "A"),
+            plan_recovery(&all, "A", "", &no),
             Plan {
                 attach: Some("t1r1-u99-unit".into()),
                 cancel: vec!["t1r1-u-unit".into()],
+                command_changed: false,
                 tree_changed: false,
             }
         );
@@ -5633,28 +5933,30 @@ mod attempts_tests {
     fn a_run_for_another_tree_is_cancelled_and_nothing_is_attached() {
         let all = at(&[("t1r1-u-unit", "A")]);
         assert_eq!(
-            plan_recovery(&all, "B"),
+            plan_recovery(&all, "B", "", &no),
             Plan {
                 attach: None,
                 cancel: vec!["t1r1-u-unit".into()],
+                command_changed: false,
                 tree_changed: true,
             }
         );
         // Same tree, nothing replaced: attached, nothing cancelled.
         assert_eq!(
-            plan_recovery(&all, "A"),
+            plan_recovery(&all, "A", "", &no),
             Plan {
                 attach: Some("t1r1-u-unit".into()),
                 cancel: vec![],
+                command_changed: false,
                 tree_changed: false,
             }
         );
         // A run that has no key on record (an empty one) never matches a real key.
-        assert_eq!(plan_recovery(&at(&[("x", "")]), "A").attach, None);
+        assert_eq!(plan_recovery(&at(&[("x", "")]), "A", "", &no).attach, None);
         // An older attempt for the tree and a later one for another: the older one is still
         // the one for this tree, and the later is cancelled.
         let mixed = at(&[("a1", "A"), ("b1", "B")]);
-        let p = plan_recovery(&mixed, "A");
+        let p = plan_recovery(&mixed, "A", "", &no);
         assert_eq!(
             (p.attach.as_deref(), p.cancel),
             (Some("a1"), vec!["b1".to_string()])
@@ -5667,8 +5969,8 @@ mod attempts_tests {
         let f = d.path().join("t1r1-u-unit.attempts");
         assert!(read_attempts(&f).is_empty());
         let list = vec![
-            ("t1r1-u-unit".to_string(), "k1".to_string()),
-            ("t1r1-u99-unit".to_string(), "k2".to_string()),
+            Attempt::old("t1r1-u-unit", "k1"),
+            full("t1r1-u99-unit", "T", "c2"),
         ];
         write_attempts(&f, &list);
         assert_eq!(read_attempts(&f), list);
@@ -5696,6 +5998,152 @@ mod attempts_tests {
         assert_ne!(a, run_key_for(d.path(), "cargo test -p x"));
         std::fs::write(d.path().join("a"), "2").unwrap();
         assert_ne!(a, run_key_for(d.path(), "cargo test"));
+    }
+    #[test]
+    fn old_two_field_attempt_lines_still_read() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("x.attempts");
+        std::fs::write(&f, "a1\tK1\na2\tK2\tTREE\tCMD\nbare\n").unwrap();
+        let got = read_attempts(&f);
+        assert_eq!(got[0], Attempt::old("a1", "K1"));
+        assert_eq!(got[0].tree, "", "an old line has no tree on record");
+        assert_eq!(got[1], full_with_key("a2", "K2", "TREE", "CMD"));
+        assert_eq!(got[2], Attempt::old("bare", ""));
+        // An old line for another key is another tree: nothing is attached to it.
+        let p = plan_recovery(&got[..1], "K9", "TREE", &yes);
+        assert_eq!(p.attach, None);
+        assert!(p.tree_changed);
+    }
+
+    fn full_with_key(id: &str, key: &str, tree: &str, cmd: &str) -> Attempt {
+        Attempt {
+            id: id.into(),
+            key: key.into(),
+            tree: tree.into(),
+            cmd: cmd.into(),
+        }
+    }
+
+    #[test]
+    fn plan_recovery_attaches_across_a_changed_skip_list_on_the_same_tree() {
+        let all = vec![full("old", "T", "cmd-1")];
+        let p = plan_recovery(&all, "T+cmd-2", "T", &yes);
+        assert_eq!(
+            p,
+            Plan {
+                attach: Some("old".into()),
+                command_changed: true,
+                cancel: vec![],
+                tree_changed: false,
+            }
+        );
+        // The command the current skip list does not cover is not attached to.
+        let p = plan_recovery(&all, "T+cmd-2", "T", &no);
+        assert_eq!(p.attach, None);
+        assert_eq!(p.cancel, vec!["old".to_string()]);
+        assert!(!p.tree_changed, "the tree is the same: only the command differs");
+        // The exact key still wins over a compatible one.
+        let two = vec![full("old", "T", "cmd-1"), full("same", "T", "cmd-2")];
+        let p = plan_recovery(&two, "T+cmd-2", "T", &yes);
+        assert_eq!(p.attach.as_deref(), Some("same"));
+        assert!(!p.command_changed);
+    }
+
+    #[test]
+    fn plan_recovery_cancels_when_the_tree_changed() {
+        let all = vec![full("old", "T1", "cmd-1")];
+        // Compatible by command, but another tree: never attached, never carried over.
+        let p = plan_recovery(&all, "T2+cmd-1", "T2", &yes);
+        assert_eq!(p.attach, None);
+        assert_eq!(p.cancel, vec!["old".to_string()]);
+        assert!(p.tree_changed);
+        // Where git cannot be asked there is no tree to compare.
+        let p = plan_recovery(&all, "", "", &yes);
+        assert_eq!(p.attach, None);
+    }
+
+    #[test]
+    fn run_info_covers_only_a_run_that_left_out_nothing_the_new_one_runs() {
+        let info = |sel: &str, skips: &[&str]| RunInfo {
+            cmd: String::new(),
+            sel: sel.into(),
+            skips: skips.iter().map(|s| s.to_string()).collect(),
+        };
+        // The new skip list excuses more: the old run ran everything the new one wants.
+        assert!(info("s", &["a"]).covers(&info("s", &["a", "b"])));
+        assert!(info("s", &[]).covers(&info("s", &["b"])));
+        // The old run left out a test the new one wants: it did not run it.
+        assert!(!info("s", &["a"]).covers(&info("s", &[])));
+        assert!(!info("s", &["a"]).covers(&info("s", &["b"])));
+        // Another selection is another run.
+        assert!(!info("s", &[]).covers(&info("t", &[])));
+        assert_eq!(
+            RunInfo::what_changed(Some(&info("s", &[])), &info("s", &["b"])),
+            "skip list"
+        );
+        assert_eq!(
+            RunInfo::what_changed(Some(&info("s", &[])), &info("t", &[])),
+            "selection"
+        );
+        assert_eq!(RunInfo::what_changed(None, &info("t", &[])), "other");
+    }
+
+    #[test]
+    fn the_progress_line_says_tree_changed_only_when_it_did() {
+        let mut p = Plan {
+            attach: Some("a".into()),
+            command_changed: true,
+            cancel: vec![],
+            tree_changed: false,
+        };
+        let t = progress_text(&p, "cargo", "skip list").unwrap();
+        assert_eq!(t, "reattached to cargo (same tree; command changed: skip list)");
+        assert!(!t.contains("tree changed"));
+        p.command_changed = false;
+        assert_eq!(
+            progress_text(&p, "cargo", "").unwrap(),
+            "reattached to cargo (same tree)"
+        );
+        p.attach = None;
+        p.cancel = vec!["a".into()];
+        let t = progress_text(&p, "cargo", "selection").unwrap();
+        assert!(!t.contains("the tree changed"), "{t}");
+        assert!(t.contains("selection"), "{t}");
+        p.tree_changed = true;
+        assert_eq!(
+            progress_text(&p, "cargo", "").unwrap(),
+            "cargo started again: the tree changed"
+        );
+        p.cancel.clear();
+        p.tree_changed = false;
+        assert_eq!(progress_text(&p, "cargo", ""), None);
+    }
+
+    #[test]
+    fn the_restart_decision_keeps_a_same_tree_run_and_drops_another_trees() {
+        let old = [RestartRun {
+            id: "r1",
+            tree: "T",
+            cmd: "cargo test",
+            sel: "s",
+            skips: &[],
+        }];
+        let now = RestartRun {
+            id: "",
+            tree: "T",
+            cmd: "cargo test --skip x",
+            sel: "s",
+            skips: &["x"],
+        };
+        assert_eq!(
+            restart_decision(&old, &now),
+            (Some("r1".into()), vec![], false, true)
+        );
+        let other = RestartRun { tree: "U", ..now };
+        assert_eq!(
+            restart_decision(&old, &other),
+            (None, vec!["r1".to_string()], true, false)
+        );
     }
 }
 
