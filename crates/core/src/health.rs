@@ -303,6 +303,8 @@ pub struct RoundFact {
     pub last_checks: Vec<String>,
     /// One line per open remote run of the task (kind, runs_on, waiting, poll age).
     pub remote: Vec<String>,
+    /// Open GitHub runs polled long ago, as (run id, poll age in ms).
+    pub stale_polls: Vec<(String, u64)>,
 }
 
 /// A project whose landing lane is frozen on a red base, with the landing tasks waiting on it.
@@ -767,6 +769,25 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                     ),
                     ev,
                 ));
+            }
+            // A GitHub run polled long ago is no longer counted as working: name it.
+            if let Some(r) = round {
+                if let Some((run, age)) = r.stale_polls.first() {
+                    out.push(f(
+                        format!("remote-run-poll-stale:{}", t.id),
+                        "stuck",
+                        Severity::Warn,
+                        format!(
+                            "#{}'s GitHub run {run} was last polled {} min ago and is no longer counted as working",
+                            t.id,
+                            mins(*age)
+                        ),
+                        r.stale_polls
+                            .iter()
+                            .map(|(id, a)| format!("run {id}: last polled {} min ago", mins(*a)))
+                            .collect(),
+                    ));
+                }
             }
             // Without history for the step, only the floor applies: a landing runs whole
             // suites, so its floor is the long-landing one.
@@ -1364,6 +1385,7 @@ mod tests {
                 attempt: 2,
                 last_checks: vec!["red (3 failing)".into()],
                 remote: Vec::new(),
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -1510,6 +1532,37 @@ mod tests {
             capacity_wait_ms(&events, task, &[100, 330], 100, 407),
             30 + 10 + 5 + 20 + 7
         );
+    }
+
+    #[test]
+    fn stale_github_poll_raises_remote_run_poll_stale() {
+        let mut x = Facts {
+            tasks: vec![TaskFact {
+                id: 5,
+                state: "testing".into(),
+                is_step: true,
+                in_state_ms: 5 * MIN,
+                typical_hi_ms: Some(20 * MIN),
+                ..Default::default()
+            }],
+            rounds: vec![RoundFact {
+                task: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let none = judge(&x, &l());
+        assert!(!none
+            .iter()
+            .any(|f| f.key.starts_with("remote-run-poll-stale")));
+        x.rounds[0].stale_polls = vec![("987".into(), 28 * MIN)];
+        let out = judge(&x, &l());
+        let f = out
+            .iter()
+            .find(|f| f.key == "remote-run-poll-stale:5")
+            .expect("finding");
+        assert_eq!(f.severity, Severity::Warn);
+        assert!(f.summary.contains("987") && f.summary.contains("28 min"));
     }
 
     #[test]

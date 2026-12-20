@@ -3628,6 +3628,10 @@ pub fn execute(
                 grant.give(&per_job);
             }
         }
+        if let Err(e) = &step {
+            // Name why a poll fell behind, so a stale run explains itself (#3316).
+            crate::remote_runs::poll_failed(&rec, &e.detail, now);
+        }
         if let (Ok(Step::Wait), Some(f)) = (&step, &site.on_poll) {
             f(
                 &spec.id,

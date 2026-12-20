@@ -158,6 +158,8 @@ struct Entry {
     polled_ms: Option<u64>,
     /// Seconds a node run's phase has written no output, as its node last reported.
     quiet_s: Option<u64>,
+    /// The last poll's error and when it failed; cleared when a poll succeeds.
+    poll_error: Option<(String, u64)>,
 }
 
 static REG: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -286,6 +288,7 @@ pub fn polled(record: &Path, picked_ms: Option<u64>, now: u64) {
     {
         e.picked_ms = picked_ms;
         e.polled_ms = Some(now);
+        e.poll_error = None;
     }
 }
 
@@ -402,6 +405,7 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
                 && !(!is_node_run(e)
                     && e.polled_ms.is_none()
                     && now.saturating_sub(e.since_ms) >= stale_ms)
+                && !poll_is_stale(e, now)
         })
         .max_by_key(|e| e.since_ms)
         .map(|e| {
@@ -416,6 +420,50 @@ pub fn running_of(scope: &Path, task: u64, now: u64, stale_ms: u64) -> Option<St
             };
             format!("an open {} on {on}{quiet}", e.kind)
         })
+}
+
+/// A GitHub run is not live once its last successful poll is this old: above the poll backoff cap
+/// (10 min), so a run polled on schedule never reaches it (decision 3109).
+pub const POLL_STALE_MS: u64 = 15 * 60 * 1000;
+
+/// Was this GitHub run polled, but not for [`POLL_STALE_MS`]? Node runs never are.
+fn poll_is_stale(e: &Entry, now: u64) -> bool {
+    !is_node_run(e)
+        && !e.waiting
+        && e.polled_ms
+            .is_some_and(|p| now.saturating_sub(p) >= POLL_STALE_MS)
+}
+
+/// The open GitHub runs of `task` under `scope` whose last poll is [`POLL_STALE_MS`] or more old:
+/// `(id, record, poll age in ms)`.
+pub fn polled_stale_of(
+    scope: &Path,
+    task: u64,
+    now: u64,
+) -> Vec<(String, Option<PathBuf>, u64)> {
+    let scope = scope.display().to_string();
+    reg()
+        .iter()
+        .filter(|e| e.scope == scope && e.task == task && e.finished_ms.is_none())
+        .filter(|e| poll_is_stale(e, now))
+        .map(|e| {
+            (
+                e.id.clone(),
+                e.record.clone(),
+                now.saturating_sub(e.polled_ms.unwrap_or(0)),
+            )
+        })
+        .collect()
+}
+
+/// A poll of the run at `record` failed at `now` with `msg`.
+pub fn poll_failed(record: &Path, msg: &str, now: u64) {
+    for e in reg()
+        .iter_mut()
+        .filter(|e| e.record.as_deref() == Some(record))
+    {
+        e.poll_error = Some((msg.chars().take(200).collect(), now));
+    }
 }
 
 /// The GitHub runs that make `task` look alive to nothing: every unfinished run of `task` under
@@ -467,7 +515,16 @@ pub fn open_of(scope: &Path, task: u64, now: u64) -> Vec<String> {
             let quiet = e
                 .quiet_s
                 .map_or(String::new(), |q| format!(", no output for {} min", q / 60));
-            format!("{} on {on}, waiting {}, {poll}{quiet}", e.kind, e.waiting)
+            let failed = e.poll_error.as_ref().map_or(String::new(), |(m, at)| {
+                format!(
+                    ", last poll failed {} min ago: {m}",
+                    now.saturating_sub(*at) / 60_000
+                )
+            });
+            format!(
+                "{} on {on}, waiting {}, {poll}{failed}{quiet}",
+                e.kind, e.waiting
+            )
         })
         .collect()
 }
@@ -715,6 +772,52 @@ mod tests {
         );
         polled(&record, Some(PICKED), since + 30 * MIN);
         assert!(running_of(&scope, 7, since + 31 * MIN, stale).is_some());
+    }
+
+    #[test]
+    fn a_github_run_polled_long_ago_is_not_live() {
+        let (scope, record) = run("polled_long_ago");
+        let t0 = 1_000 * MIN;
+        polled(&record, Some(PICKED), t0);
+        let now = t0 + POLL_STALE_MS;
+        assert_eq!(running_of(&scope, 7, now, 30 * MIN), None);
+        let stale = polled_stale_of(&scope, 7, now);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].0, "t7r1-u");
+        assert_eq!(stale[0].2, POLL_STALE_MS);
+    }
+
+    #[test]
+    fn a_github_run_polled_inside_the_window_stays_live() {
+        let (scope, record) = run("polled_inside");
+        let t0 = 1_000 * MIN;
+        polled(&record, Some(PICKED), t0);
+        let now = t0 + POLL_STALE_MS - 1;
+        assert!(running_of(&scope, 7, now, 30 * MIN).is_some());
+        assert!(polled_stale_of(&scope, 7, now).is_empty());
+    }
+
+    #[test]
+    fn node_run_is_never_stale() {
+        let scope = PathBuf::from("/nowhere/stale_node/hosts");
+        let record = PathBuf::from("/nowhere/stale_node/t7r1-n.remote");
+        node_started(&scope, "t7r1-n", "task 7", "marmot", &record);
+        polled(&record, None, 1_000 * MIN);
+        let now = 1_000 * MIN + 10 * POLL_STALE_MS;
+        assert!(running_of(&scope, 7, now, 30 * MIN).is_some());
+        assert!(polled_stale_of(&scope, 7, now).is_empty());
+    }
+
+    #[test]
+    fn a_failed_poll_is_named_in_the_open_run_evidence() {
+        let (scope, record) = run("poll_failed");
+        let t0 = 1_000 * MIN;
+        polled(&record, Some(PICKED), t0);
+        poll_failed(&record, "HTTP 502", t0 + 5 * MIN);
+        let lines = open_of(&scope, 7, t0 + 8 * MIN);
+        assert!(lines[0].contains("last poll failed 3 min ago: HTTP 502"));
+        polled(&record, Some(PICKED), t0 + 9 * MIN);
+        assert!(!open_of(&scope, 7, t0 + 9 * MIN)[0].contains("failed"));
     }
 
     #[test]
