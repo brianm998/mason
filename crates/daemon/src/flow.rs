@@ -80,6 +80,7 @@ impl Daemon {
     /// The flow gate's reason for holding queued task `t`, if it does.
     pub fn flow_hold(&self, w: &World, t: &Task) -> Option<String> {
         if t.priority == mason_core::Priority::Urgent
+            || crate::redfix::is_red_fix(t)
             || crate::repay::is_repay(self, t.id.0)
             || crate::attention::is_freeze_fix(self, w, t, crate::daemon::now_ms())
         {
