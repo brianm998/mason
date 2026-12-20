@@ -166,10 +166,19 @@ fn a_tree_that_already_passed_the_suite_is_not_built_again() {
         &w.s.repo,
         &["rev-parse", &format!("mason/scratch/t{}^{{tree}}", t.0)],
     );
-    w.d.store
-        .put_evidence(&tree, "alpha", 1, 1, t.0, mason_daemon::daemon::now_ms())
-        .unwrap();
-    wait_for("it to land without a build", 120, || w.landed(t));
+    // Evidence for every suite with a build, so no floor build (and no compile slot) is needed.
+    for suite in ["alpha", "beta"] {
+        w.d.store
+            .put_evidence(&tree, suite, 1, 1, t.0, mason_daemon::daemon::now_ms())
+            .unwrap();
+    }
+    if let Err(e) = try_wait_for_exact("it to land without a build", 900, 50, || w.landed(t)) {
+        panic!(
+            "{e}\nbatches: {:?}\nsent back: {:?}",
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            w.sent_back(t)
+        );
+    }
     assert!(w.on_main("a/red.build.alpha"));
 }
 
