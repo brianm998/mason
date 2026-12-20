@@ -590,6 +590,18 @@ pub struct AgentCaps {
     /// What the CLI itself says about each of its models (Codex's own catalogue): the
     /// efforts each takes and its default. Empty when the adapter has no such source.
     pub model_efforts: Vec<ModelInfo>,
+    /// A one-line description and context window per model, for adapters that keep such a table
+    /// of their own (Claude's aliases). Codex's come with `model_efforts`.
+    pub model_facts: Vec<ModelFact>,
+}
+
+/// What an adapter knows about one of its models, apart from what it costs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelFact {
+    pub slug: String,
+    pub description: String,
+    /// The context window in tokens, where known.
+    pub context_window: Option<u64>,
 }
 
 /// One model in a CLI's own catalogue.
@@ -602,6 +614,10 @@ pub struct ModelInfo {
     /// The efforts this model takes, weakest first as the catalogue gives them.
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
+    /// The catalogue's one-line description; empty when it gives none.
+    pub description: String,
+    /// The catalogue's context window in tokens, where it gives one.
+    pub context_window: Option<u64>,
 }
 
 #[derive(Debug)]
