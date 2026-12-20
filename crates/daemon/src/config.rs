@@ -27,8 +27,11 @@ pub struct DaemonConfig {
     /// A debt still open this long after its task landed gets a repay task (default 24 h;
     /// `repay_after_h` in `[debts]` of `daemon.toml`).
     pub repay_after: Duration,
-    /// At most this many repay tasks are open at once (default 3; `max_repay_tasks`).
+    /// At most this many repay tasks are open at once (default 3; `max_repay_tasks`): the least
+    /// of the debt budget's reserved slots, see [`DebtBudget`].
     pub max_repay_tasks: usize,
+    /// The share of capacity held for debt work (`[debts]` in `daemon.toml`, #3301).
+    pub debt_budget: DebtBudget,
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
     /// debts until a landing touched a module of the red tests or this long has passed (#774).
     pub debt_red_backoff: Duration,
@@ -1340,10 +1343,138 @@ pub fn parse_debts(text: &str) -> Result<(Option<u64>, Option<usize>), String> {
                     n.ok_or("daemon.toml: debts.max_repay_tasks must be a whole number")? as usize,
                 )
             }
+            // The budget's keys are read by `parse_debt_budget`.
+            k if DEBT_BUDGET_KEYS.contains(&k) => {}
             other => return Err(format!("daemon.toml: unknown setting debts.{other}")),
         }
     }
     Ok((after, max))
+}
+
+/// The keys of `[debts]` that make up the debt budget.
+const DEBT_BUDGET_KEYS: [&str; 7] = [
+    "min_share_day",
+    "min_share_night",
+    "night",
+    "scale_at",
+    "max_share",
+    "busy_floor",
+    "retry_backoff_h",
+];
+
+/// The share of capacity kept for debt work (#3301): `[debts]` in `daemon.toml`. Task work waits
+/// when it would take more than the rest of a shared resource while debt work waits for it; an
+/// idle queue lets debt work use every unit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebtBudget {
+    /// The base share by day (`min_share_day`, default 0.10).
+    pub min_share_day: f64,
+    /// The base share at night (`min_share_night`, default 0.40).
+    pub min_share_night: f64,
+    /// Night begins this many minutes after local midnight (`night = "23:00-06:00"`).
+    pub night_start_min: u32,
+    /// Night ends this many minutes after local midnight.
+    pub night_end_min: u32,
+    /// The open debts at which the share is the base share (`scale_at`, default 200): it grows
+    /// linearly to twice the base at four times this many.
+    pub scale_at: u64,
+    /// The share never exceeds this (`max_share`, default 0.60).
+    pub max_share: f64,
+    /// While task work waits for more than is free, the share keeps this fraction of what it
+    /// has grown to, and never less than the base share (`busy_floor`, default 0.5).
+    pub busy_floor: f64,
+    /// The first wait before a failed repay task is filed again, in hours (`retry_backoff_h`,
+    /// default 6); it doubles with each attempt up to eight times this.
+    pub retry_backoff_h: u64,
+}
+
+impl Default for DebtBudget {
+    fn default() -> DebtBudget {
+        DebtBudget {
+            min_share_day: 0.10,
+            min_share_night: 0.40,
+            night_start_min: 23 * 60,
+            night_end_min: 6 * 60,
+            scale_at: 200,
+            max_share: 0.60,
+            busy_floor: 0.5,
+            retry_backoff_h: 6,
+        }
+    }
+}
+
+/// `HH:MM-HH:MM` as minutes after midnight.
+pub fn parse_night(text: &str) -> Result<(u32, u32), String> {
+    let bad = || format!("daemon.toml: debts.night must look like \"23:00-06:00\", not {text:?}");
+    let (a, b) = text.split_once('-').ok_or_else(bad)?;
+    let clock = |t: &str| -> Option<u32> {
+        let (h, m) = t.trim().split_once(':')?;
+        let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+        (h < 24 && m < 60 && t.trim().len() == 5).then_some(h * 60 + m)
+    };
+    match (clock(a), clock(b)) {
+        (Some(x), Some(y)) if x != y => Ok((x, y)),
+        _ => Err(bad()),
+    }
+}
+
+/// The debt budget from `[debts]` in `daemon.toml`; keys not set keep their defaults.
+pub fn parse_debt_budget(text: &str) -> Result<DebtBudget, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let mut b = DebtBudget::default();
+    let Some(t) = doc.get("debts") else {
+        return Ok(b);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: debts must be a table")?;
+    let share = |k: &str, v: &toml_edit::Item| -> Result<f64, String> {
+        v.as_float()
+            .or_else(|| v.as_integer().map(|n| n as f64))
+            .filter(|x| (0.0..=1.0).contains(x))
+            .ok_or_else(|| format!("daemon.toml: debts.{k} must be a number from 0 to 1"))
+    };
+    for (k, v) in t.iter() {
+        match k {
+            "min_share_day" => b.min_share_day = share(k, v)?,
+            "min_share_night" => b.min_share_night = share(k, v)?,
+            "max_share" => b.max_share = share(k, v)?,
+            "busy_floor" => b.busy_floor = share(k, v)?,
+            "night" => {
+                let s = v
+                    .as_str()
+                    .ok_or("daemon.toml: debts.night must be a string like \"23:00-06:00\"")?;
+                (b.night_start_min, b.night_end_min) = parse_night(s)?;
+            }
+            "scale_at" => {
+                b.scale_at = v
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|n| *n >= 1)
+                    .ok_or("daemon.toml: debts.scale_at must be a whole number of debts, at least 1")?
+            }
+            "retry_backoff_h" => {
+                b.retry_backoff_h = v
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .filter(|n| *n >= 1)
+                    .ok_or("daemon.toml: debts.retry_backoff_h must be a whole number of hours, at least 1")?
+            }
+            _ => {}
+        }
+    }
+    if b.min_share_day > b.max_share || b.min_share_night > b.max_share {
+        return Err("daemon.toml: debts.max_share must be at least both base shares".into());
+    }
+    Ok(b)
+}
+
+pub fn load_debt_budget(config_dir: &std::path::Path) -> Result<DebtBudget, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_debt_budget(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DebtBudget::default()),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
 }
 
 pub fn load_debts(config_dir: &std::path::Path) -> Result<(Option<u64>, Option<usize>), String> {
@@ -1913,6 +2044,7 @@ impl DaemonConfig {
             debt_red_backoff: Duration::from_secs(24 * 3600),
             repay_after: Duration::from_secs(24 * 3600),
             max_repay_tasks: 3,
+            debt_budget: DebtBudget::default(),
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
             host_grace: crate::testcfg::num("host_grace_ms")
@@ -4396,6 +4528,36 @@ pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn debts_budget_keys_parse_and_reject_bad_values() {
+        assert_eq!(parse_debt_budget(""), Ok(DebtBudget::default()));
+        let b = parse_debt_budget(
+            "[debts]\nmin_share_day = 0.2\nmin_share_night = 1\nmax_share = 1.0\nnight = \"22:30-05:15\"\nscale_at = 50\nbusy_floor = 0.25\nretry_backoff_h = 2\nrepay_after_h = 1\n",
+        )
+        .unwrap();
+        assert_eq!((b.min_share_day, b.min_share_night, b.max_share), (0.2, 1.0, 1.0));
+        assert_eq!((b.night_start_min, b.night_end_min), (22 * 60 + 30, 5 * 60 + 15));
+        assert_eq!((b.scale_at, b.busy_floor, b.retry_backoff_h), (50, 0.25, 2));
+        // The older keys still parse beside the new ones.
+        assert!(parse_debts("[debts]\nscale_at = 5\nrepay_after_h = 2\n").is_ok());
+        for bad in [
+            "min_share_day = 1.5",
+            "min_share_night = -0.1",
+            "max_share = \"half\"",
+            "night = \"25:00-06:00\"",
+            "night = \"23:00\"",
+            "night = \"07:00-07:00\"",
+            "night = 7",
+            "scale_at = 0",
+            "retry_backoff_h = 0",
+            "busy_floor = 2",
+            "min_share_day = 0.7",
+        ] {
+            let text = format!("[debts]\n{bad}\n");
+            assert!(parse_debt_budget(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
     #[test]
     fn a_model_of_another_provider_is_a_config_problem() {
         let doc = |t: &str| t.parse::<DocumentMut>().unwrap();
