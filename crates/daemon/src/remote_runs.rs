@@ -364,6 +364,25 @@ pub fn pool_waiting(scope: &Path, task: u64) -> bool {
         .any(|e| e.scope == scope && e.task == task && e.waiting)
 }
 
+/// Drop each waiting entry under `scope` that began at or before `cutoff_ms` and whose task has no
+/// request left anywhere (`has_request` says): its guard's thread is gone or stuck, so the step
+/// is not queued for a runner, nothing is running it (#3297). Returns the tasks dropped.
+pub fn drop_orphan_waits(scope: &Path, cutoff_ms: u64, has_request: &dyn Fn(u64) -> bool) -> Vec<u64> {
+    let scope = scope.display().to_string();
+    let mut gone = vec![];
+    reg().retain(|e| {
+        let orphan = e.scope == scope
+            && e.waiting
+            && e.since_ms <= cutoff_ms
+            && !has_request(e.task);
+        if orphan {
+            gone.push(e.task);
+        }
+        !orphan
+    });
+    gone
+}
+
 /// `task` has a request waiting for a pool unit and no open run that was granted one.
 pub fn pool_only_waiting(scope: &Path, task: u64) -> bool {
     let scope = scope.display().to_string();
@@ -697,6 +716,22 @@ mod tests {
             LIMIT,
         );
         (scope, record)
+    }
+
+    #[test]
+    fn a_waiting_entry_without_a_request_is_dropped() {
+        let scope = PathBuf::from("/nowhere/orphan/hosts");
+        let _a = waiting_at(&scope, 31, "test_step", "place:u");
+        let _b = waiting_at(&scope, 32, "test_step", "place:u");
+        let cutoff = now_ms() + 1;
+        let gone = drop_orphan_waits(&scope, cutoff, &|t| t == 32);
+        assert_eq!(gone, vec![31]);
+        assert!(!pool_waiting(&scope, 31));
+        assert!(pool_waiting(&scope, 32));
+        // A wait younger than the cutoff is kept even with no request.
+        let _c = waiting_at(&scope, 33, "test_step", "place:u");
+        assert!(drop_orphan_waits(&scope, 0, &|_| false).is_empty());
+        assert!(pool_waiting(&scope, 33));
     }
 
     #[test]
