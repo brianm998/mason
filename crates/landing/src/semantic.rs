@@ -892,9 +892,27 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
     against_sites_warned(sym, sites).0
 }
 
+/// [`against_sites`], where a crate-root glob (`use mason_core::*;`) also matches the modules in
+/// `reexports` (the stems the crate root re-exports with `pub use <stem>::*;`).
+pub fn against_sites_in(
+    sym: &Symbols,
+    sites: &[Site],
+    reexports: &BTreeSet<String>,
+) -> Vec<Finding> {
+    warned_in(sym, sites, reexports).0
+}
+
 /// [`against_sites`], and the `path:line` of each site that matches by name, would break, and
 /// cannot be told from another struct of that name (a glob import of some other module).
 pub fn against_sites_warned(sym: &Symbols, sites: &[Site]) -> (Vec<Finding>, Vec<String>) {
+    warned_in(sym, sites, &BTreeSet::new())
+}
+
+fn warned_in(
+    sym: &Symbols,
+    sites: &[Site],
+    reexports: &BTreeSet<String>,
+) -> (Vec<Finding>, Vec<String>) {
     let mut out = vec![];
     let mut warnings = vec![];
     for (name, change) in &sym.structs {
@@ -903,7 +921,7 @@ pub fn against_sites_warned(sym: &Symbols, sites: &[Site]) -> (Vec<Finding>, Vec
             .iter()
             .filter(|s| &s.name == name && breaks(s, change))
         {
-            match resolve(s, change) {
+            match resolve(s, change, reexports) {
                 Some(true) => hits.push(format!(
                     "`{}:{}` builds or destructures `{name}` exhaustively",
                     s.path, s.line
@@ -948,9 +966,50 @@ fn module_names(path: &str) -> Vec<String> {
     out
 }
 
+/// The names a glob import must have to bring in the items of a file: its module segment only
+/// (stem, or directory for `mod.rs`). A crate root's items are the crate's, so for `lib.rs` and
+/// `main.rs` it is the crate name. A crate-root glob does not import the crate's other modules.
+fn glob_names(path: &str) -> Vec<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let file = parts.last().copied().unwrap_or("");
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    let crate_names = |out: &mut Vec<String>| {
+        if let Some(i) = parts.iter().position(|p| *p == "crates") {
+            if let Some(c) = parts.get(i + 1) {
+                let c = c.replace('-', "_");
+                out.push(format!("mason_{c}"));
+                out.push(c);
+            }
+        }
+    };
+    let mut out = vec![];
+    match stem {
+        "lib" | "main" => crate_names(&mut out),
+        "mod" => {
+            if parts.len() >= 2 {
+                out.push(parts[parts.len() - 2].to_string());
+            }
+        }
+        _ => out.push(stem.to_string()),
+    }
+    out
+}
+
+/// The module stem of a file (its directory for `mod.rs`), if it is not a crate root.
+fn module_stem(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let file = parts.last().copied()?;
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    match stem {
+        "lib" | "main" => None,
+        "mod" => parts.len().checked_sub(2).map(|i| parts[i].to_string()),
+        _ => Some(stem.to_string()),
+    }
+}
+
 /// Is the site a use of the changed struct? `Some(true)` yes, `Some(false)` another struct of
 /// the same name, `None` cannot tell. A struct re-exported under its name elsewhere is not followed.
-fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
+fn resolve(site: &Site, change: &FieldChange, reexports: &BTreeSet<String>) -> Option<bool> {
     if change.defined_in.is_empty() || change.defined_in.contains(&site.path) {
         return Some(true);
     }
@@ -981,7 +1040,22 @@ fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
             Some(false)
         };
     }
-    if site.globs.iter().any(|m| is_defining(m)) {
+    let glob_defining: Vec<String> = change
+        .defined_in
+        .iter()
+        .flat_map(|p| glob_names(p))
+        .collect();
+    if site.globs.iter().any(|m| glob_defining.contains(m)) {
+        return Some(true);
+    }
+    // A crate-root glob imports a module only when the root re-exports it.
+    let crate_glob = |m: &str| {
+        change.defined_in.iter().any(|p| {
+            module_names(p).iter().any(|n| n == m)
+                && module_stem(p).is_some_and(|s| reexports.contains(&s))
+        })
+    };
+    if site.globs.iter().any(|m| crate_glob(m)) {
         return Some(true);
     }
     if !site.globs.is_empty() {
@@ -1091,5 +1165,28 @@ pub fn against_base(repo: &Path, tip: &str, head: &str, sym: &Symbols) -> Vec<Fi
     let Some(tree) = merged_tree(repo, head, tip) else {
         return vec![];
     };
-    against_sites(sym, &sites_in_tree(repo, &tree, &names))
+    let mut reexports = BTreeSet::new();
+    for p in sym.structs.values().flat_map(|c| c.defined_in.iter()) {
+        let Some(dir) = p.rsplit_once('/').map(|x| x.0) else {
+            continue;
+        };
+        let root = dir.split("/src").next().unwrap_or(dir);
+        for f in ["lib.rs", "main.rs"] {
+            if let Ok(body) = git::run(repo, &["show", &format!("{tree}:{root}/src/{f}")]) {
+                reexports.extend(reexported_stems(&body));
+            }
+        }
+    }
+    against_sites_in(sym, &sites_in_tree(repo, &tree, &names), &reexports)
+}
+
+/// The `X` of each `pub use X::*;` line (the glob re-exports of a crate root).
+fn reexported_stems(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim().strip_prefix("pub use ")?;
+            let m = l.strip_suffix("::*;")?;
+            (!m.contains("::") && !m.contains('{')).then(|| m.to_string())
+        })
+        .collect()
 }
