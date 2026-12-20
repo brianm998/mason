@@ -51,6 +51,70 @@ pub fn safe_name(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
+/// The id a node knows a job by: a [`safe_name`]. It is made only by [`NodeJobId::for_run`] (the
+/// coordinator, from any run id) or [`NodeJobId::parse`] (the node, from a request), so every
+/// `/node/jobs/{id}` call the coordinator makes takes one and a raw run id does not compile.
+/// Being a safe name it is also a valid git ref component.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct NodeJobId(String);
+
+impl NodeJobId {
+    /// The node's check: `Some` when `s` is a [`safe_name`].
+    pub fn parse(s: &str) -> Option<NodeJobId> {
+        safe_name(s).then(|| NodeJobId(s.to_string()))
+    }
+
+    /// The id a node knows the job of run `id` by. A run id may hold more than a node takes (the
+    /// `~` of a `<suite>~ledger` re-run was refused every time, so the re-run never ran anywhere).
+    /// Each other character becomes `-`. An id that is already safe is unchanged; one that had to
+    /// change or is too long ends in a short hash of the original, so two ids never share one.
+    /// Pure and deterministic: every call of a run finds the same job.
+    pub fn for_run(id: &str) -> NodeJobId {
+        if safe_name(id) {
+            return NodeJobId(id.to_string());
+        }
+        let mut s: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if s.starts_with('.') {
+            s.replace_range(..1, "_");
+        }
+        // FNV-1a over the original id.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in id.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let tail = format!("-{:08x}", h & 0xffff_ffff);
+        while s.len() > 120 - tail.len() {
+            s.pop();
+        }
+        s.push_str(&tail);
+        NodeJobId(s)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// `/node/jobs/<id><suffix>`: the path of a call about this job (`suffix` such as `/ack`).
+    pub fn path(&self, suffix: &str) -> String {
+        format!("/node/jobs/{}{suffix}", self.0)
+    }
+}
+
+impl std::fmt::Display for NodeJobId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A full git object name: 40 or 64 hex digits.
 pub fn valid_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -260,12 +324,12 @@ impl StartReq {
     /// Read and check a `POST /node/jobs` body. The environment keeps only `MASON_*` names made
     /// of letters, digits and `_`, whatever was sent.
     pub fn parse(b: &Value) -> Result<StartReq, String> {
-        let id = b["id"].as_str().unwrap_or_default().to_string();
         let project = b["project"].as_str().unwrap_or_default().to_string();
         let sha = b["sha"].as_str().unwrap_or_default().to_string();
-        if !safe_name(&id) {
+        let Some(id) = NodeJobId::parse(b["id"].as_str().unwrap_or_default()) else {
             return Err("`id` must be letters, digits, `.`, `_` and `-` (at most 120)".into());
-        }
+        };
+        let id = id.0;
         if !safe_name(&project) {
             return Err("`project` must be letters, digits, `.`, `_` and `-`".into());
         }
@@ -2128,6 +2192,77 @@ pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    /// The pre-change `node_exec::node_job_id`, kept to show the mapping did not move.
+    fn old_node_job_id(id: &str) -> String {
+        if safe_name(id) {
+            return id.to_string();
+        }
+        let mut s: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if s.starts_with('.') {
+            s.replace_range(..1, "_");
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in id.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let tail = format!("-{:08x}", h & 0xffff_ffff);
+        while s.len() > 120 - tail.len() {
+            s.pop();
+        }
+        s.push_str(&tail);
+        s
+    }
+
+    fn id_table() -> Vec<String> {
+        vec![
+            "x~ledger".into(),
+            "ledger3157-u1797710531504-cargo-workspace~ledger".into(),
+            "a/b".into(),
+            "caf\u{e9}-\u{4e2d}".into(),
+            "a b".into(),
+            ".hidden".into(),
+            String::new(),
+            "a".repeat(300),
+            format!("{}~x", "b".repeat(119)),
+            "s2230-d".into(),
+            "update-build-ab-1-2".into(),
+        ]
+    }
+
+    #[test]
+    fn a_node_job_id_for_any_run_id_passes_the_nodes_check() {
+        for id in id_table() {
+            let j = NodeJobId::for_run(&id);
+            assert!(NodeJobId::parse(j.as_str()).is_some(), "{id:?} -> {j}");
+            assert!(j.as_str().len() <= 120);
+        }
+        // Another id that maps to the same characters does not share the job.
+        assert_ne!(NodeJobId::for_run("a~b"), NodeJobId::for_run("a+b"));
+        // The node refuses what is not safe.
+        for bad in ["a/b", "", ".x", "a b"] {
+            assert!(NodeJobId::parse(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_safe_run_id_is_its_own_node_job_id() {
+        for id in ["s2230-d", "t7r2-check-fmt0", "update-build-ab-1-2", "x-j3"] {
+            assert_eq!(NodeJobId::for_run(id).as_str(), id);
+        }
+        // Jobs already on a node are still found after an update.
+        for id in id_table() {
+            assert_eq!(NodeJobId::for_run(&id).as_str(), old_node_job_id(&id), "{id:?}");
+        }
+    }
     use super::*;
 
     /// The data directory `docs/nodes.md` sets a node up with.
