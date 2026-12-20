@@ -28,6 +28,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   `python3 -I scripts/rerun-failed.py <log> [--run]` (prints, or with `--run` runs, one
   `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
 - Never rerun the whole workspace to check a few failures.
+- A fix task titled `<test> fails on <sha>` or `` `<suite>` is red on <sha> ``: first read the test and the code it checks on `origin/develop` (`git show origin/develop:<path>`), and if develop already holds the fix (or the test was renamed), call `request_exploration` naming the commit, and change nothing.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
 - Deleting or renaming a test trips the weakening scan: in the same commit message, name each removed
   test and the test (or deleted code) that replaces it. At `submit_change` the trust reviewer judges

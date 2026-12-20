@@ -41,6 +41,15 @@ public struct Theme {
     public var link: Color { c(MasonTokens.colorLightLink, MasonTokens.colorDarkLink) }
     public var attention: Color { c(MasonTokens.colorLightAttention, MasonTokens.colorDarkAttention) }
     public var attentionTint: Color { c(MasonTokens.colorLightAttentionTint, MasonTokens.colorDarkAttentionTint) }
+    /// The priority's colour: urgent the attention colour, high the warm one, low the muted one, else the text colour.
+    public func priorityColor(_ p: String) -> Color {
+        switch p {
+        case "urgent": return attention
+        case "high": return slow
+        case "low": return muted
+        default: return text
+        }
+    }
     public var slow: Color { c(MasonTokens.colorLightSlow, MasonTokens.colorDarkSlow) }
     public var ok: Color { c(MasonTokens.colorLightOk, MasonTokens.colorDarkOk) }
     public var projectOk: Color { c(MasonTokens.colorLightProjectOk, MasonTokens.colorDarkProjectOk) }
