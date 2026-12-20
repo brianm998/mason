@@ -201,6 +201,69 @@ def target_root(path):
     return os.path.dirname(d)
 
 
+def helper_names(path=None):
+    """The helper binaries the tests start: the second column of scripts/lib/test-helpers.txt, the list
+    scripts/build-test-helpers.sh builds from."""
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "test-helpers.txt")
+    names = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            w = line.split()
+            if len(w) >= 2 and not w[0].startswith("#"):
+                names.append(w[1])
+    return names
+
+
+def needs_helpers(groups):
+    """True when a group selects the workspace, `mason-daemon` or `mason-adapters`: the packages
+    whose tests call `bin()` (the rule of scripts/build-test-helpers.sh)."""
+    for g in groups:
+        fl = g["flags"]
+        for k, a in enumerate(fl):
+            if a == "--workspace":
+                return True
+            v = None
+            if a in ("-p", "--package") and k + 1 < len(fl):
+                v = fl[k + 1]
+            elif a.startswith("-p=") or a.startswith("--package="):
+                v = a.split("=", 1)[1]
+            if v in ("mason-daemon", "mason-adapters"):
+                return True
+    return False
+
+
+def pack_helpers(groups, items, helpers):
+    """A pick that built no `mason-adapters` binaries still needs them in the pack (#3327): build
+    every helper with scripts/build-test-helpers.sh, add the executables to `helpers`, and exit
+    non-zero naming any that is still missing."""
+    if not items or not needs_helpers(groups):
+        return
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "build-test-helpers.sh")
+    flags = [f for g in groups for f in g["flags"]]
+    env = dict(groups[0]["env"])
+    for k, a in enumerate(flags):
+        # The tests were built into this directory; a nested cargo ignores the flag, so say it.
+        if a == "--target-dir" and k + 1 < len(flags):
+            env["CARGO_TARGET_DIR"] = flags[k + 1]
+        elif a.startswith("--target-dir="):
+            env["CARGO_TARGET_DIR"] = a.split("=", 1)[1]
+    rc = subprocess.run(["bash", script] + flags, env=env).returncode
+    if rc != 0:
+        raise SystemExit(f"test-shard: scripts/build-test-helpers.sh failed ({rc})")
+    bins = os.path.dirname(os.path.dirname(items[0]["exe"]))
+    missing = []
+    for n in helper_names():
+        p = os.path.join(bins, n)
+        if os.path.isfile(p):
+            if p not in helpers:
+                helpers.append(p)
+        else:
+            missing.append(n)
+    if missing:
+        raise SystemExit("test-shard: the pack lacks the helper binaries " + ", ".join(missing)
+                         + f" (looked in {bins}); the tests that start them would all fail")
+
+
 def emit_manifest(items, helpers, out):
     """Copy the test executables and helper binaries to the same paths under `out` (relative to the
     target directory) and write out/manifest.json. Returns the manifest."""
@@ -664,6 +727,7 @@ def main():
     if args.emit_manifest:
         helpers = []
         items0 = list_group_executables(groups, os.getcwd(), helpers, doc_flag_drop=True)
+        pack_helpers(groups, items0, helpers)
         man = emit_manifest(items0, helpers, args.emit_manifest)
         print(f"test-shard: emitted {len(man['items'])} executables and {len(man['helpers'])} helpers "
               f"to {args.emit_manifest}")
