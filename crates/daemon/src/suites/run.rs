@@ -3221,6 +3221,12 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
     // What the submit gate proved on this very tree (#1670): the same suites with the same
     // commands, so the step has nothing new to prove for them.
     let gate_greens = crate::greenreuse::load(&c.task_dir());
+    // The effective testing level and why, on the step (#3303).
+    if let Some(line) = level_line(c) {
+        let _ = std::fs::write(c.task_dir().join(LEVEL_FILE), &line);
+        details.push(line.clone());
+        notes.push(line);
+    }
     for sel in &sels {
         who.fresh = sel.whole;
         who.candidate = sel.candidate;

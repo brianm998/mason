@@ -4914,6 +4914,9 @@ fn main() {
                     if let Some(l) = t["testing"]["line"].as_str() {
                         println!("  testing   {l}");
                     }
+                    if let Some(l) = t["testing"]["effective"].as_str() {
+                        println!("            {l}");
+                    }
                     if let Some(l) = hosts::running_line(&t["running_on"]) {
                         println!("  {l}");
                     }

@@ -42,3 +42,13 @@ that cannot ask uses `medium`.
 
 This change adds the vocabulary, storage, filing and docs. The test step and landing obey the
 level in a follow-up task.
+
+## What the test step and landing do with it
+
+The test step and the landing batch obey the level (#3303). The effective level is the filed one,
+widened by the selector (C0 code: at least `medium`; a path no coverage pick can place or that
+reaches every target, such as `Cargo.toml`, `.mason/**`, a migration or `build.rs`: `full`), never
+narrowed unless `override`. It is said on the step ("testing level: filed smoke, widened to
+medium: C0 code in x.rs") and in `mason task show`. A batch runs the widest level of its members.
+A task below `medium` records a `tests:level` debt for the full test. An `override` below what the
+selector wanted is noted in the debt and listed in `mason digest` as `forced_narrowing`.
