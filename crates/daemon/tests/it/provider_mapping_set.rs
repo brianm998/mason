@@ -51,7 +51,7 @@ fn cell<'a>(v: &'a Value, tier: &str, level: &str) -> &'a Value {
         .as_array()
         .unwrap()
         .iter()
-        .find(|r| r["tier"] == tier && r["level"] == level)
+        .find(|r| r["tier"] == tier && r["level"].as_str().unwrap_or("") == level)
         .unwrap_or_else(|| panic!("no row {tier} {level}"))
 }
 
@@ -121,7 +121,7 @@ fn set_tier_model_builtin_removes_the_cell() {
     std::fs::create_dir_all(s.config_dir.join("providers")).unwrap();
     std::fs::write(
         file(&s),
-        "# mine\n[deep]\nlow = { model = \"opus\" }\n[light]\nhigh = { model = \"sonnet\" }\n",
+        "[deep]\nlow = { model = \"opus\" }\n[light]\nhigh = { model = \"sonnet\" } # mine\n",
     )
     .unwrap();
     let (code, v) = call(
