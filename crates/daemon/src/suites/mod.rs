@@ -1870,7 +1870,7 @@ fn run_suite_credited(
                     }
                     RedClass::Baseline { tests } => SuiteRun::Done {
                         outcome: SuiteOutcome::Excused,
-                        results: None,
+                        results: excused_results(&suite.name, &j.results),
                         notes: std::iter::once(format!(
                             "{}: {BASE_EXCUSED_MARK}{}): {}{}",
                             suite.name,
@@ -1883,7 +1883,7 @@ fn run_suite_credited(
                     },
                     RedClass::Quarantined { tests } => SuiteRun::Done {
                         outcome: SuiteOutcome::Excused,
-                        results: None,
+                        results: excused_results(&suite.name, &j.results),
                         notes: vec![format!(
                             "{}: excused, quarantined: {}",
                             suite.name,
@@ -1951,7 +1951,7 @@ fn run_suite_credited(
                         {
                             return SuiteRun::Done {
                                 outcome: SuiteOutcome::Excused,
-                                results: None,
+                                results: excused_results(&suite.name, &j.results),
                                 notes: vec![format!(
                                     "{}: excused, ran out of time with only excused tests running or failing: {}",
                                     suite.name,
