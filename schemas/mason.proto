@@ -2457,6 +2457,29 @@ message ProjectHealth {
   string line = 2;
   // A `mason://` address that opens it; empty when ok.
   string open = 3;
+  // Every red problem as its own row, worst first, each with who is on it (task 3290).
+  repeated ProjectProblem problems = 4;
+}
+
+// One red problem of a project and the state of its fix.
+message ProjectProblem {
+  // frozen, red_base, red_batch, failed_task, stuck_task, release_failed.
+  string kind = 1;
+  // Stable while it is the same problem; a new one has a new key.
+  string key = 2;
+  string line = 3;
+  // A `mason://` address that opens it.
+  string open = 4;
+  // none (nobody is on it), diagnosing, ready (a proposal waits), fixing.
+  string fix_state = 5;
+  // What the state is about, in words: the card's question, the fix task.
+  string fix_line = 6;
+  // The diagnosis that is running or whose card waits; 0 when none or not yet stored.
+  uint64 diagnosis_id = 7;
+  // The open task that is the fix; 0 when none.
+  uint64 fix_task = 8;
+  // When the diagnosing session started.
+  uint64 started_ms = 9;
 }
 
 // What the testing pause dialog shows for one project (#2814).
