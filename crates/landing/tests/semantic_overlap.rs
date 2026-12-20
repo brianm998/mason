@@ -3,7 +3,7 @@
 //! Semantic overlaps (#2926) from fixture diffs: no git, no daemon.
 
 use mason_landing::semantic::{
-    against_sites, against_sites_warned, between, scan_literals, Kind, Symbols,
+    against_sites, against_sites_in, against_sites_warned, between, scan_literals, Kind, Symbols,
 };
 use std::collections::BTreeSet;
 
@@ -297,4 +297,52 @@ fn a_glob_import_of_another_module_is_a_warning_not_a_finding() {
     let (found, warned) = against_sites_warned(&sym, &sites("crates/daemon/src/k.rs", glob, "Ctx"));
     assert!(found.is_empty());
     assert_eq!(warned, ["crates/daemon/src/k.rs:3".to_string()]);
+}
+
+const FACTS_OLD: &str = "pub struct Facts {\n    pub a: u8,\n}\n";
+const FACTS_NEW: &str = "pub struct Facts {\n    pub a: u8,\n    pub b: u8,\n}\n";
+
+fn facts_sym() -> Symbols {
+    Symbols::from_diff(&diff(
+        "crates/core/src/project_health.rs",
+        FACTS_OLD,
+        FACTS_NEW,
+    ))
+}
+
+fn facts_in(uses: &str) -> Vec<mason_landing::semantic::Site> {
+    let text = format!("{uses}fn f() {{\n    let x = Facts {{ a: 1 }};\n}}\n");
+    sites("crates/daemon/src/introspect.rs", &text, "Facts")
+}
+
+#[test]
+fn a_crate_root_glob_does_not_import_a_module_it_does_not_reexport() {
+    let s = facts_in("use mason_core::*;\nuse mason_core::introspect::*;\n");
+    assert!(against_sites(&facts_sym(), &s).is_empty());
+}
+
+#[test]
+fn a_glob_of_the_changed_structs_module_is_reported() {
+    let s = facts_in("use mason_core::project_health::*;\n");
+    assert_eq!(against_sites(&facts_sym(), &s).len(), 1);
+}
+
+#[test]
+fn an_explicit_use_of_the_changed_struct_is_reported() {
+    let s = facts_in("use mason_core::project_health::Facts;\n");
+    assert_eq!(against_sites(&facts_sym(), &s).len(), 1);
+}
+
+#[test]
+fn an_unresolved_bare_name_is_still_reported() {
+    let s = facts_in("");
+    assert_eq!(against_sites(&facts_sym(), &s).len(), 1);
+}
+
+#[test]
+fn a_crate_root_glob_matches_a_reexported_module() {
+    let s = facts_in("use mason_core::*;\n");
+    let re: BTreeSet<String> = ["project_health".to_string()].into();
+    assert_eq!(against_sites_in(&facts_sym(), &s, &re).len(), 1);
+    assert!(against_sites_in(&facts_sym(), &s, &BTreeSet::new()).is_empty());
 }
