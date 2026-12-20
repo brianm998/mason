@@ -231,7 +231,9 @@ extension MonitorModel {
     }
 
     static func problemPath(_ project: String, _ key: String, _ what: String) -> String {
-        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? s }
+        // Keys are `kind:project:id`: the colons stay as they are (the CLI sends them so too).
+        let ok = CharacterSet.urlPathAllowed.union(CharacterSet(charactersIn: ":")).subtracting(CharacterSet(charactersIn: "/"))
+        func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: ok) ?? s }
         return "/projects/\(enc(project))/problems/\(enc(key))/\(what)"
     }
 
