@@ -513,6 +513,8 @@ pub fn post_land_selection(
     // call, and the rest are answered from one `rev-list` of the range and one `for-each-ref`,
     // so the number of git calls does not grow with the number of open debts.
     let mut rows: Vec<(u64, u64, String, Vec<String>)> = vec![];
+    let cur = d.current_def(pid);
+    let tier: Vec<String> = cfg.batch_suites().map(<[String]>::to_vec).unwrap_or_default();
     for row in d
         .store
         .debts(None, true)
@@ -520,7 +522,7 @@ pub fn post_land_selection(
         .into_iter()
         .filter(|r| r.project == p.id)
     {
-        let mut names = crate::suites::debt_suite_names(d, pid, &row.scope);
+        let mut names = crate::suites::debt_suite_names_in(&cur, &tier, &row.scope);
         for line in row.owed.lines() {
             if let Some(n) = line.strip_prefix("suite:") {
                 names.push(n.to_string());
