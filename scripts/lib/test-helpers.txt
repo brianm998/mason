@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The helper binaries the daemon's and the adapters' tests start: one per line, `package bin features`
+# (`-` for none). Read by scripts/build-test-helpers.sh (which builds them) and by
+# scripts/test-shard.py --emit-manifest (which packs them and fails when one is missing, #3327).
+# `masond` carries the test hooks, so it is its own cargo invocation; the rest build together.
+mason-daemon masond test-config
+mason-pipeline mason -
+mason-step-host step-host -
+mason-adapters mason-mcp -
+mason-adapters fake-claude -
+mason-adapters fake-codex -
+mason-adapters fake-github -
+mason-adapters fake-opencode -
+mason-adapters fake-agy -

@@ -192,6 +192,10 @@ If a new build crashes three times in five minutes, the daemon rolls back (Stage
 
 Self-proposals stay in the local tracker. Nothing about a self-task, and nothing from another project, is published anywhere by this. Without write access (`[self] access = "fork"`), `mason proposal publish N --preview` shows the redacted text and `--confirm` sends it upstream; client code is never attached (decision 0042).
 
+## The update channel: `green:<branch>`
+
+`update.toml` takes `channel = "green:develop"`. The candidate is then not the tip of `develop` but the newest commit of it whose post-land run or full test (the `cargo-workspace` suite, which covers the daemon, the CLI and the landing crates) is green. A run red only in tests the known-red ledger holds counts as green. An urgent range (as `.mason/update-priority.toml` classifies it) may go before the full run, once the suites its own range selects (`cargo-workspace`, `cargo-unit`, `lint`) are green on that commit. `mason update --sha <commit>` and Update now keep working as before: they are the owner's override. The status and `mason update --check` say which commit is the newest green candidate and why each newer one is not (no run yet, red). The owner switches `update.toml`; the example is `channel = "green:develop"` in place of `channel = "branch:develop"` (decision 3136).
+
 ## Restarting masond, and config edits
 
 A stop by SIGTERM or SIGINT (`launchctl kickstart -k`, `launchctl stop`, ctrl-C) logs `masond stopping: SIGTERM` (or `SIGINT`) at INFO, writes `stopped` for the running sha to `<data>/runtimes/boots.log` and exits 0. A stop is not a crash: `stopped` ends a start in the three-crashes-in-five-minutes count, so restarts do not roll back a good build. Step hosts keep running. A restart with no such line was not a stop by masond: look for a crash.

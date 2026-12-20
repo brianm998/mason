@@ -952,6 +952,131 @@ pub(super) fn settle_by_tests(
     })
 }
 
+/// How one suite stood in a run on a commit (#3348): green, or red on the named tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSuite {
+    pub suite: String,
+    /// Empty and `green`: it passed. Empty and not `green`: it was red and named no test.
+    pub failing: Vec<String>,
+    pub green: bool,
+}
+
+/// Whether a run paid `suite`: green, or red only on tests that are known-red ledger entries
+/// with a fix task. A red that names no test, or any test outside the ledger, pays nothing.
+fn run_pays_suite(r: &RunSuite, known: &[crate::knownred::Known]) -> bool {
+    if r.green {
+        return true;
+    }
+    if r.failing.is_empty() {
+        return false;
+    }
+    let (new, excused) = crate::knownred::split(&r.failing, known);
+    new.is_empty() && excused.iter().all(|k| k.fix.as_deref().is_some_and(|f| !f.is_empty()))
+}
+
+/// The proof text when a run on `commit` pays every one of `owed` (the suites a debt owes), or
+/// `None` when any is missing from the run or not paid by it.
+pub fn run_proof(
+    owed: &[String],
+    run: &str,
+    commit: &str,
+    results: &[RunSuite],
+    known: &dyn Fn(&str) -> Vec<crate::knownred::Known>,
+) -> Option<String> {
+    if owed.is_empty() {
+        return None;
+    }
+    let mut ledger_only: Vec<String> = vec![];
+    for s in owed {
+        let r = results.iter().find(|r| &r.suite == s)?;
+        if !run_pays_suite(r, &known(s)) {
+            return None;
+        }
+        if !r.green {
+            ledger_only.extend(r.failing.iter().cloned());
+        }
+    }
+    ledger_only.sort();
+    ledger_only.dedup();
+    let mut how = format!(
+        "{} paid {} on {}",
+        run,
+        owed.join(", "),
+        &commit[..commit.len().min(10)]
+    );
+    if !ledger_only.is_empty() {
+        how.push_str(&format!(
+            ", red only on known-red ledger tests with a fix task: {}",
+            ledger_only.join(", ")
+        ));
+    }
+    Some(how)
+}
+
+/// Pay every open debt whose suites `results` (a run on `commit`) all pay and whose task's landed
+/// head is an ancestor of `commit` (#3348). `owed_by` gives the suites a debt owes and `in_range`
+/// says whether its task is in the commit's history; both are given so the choice can be tested
+/// without a repository. Returns `(debt, how)` for each debt to close.
+pub fn debts_paid_by_run(
+    rows: &[mason_store::DebtRow],
+    run: &str,
+    commit: &str,
+    results: &[RunSuite],
+    owed_by: &dyn Fn(&mason_store::DebtRow) -> Vec<String>,
+    in_range: &dyn Fn(&mason_store::DebtRow) -> bool,
+    known: &dyn Fn(&str) -> Vec<crate::knownred::Known>,
+) -> Vec<(u64, String)> {
+    rows.iter()
+        .filter(|r| r.status == "open")
+        .filter(|r| {
+            r.scope.starts_with("suite:") || r.scope == ALL_TESTS || r.scope.starts_with("step:")
+        })
+        .filter(|r| in_range(r))
+        .filter_map(|r| {
+            run_proof(&owed_by(r), run, commit, results, known).map(|how| (r.id, how))
+        })
+        .collect()
+}
+
+/// A run named `run` on `commit` of `project` finished with `results`: close the debts it pays
+/// (see [`debts_paid_by_run`]). Returns how many were closed.
+pub fn settle_by_run(
+    d: &Arc<Daemon>,
+    project: &str,
+    run: &str,
+    commit: &str,
+    results: &[RunSuite],
+) -> usize {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return 0;
+    };
+    let Some(p) = d.project(pid).cloned() else {
+        return 0;
+    };
+    let Ok(rows) = d.store.debts(None, true) else {
+        return 0;
+    };
+    let rows: Vec<_> = rows.into_iter().filter(|r| r.project == project).collect();
+    let def = d.current_def(pid);
+    let tier = landing_tier(d, pid);
+    let owed_by = |r: &mason_store::DebtRow| -> Vec<String> {
+        debt_suites(&def, &tier, &r.scope)
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    };
+    let in_range = |r: &mason_store::DebtRow| debt_landed(d, &p, r, commit).is_some();
+    let known = |s: &str| crate::knownred::known_for(&d.store, s);
+    let mut closed = 0;
+    for (id, how) in debts_paid_by_run(&rows, run, commit, results, &owed_by, &in_range, &known) {
+        if d.store.pay_debt(id, now_ms(), &how).unwrap_or(false) {
+            closed += 1;
+            tracing::info!(debt = id, "debt settled: {how}");
+        }
+    }
+    closed
+}
+
 /// Whether none of `tests` is named anywhere in the tree of `tip` any more.
 fn tests_gone(p: &crate::config::ProjectCfg, tip: &str, tests: &[&str]) -> bool {
     tests.iter().all(|t| {
@@ -2548,5 +2673,98 @@ mod repay_skip_tests {
         for word in ["cancel", "mason debt waive", "wait"] {
             assert!(REPAY_SKIP_REFUSED.contains(word), "{REPAY_SKIP_REFUSED}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::knownred::Known;
+
+    fn debt(id: u64, task: u64, scope: &str) -> mason_store::DebtRow {
+        mason_store::DebtRow {
+            id,
+            task,
+            project: "p".into(),
+            scope: scope.into(),
+            status: "open".into(),
+            ..Default::default()
+        }
+    }
+
+    fn res(suite: &str, failing: &[&str], green: bool) -> RunSuite {
+        RunSuite {
+            suite: suite.into(),
+            failing: failing.iter().map(|s| s.to_string()).collect(),
+            green,
+        }
+    }
+
+    fn owes(r: &mason_store::DebtRow) -> Vec<String> {
+        match r.scope.as_str() {
+            "tests:all" | "step:test" => vec!["unit".into(), "it".into()],
+            s => vec![s.strip_prefix("suite:").unwrap().to_string()],
+        }
+    }
+
+    fn ledger(s: &str) -> Vec<Known> {
+        if s == "unit" {
+            vec![Known {
+                test: "a::flaky".into(),
+                fix: Some("task #9".into()),
+            }]
+        } else {
+            vec![]
+        }
+    }
+
+    #[test]
+    fn a_green_full_run_pays_every_debt_whose_task_it_contains() {
+        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "tests:all"), debt(3, 3, "step:test")];
+        let results = vec![res("unit", &[], true), res("it", &[], true)];
+        let paid = debts_paid_by_run(&rows, "full test", "abcdef0123456789", &results, &owes, &|_| true, &ledger);
+        let ids: Vec<u64> = paid.iter().map(|p| p.0).collect();
+        assert_eq!(ids, [1, 2, 3]);
+        assert!(paid[1].1.contains("full test") && paid[1].1.contains("abcdef0123"));
+        // A tests:all debt owing a suite the run did not cover stays open.
+        let partial = vec![res("unit", &[], true)];
+        let paid = debts_paid_by_run(&rows, "r", "abc", &partial, &owes, &|_| true, &ledger);
+        assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn a_red_run_whose_reds_are_all_ledger_entries_pays_debts() {
+        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "tests:all")];
+        let results = vec![res("unit", &["a::flaky"], false), res("it", &[], true)];
+        let paid = debts_paid_by_run(&rows, "post-land run b1", "abc", &results, &owes, &|_| true, &ledger);
+        assert_eq!(paid.len(), 2);
+        assert!(paid[0].1.contains("a::flaky") && paid[0].1.contains("post-land run b1"));
+        // An entry with no fix task does not excuse the red.
+        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None }];
+        assert!(debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &no_fix).is_empty());
+    }
+
+    #[test]
+    fn a_red_run_with_a_new_red_pays_nothing_for_that_suite() {
+        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "suite:it"), debt(3, 3, "tests:all")];
+        let results = vec![res("unit", &["a::flaky", "b::new"], false), res("it", &[], true)];
+        let paid = debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &ledger);
+        assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [2]);
+        // A red that names no test pays nothing either.
+        let unnamed = vec![res("unit", &[], false), res("it", &[], true)];
+        let paid = debts_paid_by_run(&rows, "r", "abc", &unnamed, &owes, &|_| true, &ledger);
+        assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_debt_of_a_task_not_in_the_range_stays_open() {
+        let rows = vec![debt(1, 1, "suite:unit"), debt(2, 2, "suite:unit")];
+        let results = vec![res("unit", &[], true)];
+        let in_range = |r: &mason_store::DebtRow| r.task == 1;
+        let paid = debts_paid_by_run(&rows, "r", "abc", &results, &owes, &in_range, &ledger);
+        assert_eq!(paid.iter().map(|p| p.0).collect::<Vec<_>>(), [1]);
+        let mut closed = debt(3, 1, "suite:unit");
+        closed.status = "paid".into();
+        assert!(debts_paid_by_run(&[closed], "r", "abc", &results, &owes, &|_| true, &ledger).is_empty());
     }
 }

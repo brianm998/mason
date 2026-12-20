@@ -958,6 +958,29 @@ pub(super) fn reason_names(names: &[String]) -> String {
 /// The line of a `SuiteRun::Network` (or `Built::Network`) that is "no result (infrastructure)":
 /// the command could not be run or collected, which says nothing about the change (#2927).
 pub(super) const INFRA_MARK: &str = "infrastructure: ";
+/// The panic of a test that found a helper binary missing from the pack (`support::helper_path`).
+pub const MISSING_HELPER_MARK: &str = "the helper binaries are built by the suite's build step";
+
+/// True when every failed test failed with [`MISSING_HELPER_MARK`] and no other reason: the
+/// prebuilt pack lacked a helper binary, which says nothing about the change (#3327). A failure
+/// whose own section of the output does not carry the panic makes this false, so a test that ran
+/// and failed for another reason is never excused.
+pub fn all_failures_missing_helper(output: &str, failures: &[String]) -> bool {
+    if failures.is_empty() {
+        return false;
+    }
+    failures.iter().all(|name| {
+        let head = format!("---- {name} stdout ----");
+        let Some(at) = output.find(&head) else {
+            return false;
+        };
+        let rest = &output[at + head.len()..];
+        let end = rest.find("\n---- ").unwrap_or(rest.len());
+        let end = rest[..end].find("\nfailures:").unwrap_or(end);
+        rest[..end].contains(MISSING_HELPER_MARK)
+    })
+}
+
 /// Like [`INFRA_MARK`], for a build that met an environmental failure: `run_build` waits.
 pub(super) const ENV_BUILD_MARK: &str = "infrastructure: environment: ";
 

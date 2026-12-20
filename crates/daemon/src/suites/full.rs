@@ -293,6 +293,17 @@ pub fn run_whole_ranked(
     }
     // Every green recorded at the tip closes the debts it covers.
     settle_debts(d);
+    // So does a suite red only on known-red ledger tests (#3348).
+    let results: Vec<RunSuite> = out
+        .suites
+        .iter()
+        .map(|w| RunSuite {
+            suite: w.name.clone(),
+            failing: w.failing.clone(),
+            green: matches!(w.state, WholeState::Green | WholeState::AlreadyGreen),
+        })
+        .collect();
+    settle_by_run(d, &p.id, "full test", &tip, &results);
     if let Some(why) = network {
         return Err(why);
     }

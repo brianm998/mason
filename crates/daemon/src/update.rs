@@ -29,6 +29,8 @@ pub enum Channel {
     Main,
     /// The tip of a branch.
     Branch(String),
+    /// The newest commit of a branch whose post-land run or full test is green (`green:<branch>`).
+    Green(String),
     /// The newest published release, for an install that has no source (`release.rs`).
     Release,
 }
@@ -39,11 +41,12 @@ impl Channel {
             "stable" => Ok(Channel::Stable),
             "main" => Ok(Channel::Main),
             "release" => Ok(Channel::Release),
-            _ => match s.strip_prefix("branch:") {
-                Some(b) if git::valid_branch(b) => Ok(Channel::Branch(b.to_string())),
-                Some(b) => Err(format!("{b:?} is not a plain branch name")),
-                None => Err(format!(
-                    "a channel is `stable`, `main`, `release` or `branch:<name>`, not {s:?}"
+            _ => match (s.strip_prefix("branch:"), s.strip_prefix("green:")) {
+                (Some(b), _) if git::valid_branch(b) => Ok(Channel::Branch(b.to_string())),
+                (_, Some(b)) if git::valid_branch(b) => Ok(Channel::Green(b.to_string())),
+                (Some(b), _) | (_, Some(b)) => Err(format!("{b:?} is not a plain branch name")),
+                _ => Err(format!(
+                    "a channel is `stable`, `main`, `release`, `branch:<name>` or `green:<name>`, not {s:?}"
                 )),
             },
         }
@@ -54,6 +57,7 @@ impl Channel {
             Channel::Stable => "stable".into(),
             Channel::Main => "main".into(),
             Channel::Branch(b) => format!("branch:{b}"),
+            Channel::Green(b) => format!("green:{b}"),
             Channel::Release => "release".into(),
         }
     }
@@ -642,6 +646,9 @@ pub fn resolve(channel: &Channel, mirror: &Path) -> Result<String, String> {
         Channel::Main => "refs/heads/main".to_string(),
         Channel::Branch(b) => format!("refs/heads/{b}"),
         Channel::Release => return Err("the release channel has no source to resolve".into()),
+        Channel::Green(_) => {
+            return Err("the green channel needs the test record: resolve it with resolve_for".into())
+        }
     };
     git::rev_parse(mirror, &rev).map_err(|_| {
         format!(
@@ -649,6 +656,119 @@ pub fn resolve(channel: &Channel, mirror: &Path) -> Result<String, String> {
             channel.name()
         )
     })
+}
+
+/// What the test record says about one commit of a `green:<branch>` channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proof {
+    /// A post-land run or full test went green on it.
+    Green,
+    /// The run was red only in tests the known-red ledger holds (each with a fix task).
+    LedgerOnly,
+    /// No run covers it yet.
+    Untested,
+    /// A run covering it is red in a test the ledger does not hold.
+    Red,
+}
+
+impl Proof {
+    /// Whether the commit may be taken over to.
+    pub fn counts(self) -> bool {
+        matches!(self, Proof::Green | Proof::LedgerOnly)
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Proof::Green => "green",
+            Proof::LedgerOnly => "red only in known-red tests",
+            Proof::Untested => "no post-land run or full test yet",
+            Proof::Red => "red",
+        }
+    }
+}
+
+/// The suites whose green on a commit proves the daemon, the CLI and the landing crates.
+pub const GREEN_SUITES: &[&str] = &["cargo-workspace"];
+
+/// The suites whose green on a commit proves the range of an urgent change: the ones its own
+/// selection runs, so the narrower unit and lint runs count too.
+pub const URGENT_SUITES: &[&str] = &["cargo-workspace", "cargo-unit", "lint"];
+
+/// The newest commit of `commits` (newest first) whose proof counts, and a line for each newer
+/// one passed over saying why. An urgent update goes on `own_range` alone: the suites its own
+/// range selects, before the whole run.
+pub fn pick_green(
+    commits: &[String],
+    whole: &dyn Fn(&str) -> Proof,
+    own_range: &dyn Fn(&str) -> Proof,
+    urgent: bool,
+) -> Result<(String, Vec<String>), String> {
+    let mut passed = vec![];
+    for c in commits {
+        let w = whole(c);
+        if w.counts() {
+            return Ok((c.clone(), passed));
+        }
+        if urgent && own_range(c).counts() {
+            return Ok((c.clone(), passed));
+        }
+        passed.push(format!("{} is newer but {}", short(c), w.says()));
+    }
+    Err(format!(
+        "no commit among the newest {} has a green post-land run or full test",
+        commits.len()
+    ))
+}
+
+/// What the store knows about `sha` for the suites `names` of the daemon's own project.
+fn proof_in(d: &Daemon, names: &[&str], sha: &str) -> Proof {
+    let Some((_, p)) = crate::proposals::self_project(d) else {
+        return Proof::Untested;
+    };
+    let mut best = Proof::Untested;
+    for n in names {
+        if d.store
+            .suite_green_bases(&p.id, n)
+            .is_ok_and(|v| v.iter().any(|(b, _)| b == sha))
+        {
+            return Proof::Green;
+        }
+        if d.store
+            .suite_skip_green_bases(&p.id, n)
+            .is_ok_and(|v| v.iter().any(|(b, _)| b == sha))
+        {
+            best = Proof::LedgerOnly;
+        }
+    }
+    best
+}
+
+/// The commit a `green:<branch>` channel points at, with why newer commits are not it.
+pub fn resolve_green(
+    d: &Daemon,
+    mirror: &Path,
+    branch: &str,
+    urgent: bool,
+) -> Result<(String, Vec<String>), String> {
+    let rev = format!("refs/heads/{branch}");
+    let log = git::run(mirror, &["rev-list", "--max-count=200", &rev]).map_err(|_| {
+        format!("the green:{branch} channel points at {rev}, which does not exist in the source")
+    })?;
+    let commits: Vec<String> = log.lines().map(String::from).collect();
+    pick_green(
+        &commits,
+        &|c| proof_in(d, GREEN_SUITES, c),
+        &|c| proof_in(d, URGENT_SUITES, c),
+        urgent,
+    )
+}
+
+/// `resolve`, for a daemon that has the test record a green channel reads.
+pub fn resolve_for(d: &Daemon, channel: &Channel, mirror: &Path) -> Result<String, String> {
+    match channel {
+        Channel::Green(b) => resolve_green(d, mirror, b, false).map(|(s, _)| s),
+        _ => resolve(channel, mirror),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1962,7 +2082,7 @@ fn run_as(d: &Arc<Daemon>, req: &Request, holding: Option<&str>) -> Result<Strin
             let target = match &req.sha {
                 Some(s) => git::rev_parse(&rt.mirror(), s)
                     .map_err(|_| format!("{s} is not a commit in the source"))?,
-                None => resolve(&channel, &rt.mirror())?,
+                None => resolve_for(d, &channel, &rt.mirror())?,
             };
             d.update_status
                 .lock()
@@ -2339,6 +2459,8 @@ pub struct Check {
     pub behind: u32,
     /// The daemon is an ancestor of the tip, and something that goes into it changed.
     pub outdated: bool,
+    /// On a `green:` channel: why newer commits than `latest` are not the candidate.
+    pub why: Vec<String>,
     /// `(kind, the newest commit that changed that monitor)`.
     pub monitors: Vec<(String, String)>,
     pub at_ms: u64,
@@ -2359,6 +2481,17 @@ pub fn assess(
     bad: &[String],
 ) -> Result<Check, String> {
     let latest = resolve(channel, mirror)?;
+    assess_at(channel, latest, mirror, running, bad)
+}
+
+/// `assess` of a channel whose tip the caller already resolved.
+pub fn assess_at(
+    channel: &Channel,
+    latest: String,
+    mirror: &Path,
+    running: Option<&str>,
+    bad: &[String],
+) -> Result<Check, String> {
     let mut c = Check {
         channel: channel.name(),
         latest: latest.clone(),
@@ -2428,12 +2561,30 @@ pub fn check_once(d: &Arc<Daemon>) -> std::time::Duration {
         assess_release(&cfg, &rt, d.cfg.runtime_sha.as_deref())
     } else {
         fetch_locked(d, &cfg, &rt).and_then(|()| {
-            assess(
-                &cfg.channel,
-                &rt.mirror(),
-                d.cfg.runtime_sha.as_deref(),
-                &rt.bad(),
-            )
+            if let Channel::Green(b) = &cfg.channel {
+                let running = d.cfg.runtime_sha.as_deref();
+                let (mut latest, mut why) = resolve_green(d, &rt.mirror(), b, false)?;
+                // An urgent range may go on its own suites before the whole run.
+                if let (Some(r), Ok((u, uwhy))) = (running, resolve_green(d, &rt.mirror(), b, true)) {
+                    if u != latest
+                        && git::is_ancestor(&rt.mirror(), &latest, &u)
+                        && crate::update_plan::assess_range(d, &cfg, &rt.mirror(), r, &u)
+                            .is_ok_and(|(p, _)| p == crate::update_plan::Priority::Urgent)
+                    {
+                        (latest, why) = (u, uwhy);
+                    }
+                }
+                let mut c = assess_at(&cfg.channel, latest, &rt.mirror(), running, &rt.bad())?;
+                c.why = why;
+                Ok(c)
+            } else {
+                assess(
+                    &cfg.channel,
+                    &rt.mirror(),
+                    d.cfg.runtime_sha.as_deref(),
+                    &rt.bad(),
+                )
+            }
         })
     };
     let next = match found {
@@ -2927,7 +3078,7 @@ pub fn start_monitor_build(d: &Arc<Daemon>, kind: MonitorKind) -> Result<(), Str
                 let cfg = UpdateCfg::load(&d.cfg.config_dir)?;
                 let rt = Runtimes::new(&d.cfg.data_dir);
                 fetch_locked(&d, &cfg, &rt)?;
-                let tip = resolve(&cfg.channel, &rt.mirror())?;
+                let tip = resolve_for(&d, &cfg.channel, &rt.mirror())?;
                 let sha = latest_of(kind, &rt.mirror(), &tip)?;
                 build_monitor(&cfg, &rt, kind, &sha)
             };
@@ -3498,7 +3649,7 @@ pub fn accept_replacement(d: &Daemon, req: Request) -> Result<String, String> {
         let target = match &req.sha {
             Some(s) => git::rev_parse(&rt.mirror(), s)
                 .map_err(|_| format!("{s} is not a commit in the source"))?,
-            None => resolve(&channel, &rt.mirror())?,
+            None => resolve_for(d, &channel, &rt.mirror())?,
         };
         if target == holding {
             return Err(format!("the waiting update already goes to {target}"));
@@ -4189,6 +4340,62 @@ mod tests {
         );
     }
 
+    fn shas(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{:040x}", i + 1)).collect()
+    }
+
+    fn proofs(table: &[(usize, Proof)]) -> impl Fn(&str) -> Proof + '_ {
+        move |c: &str| {
+            let i = usize::from_str_radix(c, 16).unwrap() - 1;
+            table
+                .iter()
+                .find(|(k, _)| *k == i)
+                .map_or(Proof::Untested, |(_, p)| *p)
+        }
+    }
+
+    #[test]
+    fn green_channel_picks_the_newest_commit_with_a_green_post_land_run() {
+        let c = shas(4); // newest first
+        let whole = proofs(&[(1, Proof::Green), (3, Proof::Green)]);
+        let (pick, passed) = pick_green(&c, &whole, &|_| Proof::Untested, false).unwrap();
+        assert_eq!(pick, c[1]);
+        assert_eq!(passed.len(), 1);
+    }
+
+    #[test]
+    fn green_channel_skips_a_newer_untested_commit() {
+        let c = shas(3);
+        let whole = proofs(&[(0, Proof::Untested), (1, Proof::Red), (2, Proof::Green)]);
+        let (pick, passed) = pick_green(&c, &whole, &|_| Proof::Untested, false).unwrap();
+        assert_eq!(pick, c[2]);
+        assert!(passed[0].contains("no post-land run"), "{passed:?}");
+        assert!(passed[1].contains("red"), "{passed:?}");
+        let none = proofs(&[]);
+        assert!(pick_green(&c, &none, &|_| Proof::Untested, false).is_err());
+    }
+
+    #[test]
+    fn green_channel_counts_ledger_only_reds_as_green() {
+        let c = shas(2);
+        let whole = proofs(&[(0, Proof::LedgerOnly), (1, Proof::Green)]);
+        let (pick, passed) = pick_green(&c, &whole, &|_| Proof::Untested, false).unwrap();
+        assert_eq!(pick, c[0]);
+        assert!(passed.is_empty());
+        assert!(Proof::LedgerOnly.counts() && !Proof::Red.counts());
+    }
+
+    #[test]
+    fn an_urgent_update_needs_only_its_own_range_green() {
+        let c = shas(2);
+        let whole = proofs(&[(1, Proof::Green)]);
+        let range = proofs(&[(0, Proof::Green)]);
+        let (calm, _) = pick_green(&c, &whole, &range, false).unwrap();
+        assert_eq!(calm, c[1], "a calm update waits for the whole run");
+        let (urgent, _) = pick_green(&c, &whole, &range, true).unwrap();
+        assert_eq!(urgent, c[0]);
+    }
+
     #[test]
     fn channels_parse() {
         assert_eq!(Channel::parse("stable").unwrap(), Channel::Stable);
@@ -4200,6 +4407,7 @@ mod tests {
         assert!(Channel::parse("branch:-rf").is_err());
         assert!(Channel::parse("nightly").is_err());
         assert_eq!(Channel::Branch("a".into()).name(), "branch:a");
+        assert_eq!(Channel::Green("a".into()).name(), "green:a");
     }
 
     #[test]

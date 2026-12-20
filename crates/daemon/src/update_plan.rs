@@ -1596,6 +1596,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn channel_parse_accepts_green_branch() {
+        use crate::update::Channel;
+        assert_eq!(
+            Channel::parse("green:develop").unwrap(),
+            Channel::Green("develop".into())
+        );
+        assert!(Channel::parse("green:-rf").is_err());
+        assert!(Channel::parse("green").is_err());
+    }
+
+    #[test]
     fn environmental_failure_retries_on_backoff_real_failure_waits_an_hour() {
         let mut p = PlanState::default();
         let t0 = 1_000_000u64;

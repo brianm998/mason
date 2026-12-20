@@ -234,3 +234,18 @@ fn shards_the_node_cannot_run_now_go_to_github_at_the_start() {
     assert_eq!(order, (1..=8).collect::<Vec<u32>>());
     assert_eq!(f.code, 0);
 }
+
+#[test]
+fn the_node_pack_carries_the_helpers() {
+    // The node's build job runs the same `test-shard.py --emit-manifest`, which packs the helper
+    // binaries of scripts/lib/test-helpers.txt whatever the pick (#3327).
+    let build = &jobs(4);
+    assert!(build.iter().all(|j| j.command.contains("test-shard.py")));
+    let emit = mason_daemon::node_split::builds_once(SC);
+    assert!(emit);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let py = std::fs::read_to_string(root.join("scripts/test-shard.py")).unwrap();
+    assert!(py.contains("pack_helpers(groups, items0, helpers)"));
+    let list = std::fs::read_to_string(root.join("scripts/lib/test-helpers.txt")).unwrap();
+    assert!(list.contains("fake-claude"));
+}
