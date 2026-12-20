@@ -37,6 +37,7 @@ pub struct Ledger {
     class_order: ClassOrder,
     maintenance_min: Option<u32>,
     gha_task_share_pct: Option<u32>,
+    debt_share_pct: Option<u32>,
 }
 
 /// A wait the owner should hear about.
@@ -151,6 +152,17 @@ impl Ledger {
         self.gha_task_share_pct = pct;
     }
 
+    /// The share of each shared resource kept for debt work while it waits, in percent (#3301).
+    /// `None`: no budget.
+    pub fn set_debt_share_pct(&mut self, pct: Option<u32>) {
+        self.debt_share_pct = pct;
+    }
+
+    /// The debt share now.
+    pub fn debt_share_pct(&self) -> Option<u32> {
+        self.debt_share_pct
+    }
+
     /// The runner units maintenance work is guaranteed.
     pub fn maintenance_min(&self) -> u32 {
         self.maintenance_min.unwrap_or(1)
@@ -247,6 +259,7 @@ impl Ledger {
             expected_ms: None,
             interactive: false,
             class: Class::Test,
+            owed: false,
         });
         id
     }
@@ -314,6 +327,7 @@ impl Ledger {
                 class_order: self.class_order,
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
+                debt_share_pct: self.debt_share_pct,
             },
             &self.waiting,
         );
@@ -337,6 +351,7 @@ impl Ledger {
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
                     class: r.rank.class(),
+                    owed: r.rank.is_owed(),
                 });
             }
         }
@@ -382,7 +397,8 @@ impl Ledger {
                     (COMPILE.to_string(), false, self.last_grant.get(COMPILE))
                 }
                 WaitCause::Exclusive => ("exclusive".into(), false, self.last_any_grant.as_ref()),
-                WaitCause::InteractiveShare { resource, .. } => {
+                WaitCause::InteractiveShare { resource, .. }
+                | WaitCause::DebtShare { resource, .. } => {
                     (resource.clone(), false, self.last_grant.get(resource))
                 }
                 WaitCause::Memory { .. } | WaitCause::Thermal { .. } => {
@@ -492,6 +508,7 @@ impl Ledger {
                 class_order: self.class_order,
                 maintenance_min: self.maintenance_min(),
                 gha_task_share_pct: self.gha_task_share_pct,
+                debt_share_pct: self.debt_share_pct,
             },
             &self.waiting,
         )
@@ -983,5 +1000,75 @@ mod tests {
         assert_eq!(l.schedule(2, None, None).grants, vec![a]);
         assert!(!l.retarget(a, Needs::of(&[("node:n", 1)])));
         assert!(l.is_waiting(b));
+    }
+
+    fn budget_ledger(slots: u32, pct: u32) -> Ledger {
+        let mut l = Ledger::new();
+        l.set_capacity("compile", slots, Kind::Machine);
+        l.set_debt_share_pct(Some(pct));
+        l
+    }
+
+    fn task(l: &mut Ledger, id: u64) -> u64 {
+        l.submit(rank(1, id, id), Needs::of(&[("compile", 1)]), "#t", 0)
+    }
+
+    fn repay(l: &mut Ledger, id: u64) -> u64 {
+        l.submit(
+            rank(1, id, id).repaying(),
+            Needs::of(&[("compile", 1)]),
+            "#r",
+            0,
+        )
+    }
+
+    #[test]
+    fn debt_share_is_held_while_task_work_waits() {
+        // Ten slots, 30% for debt: more task work than slots, and one repay run waiting.
+        let mut l = budget_ledger(10, 30);
+        let tasks: Vec<u64> = (1..=15).map(|i| task(&mut l, i)).collect();
+        let r = repay(&mut l, 100);
+        let p = l.schedule(1, None, None);
+        let granted_tasks = tasks.iter().filter(|t| p.grants.contains(t)).count();
+        assert_eq!(granted_tasks, 7, "task work takes the rest of the slots");
+        assert!(p.grants.contains(&r), "the repay run is granted its share");
+        let w = p.waits.get(&tasks[7]).expect("the eighth task waits");
+        assert!(
+            matches!(w.cause, WaitCause::DebtShare { limit: 3, .. }),
+            "{:?}",
+            w.cause
+        );
+    }
+
+    #[test]
+    fn idle_queue_lets_debt_use_every_slot() {
+        let mut l = budget_ledger(10, 30);
+        let rs: Vec<u64> = (1..=10).map(|i| repay(&mut l, i)).collect();
+        let p = l.schedule(1, None, None);
+        assert!(rs.iter().all(|r| p.grants.contains(r)));
+        // Task work that arrives later waits for a free slot, as before.
+        let t = task(&mut l, 50);
+        assert!(l.schedule(2, None, None).grants.is_empty());
+        assert!(l.is_waiting(t));
+    }
+
+    #[test]
+    fn debt_share_never_below_base_when_busy() {
+        // A 10% base share of ten slots is one slot, however much task work waits.
+        let mut l = budget_ledger(10, 10);
+        for i in 1..=40 {
+            task(&mut l, i);
+        }
+        let r = repay(&mut l, 100);
+        let p = l.schedule(1, None, None);
+        assert!(p.grants.contains(&r));
+        assert_eq!(p.grants.len(), 10);
+        // Even a share of 0 percent keeps one unit for debt work.
+        let mut z = budget_ledger(10, 0);
+        for i in 1..=40 {
+            task(&mut z, i);
+        }
+        let r = repay(&mut z, 100);
+        assert!(z.schedule(1, None, None).grants.contains(&r));
     }
 }

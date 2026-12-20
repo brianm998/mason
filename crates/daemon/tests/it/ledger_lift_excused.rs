@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A `~ledger` re-run that is red only for a test already excused as red at the base still
+//! clears the entries whose tests it executed and passed, and leaves the excused one.
+
+use crate::support;
+use support::lw::*;
+use support::*;
+
+/// `t_one` and `t_two` pass; `t_bad` fails, as it does at the base.
+const CHECKS: &str = "#!/bin/sh\nshift\necho \"ok 1 - t_one\"\necho \"ok 2 - t_two\"\necho \"not ok 3 - t_bad\"\necho \"1..3\"\nexit 1\n";
+
+const TOML: &str = "window = \"2s\"\nmax_size = 3\nknown_red_max = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn tests_in_ledger(w: &W) -> Vec<String> {
+    w.d.store
+        .ledger()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.suite == "integration" && r.source == "base")
+        .map(|r| r.test)
+        .collect()
+}
+
+#[test]
+fn a_ledger_rerun_red_only_for_excused_tests_clears_the_owed_entries() {
+    let w = world_rerun(TOML, &[("checks.sh", CHECKS)]);
+    let fix = w.task("the fix", &[("x/fix.txt", "1")]);
+    wait_for("the fix to land", 240, || w.landed(fix));
+    let t = now();
+    for test in ["t_one", "t_two", "t_bad"] {
+        w.d.store
+            .ledger_seen_red_with(
+                "integration",
+                test,
+                "base",
+                "0123456789abcdef",
+                t,
+                "e",
+                "scratch",
+                t + mason_store::KNOWN_RED_TTL_MS,
+            )
+            .unwrap();
+    }
+    // The fix task owns the two that pass; `t_bad` belongs to a fix that has not landed.
+    w.d.store
+        .ledger_set_fix("integration", "t_one", fix.0)
+        .unwrap();
+    w.d.store
+        .ledger_set_fix("integration", "t_two", fix.0)
+        .unwrap();
+    let report = mason_daemon::suites::ledger_run(&w.d, fix).unwrap();
+    assert!(report.contains("lifted 2 entries"), "{report}");
+    assert_eq!(tests_in_ledger(&w), vec!["t_bad".to_string()]);
+}
