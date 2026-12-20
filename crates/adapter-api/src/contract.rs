@@ -721,12 +721,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                         "brief": {"type": "string"},
                         "summary": {"type": "string", "description": "repair: what the change does, up to 2000 characters"},
                         "to_step": {"type": "string", "description": "repair: the step to run again from once the change is committed (default: the step after develop)"},
-                        "parts": {"type": "array", "minItems": 1, "maxItems": 4, "description": "fix (a project problem): the code change in 1 to 4 parts; parts that touch the same files must be one part. The owner picks the route (tasks, deep or strong) when choosing the option", "items": {"type": "object", "properties": {
-                            "title": {"type": "string"}, "plan": {"type": "string", "description": "What to change and why, complete enough for a developer to carry out"},
-                            "files": {"type": "array", "items": {"type": "string"}, "description": "The files it touches"},
-                            "tests": {"type": "array", "items": {"type": "string"}, "description": "The tests that prove it"},
-                            "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (from 0) of the parts that must land first"}},
-                            "required": ["title", "plan", "files", "tests"]}},
+                        "parts": fix_parts_schema(),
                         "route_hint": {"type": "string", "enum": ["tasks", "deep", "strong"], "description": "fix: the route you recommend; say why in `route_why`"},
                         "route_why": {"type": "string", "description": "fix: one line on why that route"}},
                         "required": ["action"]}},
@@ -1769,6 +1764,16 @@ fn one_action(o: &Value, q: &mut Vec<String>) -> Option<String> {
         }
     };
     (q.len() == before).then(|| name.to_string())
+}
+
+/// The schema of a `fix` action's `parts`.
+fn fix_parts_schema() -> Value {
+    json!({"type": "array", "minItems": 1, "maxItems": 4, "description": "fix (a project problem): the code change in 1 to 4 parts; parts that touch the same files must be one part. The owner picks the route (tasks, deep or strong) when choosing the option", "items": {"type": "object", "properties": {
+        "title": {"type": "string"}, "plan": {"type": "string", "description": "What to change and why, complete enough for a developer to carry out"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "The files it touches"},
+        "tests": {"type": "array", "items": {"type": "string"}, "description": "The tests that prove it"},
+        "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (from 0) of the parts that must land first"}},
+        "required": ["title", "plan", "files", "tests"]}})
 }
 
 /// The most parts one `fix` may have.
