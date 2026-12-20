@@ -94,6 +94,8 @@ data class TaskCardContent(
     val github: List<GithubLink> = emptyList(),
     /** What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "". */
     val waitingOn: String = "",
+    /** `TaskRow.priority`: urgent, high, normal or low; "" from an older daemon or a card with no row. */
+    val priority: String = "",
 ) {
     /** Whether the card is drawn faded (#3057). */
     val isWaiting: Boolean get() = waitingOn.isNotEmpty()
@@ -149,6 +151,7 @@ data class TaskCardContent(
             badge = r.badge,
             github = GithubLinks.chips(r),
             waitingOn = r.waiting_on,
+            priority = r.priority,
         )
 
         /** From a graph node: its `row` when the daemon sent one, else its own fields. */

@@ -61,6 +61,10 @@ fn start_node(s: &Scratch) -> GroupChild {
         .env("MASON_NO_MDNS", "1")
         .env("MASON_NODE_ALLOW_UNSIGNED", "1")
         .env("MASON_TEST_CONFIG", &test_config)
+        // The node reads the machine's memory pressure and swap; a busy machine must not make
+        // it refuse the base check ("not taking work").
+        .env("MASON_TEST_MEM_PRESSURE", "1")
+        .env("MASON_TEST_SWAP_USED_MB", "0")
         .stdout(Stdio::null())
         .stderr(log),
     )
