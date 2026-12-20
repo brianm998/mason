@@ -488,11 +488,13 @@ fn a_needs_owner_session_does_not_block_a_new_finding_and_times_out() {
     assert!(!tick.fresh.contains(&format!("stuck:task:{}", t.0)));
     let sid2 = tick.session.expect("a new session starts");
     assert_ne!(sid, sid2);
+    // Both verdicts are written (apply() has finished) before the late tick.
     wait_for("the second verdict", 60, || {
-        d.store
-            .owner_session(sid2)
-            .unwrap()
-            .is_some_and(|s| s.state == "open")
+        d.store.health_since(&["verdict"], 0).unwrap().len() >= 2
+            && d.store
+                .owner_session(sid2)
+                .unwrap()
+                .is_some_and(|s| s.state == "open")
     });
     // Past the TTL both waiting sessions end as timed_out and their keys are fresh again.
     let late = now + 3 * H;
