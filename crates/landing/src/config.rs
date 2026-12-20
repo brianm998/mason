@@ -230,6 +230,9 @@ pub struct LandingConfig {
     /// `[resolve] parallel = n` (task 2818): resolver sessions of independent conflicts that
     /// run at once while a batch forms. 1: one after another.
     pub resolve_parallel: usize,
+    /// `[resolve] auto_approve_migrations` (#3351): a conflict resolution whose only protected
+    /// change is an append-only merge by the `migrations` resolver needs no owner approval.
+    pub auto_approve_migrations: bool,
     /// How many times the base may move under a batch before it gives up.
     pub max_fold: u32,
     /// How many times a failed base-fix task is sent back to development with the red logs
@@ -332,6 +335,7 @@ impl Default for LandingConfig {
             json_union: vec![],
             resolve: Default::default(),
             resolve_parallel: 1,
+            auto_approve_migrations: true,
             max_fold: 3,
             fix_task_rounds: DEFAULT_FIX_TASK_ROUNDS,
             max_deferrals: 2,
@@ -653,6 +657,15 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             continue;
                         }
+                        if rk == "auto_approve_migrations" {
+                            match rv.as_bool() {
+                                Some(b) => c.auto_approve_migrations = b,
+                                None => p.push(
+                                    "resolve.auto_approve_migrations: must be true or false".into(),
+                                ),
+                            }
+                            continue;
+                        }
                         if rk == "generated" {
                             let list: Option<Vec<crate::resolve::Generated>> =
                                 rv.as_array().and_then(|a| {
@@ -707,7 +720,7 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 "resolve: unknown key `{other}`; the kinds are migrations, \
                                  generated_lists (a list built from the directory), \
                                  sorted_lines, append_lines, sorted_rows, token_lines, generated, json_union, max_deferrals, \
-                                 parallel"
+                                 parallel, auto_approve_migrations"
                             )),
                         }
                     }

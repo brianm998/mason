@@ -807,6 +807,61 @@ pub fn describe_finding(f: &protect::Finding) -> String {
 /// Starts the reason of a hold put by landing on a conflict resolution (task 2393).
 pub const RESOLUTION_HOLD: &str = "conflict resolution: ";
 
+/// Who a conflict resolution approved by the standing `migrations` rule is recorded as (#3351).
+pub const MIGRATIONS_APPROVER: &str = "standing:migrations-resolver";
+
+/// Standing approval for the mechanical class (#3351): `Some(note)` when every protected file of
+/// the resolution (merge commit at `HEAD` of `wt`, first parent = the base side) is one the
+/// `migrations` resolver handles, is in `append_only`, keeps the base's lines first and
+/// unchanged, and has only well-formed, distinct hash lines. A weakening finding, any other
+/// protected file, or `enabled = false` gives `None`: the owner decides as before.
+pub fn migrations_resolution_approved(
+    wt: &std::path::Path,
+    found: &protect::Inspection,
+    cfg: &mason_landing::config::LandingConfig,
+) -> Option<String> {
+    if !cfg.auto_approve_migrations
+        || !found.weakening.is_empty()
+        || found.protected.is_empty()
+    {
+        return None;
+    }
+    let show = |rev: &str, path: &str| {
+        mason_landing::git::run(wt, &["show", &format!("{rev}:{path}")]).ok()
+    };
+    for (path, _) in &found.protected {
+        let by_resolver = cfg
+            .resolve
+            .migrations
+            .iter()
+            .any(|g| mason_landing::jsonunion::glob_match(g, path));
+        if !by_resolver || !cfg.append_only.iter().any(|a| a == path) {
+            return None;
+        }
+        let base = show("HEAD^1", path)?;
+        let merged = show("HEAD", path)?;
+        if mason_landing::appendonly::first_violation(&base, &merged).is_some() {
+            return None;
+        }
+        // The lock's own shape, as the store's `migration_lock` test reads it.
+        let mut seen = std::collections::HashSet::new();
+        for l in merged
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            if l.len() != 16 || !l.bytes().all(|b| b.is_ascii_hexdigit()) || !seen.insert(l) {
+                return None;
+            }
+        }
+    }
+    let names: Vec<&str> = found.protected.iter().map(|(p, _)| p.as_str()).collect();
+    Some(format!(
+        "append-only merge of {} by the migrations resolver",
+        names.join(", ")
+    ))
+}
+
 /// A task landing held for its conflict resolution waits here for the owner's approval of the
 /// diff that was held. `Gone` when the task left meanwhile; `Go` when there is nothing to wait for.
 pub fn wait_for_resolution_hold(c: &Ctx, head: &str) -> Gate {
