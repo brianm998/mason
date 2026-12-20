@@ -149,17 +149,32 @@ fn a_second_run_with_no_runner_is_left_to_the_owner() {
     let dir = tempfile::tempdir().unwrap();
     let w = counted(dir.path(), NO_RUNNER);
     let t = w.task("never a runner", &[("x/ok.txt", "1")]);
+    let triggers = dir.path().join("triggers");
+    let mut keys: Vec<String> = Vec::new();
+    wait_for("the re-dispatch", 90, || {
+        keys.extend(
+            mason_daemon::attention::alerts_now(&w.d)
+                .into_iter()
+                .filter(|(k, _, _)| k.contains("ci-stuck"))
+                .map(|(k, _, _)| k),
+        );
+        lines(&triggers).len() >= 2
+    });
     let mut alert = (String::new(), String::new());
     wait_for("the alert of the second stall", 90, || {
         mason_daemon::attention::alerts_now(&w.d)
             .into_iter()
-            .find(|(k, _, _)| k.contains("ci-stuck"))
+            .find(|(k, kind, _)| k.ends_with(":ci-stuck-outside:b1") && kind == "landing")
             .is_some_and(|(k, _, text)| {
                 alert = (k, text);
                 true
             })
     });
     // The first stall raised nothing: the only alert is the one no diagnosis reads.
+    assert!(
+        !keys.iter().any(|k| k.ends_with(":ci-stuck:b1")),
+        "{keys:?}"
+    );
     assert!(alert.0.ends_with(":ci-stuck-outside:b1"), "{alert:?}");
     assert!(alert.1.contains("6 queued, no runner yet"), "{alert:?}");
     assert!(alert.1.contains("outside the code"), "{alert:?}");

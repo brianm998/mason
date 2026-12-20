@@ -1007,10 +1007,7 @@ fn run_session(
     let sess = crate::holds::side_session(d, &p.account, Some(t.id.0), crate::holds::SideKind::Refine)
         .map_err(|why| format!("{DEFERRED}{why}"))?;
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
-    let mapped = eff.mapping.entry(
-        mason_definition::tiers::Tier::Light,
-        mason_definition::tiers::Level::default(),
-    );
+    let mapped = crate::tier_uses::entry(&eff, "refine");
     // The CLI does not read the worktree's instruction file here; the base commit's copy comes
     // in the prompt (decision 2313).
     let skills_copy = std::env::temp_dir().join(format!("mason-refine-skills-{}", t.id.0));
@@ -1028,6 +1025,14 @@ fn run_session(
     let mut spec = SessionSpec::new(StepKind::Refine, prompt, wt);
     spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
+    crate::tier_uses::record(
+        d,
+        "refine",
+        t.id.0,
+        p.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.tool_timeout = Duration::from_secs(120);
