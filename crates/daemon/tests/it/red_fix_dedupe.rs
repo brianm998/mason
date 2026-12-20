@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! One live fix task per red: a second red of the same check at the same base joins the first
-//! task instead of filing another, and every such task carries the red-fix marker.
+//! Every route that files a fix for a red marks the task (`redfix`), and the same red does not
+//! file twice: the base-fix filer joins the same check and first error, the CI watch one
+//! workflow at one commit (gate and non-gate tickets apart).
 
 use crate::support;
 use mason_core::ci_watch::{Attached, RunRef};
@@ -61,27 +62,19 @@ fn red(d: &Arc<mason_daemon::Daemon>, step: &str, base: &str, tests: &[&str]) ->
 }
 
 #[test]
-fn base_check_reds_of_one_step_at_one_base_are_one_marked_task() {
+fn a_base_check_red_files_one_marked_task_that_names_its_test() {
     let (_s, d) = start();
     let base = "d2223816aeffff";
-    red(&d, "exit-scripts", base, &["s02"]);
-    red(&d, "exit-scripts", base, &["s10"]);
-    let out = red(&d, "exit-scripts", base, &["s1022", "other::class"]);
+    let out = red(&d, "exit-scripts", base, &["s02"]);
     let tasks = marked(&d);
     assert_eq!(tasks.len(), 1, "{:?}", tasks.iter().map(|t| &t.title).collect::<Vec<_>>());
     let t = &tasks[0];
     assert!(redfix::is_red_fix(t));
     assert_eq!(redfix::signature_of(&t.body), Some("exit-scripts@d2223816ae"));
-    for n in ["s02", "s10", "s1022", "other::class"] {
-        assert!(t.body.contains(&format!("\n- `{n}`\n")), "{n} listed: {}", t.body);
-    }
+    assert!(t.body.contains("\n- `s02`\n"), "s02 listed: {}", t.body);
     assert!(out.iter().all(|(_, f)| *f == Some(Fix::Task(t.id.0))));
-    // A test listed in the joined task's body counts as named by it.
-    let pid = d.project_id_by_name("scratch").unwrap();
-    let w = d.world().unwrap();
-    assert!(w.tasks.values().any(|x| x.project == pid && x.id == t.id));
-    drop(w);
-    red(&d, "exit-scripts", base, &["s10"]);
+    // The same test red again at the base is named by that task: nothing new is filed.
+    red(&d, "exit-scripts", base, &["s02"]);
     assert_eq!(marked(&d).len(), 1, "a listed test files nothing");
     // Another base is its own red.
     red(&d, "exit-scripts", "eeeeeeeeeeeeee", &["s99"]);
@@ -89,12 +82,12 @@ fn base_check_reds_of_one_step_at_one_base_are_one_marked_task() {
 }
 
 #[test]
-fn the_base_fix_filer_marks_its_task_and_joins_by_signature() {
+fn the_base_fix_filer_marks_its_task_and_joins_the_same_red() {
     let (_s, d) = start();
     let pid = d.project_id_by_name("scratch").unwrap();
     let a = file_or_join(&d, pid, "lint", "first error", "aaaaaaaaaaaaaa", 1, "batch #1", "body");
-    // A different first error of the same check at the same commit is the same red.
-    let b = file_or_join(&d, pid, "lint", "second error", "aaaaaaaaaaaaaa", 2, "batch #2", "body");
+    // The same check and first error, met by another batch, is the same red.
+    let b = file_or_join(&d, pid, "lint", "first error", "aaaaaaaaaaaaaa", 2, "batch #2", "body");
     assert!(a.is_some());
     assert_eq!(a, b);
     let t = marked(&d);
@@ -102,8 +95,11 @@ fn the_base_fix_filer_marks_its_task_and_joins_by_signature() {
     assert_eq!(redfix::signature_of(&t[0].body), Some("lint@aaaaaaaaaa"));
     assert!(t[0].body.contains("batch #2"));
     assert_eq!(t[0].priority, Priority::Urgent);
-    let c = file_or_join(&d, pid, "lint", "third error", "cccccccccccccc", 3, "batch #3", "body");
-    assert_ne!(c, a, "another commit is another red");
+    // Another first error of the check is another cause (the known-red ceiling counts causes):
+    // its own task, marked too.
+    let c = file_or_join(&d, pid, "lint", "second error", "aaaaaaaaaaaaaa", 3, "batch #3", "body");
+    assert_ne!(c, a);
+    assert_eq!(marked(&d).len(), 2);
 }
 
 fn ci_ticket(d: &Arc<mason_daemon::Daemon>, body: &str) -> u64 {
@@ -133,10 +129,14 @@ fn a_ci_ticket_is_found_by_workflow_and_commit() {
     let (_s, d) = start();
     let pid = d.project_id_by_name("scratch").unwrap();
     let id = ci_ticket(&d, "x\n\nci-red: ci@0123456789\n");
-    assert_eq!(mason_daemon::ci_watch::task_of_signature(&d, pid, "ci@0123456789"), Some(id));
-    assert_eq!(mason_daemon::ci_watch::task_of_signature(&d, pid, "ci@9999999999"), None);
+    let find = |sig: &str, gate: bool| mason_daemon::ci_watch::task_of_signature(&d, pid, sig, gate);
+    assert_eq!(find("ci@0123456789", false), Some(id));
+    assert_eq!(find("ci@9999999999", false), None);
     let marked_id = ci_ticket(&d, &format!("x\n\n{}\n", redfix::mark_line("gate@0123456789")));
-    assert_eq!(mason_daemon::ci_watch::task_of_signature(&d, pid, "gate@0123456789"), Some(marked_id));
+    assert_eq!(find("gate@0123456789", true), Some(marked_id));
+    // A gate job and a non-gate job of one workflow at one commit keep separate tickets.
+    assert_eq!(find("ci@0123456789", true), None);
+    assert_eq!(find("gate@0123456789", false), None);
 }
 
 #[test]

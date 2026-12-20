@@ -1082,17 +1082,22 @@ pub fn task_of_run(d: &Daemon, pid: ProjectId, run_url: &str) -> Option<u64> {
 /// the same commit finds it. A gate job's ticket carries the red-fix marker instead.
 const CI_RED: &str = "ci-red:";
 
-/// The open ticket for this CI red signature (`workflow@sha`), marked or not.
-pub fn task_of_signature(d: &Daemon, pid: ProjectId, sig: &str) -> Option<u64> {
+/// The open ticket for this CI red signature (`workflow@sha`): for a gate job (`gate`) the
+/// marked red-fix ticket, for any other job the unmarked one. The two stay apart, so a non-gate
+/// red keeps its own priority and the cap on open automatic tickets.
+pub fn task_of_signature(d: &Daemon, pid: ProjectId, sig: &str, gate: bool) -> Option<u64> {
     let w = d.world().ok()?;
     w.tasks
         .values()
         .filter(|t| t.project == pid && !t.state.is_terminal())
         .filter(|t| {
-            crate::redfix::signature_of(&t.body) == Some(sig)
-                || t.body
+            if gate {
+                crate::redfix::signature_of(&t.body) == Some(sig)
+            } else {
+                t.body
                     .lines()
                     .any(|l| l.trim().strip_prefix(CI_RED).map(str::trim) == Some(sig))
+            }
         })
         .map(|t| t.id.0)
         .min()
@@ -1145,7 +1150,7 @@ fn file_task(
     }
     // One ticket per workflow and commit: another run of it, or another job, is listed there.
     let sig = crate::redfix::signature(&f.workflow, &f.at.sha);
-    if let Some(t) = task_of_signature(d, pid, &sig) {
+    if let Some(t) = task_of_signature(d, pid, &sig, f.urgent) {
         annotate_attached(
             d,
             &rules::Attached {

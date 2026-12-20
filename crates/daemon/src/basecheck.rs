@@ -668,13 +668,6 @@ fn existing_group(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen, class: &s
     open.first().map(|t| Fix::Task(t.id.0))
 }
 
-/// The open task marked with this check's red signature at this base, if any.
-fn signature_task(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen) -> Option<u64> {
-    let sig = crate::redfix::signature(s.step, s.base);
-    let w = d.world().ok()?;
-    crate::redfix::open_task(w.tasks.values(), s.project, &sig).map(|t| t.id.0)
-}
-
 /// The names once each, in order: a test seen twice is one test (#1615).
 fn distinct(tests: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -714,7 +707,8 @@ pub fn with_regression_note(body: String) -> String {
 
 /// One fix for `tests`, which failed together at one base (s512): a task already open for
 /// any of them, or for their class at this base, or one new urgent task naming all of them.
-/// A later group of the same check at this base joins the task (one task per red).
+/// Tests of different classes are filed separately by the caller: each class is its own cause,
+/// as the known-red ceiling counts them.
 fn file_group(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     s: &Seen,
@@ -723,12 +717,6 @@ fn file_group(
     let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
     let tests = distinct(tests);
     let tests = tests.as_slice();
-    // One task per red: the open one for this check at this base takes the tests too.
-    if let Some(n) = signature_task(d, s) {
-        let lines: Vec<String> = tests.iter().map(|t| format!("- `{t}`")).collect();
-        crate::redfix::join(d, n, &lines);
-        return Some(Fix::Task(n));
-    }
     for t in tests {
         if let Some(f) = existing_fix_in(d, s.project, s.project_name, t) {
             return Some(f);
@@ -787,8 +775,7 @@ fn file_group(
     let list = {
         let lines: Vec<String> = tests.iter().map(|t| format!("- `{t}`")).collect();
         format!(
-            "\n\nThe tests that fail at this base (later reds of this check at this base are \
-             added to this list):\n{}\n\n{}\n",
+            "\n\nThe tests, all of one class, to fix together:\n{}\n\n{}\n",
             lines.join("\n"),
             crate::redfix::mark_line(&crate::redfix::signature(s.step, s.base))
         )
@@ -1028,10 +1015,9 @@ pub fn record_red_in(
     } else {
         let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<String> = groups.iter().flatten().cloned().collect();
-        let open_each = signature_task(d, s).is_some()
-            || all
-                .iter()
-                .any(|t| existing_fix_in(d, s.project, s.project_name, t).is_some());
+        let open_each = all
+            .iter()
+            .any(|t| existing_fix_in(d, s.project, s.project_name, t).is_some());
         if open_each {
             None
         } else {

@@ -281,11 +281,6 @@ fn file_once(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let sig = crate::redfix::signature(suite, base);
-    if let Ok(w) = c.d.world() {
-        if let Some(t) = crate::redfix::open_task(w.tasks.values(), c.project_id, &sig) {
-            return Some(Fix::Task(t.id.0));
-        }
-    }
     if let Some(f) = existing_filing(c, suite, error) {
         return Some(f);
     }

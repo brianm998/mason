@@ -102,13 +102,12 @@ fn a_fifth_red_of_the_class_joins_and_another_class_files_its_own() {
     let out = red(&d, base, &["MascotTest > e"]);
     assert_eq!(out[0].1, Some(Fix::Task(first)));
     assert_eq!(fix_tasks(&d).len(), 1, "the fifth filed nothing");
-    // Another class of the same check at the same base joins it too: one task per red.
     let out = red(&d, base, &["TopBarTest > x"]);
-    assert_eq!(fix_tasks(&d).len(), 1);
-    assert_eq!(out[0].1, Some(Fix::Task(first)));
+    assert_eq!(fix_tasks(&d).len(), 2);
+    assert_ne!(out[0].1, Some(Fix::Task(first)));
     // The same class on another commit is its own task.
     red(&d, "bbbbbbbbbbbbbb", &["MascotTest > z"]);
-    assert_eq!(fix_tasks(&d).len(), 2);
+    assert_eq!(fix_tasks(&d).len(), 3);
 }
 
 #[test]

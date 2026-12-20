@@ -112,12 +112,11 @@ pub fn file_or_join(
                 .collect()
         })
         .unwrap_or_default();
-    // The signature first: one red of a check at a base is one task, whatever its error says.
+    // One task per red signature, check plus first error (task 3117): two errors of one check
+    // stay two causes, as the known-red ceiling counts them. The red-fix marker names the check
+    // and the base, so the red lane knows the task.
     let sig = crate::redfix::signature(check, tip);
-    let by_sig = d.world().ok().and_then(|w| {
-        crate::redfix::open_task(w.tasks.values(), pid, &sig).map(|t| t.id.0)
-    });
-    if let Some(t) = by_sig.or_else(|| open_for(&open, check, error)) {
+    if let Some(t) = open_for(&open, check, error) {
         add_evidence(d, t, &evidence(batch_id, tip, why));
         return Some(t);
     }
