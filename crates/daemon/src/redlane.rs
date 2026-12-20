@@ -96,6 +96,29 @@ pub fn past_cap(w: &World, project: ProjectId, cap_s: u64, now: u64) -> Option<P
     pause_unbounded(w, project, cap_s, now).filter(|p| now >= p.lifts)
 }
 
+/// Does a red fix waiting in landing hold the rest of the landing queue? Only one of `waiting`
+/// that the pause counts as live (it fails nothing, asks the owner nothing, waits for no
+/// approval), that `frozen_out` does not hold back, while the pause is inside its cap (`cap_s` 0:
+/// never). A red fix that cannot move never holds the queue.
+pub fn fix_holds_landing(
+    w: &World,
+    project: ProjectId,
+    cap_s: u64,
+    now: u64,
+    waiting: &[TaskId],
+    frozen_out: &dyn Fn(TaskId) -> bool,
+) -> bool {
+    if pause_in(w, project, cap_s, now).is_none() {
+        return false;
+    }
+    waiting.iter().any(|id| {
+        w.tasks
+            .get(id)
+            .is_some_and(|t| t.project == project && is_live_fix(w, t))
+            && !frozen_out(*id)
+    })
+}
+
 /// The wait text a held task shows.
 pub fn sentence(p: &Pause) -> String {
     format!(
