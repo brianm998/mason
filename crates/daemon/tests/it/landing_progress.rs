@@ -71,6 +71,7 @@ fn split_words(detail: &str) -> Option<(u64, u64)> {
 
 #[test]
 fn a_merging_batch_reads_member_k_of_n_and_then_the_resolver() {
+    let _turn = BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     let b = live_batch(&w, "merging");
     let mut asm = mason_landing::batch::AsmProgress {
@@ -104,7 +105,9 @@ fn a_merging_batch_reads_member_k_of_n_and_then_the_resolver() {
 
 #[test]
 fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait() {
+    let _turn = BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
+    own_batch_ids(&w);
     let b = live_batch(&w, "suites");
     let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let planned: Vec<(String, String)> = names
@@ -134,6 +137,7 @@ fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait()
 
 #[test]
 fn a_green_batch_never_split_reports_split_round_0_and_verify_round_1() {
+    let _turn = BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     own_batch_ids(&w);
     let a = w.task("one", &[("x/one.txt", "1")]);
@@ -177,6 +181,7 @@ fn a_green_batch_never_split_reports_split_round_0_and_verify_round_1() {
 
 #[test]
 fn a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound() {
+    let _turn = BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     // Batch ids restart at 1 in every store: give this batch ids of its own, as the green test does.
     own_batch_ids(&w);
@@ -221,6 +226,7 @@ fn a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound() {
 
 #[test]
 fn a_pr_batch_waiting_for_review_says_so() {
+    let _turn = BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world_with(
         &crate::landing_modes::toml_solo("pr-batch", ""),
         &|s| {
