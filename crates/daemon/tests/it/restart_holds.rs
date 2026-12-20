@@ -119,7 +119,11 @@ fn a_surviving_test_command_keeps_its_units_and_its_recovered_step_takes_them_ov
     s.wait_task(0, "testing", 60);
     wait_for("the first test host", 60, || test_host(&s, 0).is_some());
     let dir = test_host(&s, 0).unwrap();
-    // The host recorded what it holds and whose it is.
+    // The host recorded what it holds and whose it is. Its host.kv is readable before its
+    // holds.kv is written, so wait for the record rather than reading it at once.
+    wait_for("the host to write its holds", 60, || {
+        mason_daemon::hostholds::read(&dir).is_some()
+    });
     let hold = mason_daemon::hostholds::read(&dir).expect("the host wrote its holds");
     assert_eq!(hold.uses.get("compile"), Some(&1), "{hold:?}");
     assert_eq!(hold.task, Some(0));
@@ -169,6 +173,9 @@ fn a_surviving_command_is_stopped_at_its_limit_while_its_recovered_job_is_still_
     s.mason_ok(&["task", "add", "Hangs"]);
     wait_for("the test host", 60, || test_host(&s, 0).is_some());
     let dir = test_host(&s, 0).unwrap();
+    wait_for("the host to write its holds", 60, || {
+        mason_daemon::hostholds::read(&dir).is_some()
+    });
     let hold = mason_daemon::hostholds::read(&dir).unwrap();
     kill9(&mut m);
     assert!(ExitRecord::read(&dir).is_err(), "the host must still run");
