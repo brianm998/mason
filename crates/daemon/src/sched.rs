@@ -639,6 +639,15 @@ pub struct RunStop {
     pub message: String,
 }
 
+/// How the local `compile` slots stand for the debt budget ([`Broker::debt_queue`], #3301).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebtQueue {
+    pub slots: u32,
+    pub free: u32,
+    pub task_waiting: usize,
+    pub owed_waiting: usize,
+}
+
 /// A lease holding units of one resource ([`Broker::resource_holders`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourceHolder {
@@ -4632,6 +4641,41 @@ impl Broker {
         }
     }
 
+    /// How the local `compile` slots stand for the debt budget (#3301): the slots, those free,
+    /// and the task work and debt work waiting for one.
+    pub fn debt_queue(&self) -> DebtQueue {
+        let snap = lock(&self.st).ledger.snapshot();
+        let slots = snap.capacity.get(COMPILE).map_or(0, |c| c.units);
+        let used = snap.used.get(COMPILE).copied().unwrap_or(0);
+        let mut q = DebtQueue {
+            slots,
+            free: slots.saturating_sub(used),
+            task_waiting: 0,
+            owed_waiting: 0,
+        };
+        for r in snap.waiting.iter().filter(|r| r.needs.amounts.contains_key(COMPILE)) {
+            if r.rank.is_owed() {
+                q.owed_waiting += 1;
+            } else {
+                q.task_waiting += 1;
+            }
+        }
+        q
+    }
+
+    /// Set the share of each shared resource held for debt work while it waits (`None`: no
+    /// budget) and plan again when it changed (#3301).
+    pub fn set_debt_share(&self, pct: Option<u32>) {
+        let mut st = lock(&self.st);
+        if st.ledger.debt_share_pct() == pct {
+            return;
+        }
+        st.ledger.set_debt_share_pct(pct);
+        st = self.pass(st);
+        drop(st);
+        self.cv.notify_all();
+    }
+
     /// Units of a resource held right now.
     pub fn used(&self, name: &str) -> u32 {
         lock(&self.st)
@@ -6070,6 +6114,7 @@ fn compile_reason(w: &mason_scheduler::Wait, now: u64, limit: u32) -> (&'static 
             format!("{free_mb} MB memory free, {floor_mb} MB needed"),
         ),
         WaitCause::InteractiveShare { .. } => ("interactive-share", explain(w, now)),
+        WaitCause::DebtShare { .. } => ("debt-share", explain(w, now)),
         WaitCause::TooBig { .. } => ("too-big", explain(w, now)),
         WaitCause::Unknown { .. } => ("unknown", explain(w, now)),
     }
