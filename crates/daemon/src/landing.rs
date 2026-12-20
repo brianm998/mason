@@ -200,6 +200,8 @@ struct Running {
     slot: usize,
     footprint: Footprint,
     link: Arc<Link>,
+    /// Every member fixes a red on the base: no other batch starts while it runs.
+    red: bool,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -1000,6 +1002,7 @@ impl Landing {
                 slot: 0,
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
+                red: false,
             });
         }
     }
@@ -3827,6 +3830,29 @@ pub fn queue_waits(d: &Daemon, pid: ProjectId) -> Vec<QueueWait> {
         .unwrap_or_default()
 }
 
+/// The ids of the tasks that fix a red on the base and have not ended.
+fn red_fix_ids(d: &Daemon) -> BTreeSet<u64> {
+    d.world().map_or_else(
+        |_| BTreeSet::new(),
+        |w| {
+            w.tasks
+                .values()
+                .filter(|t| !t.state.is_terminal() && crate::redfix::is_red_fix(t))
+                .map(|t| t.id.0)
+                .collect()
+        },
+    )
+}
+
+/// Does a running batch of `pid` consist of red fixes?
+fn red_batch_running(d: &Daemon, pid: ProjectId) -> bool {
+    d.landing
+        .lock()
+        .running
+        .get(&pid)
+        .is_some_and(|v| v.iter().any(|r| r.red))
+}
+
 /// The queued tasks that would form batches (not land-now, not frozen out), and the config.
 fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, LandingConfig)> {
     let waiting: Vec<Wait> = d
@@ -3847,6 +3873,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    let red_tasks = red_fix_ids(d);
     for w in &waiting {
         let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
@@ -3878,6 +3905,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
             risk: risk_of(d, pid, w.task, &w.footprint.files),
+            red: red_tasks.contains(&w.task.0),
         });
     }
     Some((normal, cfg))
@@ -4446,6 +4474,12 @@ fn form_and_start(
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    // A red fix waiting (or a batch of them running) is the project's one landing business:
+    // only red fixes form batches until it is on the base. A batch already verifying is left
+    // to finish; the owner's force and land-now marks still stand.
+    let red_tasks = red_fix_ids(d);
+    let red_lane = waiting.iter().any(|w| red_tasks.contains(&w.task.0))
+        || red_batch_running(d, pid);
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
@@ -4458,6 +4492,11 @@ fn form_and_start(
                 if freeze.as_ref().is_none_or(|f| f.fix_task == Some(w.task.0)) =>
             {
                 singles.push((w.clone(), "now".to_string()))
+            }
+            _ if red_lane && !red_tasks.contains(&w.task.0) => {
+                // Waits for the red fix: the queue looks again when its batch has ended.
+                let text = "waits: a red fix lands first".to_string();
+                d.progress_report(w.run, |p, now| p.set_message(&text, now));
             }
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
@@ -4530,6 +4569,7 @@ fn form_and_start(
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                     risk: risk_of(d, pid, w.task, &w.footprint.files),
+                    red: red_tasks.contains(&w.task.0),
                 });
             }
         }
@@ -4913,6 +4953,10 @@ fn start(
     let fp = members
         .iter()
         .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let red = !members.is_empty() && {
+        let reds = red_fix_ids(d);
+        members.iter().all(|w| reds.contains(&w.task.0))
+    };
     let link = Arc::new(Link::default());
     link.set_ahead(ahead);
     // A reopened batch goes back to the worktree it was verified in.
@@ -4941,6 +4985,7 @@ fn start(
             slot,
             footprint: fp,
             link: link.clone(),
+            red,
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -18707,6 +18752,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -19330,6 +19376,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),

@@ -2023,7 +2023,7 @@ impl Daemon {
     /// count of the project's `run_check` and test-suite requests that wait, and the limit.
     /// Tasks already admitted are not asked; an urgent one is never held.
     pub fn check_hold(&self, w: &mason_engine::World, t: &Task) -> Option<(usize, u32)> {
-        if t.priority == Priority::Urgent {
+        if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         let def = self.current_def(t.project);
@@ -2047,7 +2047,7 @@ impl Daemon {
     /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
     /// already started are not asked.
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
-        if t.priority == Priority::Urgent {
+        if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         self.landing.post_land_hold(t.project).map(|h| h.reason)
@@ -2110,6 +2110,10 @@ impl Daemon {
                 let name = self.project(t.project).map_or("", |p| p.id.as_str());
                 crate::attention::paused(self, name, crate::attention::What::Claim).is_none()
             })
+            // A project with a live red fix admits nothing else until it is on the base, or
+            // the pause's cap passes (`red_pause_max_s`). The fix itself passes every hold
+            // below, whatever its priority.
+            .filter(|t| crate::redlane::hold_for(self, w, t, now_ms()).is_none())
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
             .filter(|t| self.post_land_admission_hold(t).is_none())
@@ -2179,6 +2183,7 @@ impl Daemon {
             steps_remaining: mason_definition::graph::steps_remaining(&def, &t.step),
             priority: t.priority as u8,
             started_at: crate::blockers::ranked_start(&w, t, self.unblock_credit_ms),
+            red_fix: crate::redfix::is_red_fix(t),
         })
     }
 
@@ -2216,8 +2221,10 @@ impl Daemon {
         let landing = def
             .step(step)
             .is_some_and(|s| s.kind == mason_definition::StepType::Landing);
-        if landing {
-            rank.landing()
+        let rank = if landing { rank.landing() } else { rank };
+        // A red fix's work goes ahead of everything else in every queue.
+        if crate::redfix::is_red_fix(t) {
+            rank.red_fix()
         } else {
             rank
         }
