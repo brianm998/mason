@@ -187,7 +187,8 @@ fn a_script_is_held_to_the_time_left_and_the_runner_ends_by_itself() {
     ]);
     assert_ne!(code, 0, "{out}");
     assert!(
-        out.lines().any(|l| l.starts_with("FAIL s10 (not run: out of time; cut at the run's time budget")),
+        out.lines()
+            .any(|l| l.starts_with("FAIL s10 (not run: out of time; cut at the run's time budget")),
         "{out}"
     );
     assert!(
