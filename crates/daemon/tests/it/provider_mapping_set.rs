@@ -151,6 +151,8 @@ fn set_tier_model_drops_effort_the_new_model_does_not_take() {
         offered: true,
         efforts: efforts.iter().map(|e| e.to_string()).collect(),
         default_effort: None,
+        description: String::new(),
+        context_window: None,
     };
     let catalogue = [cat("plain", &["low"]), cat("big", &["low", "high"])];
     let body = json!({"tier": "deep", "level": "low", "model": "plain"});
