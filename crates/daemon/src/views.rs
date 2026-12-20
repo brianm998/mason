@@ -2017,11 +2017,8 @@ impl<'a> Ctx<'a> {
             if let Some(w) = winfo {
                 i.queue = Some(queue_of(w, since));
             } else if open == Some(CheckPhase::Waiting) && !i.waits_for_runner {
-                // Waiting in a queue the scheduler does not list: say so, never "here".
-                i.queue = Some(crate::agentwait::Queue {
-                    since_ms: since,
-                    ..Default::default()
-                });
+                // Waiting with no request anywhere: nothing runs this step (#3297).
+                i.nothing_running = Some(since);
             }
         }
         crate::agentwait::assemble(&i, &|n| self.node_name(n))
