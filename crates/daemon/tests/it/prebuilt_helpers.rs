@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#![cfg(unix)]
+
 //! #3327: the prebuilt pack of a narrowed run carries the helper binaries (`fake-claude`, ...), and
 //! a pack that lacks one is a build failure or an infrastructure verdict, never ~2,000 red tests.
 //! `scripts/test-shard.py --emit-manifest` runs here against a fake `cargo`; no real build runs
