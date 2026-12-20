@@ -47,12 +47,27 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
     let store = &d.store;
     let now = now_ms();
     let first = names[0];
+    let sig = crate::redfix::signature(first.0, c.tip);
     let fix = c.covering.or_else(|| {
         let _g = crate::basecheck::FILING
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let error = format!("test {} fails", first.1);
         if let Ok(w) = d.world() {
+            // One task per red: the open one for this suite at this tip takes the tests too.
+            if let Some(t) = crate::redfix::open_task(w.tasks.values(), pid, &sig) {
+                let id = t.id.0;
+                drop(w);
+                let lines: Vec<String> = c
+                    .failing
+                    .get(first.0)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("- `{t}`"))
+                    .collect();
+                crate::redfix::join(d, id, &lines);
+                return Some(id);
+            }
             let open = w.tasks.iter().find(|(_, t)| {
                 t.project == pid
                     && !t.state.is_terminal()
@@ -65,7 +80,19 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
         d.emit(EventKind::TaskFiled {
             project: pid,
             title: mason_testing::basered::title(first.0, short(c.tip), &error),
-            body: c.body.to_string(),
+            body: format!(
+                "{}\n\nTests of `{}` that fail at this tip (later ones are added here):\n{}\n\n{}\n",
+                c.body.trim_end(),
+                first.0,
+                c.failing
+                    .get(first.0)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("- `{t}`"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                crate::redfix::mark_line(&sig)
+            ),
             priority: Priority::Urgent,
             trust: TrustSource::Owner,
             explored: false,

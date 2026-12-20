@@ -336,7 +336,8 @@ fn class_marker(class: &str, base: &str) -> String {
 
 /// Does a grouped fix task's body list `test`?
 fn lists_test(t: &Task, test: &str) -> bool {
-    t.title.contains(" fail on ") && t.body.contains(&format!("\n- `{test}`\n"))
+    (t.title.contains(" fail on ") || crate::redfix::signature_of(&t.body).is_some())
+        && t.body.contains(&format!("\n- `{test}`\n"))
 }
 
 pub(crate) fn short(sha: &str) -> &str {
@@ -555,10 +556,15 @@ pub(crate) fn storm_task(
          limit of {limit} automatic filings, so they are one task instead of one each:\n\n{}\n\n\
          Each fails at the base without any task's change; tasks that hit them are excused until \
          this lands. Names that join this storm after this task was filed are in the known-red \
-         ledger with this task as their fix.\n\n{marker}\n\nCommand at the base (`{step}`):\n```\n{cmd}\n```\n\n\
+         ledger with this task as their fix.\n\n{marker}\n{red}\n\nCommand at the base (`{step}`):\n```\n{cmd}\n```\n\n\
          Output tail:\n```\n{log_tail}\n```\n\nFiled by the known-red filer's storm brake ({filer}).",
         all.len(),
-        lines.join("\n")
+        lines.join("\n"),
+        red = if filer == "basecheck" {
+            crate::redfix::mark_line(&crate::redfix::signature(step, base))
+        } else {
+            String::new()
+        },
     );
     let a = d
         .emit(EventKind::TaskFiled {
@@ -662,6 +668,13 @@ fn existing_group(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen, class: &s
     open.first().map(|t| Fix::Task(t.id.0))
 }
 
+/// The open task marked with this check's red signature at this base, if any.
+fn signature_task(d: &std::sync::Arc<crate::daemon::Daemon>, s: &Seen) -> Option<u64> {
+    let sig = crate::redfix::signature(s.step, s.base);
+    let w = d.world().ok()?;
+    crate::redfix::open_task(w.tasks.values(), s.project, &sig).map(|t| t.id.0)
+}
+
 /// The names once each, in order: a test seen twice is one test (#1615).
 fn distinct(tests: &[String]) -> Vec<String> {
     let mut out: Vec<String> = vec![];
@@ -701,7 +714,7 @@ pub fn with_regression_note(body: String) -> String {
 
 /// One fix for `tests`, which failed together at one base (s512): a task already open for
 /// any of them, or for their class at this base, or one new urgent task naming all of them.
-/// Tests of different classes are filed separately by the caller.
+/// A later group of the same check at this base joins the task (one task per red).
 fn file_group(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     s: &Seen,
@@ -710,6 +723,12 @@ fn file_group(
     let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
     let tests = distinct(tests);
     let tests = tests.as_slice();
+    // One task per red: the open one for this check at this base takes the tests too.
+    if let Some(n) = signature_task(d, s) {
+        let lines: Vec<String> = tests.iter().map(|t| format!("- `{t}`")).collect();
+        crate::redfix::join(d, n, &lines);
+        return Some(Fix::Task(n));
+    }
     for t in tests {
         if let Some(f) = existing_fix_in(d, s.project, s.project_name, t) {
             return Some(f);
@@ -765,14 +784,14 @@ fn file_group(
             "fail",
         ),
     };
-    let list = if tests.len() > 1 {
+    let list = {
         let lines: Vec<String> = tests.iter().map(|t| format!("- `{t}`")).collect();
         format!(
-            "\n\nThe tests, all of one class, to fix together:\n{}\n",
-            lines.join("\n")
+            "\n\nThe tests that fail at this base (later reds of this check at this base are \
+             added to this list):\n{}\n\n{}\n",
+            lines.join("\n"),
+            crate::redfix::mark_line(&crate::redfix::signature(s.step, s.base))
         )
-    } else {
-        String::new()
     };
     let marker = class.as_ref().map_or(String::new(), |c| {
         format!("\n\n{}", class_marker(c, s.base))
@@ -1009,9 +1028,10 @@ pub fn record_red_in(
     } else {
         let _g = FILING.lock().unwrap_or_else(|e| e.into_inner());
         let all: Vec<String> = groups.iter().flatten().cloned().collect();
-        let open_each = all
-            .iter()
-            .any(|t| existing_fix_in(d, s.project, s.project_name, t).is_some());
+        let open_each = signature_task(d, s).is_some()
+            || all
+                .iter()
+                .any(|t| existing_fix_in(d, s.project, s.project_name, t).is_some());
         if open_each {
             None
         } else {

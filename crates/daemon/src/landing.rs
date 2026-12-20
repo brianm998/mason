@@ -16861,7 +16861,14 @@ impl Runner {
                 .unwrap_or(false)
         });
         let mut fix = held.and_then(|h| h.fix).filter(|_| open);
-        if !open {
+        // One task per red: an open one for these suites at this tip is the fix.
+        let sig = crate::redfix::signature(&names, &tip);
+        if fix.is_none() {
+            fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+        }
+        if fix.is_none() {
             let landed = d
                 .store
                 .batches(Some(&p.id), 500)
@@ -16873,9 +16880,10 @@ impl Runner {
                 format!(
                 "{reason}.\n\nThe landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`). Fix the base, or revert the landing:\n\
-                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}",
+                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
-                r.notes.join("\n")
+                r.notes.join("\n"),
+                crate::redfix::mark_line(&sig)
             );
             fix = d
                 .emit(EventKind::TaskFiled {
@@ -17248,14 +17256,25 @@ impl Runner {
                 "after batch #{batch_id} landed, {} went red on the base",
                 r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
             );
-            let fix = d
+            let sig = crate::redfix::signature(
+                &r.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                commit,
+            );
+            let open_fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+            let fix = open_fix.or_else(|| d
                 .emit(EventKind::TaskFiled {
                     project: self.pid,
                     title: format!(
                         "Fix the base: {} red after batch #{batch_id}",
                         r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
                     ),
-                    body: format!("{reason}.\n\n{}", r.notes.join("\n")),
+                    body: format!(
+                        "{reason}.\n\n{}\n\n{}\n",
+                        r.notes.join("\n"),
+                        crate::redfix::mark_line(&sig)
+                    ),
                     priority: Priority::Urgent,
                     trust: TrustSource::Owner,
                     explored: false,
@@ -17269,7 +17288,7 @@ impl Runner {
                         Effect::TaskCreated { task } => Some(task.0),
                         _ => None,
                     })
-                });
+                }));
             let _ = d.store.set_freeze(&p.id, &reason, fix, now_ms());
         }
         d.landing.wake();

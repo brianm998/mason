@@ -112,14 +112,19 @@ pub fn file_or_join(
                 .collect()
         })
         .unwrap_or_default();
-    if let Some(t) = open_for(&open, check, error) {
+    // The signature first: one red of a check at a base is one task, whatever its error says.
+    let sig = crate::redfix::signature(check, tip);
+    let by_sig = d.world().ok().and_then(|w| {
+        crate::redfix::open_task(w.tasks.values(), pid, &sig).map(|t| t.id.0)
+    });
+    if let Some(t) = by_sig.or_else(|| open_for(&open, check, error)) {
         add_evidence(d, t, &evidence(batch_id, tip, why));
         return Some(t);
     }
     d.emit(EventKind::TaskFiled {
         project: pid,
         title: mason_testing::basered::title(check, short(tip), error),
-        body: body.to_string(),
+        body: format!("{}\n\n{}\n", body.trim_end(), crate::redfix::mark_line(&sig)),
         priority: Priority::Urgent,
         trust: TrustSource::Owner,
         explored: false,

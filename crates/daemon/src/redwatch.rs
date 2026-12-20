@@ -459,7 +459,16 @@ fn file_once(d: &Arc<Daemon>, pid: mason_core::ProjectId, suite: &str, tip: &str
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let error = format!("test {test} fails");
+    let sig = crate::redfix::signature(suite, tip);
+    let line = format!("- `{test}`");
     if let Ok(w) = d.world() {
+        // One task per red: the open one for this suite at this tip takes the test too.
+        if let Some(t) = crate::redfix::open_task(w.tasks.values(), pid, &sig) {
+            let id = t.id.0;
+            drop(w);
+            crate::redfix::join(d, id, &[line]);
+            return;
+        }
         if w.tasks.values().any(|t| {
             t.project == pid
                 && !t.state.is_terminal()
@@ -472,7 +481,9 @@ fn file_once(d: &Arc<Daemon>, pid: mason_core::ProjectId, suite: &str, tip: &str
         "Test `{test}` of suite `{suite}` fails on develop at `{tip}`. It failed in the checks \
          of {MIN_TASKS} or more tasks within six hours and fails when run alone at the tip, so \
          it is red on develop and not those tasks' change.\n\nTasks that meet it are told \"red \
-         on develop\" in their check results.\n\nFiled by the red-develop watch (#1023)."
+         on develop\" in their check results.\n\nTests of this suite that fail at this tip (later ones \
+         are added here):\n{line}\n\n{}\n\nFiled by the red-develop watch (#1023).",
+        crate::redfix::mark_line(&sig)
     );
     let body = crate::basecheck::with_regression_note(body);
     let _ = d.emit(EventKind::TaskFiled {

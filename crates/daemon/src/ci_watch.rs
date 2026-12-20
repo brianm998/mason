@@ -1078,6 +1078,26 @@ pub fn task_of_run(d: &Daemon, pid: ProjectId, run_url: &str) -> Option<u64> {
         .min()
 }
 
+/// The line an unmarked (non-gate) CI ticket carries so a later red job of the same workflow at
+/// the same commit finds it. A gate job's ticket carries the red-fix marker instead.
+const CI_RED: &str = "ci-red:";
+
+/// The open ticket for this CI red signature (`workflow@sha`), marked or not.
+pub fn task_of_signature(d: &Daemon, pid: ProjectId, sig: &str) -> Option<u64> {
+    let w = d.world().ok()?;
+    w.tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal())
+        .filter(|t| {
+            crate::redfix::signature_of(&t.body) == Some(sig)
+                || t.body
+                    .lines()
+                    .any(|l| l.trim().strip_prefix(CI_RED).map(str::trim) == Some(sig))
+        })
+        .map(|t| t.id.0)
+        .min()
+}
+
 /// List a red job on the open ticket of its run (`a.ticket` is ignored): one red CI run is one
 /// task. Returns that ticket, or `None` when the run has none yet and the job files its own.
 pub fn attach_to_run(d: &Arc<Daemon>, pid: ProjectId, a: &rules::Attached) -> Option<u64> {
@@ -1121,6 +1141,18 @@ fn file_task(
         signatures: f.signatures.clone(),
     };
     if let Some(t) = attach_to_run(d, pid, &attached) {
+        return Ok(Some(t));
+    }
+    // One ticket per workflow and commit: another run of it, or another job, is listed there.
+    let sig = crate::redfix::signature(&f.workflow, &f.at.sha);
+    if let Some(t) = task_of_signature(d, pid, &sig) {
+        annotate_attached(
+            d,
+            &rules::Attached {
+                ticket: t,
+                ..attached.clone()
+            },
+        );
         return Ok(Some(t));
     }
     let (heading, tail) = failure_text(src, f.at.job);
@@ -1251,8 +1283,15 @@ fn file_task(
     };
     let body = format!(
         "`{key}` is red on `{base}`: {why}.{failing}{shards}{others}{see}{repeats}{same_line}\n\nRun: {}\nCommit: {}\n\n\
-         {heading}:\n```\n{tail}\n```\n\nFound by the base-branch CI watch.",
-        f.at.url, f.at.sha
+         {heading}:\n```\n{tail}\n```\n\nFound by the base-branch CI watch.\n\n{}\n",
+        f.at.url,
+        f.at.sha,
+        // A gate job's red fixes the base: it is a red fix. Any other job's is not.
+        if f.urgent {
+            crate::redfix::mark_line(&sig)
+        } else {
+            format!("{CI_RED} {sig}")
+        }
     );
     let what = if title_shorts.is_empty() {
         String::new()
@@ -1308,7 +1347,9 @@ fn annotate_attached(d: &Arc<Daemon>, a: &rules::Attached) {
     let line = format!("{} ({})", rules::key(&a.workflow, &a.job), a.at.url);
     let already = t.body.contains(&rules::key(&a.workflow, &a.job)) && t.body.contains(&a.at.url);
     let raise = a.urgent && t.priority != Priority::Urgent;
-    if already && !raise {
+    // A gate job joining an unmarked ticket makes it a red fix.
+    let mark = a.urgent && crate::redfix::signature_of(&t.body).is_none();
+    if already && !raise && !mark {
         return;
     }
     let body = if already {
@@ -1326,6 +1367,15 @@ fn annotate_attached(d: &Arc<Daemon>, a: &rules::Attached) {
             format!(" with {}", shorts.join(", "))
         };
         format!("{}\n\nAlso red: {line}{errs}{gate}", t.body.trim_end())
+    };
+    let body = if mark {
+        format!(
+            "{}\n\n{}\n",
+            body.trim_end(),
+            crate::redfix::mark_line(&crate::redfix::signature(&a.workflow, &a.at.sha))
+        )
+    } else {
+        body
     };
     let _ = d.emit(EventKind::TrackerEdited {
         task: t.id,
