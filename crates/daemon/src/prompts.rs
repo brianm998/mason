@@ -1104,6 +1104,7 @@ mod tests {
             park_context: None,
             pace_urgent: false,
             max_in_flight: None,
+            red_pause_max_s: crate::redlane::DEFAULT_MAX_S,
             flow_max_waiting_downstream: None,
             flow_max_demand_factor: None,
             stuck_after_h: 6,

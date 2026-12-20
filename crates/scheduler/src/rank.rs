@@ -114,8 +114,14 @@ impl ClassOrder {
 /// The ordering rule, one for every pipeline queue (#1273), as a tuple:
 ///
 /// ```text
-/// (person at a terminal first, class, band, tracker priority, effective start, task id)
+/// (person at a terminal first, red fix first, class, band, tracker priority, effective start,
+///  task id)
 /// ```
+///
+/// A red-fix task's request ([`Rank::red_fix`]) sorts right after a person at a terminal and
+/// ahead of every other pipeline request, landings and holding requests included: the project
+/// is paused for the fix, so its work should not wait behind work the pause holds back. It
+/// changes the order of the queue only; nothing running is stopped.
 ///
 /// The band is 0 for a landing (a batch's verification unblocks every task in it), 1 for a
 /// request whose caller holds a slot while it waits ([`Rank::holding`]), 2 for everything else
@@ -133,6 +139,8 @@ impl ClassOrder {
 pub struct Rank {
     /// `false` sorts first: an interactive caller goes ahead of pipeline work.
     not_interactive: bool,
+    /// `false` sorts first: the work of a red-fix task (see [`Rank::red_fix`]).
+    not_red: bool,
     /// The place of the work class in the configured order (0 first). A request promoted to
     /// the holding rank sits at the landing class's place, except release and maintenance work.
     class_key: u8,
@@ -161,6 +169,8 @@ pub struct Rank {
     node_only: bool,
     /// A repay task's run (#3301): task work that pays a debt, counted in the debt budget.
     repay: bool,
+    /// The request belongs to a task that fixes a red on the base.
+    red: bool,
 }
 
 impl Rank {
@@ -177,6 +187,7 @@ impl Rank {
     ) -> Rank {
         Rank {
             not_interactive: !interactive,
+            not_red: true,
             class_key: 0,
             band: WORK_BAND,
             priority_key: priority,
@@ -193,11 +204,13 @@ impl Rank {
             guaranteed: false,
             node_only: false,
             repay: false,
+            red: false,
         }
         .recompute()
     }
 
     fn recompute(mut self) -> Rank {
+        self.not_red = !self.red || self.interactive();
         self.priority_key = self.priority;
         self.host_key = if self.node_only { 0 } else { 1 };
         let class = if self.landing {
@@ -330,6 +343,20 @@ impl Rank {
         self
     }
 
+    /// The same rank for the work of a red-fix task: ahead of every other pipeline request.
+    /// An interactive caller still goes first, and a debt payment keeps its place.
+    pub fn red_fix(mut self) -> Rank {
+        if !self.interactive() && !self.debt {
+            self.red = true;
+        }
+        self.recompute()
+    }
+
+    /// Is this the work of a red-fix task?
+    pub fn is_red_fix(&self) -> bool {
+        !self.interactive() && self.red
+    }
+
     /// Is this a repay task's run?
     pub fn is_repay(&self) -> bool {
         !self.interactive() && self.repay
@@ -372,7 +399,13 @@ impl Rank {
     /// caller, a landing, a request that holds a slot and a debt keep their place. A `step_ms`
     /// of 0 ages nothing. Pure: the caller supplies the times.
     pub fn aged(mut self, waited_ms: u64, step_ms: u64) -> Rank {
-        if self.interactive() || self.landing || self.holding || self.debt || step_ms == 0 {
+        if self.interactive()
+            || self.landing
+            || self.holding
+            || self.debt
+            || self.red
+            || step_ms == 0
+        {
             return self;
         }
         let levels = (waited_ms / step_ms).min(u64::from(u8::MAX)) as u8;
@@ -420,6 +453,32 @@ mod tests {
         assert!(r(false, 0, 99, 99) < r(false, 1, 0, 0));
         assert!(r(false, 1, 5, 99) < r(false, 1, 6, 0));
         assert!(r(false, 1, 5, 1) < r(false, 1, 5, 2));
+    }
+
+    #[test]
+    fn a_red_fix_request_sorts_before_a_landing_a_holding_request_and_other_work() {
+        let work = r(false, 0, 1, 1);
+        let landing = r(false, 0, 1, 2).landing();
+        let holding = r(false, 0, 1, 3).holding();
+        // Even the lowest priority, newest red fix goes first among pipeline work.
+        let red = r(false, 3, 99, 99).red_fix();
+        assert!(red < landing && red < holding && red < work);
+        assert!(red.is_red_fix() && !work.is_red_fix());
+        // A person at a terminal still goes first, and red fixes keep the rule among themselves.
+        assert!(r(true, 3, 99, 98) < red);
+        assert!(r(false, 0, 1, 5).red_fix() < r(false, 1, 1, 4).red_fix());
+        // A red fix's landing is still ahead of a plain landing.
+        assert!(r(false, 3, 9, 9).landing().red_fix() < landing);
+    }
+
+    #[test]
+    fn the_order_without_a_red_fix_is_unchanged() {
+        let work = r(false, 0, 1, 1);
+        let landing = r(false, 0, 1, 2).landing();
+        let holding = r(false, 1, 1, 3).holding();
+        let debt = r(false, 0, 1, 4).debt();
+        assert!(landing < holding && holding < work && work < debt);
+        assert!(!work.is_red_fix() && !landing.is_red_fix() && !debt.is_red_fix());
     }
 
     #[test]
