@@ -349,12 +349,17 @@ fn session(c: &Ctx, text: &str) -> Option<Value> {
         .ok()?;
     let mut spec = SessionSpec::new(StepKind::Critique, text, &c.wt);
     let (agent, eff) = crate::jobs::session_agent(c);
-    let deep = eff.mapping.entry(
-        mason_definition::tiers::Tier::Deep,
-        mason_definition::tiers::Level::default(),
-    );
+    let deep = crate::tier_uses::entry(&eff, "critic");
     spec.model = deep.model.or_else(|| agent.ladder.last().cloned());
     spec.effort = deep.effort;
+    crate::tier_uses::record(
+        &c.d,
+        "critic",
+        c.task.0,
+        c.project.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.env = c.project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));

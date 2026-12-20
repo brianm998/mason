@@ -96,7 +96,8 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
     );
     let s = Scratch::new("false", json!({"steps": {}}));
     s.push_files(&[(".mason/mason.toml", DEF), ("checks.sh", &checks)], "setup");
-    let d = s.start();
+    // No hourly debt pass: it would settle these debts mid-test.
+    let d = s.start_with(|c| c.debt_interval = std::time::Duration::ZERO);
     let ids: Vec<u64> = (1..=4)
         .map(|t| {
             d.store
@@ -106,8 +107,13 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
         .collect();
     // The first payment is under way and held at the flag.
     assert!(d.debt_pay_queue.enqueue(ids[0]));
-    wait_for("the first payment to start", 60, || {
-        d.debt_pay_queue.is_current(ids[0])
+    // The list says "running" only once the payment has marked itself, later than is_current.
+    wait_for("the first payment to show as running", 60, || {
+        let l = http(&d, "GET", "/debts?open=1&project=");
+        l["debts"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|x| x["id"] == json!(ids[0]) && x["state"] == json!("running"))
+        })
     });
     // Two debts wait on the thread's queue, as a landing queues them.
     assert!(d.debt_pay_queue.enqueue(ids[1]));

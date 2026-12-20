@@ -307,13 +307,18 @@ fn ask_session(d: &Arc<Daemon>, s: &Session, text: &str, n: usize) -> Result<Val
         .serve_session(d, &d.cfg.sockets_dir().join(format!("{key}.sock")))
         .map_err(|_| "the contract socket could not be made".to_string())?;
     let (_, eff) = crate::jobs::session_agent(c);
-    let mapped = eff.mapping.entry(
-        mason_definition::tiers::Tier::Deep,
-        mason_definition::tiers::Level::default(),
-    );
+    let mapped = crate::tier_uses::entry(&eff, "triage");
     let mut spec = SessionSpec::new(StepKind::Triage, text, wt);
     spec.model = mapped.model;
     spec.effort = mapped.effort;
+    crate::tier_uses::record(
+        d,
+        "triage",
+        c.task.0,
+        c.project.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.env = c.project.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.env.push(("MASON_TASK".into(), c.task.0.to_string()));
