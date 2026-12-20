@@ -112,12 +112,37 @@ pub fn merge(parts: &[Part]) -> (i32, i32, String) {
     (worst.0, worst.1, out)
 }
 
+/// Whether a shard's output says everything it had to run was credited: `test-shard.py` printed
+/// `N credited test(s) not run` (N > 0) and either N covers every listed test, or its summary line
+/// says no executable had a test left to run (`0 executables, 0 listed tests`). The daemon's list
+/// can name tests the build no longer has, so N may be less than `listed` and still be all there was.
+pub fn all_credited(output: &str, listed: u32) -> bool {
+    let credited: u64 = output
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("test-shard: ")?;
+            rest.strip_suffix(" credited test(s) not run")?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum();
+    if credited == 0 {
+        return false;
+    }
+    credited >= u64::from(listed)
+        || output.lines().any(|l| {
+            let l = l.trim();
+            l.starts_with("test-shard: shard ") && l.contains(": 0 executables, 0 listed tests,")
+        })
+}
+
 /// The shards that had tests listed and ran none of them, as `(shard, listed)`. `ran` counts
-/// the results in an output, with the suite's own parser.
+/// the results in an output, with the suite's own parser. A shard whose tests were all credited
+/// (already proven green) ran nothing on purpose and is not listed.
 pub fn ran_nothing(parts: &[Part], ran: &dyn Fn(&str) -> usize) -> Vec<(u32, u32)> {
     let mut v: Vec<(u32, u32)> = parts
         .iter()
-        .filter(|p| p.listed > 0 && ran(&p.output) == 0)
+        .filter(|p| p.listed > 0 && ran(&p.output) == 0 && !all_credited(&p.output, p.listed))
         .map(|p| (p.shard, p.listed))
         .collect();
     v.sort_unstable();
@@ -287,6 +312,41 @@ mod tests {
         assert_eq!((code, signal), (137, 9));
         let (code, _, _) = merge(&[part(2, 1, 2, ""), part(1, 1, 3, "")]);
         assert_eq!(code, 3);
+    }
+
+    #[test]
+    fn an_all_credited_shard_is_not_a_shard_that_ran_nothing() {
+        // The real output of shard 8 on develop f7fa09df3f: 1016 of its 1142 listed names existed
+        // and were credited; nothing was left to run.
+        let out = "test-shard: 1016 credited test(s) not run\n\
+                   test-shard: shard 8 of 8: 0 executables, 0 listed tests, 0 unmatched names, 0 failed\n";
+        let parts = [part(8, 1142, 0, out)];
+        let count = |_: &str| 0;
+        assert!(ran_nothing(&parts, &count).is_empty());
+        let (code, signal, merged) = merge_judged(&parts, &count);
+        assert_eq!((code, signal), (0, 0));
+        assert!(!merged.contains("ran 0 of"));
+        // Credits that cover the whole list need no summary line.
+        let parts = [part(2, 3, 0, "test-shard: 3 credited test(s) not run\n")];
+        assert!(ran_nothing(&parts, &count).is_empty());
+    }
+
+    #[test]
+    fn a_shard_with_uncredited_tests_that_ran_none_is_still_red() {
+        let count = |_: &str| 0;
+        // Listed 140, credited 3, and no summary saying nothing was left: it ran none of the rest.
+        let parts = [part(3, 140, 0, "test-shard: 3 credited test(s) not run\n")];
+        assert_eq!(ran_nothing(&parts, &count), vec![(3, 140)]);
+        assert_eq!(merge_judged(&parts, &count).0, 1);
+        // Executables that ran but printed no results are red even with credits.
+        let out = "test-shard: 3 credited test(s) not run\n\
+                   test-shard: shard 3 of 8: 2 executables, 20 listed tests, 0 unmatched names, 0 failed\n";
+        assert_eq!(ran_nothing(&[part(3, 140, 0, out)], &count), vec![(3, 140)]);
+        // No credit at all: red as before.
+        assert_eq!(
+            ran_nothing(&[part(3, 140, 0, "error: no runner\n")], &count),
+            vec![(3, 140)]
+        );
     }
 
     #[test]
