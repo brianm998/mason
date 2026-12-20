@@ -418,6 +418,39 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
     TestingPauseHost(model)
 }
 
+/**
+ * The task page's "Priority" row: a menu while the daemon accepts a change and the viewer is the owner, plain
+ * text otherwise, nothing when the daemon sent no level. A choice only sends the command; the row follows the
+ * daemon's next update.
+ */
+@Composable
+internal fun PriorityRow(model: MonitorModel, id: Long, level: String, canSet: Boolean) {
+    val word = TaskPriority.word(level)
+    if (word.isEmpty()) return
+    val theme = LocalTheme.current
+    var open by remember { mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall), verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.testTag("detail:priority")) {
+        Text("Priority", style = theme.body(color = theme.muted))
+        if (canSet && model.canAct) {
+            Box {
+                Link(word, modifier = Modifier.testTag("detail:priority:menu").semantics { contentDescription = "Priority $level, change" }) { open = true }
+                androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                    for (l in TaskPriority.levels) {
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text(TaskPriority.word(l) + if (l == level) " ✓" else "", style = theme.small(color = theme.text)) },
+                            onClick = { open = false; if (l != level) model.setPriority(id, l) },
+                            modifier = Modifier.testTag("detail:priority:$l"),
+                        )
+                    }
+                }
+            }
+        } else {
+            Text(word, style = theme.body(), modifier = Modifier.testTag("detail:priority:text"))
+        }
+    }
+}
+
 @Composable
 private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean = false) {
     val theme = LocalTheme.current
@@ -436,6 +469,7 @@ private fun TaskDetail(model: MonitorModel, d: TaskDetailView, loading: Boolean 
             }
         }
         Text("${r.project}, ${r.state.replace('_', ' ')}, ${Format.duration(r.inState(model.daemonNow()))} in this state", style = theme.body(color = theme.muted))
+        PriorityRow(model, r.id, r.priority, d.can_set_priority)
         if (r.why_waiting.isNotEmpty()) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 r.wait?.let { WaitBadge(it.cause) }

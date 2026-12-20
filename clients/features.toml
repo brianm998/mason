@@ -363,7 +363,7 @@ android_reason = "Deliberately not required: the Android phone app has its own n
 [feature.task-priority-change]
 description = "The task page shows the task's priority as a menu (Urgent, High, Normal, Low) while the daemon accepts a change (can_set_priority), and as plain text once the task landed or was canceled; owner only"
 swift = "todo"
-compose = "todo"
+compose = "done"
 ios = "todo"
 android = "todo"
 android_reason = "Drawn by #2585 (protocol and daemon first); the Swift, Compose and phone pages follow in their own tasks"
@@ -371,7 +371,7 @@ android_reason = "Drawn by #2585 (protocol and daemon first); the Swift, Compose
 [feature.task-priority-shown]
 description = "Every task card and the task page show the task's priority (Urgent, High, Normal, Low)"
 swift = "todo"
-compose = "todo"
+compose = "done"
 ios = "todo"
 android = "todo"
 platform_reason = "Drawn by the client tasks that follow the TaskRow.priority protocol field, one per client"

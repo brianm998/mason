@@ -49,6 +49,14 @@ enum class TaskCardSize(val width: Double, val height: Double) {
     }
 }
 
+/** The four task priorities, most urgent first (the words of `TaskRow.priority`). */
+object TaskPriority {
+    val levels = listOf("urgent", "high", "normal", "low")
+
+    /** "Urgent", "High", "Normal", "Low"; "" for anything else. */
+    fun word(level: String): String = if (level in levels) level.replaceFirstChar { it.uppercase() } else ""
+}
+
 /** One link on a card: a task and its state ("" when not known). */
 data class TaskCardLink(val id: Long, val state: String = "") {
     /** "#12" or "#12 (landed)". */
@@ -94,7 +102,19 @@ data class TaskCardContent(
     val github: List<GithubLink> = emptyList(),
     /** What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "". */
     val waitingOn: String = "",
+    /** `TaskRow.priority`: "urgent", "high", "normal", "low", or "" from an older daemon. */
+    val priority: String = "",
 ) {
+    /** The level's word ("Urgent", "High", "Normal", "Low"), "" when unknown. */
+    val priorityWord: String get() = TaskPriority.word(priority)
+
+    /** The word the key line shows at [size]: Normal stays quiet at XS and S; "" for none. XS draws a mark instead of the word. */
+    fun priorityShown(size: TaskCardSize): String =
+        if (priorityWord.isEmpty() || (priority == "normal" && size < TaskCardSize.M)) "" else priorityWord
+
+    /** The spoken part of the card's label, "priority high"; "" when unknown. */
+    val priorityPhrase: String get() = if (priorityWord.isEmpty()) "" else "priority $priority"
+
     /** Whether the card is drawn faded (#3057). */
     val isWaiting: Boolean get() = waitingOn.isNotEmpty()
 
@@ -149,6 +169,7 @@ data class TaskCardContent(
             badge = r.badge,
             github = GithubLinks.chips(r),
             waitingOn = r.waiting_on,
+            priority = r.priority,
         )
 
         /** From a graph node: its `row` when the daemon sent one, else its own fields. */
