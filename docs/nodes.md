@@ -250,6 +250,8 @@ LaunchAgent. The program is **inside MASON Daemon.app**, so that the permissions
     <key>PATH</key>
     <string>/Users/masonnode/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -267,6 +269,9 @@ sudo chown root:wheel /Library/LaunchDaemons/com.mason.node.plist
 sudo chmod 644 /Library/LaunchDaemons/com.mason.node.plist
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.mason.node.plist
 ```
+
+`ProcessType` = `Interactive` matters: without it launchd treats the job as a background process
+and every build and test it spawns runs at low priority with throttled I/O.
 
 Because it is a daemon there is no GUI session for that user: nothing a job does can appear on
 your screen, and jobs never run UI tests or wake the display.
