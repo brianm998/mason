@@ -2069,7 +2069,7 @@ impl DaemonConfig {
             hold_retry: Duration::from_secs(60),
             debug: false,
             reload_interval: Duration::from_secs(5),
-            fetch_interval: Duration::from_secs(60),
+            fetch_interval: Duration::from_secs(120),
             stuck_after: Duration::from_secs(300),
             launch_frozen_alert: true,
             fetch_alert_after: Duration::from_secs(15 * 60),

@@ -1060,6 +1060,25 @@ impl Daemon {
         }
     }
 
+    /// [`Self::fetch_remote`] for a poller: skipped when a fetch of this repository (by any
+    /// caller) started less than `age` ago, so the loops that only watch for a moved remote
+    /// share one fetch instead of each making their own.
+    pub fn fetch_remote_if_older_than(
+        &self,
+        p: ProjectId,
+        age: std::time::Duration,
+    ) -> Result<(), String> {
+        let recent = {
+            let lock = self.fetch_lock(p);
+            let last = lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::outside_push::fetched_within(*last, std::time::Instant::now(), age)
+        };
+        if recent {
+            return Ok(());
+        }
+        self.fetch_remote(p)
+    }
+
     /// Projects whose fetches are failing: `(project, failing since ms, last error)`. Reads only the
     /// record; no git, no lock but its own.
     pub fn fetch_failing(&self) -> Vec<(ProjectId, u64, String)> {
