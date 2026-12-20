@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s669: the lint suite (as .mason/mason.toml defines it, minus its cargo parts) refuses a script
+# s669: the lint suite (as .mason/mason.toml defines it, with its cargo checks skipped) refuses a script
 # without SPDX, a PCRE `grep -E` and two cargo test names; the changed-script selector prints scripts
 # that the daemon's selection file names, and none for a selection that holds none (decision 1658
 # replaced the word rules the selector used here with the daemon's measured coverage map).
@@ -17,11 +17,24 @@ mkdir -p crates/x; printf '# SPDX-License-Identifier: GPL-3.0-or-later\n[package
 printf '# SPDX-License-Identifier: GPL-3.0-or-later\non: push\n' > .github/workflows/a.yml
 printf '# SPDX-License-Identifier: MIT\non: push\n' > templates/github/a.yml
 cp "$root"/scripts/check-spdx.sh "$root"/scripts/check-workflows.sh "$root"/scripts/check-exit-guards.sh "$root"/scripts/check-exit-portability.sh \
-   "$root"/scripts/select-exit-scripts.sh "$root"/scripts/run-changed-exit-scripts.sh scripts/
+   "$root"/scripts/check-stage-notes.sh "$root"/scripts/select-exit-scripts.sh "$root"/scripts/run-changed-exit-scripts.sh scripts/
 cp "$root"/.mason/mason.toml .mason/
-# The lint command, as defined, without the cargo steps (which need a workspace).
-cmd=$(sed -n '/^\[suite.lint\]/,/^level/p' .mason/mason.toml | sed -n 's/^command = "\(.*\)"$/\1/p')
-cmd=${cmd%% && cargo*}
+# The lint command, as defined (a multi-line TOML string). Its cargo checks (fmt, clippy,
+# conformance) need a workspace, so the skip variables the landing daemon sets turn them off.
+cat > "$tmp.py" <<'PY'
+import re, sys
+text = open(sys.argv[1]).read()
+try:
+    import tomllib  # Python 3.11+; an older interpreter reads the section text instead.
+    print(tomllib.loads(text)["suite"]["lint"]["command"])
+except ImportError:
+    sec = text.split("[suite.lint]", 1)[1]
+    m = re.search(r"^command = ('''(.*?)'''|\"(.*)\")$", sec, re.S | re.M)
+    print(m.group(2) or m.group(3))
+PY
+cmd=$(python3 -I "$tmp.py" .mason/mason.toml)
+rm -f "$tmp.py"
+export MASON_LINT_SKIP_FMT=1 MASON_LINT_SKIP_CLIPPY=1 MASON_LINT_SKIP_CONFORMANCE=1
 case "$cmd" in *check-spdx.sh*check-exit-portability.sh*) ;; *) echo "FAIL lint does not run spdx+portability: $cmd"; exit 1 ;; esac
 printf '#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-or-later\necho ok\n' > scripts/exit/s1.sh
 printf '#!/usr/bin/env bash\n# SPDX-License-Identifier: GPL-3.0-or-later\nbash scripts/check-spdx.sh >/dev/null\n' > scripts/exit/s2.sh

@@ -1482,6 +1482,9 @@ impl Daemon {
             let _reset = AdmitReset(&self.admitting);
             f()
         };
+        // An admit that came in while admission was held only noted `admit_again` and left:
+        // nothing else would run it, so the filed task sat queued until some other event.
+        self.admit();
         self.poke();
         r
     }
