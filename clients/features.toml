@@ -365,6 +365,7 @@ description = "The task page shows the task's priority as a menu (Urgent, High, 
 swift = "done"
 compose = "todo"
 ios = "todo"
+platform_reason = "Drawn by the client tasks that follow the TaskRow.priority protocol field, one per client; the Swift monitor has it first"
 android = "todo"
 android_reason = "Drawn by #2585 (protocol and daemon first); the Swift, Compose and phone pages follow in their own tasks"
 
