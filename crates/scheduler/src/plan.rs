@@ -612,6 +612,7 @@ fn debt_budget(
     holders: &[Holder],
     waiting: &[Request],
     granted: &[u64],
+    usage: &Usage,
     needs: &mut Needs,
     pct: u32,
 ) -> Option<WaitCause> {
@@ -628,7 +629,10 @@ fn debt_budget(
             continue;
         }
         let owed_waits = waiting.iter().any(|o| {
-            o.rank.is_owed() && !granted.contains(&o.id) && o.needs.amounts.contains_key(&res)
+            o.rank.is_owed()
+                && !granted.contains(&o.id)
+                && o.needs.amounts.contains_key(&res)
+                && blocked_only_on(&world.capacity, usage, &o.needs, &res)
         });
         if !owed_waits {
             continue;
@@ -696,6 +700,31 @@ fn flexed(
         }
     }
     out
+}
+
+/// True when `n` could be granted but for `res`: no amount exceeds its resource, every other
+/// resource has room, and `res` does not. A debt request blocked elsewhere cannot take the
+/// reserved units of `res`, so they are not kept for it.
+fn blocked_only_on(
+    capacity: &BTreeMap<String, Capacity>,
+    usage: &Usage,
+    n: &Needs,
+    res: &str,
+) -> bool {
+    if n.exclusive {
+        return false;
+    }
+    n.amounts.iter().all(|(r, a)| {
+        let Some(c) = capacity.get(r) else {
+            return false;
+        };
+        let used = usage.used.get(r).copied().unwrap_or(0);
+        if r == res {
+            true
+        } else {
+            *a <= c.units && used + a <= c.units
+        }
+    })
 }
 
 fn fit(capacity: &BTreeMap<String, Capacity>, usage: &Usage, n: &Needs) -> Fit {
@@ -798,9 +827,15 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
         // The debt budget: task work leaves debt work its reserved share while debt work waits.
         let mut needs = needs;
         let debt_held = match world.debt_share_pct {
-            Some(pct) if !r.rank.is_owed() => {
-                debt_budget(world, &holders, waiting, &out.grants, &mut needs, pct)
-            }
+            Some(pct) if !r.rank.is_owed() => debt_budget(
+                world,
+                &holders,
+                waiting,
+                &out.grants,
+                &usage,
+                &mut needs,
+                pct,
+            ),
             _ => None,
         };
         let compiles = needs.amounts.contains_key(COMPILE);
