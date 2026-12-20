@@ -496,8 +496,54 @@ pub type RoomFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 /// [`Site::node_move`]: the bound and the room test.
 #[derive(Clone)]
 pub struct NodeMove {
+    /// Names the step (project, task, suite) for the count of its moves ([`moves_of`]).
+    pub key: String,
     pub after: Duration,
     pub room: RoomFn,
+}
+
+/// A step is moved to a node at most this many times; after that its run stays where it is.
+pub const MAX_MOVES: u32 = 2;
+
+static MOVES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+/// How often the step `key` has been moved to a node by this daemon (reset by a restart).
+pub fn moves_of(key: &str) -> u32 {
+    let v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    v.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
+}
+
+/// Counts one more move of the step `key`.
+pub fn note_move(key: &str) {
+    let mut v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
+    match v.iter_mut().find(|(k, _)| k == key) {
+        Some((_, n)) => *n += 1,
+        None => v.push((key.to_string(), 1)),
+    }
+}
+
+/// The site's node move, unless its step has been moved [`MAX_MOVES`] times already.
+fn live_move(site: &Site) -> Option<&NodeMove> {
+    site.node_move
+        .as_ref()
+        .filter(|m| moves_of(&m.key) < MAX_MOVES)
+}
+
+/// Is a job of this name the sharded run's `build` job (the `run` jobs need it)?
+fn is_build_job(name: &str) -> bool {
+    name == "build"
+}
+
+/// The `build` job is compiling on a runner: the run is being worked, not unpicked. Pure.
+pub fn build_running(jobs: &[mason_adapters::github::ActionJob]) -> bool {
+    jobs.iter()
+        .any(|j| is_build_job(&j.name) && j.status == "in_progress")
+}
+
+/// The `build` job has run or is running: its work is not thrown away by a move. Pure.
+pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
+    jobs.iter()
+        .any(|j| is_build_job(&j.name) && matches!(j.status.as_str(), "in_progress" | "completed"))
 }
 
 /// The start of the reason a run gives when it is moved to a node (#2523).
@@ -3505,7 +3551,8 @@ pub fn execute(
         } else if github_budget::wait_s().is_some() {
             // GitHub's quota is used up until its reset: whether a runner has the run cannot be
             // seen, so the wait for one is not counted (and nothing can be cancelled either).
-        } else {
+        } else if !build_running(&live.jobs) {
+            // (A run whose `build` job is compiling is being worked: nothing below applies.)
             // Not picked up yet. A run that is due to come back here (favor-remote's
             // `spill_after`, or `pickup_timeout`) does so only with room for it here when the site
             // can say (`local_room`); otherwise it stays on GitHub, where a runner may still take
@@ -3518,17 +3565,29 @@ pub fn execute(
             let timed_out = waited >= site.pickup_timeout.as_millis() as u64;
             // #2523: unpicked for the move bound and a node has room: the run did no work, so
             // it is cancelled and the caller places it on the node.
-            if let Some(m) = &site.node_move {
+            if let Some(m) = live_move(site) {
                 if waited >= m.after.as_millis() as u64
                     && !timed_out
+                    && !build_started(&live.jobs)
                     && room_node.no_room(m, now).is_none()
                 {
-                    retire(site, &mut st, &rec);
-                    return Err(Fail::Environmental(format!(
-                        "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
-                        st.ref_name,
-                        waited / 1000
-                    )));
+                    // The jobs may be up to a minute old: read them as they are before a
+                    // build that just started is cancelled.
+                    let fresh = match st.run_id {
+                        Some(id) if live.stale(now, 10_000) => {
+                            live.refresh(site, id, now).is_ok() && !build_started(&live.jobs)
+                        }
+                        _ => true,
+                    };
+                    if fresh {
+                        note_move(&m.key);
+                        retire(site, &mut st, &rec);
+                        return Err(Fail::Environmental(format!(
+                            "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
+                            st.ref_name,
+                            waited / 1000
+                        )));
+                    }
                 }
             }
             let gated = site.fallback_local && site.local_room.is_some();
@@ -4004,7 +4063,8 @@ fn poll(
         // The run is still going: the health check does not call its step silent.
         crate::remote_runs::polled(rec, st.picked_ms, now);
         if let Some(f) = &site.on_phase {
-            let text = phase_text(jobs, st.shards.len(), now, st.pushed_ms);
+            let moved = site.node_move.as_ref().map_or(0, |m| moves_of(&m.key));
+            let text = phase_text_moved(jobs, st.shards.len(), now, st.pushed_ms, moved);
             if live.said.as_deref() != Some(text.as_str()) {
                 f(&text);
                 live.said = Some(text);
@@ -4288,6 +4348,31 @@ impl Live {
 /// split in `shards` jobs, "on GitHub: 3 of 8 shards done". Never a percentage: nothing here is
 /// counted.
 pub fn phase_text(
+    jobs: &[mason_adapters::github::ActionJob],
+    shards: usize,
+    now_ms: u64,
+    pushed_ms: u64,
+) -> String {
+    phase_text_moved(jobs, shards, now_ms, pushed_ms, 0)
+}
+
+/// [`phase_text`], with ", moved N times" once the step has been moved to a node `moved` times.
+pub fn phase_text_moved(
+    jobs: &[mason_adapters::github::ActionJob],
+    shards: usize,
+    now_ms: u64,
+    pushed_ms: u64,
+    moved: u32,
+) -> String {
+    let text = phase_text_base(jobs, shards, now_ms, pushed_ms);
+    match moved {
+        0 => text,
+        1 => format!("{text} (moved 1 time)"),
+        n => format!("{text} (moved {n} times)"),
+    }
+}
+
+fn phase_text_base(
     jobs: &[mason_adapters::github::ActionJob],
     shards: usize,
     now_ms: u64,
@@ -7571,10 +7656,12 @@ pub fn wait_for_grant(
     if !granted {
         if over.get() && stop().is_none() {
             let waited = site.clock.now_ms().saturating_sub(began) / 1000;
-            let can_move = site
-                .node_move
-                .as_ref()
-                .is_some_and(|m| (m.room)().is_none());
+            let can_move = live_move(site).is_some_and(|m| (m.room)().is_none());
+            if can_move {
+                if let Some(m) = &site.node_move {
+                    note_move(&m.key);
+                }
+            }
             let why = if can_move {
                 format!(
                     "{MOVED_TO_NODE}waited {waited} s for {want} runner units on GitHub (the bound is {} s) and a node has room for it",
@@ -8294,6 +8381,8 @@ mod tests {
         download_fails: Mutex<u32>,
         /// The file names each download was written to.
         download_names: Mutex<Vec<String>>,
+        /// A `build` job listed before the run jobs, with this status (a sharded run's build).
+        build_status: Mutex<Option<&'static str>>,
     }
 
     impl FakeGh {
@@ -8322,6 +8411,7 @@ mod tests {
                 cancel_409: Mutex::new(vec![]),
                 download_fails: Mutex::new(0),
                 download_names: Mutex::new(vec![]),
+                build_status: Mutex::new(None),
             })
         }
         fn requests(&self) -> Vec<String> {
@@ -8573,6 +8663,15 @@ mod tests {
                             "started_at": started, "completed_at": completed})
                     })
                     .collect();
+                let mut jobs = jobs;
+                if let Some(b) = *self.build_status.lock().unwrap() {
+                    let started = (b != "queued").then_some("2026-11-20T10:00:06Z");
+                    jobs.insert(
+                        0,
+                        serde_json::json!({"id": 8999, "name": "build", "status": b,
+                            "started_at": started, "completed_at": null}),
+                    );
+                }
                 return ok(serde_json::json!({ "jobs": jobs }));
             }
             if u.contains("/actions/runs/4242/artifacts") {
@@ -11103,7 +11202,7 @@ mod tests {
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         // Well under the pickup timeout: it is the node's room that ends the wait.
         s.node_move = Some(NodeMove {
-            after: Duration::from_secs(30),
+            key: "test-step-1".into(),            after: Duration::from_secs(30),
             room: Arc::new(|| None),
         });
         let logs = tempfile::tempdir().unwrap();
@@ -11136,7 +11235,7 @@ mod tests {
         let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let a = asked.clone();
         s.node_move = Some(NodeMove {
-            after: Duration::from_secs(30),
+            key: "test-step-2".into(),            after: Duration::from_secs(30),
             room: Arc::new(move || {
                 a.fetch_add(1, Ordering::SeqCst);
                 Some("no node has room".into())
@@ -11167,7 +11266,7 @@ mod tests {
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         s.node_move = Some(NodeMove {
-            after: Duration::from_secs(3600),
+            key: "test-step-3".into(),            after: Duration::from_secs(3600),
             room: Arc::new(|| None),
         });
         let logs = tempfile::tempdir().unwrap();
@@ -11180,6 +11279,97 @@ mod tests {
         );
         assert!(matches!(out, Ok(Some(Outcome::Done(_)))), "ran on GitHub");
         assert!(gh.cancels.lock().unwrap().is_empty());
+    }
+
+    /// Runs a never-picked run for 20 minutes on the fake clock with `build` in the given state;
+    /// returns the outcome, the cancels made and how often the step was moved.
+    fn run_unpicked_with_build(
+        id: &str,
+        key: &str,
+        build: Option<&'static str>,
+    ) -> (Result<Option<Outcome>, String>, usize) {
+        token();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let r = repo();
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        *gh.build_status.lock().unwrap() = build;
+        let clk = clock();
+        let mut s = site(&r, gh.clone(), clk.clone(), false);
+        s.node_move = Some(NodeMove {
+            key: key.into(),
+            after: Duration::from_secs(120),
+            room: Arc::new(|| None),
+        });
+        let logs = tempfile::tempdir().unwrap();
+        let end = clk.now_ms() + 20 * 60_000;
+        let c = clk.clone();
+        let stop = move || (c.now_ms() > end).then_some(StopWhy::Gone);
+        let out = run_or_fallback(&s, &spec(id), logs.path(), &stop, &Grant::test());
+        let cancels = gh.cancels.lock().unwrap().len();
+        (out, cancels)
+    }
+
+    /// A sharded run whose `build` job compiles is being worked: it is not moved to a node.
+    #[test]
+    fn a_run_with_its_build_job_running_is_not_moved_to_a_node_as_unpicked() {
+        let key = "test-build-running";
+        let (out, _) = run_unpicked_with_build("x30", key, Some("in_progress"));
+        assert!(!matches!(out, Ok(None)), "not handed back for a node");
+        if let Err(e) = &out {
+            assert!(!e.contains(MOVED_TO_NODE), "{e}");
+        }
+        assert_eq!(moves_of(key), 0);
+    }
+
+    /// With no job started (the build still queued) the run is moved after the bound as before.
+    #[test]
+    fn a_run_with_nothing_started_is_still_moved_after_the_bound() {
+        let key = "test-nothing-started";
+        let (out, cancels) = run_unpicked_with_build("x31", key, Some("queued"));
+        assert!(matches!(out, Ok(None)), "handed back for a node");
+        assert_eq!(cancels, 1);
+        assert_eq!(moves_of(key), 1);
+    }
+
+    /// A step moved twice already is not moved a third time: it runs where it is.
+    #[test]
+    fn a_step_moved_twice_runs_where_it_is() {
+        let key = "test-moved-twice";
+        note_move(key);
+        note_move(key);
+        assert_eq!(moves_of(key), 2);
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), GREEN, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
+        let mut s = site(&r, gh, clock(), false);
+        s.node_move = Some(NodeMove {
+            key: key.into(),
+            after: Duration::from_secs(1),
+            room: Arc::new(|| None),
+        });
+        assert!(live_move(&s).is_none());
+        s.node_move.as_mut().unwrap().key = "test-moved-once".into();
+        note_move("test-moved-once");
+        assert!(live_move(&s).is_some());
+        let (out, _) = run_unpicked_with_build("x32", key, None);
+        assert!(!matches!(out, Ok(None)), "stays on GitHub");
+    }
+
+    /// The phase text says how often the step was moved.
+    #[test]
+    fn a_moved_step_says_how_often_it_moved() {
+        let base = phase_text(&[], 0, 600_000, 0);
+        assert_eq!(phase_text_moved(&[], 0, 600_000, 0, 0), base);
+        assert_eq!(
+            phase_text_moved(&[], 0, 600_000, 0, 1),
+            format!("{base} (moved 1 time)")
+        );
+        assert_eq!(
+            phase_text_moved(&[], 0, 600_000, 0, 2),
+            format!("{base} (moved 2 times)")
+        );
     }
 
     /// #1025: the pickup clock starts when GitHub reports the run queued, not when it was pushed,

@@ -1361,6 +1361,23 @@ pub fn sync_with_rule(
                 }
                 continue;
             }
+            // The testing level is accepted from a tracker body; `testing_override` is not (#3302).
+            let parsed = mason_definition::filing::parse(&it.body);
+            let level = match mason_definition::filing::testing_override_claim(&parsed, false)
+                .and_then(|_| mason_definition::filing::testing_claim(&parsed))
+            {
+                Ok(l) => l,
+                Err(reason) => {
+                    if !pending.iter().any(|w| w.number == it.number) {
+                        pending.push(Waiting {
+                            number: it.number,
+                            title: it.title.clone(),
+                            reason,
+                        });
+                    }
+                    continue;
+                }
+            };
             // A priority the owner gave with `intake take` is not undone by the listing.
             let prio_now = d
                 .tracker
@@ -1392,6 +1409,7 @@ pub fn sync_with_rule(
                 })
             });
             if let Some(task) = task {
+                let _ = crate::http::record_testing(d, task, level, false, "tracker");
                 let row = TrackerItemRow {
                     project: p.id.clone(),
                     number: it.number,
