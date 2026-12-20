@@ -8389,7 +8389,7 @@ pub(crate) mod tests {
             kind: "debt".into(),
             ..Default::default()
         };
-        b.adopt_remote(&[h.clone()]);
+        b.adopt_remote(std::slice::from_ref(&h));
         assert_eq!(
             b.lease_units_of_adopted(&h.record).get("gha-debt"),
             Some(&2)
