@@ -52,7 +52,17 @@ fn a_post_land_run_that_only_ran_out_of_time_holds_nothing() {
     let c = checks();
     let w = world_built(&toml(), &[("checks.sh", c.as_str())]);
     let t = w.task("exit scripts out of time", &[("notrun.integration", "1")]);
-    wait_for("it to land", 300, || w.landed(t));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    while !w.landed(t) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(
+        w.landed(t),
+        "state {:?}; batches {:?}; flag {:?}",
+        state_of(&w.d, t),
+        w.d.store.batches(Some("scratch"), 10).unwrap(),
+        w.d.store.landing_flag(t.0)
+    );
     run_over(&w);
     assert!(w.d.landing().post_land_hold(pid(&w.d)).is_none());
     assert!(w.d.store.postland_holds().unwrap().is_empty());
