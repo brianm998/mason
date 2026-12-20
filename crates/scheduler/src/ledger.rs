@@ -1071,4 +1071,22 @@ mod tests {
         let r = repay(&mut z, 100);
         assert!(z.schedule(1, None, None).grants.contains(&r));
     }
+
+    #[test]
+    fn debt_share_is_not_held_for_a_debt_blocked_elsewhere() {
+        // The only waiting debt run needs a resource that is full, so it cannot take the share.
+        let mut l = budget_ledger(10, 30);
+        l.set_capacity("dcap", 1, Kind::Pool);
+        l.adopt(Needs::of(&[("dcap", 1)]), "#holder", 0);
+        let r = l.submit(
+            rank(1, 100, 100).repaying(),
+            Needs::of(&[("compile", 1), ("dcap", 1)]),
+            "#r",
+            0,
+        );
+        let tasks: Vec<u64> = (1..=10).map(|i| task(&mut l, i)).collect();
+        let p = l.schedule(1, None, None);
+        assert!(!p.grants.contains(&r));
+        assert!(tasks.iter().all(|t| p.grants.contains(t)));
+    }
 }
