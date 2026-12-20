@@ -133,14 +133,6 @@ fn rig(turn: impl FnOnce(&Path) -> Value, failing: bool) -> R {
         "test -f hello.txt",
         "auto_retry = true\ndiagnose = false\n",
     );
-    s.push_files(
-        &[
-            (".mason/release.toml", TRAIN),
-            ("VERSION", "0.1.0\n"),
-            ("BUILD", "0\n"),
-        ],
-        "release setup",
-    );
     if failing {
         reject_pushes(&s);
     }
@@ -310,6 +302,14 @@ fn fix_route_starts_and_then_answers_409_while_running() {
 #[test]
 fn rebuild_release_option_starts_one_build() {
     let r = rig(|rec| gated(rec, card(vec![part("a", "x.rs")])), false);
+    r.s.push_files(
+        &[
+            (".mason/release.toml", TRAIN),
+            ("VERSION", "0.1.0\n"),
+            ("BUILD", "0\n"),
+        ],
+        "release setup",
+    );
     // The base is the origin's, as the runner needs.
     sh(&r.s.repo, &["fetch", "-q", "origin"]);
     sh(&r.s.repo, &["update-ref", "refs/heads/main", "origin/main"]);
