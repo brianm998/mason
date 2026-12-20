@@ -103,6 +103,19 @@ impl NodeJobId {
         &self.0
     }
 
+    /// The id as one component of a git ref name. A safe name may still hold what a ref name may
+    /// not (`..`, a trailing `.` or `.lock`): those are changed, so the result is always valid.
+    pub fn ref_component(&self) -> String {
+        let mut s = self.0.clone();
+        while s.contains("..") {
+            s = s.replace("..", ".-");
+        }
+        if s.ends_with('.') || s.ends_with(".lock") {
+            s.push('_');
+        }
+        s
+    }
+
     /// `/node/jobs/<id><suffix>`: the path of a call about this job (`suffix` such as `/ack`).
     pub fn path(&self, suffix: &str) -> String {
         format!("/node/jobs/{}{suffix}", self.0)

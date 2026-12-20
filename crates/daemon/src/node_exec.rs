@@ -518,7 +518,7 @@ fn start_body(
 
 impl<'a> TempRef<'a> {
     fn new(cwd: &'a Path, id: &NodeJobId, sha: &str) -> Result<TempRef<'a>, String> {
-        let name = format!("refs/mason/node/{id}");
+        let name = format!("refs/mason/node/{}", id.ref_component());
         git(cwd, &["update-ref", &name, sha])?;
         Ok(TempRef { cwd, name })
     }
@@ -2207,7 +2207,7 @@ mod tests {
         std::process::Command::new("git")
             .args([
                 "check-ref-format",
-                &format!("refs/mason/node/{}", NodeJobId::for_run(id)),
+                &format!("refs/mason/node/{}", NodeJobId::for_run(id).ref_component()),
             ])
             .status()
             .map(|s| s.success())
