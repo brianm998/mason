@@ -1814,6 +1814,23 @@ impl Daemon {
                     .collect();
                 g.1.insert(acct, rows);
             }
+            // A credits account reports spend, not utilization: its prepaid amount is its window.
+            for c in &self.accounts {
+                if let (crate::providers::Billing::Credits, Some(amount)) =
+                    (c.billing, c.monthly_credit_usd)
+                {
+                    let spent = crate::holds::spent_this_cycle(self, c);
+                    g.1.insert(
+                        c.name.clone(),
+                        vec![crate::pressure::credit_window(
+                            now,
+                            c.cycle_day.unwrap_or(1),
+                            amount,
+                            spent,
+                        )],
+                    );
+                }
+            }
         }
         g.1.get(&a.name).cloned().unwrap_or_default()
     }
