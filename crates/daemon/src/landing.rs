@@ -2939,7 +2939,7 @@ fn coordinate(
 }
 
 /// Why a queued task is not in a batch, in words for the `landing` wait. Reads only.
-pub fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
+fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
     let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
     if let Some(f) = d
         .store
