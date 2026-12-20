@@ -20,6 +20,10 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             "/projects/{name}/landing/close-window",
             post(landing_close_window),
         )
+        .route(
+            "/projects/{name}/landing/lift-post-land",
+            post(landing_lift_post_land),
+        )
         .route("/batches/{id}/abandon", post(abandon_batch))
         .route("/landing", get(landing_status))
         .route("/debts", get(debts_list))
@@ -755,6 +759,50 @@ async fn landing_close_window(
         .await
         .map_err(pool_err)??;
     Ok(Json(json!({"applied": true, "tasks": tasks})))
+}
+
+/// `POST /projects/{name}/landing/lift-post-land` `{reason}`: the owner ends the project's
+/// post-land hold, in memory and in the store (#3388). A reason is required. 409 when the
+/// project has no hold.
+async fn landing_lift_post_land(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    body: Option<Json<Value>>,
+) -> Res {
+    let pid = project_of(&d, &name)?;
+    let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    let reason = body
+        .as_ref()
+        .and_then(|b| b["reason"].as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if reason.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "lifting a post-land hold needs a reason",
+        ));
+    }
+    let d2 = d.clone();
+    let was = d
+        .pool
+        .run(move || {
+            let was = d2.landing.lift_post_land_hold_stored(&d2, pid);
+            if was {
+                tracing::info!(project = pid.0, "post-land hold lifted by {who}: {reason}");
+            }
+            Ok::<bool, (StatusCode, Json<Value>)>(was)
+        })
+        .await
+        .map_err(pool_err)??;
+    if !was {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "the project has no post-land hold",
+        ));
+    }
+    Ok(Json(json!({"applied": true})))
 }
 
 /// Flag every member of the running batch `id` for Land now, and return the tasks flagged. The

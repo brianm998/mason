@@ -77,8 +77,9 @@ fn a_polled_run_is_never_restarted_by_the_sweep() {
     let before = test_runs(&d, t);
     go_out(&d, t, &format!("t{}r1-u", t.0));
     let id = format!("t{}r1-u", t.0);
-    mason_daemon::remote_runs::polled(&d.cfg.hosts_dir().join(format!("{id}.remote")), None, 1);
-    assert!(pass(&d, late(&d)).is_empty());
+    let now = late(&d);
+    mason_daemon::remote_runs::polled(&d.cfg.hosts_dir().join(format!("{id}.remote")), None, now);
+    assert!(pass(&d, now).is_empty());
     assert_eq!(test_runs(&d, t), before);
     assert_eq!(state_of(&d, t), State::Testing);
 }
