@@ -21,6 +21,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/providers/order", post(providers_order))
         .route("/providers/reload", post(providers_reload))
         .route("/providers/{name}", axum::routing::delete(providers_remove))
+        .route("/providers/{name}/models", get(providers_models))
         .route(
             "/providers/{name}/test",
             get(providers_test_get).post(providers_test_start),
@@ -83,6 +84,21 @@ async fn providers_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let v = d
         .view_pool
         .run(move || crate::provider_api::list(&d2))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `GET /providers/{name}/models`: the account's tier mapping and the adapter's models.
+async fn providers_models(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Res {
+    let d2 = d.clone();
+    let v = d
+        .view_pool
+        .run(move || crate::provider_api::models_view(&d2, &name))
         .await
         .map_err(pool_err)?
         .map_err(api_err)?;

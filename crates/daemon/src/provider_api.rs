@@ -168,6 +168,16 @@ pub fn list(d: &Arc<Daemon>) -> Result<Value, ApiError> {
     }))
 }
 
+/// `GET /providers/{name}/models`: see [`crate::tiermap::provider_view`].
+pub fn models_view(d: &Arc<Daemon>, name: &str) -> Result<Value, ApiError> {
+    let v = crate::tiermap::provider_view(d, name)
+        .ok_or_else(|| missing(format!("no account named {name:?}")))?;
+    serde_json::to_value(v).map_err(|e| ApiError {
+        status: 500,
+        message: e.to_string(),
+    })
+}
+
 /// `GET /providers/adapters`: the registry, with what each adapter needs.
 pub fn adapters() -> Value {
     let rows: Vec<Value> = crate::adapter_registry::ADAPTERS

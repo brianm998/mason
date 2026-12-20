@@ -1892,6 +1892,13 @@ pub fn final_outcome(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn claude_models_are_strongest_first() {
+        use mason_adapter_api::AgentAdapter;
+        let a = super::ClaudeAdapter::new("claude", "mason-mcp", std::env::temp_dir());
+        assert_eq!(a.capabilities().models, ["opus", "sonnet", "haiku"]);
+    }
+
+    #[test]
     fn a_message_reports_its_cache_write_by_lifetime_once() {
         let m = serde_json::json!({"id": "m1", "usage": {
             "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 700,
