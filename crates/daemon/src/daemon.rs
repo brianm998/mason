@@ -1939,12 +1939,16 @@ impl Daemon {
 
     /// The accounts that hold: name -> why (any hold kind).
     fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>)> {
+        let now = now_ms();
         self.store
             .account_holds()
             .unwrap_or_default()
             .into_iter()
+            // A hold whose reset has passed is open; skipping its account would keep any task
+            // from reaching the gate that clears it (the expired-hold deadlock).
+            .filter(|h| crate::holds::in_force(h, now))
             .map(|h| {
-                let why = crate::holds::describe_with(&h, now_ms(), self.probes.owner(&h.account));
+                let why = crate::holds::describe_with(&h, now, self.probes.owner(&h.account));
                 (h.account, (why, h.until_ms))
             })
             .collect()
