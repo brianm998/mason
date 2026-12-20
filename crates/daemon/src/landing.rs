@@ -16615,6 +16615,21 @@ impl Runner {
             if !owed.is_empty() {
                 crate::suites::request_settle(d);
             }
+            let results: Vec<crate::suites::RunSuite> = suites
+                .iter()
+                .map(|s| crate::suites::RunSuite {
+                    suite: s.name.clone(),
+                    failing: vec![],
+                    green: true,
+                })
+                .collect();
+            crate::suites::settle_by_run(
+                d,
+                &p.id,
+                &format!("post-land run b{last_batch}"),
+                &tip,
+                &results,
+            );
             return;
         }
         let ladder = &self.cfg.ladder;
@@ -16631,6 +16646,31 @@ impl Runner {
                 Some(again) => r = again,
                 None => return,
             }
+        }
+        // A suite red only on known-red ledger tests still pays the debts of the range (#3348).
+        {
+            let results: Vec<crate::suites::RunSuite> = suites
+                .iter()
+                .map(|s| {
+                    let timed_out = r.timed_out.contains(&s.name);
+                    crate::suites::RunSuite {
+                        suite: s.name.clone(),
+                        failing: if timed_out {
+                            vec![]
+                        } else {
+                            r.failing.get(&s.name).cloned().unwrap_or_default()
+                        },
+                        green: !r.failed.contains(&s.name),
+                    }
+                })
+                .collect();
+            crate::suites::settle_by_run(
+                d,
+                &p.id,
+                &format!("post-land run b{last_batch}"),
+                &tip,
+                &results,
+            );
         }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
