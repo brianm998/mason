@@ -134,7 +134,12 @@ pub(super) fn judge_ran_with(
                     why: RAN_OUT_OF_TIME.into(),
                 }
             } else {
-                match judge(&results, suite.min_tests, exit) {
+                // Tests the shards left out because this tree already proved them are not run
+                // here, yet they count toward the minimum: a rerun with 37 left to run of 2,500
+                // is no run that proved too little (the evidence listing counts them alike).
+                let credited = u32::try_from(super::evidence::credited_not_run(&ran.output))
+                    .unwrap_or(u32::MAX);
+                match judge(&results, suite.min_tests.saturating_sub(credited), exit) {
                     // Selected means executed: the smoke set always passes, so a pick whose own
                     // tests never ran proved nothing about the change (#2374).
                     Verdict::Green if !selected_executed(&results, &suite.selected_tests) => {
@@ -1731,6 +1736,46 @@ mod executed_proof_tests {
             "{:?}",
             j.verdict
         );
+    }
+
+    #[test]
+    fn a_rerun_that_left_most_tests_credited_still_meets_min_tests() {
+        // The real output of shard 8 of the outside-push rerun at 8e918c9438: three tests ran,
+        // 1024 were credited, and `cargo-workspace` needs 100.
+        let mut s = Suite::new("cargo-workspace", "x", mason_testing::ParserKind::Regex);
+        s.pass_regex = Some(r"^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$".into());
+        s.fail_regex = Some(r"^test (.+) \.\.\. FAILED(?: <[0-9.]+s>)?$".into());
+        s.min_tests = 100;
+        let ran = |output: &str| Ran {
+            code: 0,
+            signal: 0,
+            output: output.into(),
+            stop: Stop::No,
+            timed_out: false,
+            stalled: None,
+            ran_ms: None,
+            narrowed: false,
+            resumed: None,
+            step: None,
+            ran_on: None,
+            host: "github".into(),
+        };
+        let tests = "test flow_admission::a ... ok <3.156s>\n\
+                     test testing::b ... ok <6.217s>\n\
+                     test landing_progress::c ... ok <8.563s>\n\
+                     test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 2554 filtered out; finished in 8.56s\n";
+        let credited = format!(
+            "{tests}test-shard: 1024 credited test(s) not run\n\
+             test-shard: shard 8 of 8: 1 executables, 4 listed tests, 0 unmatched names, 0 failed\n"
+        );
+        let j = judge_ran_with(&s, &ran(&credited), Path::new("."), None);
+        assert_eq!(j.verdict, Verdict::Green, "{:?}", j.verdict);
+        // Without the credits it is a run that proved too little.
+        let j = judge_ran_with(&s, &ran(tests), Path::new("."), None);
+        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
+        // Credits alone are no proof: nothing ran.
+        let j = judge_ran_with(&s, &ran("test-shard: 1024 credited test(s) not run\n"), Path::new("."), None);
+        assert!(matches!(j.verdict, Verdict::Vacuous { .. }), "{:?}", j.verdict);
     }
 
     #[test]
