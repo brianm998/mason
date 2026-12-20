@@ -632,7 +632,7 @@ fn debt_budget(
             o.rank.is_owed()
                 && !granted.contains(&o.id)
                 && o.needs.amounts.contains_key(&res)
-                && blocked_only_on(&world.capacity, usage, &o.needs, &res)
+                && blocked_only_on(world.capacity, usage, &o.needs, &res)
         });
         if !owed_waits {
             continue;
