@@ -20,6 +20,7 @@
 //! mason task land-now <id> | force <id> [--reason R]
 //! mason landing abandon <batch> --reason R
 //! mason landing --conflicts
+//! mason landing lift-post-land --project P --reason R
 //! mason task open <id> [--anyway]
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
@@ -186,6 +187,7 @@ mason: command-line client for the MASON pipeline
                                       --steps-file F: JSON, version N and steps [status done|skipped|changed, note],
                                       what you ran of the option's owner steps (shown under it by `task show`)
   mason task refresh <id>             ask the tracker now (what opening a task does)
+  mason landing lift-post-land --project P --reason R   owner only: end the post-land hold on admissions, in memory and in the store
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
   mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
@@ -4054,6 +4056,25 @@ fn main() {
                 return println!("{r:#}");
             }
             println!("{}", r["note"].as_str().unwrap_or("abandoned"));
+        }
+        "landing" if a.rest.first().map(String::as_str) == Some("lift-post-land") => {
+            a.rest.remove(0);
+            let project = project_of(&mut a);
+            let reason = a.opt("--reason").unwrap_or_default();
+            if reason.trim().is_empty() {
+                die("usage: mason landing lift-post-land --project P --reason R (a reason is required)");
+            }
+            finish(&a);
+            act_as_owner();
+            let r = or_die(d.call(
+                "POST",
+                &format!("/projects/{project}/landing/lift-post-land"),
+                Some(&json!({"reason": reason})),
+            ));
+            if json_out {
+                return println!("{r:#}");
+            }
+            println!("{project}: post-land hold lifted");
         }
         "landing" => {
             let close = a.rest.iter().any(|x| x == "close-window");

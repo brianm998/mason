@@ -750,6 +750,20 @@ impl Landing {
         self.lock().postland_holds.remove(&p).is_some()
     }
 
+    /// End the project's post-land hold in memory and in the store (the owner's lift and the
+    /// base-red lift); `true` if there was one. Wakes the queue.
+    pub fn lift_post_land_hold_stored(&self, d: &Daemon, p: ProjectId) -> bool {
+        let was = self.lift_post_land_hold(p);
+        if let Some(name) = d.project(p).map(|x| x.id.clone()) {
+            let _ = d.store.clear_postland_hold(&name);
+        }
+        if was {
+            self.wake();
+            d.poke();
+        }
+        was
+    }
+
     /// Put a landing in the project's post-land queue. `true`: nothing runs yet, the caller
     /// runs it (and whatever arrives meanwhile); `false`: a run in progress will pick it up.
     fn postland_enter(&self, p: ProjectId, batch: u64, commit: &str) -> bool {
@@ -16770,6 +16784,24 @@ impl Runner {
                 &results,
             );
         }
+        // A suite that only ran out of time is "not run", not red: no hold, no task, no bisect.
+        // Its scripts continue on the next post-land run, or stay owed as debts (#3388).
+        let real_red: std::collections::BTreeSet<String> = r
+            .failed
+            .iter()
+            .filter(|s| {
+                let not_run = r.timed_out.contains(*s) || r.unfinished.contains_key(*s);
+                !not_run || r.failing.get(*s).is_some_and(|f| !f.is_empty())
+            })
+            .cloned()
+            .collect();
+        if real_red.is_empty() {
+            tracing::info!(
+                batch = last_batch,
+                "post-land suites only ran out of time: not red, no hold"
+            );
+            return;
+        }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
         let mut pinned = range.len() == 1;
@@ -16799,13 +16831,32 @@ impl Runner {
             culprit = lo;
         }
         let (cb, cc) = range[culprit].clone();
-        let failed = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let failed = real_red.iter().cloned().collect::<Vec<_>>().join(", ");
         let names = if failed.is_empty() {
             "the post-land suites".to_string()
         } else {
             failed
         };
-        let reason = format!("after batch #{cb} landed alone, {names} went red on the base");
+        let globs: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name))
+            .flat_map(|s| s.ci_jobs.iter().cloned())
+            .collect();
+        let ci_less: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name) && s.ci_jobs.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
+        let reason = crate::base_red_lift::with_trailer_suites(
+            &format!("after batch #{cb} landed alone, {names} went red on the base"),
+            &tip,
+            &globs,
+            &ci_less,
+        );
         // Record it on the batch, for `mason report`.
         if let Ok(rows) = d.store.batches(Some(&p.id), 500) {
             if let Some(row) = rows.iter().find(|b| b.id == cb) {
@@ -16878,7 +16929,7 @@ impl Runner {
         // The red is on the base at this tip: later batches and checks see it as red on develop
         // (the known-red record) instead of blaming their own members (#3012).
         let now = now_ms();
-        for s in &r.failed {
+        for s in &real_red {
             if r.timed_out.contains(s) {
                 continue;
             }
