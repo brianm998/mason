@@ -123,9 +123,89 @@ pub fn is_red_fix(t: &Task) -> bool {
     is_red_fix_text(&t.title, &t.body)
 }
 
+/// The check a signature names: `cargo-workspace@0123456789` is `cargo-workspace`. A release
+/// signature (`release:train@build`) names no suite and gives `None`.
+pub fn check_of(signature: &str) -> Option<&str> {
+    let (check, _) = signature.rsplit_once('@')?;
+    let check = check.trim();
+    (!check.is_empty() && !check.starts_with("release:")).then_some(check)
+}
+
+/// The checks the bodies' markers name, once each, in order.
+pub fn checks_of<'a>(bodies: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for b in bodies {
+        if let Some(c) = signature_of(b).and_then(check_of) {
+            if !out.iter().any(|x| x == c) {
+                out.push(c.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// May a landing batch of red fixes run less than a normal batch (the red check, lint, the build
+/// and what the change selects, the rest owed as a debt)? `Err` says why it runs the full set:
+/// a member is no red fix, an owner testing override stands on a member, the change cannot be
+/// read, or it touches a protected path or the testing and landing definition (`.mason/`).
+pub fn light_batch(
+    all_red_fixes: bool,
+    overridden: bool,
+    paths: Option<&[String]>,
+    protect_extra: &[String],
+) -> Result<(), String> {
+    if !all_red_fixes {
+        return Err("a member is not a red fix".into());
+    }
+    if overridden {
+        return Err("a member carries a testing override".into());
+    }
+    let Some(paths) = paths else {
+        return Err("the batch's change cannot be read".into());
+    };
+    for p in paths {
+        if let Some(why) = crate::protect::protected_because(p, protect_extra) {
+            return Err(format!("`{p}` is protected ({why})"));
+        }
+        if p.starts_with(".mason/") {
+            return Err(format!("`{p}` is part of the testing or landing definition"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_names_its_check() {
+        assert_eq!(check_of("cargo-workspace@0123456789"), Some("cargo-workspace"));
+        assert_eq!(check_of("release:mason@7"), None);
+        assert_eq!(check_of("nosha"), None);
+        let a = format!("x\n{}\n", mark_line("lint@0123456789"));
+        let b = format!("{}\n", mark_line("lint@abcdef0123"));
+        let c = format!("{}\n", mark_line("exit-scripts-landing@abcdef0123"));
+        assert_eq!(
+            checks_of([a.as_str(), b.as_str(), "no marker", c.as_str()]),
+            vec!["lint".to_string(), "exit-scripts-landing".to_string()]
+        );
+    }
+
+    #[test]
+    fn only_plain_red_fix_batches_run_light() {
+        let p = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let plain = p(&["crates/daemon/src/foo.rs", "docs/x.md"]);
+        assert_eq!(light_batch(true, false, Some(&plain), &[]), Ok(()));
+        assert!(light_batch(false, false, Some(&plain), &[]).is_err());
+        assert!(light_batch(true, true, Some(&plain), &[]).is_err());
+        assert!(light_batch(true, false, None, &[]).is_err());
+        let protected = p(&["crates/daemon/src/protect.rs"]);
+        assert!(light_batch(true, false, Some(&protected), &[]).is_err());
+        let def = p(&[".mason/landing.toml"]);
+        assert!(light_batch(true, false, Some(&def), &[]).is_err());
+        assert!(light_batch(true, false, Some(&plain), &["docs/**".to_string()]).is_err());
+    }
 
     #[test]
     fn a_marked_body_is_a_red_fix_and_names_its_signature() {
