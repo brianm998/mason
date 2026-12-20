@@ -305,7 +305,7 @@ fn watch(
         }
     }
     // The first look, or a rewritten history: nothing to judge, only a place to start from.
-    if w.last.is_empty() || !git::is_ancestor(&p.path, &w.last, &tip) {
+    if w.last.is_empty() || (w.last != tip && !git::is_ancestor(&p.path, &w.last, &tip)) {
         w.last = tip;
         w.noticed = None;
         w.tries = 0;
