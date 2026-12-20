@@ -676,7 +676,7 @@ pub(crate) fn deliver(
     c: &dyn crate::node_exec::SnapshotNode,
     mirror: &Path,
     project: &str,
-    id: &str,
+    id: &crate::node_run::NodeJobId,
     sha: &str,
     body: &Value,
 ) -> Result<(), String> {
@@ -692,6 +692,24 @@ pub(crate) fn deliver(
         }
     }
     Err(format!("node {} still lacks the commit", c.node_name()))
+}
+
+/// The `POST /node/jobs` body of a build job.
+fn update_build_body(
+    id: &crate::node_run::NodeJobId,
+    project: &str,
+    job: &BuildJob,
+    lease_s: u64,
+) -> Value {
+    json!({
+        "id": id.as_str(), "project": project, "sha": job.sha,
+        "run": {
+            "command": "true",
+            "build": job.build,
+            "results_file": job.results.join(" "),
+        },
+        "limit_s": job.limit_s, "lease_s": lease_s,
+    })
 }
 
 /// The real thing: the node's job machinery. The mirror's commits go as a bundle, the job runs
@@ -718,16 +736,9 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
         crate::daemon::now_ms(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
+    let id = crate::node_run::NodeJobId::for_run(&id);
     let project = "mason";
-    let body = json!({
-        "id": id, "project": project, "sha": job.sha,
-        "run": {
-            "command": "true",
-            "build": job.build,
-            "results_file": job.results.join(" "),
-        },
-        "limit_s": job.limit_s, "lease_s": c.lease_s,
-    });
+    let body = update_build_body(&id, project, job, c.lease_s);
     deliver(&c, &rt.mirror(), project, &id, &job.sha, &body)?;
     let poll = crate::node_exec::poll_interval();
     let lost_after = cfg.lost_after_polls.max(1);
@@ -736,7 +747,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
     let cancel = |why: &str| {
         let _ = block_on(
             c.client
-                .request("DELETE", &format!("/node/jobs/{id}"), None),
+                .request("DELETE", &id.path(""), None),
         );
         why.to_string()
     };
@@ -747,7 +758,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
         if Instant::now() > give_up {
             return Err(cancel("the build did not finish in time"));
         }
-        match block_on(c.client.request("GET", &format!("/node/jobs/{id}"), None)) {
+        match block_on(c.client.request("GET", &id.path(""), None)) {
             Ok(r) if r.status == 200 => {
                 misses = 0;
                 let j = r.json()["job"].clone();
@@ -758,7 +769,7 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
                         let why = j["why"].as_str().unwrap_or_default();
                         let _ = block_on(c.client.request(
                             "POST",
-                            &format!("/node/jobs/{id}/ack"),
+                            &id.path("/ack"),
                             None,
                         ));
                         return Err(format!("node {} {s} the build: {why}", c.name));
@@ -776,12 +787,12 @@ pub fn run_on_node(d: &Arc<Daemon>, nid: &str, job: &BuildJob) -> Result<Vec<Bui
     }
     let art = block_on(
         c.client
-            .request("GET", &format!("/node/jobs/{id}/artifact"), None),
+            .request("GET", &id.path("/artifact"), None),
     )
     .map_err(|e| e.to_string())?;
     let _ = block_on(
         c.client
-            .request("POST", &format!("/node/jobs/{id}/ack"), None),
+            .request("POST", &id.path("/ack"), None),
     );
     if art.status != 200 {
         return Err(format!(
@@ -1149,7 +1160,7 @@ mod tests {
         let node = FakeNode::having(&[&c[1]]);
         let body = json!({"id": "b"});
         assert_eq!(
-            deliver(&node, t.path(), "mason", "s2230-f", &c[1], &body),
+            deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-f"), &c[1], &body),
             Ok(())
         );
         assert!(node.bundles.borrow().is_empty());
@@ -1166,7 +1177,7 @@ mod tests {
         node.starts.borrow_mut().push_back(Started::Lacks);
         let body = json!({"id": "b"});
         assert_eq!(
-            deliver(&node, t.path(), "mason", "s2230-g", &c[1], &body),
+            deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-g"), &c[1], &body),
             Ok(())
         );
         let bundles = node.bundles.borrow();
@@ -1181,7 +1192,23 @@ mod tests {
         node.starts
             .borrow_mut()
             .extend([Started::Lacks, Started::Lacks]);
-        let e = deliver(&node, t.path(), "mason", "s2230-h", &c[1], &body).unwrap_err();
+        let e = deliver(&node, t.path(), "mason", &crate::node_run::NodeJobId::for_run("s2230-h"), &c[1], &body).unwrap_err();
         assert!(e.contains("still lacks the commit"), "{e}");
+    }
+
+    #[test]
+    fn an_update_build_start_body_passes_the_nodes_check() {
+        let job = BuildJob {
+            label: "monitor".into(),
+            sha: "a".repeat(40),
+            build: "make".into(),
+            results: vec!["out/*".into(), "x".into()],
+            limit_s: 600,
+        };
+        let id = crate::node_run::NodeJobId::for_run("update-build-aaaaaaaaaa-1797710531504-3");
+        let body = update_build_body(&id, "mason", &job, 300);
+        let req = crate::node_run::StartReq::parse(&body).expect("the node takes the body");
+        assert_eq!(req.id, id.as_str());
+        assert_eq!(req.project, "mason");
     }
 }
