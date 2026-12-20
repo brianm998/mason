@@ -1517,20 +1517,25 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
     if every.is_zero() {
         return;
     }
+    // The debt share follows the clock and the queue, so it is handed to the scheduler every
+    // minute (#3301); the debts themselves are looked at every `debt_interval`.
+    let tick = every.min(Duration::from_secs(60));
     let mut first = true;
+    let mut last: Option<std::time::Instant> = None;
     crate::bg::spawn_loop(d, "debts", move |weak| {
-        crate::bg::sleep(if first {
-            every.min(Duration::from_secs(60))
-        } else {
-            every
-        });
-        first = false;
+        crate::bg::sleep(tick);
         let Some(d) = weak.upgrade() else {
             return false;
         };
-        // The idle pass is retired (#3141): debts a day old get a repay task instead.
-        settle_debts(&d);
-        crate::repay::file_due(&d);
+        crate::repay::apply_share(&d);
+        let due = last.is_none_or(|t| t.elapsed() >= every);
+        if first || due {
+            first = false;
+            last = Some(std::time::Instant::now());
+            // The idle pass is retired (#3141): debts a day old get a repay task instead.
+            settle_debts(&d);
+            crate::repay::file_due(&d);
+        }
         true
     });
 }

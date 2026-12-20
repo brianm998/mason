@@ -85,6 +85,15 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(m.page, .section("failed"))
     }
 
+    /// The card's double-click calls `showProject`: filter to the project and go Home.
+    func testCardDoubleClickFiltersToTheProjectAndGoesHome() {
+        let m = MonitorModel()
+        m.go(.landing)
+        m.showProject("mason")
+        XCTAssertEqual(m.project, "mason")
+        XCTAssertEqual(m.page, .home)
+    }
+
     func testProjectsAddressRoundTrips() {
         XCTAssertEqual(Page.projects.url.absoluteString, "mason://projects")
         XCTAssertEqual(Page.from(url: URL(string: "mason://projects")!), .projects)

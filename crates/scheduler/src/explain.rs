@@ -46,6 +46,13 @@ pub enum WaitCause {
         held: u32,
         limit: u32,
     },
+    /// Debt work waits for the resource and has not yet its reserved share (`limit` units, `held`
+    /// held by debt work): task work waits for the units kept for it (#3301).
+    DebtShare {
+        resource: String,
+        held: u32,
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,6 +272,7 @@ impl Wait {
             WaitCause::TooBig { .. } => "too-big",
             WaitCause::Unknown { .. } => "unknown",
             WaitCause::InteractiveShare { .. } => "interactive-share",
+            WaitCause::DebtShare { .. } => "debt-share",
         }
     }
 
@@ -292,7 +300,8 @@ pub fn cause_class(cause: &WaitCause) -> String {
         | WaitCause::Behind { resource }
         | WaitCause::TooBig { resource, .. }
         | WaitCause::Unknown { resource }
-        | WaitCause::InteractiveShare { resource, .. } => resource_class(resource),
+        | WaitCause::InteractiveShare { resource, .. }
+        | WaitCause::DebtShare { resource, .. } => resource_class(resource),
         WaitCause::Exclusive => "exclusive".into(),
         WaitCause::Memory { .. } => "memory".into(),
         WaitCause::Disk { .. } => "disk-floor".into(),
@@ -529,6 +538,13 @@ fn explain_cause(w: &Wait, now_ms: u64) -> String {
             limit,
         } => format!(
             "Waiting: interactive runs hold {held} of the {limit} {resource} units they may take while pipeline work waits"
+        ),
+        WaitCause::DebtShare {
+            resource,
+            held,
+            limit,
+        } => format!(
+            "Waiting: {limit} {resource} units are kept for debt work while it waits ({held} held now)"
         ),
         WaitCause::Memory { free_mb, floor_mb } => format!(
             "Waiting for free memory: {free_mb} MB free, {floor_mb} MB needed to start beside other work"

@@ -132,6 +132,7 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     "floor_mb": g.floor_mb,
                     "tasks_waiting": d2.broker.disk_held(),
                 })),
+                "debt_budget": crate::repay::current_share(&d2).line(),
                 "update_wait": crate::update::status_line_of(&d2),
                 "narrowing": crate::narrowing::status_line(&d2),
                 "projects": d2.projects().values().map(|p| p.id.clone()).collect::<Vec<_>>(),

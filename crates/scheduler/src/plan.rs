@@ -113,6 +113,8 @@ pub struct Holder {
     pub interactive: bool,
     /// The work class of the request it was granted to (shown in `mason resources`).
     pub class: Class,
+    /// Granted to debt work (a debt payment or a repay task's run): counted in the debt budget.
+    pub owed: bool,
 }
 
 /// What the plan is made against.
@@ -169,6 +171,11 @@ pub struct World<'a> {
     /// free units divided by the runner requests still to be served. A pool nobody else waits
     /// for is never capped.
     pub gha_task_share_pct: Option<u32>,
+    /// The share of each shared resource (percent of its units, at least one) that task work
+    /// leaves to debt work while debt work waits for it (#3301, `[debts]` in `daemon.toml`).
+    /// Task work waits when it would take more than the rest; with no debt work waiting nothing
+    /// is held back, so an idle queue lets debts use every unit. `None`: no budget.
+    pub debt_share_pct: Option<u32>,
 }
 
 /// The build disk has stopped answering promptly. A stall shows up as *less* CPU
@@ -596,6 +603,65 @@ impl Share {
     }
 }
 
+/// The debt budget for one request of task work: cut a flexible request to what task work may
+/// still take, or name the wait when it may take none of what it needs. `needs` is the request's
+/// needs as they would be granted. Only a shared resource of two units or more is shared out, and
+/// only while debt work waits for it; debt work holding its reserved units counts them off.
+fn debt_budget(
+    world: &World,
+    holders: &[Holder],
+    waiting: &[Request],
+    granted: &[u64],
+    needs: &mut Needs,
+    pct: u32,
+) -> Option<WaitCause> {
+    if needs.exclusive {
+        return None;
+    }
+    let names: Vec<String> = needs.amounts.keys().cloned().collect();
+    for res in names {
+        let Some(cap) = world.capacity.get(&res) else {
+            continue;
+        };
+        let shared = cap.kind == Kind::Machine || is_gha_pool(&res) || res == GHA_WORK;
+        if !shared || cap.units < 2 || res == GHA_DEBT {
+            continue;
+        }
+        let owed_waits = waiting.iter().any(|o| {
+            o.rank.is_owed() && !granted.contains(&o.id) && o.needs.amounts.contains_key(&res)
+        });
+        if !owed_waits {
+            continue;
+        }
+        let held_by = |owed: bool| -> u32 {
+            holders
+                .iter()
+                .filter(|h| h.owed == owed)
+                .filter_map(|h| h.needs.amounts.get(&res))
+                .sum()
+        };
+        let (owed_held, task_held) = (held_by(true), held_by(false));
+        let reserve = (u64::from(cap.units) * u64::from(pct.min(100))).div_ceil(100) as u32;
+        let reserve = reserve.clamp(1, cap.units - 1);
+        let allowed = cap.units - reserve.saturating_sub(owed_held);
+        let want = needs.amounts.get(&res).copied().unwrap_or(0);
+        if task_held + want <= allowed {
+            continue;
+        }
+        let room = allowed.saturating_sub(task_held);
+        if needs.flex && room >= 1 && (is_gha_pool(&res) || res == GHA_WORK) {
+            needs.amounts.insert(res, room);
+            continue;
+        }
+        return Some(WaitCause::DebtShare {
+            resource: res,
+            held: owed_held,
+            limit: reserve,
+        });
+    }
+    None
+}
+
 /// What a request is granted if it fits now: itself, or for a flexible one its runner pool
 /// amounts cut to the fewest units free in any of its pools once earlier waiters' reservations
 /// are set aside (never below 1, never above what it asked).
@@ -729,6 +795,14 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             runners_left = runners_left.saturating_sub(1);
         }
         let needs = flexed(capacity, &usage, &blocked, &r.needs, share);
+        // The debt budget: task work leaves debt work its reserved share while debt work waits.
+        let mut needs = needs;
+        let debt_held = match world.debt_share_pct {
+            Some(pct) if !r.rank.is_owed() => {
+                debt_budget(world, &holders, waiting, &out.grants, &mut needs, pct)
+            }
+            _ => None,
+        };
         let compiles = needs.amounts.contains_key(COMPILE);
         let touch = blocked.touches(
             capacity,
@@ -829,6 +903,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
             });
         let cause = match (&fitted, &touch, low_memory) {
             (Fit::Yes, _, _) if over_share.is_some() => over_share.clone(),
+            (Fit::Yes, _, _) if debt_held.is_some() => debt_held.clone(),
             (Fit::Never(c), _, _) | (Fit::Full(c), _, _) => Some(c.clone()),
             // Every request the disk gate holds says so, not only the first in line: the
             // ones behind it are held by the disk too. Who is granted does not change.
@@ -908,6 +983,7 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     expected_ms: r.expected_ms,
                     interactive: r.rank.interactive(),
                     class: r.rank.class(),
+                    owed: r.rank.is_owed(),
                 });
                 out.grants.push(r.id);
                 for (id, amounts) in &lapsed {
@@ -989,7 +1065,10 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                 }
                 out.waits.insert(r.id, wait);
                 // A request that can never fit must not hold up the others.
-                let share_wait = matches!(cause, WaitCause::InteractiveShare { .. });
+                let share_wait = matches!(
+                    cause,
+                    WaitCause::InteractiveShare { .. } | WaitCause::DebtShare { .. }
+                );
                 if !matches!(fitted, Fit::Never(_)) && !reserve_lapsed && !share_wait {
                     blocked.add(
                         capacity,
