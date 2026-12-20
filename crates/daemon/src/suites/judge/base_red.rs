@@ -280,6 +280,7 @@ fn file_once(
     let _g = crate::basecheck::FILING
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let sig = crate::redfix::signature(suite, base);
     if let Some(f) = existing_filing(c, suite, error) {
         return Some(f);
     }
@@ -293,8 +294,9 @@ fn file_once(
          First error:\n```\n{error}\n```\n\n\
          Tasks that meet the same red wait in their test step (wait class `base-red`) and are \
          not sent back; they fold in the base and run the step again once the suite is green \
-         there.\n\nFiled by the test step's base check.",
-        c.task.0
+         there.\n\nFiled by the test step's base check.\n\n{}\n",
+        c.task.0,
+        crate::redfix::mark_line(&sig)
     );
     let a =
         c.d.emit(EventKind::TaskFiled {

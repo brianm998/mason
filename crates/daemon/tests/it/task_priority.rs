@@ -50,6 +50,7 @@ fn a_priority_change_reranks_that_tasks_waiting_requests_and_keeps_their_arrival
         steps_remaining: 2,
         priority: 2,
         started_at: 1,
+        ..Default::default()
     });
     let open = |label: &str, task: u64| {
         let id = b.lease_open_as(label, &compile(), standing);
@@ -89,6 +90,7 @@ fn the_older_task_is_first_among_equals_and_a_raised_younger_task_goes_ahead() {
                 steps_remaining: steps,
                 priority: 2,
                 started_at,
+                ..Default::default()
             }),
         );
         b.lease_set_task(id, TaskId(task));

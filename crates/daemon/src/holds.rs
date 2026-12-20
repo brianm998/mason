@@ -924,6 +924,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     if let Ok(w) = d.world() {
         out.extend(d.stuck_alerts(&w, now));
         out.extend(d.cap_alerts(&w, now));
+        out.extend(crate::redlane::alerts(d, &w, now));
     }
     // A refused reasoning effort the adapter replaced (task 2793).
     out.extend(crate::effort_refusal::alerts());

@@ -89,6 +89,21 @@ fn gone(pid: u32) -> bool {
     s.is_empty() || s.starts_with('Z')
 }
 
+/// Waits (bounded) for a killed process to leave: a kill is asynchronous, so one look can see it
+/// still exiting. This waits for an effect; it asserts nothing about speed.
+fn wait_gone(pid: u32) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if gone(pid) {
+            return true;
+        }
+        if std::time::Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Run the job on `wt`; returns its exit status once it ends (a stuck job is killed and fails).
 fn run_job_process(wt: &Path, envs: &[(&str, &str)]) -> std::process::ExitStatus {
     let mut c = Command::new(env!("CARGO_BIN_EXE_masond"));
@@ -146,7 +161,7 @@ fn the_job_ends_by_itself_and_leaves_no_child_a_test_moved_to_its_own_session() 
     let text = std::fs::read_to_string(wt.join("covmap-shard-1.kv")).unwrap();
     let map = CoverageMap::decode(&text).unwrap();
     assert!(map.test_count() >= 2, "{}", map.test_count());
-    assert!(gone(child_pid(&wt)), "the test's child is still running");
+    assert!(wait_gone(child_pid(&wt)), "the test's child is still running");
 }
 
 #[test]
@@ -176,7 +191,7 @@ fn a_test_over_the_limit_that_ignores_sigterm_and_has_a_child_in_a_new_session_i
     assert!(!map.pending.iter().any(|k| k.ends_with("quick")));
     assert!(map.test_count() >= 1);
     assert!(
-        gone(child_pid(&wt)),
+        wait_gone(child_pid(&wt)),
         "the hung test's child is still running"
     );
 }

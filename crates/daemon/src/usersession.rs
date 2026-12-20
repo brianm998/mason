@@ -2324,6 +2324,7 @@ mod tests {
             offered,
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: Some("low".into()),
+            ..Default::default()
         };
         mason_adapter_api::AgentCaps {
             model_efforts: vec![

@@ -61,7 +61,7 @@ data class PendingCommand(
             "answer" -> "decision card"
             "land_now_batch" -> "landing page"
             "cancel", "retry", "approve", "reject", "explore_anyway", "diagnose", "skip_test", "skip_all_tests",
-            "land_now", "force", "unblock", "block", "revive", "defer", "undefer", "set_placement" -> "task page"
+            "land_now", "force", "unblock", "block", "revive", "defer", "undefer", "set_placement", "set_priority" -> "task page"
             else -> null
         }
 
@@ -162,6 +162,7 @@ data class PendingCommand(
             "pause" -> "Pausing…" to "Paused"
             "resume" -> "Resuming…" to "Resumed"
             "set_placement" -> "Changing where runs go…" to "Changed"
+            "set_priority" -> "Changing priority…" to "Priority changed"
             "set_limit" -> "Saving…" to "Saved"
             "add_task" -> "Filing…" to "Filed"
             else -> action.replace('_', ' ').let { "$it…" to it }
@@ -186,6 +187,7 @@ data class PendingCommand(
             c.revive != null -> "revive" to c.revive!!.task
             c.defer != null -> "defer" to c.defer!!.task
             c.undefer != null -> "undefer" to c.undefer!!.task
+            c.set_task_priority != null -> "set_priority" to c.set_task_priority!!.task
             c.set_placement != null -> "set_placement" to c.set_placement!!.let { p ->
                 placementKey(when (p.scope) { "task" -> PlacementScope.Task(p.task); "project" -> PlacementScope.Project(p.project); else -> PlacementScope.Global })
             }
@@ -254,7 +256,7 @@ fun MonitorModel.sidebarRow(task: Long): TaskRow? =
 
 internal fun MonitorModel.signature(task: Long): String {
     val r = sidebarRow(task) ?: taskDetail?.row?.takeIf { it.id == task } ?: return ""
-    return r.state + "|" + r.allowed_actions.joinToString(",")
+    return r.state + "|" + r.allowed_actions.joinToString(",") + "|" + r.priority
 }
 
 /** Records the command as pending and returns it with its id; null when one for the same control is in flight. */

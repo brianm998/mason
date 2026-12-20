@@ -143,6 +143,10 @@ async fn resources(Shared(d): Shared<Arc<Daemon>>) -> Res {
                 // one, or the accounts it skipped and why (task 1641).
                 if let Ok(w) = d2.world() {
                     o.insert("flow".into(), d2.flow_view(&w).into());
+                    o.insert(
+                        "red_pause".into(),
+                        crate::redlane::view(&d2, &w, crate::daemon::now_ms()).into(),
+                    );
                     let rows: Vec<Value> = d2
                         .proxy_waits(&w)
                         .into_iter()

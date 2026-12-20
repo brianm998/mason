@@ -150,6 +150,7 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
     let mut filed = vec![];
     crate::autoquarantine::lift_landed(d);
     crate::baselift::lift_by_baselines(d);
+    crate::releases::commands::prune_dead_base_reds(d);
     crate::announce::retry_pass(d, crate::daemon::now_ms());
     let Ok(w) = d.world() else { return filed };
     let mut st = d.sweep.lock().unwrap_or_else(|e| e.into_inner());

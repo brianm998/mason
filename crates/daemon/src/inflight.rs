@@ -133,7 +133,9 @@ impl Daemon {
     /// is a fix task of the freeze (#2978).
     pub fn in_flight_hold_for(&self, w: &World, t: &Task) -> Option<u32> {
         let cap = self.in_flight_hold(w, t.project)?;
-        if crate::attention::is_freeze_fix(self, w, t, crate::daemon::now_ms()) {
+        if crate::redfix::is_red_fix(t)
+            || crate::attention::is_freeze_fix(self, w, t, crate::daemon::now_ms())
+        {
             return None;
         }
         Some(cap)

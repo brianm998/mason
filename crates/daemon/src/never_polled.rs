@@ -15,6 +15,10 @@ use std::sync::Arc;
 pub const REASON: &str = "never polled: the remote test run on GitHub was never polled, so the \
      test step was restarted to dispatch it again";
 
+/// The reason for a run polled once and then not for `POLL_STALE_MS`.
+pub const STALE_REASON: &str = "poll stale: the remote test run on GitHub was last polled long \
+     ago, so it was cancelled and the test step was restarted to dispatch it again";
+
 /// Restart each testing task whose only open runs are GitHub runs never polled and older than
 /// `stuck_min_ms`, if `now` finds it free to restart and it was not restarted so before in the
 /// retry window. Returns the tasks restarted.
@@ -24,7 +28,16 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
     let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
     let mut done = vec![];
     for t in w.tasks.values().filter(|t| t.state == State::Testing) {
-        let runs = crate::remote_runs::never_polled_of(&hosts, t.id.0, now, stale);
+        let mut runs = crate::remote_runs::never_polled_of(&hosts, t.id.0, now, stale);
+        let mut reason = REASON;
+        if runs.is_empty() {
+            // Or one polled once and then silent for `POLL_STALE_MS` (#3316).
+            runs = crate::remote_runs::polled_stale_of(&hosts, t.id.0, now)
+                .into_iter()
+                .map(|(id, rec, _)| (id, rec))
+                .collect();
+            reason = STALE_REASON;
+        }
         if runs.is_empty() {
             continue;
         }
@@ -33,7 +46,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             .store
             .auto_retry_reasons_since(t.id.0, since)
             .unwrap_or_default();
-        if before.iter().any(|r| r == REASON) {
+        if before.iter().any(|r| r == reason) {
             continue;
         }
         // The guard's own facts: act only where nothing is live and nothing is waited for.
@@ -44,7 +57,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         let latest = crate::http::latest_run(w, TaskId(t.id.0));
         for (id, record) in &runs {
             if let Some(r) = record {
-                crate::remote::cancel_record(d, r, "never polled");
+                crate::remote::cancel_record(d, r, "never polled or poll stale");
             }
             crate::remote_runs::finished(&hosts, id, Some("cancelled"));
         }
@@ -52,13 +65,13 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             to: Some("test".into()),
             seen: Some(latest),
             restart: true,
-            message: Some(REASON.into()),
+            message: Some(reason.into()),
             auto: true,
             ..Default::default()
         };
         match crate::http::retry_task_at(d, t.id.0, ask, now) {
             Ok((to, step)) => {
-                let _ = d.store.record_auto_retry(t.id.0, now, REASON);
+                let _ = d.store.record_auto_retry(t.id.0, now, reason);
                 tracing::info!(task = t.id.0, ?to, %step, "restarted a test step whose GitHub run was never polled");
                 done.push(t.id.0);
             }
@@ -114,14 +127,16 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             continue;
         }
         // A never-polled GitHub run is `pass`'s to handle.
-        if !crate::remote_runs::never_polled_of(&hosts, t.id.0, now, stale).is_empty() {
+        if !crate::remote_runs::never_polled_of(&hosts, t.id.0, now, stale).is_empty()
+            || !crate::remote_runs::polled_stale_of(&hosts, t.id.0, now).is_empty()
+        {
             continue;
         }
         let before = d
             .store
             .auto_retry_reasons_since(t.id.0, since)
             .unwrap_or_default();
-        if before.iter().any(|r| r == SILENT_REASON || r == REASON) {
+        if before.iter().any(|r| r == SILENT_REASON || r == REASON || r == STALE_REASON) {
             continue;
         }
         let facts = crate::restartguard::facts_at(d, w, t, now);

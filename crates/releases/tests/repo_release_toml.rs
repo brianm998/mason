@@ -196,3 +196,10 @@ fn repo_release_toml_names_the_asc_key_like_the_workflows() {
         assert!(t.secrets.iter().all(|s| s.name != old), "{old} retired");
     }
 }
+
+#[test]
+fn repo_release_toml_turns_the_release_fix_loop_on() {
+    let t = train();
+    assert!(t.fix.enabled, "a red release build files its own fix task");
+    assert_eq!(t.fix.attempts, 2);
+}

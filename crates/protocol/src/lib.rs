@@ -259,6 +259,19 @@ mod tests {
     }
 
     #[test]
+    fn task_row_priority_round_trips() {
+        use prost::Message;
+        let row = TaskRow {
+            id: 9,
+            priority: "urgent".into(),
+            ..Default::default()
+        };
+        let back = TaskRow::decode(row.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.priority, "urgent");
+        assert_eq!(back, row);
+    }
+
+    #[test]
     fn hosts_round_trip_and_an_older_client_skips_them() {
         let run = HostRun {
             task: Some(TaskRow {

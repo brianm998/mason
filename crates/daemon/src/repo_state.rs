@@ -600,21 +600,48 @@ fn ancestors(graph: &HashMap<Key, Node>, from: &Key) -> HashSet<Key> {
 
 // ---- budget ----
 
-/// Git processes per minute, over all callers, above which the rate counts as too high.
-pub const DEFAULT_SPAWN_BUDGET: usize = 200;
+/// Git processes per minute, over all callers, above which the rate counts as too high: an idle
+/// daemon (nothing landing, no step running) stays well under it.
+pub const DEFAULT_SPAWN_BUDGET: usize = 30;
+
+/// HTTP requests per minute, over all callers, above which the rate counts as too high.
+pub const DEFAULT_HTTP_BUDGET: usize = 20;
 
 /// Consecutive looks over the budget before an alert is raised (one look is a 5-second pass).
 const SUSTAINED_LOOKS: u32 = 3;
 
 /// Watches the per-call-site rate (`git::spawns_per_minute`) against a budget and raises one
 /// alert per episode over it, naming the call site that spawned most.
-#[derive(Default)]
 pub struct Budget {
     over: u32,
     raised: bool,
+    /// What is counted, in the alert's words ("git is started", "HTTP is requested").
+    what: &'static str,
+    /// The alert's text while the episode lasts.
+    standing: Option<String>,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget::of("git is started")
+    }
 }
 
 impl Budget {
+    pub fn of(what: &'static str) -> Budget {
+        Budget {
+            over: 0,
+            raised: false,
+            what,
+            standing: None,
+        }
+    }
+
+    /// The alert's text while the episode it was raised for lasts.
+    pub fn standing(&self) -> Option<&str> {
+        self.standing.as_deref()
+    }
+
     /// Look at `rates` (call site and spawns in the last minute, most first). `Some(text)` on
     /// the look that makes the excess sustained; then silent until the rate is back under.
     pub fn look(&mut self, rates: &[(String, usize)], budget: usize) -> Option<String> {
@@ -622,6 +649,7 @@ impl Budget {
         if total <= budget {
             self.over = 0;
             self.raised = false;
+            self.standing = None;
             return None;
         }
         self.over += 1;
@@ -630,24 +658,39 @@ impl Budget {
         }
         self.raised = true;
         let top = rates.iter().max_by_key(|(_, n)| *n)?;
-        Some(format!(
-            "git is started {total} times a minute (budget {budget}); the top call site is {} with {}",
-            top.0, top.1
-        ))
+        let text = format!(
+            "{} {total} times a minute (budget {budget}); the top call site is {} with {}",
+            self.what, top.0, top.1
+        );
+        self.standing = Some(text.clone());
+        Some(text)
     }
 }
 
 static BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
+static HTTP_BUDGET: Mutex<Option<Budget>> = Mutex::new(None);
 
-/// The owner alerts for the spawn budget: (key, kind, text). Not yet called from the alert pass
-/// (`attention.rs` is a trust file; the stage note asks for that edit).
+/// The owner alerts for the spawn and request budgets: (key, kind, text). Called from the alert
+/// pass (`attention::alerts_now`); an alert stands as long as its episode over the budget does.
 pub fn alerts(_d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
-    let rates = git::spawns_per_minute();
-    let mut g = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.get_or_insert_with(Budget::default);
-    b.look(&rates, DEFAULT_SPAWN_BUDGET)
-        .map(|t| vec![("git-spawn-budget".into(), "notice".into(), t)])
-        .unwrap_or_default()
+    let mut out = vec![];
+    let git_rates = git::spawns_per_minute();
+    {
+        let mut g = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        let b = g.get_or_insert_with(Budget::default);
+        b.look(&git_rates, DEFAULT_SPAWN_BUDGET);
+        if let Some(t) = b.standing() {
+            out.push(("git-spawn-budget".into(), "notice".into(), t.to_string()));
+        }
+    }
+    let http_rates = mason_adapter_api::http::calls_per_minute();
+    let mut g = HTTP_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.get_or_insert_with(|| Budget::of("HTTP is requested"));
+    b.look(&http_rates, DEFAULT_HTTP_BUDGET);
+    if let Some(t) = b.standing() {
+        out.push(("http-call-budget".into(), "notice".into(), t.to_string()));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -693,13 +736,36 @@ mod tests {
     #[test]
     fn the_budget_alert_is_raised_once_per_episode() {
         let mut b = Budget::default();
-        let hot = [site("a.rs:1", 150), site("b.rs:2", 100)];
-        assert!(b.look(&hot, 200).is_none());
-        assert!(b.look(&hot, 200).is_none());
-        let text = b.look(&hot, 200).expect("sustained");
+        let hot = [site("a.rs:1", 25), site("b.rs:2", 20)];
+        assert!(b.look(&hot, 30).is_none());
+        assert!(b.look(&hot, 30).is_none());
+        let text = b.look(&hot, 30).expect("sustained");
         assert!(text.contains("a.rs:1"), "{text}");
-        assert!(b.look(&hot, 200).is_none());
-        assert!(b.look(&[site("a.rs:1", 5)], 200).is_none());
-        assert!(b.look(&hot, 200).is_none());
+        assert!(b.look(&hot, 30).is_none());
+        assert!(b.look(&[site("a.rs:1", 5)], 30).is_none());
+        assert!(b.look(&hot, 30).is_none());
+    }
+
+    #[test]
+    fn alerts_are_reached_from_the_alert_pass() {
+        // `alerts` was written and never called; the alert pass must reach it.
+        let attention = include_str!("attention.rs");
+        assert!(
+            attention.contains("crate::repo_state::alerts("),
+            "attention::alerts_now does not call repo_state::alerts"
+        );
+        assert_eq!(DEFAULT_SPAWN_BUDGET, 30);
+        assert_eq!(DEFAULT_HTTP_BUDGET, 20);
+        // An episode's alert stands until the rate is back under the budget.
+        let mut b = Budget::of("HTTP is requested");
+        let hot = [site("x.rs:1", 40)];
+        b.look(&hot, 20);
+        b.look(&hot, 20);
+        b.look(&hot, 20);
+        assert!(b.standing().is_some_and(|t| t.contains("x.rs:1")));
+        b.look(&hot, 20);
+        assert!(b.standing().is_some());
+        b.look(&[site("x.rs:1", 3)], 20);
+        assert!(b.standing().is_none());
     }
 }

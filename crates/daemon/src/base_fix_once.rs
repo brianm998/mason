@@ -112,6 +112,10 @@ pub fn file_or_join(
                 .collect()
         })
         .unwrap_or_default();
+    // One task per red signature, check plus first error (task 3117): two errors of one check
+    // stay two causes, as the known-red ceiling counts them. The red-fix marker names the check
+    // and the base, so the red lane knows the task.
+    let sig = crate::redfix::signature(check, tip);
     if let Some(t) = open_for(&open, check, error) {
         add_evidence(d, t, &evidence(batch_id, tip, why));
         return Some(t);
@@ -119,7 +123,7 @@ pub fn file_or_join(
     d.emit(EventKind::TaskFiled {
         project: pid,
         title: mason_testing::basered::title(check, short(tip), error),
-        body: body.to_string(),
+        body: format!("{}\n\n{}\n", body.trim_end(), crate::redfix::mark_line(&sig)),
         priority: Priority::Urgent,
         trust: TrustSource::Owner,
         explored: false,

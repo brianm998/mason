@@ -153,11 +153,7 @@ impl Judge for DaemonJudge {
     fn base_red(&self) -> Result<bool, String> {
         let w = self.d.world().map_err(|e| e.to_string())?;
         let reds = self.d.store.base_reds().map_err(|e| e.to_string())?;
-        Ok(reds.iter().any(|b| {
-            w.tasks
-                .get(&TaskId(b.task))
-                .is_some_and(|t| t.project == self.pid)
-        }))
+        Ok(live_base_red(&reds, &w, self.pid))
     }
 
     fn ci(&self, sha: &str) -> Result<Ci, String> {
@@ -216,6 +212,35 @@ impl Judge for DaemonJudge {
         Ok(crate::owneraction::gate(&self.d, self.pid, &names)
             .err()
             .map(|m| format!("missing secret {} (task #{})", m.name, m.task)))
+    }
+}
+
+/// Whether a task of the project that is still going waits on a red base. A row left by a
+/// task that ended (canceled, landed) or that no longer exists says nothing about the base now.
+fn live_base_red(reds: &[mason_store::BaseRedWait], w: &World, pid: ProjectId) -> bool {
+    reds.iter().any(|b| {
+        w.tasks
+            .get(&TaskId(b.task))
+            .is_some_and(|t| t.project == pid && !t.state.is_terminal())
+    })
+}
+
+/// Called from the sweep: delete the base-red rows of tasks that ended or are unknown. The wait
+/// loop leaves its row when the task goes (a restarted daemon resumes from it), so nothing else
+/// would ever remove it.
+pub fn prune_dead_base_reds(d: &Arc<Daemon>) {
+    let Ok(w) = d.world() else { return };
+    let alive = move |t: u64| {
+        w.tasks
+            .get(&TaskId(t))
+            .is_some_and(|t| !t.state.is_terminal())
+    };
+    match d.store.prune_base_reds(alive) {
+        Ok(gone) if !gone.is_empty() => {
+            tracing::info!(?gone, "dropped base-red rows of tasks that ended")
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!("cannot prune base-red rows: {e}"),
     }
 }
 
@@ -1027,6 +1052,101 @@ fn enc(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn red_of(task: u64) -> mason_store::BaseRedWait {
+        mason_store::BaseRedWait {
+            task,
+            suite: "exit-scripts".into(),
+            kind: "nameless".into(),
+            first_error: String::new(),
+            base: "abc".into(),
+            text: String::new(),
+            at_ms: 1,
+        }
+    }
+
+    fn world_of(tasks: &[(u64, u64, State)]) -> World {
+        let mut w = World::new();
+        for &(id, project, state) in tasks {
+            w.tasks.insert(
+                TaskId(id),
+                Task {
+                    id: TaskId(id),
+                    project: ProjectId(project),
+                    title: String::new(),
+                    body: String::new(),
+                    priority: Priority::Normal,
+                    trust: TrustSource::Owner,
+                    enqueued_at: Timestamp(0),
+                    state_entered_at: Timestamp(0),
+                    state,
+                    activity: Activity::Idle,
+                    landed: None,
+                    explored: false,
+                    blockers: Default::default(),
+                    needed: Default::default(),
+                    not_before: None,
+                    paused: false,
+                    failures: 0,
+                    attempts: Default::default(),
+                    decision: None,
+                    cancel_keeps_branch: false,
+                    failure: None,
+                    failure_class: None,
+                    failure_cause: None,
+                    def: String::new(),
+                    step: String::new(),
+                    step_attempts: Default::default(),
+                    route: None,
+                    explore_returns: 0,
+                    approved: false,
+                    approved_text: None,
+                    force_explore: false,
+                    refine: None,
+                    split_into: vec![],
+                    started_at: None,
+                    state_log: vec![],
+                },
+            );
+        }
+        w
+    }
+
+    #[test]
+    fn a_base_red_row_of_a_canceled_task_does_not_make_the_base_red() {
+        let w = world_of(&[(7, 1, State::Canceled)]);
+        assert!(!live_base_red(&[red_of(7)], &w, ProjectId(1)));
+    }
+
+    #[test]
+    fn a_base_red_row_of_a_landed_task_does_not_make_the_base_red() {
+        let w = world_of(&[(7, 1, State::Landed)]);
+        assert!(!live_base_red(&[red_of(7)], &w, ProjectId(1)));
+    }
+
+    #[test]
+    fn a_base_red_row_of_a_live_task_of_the_project_makes_the_base_red() {
+        let w = world_of(&[(7, 1, State::Testing)]);
+        assert!(live_base_red(&[red_of(7)], &w, ProjectId(1)));
+    }
+
+    #[test]
+    fn a_base_red_row_of_a_live_task_of_another_project_does_not() {
+        let w = world_of(&[(7, 2, State::Testing)]);
+        assert!(!live_base_red(&[red_of(7)], &w, ProjectId(1)));
+    }
+
+    #[test]
+    fn a_base_red_row_of_an_unknown_task_does_not() {
+        let w = world_of(&[(7, 1, State::Testing)]);
+        assert!(!live_base_red(&[red_of(99)], &w, ProjectId(1)));
+    }
+
+    #[test]
+    fn a_dead_row_beside_a_live_one_still_leaves_the_base_red() {
+        let w = world_of(&[(7, 1, State::Canceled), (8, 1, State::Testing)]);
+        assert!(live_base_red(&[red_of(7), red_of(8)], &w, ProjectId(1)));
+    }
 
     #[test]
     fn the_notes_commands_are_the_same_calls_as_the_routes() {

@@ -75,7 +75,55 @@ impl std::fmt::Display for Transport {
     }
 }
 
+type CallLog = std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>;
+static CALLS: Mutex<Option<CallLog>> = Mutex::new(None);
+static CALL_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count one HTTP request against the call site that asked for it.
+#[track_caller]
+pub fn count_call() {
+    let at = std::panic::Location::caller();
+    CALL_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    let minute = std::time::Duration::from_secs(60);
+    let mut g = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let v = g
+        .get_or_insert_with(Default::default)
+        .entry((at.file(), at.line()))
+        .or_default();
+    v.retain(|t| now.duration_since(*t) < minute);
+    v.push(now);
+}
+
+/// HTTP requests made in the last minute by call site (`file:line`), most first; the same
+/// shape as `git::spawns_per_minute`.
+pub fn calls_per_minute() -> Vec<(String, usize)> {
+    let now = std::time::Instant::now();
+    let minute = std::time::Duration::from_secs(60);
+    let g = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(String, usize)> = g
+        .iter()
+        .flatten()
+        .map(|((f, l), v)| {
+            let n = v
+                .iter()
+                .filter(|t| now.duration_since(**t) < minute)
+                .count();
+            (format!("{f}:{l}"), n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// HTTP requests made since the process began.
+pub fn call_total() -> u64 {
+    CALL_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub trait Http: Send + Sync {
+    #[track_caller]
     fn send(&self, r: &Request) -> Result<Response, Transport>;
 
     /// Like [`Http::send`], but a 2xx answer's body is written byte for byte to `dest` (the
@@ -173,16 +221,19 @@ impl Curl {
 }
 
 impl Http for Curl {
+    #[track_caller]
     fn send(&self, r: &Request) -> Result<Response, Transport> {
         self.fetch(r, None)
     }
 
+    #[track_caller]
     fn download(&self, r: &Request, dest: &std::path::Path) -> Result<Response, Transport> {
         // A non-2xx answer (a redirect, an error) is written to `dest` too: the caller reads
         // the headers and ignores the file then.
         self.fetch(r, Some(dest))
     }
 
+    #[track_caller]
     fn download_capped(
         &self,
         r: &Request,
@@ -206,6 +257,7 @@ enum Output<'a> {
 impl Curl {
     /// One request. With `out`, curl writes the body there (binary-safe) and the response's
     /// own body is empty.
+    #[track_caller]
     fn fetch(
         &self,
         r: &Request,
@@ -217,8 +269,10 @@ impl Curl {
     }
 
     /// `None`: only with [`Output::Capped`], the body is over its limit.
+    #[track_caller]
     fn run(&self, r: &Request, output: Output) -> Result<Option<Response>, Transport> {
         netguard::check(&r.url).map_err(|e| Transport(e.to_string()))?;
+        count_call();
         let github = is_github_api(&r.url);
         // `GET /rate_limit` is free (not charged to any quota) and says what the quota is, so it
         // is neither refused nor counted as a call.
@@ -525,5 +579,24 @@ mod tests {
         assert!(!is_github_api("http://127.0.0.1:8080/repos/a/b"));
         assert!(!is_github_api("https://api.github.com.evil.test/x"));
         assert!(!is_github_api("https://uploads.github.com/x"));
+    }
+
+    #[test]
+    fn calls_are_counted_per_call_site() {
+        let before = call_total();
+        for _ in 0..3 {
+            count_call();
+        }
+        count_call();
+        count_call();
+        assert_eq!(call_total() - before, 5);
+        let rates = calls_per_minute();
+        let sites: Vec<_> = rates
+            .iter()
+            .filter(|(a, _)| a.contains("http.rs"))
+            .collect();
+        // Three lines in this test: the loop's and each of the pair.
+        assert!(sites.len() >= 3, "{sites:?}");
+        assert!(sites.iter().map(|(_, n)| n).sum::<usize>() >= 5);
     }
 }

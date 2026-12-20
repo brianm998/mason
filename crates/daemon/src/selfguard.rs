@@ -59,7 +59,7 @@ pub fn nightly_hold(
     lift: Option<&Lift>,
     now: u64,
 ) -> Option<String> {
-    if !self_project || task.priority == Priority::Urgent {
+    if !self_project || task.priority == Priority::Urgent || crate::redfix::is_red_fix(task) {
         return None;
     }
     if lift.is_some_and(|l| l.live_at(now)) {

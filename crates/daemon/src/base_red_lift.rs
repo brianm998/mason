@@ -115,13 +115,22 @@ pub fn lift_base_red_with(
     probe: &dyn SuiteProbe,
 ) -> Option<String> {
     let p = d.project(pid)?.clone();
-    let row = d
+    // The reason with the trailer: the post-land freeze's, or else the post-land hold's (#3388).
+    let froze = d
         .store
         .freezes()
-        .ok()?
-        .into_iter()
-        .find(|f| f.project == p.id && f.source == "post-land")?;
-    let (froze_on, globs, suites) = parse_trailer_suites(&row.reason)?;
+        .ok()
+        .and_then(|fs| {
+            fs.into_iter()
+                .find(|f| f.project == p.id && f.source == "post-land")
+        })
+        .map(|f| f.reason);
+    let held = froze.is_none();
+    let reason = match froze {
+        Some(r) => r,
+        None => d.landing.post_land_hold(pid)?.reason,
+    };
+    let (froze_on, globs, suites) = parse_trailer_suites(&reason)?;
     if (globs.is_empty() && suites.is_empty()) || base.is_empty() || base == froze_on {
         return None;
     }
@@ -154,7 +163,14 @@ pub fn lift_base_red_with(
             Err(_) => green = false,
         }
     }
-    if !green || !d.store.clear_freeze(&p.id).unwrap_or(false) {
+    if !green {
+        return None;
+    }
+    if held {
+        if !d.landing.lift_post_land_hold_stored(d, pid) {
+            return None;
+        }
+    } else if !d.store.clear_freeze(&p.id).unwrap_or(false) {
         return None;
     }
     let note = format!(

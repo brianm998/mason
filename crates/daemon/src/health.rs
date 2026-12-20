@@ -419,6 +419,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     })
                     .collect(),
                 remote: crate::remote_runs::open_of(&d.cfg.hosts_dir(), t.id.0, now),
+                stale_polls: crate::remote_runs::polled_stale_of(&d.cfg.hosts_dir(), t.id.0, now)
+                    .into_iter()
+                    .map(|(id, _, age)| (id, age))
+                    .collect(),
             });
             // A landing's CI time in which jobs completed; only a CI started in this landing
             // state counts.

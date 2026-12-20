@@ -425,7 +425,19 @@ fn serve(dir: &Path, stream: std::net::TcpStream) {
         ("GET", ["repos", _, _, "actions", "runs", n, "artifacts"])
             if dir.join(format!("artifacts-{n}.json")).exists() =>
         {
-            let list = read_json(&dir.join(format!("artifacts-{n}.json")), json!([]));
+            let mut list = read_json(&dir.join(format!("artifacts-{n}.json")), json!([]));
+            // The reader downloads from `archive_download_url`, as GitHub lists it: fill it in
+            // for an entry the file gives only an id.
+            if let Some(a) = list.as_array_mut() {
+                for e in a.iter_mut() {
+                    if e.get("archive_download_url").is_none() {
+                        let id = e["id"].as_u64().unwrap_or(0);
+                        e["archive_download_url"] = json!(format!(
+                            "http://{host}/repos/o/r/actions/artifacts/{id}/zip"
+                        ));
+                    }
+                }
+            }
             let c = list.as_array().map_or(0, Vec::len);
             reply(
                 &mut out,

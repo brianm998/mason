@@ -122,12 +122,21 @@ fn a_second_identical_failure_on_the_same_head_and_base_is_not_retried() {
 #[test]
 fn a_branch_the_retry_itself_made_at_the_base_is_not_a_change() {
     let (_s, d) = world();
+    // Stop all dispatch, so no step the retry starts runs between the two passes.
+    mason_daemon::attention::pause(&d, "", "all", "test", 3600).unwrap();
     let t = failed(&d, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 1);
     let w = d.world().unwrap();
     let p = d.project(w.tasks[&t].project).unwrap();
-    mason_landing::git::run(&p.path, &["branch", &p.branch(t.0), &p.base]).unwrap();
+    mason_landing::git::run(&p.path, &["branch", "-f", &p.branch(t.0), &p.base]).unwrap();
+    let head = mason_landing::git::run(&p.path, &["rev-parse", &p.branch(t.0)]).unwrap();
+    let base = mason_landing::git::run(&p.path, &["rev-parse", &p.base]).unwrap();
+    assert_eq!(
+        head.trim(),
+        base.trim(),
+        "the task branch head is not the base tip before the second pass"
+    );
     fail_again(&d, t, "something went sideways", FailCause::LandingService);
     pass(&d);
     assert_eq!(retries(&d, t), 1, "the branch is at the base: nothing changed");

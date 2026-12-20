@@ -95,6 +95,9 @@ pub struct Candidate {
     pub difficult: bool,
     /// Its risk class (#3025). A task that is `untested` is `Never` whatever this says.
     pub risk: Risk,
+    /// The task fixes a red on the base. While any waiting task does, only red fixes form
+    /// batches, at once and without the window, and they form before everything else.
+    pub red: bool,
 }
 
 impl Candidate {
@@ -335,6 +338,12 @@ pub fn form_batch_d(
 ) -> Formation {
     if waiting.is_empty() {
         return Formation::Empty;
+    }
+    // A red fix is fixed right away: red fixes batch with each other and nothing else, and
+    // nobody waits for the window or for other tasks to arrive.
+    if waiting.iter().any(|c| c.red) {
+        let red: Vec<Candidate> = waiting.iter().filter(|c| c.red).cloned().collect();
+        return Formation::Form(select(&red, max_size, difficult_max));
     }
     let oldest = waiting.iter().map(|c| c.ready_at).min().unwrap_or(now);
     let due = oldest.saturating_add(window.as_secs());
@@ -1962,6 +1971,46 @@ mod tests {
             },
             ..cand(id, id, 0)
         }
+    }
+
+    fn red(id: u64, rank: u64, ready_at: u64) -> Candidate {
+        Candidate {
+            red: true,
+            ..cand(id, rank, ready_at)
+        }
+    }
+
+    #[test]
+    fn a_ready_red_fix_forms_a_batch_of_its_own_ahead_of_older_waiting_work() {
+        let w = [cand(1, 1, 0), cand(2, 2, 0), red(3, 3_000_000_000, 90)];
+        // Open window and tasks on their way: a red fix still forms now, alone.
+        assert_eq!(
+            form_batch(&w, 100, Duration::from_secs(600), 10, 3),
+            Formation::Form(vec![3])
+        );
+    }
+
+    #[test]
+    fn red_fixes_batch_together_and_never_with_other_work() {
+        let w = [cand(1, 1, 0), red(2, 2, 0), cand(3, 3, 0), red(4, 4, 0)];
+        assert_eq!(
+            form_batch(&w, 100, Duration::ZERO, 10, 0),
+            Formation::Form(vec![2, 4])
+        );
+        // The others form once the red fixes have left the queue.
+        let left = [w[0].clone(), w[2].clone()];
+        assert_eq!(
+            form_batch(&left, 100, Duration::ZERO, 10, 0),
+            Formation::Form(vec![1, 3])
+        );
+    }
+
+    #[test]
+    fn planned_groups_put_the_red_fix_first_and_no_group_mixes_it() {
+        let w = [cand(1, 1, 0), red(2, 2, 0), cand(3, 3, 0)];
+        let g = plan_groups_d(&w, 100, Duration::ZERO, 10, 0, DEFAULT_DIFFICULT_MAX);
+        assert_eq!(g[0].tasks, vec![2]);
+        assert!(g[1..].iter().all(|g| !g.tasks.contains(&2)));
     }
 
     #[test]

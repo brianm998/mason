@@ -101,6 +101,12 @@ fn parse_catalogue(text: &str) -> Option<Vec<ModelInfo>> {
                     .get("default_reasoning_level")
                     .and_then(Value::as_str)
                     .map(String::from),
+                description: m
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|d| d.lines().next().unwrap_or("").trim().to_string())
+                    .unwrap_or_default(),
+                context_window: m.get("context_window").and_then(Value::as_u64),
                 slug,
             };
             Some((
@@ -591,6 +597,7 @@ impl AgentAdapter for CodexAdapter {
                 .map(|m| m.slug.clone())
                 .collect(),
             model_efforts: cat.map(|c| c.to_vec()).unwrap_or_default(),
+            ..Default::default()
         }
     }
 

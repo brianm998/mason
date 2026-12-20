@@ -268,14 +268,27 @@ pub fn pass_at(d: &Arc<Daemon>, now: u64) -> Vec<Ran> {
     out
 }
 
+/// Whether a fetch that started at `last` is recent enough, at `now`, that another is not
+/// wanted: the poll shares it.
+pub fn fetched_within(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    age: std::time::Duration,
+) -> bool {
+    last.is_some_and(|started| now.saturating_duration_since(started) < age)
+}
+
 fn watch(
     d: &Arc<Daemon>,
     pid: mason_core::ProjectId,
     p: &crate::config::ProjectCfg,
     now: u64,
 ) -> Option<Ran> {
-    let _ = d.fetch_remote(pid);
-    let tip = git::rev_parse(&p.path, &p.base_ref()).ok()?;
+    // The definition watcher fetches every `fetch_interval`; this pass shares that fetch.
+    let _ = d.fetch_remote_if_older_than(pid, d.cfg.fetch_interval);
+    // The ref files say the tip without a process; git is asked only when they cannot.
+    let tip = crate::file_hold::read_ref(&p.path, &p.base_ref())
+        .or_else(|| git::rev_parse(&p.path, &p.base_ref()).ok())?;
     let mut w = d.landing.outside_watch(pid);
     let save = |w: &Watch| d.landing.set_outside_watch(pid, w.clone());
     // An alert stands while the ledger still holds a red seen at its tip.
@@ -292,7 +305,7 @@ fn watch(
         }
     }
     // The first look, or a rewritten history: nothing to judge, only a place to start from.
-    if w.last.is_empty() || !git::is_ancestor(&p.path, &w.last, &tip) {
+    if w.last.is_empty() || (w.last != tip && !git::is_ancestor(&p.path, &w.last, &tip)) {
         w.last = tip;
         w.noticed = None;
         w.tries = 0;
@@ -393,6 +406,30 @@ mod tests {
     fn a_test_without_a_block_takes_the_runs_first_error() {
         let g = signatures(&names(&["x", "y"]), "", "error: boom");
         assert_eq!(g, vec![("error: boom".to_string(), names(&["x", "y"]))]);
+    }
+
+    #[test]
+    fn one_fetch_per_project_per_pass() {
+        use std::time::{Duration, Instant};
+        // Nine projects, many passes inside one fetch interval: each project is fetched once, by
+        // whoever comes first; the later passes (and the other callers) share that fetch.
+        let every = Duration::from_secs(120);
+        let t0 = Instant::now();
+        let mut last: Vec<Option<Instant>> = vec![None; 9];
+        let mut fetches = 0;
+        for pass in 0..10u64 {
+            let now = t0 + Duration::from_secs(10 * pass);
+            for l in last.iter_mut() {
+                if !fetched_within(*l, now, every) {
+                    fetches += 1;
+                    *l = Some(now);
+                }
+            }
+        }
+        assert_eq!(fetches, 9);
+        // Past the interval the next pass fetches again, once per project.
+        let later = t0 + Duration::from_secs(10 * 9 + 120);
+        assert!(last.iter().all(|l| !fetched_within(*l, later, every)));
     }
 
     #[test]

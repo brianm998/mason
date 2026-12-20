@@ -616,6 +616,7 @@ impl AgentAdapter for ClaudeAdapter {
             read_only_mode: true,
             model_on_resume: true,
             models: vec!["opus".into(), "sonnet".into(), "haiku".into()],
+            model_facts: claude_model_facts(),
             ..Default::default()
         }
     }
@@ -1889,8 +1890,57 @@ pub fn final_outcome(
     }
 }
 
+/// What is known of each Claude alias, as of 2026-12-20. Source: Anthropic's public model
+/// overview (docs.anthropic.com, "Models overview"); the aliases always name the newest model of
+/// the family. No prices are listed: this table has no source for them.
+const CLAUDE_FACTS: &[(&str, &str, u64)] = &[
+    (
+        "opus",
+        "Most capable: deep reasoning and long, difficult work.",
+        200_000,
+    ),
+    (
+        "sonnet",
+        "Balanced: strong coding at moderate speed.",
+        200_000,
+    ),
+    (
+        "haiku",
+        "Fastest and lightest: quick, simple work.",
+        200_000,
+    ),
+];
+
+fn claude_model_facts() -> Vec<mason_adapter_api::ModelFact> {
+    CLAUDE_FACTS
+        .iter()
+        .map(|(slug, d, w)| mason_adapter_api::ModelFact {
+            slug: (*slug).into(),
+            description: (*d).into(),
+            context_window: Some(*w),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_claude_model_has_a_description() {
+        use mason_adapter_api::AgentAdapter;
+        let caps =
+            super::ClaudeAdapter::new("claude", "mason-mcp", std::env::temp_dir()).capabilities();
+        assert!(!caps.models.is_empty());
+        for m in &caps.models {
+            let f = caps
+                .model_facts
+                .iter()
+                .find(|f| &f.slug == m)
+                .unwrap_or_else(|| panic!("no facts for {m}"));
+            assert!(!f.description.trim().is_empty(), "{m} has no description");
+            assert!(f.context_window.is_some_and(|w| w > 0));
+        }
+    }
+
     #[test]
     fn claude_models_are_strongest_first() {
         use mason_adapter_api::AgentAdapter;

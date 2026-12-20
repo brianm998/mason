@@ -1118,6 +1118,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
@@ -1753,6 +1754,7 @@ mod tests {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         let mut promoted = false;

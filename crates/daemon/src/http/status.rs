@@ -73,6 +73,11 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     .take(8)
                     .map(|(at, n)| json!({"at": at, "per_minute": n}))
                     .collect::<Vec<_>>(),
+                "http_calls": mason_adapter_api::http::calls_per_minute()
+                    .into_iter()
+                    .take(8)
+                    .map(|(at, n)| json!({"at": at, "per_minute": n}))
+                    .collect::<Vec<_>>(),
                 "tasks": counts,
                 "jobs": d2.job_count(),
                 "max_concurrent": d2.cfg.max_concurrent,

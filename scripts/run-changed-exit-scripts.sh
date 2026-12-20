@@ -20,7 +20,11 @@
 # A script killed at the per-script limit (#1291): in an agent's check (MASON_EXIT_IN_CHECK=1, set
 # by the daemon) it is `NOT RUN sNNN (over N s, too slow for a check)`, counted as not run, and
 # does not make the run red. Anywhere else (a test step, a landing run) it is `FAIL sNNN (over N s)`.
-# A script cut short because the run's time budget left it less than the limit is a FAIL either way.
+# A script cut short because the run's time budget left it less than the limit proved nothing (it
+# was only slow, or the runner was busy): it is `FAIL sNNN (not run: out of time; cut at the run's
+# time budget after N s ...)`, counted as not run like the scripts that never started, so a base or
+# landing run holds and runs again instead of being read as a red script. Only the script's own limit
+# kills it as `FAIL sNNN (over N s)`.
 #
 # MASON_TESTS_ALREADY_RAN (set by the daemon when the cargo-workspace suite runs in the same check
 # or test step, #1291) is read by the scripts themselves: they leave out their own cargo-test parts.
@@ -254,6 +258,13 @@ for s in $selected; do
       echo "NOT RUN $id (over $this s, too slow for a check)"
       tail -n 30 "$log" | sed 's/^/    | /'
       notrun=$((notrun + 1))
+      continue
+    fi
+    if [ "$killed" -eq 1 ] && [ "$this" != "$limit" ]; then
+      echo "FAIL $id (not run: out of time; cut at the run's time budget after $this s; run the check again to continue)"
+      tail -n 30 "$log" | sed 's/^/    | /'
+      notrun=$((notrun + 1))
+      fail=1
       continue
     fi
     if [ "$rc" -eq 124 ]; then echo "FAIL $id (over $this s)"; else echo "FAIL $id"; fi
