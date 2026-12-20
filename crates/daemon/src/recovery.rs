@@ -400,6 +400,16 @@ pub fn repaired_before(d: &Daemon, task: u64, signature: &str) -> bool {
 
 static REPAIRING: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether a repair session of `task` runs in `d` now.
+pub fn repairing(d: &Daemon, task: u64) -> bool {
+    let sc = d.cfg.data_dir.display().to_string();
+    REPAIRING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r.0 == sc && r.1 == task)
+}
+
 struct Repairing(String, u64);
 
 impl Repairing {

@@ -156,6 +156,21 @@ pub struct Applied {
     pub proof_hold: Option<String>,
 }
 
+/// A project's name goes to nodes as it is, and a node takes only a [`crate::node_run::safe_name`]
+/// there: refuse a name it would refuse, at registration, not at the first node run.
+fn check_node_safe_id(id: &str) -> Result<(), Refusal> {
+    if crate::node_run::safe_name(id) {
+        return Ok(());
+    }
+    Err((
+        400,
+        format!(
+            "the project id {id:?} must be letters, digits, `.`, `_` and `-` (at most 120, not \
+             starting with a dot): nodes refuse any other project name"
+        ),
+    ))
+}
+
 /// `POST /onboarding/apply`, up to and including registration. Every refusal comes before
 /// anything is written.
 pub fn apply(d: &std::sync::Arc<Daemon>, body: &Value) -> Result<Applied, Refusal> {
@@ -164,6 +179,7 @@ pub fn apply(d: &std::sync::Arc<Daemon>, body: &Value) -> Result<Applied, Refusa
     refuse_registered(d, &path)?;
     let det = mason_onboard::detect::detect(&path).map_err(|e| (400, e))?;
     let id = flags.id.clone().unwrap_or_else(|| project_id(&det.id));
+    check_node_safe_id(&id)?;
     if d.project_id_by_name(&id).is_some() {
         return Err((
             409,
@@ -237,4 +253,20 @@ pub fn apply(d: &std::sync::Arc<Daemon>, body: &Value) -> Result<Applied, Refusa
         prove: !flags.no_prove,
         proof_hold,
     })
+}
+
+#[cfg(test)]
+mod node_safe_id_tests {
+    use super::check_node_safe_id;
+
+    #[test]
+    fn a_project_id_a_node_would_refuse_is_refused_at_registration() {
+        assert!(check_node_safe_id("mason").is_ok());
+        assert!(check_node_safe_id("star-2_x.y").is_ok());
+        for bad in ["a b", "a/b", "a~b", ".x", "", "é"] {
+            let (code, why) = check_node_safe_id(bad).unwrap_err();
+            assert_eq!(code, 400, "{bad:?}");
+            assert!(why.contains("nodes refuse"), "{why}");
+        }
+    }
 }
