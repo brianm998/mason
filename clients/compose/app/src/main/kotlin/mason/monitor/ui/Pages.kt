@@ -425,7 +425,7 @@ fun TaskDetailPage(model: MonitorModel, id: Long) {
  */
 @Composable
 internal fun PriorityRow(model: MonitorModel, id: Long, level: String, canSet: Boolean) {
-    val word = TaskPriority.word(level)
+    val word = TaskPriority.label(level)
     if (word.isEmpty()) return
     val theme = LocalTheme.current
     var open by remember { mutableStateOf(false) }
@@ -436,9 +436,9 @@ internal fun PriorityRow(model: MonitorModel, id: Long, level: String, canSet: B
             Box {
                 Link(word, modifier = Modifier.testTag("detail:priority:menu").semantics { contentDescription = "Priority $level, change" }) { open = true }
                 androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                    for (l in TaskPriority.levels) {
+                    for (l in TaskPriority.LEVELS) {
                         androidx.compose.material3.DropdownMenuItem(
-                            text = { Text(TaskPriority.word(l) + if (l == level) " ✓" else "", style = theme.small(color = theme.text)) },
+                            text = { Text(TaskPriority.label(l) + if (l == level) " ✓" else "", style = theme.small(color = theme.text)) },
                             onClick = { open = false; if (l != level) model.setPriority(id, l) },
                             modifier = Modifier.testTag("detail:priority:$l"),
                         )

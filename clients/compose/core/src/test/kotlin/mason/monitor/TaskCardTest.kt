@@ -248,14 +248,14 @@ class TaskCardTest {
         assertEquals("Normal", n.priorityShown(TaskCardSize.M))
         for (l in listOf("urgent", "high", "low")) {
             val c = TaskCardContent(priority = l)
-            for (size in TaskCardSize.entries) assertEquals(TaskPriority.word(l), c.priorityShown(size))
+            for (size in TaskCardSize.entries) assertEquals(TaskPriority.label(l), c.priorityShown(size))
         }
     }
 
     @Test fun fitStillHoldsTheKeyLine() {
         for (size in TaskCardSize.entries) {
             val plain = TaskCardLayout.fit(full(), size)
-            for (l in TaskPriority.levels) {
+            for (l in TaskPriority.LEVELS) {
                 val f = TaskCardLayout.fit(full().copy(priority = l), size)
                 assertEquals(plain, f, "${size.name} $l")
             }

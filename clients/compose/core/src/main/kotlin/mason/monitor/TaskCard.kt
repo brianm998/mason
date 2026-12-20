@@ -49,14 +49,6 @@ enum class TaskCardSize(val width: Double, val height: Double) {
     }
 }
 
-/** The four task priorities, most urgent first (the words of `TaskRow.priority`). */
-object TaskPriority {
-    val levels = listOf("urgent", "high", "normal", "low")
-
-    /** "Urgent", "High", "Normal", "Low"; "" for anything else. */
-    fun word(level: String): String = if (level in levels) level.replaceFirstChar { it.uppercase() } else ""
-}
-
 /** One link on a card: a task and its state ("" when not known). */
 data class TaskCardLink(val id: Long, val state: String = "") {
     /** "#12" or "#12 (landed)". */
@@ -106,7 +98,7 @@ data class TaskCardContent(
     val priority: String = "",
 ) {
     /** The level's word ("Urgent", "High", "Normal", "Low"), "" when unknown. */
-    val priorityWord: String get() = TaskPriority.word(priority)
+    val priorityWord: String get() = TaskPriority.label(priority)
 
     /** The word the key line shows at [size]: Normal stays quiet at XS and S; "" for none. XS draws a mark instead of the word. */
     fun priorityShown(size: TaskCardSize): String =
