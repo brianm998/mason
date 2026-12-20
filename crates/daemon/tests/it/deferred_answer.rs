@@ -11,8 +11,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
+    world_with("")
+}
+
+fn world_with(extra: &str) -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
-    s.write_project("scratch", "true", "");
+    s.write_project("scratch", "true", extra);
     let d = s.start();
     attention::pause(&d, "", "claims", "test", 3600).unwrap();
     (s, d)
@@ -190,7 +194,9 @@ fn a_replaced_card_ends_the_wait_with_an_alert() {
 
 #[test]
 fn a_canceled_blocker_ends_the_wait_and_recovery_is_not_asked() {
-    let (_s, d) = world();
+    // Diagnosis and retry are off: a background diagnosis session started by `fail` would race
+    // the cancel and could log a recovery row of its own, changing the count asserted below.
+    let (_s, d) = world_with("auto_retry = false\ndiagnose = false");
     let (t, b, hash) = setup(&d);
     let before = d.store.recoveries(Some(t.0)).unwrap().len();
     assert_eq!(defer(&d, t, "1", &hash, b.0).0, 200);
