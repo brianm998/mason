@@ -1578,6 +1578,7 @@ pub fn queued_move(
     }
     let (d, project) = (d.clone(), project.to_string());
     Some(crate::remote::NodeMove {
+        key: format!("{project} task {task:?} suite {}", suite.name),
         after: Duration::from_secs(cfg.queued_move_after_s),
         room: Arc::new(move || {
             crate::place::node_room_for(&d, &project, task, &suite)
@@ -1622,6 +1623,7 @@ pub fn queued_check_move(
     let (d, project) = (d.clone(), project.to_string());
     let after = Duration::from_secs(cfg.queued_move_after_s);
     Some(crate::remote::NodeMove {
+        key: format!("{project} task {task:?} suite {}", suite.name),
         after,
         room: Arc::new(move || {
             let data = d.cfg.data_dir.to_string_lossy().to_string();

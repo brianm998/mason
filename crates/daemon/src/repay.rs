@@ -14,6 +14,10 @@
 //!
 //! The run is task work: it takes the rank of the task's test step and is never stopped for
 //! waiting work. One repay task is open per debt: asking again names it.
+//!
+//! The debt budget (#3301) keeps a share of the local slots and runner units for repay runs while
+//! they wait, however much task work is queued ([`share_at`]); [`file_due`] files as many repay
+//! tasks as that share can run, and files a failed one again after a backoff.
 
 use crate::daemon::Daemon;
 use crate::jobs::Ctx;
@@ -62,10 +66,178 @@ pub fn open_task_for(d: &Daemon, debt: u64) -> Option<u64> {
     ids.first().copied()
 }
 
+/// The task override that marks a failed repay task the daemon canceled to file a fresh one.
+pub const RETRIED: &str = "repay.retried";
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// The wait before a failed repay task is filed again, by how many repay tasks the debt has had:
+/// `base_h` hours after the first, doubling with each, at most eight times `base_h` (6 h, 12 h,
+/// 24 h, 48 h).
+pub fn backoff_ms(attempts: u32, base_h: u64) -> u64 {
+    let doublings = attempts.saturating_sub(1).min(3);
+    base_h.max(1).saturating_mul(HOUR_MS) << doublings
+}
+
+/// What to do about a debt that has had repay tasks before (#3301).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// Leave it: the owner canceled the last one, or it is not over.
+    Never,
+    /// Not yet: the backoff ends at this time (epoch ms).
+    At(u64),
+    /// File a new one now.
+    Now,
+}
+
+/// The decision for a debt whose latest repay task is in `state` since `entered_ms`, after
+/// `attempts` repay tasks. A failed one is filed again once the backoff has passed; one the owner
+/// canceled never is (the Pay button still works); one the daemon canceled for a retry is filed
+/// again at once. `now` is the clock.
+pub fn retry_decision(
+    state: State,
+    entered_ms: u64,
+    attempts: u32,
+    retried: bool,
+    now: u64,
+    base_h: u64,
+) -> Retry {
+    match state {
+        State::Failed => {
+            let at = entered_ms.saturating_add(backoff_ms(attempts, base_h));
+            if now >= at {
+                Retry::Now
+            } else {
+                Retry::At(at)
+            }
+        }
+        State::Canceled if retried => Retry::Now,
+        _ => Retry::Never,
+    }
+}
+
+/// The share of capacity held for debt work now, and why (#3301).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Share {
+    pub share: f64,
+    pub night: bool,
+    pub open: u64,
+    pub busy: bool,
+}
+
+impl Share {
+    /// The sentence `mason debt list` and `mason status` show, e.g.
+    /// "night, 1,050 open: 0.60 of slots for debt".
+    pub fn line(&self) -> String {
+        let mut why = vec![if self.night { "night" } else { "day" }.to_string()];
+        if self.busy {
+            why.push("queue busy".to_string());
+        }
+        format!(
+            "{}, {} open: {:.2} of slots for debt",
+            why.join(", "),
+            thousands(self.open),
+            self.share
+        )
+    }
+
+    /// The share as whole percent of units, for the scheduler.
+    pub fn pct(&self) -> u32 {
+        (self.share * 100.0).round().clamp(0.0, 100.0) as u32
+    }
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Is `now_ms` inside the night window, at a local offset of `offset_min` minutes from UTC?
+pub fn is_night(b: &crate::config::DebtBudget, now_ms: u64, offset_min: i32) -> bool {
+    let local = (now_ms / 60_000) as i64 + i64::from(offset_min);
+    let m = local.rem_euclid(1440) as u32;
+    let (s, e) = (b.night_start_min, b.night_end_min);
+    if s < e {
+        m >= s && m < e
+    } else {
+        m >= s || m < e
+    }
+}
+
+/// The share of capacity held for debt work (#3301): the base share of the time of day, grown
+/// linearly from the base at `scale_at` open debts to twice it at four times that, capped at
+/// `max_share`. While task work waits for more than is free (`busy`) it keeps `busy_floor` of the
+/// grown share, and never less than the base share. `now_ms` is the clock; `offset_min` the local
+/// offset from UTC.
+pub fn share_at(
+    b: &crate::config::DebtBudget,
+    now_ms: u64,
+    offset_min: i32,
+    open: u64,
+    busy: bool,
+) -> Share {
+    let night = is_night(b, now_ms, offset_min);
+    let base = if night {
+        b.min_share_night
+    } else {
+        b.min_share_day
+    };
+    let span = (3 * b.scale_at) as f64;
+    let over = open.saturating_sub(b.scale_at) as f64;
+    let factor = 1.0 + (over / span).min(1.0);
+    let grown = (base * factor).min(b.max_share).max(base);
+    let share = if busy {
+        (grown * b.busy_floor).max(base)
+    } else {
+        grown
+    };
+    Share {
+        share,
+        night,
+        open,
+        busy,
+    }
+}
+
+/// The share now, measured from the open debts and the local queue.
+pub fn current_share(d: &Daemon) -> Share {
+    let now = crate::daemon::now_ms();
+    let open = d.store.debts(None, true).map_or(0, |r| r.len() as u64);
+    let q = d.broker.debt_queue();
+    let busy = q.task_waiting as u32 > q.free;
+    share_at(
+        &d.cfg.debt_budget,
+        now,
+        crate::localtime::offset_min_at(now),
+        open,
+        busy,
+    )
+}
+
+/// How many repay tasks may be open: what the reserved share can run, at least the configured
+/// `max_repay_tasks`.
+pub fn task_limit(configured: usize, share: f64, slots: u32) -> usize {
+    configured.max((share * f64::from(slots)).floor() as usize)
+}
+
+/// Hand the scheduler the current share (`None` while there is no debt) and return it.
+pub fn apply_share(d: &Daemon) -> Share {
+    let sh = current_share(d);
+    d.broker.set_debt_share((sh.open > 0).then(|| sh.pct()));
+    sh
+}
+
 /// File repay tasks for debts still open `repay_after` after their task landed, oldest first,
-/// while fewer than `max_repay_tasks` repay tasks are open (#3141, throughput plan D4). A debt
-/// whose earlier repay task failed or was canceled is left to the owner's Pay button. Returns
-/// the tasks filed.
+/// while fewer than the budget's limit of repay tasks are open (`max_repay_tasks`, or what the
+/// reserved share can run: #3141, #3301). A debt whose repay task failed is filed again after a
+/// backoff; one the owner canceled is left to the owner's Pay button. Returns the tasks filed.
 pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
     let Ok(rows) = d.store.debts(None, true) else {
         return vec![];
@@ -73,6 +245,12 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
     let Ok(w) = d.world() else {
         return vec![];
     };
+    let share = apply_share(d);
+    let limit = task_limit(
+        d.cfg.max_repay_tasks,
+        share.share,
+        d.broker.debt_queue().slots,
+    );
     // A testing pause of scope `all` starts no new repay task while it is on (#3233).
     let paused = |project: &str| {
         d.project_id_by_name(project)
@@ -80,10 +258,18 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
             .is_some_and(|p| p.scope == "all")
     };
     let tasks: Vec<(u64, String)> = d.store.task_overrides_for_key(DEBT).unwrap_or_default();
+    let retried: std::collections::BTreeSet<u64> = d
+        .store
+        .task_overrides_for_key(RETRIED)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    // A failed repay task waits for its retry and holds no place.
     let is_open = |t: u64| {
         w.tasks
             .get(&TaskId(t))
-            .is_some_and(|x| !x.state.is_terminal())
+            .is_some_and(|x| !x.state.is_terminal() && x.state != State::Failed)
     };
     let mut open = tasks.iter().filter(|(t, _)| is_open(*t)).count();
     let now = crate::daemon::now_ms();
@@ -92,16 +278,36 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
     rows.sort_by_key(|r| r.id);
     let mut filed = vec![];
     for row in rows {
-        if open >= d.cfg.max_repay_tasks {
+        if open >= limit {
             break;
         }
         if paused(&row.project) {
             continue;
         }
         let want = row.id.to_string();
-        // Open already, or tried before and left to the owner.
-        if tasks.iter().any(|(_, v)| *v == want) {
+        let mine: Vec<u64> = tasks
+            .iter()
+            .filter(|(_, v)| *v == want)
+            .map(|(t, _)| *t)
+            .collect();
+        // Open already.
+        if mine.iter().any(|t| is_open(*t)) {
             continue;
+        }
+        let mut to_cancel = None;
+        if let Some(last) = mine.iter().max().and_then(|t| w.tasks.get(&TaskId(*t))) {
+            // Tried before: only a failure (or a retry the daemon began) is filed again.
+            match retry_decision(
+                last.state,
+                last.state_entered_at.0,
+                mine.len() as u32,
+                retried.contains(&last.id.0),
+                now,
+                d.cfg.debt_budget.retry_backoff_h,
+            ) {
+                Retry::Now => to_cancel = (last.state == State::Failed).then_some(last.id),
+                Retry::At(_) | Retry::Never => continue,
+            }
         }
         let Some(landed) = crate::suites::debt_landed_at_ms(d, &row) else {
             continue;
@@ -109,11 +315,21 @@ pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
         if now.saturating_sub(landed) < after {
             continue;
         }
+        if let Some(old) = to_cancel {
+            // The failed task gives way to a fresh one; the mark tells it from the owner's cancel.
+            let _ = d
+                .store
+                .set_task_override(old.0, RETRIED, "1", "daemon", now);
+            let _ = d.emit(EventKind::Canceled {
+                task: old,
+                delete_branch: true,
+            });
+        }
         if let Some(t) = request(d, row.id, "auto repay")["repay_task"]
             .as_u64()
             .filter(|_| open_task_for(d, row.id).is_some())
         {
-            tracing::info!(debt = row.id, task = t, "filed a repay task for an old open debt");
+            tracing::info!(debt = row.id, task = t, retry = to_cancel.is_some(), "filed a repay task for an old open debt");
             filed.push(t);
             open += 1;
         }
@@ -278,7 +494,7 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     };
     let run = crate::suites::RepayRun {
         task: c.task,
-        rank,
+        rank: rank.repaying(),
         rev: fixed.then(|| head.clone()),
     };
     match crate::suites::pay_repay(d, debt, &run) {
@@ -395,6 +611,77 @@ mod tests {
             status: "open".into(),
             ..Default::default()
         }
+    }
+
+    use crate::config::DebtBudget;
+
+    const H: u64 = 3_600_000;
+    // 2026-12-19 12:00 UTC, a Saturday.
+    const NOON: u64 = 1_797_681_600_000;
+
+    #[test]
+    fn share_is_larger_at_night() {
+        let b = DebtBudget::default();
+        let day = share_at(&b, NOON, 0, 100, false);
+        let night = share_at(&b, NOON + 12 * H, 0, 100, false);
+        assert!(!day.night && night.night);
+        assert_eq!((day.share, night.share), (0.10, 0.40));
+        // The window wraps midnight and the local offset moves it: 12:00 UTC is 05:00 at -7 h.
+        assert!(share_at(&b, NOON, -7 * 60, 100, false).night);
+        assert!(!share_at(&b, NOON + 11 * H, -7 * 60, 100, false).night);
+        assert!(share_at(&b, NOON + 11 * H, -7 * 60, 100, false).share < 0.2);
+        assert_eq!(day.line(), "day, 100 open: 0.10 of slots for debt");
+    }
+
+    #[test]
+    fn share_scales_with_open_debts_and_caps() {
+        let b = DebtBudget::default();
+        let at = |open, night: bool| {
+            share_at(&b, NOON + if night { 12 * H } else { 0 }, 0, open, false).share
+        };
+        assert_eq!(at(0, false), 0.10);
+        assert_eq!(at(200, false), 0.10);
+        assert!((at(500, false) - 0.15).abs() < 1e-9);
+        assert!((at(800, false) - 0.20).abs() < 1e-9);
+        assert!((at(5000, false) - 0.20).abs() < 1e-9, "twice the base at most");
+        // Night: 0.40 doubles to 0.80 but max_share caps it.
+        assert!((at(300, true) - 0.4 * (1.0 + 100.0 / 600.0)).abs() < 1e-9);
+        assert_eq!(at(500, true), 0.60);
+        assert_eq!(at(1050, true), 0.60);
+        assert_eq!(share_at(&b, NOON + 12 * H, 0, 1050, false).line(), "night, 1,050 open: 0.60 of slots for debt");
+        // Busy: a fraction of the grown share, never below the base share.
+        let busy = share_at(&b, NOON + 12 * H, 0, 1050, true);
+        assert!((busy.share - 0.40).abs() < 1e-9, "{busy:?}");
+        let floor0 = DebtBudget { busy_floor: 0.0, ..b.clone() };
+        assert_eq!(share_at(&floor0, NOON, 0, 5000, true).share, 0.10);
+        // The reserved share sets how many repay tasks may be open, never fewer than configured.
+        assert_eq!(task_limit(3, 0.6, 10), 6);
+        assert_eq!(task_limit(3, 0.1, 10), 3);
+    }
+
+    #[test]
+    fn a_failed_repay_is_refiled_after_backoff() {
+        let t0 = NOON;
+        let at = |attempts, now| retry_decision(State::Failed, t0, attempts, false, now, 6);
+        assert_eq!(at(1, t0 + 6 * H - 1), Retry::At(t0 + 6 * H));
+        assert_eq!(at(1, t0 + 6 * H), Retry::Now);
+        assert_eq!(at(2, t0 + 11 * H), Retry::At(t0 + 12 * H));
+        assert_eq!(at(2, t0 + 12 * H), Retry::Now);
+        assert_eq!(backoff_ms(3, 6), 24 * H);
+        assert_eq!(backoff_ms(4, 6), 48 * H);
+        assert_eq!(backoff_ms(9, 6), 48 * H, "capped at 48 h");
+        // A retry the daemon began (it canceled the failed task) goes on at once.
+        assert_eq!(retry_decision(State::Canceled, t0, 2, true, t0, 6), Retry::Now);
+    }
+
+    #[test]
+    fn an_owner_canceled_repay_is_not_refiled() {
+        for now in [NOON, NOON + 100 * H, NOON + 10_000 * H] {
+            assert_eq!(retry_decision(State::Canceled, NOON, 1, false, now, 6), Retry::Never);
+        }
+        // Nor is one that is still going or already landed.
+        assert_eq!(retry_decision(State::Testing, NOON, 1, false, NOON + 99 * H, 6), Retry::Never);
+        assert_eq!(retry_decision(State::Landed, NOON, 1, false, NOON + 99 * H, 6), Retry::Never);
     }
 
     #[test]
