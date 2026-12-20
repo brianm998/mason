@@ -130,6 +130,7 @@ pub fn plist(o: &Opts) -> String {
 <!-- {MARKER} -->\n\
 <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{LABEL}</string>\n\
   <key>ProgramArguments</key>\n  <array>\n{args}  </array>\n\
+  <key>ProcessType</key>\n  <string>Interactive</string>\n\
   <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n\
   <key>StandardOutPath</key>\n  <string>{}</string>\n\
   <key>StandardErrorPath</key>\n  <string>{}</string>\n\
@@ -385,7 +386,7 @@ pub fn status(kind: Kind, home: &Path, data_dir: &Path, r: &dyn Runner) -> Vec<S
         Some(p) => format!("none alive (daemon.json names pid {p}, which is gone)"),
         None => "none (no daemon.json)".into(),
     };
-    vec![
+    let mut lines = vec![
         format!(
             "installed: {} ({})",
             if installed { "yes" } else { "no" },
@@ -398,7 +399,16 @@ pub fn status(kind: Kind, home: &Path, data_dir: &Path, r: &dyn Runner) -> Vec<S
         format!("loaded: {}", if loaded { "yes" } else { "no" }),
         format!("running: {}", if running { "yes" } else { "no" }),
         format!("daemon: {pid_text}"),
-    ]
+    ];
+    if kind == Kind::Launchd
+        && ours
+        && !std::fs::read_to_string(&path).is_ok_and(|t| t.contains("<key>ProcessType</key>"))
+    {
+        lines.push(
+            "warning: the plist has no ProcessType=Interactive, so launchd runs masond's children throttled (low priority, background I/O); run `mason service install` to rewrite it".into(),
+        );
+    }
+    lines
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -522,6 +532,24 @@ mod tests {
         assert!(p.contains("<key>KeepAlive</key>"));
         assert!(p.contains("masond.err.log"));
         assert!(p.contains(MARKER));
+    }
+
+    #[test]
+    fn plist_sets_process_type_interactive() {
+        let t = tempfile::tempdir().unwrap();
+        let o = opts(t.path());
+        assert!(plist(&o).contains("<key>ProcessType</key>\n  <string>Interactive</string>"));
+        let f = Fake::default();
+        install(Kind::Launchd, &o, &f).unwrap();
+        let ok = status(Kind::Launchd, t.path(), &o.data_dir, &f).join("\n");
+        assert!(!ok.contains("ProcessType"), "{ok}");
+        let path = unit_path(Kind::Launchd, t.path());
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("<key>ProcessType</key>", "<key>Other</key>");
+        std::fs::write(&path, old).unwrap();
+        let bad = status(Kind::Launchd, t.path(), &o.data_dir, &f).join("\n");
+        assert!(bad.contains("no ProcessType=Interactive"), "{bad}");
     }
 
     #[test]
