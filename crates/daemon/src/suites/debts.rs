@@ -1016,9 +1016,10 @@ pub fn settle_by_run(
     let Some(p) = d.project(pid).cloned() else {
         return 0;
     };
-    let Ok(rows) = d.store.debts(Some(project), true) else {
+    let Ok(rows) = d.store.debts(None, true) else {
         return 0;
     };
+    let rows: Vec<_> = rows.into_iter().filter(|r| r.project == project).collect();
     let def = d.current_def(pid);
     let tier = landing_tier(d, pid);
     let owed_by = |r: &mason_store::DebtRow| -> Vec<String> {

@@ -16618,7 +16618,7 @@ impl Runner {
             let results: Vec<crate::suites::RunSuite> = suites
                 .iter()
                 .map(|s| crate::suites::RunSuite {
-                    suite: s.name.clone(),
+                    suite: s.clone(),
                     failing: vec![],
                     green: true,
                 })
@@ -16652,15 +16652,15 @@ impl Runner {
             let results: Vec<crate::suites::RunSuite> = suites
                 .iter()
                 .map(|s| {
-                    let timed_out = r.timed_out.contains(&s.name);
+                    let timed_out = r.timed_out.contains(s);
                     crate::suites::RunSuite {
-                        suite: s.name.clone(),
+                        suite: s.clone(),
                         failing: if timed_out {
                             vec![]
                         } else {
-                            r.failing.get(&s.name).cloned().unwrap_or_default()
+                            r.failing.get(s).cloned().unwrap_or_default()
                         },
-                        green: !r.failed.contains(&s.name),
+                        green: !r.failed.contains(s),
                     }
                 })
                 .collect();
