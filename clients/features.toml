@@ -366,6 +366,7 @@ swift = "todo"
 compose = "done"
 ios = "todo"
 android = "todo"
+platform_reason = "Drawn by the client tasks that follow the TaskRow.priority protocol field, one per client"
 android_reason = "Drawn by #2585 (protocol and daemon first); the Swift, Compose and phone pages follow in their own tasks"
 
 [feature.task-priority-shown]
