@@ -366,7 +366,7 @@ swift = "done"
 compose = "todo"
 ios = "done"
 android = "done"
-platform_reason = "Drawn by #2585 (protocol and daemon first); the Swift monitor and the iPhone page have it, the Compose page follows in their own tasks"
+platform_reason = "Drawn by #2585 (protocol and daemon first); the Swift monitor has it first, the Compose and iPad pages and the phone page follow in their own tasks"
 
 [feature.task-priority-shown]
 description = "Every task card and the task page show the task's priority (Urgent, High, Normal, Low)"
