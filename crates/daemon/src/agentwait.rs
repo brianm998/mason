@@ -64,6 +64,8 @@ pub struct Inputs {
     pub running: Option<Where>,
     /// The check's request for a runner pool unit is not granted.
     pub waits_for_runner: bool,
+    /// The check is open but no run, no node job and no waiting request stands behind it (#3297).
+    pub nothing_running: Option<u64>,
     /// What GitHub's run says: `3 of 7 shards done`.
     pub activity: String,
     pub suites: Vec<AgentSuite>,
@@ -216,6 +218,24 @@ pub fn assemble(i: &Inputs, node_name: &dyn Fn(&str) -> String) -> Option<Wait> 
             ..Default::default()
         })
     });
+    if let (true, true, Some(since)) = (i.running.is_none(), queued.is_none(), i.nothing_running) {
+        let waited = c.waited_ms + i.now_ms.saturating_sub(since);
+        let summary = format!(
+            "{head} ({}) nothing is running this step: no live run, no waiting request, no node job, {}",
+            suites_text(&i.suites, &scope),
+            dur(waited)
+        );
+        return Some(Wait {
+            state: "waiting_check",
+            waited_s: waited / 1000,
+            check: n,
+            scope,
+            suites: i.suites.clone(),
+            detail: vec![summary.clone()],
+            summary,
+            ..Default::default()
+        });
+    }
     if i.running.is_none() {
         let q = queued?;
         let name = queue_name(&q.resource, node_name);
@@ -365,6 +385,17 @@ mod tests {
             check: Some(check("waiting")),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_step_with_no_run_and_no_wait_says_nothing_is_running() {
+        let mut i = base();
+        i.nothing_running = Some(0);
+        let w = assemble(&i, &name).unwrap();
+        assert!(w.summary.contains("nothing is running this step"), "{}", w.summary);
+        assert!(!w.summary.contains("queued"));
+        i.nothing_running = None;
+        assert!(assemble(&i, &name).is_none());
     }
 
     #[test]

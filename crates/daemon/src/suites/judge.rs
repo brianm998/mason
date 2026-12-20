@@ -878,17 +878,29 @@ pub(super) fn passed_names(results: &Results) -> Vec<String> {
 }
 
 /// Lift ledger entries for tests this run executed and passed. Only a run on the base
-/// branch calls this; a run that did not execute a test never lifts it.
-pub(super) fn lift_proven(d: &Daemon, suite: &str, results: &Results) {
+/// branch calls this; a run that did not execute a test never lifts it. Returns the names lifted.
+pub(super) fn lift_proven(d: &Daemon, suite: &str, results: &Results) -> Vec<String> {
+    lift_passed(&d.store, suite, results)
+}
+
+/// [`lift_proven`] on a store: the entries of `suite` whose test is among the run's passes.
+pub(super) fn lift_passed(store: &mason_store::Store, suite: &str, results: &Results) -> Vec<String> {
     let passed = passed_names(results);
     if passed.is_empty() {
-        return;
+        return vec![];
     }
-    if let Ok(l) = d.store.ledger_lift(suite, &passed) {
-        for t in l {
-            tracing::info!(suite, test = %t, "known-red entry lifted: the test passed");
-        }
+    let lifted = store.ledger_lift(suite, &passed).unwrap_or_default();
+    for t in &lifted {
+        tracing::info!(suite, test = %t, "known-red entry lifted: the test passed");
     }
+    lifted
+}
+
+/// The results an excused run hands back with its verdict. Only a `~ledger` re-run keeps them: a
+/// run that is red only for tests already excused still executed and passed the rest, and the
+/// ledger credits those. Other runs go on without results, as they always did.
+pub(super) fn excused_results(suite: &str, results: &Results) -> Option<Results> {
+    suite.ends_with("~ledger").then(|| results.clone())
 }
 
 /// Run the failing tests again, straight away. Returns what still fails, or
@@ -1824,5 +1836,94 @@ mod cut_run_tests {
         assert!(r.contains("t::n49") && !r.contains("`t::n50`"));
         assert!(r.contains("10950 more"));
         assert_eq!(reason_names(&names(2)), "`t::n0`, `t::n1`");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_testing::Case;
+
+    fn case(name: &str, ok: bool) -> Case {
+        if ok {
+            Case::pass(name)
+        } else {
+            Case::fail(name, "boom")
+        }
+    }
+
+    fn seed(s: &mason_store::Store, suite: &str, test: &str) {
+        s.ledger_seen_red(suite, test, "base", "abc", 1_000).unwrap();
+    }
+
+    #[test]
+    fn an_excused_red_ledger_run_lifts_the_tests_it_passed() {
+        let d = tempfile::tempdir().unwrap();
+        let s = mason_store::Store::open(d.path().join("s.db")).unwrap();
+        for t in ["a::one", "a::two", "b::excused"] {
+            seed(&s, "cargo-workspace", t);
+        }
+        let res = Results::new(vec![
+            case("a::one", true),
+            case("a::two", true),
+            case("b::excused", false),
+        ]);
+        // A ledger re-run keeps its results even though its verdict is "excused".
+        let kept = excused_results("cargo-workspace~ledger", &res).expect("kept for a ledger run");
+        let lifted = lift_passed(&s, "cargo-workspace", &kept);
+        assert_eq!(lifted, vec!["a::one".to_string(), "a::two".to_string()]);
+        let left: Vec<String> = s.ledger().unwrap().into_iter().map(|r| r.test).collect();
+        assert_eq!(left, vec!["b::excused".to_string()]);
+        // Any other excused run credits nothing.
+        assert!(excused_results("cargo-workspace", &res).is_none());
+    }
+
+    #[test]
+    fn a_sharded_github_ledger_run_lifts_by_the_ledgers_test_names() {
+        // Two shards' libtest output joined as the GitHub run 50557803664 returned it: a binary
+        // header, then `test <name> ... ok <time>`; names are `module::test` for the `it` binary
+        // and `path::tests::test` for a lib, exactly as the ledger stores them.
+        let out = "     Running tests/it/main.rs (/home/runner/work/_temp/mason-prebuilt/debug/deps/it-1)\n\
+running 3 tests\n\
+test debt_repay_narrow::an_out_of_time_exit_scripts_result_leaves_the_debt_open ... ok <5.698s>\n\
+test debt_repay_narrow::a_repay_after_a_restart_continues ... FAILED <1.0s>\n\
+test module_list::every_file_is_a_module ... FAILED <0.1s>\n\
+\n\
+     Running unittests src/lib.rs (/home/runner/work/_temp/mason-prebuilt/debug/deps/mason_daemon-2)\n\
+running 1 test\n\
+test remote::tests::an_outage_is_environmental ... ok <0.000s>\n";
+        // The suite's own pass and fail patterns (.mason/mason.toml), run over the merged output.
+        let mut suite = mason_testing::Suite::new(
+            "cargo-workspace~ledger",
+            "x",
+            mason_testing::ParserKind::Regex,
+        );
+        suite.pass_regex = Some(r"^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$".into());
+        suite.fail_regex = Some(r"^test (.+) \.\.\. FAILED(?: <[0-9.]+s>)?$".into());
+        let res = mason_testing::parse::parse(suite.parser, out, &suite).expect("parses");
+        let d = tempfile::tempdir().unwrap();
+        let s = mason_store::Store::open(d.path().join("s.db")).unwrap();
+        for t in [
+            "debt_repay_narrow::an_out_of_time_exit_scripts_result_leaves_the_debt_open",
+            "remote::tests::an_outage_is_environmental",
+            "debt_repay_narrow::a_repay_after_a_restart_continues",
+        ] {
+            seed(&s, "cargo-workspace", t);
+        }
+        let mut lifted = lift_passed(&s, "cargo-workspace", &res);
+        lifted.sort();
+        assert_eq!(
+            lifted,
+            vec![
+                "debt_repay_narrow::an_out_of_time_exit_scripts_result_leaves_the_debt_open"
+                    .to_string(),
+                "remote::tests::an_outage_is_environmental".to_string()
+            ]
+        );
+        let left: Vec<String> = s.ledger().unwrap().into_iter().map(|r| r.test).collect();
+        assert_eq!(
+            left,
+            vec!["debt_repay_narrow::a_repay_after_a_restart_continues".to_string()]
+        );
     }
 }
