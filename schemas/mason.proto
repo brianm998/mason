@@ -2981,6 +2981,31 @@ message ProviderModelRow {
   string source = 5;
   // The projects whose own file overrides this cell.
   repeated ProviderModelOverride overrides = 6;
+  // When MASON uses this cell (#3312): the steps naming it across registered projects, and the
+  // internal sessions that do.
+  repeated ProviderTierUse uses = 7;
+  // The last seven days, from step_launches for this adapter.
+  ProviderTierUsage last_7_days = 8;
+  // No session in 30 days: the dialog dims it.
+  bool idle = 9;
+}
+
+message ProviderTierUse {
+  // "step" (an agent step of a project's definition) | "internal" (a session MASON starts itself).
+  string kind = 1;
+  // The step's name, or the internal use's ("trust-review").
+  string name = 2;
+  // The project of a step; empty for an internal use.
+  string project = 3;
+  // One line for an internal use; empty for a step.
+  string description = 4;
+}
+
+message ProviderTierUsage {
+  uint64 sessions = 1;
+  uint64 tasks = 2;   // distinct tasks
+  uint64 tokens = 3;
+  double share = 4;   // of this adapter's sessions in the window, 0 to 1
 }
 
 message ProviderModelOverride {

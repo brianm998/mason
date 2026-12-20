@@ -1317,14 +1317,8 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     let project = project.clone();
     let wt = make_checkout(d, sid, &project);
     let (_, eff) = crate::jobs::session_agent_for(d, &project);
-    let tier = if severe {
-        mason_definition::tiers::Tier::Deep
-    } else {
-        mason_definition::tiers::Tier::Light
-    };
-    let mapped = eff
-        .mapping
-        .entry(tier, mason_definition::tiers::Level::default());
+    let use_name = if severe { "health-severe" } else { "health" };
+    let mapped = crate::tier_uses::entry(&eff, use_name);
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // One session; run again (`n` 1) when an active challenge refuted its verdict (task 2272).
@@ -1349,6 +1343,16 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         let mut spec = SessionSpec::new(StepKind::Health, text, &wt);
         spec.model = mapped.model.clone();
         spec.effort = mapped.effort.clone();
+        if n == 0 {
+            crate::tier_uses::record(
+                d,
+                use_name,
+                0,
+                project.agent().provider.name(),
+                &spec.model,
+                &spec.effort,
+            );
+        }
         spec.env = project.agent_env.clone();
         spec.env.retain(|(k, _)| k != "MASON_TASK");
         spec.tool_timeout = Duration::from_secs(120);
