@@ -79,6 +79,10 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
 ```
 
 - Use `--explored` only when the body really is the plan; such a task starts at develop.
+- Say how much testing the task needs: `--testing none|smoke|medium|full` (front matter `testing:` in a
+  body; `docs/testing-levels.md`). Pick it from what the task changes (a typo in one label is `smoke`;
+  landing's merge rule is `full`). An interactive agent asks the user before filing when it is not
+  clear; an automated filer that cannot ask uses `medium`. `--testing-override` (exact level) is the owner's.
 - Body: one paragraph on the problem, **Cause** with file:line on `origin/develop`, **Change**,
   **Coordinate**, **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`), **Tests**
   (no timing assertions) naming the cargo tests that prove the change (package, target, `--exact`
