@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Task 2852: a landing configuration the running build cannot read holds MASON's own queue
-//! and never fails its tasks; another project's refused file still fails them, naming the file
-//! and key. Tasks an earlier build failed that way go back to landing. State is polled, never
+//! and never fails its tasks; another project's refused file holds them too (decision 3127), naming
+//! the file and key. Tasks an earlier build failed that way go back to landing. State is polled, never
 //! timed.
 
 use crate::support;
@@ -113,15 +113,18 @@ fn tasks_failed_for_a_refused_file_go_back_to_landing_once_it_reads() {
 }
 
 #[test]
-fn another_projects_refused_file_still_fails_its_tasks_and_names_the_key() {
+fn another_projects_refused_file_holds_its_tasks_and_names_the_key() {
+    // Decision 3127: a refused file fails nobody; the tasks wait, and the alert names the file
+    // and key (`landing_holds_not_fails` covers the last-accepted-file and the recovery).
     let w = world_with(BAD, &|_| String::new(), &[]);
     let t = w.task("add a file", &[("a.txt", "a\n")]);
-    wait_state(&w.d, t, State::Failed, 60);
-    let why = w.d.world().unwrap().tasks[&t].failure.clone().unwrap();
+    wait_for("the hold", 60, || held(&w).is_some());
+    let text = held(&w).unwrap();
     assert!(
-        why.contains(".mason/landing.toml") && why.contains("on_red.ladder"),
-        "{why}"
+        text.contains(".mason/landing.toml") && text.contains("on_red.ladder"),
+        "{text}"
     );
-    assert!(why.contains("fix"), "{why}");
-    assert!(held(&w).is_none());
+    assert!(text.contains("pray"), "{text}");
+    assert_ne!(state_of(&w.d, t), State::Failed);
+    assert!(w.d.world().unwrap().tasks[&t].failure.is_none());
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A task that changes the semantic scanner is not sent back by the old scanner (#3158); one
-//! that does not still is. Real git, the real coordinator, as in `semantic_repeat`.
+//! that does not is judged by the build, not sent back by the finding. Real git, the real coordinator.
 
 use crate::support;
 use support::lw::*;
@@ -32,8 +32,10 @@ fn a_task_that_changes_the_scanner_is_not_sent_back_by_the_old_scanner() {
 }
 
 #[test]
-fn a_task_that_does_not_change_the_scanner_is_still_sent_back() {
+fn a_task_that_does_not_change_the_scanner_is_not_sent_back_by_the_finding_alone() {
+    // Decision 3127: the finding is recorded and the build decides; here the batch builds, so
+    // the task lands. (`landing_holds_not_fails` covers the red build.)
     let (w, t) = world_with(&[]);
-    wait_for("the task to go back", 120, || w.sent_back(t).is_some());
-    assert!(w.sent_back(t).unwrap().contains("breaks code on the base"));
+    wait_for("the task to land", 240, || w.landed(t));
+    assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
 }
