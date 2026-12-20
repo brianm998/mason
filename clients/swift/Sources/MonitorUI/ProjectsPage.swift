@@ -113,6 +113,11 @@ struct ProjectCardView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.muted.opacity(0.3)))
+        // A double-click anywhere on the card shows only this project; the inner buttons keep
+        // their own single click, and a single click on empty space does nothing.
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { model.showProject(c.project) }
+        .hint("Double-click to show only this project")
         .reportFrame("card:\(c.project)")
         .coordinateSpace(name: "layout-frames")
         .accessibilityElement(children: .contain)

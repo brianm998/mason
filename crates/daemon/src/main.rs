@@ -272,6 +272,13 @@ fn main() {
             std::process::exit(1);
         }
     }
+    match mason_daemon::config::load_debt_budget(&cfg.config_dir) {
+        Ok(b) => cfg.debt_budget = b,
+        Err(e) => {
+            eprintln!("masond: {}: {e}", cfg.config_dir.display());
+            std::process::exit(1);
+        }
+    }
     match mason_daemon::config::load_idle_end_h(&cfg.config_dir) {
         Ok(Some(n)) => cfg.idle_end_h = n,
         Ok(None) => {}

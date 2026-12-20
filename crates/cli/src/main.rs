@@ -4287,6 +4287,9 @@ fn main() {
                     return println!("{r:#}");
                 }
                 let list = r["debts"].as_array().cloned().unwrap_or_default();
+                if let Some(b) = r["budget"].as_str() {
+                    println!("debt budget: {b}");
+                }
                 if list.is_empty() {
                     println!("no debts");
                 }
@@ -4514,6 +4517,9 @@ fn main() {
                     g["per_minute"].as_u64().unwrap_or(0),
                     g["at"].as_str().unwrap_or("?")
                 );
+            }
+            if let Some(l) = s["debt_budget"].as_str() {
+                println!("debt budget: {l}");
             }
             if let Some(l) = s["update_wait"].as_str() {
                 println!("update: {l}");

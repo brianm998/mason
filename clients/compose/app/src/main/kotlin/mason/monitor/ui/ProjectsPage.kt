@@ -5,6 +5,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
@@ -20,7 +21,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.MasonTokens
@@ -81,6 +85,10 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
     val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier.width(width).clip(shape).border(BorderStroke(1.dp, theme.muted.copy(alpha = 0.3f)), shape)
+            // A double-click anywhere on the card shows only this project; a single click on empty
+            // space does nothing, and the inner controls take their own single click at once.
+            .pointerInput(c.project) { detectTapGestures(onDoubleTap = { model.showProject(c.project) }) }
+            .semantics { stateDescription = "Double-click to show only this project" }
             .testTag("project-card:${c.project}:${c.tone.name.lowercase()}"),
     ) {
         Column(
