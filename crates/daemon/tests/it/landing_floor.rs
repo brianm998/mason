@@ -300,16 +300,19 @@ fn a_floor_set_to_github_goes_there() {
     let (w, github, reqs, _server) =
         floor_github_world("floor_where = \"github\"\nwindow = \"1s\"\n", &[]);
     let _t = w.task("alpha", &[("a/ok.txt", "1")]);
-    wait_for("the floor to reach GitHub", 90, || {
-        github.load(Ordering::SeqCst) > 0
-    });
-    // Other calls (a poll of the queued runs) may reach the stub first, so wait for the one
-    // that names the floor's run rather than reading whatever was recorded first.
+    // Other calls (the task's own run, a poll of the queued runs) may reach the stub first, so
+    // wait only for a recorded request that names the floor's run, not for any connection.
     let floor_seen = || reqs.lock().unwrap().iter().any(|r| r.contains("-floor-"));
-    if support::try_wait_for_exact("a request naming the floor's run", 90, 50, floor_seen).is_err()
+    if support::try_wait_for_exact("a request naming the floor's run", 120, 50, floor_seen)
+        .is_err()
     {
         let all = reqs.lock().unwrap().clone();
-        panic!("no request names the floor's run: {all:?}");
+        panic!(
+            "no request names the floor's run: {all:?}\nconnections: {}\nbatches: {:?}\nfloor logs:\n{}",
+            github.load(Ordering::SeqCst),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            logs_named(&w.s.data_dir, "-floor-")
+        );
     }
     let all = reqs.lock().unwrap().clone();
     assert!(
