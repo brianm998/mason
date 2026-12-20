@@ -359,7 +359,11 @@ fn a_floor_red_built_here_parks_the_task() {
     assert!(!w.on_main("a/red.build.alpha"));
     // The global switch is GitHub, so the task's own test run may reach the stub; only the
     // floor's `-floor-` build must stay on this Mac.
-    let _ = support::try_wait_for_exact("every request to be recorded", 10, 50, || {
+    // The stub records a connection only when it closes, and the GitHub client gives up a silent
+    // request after `--max-time 30` (adapter-api/src/http.rs), so allow well over 30 s. The wait
+    // is bounded and does not panic: the count can lag for good, and the assertion below checks
+    // whatever was recorded.
+    let _ = support::try_wait_for_exact("every request to be recorded", 90, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let floor: Vec<String> = reqs
