@@ -17,12 +17,13 @@ fn toml() -> String {
         .to_string()
 }
 
-/// `integration` says an exit script never started when `notrun.integration` is in the tree.
+/// `integration` says an exit script never started when `notrun.integration` is in the tree and
+/// the checkout is not one of a task's or a batch's own branches (that is, in a post-land run).
 fn checks() -> String {
     CHECKS.replacen(
         "echo \"1..1\"\n",
-        "echo \"1..1\"\nif [ -n \"$(find . -name notrun.integration -not -path \"./.git/*\")\" ]; \
-         then echo \"not ok 1 - s1 (not run: out of time; run the check again to continue)\"; exit 1; fi\n",
+        "echo \"1..1\"\ncase \"$(git rev-parse --abbrev-ref HEAD 2>/dev/null)\" in mason/*) ;; *) if [ -n \"$(find . -name notrun.integration -not -path \"./.git/*\")\" ]; \
+         then echo \"not ok 1 - s1 (not run: out of time; run the check again to continue)\"; exit 1; fi;; esac\n",
         1,
     )
 }
