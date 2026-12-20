@@ -200,6 +200,8 @@ struct Running {
     slot: usize,
     footprint: Footprint,
     link: Arc<Link>,
+    /// Every member fixes a red on the base: no other batch starts while it runs.
+    red: bool,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -1016,6 +1018,7 @@ impl Landing {
                 slot: 0,
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
+                red: false,
             });
         }
     }
@@ -1227,8 +1230,9 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
 /// The path of the landing configuration on the base.
 const CONFIG_PATH: &str = ".mason/landing.toml";
 
-/// Entries kept by [`read_config_text`]: a few projects at their current tips.
-const CONFIG_TEXT_KEPT: usize = 8;
+/// Entries kept by [`read_config_text`]: every project at its current tip. It was 8, and with 9
+/// projects the oldest-first eviction missed on every pass (task 3298).
+const CONFIG_TEXT_KEPT: usize = 64;
 
 type ConfigKey = (std::path::PathBuf, String, String);
 
@@ -3178,6 +3182,14 @@ fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
     {
         return branches;
     }
+    // A repository with a `.git` directory answers from its ref files (the loose file, else
+    // `packed-refs`): no process on a pass where nothing has moved (task 3298).
+    if repo.join(".git").is_dir() {
+        return branches
+            .into_iter()
+            .filter(|b| crate::file_hold::read_ref(repo, &format!("refs/heads/{b}")).is_some())
+            .collect();
+    }
     match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
         Ok(out) => {
             let have: std::collections::HashSet<&str> = out.lines().collect();
@@ -3943,6 +3955,69 @@ pub fn queue_waits(d: &Daemon, pid: ProjectId) -> Vec<QueueWait> {
         .unwrap_or_default()
 }
 
+/// The ids of the tasks that fix a red on the base and have not ended.
+fn red_fix_ids(d: &Daemon) -> BTreeSet<u64> {
+    d.world().map_or_else(
+        |_| BTreeSet::new(),
+        |w| {
+            w.tasks
+                .values()
+                .filter(|t| !t.state.is_terminal() && crate::redfix::is_red_fix(t))
+                .map(|t| t.id.0)
+                .collect()
+        },
+    )
+}
+
+/// Is the project's landing in its red lane: a red fix waits, or a batch of red fixes runs?
+fn in_red_lane(red_fix_waiting: bool, red_batch_running: bool) -> bool {
+    red_fix_waiting || red_batch_running
+}
+
+/// Does a task that is no land-now or force mark wait for the red fix? Every task but a red fix
+/// does while the lane is on; `form_and_start` and the plan view both ask this.
+fn waits_for_red_fix(red_lane: bool, task_is_red_fix: bool) -> bool {
+    red_lane && !task_is_red_fix
+}
+
+/// Is a red fix waiting that can land now, so the rest of the queue waits for it? Only a fix the
+/// red pause counts as live (it fails nothing, asks the owner nothing, waits for no approval),
+/// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
+/// the lane off with the pause). A red fix that cannot move never holds the queue.
+fn red_fix_can_land(
+    d: &Daemon,
+    pid: ProjectId,
+    waiting: &[Wait],
+    red_tasks: &BTreeSet<u64>,
+    freeze: Option<&mason_store::FreezeRow>,
+) -> bool {
+    let Ok(w) = d.world() else { return false };
+    let cap = d.project(pid).map_or(0, |p| p.red_pause_max_s);
+    let ids: Vec<TaskId> = waiting
+        .iter()
+        .filter(|x| red_tasks.contains(&x.task.0))
+        .map(|x| x.task)
+        .collect();
+    crate::redlane::fix_holds_landing(&w, pid, cap, now_ms(), &ids, &|t| {
+        waiting.iter().find(|x| x.task == t).is_some_and(|x| {
+            freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(d, pid, f, x))
+        })
+    })
+}
+
+/// Does a running batch of `pid` consist of red fixes? Always no when the project turned the
+/// red pause off (`red_pause_max_s = 0`): the lane and the pause are one switch.
+fn red_batch_running(d: &Daemon, pid: ProjectId) -> bool {
+    if d.project(pid).is_none_or(|p| p.red_pause_max_s == 0) {
+        return false;
+    }
+    d.landing
+        .lock()
+        .running
+        .get(&pid)
+        .is_some_and(|v| v.iter().any(|r| r.red))
+}
+
 /// The queued tasks that would form batches (not land-now, not frozen out), and the config.
 fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, LandingConfig)> {
     let waiting: Vec<Wait> = d
@@ -3963,6 +4038,13 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    let red_tasks = red_fix_ids(d);
+    // What `form_and_start` does: while a red fix waits or a batch of them runs, only red fixes
+    // form batches, so the plan leaves the other groups out (they wait for the red fix).
+    let red_lane = in_red_lane(
+        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
+        red_batch_running(d, pid),
+    );
     for w in &waiting {
         let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
@@ -3973,6 +4055,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             _ => false,
         };
         if alone
+            || waits_for_red_fix(red_lane, red_tasks.contains(&w.task.0))
             || freeze
                 .as_ref()
                 .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
@@ -3994,6 +4077,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
             risk: risk_of(d, pid, w.task, &w.footprint.files),
+            red: red_tasks.contains(&w.task.0),
         });
     }
     Some((normal, cfg))
@@ -4562,6 +4646,14 @@ fn form_and_start(
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    // A red fix waiting (or a batch of them running) is the project's one landing business:
+    // only red fixes form batches until it is on the base. A batch already verifying is left
+    // to finish; the owner's force and land-now marks still stand.
+    let red_tasks = red_fix_ids(d);
+    let red_lane = in_red_lane(
+        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
+        red_batch_running(d, pid),
+    );
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
@@ -4574,6 +4666,11 @@ fn form_and_start(
                 if freeze.as_ref().is_none_or(|f| f.fix_task == Some(w.task.0)) =>
             {
                 singles.push((w.clone(), "now".to_string()))
+            }
+            _ if waits_for_red_fix(red_lane, red_tasks.contains(&w.task.0)) => {
+                // Waits for the red fix: the queue looks again when its batch has ended.
+                let text = "waits: a red fix lands first".to_string();
+                d.progress_report(w.run, |p, now| p.set_message(&text, now));
             }
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
@@ -4646,6 +4743,7 @@ fn form_and_start(
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                     risk: risk_of(d, pid, w.task, &w.footprint.files),
+                    red: red_tasks.contains(&w.task.0),
                 });
             }
         }
@@ -5034,6 +5132,10 @@ fn start(
     let fp = members
         .iter()
         .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let red = !members.is_empty() && {
+        let reds = red_fix_ids(d);
+        members.iter().all(|w| reds.contains(&w.task.0))
+    };
     let link = Arc::new(Link::default());
     link.set_ahead(ahead);
     // A reopened batch goes back to the worktree it was verified in.
@@ -5062,6 +5164,7 @@ fn start(
             slot,
             footprint: fp,
             link: link.clone(),
+            red,
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -5402,6 +5505,7 @@ impl Runner {
                     cut_rest: Default::default(),
                     forced_why: Default::default(),
                     forced_run: Default::default(),
+                    red_light: Default::default(),
                     whole_pending: Default::default(),
                     whole_cover: Default::default(),
                     interacts: Default::default(),
@@ -5490,6 +5594,9 @@ struct Runner {
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
     forced_run: std::sync::atomic::AtomicBool,
+    /// Set while the run being set up is a red-fix batch that may run less than the full set
+    /// (`red_light`): no forced whole run, no exit-coverage map picks.
+    red_light: std::sync::atomic::AtomicBool,
     /// What the latest forced whole run proved, lifted only after the batch has landed.
     whole_pending: Mutex<crate::whole_every::Pending>,
     /// The forced whole run this batch already finished, and over which base tip: the other
@@ -9918,6 +10025,15 @@ impl Runner {
         // `none` and `smoke` run lint, build and the smoke set. A batch none of whose members
         // filed a level is selected as before.
         let level = self.batch_level(wt, base, paths.as_deref());
+        // A batch of red fixes runs lint, the build, its red checks and what the change selects;
+        // the rest is owed (only on the selected-as-usual path: a filed level above it rules).
+        let light = if level.as_ref().is_none_or(|e| e.level == mason_core::testing_level::TestingLevel::Medium) {
+            self.red_fix_light(paths.as_deref(), &mut notes)
+        } else {
+            None
+        };
+        self.red_light
+            .store(light.is_some(), std::sync::atomic::Ordering::SeqCst);
         let (narrowed, forced, narrowed_exit) = match level.as_ref().map(|e| e.level) {
             Some(mason_core::testing_level::TestingLevel::Full) => {
                 notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
@@ -9954,6 +10070,23 @@ impl Runner {
             }
         };
         let narrowed = narrowed_exit.or(narrowed);
+        if let Some(checks) = &light {
+            // The exit suite a member's red names runs even with no script of the batch's to
+            // select it (as selected: it was not replaced by a narrowed copy).
+            let exit = self.cfg.exit_suites().unwrap_or_default();
+            let kept: Vec<String> = not_run
+                .iter()
+                .filter(|s| checks.contains(s) && exit.contains(s))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                not_run.retain(|s| !kept.contains(s));
+                notes.push(format!(
+                    "red-fix batch: {} runs because a member's red names it",
+                    kept.join(", ")
+                ));
+            }
+        }
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = base_excuses && narrowed.is_none();
         let def = narrowed.as_ref().unwrap_or(def);
@@ -10158,7 +10291,13 @@ impl Runner {
         // Decision 2809: add what the exit-coverage map picks for the batch's changed files, while
         // the tier's budget allows. No fresh map, or no way to read the diff: the list stays as it
         // is, never "every script".
-        if !list.is_empty() || !paths.is_empty() {
+        if self.red_light.load(std::sync::atomic::Ordering::SeqCst) {
+            notes.push(
+                "exit scripts: red-fix batch: the batch's own and red scripts only, \
+                 no coverage-map picks"
+                    .to_string(),
+            );
+        } else if !list.is_empty() || !paths.is_empty() {
             match Self::map_picks(wt, base, &paths, &list) {
                 Ok(p) => {
                     list.extend(p.run.iter().cloned());
@@ -10260,7 +10399,10 @@ impl Runner {
     /// Why a run over `base` is forced whole (`whole_every`), unless a whole run of this batch
     /// over the same base already finished.
     fn forced_reason_over(&self, base: &str) -> Option<String> {
-        if self.whole_covered_by(base).is_some() {
+        // A batch of red fixes is not made to wait for a whole run (its debt is owed instead).
+        if self.red_light.load(std::sync::atomic::Ordering::SeqCst)
+            || self.whole_covered_by(base).is_some()
+        {
             return None;
         }
         crate::whole_every::forced_reason(
@@ -10283,6 +10425,46 @@ impl Runner {
         } else {
             "whole"
         }
+    }
+
+    /// The checks the members' reds name when the batch is made only of red fixes and may run
+    /// less than the full set; `None` when it may not (a note says why when it is a red-fix
+    /// batch that runs whole). The full test is owed for each member as for a lower testing level.
+    fn red_fix_light(&self, paths: Option<&[String]>, notes: &mut Vec<String>) -> Option<Vec<String>> {
+        let tasks: Vec<Task> = {
+            let w = self.d.world().ok()?;
+            self.member_tasks
+                .iter()
+                .filter_map(|t| w.tasks.get(t).cloned())
+                .collect()
+        };
+        if tasks.is_empty() || !tasks.iter().all(crate::redfix::is_red_fix) {
+            return None;
+        }
+        let overridden = self
+            .member_tasks
+            .iter()
+            .any(|t| crate::suites::testing_of(&self.d, t.0).exact);
+        let extra: Vec<String> = self
+            .project()
+            .self_cfg
+            .as_ref()
+            .map(|c| c.protect.clone())
+            .unwrap_or_default();
+        if let Err(why) = crate::redfix::light_batch(true, overridden, paths, &extra) {
+            notes.push(format!("red-fix batch: runs the full set: {why}"));
+            return None;
+        }
+        let checks = crate::redfix::checks_of(tasks.iter().map(|t| t.body.as_str()));
+        notes.push(format!(
+            "red-fix batch: runs lint, the build, the red check(s) ({}) and what the change selects; \
+             the rest of the full test is owed as a debt",
+            if checks.is_empty() { "none named".to_string() } else { checks.join(", ") }
+        ));
+        for t in &self.member_tasks {
+            let _ = crate::suites::ensure_red_fix_debt(&self.d, *t, "selected tests only");
+        }
+        Some(checks)
     }
 
     /// The effective testing level of the batch: the widest of its members' (#3303). A member that
@@ -17019,7 +17201,14 @@ impl Runner {
                 .unwrap_or(false)
         });
         let mut fix = held.and_then(|h| h.fix).filter(|_| open);
-        if !open {
+        // One task per red: an open one for these suites at this tip is the fix.
+        let sig = crate::redfix::signature(&names, &tip);
+        if fix.is_none() {
+            fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+        }
+        if fix.is_none() {
             let landed = d
                 .store
                 .batches(Some(&p.id), 500)
@@ -17031,9 +17220,10 @@ impl Runner {
                 format!(
                 "{reason}.\n\nThe landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`). Fix the base, or revert the landing:\n\
-                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}",
+                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
-                r.notes.join("\n")
+                r.notes.join("\n"),
+                crate::redfix::mark_line(&sig)
             );
             fix = d
                 .emit(EventKind::TaskFiled {
@@ -17406,14 +17596,25 @@ impl Runner {
                 "after batch #{batch_id} landed, {} went red on the base",
                 r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
             );
-            let fix = d
+            let sig = crate::redfix::signature(
+                &r.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                commit,
+            );
+            let open_fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+            let fix = open_fix.or_else(|| d
                 .emit(EventKind::TaskFiled {
                     project: self.pid,
                     title: format!(
                         "Fix the base: {} red after batch #{batch_id}",
                         r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
                     ),
-                    body: format!("{reason}.\n\n{}", r.notes.join("\n")),
+                    body: format!(
+                        "{reason}.\n\n{}\n\n{}\n",
+                        r.notes.join("\n"),
+                        crate::redfix::mark_line(&sig)
+                    ),
                     priority: Priority::Urgent,
                     trust: TrustSource::Owner,
                     explored: false,
@@ -17427,7 +17628,7 @@ impl Runner {
                         Effect::TaskCreated { task } => Some(task.0),
                         _ => None,
                     })
-                });
+                }));
             let _ = d.store.set_freeze(&p.id, &reason, fix, now_ms());
         }
         d.landing.wake();
@@ -18865,6 +19066,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -19030,6 +19232,27 @@ mod tests {
         }
         let kept = super::CONFIG_TEXTS.lock().unwrap().len();
         assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
+    }
+
+    #[test]
+    fn landing_config_text_is_cached_by_base_sha() {
+        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        // More projects than the cache once held (8): each stays at its tip, none is evicted by
+        // the others' reads, so a pass over all of them starts no git after the first.
+        let n = 20;
+        for i in 0..n {
+            put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
+        }
+        for _round in 0..3 {
+            for i in 0..n {
+                assert_eq!(
+                    get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
+                    Some(format!("text{i}").as_str()),
+                    "project {i} missed"
+                );
+            }
+        }
+        const { assert!(super::CONFIG_TEXT_KEPT >= 2 * 9) };
     }
 
     #[test]
@@ -19488,6 +19711,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
@@ -20125,5 +20349,22 @@ mod blame_by_cause_tests {
             error_signature(&e0063("x", "T", "a.rs:2:1"))
         );
         assert!(error_signature("all fine\n").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod red_lane_plan_tests {
+    use super::*;
+
+    #[test]
+    fn the_plan_leaves_non_fix_work_out_while_the_red_lane_is_on() {
+        // A red fix waits or a batch of them runs: the lane is on.
+        assert!(in_red_lane(true, false));
+        assert!(in_red_lane(false, true));
+        assert!(!in_red_lane(false, false));
+        // Then every task but a red fix waits (the plan view and `form_and_start` agree).
+        assert!(waits_for_red_fix(true, false));
+        assert!(!waits_for_red_fix(true, true));
+        assert!(!waits_for_red_fix(false, false));
     }
 }

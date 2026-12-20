@@ -574,6 +574,15 @@ const BUDGET_WARN: &str = "budget";
 
 // ---- the gate ----
 
+/// Is the hold still in force at `now_ms`? A hold with an end time stops being in force once
+/// that time has passed, even while its store row is still there (the gate clears the row only
+/// when a task reaches it). One without an end time (a probe, a manual release, a budget) stays
+/// until it is lifted. The proxy, the side-session check and the alerts all ask this, so a
+/// stale row cannot keep an account out of use: the expired-hold deadlock.
+pub fn in_force(h: &AccountHold, now_ms: u64) -> bool {
+    h.until_ms.is_none_or(|u| u > now_ms)
+}
+
 /// May `task` start a session on `account`? Claims the probe when it is due.
 pub fn gate(d: &Daemon, account: &str, task: u64) -> Gate {
     if let Some(g) = local_model_gate(d, account) {
@@ -676,10 +685,7 @@ impl SideKind {
 /// passed is open (the ordinary gate clears it); a side session never claims a probe.
 pub fn side_held_at(d: &Daemon, account: &str, now: u64) -> Option<String> {
     let h = hold_of(d, account)?;
-    match h.until_ms {
-        Some(u) if now >= u => None,
-        _ => Some(waiting_text(&h, now, d.probes.owner(account))),
-    }
+    in_force(&h, now).then(|| waiting_text(&h, now, d.probes.owner(account)))
 }
 
 /// One side session that passed the gate: it records its end and tokens against the account and
@@ -924,6 +930,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     if let Ok(w) = d.world() {
         out.extend(d.stuck_alerts(&w, now));
         out.extend(d.cap_alerts(&w, now));
+        out.extend(crate::redlane::alerts(d, &w, now));
     }
     // A refused reasoning effort the adapter replaced (task 2793).
     out.extend(crate::effort_refusal::alerts());
@@ -938,7 +945,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         }
     }
     for h in d.store.account_holds().unwrap_or_default() {
-        if h.until_ms.is_some_and(|u| u <= now) {
+        if !in_force(&h, now) {
             continue;
         }
         let tail = match h.kind.as_str() {
@@ -1145,6 +1152,21 @@ mod tests {
             when_tz(1_794_052_800 + 2 * 86_400 + 3 * 3_600, 0),
             "Mon 15:00 UTC"
         );
+    }
+
+    #[test]
+    fn an_expired_hold_is_not_in_force_and_the_rest_are() {
+        let mut h = creds();
+        for kind in ["credentials", "manual", "budget", "outage"] {
+            h.kind = kind.into();
+            h.until_ms = None;
+            assert!(in_force(&h, u64::MAX), "{kind} without an end time");
+        }
+        h.kind = "limit".into();
+        h.until_ms = Some(1_000);
+        assert!(in_force(&h, 999), "reset not yet due");
+        assert!(!in_force(&h, 1_000), "reset due now");
+        assert!(!in_force(&h, 5_000), "reset passed");
     }
 
     fn creds() -> AccountHold {

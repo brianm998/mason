@@ -736,6 +736,20 @@ pub fn bump_ref_generation(repo: &Path) {
 /// Like [`run`], with a deadline of the caller's choosing.
 #[track_caller]
 pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, GitError> {
+    run_raw_for(cwd, args, limit).map(|b| String::from_utf8_lossy(&b).trim().to_string())
+}
+
+/// The bytes of `path` at `rev`, exactly as git stores them: nothing trimmed, nothing decoded.
+/// [`run`] trims and decodes lossily, which loses a file's edge whitespace and invalid UTF-8.
+/// A failure (no such file or revision included) is the [`GitError`] of the `git show`.
+#[track_caller]
+pub fn show_raw(cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8>, GitError> {
+    run_raw_for(cwd, &["show", &format!("{rev}:{path}")], default_deadline())
+}
+
+/// [`run_for`] without the decoding: git's stdout as it came.
+#[track_caller]
+fn run_raw_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitError> {
     count_spawn(std::panic::Location::caller());
     let err = |code, stderr: String, timed_out| GitError {
         args: args.iter().map(|s| s.to_string()).collect(),
@@ -782,7 +796,7 @@ pub fn run_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<String, Git
         bump_ref_generation(cwd);
     }
     if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(out.stdout)
     } else {
         Err(err(
             out.status.code(),
@@ -1102,6 +1116,29 @@ pub fn valid_remote(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn show_raw_returns_a_files_exact_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        let files: [(&str, &[u8]); 4] = [
+            ("nl", b"1.2.3\n"),
+            ("none", b"1.2.3"),
+            ("crlf", b"\r\n 1.2.3\r\n\r\n"),
+            ("bad", b"\xff1.2.3\xfe\n"),
+        ];
+        for (name, bytes) in files {
+            std::fs::write(d.path().join(name), bytes).unwrap();
+        }
+        run(d.path(), &["add", "."]).unwrap();
+        run(d.path(), &["commit", "-q", "-m", "x"]).unwrap();
+        for (name, bytes) in files {
+            assert_eq!(show_raw(d.path(), "HEAD", name).unwrap(), bytes, "{name}");
+        }
+        // `run` trims and decodes lossily, which is why a rewrite cannot start from it.
+        assert_eq!(run(d.path(), &["show", "HEAD:nl"]).unwrap(), "1.2.3");
+        assert!(show_raw(d.path(), "HEAD", "missing").is_err());
+    }
 
     #[test]
     fn spawns_are_counted_at_the_caller_of_ok_and_is_ancestor() {
