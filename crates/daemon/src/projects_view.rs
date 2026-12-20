@@ -6,10 +6,11 @@
 //! function in `mason_core::project_health`; this module only gathers its facts.
 
 use crate::views::Ctx;
-use mason_core::project_health::{health, Facts};
+use mason_core::project_health::{health, problems, Facts};
 use mason_core::{ReleaseStepState, State};
 use mason_protocol::{
-    CiStatus, ProjectCard, ProjectHealth, ProjectReleaseCard, ProjectsView, StateCount,
+    CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard, ProjectsView,
+    StateCount,
 };
 
 /// The Project view for every registered project, the self project first.
@@ -64,9 +65,43 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .into_iter()
             .filter(|f| f.project == name)
             .collect();
-        let release = release_card(ctx, &name, snaps.get(&name));
+        let (release, release_id) = release_card(ctx, &name, snaps.get(&name));
         let ci = ci_card(ctx, p);
+        let entered = |st: State| -> Vec<(u64, u64)> {
+            let mut v: Vec<(u64, u64)> = tasks
+                .iter()
+                .filter(|t| t.state == st)
+                .map(|t| (t.id.0, t.state_entered_at.0))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        let red_batch_ids: Vec<(u64, Vec<u64>)> = card_landing.map_or_else(Vec::new, |c| {
+            c.batches
+                .iter()
+                .filter(|b| b.phase == "red" && b.running)
+                .map(|b| (b.id, b.tasks.clone()))
+                .collect()
+        });
+        let ci_freeze = freeze_rows.iter().find(|f| f.source == "ci");
+        let base_ref = if ci.state == "red" && !ci.sha.is_empty() {
+            ci.sha.clone()
+        } else if ci.full_state == "red" && !ci.full_sha.is_empty() {
+            ci.full_sha.clone()
+        } else {
+            ci_freeze.map_or_else(String::new, |f| f.reason.clone())
+        };
         let facts = Facts {
+            project: name.clone(),
+            failed_tasks: entered(State::Failed),
+            stuck_tasks: entered(State::NeedsAttention),
+            red_batch_ids,
+            base_ref,
+            freeze_id: freeze_rows
+                .iter()
+                .find(|f| f.source != "ci")
+                .map_or_else(String::new, |f| f.since.to_string()),
+            release_build: release_id,
             failed: tasks.iter().filter(|t| t.state == State::Failed).count() as u32,
             stuck: tasks
                 .iter()
@@ -94,6 +129,23 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             release_waits: false,
         };
         let verdict = health(&facts);
+        let rows: Vec<ProjectProblem> = problems(&facts)
+            .into_iter()
+            .map(|p| {
+                let fix = crate::problems::fix_state(ctx.d, ctx.w, &p);
+                ProjectProblem {
+                    kind: p.kind.into(),
+                    key: p.key,
+                    line: p.line,
+                    open: p.open,
+                    fix_state: fix.state.into(),
+                    fix_line: fix.line,
+                    diagnosis_id: fix.diagnosis,
+                    fix_task: fix.task,
+                    started_ms: fix.started_ms,
+                }
+            })
+            .collect();
         cards.push(ProjectCard {
             is_self: name == self_project,
             paused,
@@ -105,6 +157,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 level: verdict.level.name().into(),
                 line: verdict.line,
                 open: verdict.open,
+                problems: rows,
             }),
             offer_testing_pause: card_landing.is_some_and(|c| c.offer_testing_pause),
             offer_reason: card_landing.map_or_else(String::new, |c| c.offer_reason.clone()),
@@ -125,15 +178,16 @@ fn release_card(
     ctx: &Ctx,
     project: &str,
     snap: Option<crate::releases::accounting::ProjectSnap>,
-) -> ProjectReleaseCard {
+) -> (ProjectReleaseCard, u64) {
     let v = crate::releases::view::releases_view(ctx.w, project, snap);
     let configured = v.setup == mason_protocol::SetupState::SetupConfigured as i32;
     let mut out = ProjectReleaseCard {
         configured,
         ..Default::default()
     };
+    let mut latest_id = 0;
     if !configured {
-        return out;
+        return (out, latest_id);
     }
     let pid = ctx.w.projects.values().find(|p| p.name == project).map(|p| p.id);
     let records: Vec<&mason_core::BuildRecord> = ctx
@@ -160,6 +214,7 @@ fn release_card(
     }
     let latest_finished = records.iter().filter(|r| r.finished()).max_by_key(|r| r.id);
     if let Some(r) = latest_finished {
+        latest_id = r.id.0;
         out.failed = v.trains.iter().any(|t| t.phase == "failed");
         out.latest = if out.failed {
             format!("{} build {} failed", r.version, r.build)
@@ -167,7 +222,7 @@ fn release_card(
             format!("{} build {}", r.version, r.build)
         };
     }
-    out
+    (out, latest_id)
 }
 
 /// The CI card: what the base-branch watch read at its last poll, never a request of its own.

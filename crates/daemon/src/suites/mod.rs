@@ -1022,11 +1022,33 @@ fn run_suite_credited(
                 dev_id(dev.as_ref()),
             ),
         );
-        let key = run_key_for(cwd, &run_cmd);
+        // What the command is made of, apart from the skip list: a restart that only moves the
+        // skip list does not throw away a run of the same tree that left out no more.
+        let selected = suite.selected_tests.join("\n");
+        let want = Wanted::new(
+            cwd,
+            RunInfo {
+                cmd: run_cmd.clone(),
+                sel: sel_hash(&[
+                    &suite.command,
+                    &selected,
+                    dev_id(dev.as_ref()).unwrap_or(""),
+                    if suite.pty { "pty" } else { "" },
+                ]),
+                skips: if skipped_cmd.is_some() {
+                    quarantined.clone()
+                } else {
+                    vec![]
+                },
+            },
+            true,
+        );
         // The first time round after a restart: find what the earlier job started (#1074).
         let recovered =
-            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &key));
+            recovered.get_or_insert_with(|| recover_attempts(who, "u", &suite.name, &want));
         let reattaching = recovered.attach.is_some();
+        // Same tree, other command: the attempt is attached to under the command it ran.
+        let run_cmd = recovered.old_cmd.take().unwrap_or(run_cmd);
         let id = match recovered.attach.take() {
             Some(id) => id,
             None if attempt == 0 && !recovered.had_any => {
@@ -1040,7 +1062,7 @@ fn run_suite_credited(
                 remove_results(cwd, f);
             }
         }
-        note_attempt(who, "u", &suite.name, &id, &key);
+        note_attempt(who, "u", &suite.name, &id, &want);
         // A whole-suite run with no skips can go on after a lost host from what finished (#621).
         let resume = if skipped_cmd.is_none() && suite.results_file.is_none() && !suite.pty {
             crate::resume::template(suite)
