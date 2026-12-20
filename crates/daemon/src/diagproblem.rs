@@ -1,0 +1,1474 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! A strong-tier diagnosis for every red problem of a project (task 3292, decision 3133).
+//!
+//! `diagcause.rs` diagnoses what several tasks share; failed and stuck tasks have their own
+//! recovery. A project-level problem (a failed release build, a red base, a develop freeze, a
+//! red landing batch) had nobody looking at it. Here one read-only session per problem **key**
+//! (`release:<p>:<build>`, `base:<p>:<sig>`, `freeze:<p>:<id>`, `batch:<p>:<id>`; the keys of
+//! `mason_core::project_health`) starts on its own ([`pass`]) or when the owner presses Fix
+//! ([`start`]), with the facts gathered beforehand ([`gather`]), and ends in a decision card.
+//!
+//! The card has no task: it is stored on a diagnosis row of task 0 with `args.kind = "problem"`
+//! and `args.key`. Its options are actions without code (`wait_for`, `open_session`, `land_now`,
+//! `rebuild_release`, `rerun_ci`, `dismiss`, `file_task`) and `fix`, a code change in 1 to 4
+//! parts that the owner carries out by one of three routes ([`Route`]): `tasks` (explored tasks
+//! in the develop queue), `deep` or `strong` (the same tasks, their develop step started at
+//! once in a session of that tier; every later step runs as for any task). [`answer`] applies
+//! the owner's pick. Nothing is applied by itself.
+//!
+//! The session runs at the `strong` tier of the account's provider ([`crate::tiermap`] resolves
+//! it through `builtin_diagnose`), never named here. Automatic starts are capped per project per
+//! day ([`PROBLEMS_PER_DAY`], `[diagnose] problems_per_day` in `daemon.toml`), counted apart from
+//! `diagcause::CAUSE_PER_DAY`; the owner's Fix passes the cap.
+
+use crate::ci_watch::Source;
+use crate::contract_token::ServeSession;
+use crate::daemon::{now_ms, Daemon};
+use mason_adapter_api::contract::{ContractHandle, NoChecks};
+use mason_adapter_api::StepKind;
+use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
+use mason_core::*;
+use mason_definition::tiers::{Entry, Level, Mapping, Tier};
+use mason_store::DiagnosisRow;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+/// Automatic diagnoses per project per day.
+pub const PROBLEMS_PER_DAY: usize = 6;
+/// Parts a deep or strong fix runs at the same time.
+pub const FIX_PARALLEL: usize = 2;
+const DAY_MS: u64 = 86_400_000;
+/// The kinds of project problem (the first word of their keys).
+pub const KINDS: [&str; 4] = ["release", "base", "freeze", "batch"];
+
+// ---- pure: keys, budget, parts ---------------------------------------------------------------
+
+/// The kind of a project problem key: `release`, `base`, `freeze` or `batch`.
+pub fn kind_of(key: &str) -> Option<&'static str> {
+    let first = key.split(':').next()?;
+    KINDS.iter().copied().find(|k| *k == first)
+}
+
+/// The project a problem key names (its second part).
+pub fn project_of(key: &str) -> Option<String> {
+    key.split(':')
+        .nth(1)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+}
+
+/// The last part of a key: the build, signature, freeze or batch.
+pub fn id_of(key: &str) -> String {
+    key.splitn(3, ':').nth(2).unwrap_or("").to_string()
+}
+
+/// How the owner asked for a code change to be carried out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Tasks,
+    Deep,
+    Strong,
+}
+
+impl Route {
+    pub fn parse(s: &str) -> Option<Route> {
+        match s {
+            "tasks" => Some(Route::Tasks),
+            "deep" => Some(Route::Deep),
+            "strong" => Some(Route::Strong),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Route::Tasks => "tasks",
+            Route::Deep => "deep",
+            Route::Strong => "strong",
+        }
+    }
+    /// The tier a fix-now route runs at; `None` for the queue.
+    pub fn tier(self) -> Option<Tier> {
+        match self {
+            Route::Tasks => None,
+            Route::Deep => Some(Tier::Deep),
+            Route::Strong => Some(Tier::Strong),
+        }
+    }
+}
+
+/// One part of a `fix`: a change that is one task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub title: String,
+    pub plan: String,
+    pub files: Vec<String>,
+    pub tests: Vec<String>,
+    /// Indexes of the parts that must land first.
+    pub after: Vec<usize>,
+}
+
+/// The parts of a `fix` action, refused when the contract's rules do not hold: 1 to 4 parts, and
+/// two parts never touch the same file.
+pub fn parse_parts(act: &Value) -> Result<Vec<Part>, String> {
+    let problems = mason_adapter_api::contract::fix_problems(act);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
+    let strs = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(String::from))
+            .collect()
+    };
+    Ok(act["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| Part {
+            title: p["title"].as_str().unwrap_or_default().trim().to_string(),
+            plan: p["plan"].as_str().unwrap_or_default().to_string(),
+            files: strs(&p["files"]),
+            tests: strs(&p["tests"]),
+            after: p["after"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_u64().map(|n| n as usize))
+                .collect(),
+        })
+        .collect())
+}
+
+/// The key a problem row is about, when it is one.
+pub fn key_of_row(r: &DiagnosisRow) -> Option<String> {
+    let a: Value = serde_json::from_str(&r.args).ok()?;
+    (a["kind"] == "problem")
+        .then(|| a["key"].as_str().map(String::from))
+        .flatten()
+}
+
+/// Automatic diagnoses of `project` started in the last day. The owner's Fix is not counted.
+pub fn spent_today(rows: &[DiagnosisRow], project: &str, now: u64) -> usize {
+    rows.iter()
+        .filter(|r| now.saturating_sub(r.at_ms) < DAY_MS)
+        .filter_map(|r| serde_json::from_str::<Value>(&r.args).ok())
+        .filter(|a| {
+            a["kind"] == "problem"
+                && a["project"].as_str() == Some(project)
+                && a["owner"].as_bool() != Some(true)
+        })
+        .count()
+}
+
+/// Whether a key has had a diagnosis (a running one, a card, an answered one, or a session that
+/// gave no verdict).
+pub fn has_had(rows: &[DiagnosisRow], key: &str) -> bool {
+    rows.iter().any(|r| key_of_row(r).as_deref() == Some(key))
+}
+
+/// Whether a diagnosis of `key` may start. An automatic one needs a key with none before and a
+/// day budget left; the owner's Fix passes both.
+pub fn may_start(
+    rows: &[DiagnosisRow],
+    project: &str,
+    key: &str,
+    now: u64,
+    cap: usize,
+    owner: bool,
+) -> Result<(), String> {
+    if owner {
+        return Ok(());
+    }
+    if has_had(rows, key) {
+        return Err("this problem has been diagnosed already".into());
+    }
+    let n = spent_today(rows, project, now);
+    if n >= cap {
+        return Err(format!(
+            "{n} problems of {project} were diagnosed in the last day, the most there are"
+        ));
+    }
+    Ok(())
+}
+
+/// A problem as the pass sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cand {
+    pub key: String,
+    pub kind: String,
+    pub fix_state: String,
+}
+
+/// The keys of `project` to start a diagnosis for now: a project-level problem nobody is on
+/// (`fix_state` none: an open fix task makes it `fixing`), with no diagnosis for its key, as many
+/// as the day's budget leaves. A key that changed is a new problem, so it is a new candidate.
+pub fn to_start(
+    cands: &[Cand],
+    rows: &[DiagnosisRow],
+    project: &str,
+    now: u64,
+    cap: usize,
+) -> Vec<String> {
+    let mut left = cap.saturating_sub(spent_today(rows, project, now));
+    let mut out = vec![];
+    for c in cands {
+        if left == 0 {
+            break;
+        }
+        if kind_of(&c.key).is_none() || c.fix_state != "none" || has_had(rows, &c.key) {
+            continue;
+        }
+        if !out.contains(&c.key) {
+            out.push(c.key.clone());
+            left -= 1;
+        }
+    }
+    out
+}
+
+/// The model and effort a diagnosis session runs on when nothing overrides: the `strong` tier of
+/// the provider's mapping (see `builtin_diagnose`), then the project's pair.
+pub fn diagnosis_entry(provider: &str, mapping: &Mapping, project: (Option<String>, Option<String>)) -> Entry {
+    let (e, _) = mason_definition::tiers::resolve_diagnose(
+        mason_definition::tiers::builtin_diagnose(provider, mapping),
+        None,
+        Entry {
+            model: project.0,
+            effort: project.1,
+        },
+    );
+    e
+}
+
+/// The model and effort of a fix-now route on a provider: its tier's entry at the default level.
+pub fn route_entry(mapping: &Mapping, route: Route) -> Option<Entry> {
+    route.tier().map(|t| mapping.entry(t, Level::default()))
+}
+
+/// How a model reads for the monitor: `model, effort`.
+pub fn entry_text(e: &Entry) -> String {
+    match (&e.model, &e.effort) {
+        (Some(m), Some(f)) => format!("{m}, {f}"),
+        (Some(m), None) => m.clone(),
+        (None, Some(f)) => format!("default model, {f}"),
+        (None, None) => "default model".into(),
+    }
+}
+
+/// What each fix-now route resolves to on the account that would run it, for a project:
+/// `{deep: "...", strong: "..."}`. Only tiers, resolved through the provider's mapping.
+pub fn route_models(d: &Daemon, project: &str) -> Value {
+    let Some(p) = d
+        .project_id_by_name(project)
+        .and_then(|pid| d.project(pid))
+    else {
+        return json!({});
+    };
+    let (_, eff) = crate::jobs::session_agent_for(d, p);
+    let mut m = serde_json::Map::new();
+    for r in [Route::Deep, Route::Strong] {
+        if let Some(e) = route_entry(&eff.mapping, r) {
+            m.insert(r.name().into(), json!(entry_text(&e)));
+        }
+    }
+    Value::Object(m)
+}
+
+// ---- pure: facts ----------------------------------------------------------------------------
+
+/// What a failed release build's session is told.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseFacts {
+    pub train: String,
+    pub build: u64,
+    pub version: String,
+    pub tag: String,
+    pub trigger: String,
+    pub outcome: String,
+    pub failing_step: Option<String>,
+    pub class: String,
+    pub reason: String,
+    pub gate_refusals: Vec<String>,
+    pub log_tail: String,
+    pub last_green: Option<(u64, String)>,
+    pub diffstat: String,
+    pub ci_override: String,
+}
+
+/// The facts of a build record. The log tail and the diff come from outside the record.
+pub fn release_facts(r: &BuildRecord, log_tail: &str, last_green: Option<&BuildRecord>, diffstat: &str) -> ReleaseFacts {
+    let (step, reason) = crate::releases::alerts::failure_text(r);
+    let class = crate::releases::alerts::class_of(r).map_or("none", |c| c.name());
+    ReleaseFacts {
+        train: r.train.clone(),
+        build: r.build,
+        version: r.version.clone(),
+        tag: r.tag.clone(),
+        trigger: r.trigger.clone(),
+        outcome: r.outcome.map_or("", |o| o.name()).to_string(),
+        failing_step: step.map(String::from),
+        class: class.to_string(),
+        gate_refusals: if class == "gate-refused" {
+            r.errors.clone()
+        } else {
+            vec![]
+        },
+        reason,
+        log_tail: log_tail.to_string(),
+        last_green: last_green.map(|g| (g.build, g.base_sha.clone())),
+        diffstat: diffstat.to_string(),
+        ci_override: r.ci_override.clone(),
+    }
+}
+
+/// The facts as the prompt shows them. Pure.
+pub fn render_release(f: &ReleaseFacts) -> String {
+    let mut s = format!(
+        "# The failed release build\ntrain `{}`, build {}, version {}, tag {}, trigger `{}`, outcome {}\n",
+        f.train, f.build, f.version, f.tag, f.trigger, f.outcome
+    );
+    s.push_str(&format!(
+        "failing step: {}\nfailure class: {}\nreason: {}\n",
+        f.failing_step.as_deref().unwrap_or("(none)"),
+        f.class,
+        if f.reason.is_empty() { "(none given)" } else { &f.reason }
+    ));
+    if !f.ci_override.is_empty() {
+        s.push_str(&format!("started over a red CI by the owner: {}\n", f.ci_override));
+    }
+    s.push_str("\n# Gate refusals\n");
+    if f.gate_refusals.is_empty() {
+        s.push_str("(none)\n");
+    }
+    for g in &f.gate_refusals {
+        s.push_str(&format!("- {g}\n"));
+    }
+    s.push_str("\n# The step log (tail)\n");
+    s.push_str(if f.log_tail.trim().is_empty() {
+        "(no log)\n"
+    } else {
+        &f.log_tail
+    });
+    s.push_str("\n# The last green build\n");
+    match &f.last_green {
+        Some((b, sha)) => s.push_str(&format!("build {b} at {sha}\n")),
+        None => s.push_str("(none)\n"),
+    }
+    s.push_str("\n# What changed since it (diff stat)\n");
+    s.push_str(if f.diffstat.trim().is_empty() {
+        "(not available)\n"
+    } else {
+        &f.diffstat
+    });
+    s
+}
+
+// ---- the registry of running sessions -------------------------------------------------------
+
+struct Live {
+    scope: String,
+    key: String,
+    id: u64,
+    started: u64,
+    ran_on: String,
+}
+
+static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
+static GATE: Mutex<()> = Mutex::new(());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn scope(d: &Daemon) -> String {
+    d.cfg.data_dir.display().to_string()
+}
+
+struct LiveGuard {
+    scope: String,
+    key: String,
+}
+
+impl LiveGuard {
+    fn ran_on(&self, text: &str) {
+        if let Some(l) = lock(&LIVE)
+            .iter_mut()
+            .find(|l| l.scope == self.scope && l.key == self.key)
+        {
+            l.ran_on = text.to_string();
+        }
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        lock(&LIVE).retain(|l| !(l.scope == self.scope && l.key == self.key));
+    }
+}
+
+/// A session running for `key`: (diagnosis id, started ms, model and effort).
+pub fn running_of(d: &Daemon, key: &str) -> Option<(u64, u64, String)> {
+    let sc = scope(d);
+    lock(&LIVE)
+        .iter()
+        .find(|l| l.scope == sc && l.key == key)
+        .map(|l| (l.id, l.started, l.ran_on.clone()))
+}
+
+// ---- the problems of a project --------------------------------------------------------------
+
+/// The red problems of `project` as the card shows them now.
+pub fn current(d: &Daemon, project: &str) -> Vec<mason_protocol::ProjectProblem> {
+    let Ok(w) = d.world() else { return vec![] };
+    let ctx = crate::views::Ctx::new(d, &w);
+    let mut v = crate::projects_view::projects(&ctx);
+    v.cards
+        .iter_mut()
+        .find(|c| c.project == project)
+        .and_then(|c| c.health.take())
+        .filter(|h| h.level == "error")
+        .map(|h| h.problems)
+        .unwrap_or_default()
+}
+
+/// What the machinery says about a problem key from its diagnosis rows: a session running, a card
+/// waiting, or an applied card whose fix tasks are still open. `None`: nothing of ours.
+pub fn state_of(d: &Daemon, w: &mason_engine::World, key: &str) -> Option<crate::problems::Fix> {
+    use crate::problems::Fix;
+    if let Some((id, started, on)) = running_of(d, key) {
+        let line = if on.is_empty() {
+            "An agent is diagnosing it".to_string()
+        } else {
+            format!("An agent is diagnosing it on {on}")
+        };
+        return Some(Fix {
+            state: "diagnosing",
+            line,
+            diagnosis: id,
+            started_ms: started,
+            ..Fix::default()
+        });
+    }
+    let rows = d.store.diagnoses(Some(0)).ok()?;
+    let mine: Vec<&DiagnosisRow> = rows
+        .iter()
+        .filter(|r| key_of_row(r).as_deref() == Some(key))
+        .collect();
+    if let Some(r) = mine.iter().rev().find(|r| r.status == "pending") {
+        let ask = serde_json::from_str::<Value>(&r.card)
+            .ok()
+            .and_then(|c| c["ask"].as_str().map(String::from))
+            .unwrap_or_default();
+        return Some(Fix {
+            state: "ready",
+            line: ask,
+            diagnosis: r.id,
+            ..Fix::default()
+        });
+    }
+    for r in mine.iter().rev() {
+        let a: Value = serde_json::from_str(&r.args).unwrap_or_default();
+        let open = a["fixed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .find(|t| {
+                w.tasks
+                    .get(&TaskId(*t))
+                    .is_some_and(|t| !t.state.is_terminal() && t.state != State::Failed)
+            });
+        if let Some(t) = open {
+            return Some(Fix {
+                state: "fixing",
+                line: format!("Task {t} is the fix"),
+                task: t,
+                diagnosis: r.id,
+                ..Fix::default()
+            });
+        }
+    }
+    None
+}
+
+/// `[diagnose] problems_per_day` and `fix_parallel` of `daemon.toml`; the defaults when absent
+/// or wrong.
+pub fn limits(d: &Daemon) -> (usize, usize) {
+    match std::fs::read_to_string(d.cfg.config_dir.join("daemon.toml")) {
+        Ok(t) => parse_limits(&t).unwrap_or((PROBLEMS_PER_DAY, FIX_PARALLEL)),
+        Err(_) => (PROBLEMS_PER_DAY, FIX_PARALLEL),
+    }
+}
+
+/// Read the `[diagnose]` table's two limits.
+pub fn parse_limits(text: &str) -> Result<(usize, usize), String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    let mut out = (PROBLEMS_PER_DAY, FIX_PARALLEL);
+    let Some(t) = doc.get("diagnose") else {
+        return Ok(out);
+    };
+    let t = t
+        .as_table_like()
+        .ok_or("daemon.toml: [diagnose] must be a table")?;
+    for (k, v) in t.iter() {
+        let n = v
+            .as_integer()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| format!("daemon.toml: diagnose.{k} must be a whole number from 1"))?
+            as usize;
+        match k {
+            "problems_per_day" => out.0 = n,
+            "fix_parallel" => out.1 = n,
+            other => return Err(format!("daemon.toml: diagnose.{other} is not a known key")),
+        }
+    }
+    Ok(out)
+}
+
+// ---- gathering ------------------------------------------------------------------------------
+
+fn git(p: &crate::config::ProjectCfg, args: &[&str]) -> String {
+    mason_landing::git::run(&p.path, args).unwrap_or_default()
+}
+
+/// The facts of a problem, gathered before the session starts. Reads the world, git and (through
+/// `src`) the CI.
+pub fn gather(d: &Arc<Daemon>, key: &str, src: Option<&dyn Source>) -> String {
+    let Some(project) = project_of(key) else {
+        return String::new();
+    };
+    let Some(pid) = d.project_id_by_name(&project) else {
+        return String::new();
+    };
+    let Some(p) = d.project(pid) else {
+        return String::new();
+    };
+    let Ok(w) = d.world() else { return String::new() };
+    let id = id_of(key);
+    match kind_of(key) {
+        Some("release") => {
+            let Some(r) = id.parse::<u64>().ok().and_then(|n| w.releases.get(&ReleaseId(n))) else {
+                return format!("(no release record {id})");
+            };
+            let log = std::fs::read_to_string(&r.log_path).unwrap_or_default();
+            let green = w
+                .releases
+                .values()
+                .filter(|x| {
+                    x.project == r.project
+                        && x.train == r.train
+                        && x.build < r.build
+                        && x.outcome == Some(ReleaseOutcome::Ready)
+                })
+                .max_by_key(|x| x.build);
+            let diff = green
+                .map(|g| git(p, &["diff", "--stat", &format!("{}..{}", g.base_sha, r.base_sha)]))
+                .unwrap_or_default();
+            let mut s = render_release(&release_facts(r, &crate::jobs::tail(&log, 80), green, &diff));
+            s.push_str(&format!("\n# The train\n{}\n", r.train));
+            s
+        }
+        Some("base") => gather_base(d, p, key, src),
+        Some("freeze") => {
+            let f = d
+                .store
+                .freezes()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|f| f.project == project && f.source != "ci");
+            match f {
+                Some(f) => format!(
+                    "# The develop freeze\nsource: {}\nreason: {}\nsince: {}\nfix task: {}\n",
+                    f.source,
+                    f.reason,
+                    f.since,
+                    f.fix_task.map_or("none".to_string(), |t| format!("#{t}"))
+                ),
+                None => "(the freeze has lifted since)".into(),
+            }
+        }
+        Some("batch") => {
+            let batch: u64 = id.parse().unwrap_or(0);
+            let tasks: Vec<u64> = d
+                .store
+                .batches(Some(&p.id), 60)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|b| b.id == batch)
+                .map(|b| {
+                    b.tasks
+                        .split(',')
+                        .filter_map(|x| x.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let g = crate::diagcause::gather(d, pid, &tasks, Some(batch), src);
+            crate::diagcause::render(&g)
+        }
+        _ => String::new(),
+    }
+}
+
+fn gather_base(d: &Arc<Daemon>, p: &crate::config::ProjectCfg, key: &str, src: Option<&dyn Source>) -> String {
+    let mut s = format!("# The red base branch `{}` (problem {key})\n", p.base);
+    if let Some(src) = src {
+        let ci = crate::diagcause::gather_ci(src, &p.base, &p.base);
+        for n in &ci.notes {
+            s.push_str(&format!("note: {n}\n"));
+        }
+        s.push_str("\n# Jobs that are not green, with their log tails\n");
+        let mut any = false;
+        for j in ci.jobs.iter().filter(|j| j.state != "green") {
+            any = true;
+            s.push_str(&format!("- {} / {}: {} {}\n", j.workflow, j.name, j.state, j.url));
+            if !j.annotations.trim().is_empty() {
+                s.push_str(&format!("  annotations: {}\n", j.annotations.trim()));
+            }
+            if !j.log.trim().is_empty() {
+                s.push_str(&format!("  log tail:\n{}\n", j.log));
+            }
+        }
+        if !any {
+            s.push_str("(none read)\n");
+        }
+        s.push_str("\n# Runs of the base branch (newest first)\n");
+        for b in &ci.base {
+            s.push_str(&format!("- {} / {} at {}: {}\n", b.workflow, b.job, b.sha, b.state));
+        }
+        let first_red = ci.base.iter().rev().find(|b| b.state != "green").map(|b| b.sha.clone());
+        s.push_str(&format!(
+            "\nfirst red sha: {}\n",
+            first_red.as_deref().unwrap_or("(not found)")
+        ));
+        if let Some((job, sha)) = ci.last_green.first() {
+            s.push_str(&format!("`{job}` was last green at {sha}\n"));
+            s.push_str("\n# Commits since green\n");
+            s.push_str(&git(
+                p,
+                &["log", "--first-parent", "--format=%h %s", &format!("{sha}..{}", p.base_ref())],
+            ));
+        }
+    } else {
+        s.push_str("(the CI could not be read)\n");
+    }
+    let state = crate::ci_watch::load(d, &p.id).state;
+    s.push_str("\n# Fix tasks the CI watch filed\n");
+    for f in state.filed.iter().rev().take(5) {
+        if let Some(t) = f.task {
+            s.push_str(&format!("- #{t}\n"));
+        }
+    }
+    s
+}
+
+/// The prompt: what the problem is, the facts, and what the card must hold. Pure.
+pub fn prompt(key: &str, line: &str, facts: &str) -> String {
+    format!(
+        "A red problem of a project has nobody on it: {line} (`{key}`). You are its diagnosis: \
+         you may not change any file, you have no network and no `gh`; everything MASON knows is \
+         below. Put the owner's choice to them as a decision card. End with exactly one call of \
+         `submit_diagnosis`: a `summary`, 2 to 4 `options`, exactly one `recommended`, a `cause`, \
+         `quote` and `evidence_lines`. {causes}\n\n\
+         The `summary` is the plan in short numbered steps: what is wrong, then what each option \
+         will do. An option has an `action`, or `actions` (applied in order): `rebuild_release` \
+         (start one new build of the train; the gate is checked again), `rerun_ci` (run the failed \
+         base jobs again, once), `wait_for` (`task`: an open task that covers it), `land_now`, \
+         `open_session` (`where`, `brief`; the owner does the work), `file_task`, `dismiss` \
+         (`reason`: the problem stays on the card until it clears) or `fix`. A `fix` is a code \
+         change in 1 to 4 `parts`, each with `title`, `plan` (complete enough to carry out), \
+         `files` and `tests`; parts that touch the same files must be one part; `after` lists \
+         the earlier parts a part needs. Give `route_hint` (`tasks`: explored tasks that wait in \
+         the develop queue; `deep` or `strong`: start now with an agent of that tier) and \
+         `route_why` (one line); the owner chooses the route. When the cause is outside the code, \
+         give a fix-now and a fix-later option as a pair.\n\n\
+         # The facts\n{facts}",
+        causes = crate::diagnose::CAUSE_ASK,
+    )
+}
+
+// ---- starting a session ---------------------------------------------------------------------
+
+/// Why a diagnosis was not started: an HTTP status, the words and, for a 409, the running
+/// diagnosis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub status: u16,
+    pub why: String,
+    pub running: Option<u64>,
+}
+
+impl Refused {
+    fn new(status: u16, why: impl Into<String>) -> Refused {
+        Refused {
+            status,
+            why: why.into(),
+            running: None,
+        }
+    }
+}
+
+fn account_held(d: &Daemon, project: &str) -> bool {
+    let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
+        return false;
+    };
+    d.store
+        .account_holds()
+        .unwrap_or_default()
+        .iter()
+        .any(|h| h.account == p.account)
+}
+
+/// Record what a person or the daemon did about a problem, with its key, for the health check.
+pub fn log(d: &Daemon, kind: &str, project: &str, who: &str, key: &str, detail: &str) {
+    let _ = d.store.record_intervention(
+        kind,
+        None,
+        project,
+        who,
+        &format!("{key}: {detail}"),
+        "",
+        now_ms(),
+    );
+}
+
+/// Start the diagnosis of a problem key. `owner`: the Fix button, which passes the day's cap and
+/// an earlier diagnosis of the key. Returns the diagnosis row's id; the session runs on a thread.
+pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
+    let project = project_of(key).ok_or_else(|| Refused::new(400, "not a problem key"))?;
+    if kind_of(key).is_none() {
+        return Err(Refused::new(400, format!("{key}: not a project problem")));
+    }
+    let pid = d
+        .project_id_by_name(&project)
+        .ok_or_else(|| Refused::new(404, format!("no project {project}")))?;
+    let line = current(d, &project)
+        .into_iter()
+        .find(|p| p.key == key)
+        .map(|p| p.line)
+        .ok_or_else(|| Refused::new(404, format!("{key} is not a red problem of {project}")))?;
+    let _gate = lock(&GATE);
+    if let Some((id, _, _)) = running_of(d, key) {
+        return Err(Refused {
+            status: 409,
+            why: format!("a diagnosis of this problem is running (#{id})"),
+            running: Some(id),
+        });
+    }
+    let now = now_ms();
+    let rows = d.store.diagnoses(Some(0)).map_err(|e| Refused::new(500, e.to_string()))?;
+    let (cap, _) = limits(d);
+    may_start(&rows, &project, key, now, cap, owner).map_err(|e| Refused::new(429, e))?;
+    if !owner && account_held(d, &project) {
+        return Err(Refused::new(503, "the provider account is held for usage"));
+    }
+    if crate::agentbin::check(d, pid) {
+        return Err(Refused::new(503, "the project's agent CLI cannot be started"));
+    }
+    let base = json!({"kind": "problem", "key": key, "project": project, "owner": owner,
+                      "problem_line": line, "tasks": []});
+    let id = d
+        .store
+        .add_diagnosis(0, "problem", &base.to_string(), "running", now, 0)
+        .map_err(|e| Refused::new(500, e.to_string()))?;
+    let sc = scope(d);
+    lock(&LIVE).push(Live {
+        scope: sc.clone(),
+        key: key.to_string(),
+        id,
+        started: now,
+        ran_on: String::new(),
+    });
+    let guard = LiveGuard {
+        scope: sc,
+        key: key.to_string(),
+    };
+    log(d, "problem_diagnosis_started", &project, if owner { "owner" } else { "daemon" }, key, &format!("diagnosis #{id}"));
+    let (d2, key2, base2) = (d.clone(), key.to_string(), base);
+    let spawned = std::thread::Builder::new()
+        .name(format!("diagnose-problem-{id}"))
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&d2, id, &key2, pid, &base2, &guard)
+            }));
+            if r.is_err() {
+                tracing::error!(key = key2, "the problem diagnosis panicked");
+                let _ = d2.store.set_diagnosis_status(id, "none", now_ms());
+            }
+        });
+    match spawned {
+        Ok(_) => Ok(id),
+        Err(e) => Err(Refused::new(500, e.to_string())),
+    }
+}
+
+/// A pass (called from `diagcause::pass`): start a diagnosis for every error-level problem of
+/// every project that nobody is on and that has had none, within the day's budget.
+pub fn pass(d: &Arc<Daemon>) {
+    let (cap, _) = limits(d);
+    let names: Vec<String> = d
+        .projects()
+        .values()
+        .filter(|p| p.diagnose)
+        .map(|p| p.id.clone())
+        .collect();
+    for name in names {
+        if account_held(d, &name) {
+            continue;
+        }
+        let cands: Vec<Cand> = current(d, &name)
+            .into_iter()
+            .map(|p| Cand {
+                key: p.key,
+                kind: p.kind,
+                fix_state: p.fix_state,
+            })
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+        let rows = d.store.diagnoses(Some(0)).unwrap_or_default();
+        for key in to_start(&cands, &rows, &name, now_ms(), cap) {
+            if let Err(e) = start(d, &key, false) {
+                tracing::debug!(key, "no problem diagnosis: {}", e.why);
+            }
+        }
+    }
+}
+
+fn run(d: &Arc<Daemon>, id: u64, key: &str, pid: ProjectId, base: &Value, guard: &LiveGuard) {
+    let Some(mut project) = d.project(pid).cloned() else {
+        let _ = d.store.set_diagnosis_status(id, "none", now_ms());
+        return;
+    };
+    let now = now_ms();
+    // The session's lease is held under a number no task has.
+    let lease = TaskId((1 << 62) | id);
+    let facts = crate::diagcause::with_source(d, pid, |src| gather(d, key, src));
+    let text = prompt(key, base["problem_line"].as_str().unwrap_or(""), &facts);
+    let checkout = crate::diagcause::make_checkout(d, id, &project);
+    let (agent, eff) = crate::jobs::session_agent_for(d, &project);
+    let (mut spec, ran_on) =
+        crate::diagnose::session_spec(&text, &checkout, &project, &eff, agent.provider);
+    guard.ran_on(&ran_on);
+    let finish_none = |why: &str| {
+        tracing::info!(key, "the problem diagnosis ended without a card: {why}");
+        let _ = d.store.set_diagnosis_status(id, "none", now_ms());
+        d.poke();
+    };
+    let rec = crate::diagview::Recorder::begin(d, 0, "problem", key, &ran_on);
+    let materials = vec![("the facts it was given".to_string(), facts.clone())];
+    let validator: mason_adapter_api::contract::Validator =
+        Box::new(move |tool, args| match (tool, args["quote"].as_str()) {
+            ("submit_diagnosis", Some(q)) => mason_adapter_api::contract::check_quote(q, &materials)
+                .map_err(|why| vec![format!("quote: {why}")]),
+            _ => Ok(()),
+        });
+    let contract =
+        ContractHandle::with_validator(StepKind::Diagnose, Box::new(NoChecks), Some(validator));
+    contract.set_task_less();
+    crate::statetools::attach(&contract, d);
+    let sock = format!("prob{id}-{now}");
+    if contract
+        .serve_session(d, &d.cfg.sockets_dir().join(format!("{sock}.sock")))
+        .is_err()
+    {
+        crate::diagcause::remove_checkout(&project, Some(&checkout));
+        return finish_none("the contract could not be served");
+    }
+    spec.env = project.agent_env.clone();
+    spec.env.retain(|(k, _)| k != "MASON_TASK");
+    spec.env.push(("MASON_TASK".into(), "0".into()));
+    spec.tool_timeout = std::time::Duration::from_secs(120);
+    spec.deadline = Some(std::time::Duration::from_secs(crate::diagcause::SESSION_DEADLINE_S));
+    spec.run_key = Some(sock);
+    spec.on_agent_event = Some(rec.hook());
+    let needs = crate::sched::needs_of(&std::collections::BTreeMap::new(), Some(&project.account));
+    let rank = mason_scheduler::Rank::new(false, 0, 3, now, lease.0, false).debt();
+    let slot = d.broker.acquire(
+        lease,
+        &format!("problem {key}"),
+        rank,
+        needs,
+        &|| true,
+        &mut |_why| {},
+    );
+    let Ok(slot) = slot else {
+        contract.shutdown();
+        crate::diagcause::remove_checkout(&project, Some(&checkout));
+        return finish_none("no session slot");
+    };
+    let adapter = crate::jobs::adapter_for(d, &project, &checkout);
+    let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
+    let report = runner.run(spec, &contract);
+    drop(slot);
+    contract.shutdown();
+    if let Some(u) = &report.usage {
+        crate::usage::record_snapshot(d, &project.account, u);
+    }
+    crate::diagcause::remove_checkout(&project, Some(&checkout));
+    project.account.clear();
+    if let Some(said) = crate::agentbin::could_not_start(&report.end) {
+        crate::agentbin::launch_failed(d, pid, said);
+        return finish_none("the agent could not start");
+    }
+    let StepEnd::Accepted { submission, .. } = report.end else {
+        return finish_none("no verdict");
+    };
+    let mut a = submission;
+    if let (Some(o), Some(b)) = (a.as_object_mut(), base.as_object()) {
+        for (k, v) in b {
+            o.insert(k.clone(), v.clone());
+        }
+        o.insert("ran_on".into(), json!(ran_on));
+        o.insert("facts".into(), json!(facts.chars().take(30_000).collect::<String>()));
+    }
+    record(d, id, a, &facts);
+}
+
+/// Store a submitted card on the problem's row: the answer, the card, the status `pending`.
+fn record(d: &Arc<Daemon>, id: u64, mut a: Value, facts: &str) {
+    let card = crate::diagnose::build_card(id, 0, &a).map(|c| c.to_string());
+    let dir = crate::diagcause::diagnosis_dir(d, id);
+    crate::diagcause::save_json(&dir, "facts.json", &json!({"facts": facts}));
+    if let Some(o) = a.as_object_mut() {
+        o.remove("facts");
+    }
+    crate::diagcause::save_json(&dir, "answer.json", &a);
+    let _ = d.store.set_diagnosis_args(id, &a.to_string());
+    match card {
+        Some(c) => {
+            let _ = d.store.set_diagnosis_card(id, &c);
+            let _ = d.store.set_diagnosis_status(id, "pending", 0);
+        }
+        None => {
+            let _ = d.store.set_diagnosis_status(id, "none", now_ms());
+        }
+    }
+    d.poke();
+}
+
+// ---- the owner's answer ---------------------------------------------------------------------
+
+/// The pending card of a problem key.
+pub fn pending_row(d: &Daemon, key: &str) -> Option<DiagnosisRow> {
+    d.store
+        .diagnoses(Some(0))
+        .ok()?
+        .into_iter()
+        .rfind(|r| r.status == "pending" && key_of_row(r).as_deref() == Some(key))
+}
+
+/// The option the owner picked: a 1-based number or a label.
+fn pick<'a>(a: &'a Value, option: &str) -> Option<&'a Value> {
+    let opts = a["options"].as_array()?;
+    match option.trim().parse::<usize>() {
+        Ok(n) if (1..=opts.len()).contains(&n) => opts.get(n - 1),
+        _ => opts.iter().find(|o| o["label"].as_str() == Some(option.trim())),
+    }
+}
+
+fn actions_of(o: &Value) -> Vec<Value> {
+    match o["actions"].as_array().filter(|l| !l.is_empty()) {
+        Some(l) => l.clone(),
+        None => vec![o.clone()],
+    }
+}
+
+/// Carry out the option the owner picked on a problem's card. A task problem (`task:<id>:<at>`)
+/// is the failed task's: its `tasks` route is the card's own answer, `deep` and `strong` are a
+/// repair at that tier. `Err` is a status and the words.
+pub fn answer(
+    d: &Arc<Daemon>,
+    key: &str,
+    option: &str,
+    route: Option<Route>,
+    context: &str,
+) -> Result<String, (u16, String)> {
+    if let Some(task) = key.strip_prefix("task:").and_then(|r| r.split(':').next()).and_then(|n| n.parse::<u64>().ok()) {
+        return answer_task(d, task, key, option, route, context);
+    }
+    let project = project_of(key).ok_or((400, "not a problem key".to_string()))?;
+    let row = pending_row(d, key).ok_or((404, "no card waits for this problem".to_string()))?;
+    let a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    let o = pick(&a, option).ok_or((400, format!("no option {option:?} on the card")))?.clone();
+    let acts = actions_of(&o);
+    // Everything is checked before anything is done.
+    for act in &acts {
+        if act["action"] == "fix" {
+            parse_parts(act).map_err(|e| (400, e))?;
+            if route.is_none() {
+                return Err((400, "pick a route for the fix: tasks, deep or strong".into()));
+            }
+        }
+    }
+    let mut said: Vec<String> = vec![];
+    let mut fixed: Vec<u64> = vec![];
+    let mut dismissed = false;
+    for act in &acts {
+        let name = act["action"].as_str().unwrap_or("none");
+        let out = match name {
+            "fix" => {
+                let parts = parse_parts(act).map_err(|e| (400, e))?;
+                let r = route.unwrap_or(Route::Tasks);
+                let ids = file_parts(d, &project, key, &parts, r, context).map_err(|e| (409, e))?;
+                fixed.extend(&ids);
+                format!(
+                    "fix by {}: {}",
+                    r.name(),
+                    ids.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(", ")
+                )
+            }
+            "rebuild_release" => rebuild_release(d, &project, key).map_err(|e| (409, e))?,
+            "rerun_ci" => rerun_ci(d, &project).map_err(|e| (409, e))?,
+            "dismiss" => {
+                dismissed = true;
+                format!("dismissed: {}", act["reason"].as_str().unwrap_or(""))
+            }
+            "file_task" => {
+                let (said, t) = file_task(d, &project, act).map_err(|e| (409, e))?;
+                fixed.push(t);
+                said
+            }
+            "wait_for" | "land_now" | "open_session" => {
+                let tasks: Vec<u64> = a["tasks"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                if tasks.is_empty() {
+                    return Err((409, format!("{name} needs a task, and this problem has none")));
+                }
+                let args = json!({"actions": [act]});
+                crate::diagcause::apply_all(d, &row, &tasks, "compound", &args, None).map_err(|e| (409, e))?
+            }
+            other => return Err((400, format!("action {other:?} cannot be carried out for a project problem"))),
+        };
+        said.push(out);
+    }
+    let mut a2 = a.clone();
+    a2["answered"] = json!({"option": o["label"], "route": route.map(Route::name), "context": context, "at": now_ms()});
+    a2["fixed"] = json!(fixed);
+    let _ = d.store.set_diagnosis_args(row.id, &a2.to_string());
+    let status = if dismissed { "dismissed" } else { "applied" };
+    let _ = d.store.set_diagnosis_status(row.id, status, now_ms());
+    log(
+        d,
+        "problem_answered",
+        &project,
+        "owner",
+        key,
+        &format!("option {:?}{}", o["label"].as_str().unwrap_or(""), route.map_or(String::new(), |r| format!(", route {}", r.name()))),
+    );
+    d.poke();
+    Ok(said.join(" | "))
+}
+
+fn answer_task(
+    d: &Arc<Daemon>,
+    task: u64,
+    key: &str,
+    option: &str,
+    route: Option<Route>,
+    context: &str,
+) -> Result<String, (u16, String)> {
+    let project = d.task_project_name(TaskId(task)).unwrap_or_default();
+    match route.and_then(Route::tier) {
+        None => {
+            let ctx = (!context.is_empty()).then_some(context);
+            let t = d.world().ok().and_then(|w| w.tasks.get(&TaskId(task)).cloned()).ok_or((404, format!("no task #{task}")))?;
+            let (_, hash) = crate::attention::card_of(d, &t).ok_or((404, "no card waits for this task".to_string()))?;
+            let said = crate::attention::answer_with(d, TaskId(task), option, &hash, "owner", ctx).map_err(|r| (r.0, r.1))?;
+            log(d, "problem_answered", &project, "owner", key, &format!("option {option:?}, route tasks"));
+            Ok(said)
+        }
+        Some(tier) => {
+            let summary = {
+                let w = d.world().map_err(|e| (500, e.to_string()))?;
+                let t = w.tasks.get(&TaskId(task)).ok_or((404, format!("no task #{task}")))?;
+                let rows = d.store.diagnoses(Some(task)).unwrap_or_default();
+                let card = crate::diagnose::pending_in(&rows, t).and_then(|r| serde_json::from_str::<Value>(&r.args).ok());
+                let picked = card.as_ref().and_then(|a| pick(a, option).cloned());
+                picked
+                    .as_ref()
+                    .and_then(|o| actions_of(o).into_iter().find_map(|x| x["summary"].as_str().map(String::from)))
+                    .or_else(|| card.as_ref().and_then(|a| a["summary"].as_str().map(String::from)))
+                    .unwrap_or_else(|| "make the change the diagnosis found".into())
+            };
+            let summary = if context.trim().is_empty() { summary } else { format!("{summary}\n\nThe owner adds: {context}") };
+            let said = crate::recovery::repair(d, task, &json!({"summary": summary}), false, Some(tier)).map_err(|e| (409, e))?;
+            let route = route.map_or("", Route::name);
+            log(d, "problem_answered", &project, "owner", key, &format!("repair at the {route} tier"));
+            Ok(format!("{said} (at the {route} tier)"))
+        }
+    }
+}
+
+fn rebuild_release(d: &Arc<Daemon>, project: &str, key: &str) -> Result<String, String> {
+    let w = d.world().map_err(|e| e.to_string())?;
+    let train = id_of(key)
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| w.releases.get(&ReleaseId(n)))
+        .map(|r| r.train.clone());
+    let req = crate::releases::commands::StartReq {
+        project: project.to_string(),
+        train,
+        allow_empty: true,
+        ..Default::default()
+    };
+    crate::releases::commands::start(d, &req)
+        .map(|v| format!("a new build was started: {}", v["build"]))
+        .map_err(|r| r.reason)
+}
+
+fn rerun_ci(d: &Arc<Daemon>, project: &str) -> Result<String, String> {
+    let pid = d.project_id_by_name(project).ok_or("no such project")?;
+    let base = d.project(pid).ok_or("no such project")?.base.clone();
+    crate::diagcause::with_source(d, pid, |src| {
+        let src = src.ok_or("the CI cannot be read")?;
+        let runs = src.runs(&base)?;
+        let failed: Vec<u64> = runs
+            .iter()
+            .filter(|r| r.conclusion.as_deref() == Some("failure"))
+            .map(|r| r.id)
+            .take(1)
+            .collect();
+        let run = failed.first().ok_or("no failed run of the base branch")?;
+        src.rerun_failed(*run)?;
+        Ok(format!("the failed jobs of run {run} run again"))
+    })
+}
+
+/// File one explored task at the project's normal priority, the owner's own filing.
+fn file_explored(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    title: &str,
+    body: String,
+    blockers: Vec<TaskId>,
+) -> Result<TaskId, String> {
+    let appended = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: title.chars().take(120).collect(),
+            body,
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: true,
+            proposed: false,
+            blockers,
+            not_before: None,
+        })
+        .map_err(|e| e.to_string())?;
+    appended
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .ok_or_else(|| "the task was not created".to_string())
+}
+
+/// A `file_task` option: the diagnosis's ticket, filed as an explored task; the problem then
+/// reads `fixing` until it is done.
+fn file_task(d: &Arc<Daemon>, project: &str, act: &Value) -> Result<(String, u64), String> {
+    let pid = act["project"]
+        .as_str()
+        .and_then(|n| d.project_id_by_name(n))
+        .or_else(|| d.project_id_by_name(project))
+        .ok_or("no such project")?;
+    let title = act["title"].as_str().unwrap_or_default().trim();
+    let body = act["body"].as_str().unwrap_or_default();
+    if title.is_empty() || body.trim().is_empty() {
+        return Err("the ticket needs a title and a body".into());
+    }
+    let after: Vec<TaskId> = act["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(TaskId)
+        .collect();
+    let t = file_explored(d, pid, title, body.to_string(), after)?;
+    Ok((format!("filed #{}", t.0), t.0))
+}
+
+/// The body of the task a part becomes.
+pub fn part_body(p: &Part, key: &str, context: &str) -> String {
+    let mut s = p.plan.trim().to_string();
+    s.push_str("\n\nFiles: ");
+    s.push_str(&p.files.join(", "));
+    s.push_str("\nTests: ");
+    s.push_str(&p.tests.join(", "));
+    if !context.trim().is_empty() {
+        s.push_str(&format!("\n\nThe owner adds: {}", context.trim()));
+    }
+    s.push_str(&format!("\n\nFiled from the diagnosis of the project problem `{key}`.\n"));
+    s
+}
+
+/// File each part as an explored task (an `--after` between parts that need each other) and carry
+/// the route out: `tasks` leaves them in the develop queue; `deep` and `strong` give their develop
+/// step the tier's model and start it at once, outside the develop queue and the in-flight cap,
+/// up to `[diagnose] fix_parallel` parts at a time (a part past that waits behind an earlier one).
+/// Everything after develop runs as for any task. Returns the task numbers.
+pub fn file_parts(
+    d: &Arc<Daemon>,
+    project: &str,
+    key: &str,
+    parts: &[Part],
+    route: Route,
+    context: &str,
+) -> Result<Vec<u64>, String> {
+    let pid = d.project_id_by_name(project).ok_or("no such project")?;
+    let (_, parallel) = limits(d);
+    let entry = d.project(pid).and_then(|p| {
+        let (_, eff) = crate::jobs::session_agent_for(d, p);
+        route_entry(&eff.mapping, route)
+    });
+    d.with_admission_held(|| {
+        let mut ids: Vec<u64> = vec![];
+        let mut now_parts: Vec<u64> = vec![];
+        for (i, p) in parts.iter().enumerate() {
+            let mut blockers: Vec<TaskId> = p.after.iter().filter_map(|j| ids.get(*j)).map(|t| TaskId(*t)).collect();
+            let waits_on_parts = !blockers.is_empty();
+            // Past the parallel limit a part waits behind the earlier ones that run now.
+            if route != Route::Tasks && !waits_on_parts && now_parts.len() >= parallel {
+                blockers.extend(now_parts.iter().map(|t| TaskId(*t)));
+            }
+            let start_now = route != Route::Tasks && blockers.is_empty();
+            let task = file_explored(d, pid, &p.title, part_body(p, key, context), blockers)
+                .map_err(|e| format!("part {} could not be filed: {e}", i + 1))?;
+            ids.push(task.0);
+            if let Some(e) = &entry {
+                for (attr, v) in [("model", &e.model), ("effort", &e.effort)] {
+                    if let Some(v) = v {
+                        let _ = d.store.set_task_override(task.0, &format!("step.develop.{attr}"), v, "owner", now_ms());
+                    }
+                }
+            }
+            if start_now {
+                now_parts.push(task.0);
+                d.admit_now(task)?;
+            }
+        }
+        Ok(ids)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: u64, at: u64, args: Value, status: &str) -> DiagnosisRow {
+        DiagnosisRow {
+            id,
+            task: 0,
+            at_ms: at,
+            verdict: "problem".into(),
+            args: args.to_string(),
+            status: status.into(),
+            decided_ms: 0,
+            card: String::new(),
+            failed_at: 0,
+        }
+    }
+
+    fn prow(id: u64, at: u64, project: &str, key: &str, owner: bool) -> DiagnosisRow {
+        row(
+            id,
+            at,
+            json!({"kind": "problem", "key": key, "project": project, "owner": owner}),
+            "pending",
+        )
+    }
+
+    fn cand(key: &str, state: &str) -> Cand {
+        Cand {
+            key: key.into(),
+            kind: "x".into(),
+            fix_state: state.into(),
+        }
+    }
+
+    const NOW: u64 = 10 * DAY_MS;
+
+    #[test]
+    fn a_failed_release_starts_one_diagnosis_per_build() {
+        let c = [cand("release:app:31", "none")];
+        assert_eq!(to_start(&c, &[], "app", NOW, 6), vec!["release:app:31"]);
+        // The same build again, with its diagnosis stored: nothing.
+        let rows = [prow(1, NOW - 10, "app", "release:app:31", false)];
+        assert!(to_start(&c, &rows, "app", NOW, 6).is_empty());
+        // Listed twice in one pass: one.
+        let two = [c[0].clone(), c[0].clone()];
+        assert_eq!(to_start(&two, &[], "app", NOW, 6).len(), 1);
+    }
+
+    #[test]
+    fn a_red_base_with_an_open_fix_task_starts_none() {
+        // An open fix task makes the state `fixing`; so does a card that waits, or a session.
+        for state in ["fixing", "ready", "diagnosing"] {
+            let c = [cand("base:app:abc", state)];
+            assert!(to_start(&c, &[], "app", NOW, 6).is_empty(), "{state}");
+        }
+        // Not a project problem key (a task's own row): not ours.
+        let c = [cand("task:5:100", "none")];
+        assert!(to_start(&c, &[], "app", NOW, 6).is_empty());
+    }
+
+    #[test]
+    fn a_new_signature_is_a_new_problem() {
+        let rows = [prow(1, NOW - 10, "app", "base:app:sigA", false)];
+        let c = [cand("base:app:sigA", "none"), cand("base:app:sigB", "none")];
+        assert_eq!(to_start(&c, &rows, "app", NOW, 6), vec!["base:app:sigB"]);
+    }
+
+    #[test]
+    fn daily_cap_stops_the_seventh_auto_start() {
+        let rows: Vec<DiagnosisRow> = (0..6)
+            .map(|i| prow(i + 1, NOW - 1000, "app", &format!("base:app:s{i}"), false))
+            .collect();
+        let c = [cand("base:app:s6", "none")];
+        assert!(to_start(&c, &rows, "app", NOW, 6).is_empty());
+        assert!(may_start(&rows, "app", "base:app:s6", NOW, 6, false).is_err());
+        // Another project's budget is its own, and yesterday's does not count.
+        assert_eq!(to_start(&[cand("base:web:s6", "none")], &rows, "web", NOW, 6).len(), 1);
+        let old: Vec<DiagnosisRow> = rows.iter().cloned().map(|mut r| { r.at_ms = NOW - DAY_MS - 1; r }).collect();
+        assert_eq!(to_start(&c, &old, "app", NOW, 6).len(), 1);
+        // Five of six used: exactly one more.
+        let five = &rows[..5];
+        let many = [cand("base:app:x", "none"), cand("base:app:y", "none")];
+        assert_eq!(to_start(&many, five, "app", NOW, 6).len(), 1);
+    }
+
+    #[test]
+    fn owner_fix_passes_the_daily_cap() {
+        let rows: Vec<DiagnosisRow> = (0..6)
+            .map(|i| prow(i + 1, NOW - 1000, "app", &format!("base:app:s{i}"), false))
+            .collect();
+        assert!(may_start(&rows, "app", "base:app:s7", NOW, 6, false).is_err());
+        assert!(may_start(&rows, "app", "base:app:s7", NOW, 6, true).is_ok());
+        // Even for a key that was diagnosed before.
+        assert!(may_start(&rows, "app", "base:app:s0", NOW, 6, true).is_ok());
+        // And the owner's own starts are not counted against the automatic budget.
+        let owners: Vec<DiagnosisRow> = (0..6)
+            .map(|i| prow(i + 1, NOW - 1000, "app", &format!("base:app:o{i}"), true))
+            .collect();
+        assert!(may_start(&owners, "app", "base:app:new", NOW, 6, false).is_ok());
+    }
+
+    fn record_of(step: &str, reason: &str, errors: &[&str], outcome: ReleaseOutcome) -> BuildRecord {
+        BuildRecord {
+            id: ReleaseId(7),
+            project: ProjectId(1),
+            train: "app".into(),
+            build: 31,
+            version: "1.2.0".into(),
+            tag: "v1.2.0-31".into(),
+            base_sha: "abc123".into(),
+            trigger: "owner".into(),
+            previous_build: None,
+            last_public: None,
+            landed: 0,
+            incoming: 0,
+            log_path: String::new(),
+            ci_override: String::new(),
+            created_at: Timestamp(0),
+            steps: vec![ReleaseStep {
+                name: step.into(),
+                state: ReleaseStepState::Failed,
+                started_at: Timestamp(0),
+                ended_at: None,
+                reason: reason.into(),
+            }],
+            runs: vec![],
+            artifacts: vec![],
+            notes: String::new(),
+            notes_edited: false,
+            notes_lines: vec![],
+            since_build: vec![],
+            notes_source: String::new(),
+            notes_baseline: String::new(),
+            stale_for: None,
+            outcome: Some(outcome),
+            errors: errors.iter().map(|s| s.to_string()).collect(),
+            cancel_reason: String::new(),
+            visibility: ReleaseVisibility::Draft,
+            observed: String::new(),
+        }
+    }
+
+    #[test]
+    fn release_facts_name_the_failing_step_and_class() {
+        let r = record_of("gate", "CI is red", &["the base is red"], ReleaseOutcome::FailedBeforeUpload);
+        let f = release_facts(&r, "log line one\nlog line two", None, "a.rs | 2 +-");
+        assert_eq!(f.failing_step.as_deref(), Some("gate"));
+        assert_eq!(f.class, "gate-refused");
+        assert_eq!(f.gate_refusals, vec!["the base is red"]);
+        let text = render_release(&f);
+        assert!(text.contains("failing step: gate"), "{text}");
+        assert!(text.contains("failure class: gate-refused"), "{text}");
+        assert!(text.contains("the base is red") && text.contains("log line two"), "{text}");
+        assert!(text.contains("a.rs | 2 +-"), "{text}");
+        // A build that went red in its own steps is build-red, with no gate refusal.
+        let r = record_of("build", "compile error", &[], ReleaseOutcome::FailedBeforeUpload);
+        let f = release_facts(&r, "", None, "");
+        assert_eq!((f.class.as_str(), f.failing_step.as_deref()), ("build-red", Some("build")));
+        assert!(f.gate_refusals.is_empty());
+    }
+
+    #[test]
+    fn diagnosis_runs_at_the_strong_tier() {
+        let none = (None, None);
+        let c = Mapping::builtin("claude");
+        let e = diagnosis_entry("claude", &c, none.clone());
+        assert_eq!((e.model.as_deref(), e.effort.as_deref()), (Some("opus"), Some("medium")));
+        // Another provider's mapping decides by its strong tier, whatever its names.
+        let mut m = Mapping::default();
+        m.set(
+            Tier::Strong,
+            Level::Medium,
+            Entry { model: Some("big-one".into()), effort: Some("high".into()) },
+            mason_definition::tiers::MapSource::ProviderFile,
+        );
+        let e = diagnosis_entry("other", &m, none.clone());
+        assert_eq!(e.model.as_deref(), Some("big-one"));
+        // The project's pair still overrides.
+        let e = diagnosis_entry("other", &m, (Some("mine".into()), None));
+        assert_eq!((e.model.as_deref(), e.effort.as_deref()), (Some("mine"), Some("high")));
+        // The routes resolve through the same mapping.
+        let deep = route_entry(&c, Route::Deep).unwrap();
+        let strong = route_entry(&c, Route::Strong).unwrap();
+        assert_eq!(deep, c.entry(Tier::Deep, Level::Medium));
+        assert_eq!(strong, c.entry(Tier::Strong, Level::Medium));
+        assert!(route_entry(&c, Route::Tasks).is_none());
+    }
+
+    #[test]
+    fn fix_parts_on_the_same_files_are_refused_as_two() {
+        let part = |t: &str, f: &[&str]| json!({"title": t, "plan": "do it", "files": f, "tests": ["t"]});
+        let ok = json!({"action": "fix", "route_hint": "deep",
+            "parts": [part("a", &["x.rs"]), part("b", &["y.rs"])]});
+        assert_eq!(parse_parts(&ok).unwrap().len(), 2);
+        let same = json!({"action": "fix", "route_hint": "deep",
+            "parts": [part("a", &["x.rs", "z.rs"]), part("b", &["z.rs"])]});
+        let e = parse_parts(&same).unwrap_err();
+        assert!(e.contains("same files must be one part"), "{e}");
+        let five = json!({"action": "fix", "route_hint": "tasks",
+            "parts": (0..5).map(|i| part("p", &[&format!("f{i}.rs")])).collect::<Vec<_>>()});
+        assert!(parse_parts(&five).is_err());
+        let no_route = json!({"action": "fix", "parts": [part("a", &["x.rs"])]});
+        assert!(parse_parts(&no_route).unwrap_err().contains("route_hint"));
+    }
+
+    #[test]
+    fn keys_and_limits_read() {
+        assert_eq!(kind_of("release:app:31"), Some("release"));
+        assert_eq!(kind_of("task:5:1"), None);
+        assert_eq!(project_of("base:app:a:b"), Some("app".into()));
+        assert_eq!(id_of("base:app:a:b"), "a:b");
+        assert_eq!(parse_limits("").unwrap(), (6, 2));
+        assert_eq!(parse_limits("[diagnose]\nproblems_per_day = 9\nfix_parallel = 3\n").unwrap(), (9, 3));
+        assert!(parse_limits("[diagnose]\nbogus = 1\n").is_err());
+    }
+}
