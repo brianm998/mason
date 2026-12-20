@@ -1104,6 +1104,7 @@ impl<'a> Ctx<'a> {
             active_github,
             move_offered: move_offer.offered,
             move_refusal: move_offer.refusal,
+            priority: t.priority.graph_name().to_string(),
         }
     }
 

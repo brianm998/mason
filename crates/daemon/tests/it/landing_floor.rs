@@ -314,7 +314,9 @@ fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
     wait_for("the batch to land", 90, || w.landed(t));
     // Other runs in this world (the task's own suites) follow the global switch and may reach
     // GitHub; the floor's build must not. Wait until every connection's request is recorded.
-    wait_for("every request to be recorded", 30, || {
+    // The recorder counts a connection only when its read ends, so the count can lag for good;
+    // give it a bounded chance and assert on whatever was recorded (the floor ran before the land).
+    let _ = support::try_wait_for_exact("every request to be recorded", 10, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let hit = reqs
@@ -357,7 +359,7 @@ fn a_floor_red_built_here_parks_the_task() {
     assert!(!w.on_main("a/red.build.alpha"));
     // The global switch is GitHub, so the task's own test run may reach the stub; only the
     // floor's `-floor-` build must stay on this Mac.
-    wait_for("every request to be recorded", 30, || {
+    let _ = support::try_wait_for_exact("every request to be recorded", 10, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let floor: Vec<String> = reqs

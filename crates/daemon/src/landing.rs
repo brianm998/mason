@@ -362,6 +362,8 @@ struct State {
     /// It no longer sends the task back: the batch's build decides. Kept from the pass that
     /// found it until the task has a verdict.
     semantic_pending: HashMap<TaskId, Vec<String>>,
+    /// The `landing` wait recorded for each queued task: its run and the text it shows.
+    queue_waits: HashMap<TaskId, (StepRunId, String)>,
     /// The last landing configuration of each project that this daemon read and accepted: used
     /// while the base's file is refused (a key or value this build does not know).
     last_good_config: HashMap<ProjectId, LandingConfig>,
@@ -748,6 +750,20 @@ impl Landing {
     /// End the project's post-land hold; `true` if there was one.
     fn lift_post_land_hold(&self, p: ProjectId) -> bool {
         self.lock().postland_holds.remove(&p).is_some()
+    }
+
+    /// End the project's post-land hold in memory and in the store (the owner's lift and the
+    /// base-red lift); `true` if there was one. Wakes the queue.
+    pub fn lift_post_land_hold_stored(&self, d: &Daemon, p: ProjectId) -> bool {
+        let was = self.lift_post_land_hold(p);
+        if let Some(name) = d.project(p).map(|x| x.id.clone()) {
+            let _ = d.store.clear_postland_hold(&name);
+        }
+        if was {
+            self.wake();
+            d.poke();
+        }
+        was
     }
 
     /// Put a landing in the project's post-land queue. `true`: nothing runs yet, the caller
@@ -2915,6 +2931,7 @@ fn coordinate(
     d.crash.panic_point("coordinator");
     let seen = d.landing.lock().gen;
     let (queue_len, wait) = form_and_start(&d, pid, last);
+    record_queue_waits(&d, pid);
     let timeout = if queue_len == 0 {
         Duration::from_secs(5)
     } else {
@@ -2934,6 +2951,105 @@ fn coordinate(
             .unwrap_or_else(|e| e.into_inner());
     }
     !shutdown.stopped()
+}
+
+/// Why a queued task is not in a batch, in words for the `landing` wait. Reads only.
+fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
+    let pname = d.project(pid).map(|p| p.id.clone()).unwrap_or_default();
+    if let Some(f) = d
+        .store
+        .freezes()
+        .ok()
+        .and_then(|v| v.into_iter().find(|f| f.project == pname))
+    {
+        if f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, &f, w) {
+            return match f.fix_task {
+                Some(n) => format!("frozen by {} (fix #{n})", f.reason),
+                None => format!("frozen by {}", f.reason),
+            };
+        }
+    }
+    if let Some(t) = d.world().ok().and_then(|world| world.tasks.get(&w.task).cloned()) {
+        if crate::selfguard::nightly_hold_of(d, &t, now_ms()).is_some() {
+            return "held by the red nightly".into();
+        }
+    }
+    if let Some(h) = d.landing.post_land_hold(pid) {
+        return match h.fix {
+            Some(n) => format!("held after a red post-land run: {} (fix #{n})", h.reason),
+            None => format!("held after a red post-land run: {}", h.reason),
+        };
+    }
+    if let Some(b) = d
+        .store
+        .batches(Some(&pname), 50)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| b.finished_at.is_none())
+        .min_by_key(|b| b.id)
+    {
+        return format!("behind batch #{} ({})", b.id, b.phase);
+    }
+    "waiting for the batch window".into()
+}
+
+/// Record the project's queued tasks' time in landing as a `landing` wait with its reason: start
+/// it for a task that has none, restate it when the reason changes, end it for a task that left
+/// the queue. Record only: nothing here decides what lands.
+fn record_queue_waits(d: &Arc<Daemon>, pid: ProjectId) {
+    let waiting: Vec<Wait> = d
+        .landing
+        .lock()
+        .waiting
+        .get(&pid)
+        .cloned()
+        .unwrap_or_default();
+    let mine: Vec<TaskId> = {
+        let g = d.landing.lock();
+        g.queue_waits
+            .keys()
+            .filter(|t| !waiting.iter().any(|w| w.task == **t))
+            .copied()
+            .collect()
+    };
+    // Only this project's tasks: another coordinator owns the rest.
+    for t in mine {
+        let own = d
+            .world()
+            .ok()
+            .and_then(|w| w.tasks.get(&t).map(|x| x.project == pid))
+            .unwrap_or(true);
+        if !own {
+            continue;
+        }
+        let Some((run, _)) = d.landing.lock().queue_waits.remove(&t) else {
+            continue;
+        };
+        d.emit_for_run(t, run, EventKind::WaitEnded { task: t });
+    }
+    for w in &waiting {
+        let text = queue_wait_text(d, pid, w);
+        let old = d.landing.lock().queue_waits.get(&w.task).cloned();
+        match old {
+            Some((run, t)) if t == text && run == w.run => continue,
+            Some((run, _)) => {
+                d.landing.lock().queue_waits.remove(&w.task);
+                d.emit_for_run(w.task, run, EventKind::WaitEnded { task: w.task });
+            }
+            None => {}
+        }
+        if d.emit_for_run(
+            w.task,
+            w.run,
+            EventKind::WaitStarted {
+                task: w.task,
+                on: text.clone(),
+                class: Some("landing".into()),
+            },
+        ) {
+            d.landing.lock().queue_waits.insert(w.task, (w.run, text));
+        }
+    }
 }
 
 /// Reason prefix of a task failed by a refused landing configuration.
@@ -4903,9 +5019,14 @@ fn moving_tasks(d: &Daemon, pid: ProjectId) -> Vec<u64> {
     v
 }
 
-pub(crate) fn take(d: &Daemon, pid: ProjectId, task: TaskId) {
+pub(crate) fn take(d: &Arc<Daemon>, pid: ProjectId, task: TaskId) {
     if let Some(q) = d.landing.lock().waiting.get_mut(&pid) {
         q.retain(|w| w.task != task);
+    }
+    // The task joins a batch (or leaves landing): its wait in the queue is over.
+    let open = d.landing.lock().queue_waits.remove(&task);
+    if let Some((run, _)) = open {
+        d.emit_for_run(task, run, EventKind::WaitEnded { task });
     }
 }
 
@@ -16801,6 +16922,24 @@ impl Runner {
                 &results,
             );
         }
+        // A suite that only ran out of time is "not run", not red: no hold, no task, no bisect.
+        // Its scripts continue on the next post-land run, or stay owed as debts (#3388).
+        let real_red: std::collections::BTreeSet<String> = r
+            .failed
+            .iter()
+            .filter(|s| {
+                let not_run = r.timed_out.contains(*s) || r.unfinished.contains_key(*s);
+                !not_run || r.failing.get(*s).is_some_and(|f| !f.is_empty())
+            })
+            .cloned()
+            .collect();
+        if real_red.is_empty() {
+            tracing::info!(
+                batch = last_batch,
+                "post-land suites only ran out of time: not red, no hold"
+            );
+            return;
+        }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
         let mut pinned = range.len() == 1;
@@ -16830,13 +16969,32 @@ impl Runner {
             culprit = lo;
         }
         let (cb, cc) = range[culprit].clone();
-        let failed = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let failed = real_red.iter().cloned().collect::<Vec<_>>().join(", ");
         let names = if failed.is_empty() {
             "the post-land suites".to_string()
         } else {
             failed
         };
-        let reason = format!("after batch #{cb} landed alone, {names} went red on the base");
+        let globs: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name))
+            .flat_map(|s| s.ci_jobs.iter().cloned())
+            .collect();
+        let ci_less: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name) && s.ci_jobs.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
+        let reason = crate::base_red_lift::with_trailer_suites(
+            &format!("after batch #{cb} landed alone, {names} went red on the base"),
+            &tip,
+            &globs,
+            &ci_less,
+        );
         // Record it on the batch, for `mason report`.
         if let Ok(rows) = d.store.batches(Some(&p.id), 500) {
             if let Some(row) = rows.iter().find(|b| b.id == cb) {
@@ -16909,7 +17067,7 @@ impl Runner {
         // The red is on the base at this tip: later batches and checks see it as red on develop
         // (the known-red record) instead of blaming their own members (#3012).
         let now = now_ms();
-        for s in &r.failed {
+        for s in &real_red {
             if r.timed_out.contains(s) {
                 continue;
             }
