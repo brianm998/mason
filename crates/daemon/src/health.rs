@@ -130,6 +130,59 @@ fn mask_hashes(line: &str) -> String {
     out
 }
 
+/// How long a step has been silent. The daemon's own idle note is never life. With a job, an
+/// answered poll counts (`alive_ms`); with none, only a real change does, so a host that answers
+/// but runs nothing is not kept looking alive.
+pub(crate) fn silence_ms(progress: &[Progress], running: bool, in_state_ms: u64, now: u64) -> u64 {
+    progress
+        .iter()
+        .filter(|p| !crate::never_polled::is_idle_note(&p.message))
+        .map(|p| if running { p.alive_ms() } else { p.last_change_ms() })
+        .max()
+        .map_or(in_state_ms, |at| now.saturating_sub(at))
+}
+
+#[cfg(test)]
+mod silence_tests {
+    use super::*;
+
+    fn rec(message: &str, updated: u64, checked: u64) -> Progress {
+        Progress {
+            message: message.into(),
+            updated_at_ms: updated,
+            checked_at_ms: checked,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn silence_ignores_the_idle_note() {
+        let p = [rec("no job running for test; step open 5 min", 999_000, 999_000)];
+        assert_eq!(silence_ms(&p, false, 50_000, 1_000_000), 50_000);
+    }
+
+    #[test]
+    fn silence_ignores_poll_heartbeat_without_a_job() {
+        let p = [rec("compiling", 400_000, 940_000)];
+        assert_eq!(silence_ms(&p, false, 9_999_999, 1_000_000), 600_000);
+    }
+
+    #[test]
+    fn silence_with_a_job_uses_the_poll() {
+        let p = [rec("compiling", 400_000, 940_000)];
+        assert_eq!(silence_ms(&p, true, 9_999_999, 1_000_000), 60_000);
+    }
+
+    #[test]
+    fn silence_counts_real_progress_without_a_job() {
+        let p = [
+            rec("no job running for test; step open 5 min", 990_000, 990_000),
+            rec("real", 900_000, 900_000),
+        ];
+        assert_eq!(silence_ms(&p, false, 9_999_999, 1_000_000), 100_000);
+    }
+}
+
 #[cfg(test)]
 mod signature_tests {
     use super::*;
@@ -312,12 +365,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running {
                 x.running += 1;
             }
-            let silent = d
-                .progress_of_task(t.id)
-                .iter()
-                .map(|p| p.alive_ms())
-                .max()
-                .map_or(in_state, |at| now.saturating_sub(at));
+            let silent = silence_ms(&d.progress_of_task(t.id), running, in_state, now);
             // A wait on a live GitHub run posts no progress.
             let silent =
                 crate::remote_runs::remote_quiet_ms(&d.cfg.hosts_dir(), t.id.0, silent, now);
