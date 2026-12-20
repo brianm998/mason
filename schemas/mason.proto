@@ -788,6 +788,9 @@ message TaskRow {
   // `task move` refuses with). Both empty when the task does not wait at a limit. Additive.
   string move_offered = 39;
   string move_refusal = 40;
+  // The task's priority: "urgent" | "high" | "normal" | "low" (the words GraphNode.priority
+  // uses); "" from an older daemon. Additive.
+  string priority = 41;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
