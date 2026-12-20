@@ -1000,7 +1000,14 @@ pub fn record_red_in(
             .unwrap_or_default()
             .into_iter()
             .find(|r| r.suite == ledger_suite && &r.test == t)
-            .and_then(|r| r.fix_task);
+            .and_then(|r| r.fix_task)
+            // A fix task that was cancelled fixes nothing: decide again (task 3430).
+            .filter(|n| {
+                d.world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(*n)).map(|t| t.state != State::Canceled))
+                    .unwrap_or(true)
+            });
         match known {
             Some(n) => out.push((t.clone(), Some(Fix::Task(n)))),
             None => todo.push(t.clone()),
