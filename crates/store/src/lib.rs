@@ -4997,6 +4997,20 @@ impl Store {
         })
     }
 
+    /// Delete the flaky rows of every step run (same task and suite within one minute) that holds more than
+    /// `limit` rows: a shard that died is not that many flaky tests (task 3433). Returns the
+    /// number of rows deleted.
+    pub fn delete_mass_flaky(&self, limit: usize) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM flaky WHERE (task, suite, at / 60000) IN \
+                 (SELECT task, suite, at / 60000 FROM flaky \
+                  GROUP BY task, suite, at / 60000 HAVING COUNT(*) > ?1)",
+                params![limit as i64],
+            )
+        })
+    }
+
     /// `(suite, test, at_ms, task, project)` for every flake since `since_ms`; the project is
     /// `None` on rows recorded before it was stored.
     #[allow(clippy::type_complexity)]
