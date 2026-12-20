@@ -33,6 +33,7 @@ fn a_task_run_held_past_the_limit_while_a_test_waits_is_stopped_and_the_test_is_
             steps_remaining: 3,
             priority: 1,
             started_at: 1,
+            ..Default::default()
         }),
         None,
         Some("task"),

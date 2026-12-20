@@ -258,19 +258,67 @@ pub fn provider_view(
         });
     }
     let (_, caps) = crate::jobs::provider_caps_of(provider);
+    let mut offered = caps.models.clone();
+    offered.extend(
+        accounts
+            .iter()
+            .filter(|a| a.adapter == provider)
+            .filter_map(|a| a.model.clone()),
+    );
+    let weeks = crate::usage::model_weeks(d, provider, &offered);
+    let week_of = |m: &str| {
+        weeks
+            .get(m)
+            .cloned()
+            .unwrap_or_else(crate::usage::no_sessions_week)
+    };
     let mut models: Vec<ProviderModelOption> = caps
         .models
         .iter()
-        .map(|m| ProviderModelOption {
-            model: m.clone(),
-            name: caps
-                .model_efforts
-                .iter()
-                .find(|i| &i.slug == m)
-                .map_or_else(|| m.clone(), |i| i.display_name.clone()),
-            cli_default: false,
+        .map(|m| {
+            let info = caps.model_efforts.iter().find(|i| &i.slug == m);
+            let fact = caps.model_facts.iter().find(|f| &f.slug == m);
+            ProviderModelOption {
+                model: m.clone(),
+                name: info.map_or_else(|| m.clone(), |i| i.display_name.clone()),
+                cli_default: false,
+                description: info
+                    .map(|i| i.description.clone())
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| fact.map(|f| f.description.clone()))
+                    .unwrap_or_default(),
+                context_window: info
+                    .and_then(|i| i.context_window)
+                    .or_else(|| fact.and_then(|f| f.context_window))
+                    .unwrap_or(0),
+                week: Some(week_of(m)),
+            }
         })
         .collect();
+    // A local model account: the server and node config describe its one model.
+    for a in accounts.iter().filter(|a| a.adapter == provider) {
+        let (Some(m), Some(server)) = (a.model.as_ref(), a.server) else {
+            continue;
+        };
+        if models.iter().any(|o| &o.model == m) {
+            continue;
+        }
+        models.push(ProviderModelOption {
+            model: m.clone(),
+            name: m.clone(),
+            cli_default: false,
+            description: format!(
+                "Local model on {} ({server:?}){}",
+                a.node.as_deref().unwrap_or("this machine"),
+                a.endpoint
+                    .as_deref()
+                    .map(|e| format!(" at {e}"))
+                    .unwrap_or_default()
+            ),
+            context_window: a.context.unwrap_or(0),
+            week: Some(week_of(m)),
+        });
+    }
     // Where the built-in table leaves the model unset (Codex), the CLI's own default is a choice.
     if Mapping::builtin(adapter)
         .rows()
@@ -280,6 +328,7 @@ pub fn provider_view(
             model: String::new(),
             name: "CLI default".into(),
             cli_default: true,
+            ..Default::default()
         });
     }
     Some(ProviderModelsView {
