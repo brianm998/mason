@@ -1244,7 +1244,10 @@ impl Daemon {
                 Effect::StartStep {
                     task, step, run, ..
                 } => self.start_job(*task, *step, *run),
-                Effect::StopStepHost { task } => self.stop_hosts(&format!("t{}r", task.0)),
+                Effect::StopStepHost { task } => {
+                    self.stop_hosts(&format!("t{}r", task.0));
+                    self.keep_stopping_hosts(*task);
+                }
                 Effect::DeleteBranch { task } => {
                     // On a thread of its own, not the bounded pool: a full queue there
                     // dropped this silently and the branch stayed for good. It removes the
@@ -1366,22 +1369,78 @@ impl Daemon {
 
     /// Stop every running step host whose id starts with `prefix`.
     pub fn stop_hosts(&self, prefix: &str) {
-        let reg = mason_step_host::registry::Registry::new(self.cfg.hosts_dir());
-        for s in reg
-            .scan_where(|n| n.starts_with(prefix))
-            .unwrap_or_default()
+        self.stop_hosts_matching(prefix, &mut std::collections::HashSet::new());
+    }
+
+    /// The stop a canceled or superseded task's runs got at the moment of the event only reaches
+    /// the hosts the registry shows as running then. A host that was still starting (its
+    /// directory made, `host.kv` not yet written) is not listed, and nothing else would stop it:
+    /// its agent ran to its own end, minutes later. So, for each run of `task` that still has a
+    /// job, a thread of its own looks again until that job is over, and stops any host of the run
+    /// it finds, once each.
+    fn keep_stopping_hosts(self: &Arc<Self>, task: TaskId) {
+        let runs: Vec<StepRunId> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, t)| **t == task)
+            .map(|(r, _)| *r)
+            .collect();
+        for run in runs {
+            let d = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("stop-hosts-t{}r{}", task.0, run.0))
+                .spawn(move || d.stop_hosts_until_job_ends(task, run));
+            if let Ok(thread) = spawned {
+                self.shutdown.track(thread);
+            }
+        }
+    }
+
+    fn stop_hosts_until_job_ends(&self, task: TaskId, run: StepRunId) {
+        // The run's number is a prefix of a longer one's (`t5r1`, `t5r12`): the id goes on with
+        // anything but a digit.
+        let prefix = format!("t{}r{}", task.0, run.0);
+        let mut stopped = std::collections::HashSet::new();
+        let started = Instant::now();
+        while !self.is_shutting_down()
+            && started.elapsed() < Duration::from_secs(15 * 60)
+            && self
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&run)
         {
-            if s.info.id.starts_with(prefix)
-                && s.state == mason_step_host::registry::HostState::Lost
-            {
+            self.stop_hosts_matching(&prefix, &mut stopped);
+            if self.wait_for_shutdown(Duration::from_millis(200)) {
+                return;
+            }
+        }
+    }
+
+    /// [`Self::stop_hosts`], skipping the hosts in `done` and adding the ones it stops. A
+    /// prefix ending in a digit does not match ids that go on with another digit.
+    fn stop_hosts_matching(&self, prefix: &str, done: &mut std::collections::HashSet<String>) {
+        let ends_in_digit = prefix.ends_with(|c: char| c.is_ascii_digit());
+        let matches = |n: &str| {
+            n.strip_prefix(prefix).is_some_and(|rest| {
+                !(ends_in_digit && rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+        };
+        let reg = mason_step_host::registry::Registry::new(self.cfg.hosts_dir());
+        for s in reg.scan_where(matches).unwrap_or_default() {
+            if !matches(&s.info.id) || done.contains(&s.info.id) {
+                continue;
+            }
+            if s.state == mason_step_host::registry::HostState::Lost {
                 // Gone, or its pid is another process now. Kill only what is verifiably the
                 // recorded process (nothing, for a reused pid); the sweep then moves the
                 // directory away like any closed run's.
                 tracing::warn!(host = %s.info.id, prefix, "reaping a lost host");
                 mason_step_host::registry::reap_dir_by(&s.info.dir, "daemon: reaping a lost host");
-            } else if s.info.id.starts_with(prefix)
-                && s.state == mason_step_host::registry::HostState::Running
-            {
+            } else if s.state == mason_step_host::registry::HostState::Running {
+                done.insert(s.info.id.clone());
                 tracing::warn!(host = %s.info.id, prefix, "stopping a step host");
                 self.stop_log
                     .lock()
@@ -1463,6 +1522,9 @@ impl Daemon {
             let _reset = AdmitReset(&self.admitting);
             f()
         };
+        // An admit that came in while admission was held only noted `admit_again` and left:
+        // nothing else would run it, so the filed task sat queued until some other event.
+        self.admit();
         self.poke();
         r
     }
