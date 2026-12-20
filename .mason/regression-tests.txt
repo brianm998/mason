@@ -48,3 +48,4 @@
 -p mason-daemon --test it -- gha_no_unheld_push::a_push_without_units_is_refused_and_logged
 -p mason-daemon --test it -- known_red_debt::the_same_test_red_with_another_message_goes_back_to_its_task
 -p mason-daemon --test it -- debt_repay_narrow::a_repay_after_a_restart_continues_at_the_first_unfinished_suite
+-p mason-daemon --test it -- landing_progress::a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound
