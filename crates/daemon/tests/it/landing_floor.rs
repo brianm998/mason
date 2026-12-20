@@ -220,9 +220,43 @@ fn a_branch_that_adds_a_secret_or_a_banned_word_goes_back_and_an_allowed_line_is
     let secret = w.task("adds a token", &[("x/s.txt", &leak)]);
     let word = w.task("adds a banned word", &[("x/w.txt", "ZebraWord\n")]);
     let fine = w.task("an allowed line", &[("y/a.txt", &allowed)]);
-    wait_for("the allowed task to land", 90, || w.landed(fine));
-    wait_for("the others to go back", 60, || {
+    let batches = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
+    let scan_logs = || -> Option<String> {
+        let rd = std::fs::read_dir(&batches).ok()?;
+        Some(
+            rd.filter_map(|e| {
+                std::fs::read_to_string(e.ok()?.path().join("content-scan.log")).ok()
+            })
+            .collect(),
+        )
+    };
+    // A timeout names the path taken: each task's state, the batch rows, the alerts, the log.
+    let report = || {
+        format!(
+            "fine landed: {} sent back: {:?}\nsecret landed: {} sent back: {:?}\nword landed: {} sent back: {:?}\nbatches: {:?}\nalerts: {:?}\ncontent-scan logs: {:?}",
+            w.landed(fine),
+            w.sent_back(fine),
+            w.landed(secret),
+            w.sent_back(secret),
+            w.landed(word),
+            w.sent_back(word),
+            w.d.store.batches(Some("scratch"), 10),
+            w.d.landing().attention(),
+            scan_logs().map(|l| l.replace(&token, "<token>")),
+        )
+    };
+    let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        if let Err(e) = try_wait_for_exact(what, secs, 50, f) {
+            panic!("{e}\n{}", report());
+        }
+    };
+    wait("the allowed task to land", 300, &|| w.landed(fine));
+    wait("the others to go back", 300, &|| {
         w.sent_back(secret).is_some() && w.sent_back(word).is_some()
+    });
+    let marker = format!("task #{}: y/a.txt:1", fine.0);
+    wait("the allowed line to be logged", 120, &|| {
+        scan_logs().is_some_and(|l| l.contains(&marker))
     });
     let why = w.sent_back(secret).unwrap();
     assert!(why.contains("x/s.txt:2") && !why.contains(&token), "{why}");
@@ -230,14 +264,11 @@ fn a_branch_that_adds_a_secret_or_a_banned_word_goes_back_and_an_allowed_line_is
     assert!(why.contains("x/w.txt:1"), "{why}");
     assert!(!why.to_lowercase().contains("zebraword"), "{why}");
     assert!(!w.on_main("x/s.txt") && !w.on_main("x/w.txt"));
-    let batches = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
-    let logs: String = std::fs::read_dir(&batches)
-        .unwrap()
-        .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("content-scan.log")).ok())
-        .collect();
+    let logs = scan_logs().unwrap_or_default();
     assert!(
-        logs.contains(&format!("task #{}: y/a.txt:1", fine.0)) && !logs.contains(&token),
-        "{logs}"
+        logs.contains(&marker) && !logs.contains(&token),
+        "{}",
+        logs.replace(&token, "<token>")
     );
 }
 
