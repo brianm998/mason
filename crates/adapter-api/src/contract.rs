@@ -707,9 +707,9 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                     "label": {"type": "string", "description": "What choosing it does, up to 160 characters"},
                     "recommended": {"type": "boolean", "description": "true on exactly one option"},
                     "owner_steps": owner_steps_schema(),
-                    "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder"]},
+                    "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder", "fix", "rebuild_release", "rerun_ci", "dismiss"]},
                     "actions": {"type": "array", "minItems": 1, "maxItems": 4, "description": "Instead of `action`: several actions applied in order, each an object with its own `action` and fields, e.g. file_task then land_now", "items": {"type": "object", "properties": {
-                        "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder"]},
+                        "action": {"type": "string", "enum": ["retry", "explore", "close", "cancel", "file_task", "land_now", "wait_for", "open_session", "repair", "unblock", "release_holder", "fix", "rebuild_release", "rerun_ci", "dismiss"]},
                         "step": {"type": "string"}, "note": {"type": "string"}, "reason": {"type": "string"},
                         "kind": {"type": "string"}, "duplicate_of": {"type": "integer"}, "evidence": {"type": "string"},
                         "project": {"type": "string", "description": "file_task: the project the ticket goes to (MASON's own for a pipeline defect)"},
@@ -720,7 +720,10 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
                         "where": {"type": "string", "enum": ["task", "base"], "description": "open_session: in the task's worktree or in a fresh worktree at the base"},
                         "brief": {"type": "string"},
                         "summary": {"type": "string", "description": "repair: what the change does, up to 2000 characters"},
-                        "to_step": {"type": "string", "description": "repair: the step to run again from once the change is committed (default: the step after develop)"}},
+                        "to_step": {"type": "string", "description": "repair: the step to run again from once the change is committed (default: the step after develop)"},
+                        "parts": fix_parts_schema(),
+                        "route_hint": {"type": "string", "enum": ["tasks", "deep", "strong"], "description": "fix: the route you recommend; say why in `route_why`"},
+                        "route_why": {"type": "string", "description": "fix: one line on why that route"}},
                         "required": ["action"]}},
                     "step": {"type": "string", "description": "retry: the step to run again from (default: the step that failed)"},
                     "note": {"type": "string", "description": "retry: what the next agent must know, up to 2000 characters"},
@@ -1566,9 +1569,9 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>, task_less: bool) {
         let who = crate::card::option_who(!steps.is_empty(), &names);
         if who.owner_acts()
             && !task_less
-            && !names
-                .iter()
-                .any(|n| ["retry", "explore", "close", "cancel", "wait_for"].contains(&n.as_str()))
+            && !names.iter().any(|n| {
+                ["retry", "explore", "close", "cancel", "wait_for", "dismiss"].contains(&n.as_str())
+            })
         {
             q.push(
                 "actions: an option the owner acts on must also hold `retry`, `explore`, `close`, \
@@ -1639,10 +1642,12 @@ pub fn is_outside(cause: &str) -> bool {
 }
 
 /// Actions that put the cause right later: a ticket, or waiting on one that exists.
-pub const FIX_LATER: [&str; 2] = ["file_task", "wait_for"];
+pub const FIX_LATER: [&str; 3] = ["file_task", "wait_for", "fix"];
 
 /// Actions that get the task moving now.
-pub const FIX_NOW: [&str; 7] = [
+pub const FIX_NOW: [&str; 9] = [
+    "rebuild_release",
+    "rerun_ci",
     "land_now",
     "retry",
     "wait_for",
@@ -1729,18 +1734,101 @@ fn one_action(o: &Value, q: &mut Vec<String>) -> Option<String> {
         }
         Some("unblock") => "unblock",
         Some("release_holder") => "release_holder",
+        // The project-problem actions (task 3292): code changes in `fix`, the rest without code.
+        Some("fix") => {
+            q.extend(fix_problems(o));
+            "fix"
+        }
+        Some("rebuild_release") => {
+            if o.get("reason").is_some() {
+                text(o, "reason", 2000, q);
+            }
+            "rebuild_release"
+        }
+        Some("rerun_ci") => "rerun_ci",
+        Some("dismiss") => {
+            text(o, "reason", 2000, q);
+            "dismiss"
+        }
         Some(v) => {
             q.push(format!(
-                "action: {v:?} must be one of retry, explore, close, cancel, file_task, land_now, wait_for, open_session, repair, unblock, release_holder"
+                "action: {v:?} must be one of retry, explore, close, cancel, file_task, land_now, wait_for, open_session, repair, unblock, release_holder, fix, rebuild_release, rerun_ci, dismiss"
             ));
             return None;
         }
         None => {
-            q.push("action: required (retry, explore, close, cancel, file_task, land_now, wait_for, open_session, repair, unblock or release_holder), or `actions`: a list of them".into());
+            q.push("action: required (retry, explore, close, cancel, file_task, land_now, wait_for, open_session, repair, unblock, release_holder, fix, rebuild_release, rerun_ci or dismiss), or `actions`: a list of them".into());
             return None;
         }
     };
     (q.len() == before).then(|| name.to_string())
+}
+
+/// The schema of a `fix` action's `parts`.
+fn fix_parts_schema() -> Value {
+    json!({"type": "array", "minItems": 1, "maxItems": 4, "description": "fix (a project problem): the code change in 1 to 4 parts; parts that touch the same files must be one part. The owner picks the route (tasks, deep or strong) when choosing the option", "items": {"type": "object", "properties": {
+        "title": {"type": "string"}, "plan": {"type": "string", "description": "What to change and why, complete enough for a developer to carry out"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "The files it touches"},
+        "tests": {"type": "array", "items": {"type": "string"}, "description": "The tests that prove it"},
+        "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (from 0) of the parts that must land first"}},
+        "required": ["title", "plan", "files", "tests"]}})
+}
+
+/// The most parts one `fix` may have.
+pub const FIX_PARTS_MAX: usize = 4;
+
+/// The routes a `fix` may be carried out by.
+pub const FIX_ROUTES: [&str; 3] = ["tasks", "deep", "strong"];
+
+/// The problems of a `fix` action (task 3292): 1 to 4 parts, each with a title, a plan, files
+/// and tests, a route hint, and no two parts on the same file.
+pub fn fix_problems(o: &Value) -> Vec<String> {
+    let mut q: Vec<String> = vec![];
+    match o.get("route_hint").and_then(Value::as_str) {
+        Some(r) if FIX_ROUTES.contains(&r) => {}
+        _ => q.push("route_hint: required, 'tasks', 'deep' or 'strong'".into()),
+    }
+    if o.get("route_why").is_some() {
+        text(o, "route_why", 300, &mut q);
+    }
+    let Some(parts) = o.get("parts").and_then(Value::as_array) else {
+        q.push(format!("parts: required, 1 to {FIX_PARTS_MAX} parts"));
+        return q;
+    };
+    if !(1..=FIX_PARTS_MAX).contains(&parts.len()) {
+        q.push(format!(
+            "parts: {} given, need 1 to {FIX_PARTS_MAX}",
+            parts.len()
+        ));
+        return q;
+    }
+    let mut files: Vec<Vec<String>> = vec![];
+    for (i, part) in parts.iter().enumerate() {
+        let mut r: Vec<String> = vec![];
+        text(part, "title", 120, &mut r);
+        text(part, "plan", 4000, &mut r);
+        let f = strings(part, "files", &mut r);
+        strings(part, "tests", &mut r);
+        match part.get("after") {
+            None => {}
+            Some(Value::Array(l))
+                if l.iter()
+                    .all(|n| n.as_u64().is_some_and(|n| (n as usize) < i)) => {}
+            Some(_) => r.push("after: must list the indexes of earlier parts".into()),
+        }
+        files.push(f);
+        q.extend(r.into_iter().map(|m| format!("parts[{i}].{m}")));
+    }
+    for i in 0..files.len() {
+        for j in (i + 1)..files.len() {
+            if let Some(f) = files[i].iter().find(|f| files[j].contains(f)) {
+                q.push(format!(
+                    "parts[{i}] and parts[{j}] both touch {f}: parts that touch the same files must be one part"
+                ));
+            }
+        }
+    }
+    q
 }
 
 fn recommended_at(opts: &[Value], i: usize) -> bool {
