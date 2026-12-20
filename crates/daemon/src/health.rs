@@ -133,7 +133,7 @@ fn mask_hashes(line: &str) -> String {
 /// How long a step has been silent. The daemon's own idle note is never life. With a job, an
 /// answered poll counts (`alive_ms`); with none, only a real change does, so a host that answers
 /// but runs nothing is not kept looking alive.
-pub(crate) fn silence_ms(progress: &[Progress], running: bool, in_state_ms: u64, now: u64) -> u64 {
+pub(crate) fn silence_ms(progress: &[mason_core::progress::Progress], running: bool, in_state_ms: u64, now: u64) -> u64 {
     progress
         .iter()
         .filter(|p| !crate::never_polled::is_idle_note(&p.message))
@@ -146,8 +146,8 @@ pub(crate) fn silence_ms(progress: &[Progress], running: bool, in_state_ms: u64,
 mod silence_tests {
     use super::*;
 
-    fn rec(message: &str, updated: u64, checked: u64) -> Progress {
-        Progress {
+    fn rec(message: &str, updated: u64, checked: u64) -> mason_core::progress::Progress {
+        mason_core::progress::Progress {
             message: message.into(),
             updated_at_ms: updated,
             checked_at_ms: checked,
