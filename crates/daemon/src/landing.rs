@@ -1211,8 +1211,9 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
 /// The path of the landing configuration on the base.
 const CONFIG_PATH: &str = ".mason/landing.toml";
 
-/// Entries kept by [`read_config_text`]: a few projects at their current tips.
-const CONFIG_TEXT_KEPT: usize = 8;
+/// Entries kept by [`read_config_text`]: every project at its current tip. It was 8, and with 9
+/// projects the oldest-first eviction missed on every pass (task 3298).
+const CONFIG_TEXT_KEPT: usize = 64;
 
 type ConfigKey = (std::path::PathBuf, String, String);
 
@@ -3061,6 +3062,14 @@ fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
         .any(|b| !format!("refs/heads/{b}").starts_with(&prefix))
     {
         return branches;
+    }
+    // A repository with a `.git` directory answers from its ref files (the loose file, else
+    // `packed-refs`): no process on a pass where nothing has moved (task 3298).
+    if repo.join(".git").is_dir() {
+        return branches
+            .into_iter()
+            .filter(|b| crate::file_hold::read_ref(repo, &format!("refs/heads/{b}")).is_some())
+            .collect();
     }
     match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
         Ok(out) => {
@@ -18872,6 +18881,27 @@ mod tests {
         }
         let kept = super::CONFIG_TEXTS.lock().unwrap().len();
         assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
+    }
+
+    #[test]
+    fn landing_config_text_is_cached_by_base_sha() {
+        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        // More projects than the cache once held (8): each stays at its tip, none is evicted by
+        // the others' reads, so a pass over all of them starts no git after the first.
+        let n = 20;
+        for i in 0..n {
+            put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
+        }
+        for _round in 0..3 {
+            for i in 0..n {
+                assert_eq!(
+                    get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
+                    Some(format!("text{i}").as_str()),
+                    "project {i} missed"
+                );
+            }
+        }
+        const { assert!(super::CONFIG_TEXT_KEPT >= 2 * 9) };
     }
 
     #[test]

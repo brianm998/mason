@@ -4578,6 +4578,13 @@ fn main() {
                     g["at"].as_str().unwrap_or("?")
                 );
             }
+            for g in s["http_calls"].as_array().into_iter().flatten().take(3) {
+                println!(
+                    "http calls/min: {} {}",
+                    g["per_minute"].as_u64().unwrap_or(0),
+                    g["at"].as_str().unwrap_or("?")
+                );
+            }
             if let Some(l) = s["debt_budget"].as_str() {
                 println!("debt budget: {l}");
             }

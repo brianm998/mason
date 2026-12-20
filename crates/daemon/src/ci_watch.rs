@@ -435,6 +435,15 @@ fn ci_proof_due() -> bool {
             .is_ok()
 }
 
+/// The commit the local base branch names: from the ref files, and from git only when they
+/// cannot say (an idle pass starts no process).
+fn base_sha(repo: &std::path::Path, base: &str) -> Result<String, mason_landing::git::GitError> {
+    match crate::file_hold::read_ref(repo, base) {
+        Some(sha) => Ok(sha),
+        None => mason_landing::git::run(repo, &["rev-parse", base]),
+    }
+}
+
 /// Start the watch. One loop looks at every project; a project whose definition has no
 /// `[watch.ci]` costs nothing (no call to the CI host).
 pub fn spawn(d: &Arc<Daemon>) {
@@ -453,7 +462,7 @@ pub fn spawn(d: &Arc<Daemon>) {
         for (pid, p) in &d.projects() {
             // A freeze on suites no CI job covers (lint) lifts when they are green on a newer
             // base (task 3178).
-            if let Ok(base) = mason_landing::git::run(&p.path, &["rev-parse", &p.base]) {
+            if let Ok(base) = base_sha(&p.path, &p.base) {
                 crate::base_red_lift::spawn_suite_lift(&d, *pid, base.trim());
             }
             // Suites the CI jobs cover are recorded green from its runs, at most every five
@@ -468,7 +477,7 @@ pub fn spawn(d: &Arc<Daemon>) {
                 if let Ok((gh, _)) = source(p, "ci_jobs") {
                     crate::suites::record_ci_greens(&d, *pid, &gh);
                     // A landing base-red freeze whose cause CI shows fixed lifts here.
-                    if let Ok(base) = mason_landing::git::run(&p.path, &["rev-parse", &p.base]) {
+                    if let Ok(base) = base_sha(&p.path, &p.base) {
                         crate::base_red_lift::lift_base_red(&d, *pid, &gh, base.trim());
                     }
                 }

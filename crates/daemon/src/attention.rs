@@ -2119,6 +2119,8 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::policyd::alerts());
     // A provider event is one item, whatever number of tasks wait on it.
     out.extend(crate::holds::alerts(d));
+    // Git started or HTTP requested more often than the budget allows (task 3298).
+    out.extend(crate::repo_state::alerts(d));
     // A debt is owed once a run has tried it and its suite was still red (s393).
     let owed = d
         .store
