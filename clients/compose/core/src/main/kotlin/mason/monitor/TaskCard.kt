@@ -102,7 +102,7 @@ data class TaskCardContent(
     val github: List<GithubLink> = emptyList(),
     /** What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "". */
     val waitingOn: String = "",
-    /** `TaskRow.priority`: "urgent", "high", "normal", "low", or "" from an older daemon. */
+    /** `TaskRow.priority`: "urgent", "high", "normal", "low"; "" from an older daemon or a card with no row. */
     val priority: String = "",
 ) {
     /** The level's word ("Urgent", "High", "Normal", "Low"), "" when unknown. */
