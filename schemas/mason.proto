@@ -2970,6 +2970,47 @@ message UsageTokens {
   repeated TokenLine top_tasks = 4;
 }
 
+// One row of an account's provider model mapping (#3309): a tier at a level, or the diagnosis.
+message ProviderModelRow {
+  // "deep" | "light" | "strong", or "diagnose" | "repeat_diagnose" for the two diagnosis rows.
+  string tier = 1;
+  // "low" | "medium" | "high"; empty on the diagnosis rows.
+  string level = 2;
+  // Empty: the adapter's CLI picks the model.
+  string model = 3;
+  // Empty: no effort is passed. Read-only here.
+  string effort = 4;
+  // "built-in" | "provider file" | "project file".
+  string source = 5;
+  // The projects whose own file overrides this cell.
+  repeated ProviderModelOverride overrides = 6;
+}
+
+message ProviderModelOverride {
+  string project = 1;
+  string model = 2;
+  string effort = 3;
+}
+
+// A model the adapter offers for choosing.
+message ProviderModelOption {
+  string model = 1;     // what is written in the mapping; empty for the "CLI default" entry
+  string name = 2;      // what to show
+  bool cli_default = 3; // the adapter leaves the model unset
+}
+
+// `GET /providers/{name}/models`: which provider model MASON calls for each tier of one account.
+message ProviderModelsView {
+  string account = 1;
+  string adapter = 2;
+  // The mapping belongs to the adapter, so every account of it uses the same one.
+  bool shared = 3;
+  string shared_text = 4; // "shared by every codex account"; empty when not shared
+  repeated ProviderModelRow rows = 5;
+  // Strongest first.
+  repeated ProviderModelOption models = 6;
+}
+
 message UsageView {
   repeated ProviderStatus providers = 1;
   string note = 2;
