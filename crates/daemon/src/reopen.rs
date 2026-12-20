@@ -8,8 +8,10 @@
 //! the batch id and round, so a batch started again under the same id, in the same integration
 //! worktree, with the same tasks at the same heads, attaches to what is already running. Nothing
 //! else is trusted: a head that moved, a task that did not come back, a worktree that no longer
-//! holds the verified tree, a batch stacked, forced or promoting: the batch
-//! is abandoned as before, and its note says which. A batch in a later round (a red one
+//! holds the verified tree, a batch forced: the batch is abandoned as before, and its note says
+//! which. A batch stacked on another keeps a record of its parent and is assembled again
+//! (re-stacking if the parent is verifying again), and a promoting batch finishes promotion when
+//! its head is still a fast-forward of the base, else verifies again (#3346). A batch in a later round (a red one
 //! re-running or splitting, #2089) is reopened the same way, in that round: the verdicts of its
 //! split are in the store (`batch_runs`), so the search replays over them and runs only what had
 //! no verdict, attaching to the runs still out.
@@ -45,6 +47,33 @@ pub struct Offer {
     /// The members the batch held back before the restart (deferred to the next batch, or sent
     /// back), which the reopened batch reports again (#2616). They are not in `tasks`.
     pub held_back: Vec<HeldBackRow>,
+    /// The batch it was stacked on when it was verified (#3346). Its tree held that batch's
+    /// commits, so it is never resumed as it stands: it re-stacks on the parent if that one is
+    /// verifying again, else it is assembled again on the current tip, in this same batch.
+    pub stacked_on: Option<u64>,
+    /// It was pushing to the base when the daemon died (#3346): see [`promote_plan`].
+    pub promoting: bool,
+}
+
+/// What a reopened batch that was promoting does (#3346).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum PromotePlan {
+    /// The base is still where the batch was built or an ancestor of its head: the verified tree
+    /// is resumed and promotion is finished (its results are reused).
+    Finish,
+    /// The base moved or already holds the head: verify again on the current tip.
+    Reverify,
+}
+
+/// Pure: may a reopened promoting batch finish promotion? Only when its head is still a
+/// fast-forward of the base (`base_is_ancestor_of_head`) and the head is not on the base already
+/// (`head_on_base`), a push that may have happened just before the daemon died.
+pub fn promote_plan(base_is_ancestor_of_head: bool, head_on_base: bool) -> PromotePlan {
+    if base_is_ancestor_of_head && !head_on_base {
+        PromotePlan::Finish
+    } else {
+        PromotePlan::Reverify
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,8 +90,29 @@ pub enum Decision {
 /// (`skipped:forced`, `skipped:stacked on #N`).
 pub const SKIPPED: &str = "skipped:";
 
-/// `task:head,task:head` as kept by the store.
+/// Prefix of a resume row's `heads` for a batch stacked on another: `stacked#N|task:head,...`.
+pub const STACKED: &str = "stacked#";
+
+/// The resume record's `heads` of a batch stacked on batch `parent`.
+pub fn format_stacked(parent: u64, heads: &str) -> String {
+    format!("{STACKED}{parent}|{heads}")
+}
+
+/// Split the parent off a resume record's `heads`: `(Some(parent), heads)` when stacked.
+pub fn split_stacked(s: &str) -> (Option<u64>, &str) {
+    if let Some(rest) = s.strip_prefix(STACKED) {
+        if let Some((n, heads)) = rest.split_once('|') {
+            if let Ok(n) = n.parse() {
+                return (Some(n), heads);
+            }
+        }
+    }
+    (None, s)
+}
+
+/// `task:head,task:head` as kept by the store (after any `stacked#N|` prefix).
 pub fn parse_heads(s: &str) -> Option<Vec<(u64, String)>> {
+    let s = split_stacked(s).1;
     let v: Vec<(u64, String)> = s
         .split(',')
         .filter(|x| !x.is_empty())
@@ -100,10 +150,9 @@ pub const UNFINISHED_PHASES: &[(&str, Option<&str>)] = &[
     // Reopened as red at its recorded round: the red verdict is in the store, so the ladder
     // (and the fix rung) starts again from it instead of verifying every task from scratch.
     ("fixing", None),
-    (
-        "promoting",
-        Some("it may already be on the base, and promoting it again is not safe"),
-    ),
+    // Reopened with its verified tree: it finishes promotion when its head is still a
+    // fast-forward of the base, else it verifies again (#3346, see `promote_plan`).
+    ("promoting", None),
 ];
 
 /// The phases of a batch that has ended. A restart never sees them on an unfinished batch.
@@ -130,17 +179,27 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
         Some((_, None)) => {}
         Some((_, Some(why))) => {
             return Err(format!(
-                "it was {}; only a batch verifying, red, waiting or fixing is reopened ({why})",
+                "it was {}; only a batch verifying, red, waiting, fixing, promoting or stacked is \
+                 reopened ({why})",
                 b.phase
             ));
         }
         None => {
             return Err(format!(
                 "it was {}, a phase a restart does not know; only a batch verifying, red, \
-                 waiting or fixing is reopened",
+                 waiting, fixing, promoting or stacked is reopened",
                 b.phase
             ));
         }
+    }
+    // A batch promoting after a red round (early landing, #1396, or a fix) holds in memory what
+    // it landed and parked; a restart would lose that, so only a plain first promotion reopens.
+    if b.phase == "promoting" && (b.round > 1 || !b.landed.is_empty() || !b.parked.is_empty()) {
+        return Err(
+            "it was promoting after a red round, with tasks already landed or parked that a \
+             reopened batch would not remember"
+                .to_string(),
+        );
     }
     let r = resume.ok_or(
         "it has no resume record (none was written by this or an older daemon, or it was pruned)",
@@ -150,6 +209,8 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
     }
     let tasks = parse_heads(&r.heads).ok_or("its resume record could not be read")?;
     Ok(Offer {
+        stacked_on: split_stacked(&r.heads).0,
+        promoting: b.phase == "promoting",
         batch: b.id,
         project: b.project.clone(),
         tasks,
@@ -298,6 +359,8 @@ mod tests {
             round: 1,
             since_ms: 1_000,
             held_back: vec![],
+            stacked_on: None,
+            promoting: false,
         }
     }
 
@@ -338,9 +401,7 @@ mod tests {
         assert_eq!(o.slot, 1);
         assert!(classify(&row("red", 2), Some(&r), 5).is_ok());
         assert!(classify(&row("waiting", 2), Some(&r), 5).is_ok());
-        assert!(classify(&row("promoting", 1), Some(&r), 5)
-            .unwrap_err()
-            .contains("promoting"));
+        assert!(classify(&row("promoting", 1), Some(&r), 5).unwrap().promoting);
         // A red batch in a later round is reopened in that round (#2089).
         assert_eq!(
             classify(&row("verifying", 2), Some(&r), 5).unwrap().round,
@@ -379,14 +440,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stacked_record_round_trips_and_keeps_its_parent() {
+        let h = format_stacked(4, "1:aa,2:bb");
+        assert_eq!(split_stacked(&h), (Some(4), "1:aa,2:bb"));
+        assert_eq!(split_stacked("1:aa"), (None, "1:aa"));
+        assert_eq!(parse_heads(&h).unwrap().len(), 2);
+        let r = ResumeRow {
+            heads: h,
+            base: "b".into(),
+            slot: 2,
+        };
+        let o = classify(&row("verifying", 1), Some(&r), 5).unwrap();
+        assert_eq!(o.stacked_on, Some(4));
+        assert!(!o.promoting);
+    }
+
+    #[test]
+    fn promotion_finishes_only_on_a_fast_forward_not_yet_pushed() {
+        assert_eq!(promote_plan(true, false), PromotePlan::Finish);
+        assert_eq!(promote_plan(false, false), PromotePlan::Reverify);
+        assert_eq!(promote_plan(true, true), PromotePlan::Reverify);
+    }
+
+    #[test]
     fn a_dropped_phase_says_why_and_an_unknown_one_is_named() {
         let r = ResumeRow {
             heads: "1:aa".into(),
             base: "b".into(),
             slot: 1,
         };
-        let e = classify(&row("promoting", 1), Some(&r), 5).unwrap_err();
-        assert!(e.contains("promoting") && e.contains("not safe"), "{e}");
+        assert!(classify(&row("promoting", 1), Some(&r), 5).is_ok());
+        assert!(classify(&row("promoting", 2), Some(&r), 5).is_err());
         let e = classify(&row("forming", 1), Some(&r), 5).unwrap_err();
         assert!(e.contains("next batch"), "{e}");
         let e = classify(&row("sideways", 1), Some(&r), 5).unwrap_err();
