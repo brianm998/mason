@@ -188,6 +188,31 @@ def nextest_filters(group, archive):
     return keep, " & ".join(parts) or None
 
 
+def strip_config(words):
+    """Drop `--config KEY=VALUE` wherever it stands. The suite's command puts it after a narrowed
+    pick's `-- name` filters, where it would be read as a libtest flag and its value as a test name
+    that matches nothing. nextest needs no cargo config here (no libtest `-Z` runner)."""
+    out, i = [], 0
+    while i < len(words):
+        if words[i] == "--config" and i + 1 < len(words):
+            i += 2
+            continue
+        if words[i].startswith("--config="):
+            i += 1
+            continue
+        out.append(words[i])
+        i += 1
+    return out
+
+
+def exact_filter(names):
+    """A filterset for names given with `--exact`: a test whose name is the given one, or ends in
+    `::` and it. `run_check` scopes by a bare fn name, a rerun gives the module path; libtest's
+    `--exact` would match only the full path, so a bare name would select nothing."""
+    alts = [f"test(/(^|::){re.escape(n).replace('/', chr(92) + '/')}$/)" for n in names]
+    return " | ".join(alts)
+
+
 def skip_filter(skip):
     if not skip:
         return None
@@ -206,14 +231,15 @@ def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=())
         if archive:
             cmd += ["--archive-file", archive, "--workspace-remap", os.getcwd()]
         cmd += words
-        exprs = [e for e in (selector, skip_filter(skip)) if e]
+        exact_names = g["exact"] and g["wanted"]
+        exprs = [e for e in (selector, skip_filter(skip), exact_filter(g["wanted"]) if exact_names else None) if e]
         if exprs:
             cmd += ["-E", " & ".join(f"({e})" for e in exprs)]
         if shards > 1:
             cmd += ["--partition", f"hash:{shard}/{shards}"]
-        cmd += list(g["filters"]) + list(g["wanted"])
-        if g["exact"] and (g["wanted"] or g["filters"]):
-            cmd += ["--", "--exact"]
+        cmd += list(g["filters"])
+        if not exact_names:
+            cmd += list(g["wanted"])
         cmds.append((cmd, g["env"]))
     return cmds
 
@@ -311,7 +337,7 @@ def main():
             plan = json.load(f)
     except (OSError, ValueError):
         pass
-    groups = [ts.parse_group(w) for w in ts.split_groups(words)]
+    groups = [ts.parse_group(strip_config(w)) for w in ts.split_groups(words)]
     env = groups[0]["env"]
     if args.emit_manifest:
         return emit_archive(args.emit_manifest, env)
