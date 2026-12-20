@@ -807,7 +807,11 @@ pub(crate) fn testing_json(d: &Daemon, task: u64) -> Value {
     let t = mason_core::testing_level::Testing::from_overrides(
         &d.store.task_overrides(task).unwrap_or_default(),
     );
-    json!({"level": t.level.word(), "override": t.exact, "filed": t.filed, "line": t.line()})
+    // The effective level and why, as the task's last test step said it (#3303).
+    let effective = std::fs::read_to_string(d.cfg.task_dir(task).join(crate::suites::LEVEL_FILE))
+        .ok()
+        .filter(|l| !l.is_empty());
+    json!({"level": t.level.word(), "override": t.exact, "filed": t.filed, "line": t.line(), "effective": effective})
 }
 
 /// `mason task testing <id> <level> [--override]` (owner only): change the testing a task asks

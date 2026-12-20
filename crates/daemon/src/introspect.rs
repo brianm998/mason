@@ -1956,9 +1956,18 @@ pub fn digest_from(d: &Daemon, rep: &Replay, project: Option<&str>, from: u64, t
     let debts = d.store.debts_between(from, to).unwrap_or_default();
     let forced: Vec<Value> = debts
         .iter()
-        .filter(|(p, _, scope, _)| in_p(p) && scope.starts_with("landing:"))
+        .filter(|(p, _, scope, why)| {
+            in_p(p)
+                && (scope.starts_with("landing:")
+                    || (scope == crate::suites::LEVEL_TESTS && why.contains("forced narrowing")))
+        })
         .map(|(p, t, scope, why)| {
-            json!({"project": p, "task": t, "kind": scope.trim_start_matches("landing:"),
+            let kind = if scope == crate::suites::LEVEL_TESTS {
+                "forced_narrowing"
+            } else {
+                scope.trim_start_matches("landing:")
+            };
+            json!({"project": p, "task": t, "kind": kind,
                    "reason": if why.is_empty() { "no reason given" } else { why }})
         })
         .collect();
