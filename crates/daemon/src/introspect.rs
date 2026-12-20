@@ -1197,13 +1197,13 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                     continue;
                 };
                 let mut after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
-                // The fix's own landing attempt is no evidence about the fix. It is
-                // usually stamped in the Landed event's millisecond, but on a busy
-                // machine it can come a few ms later, so the fix task's own rounds
-                // that did not fail are left out whatever their stamp (task 3329).
-                after_stats
-                    .attempts
-                    .retain(|a| a.at > landed_at && (a.task != f.task || a.failed()));
+                // The fix's own landing attempt is no evidence about the fix. It is written
+                // apart from the Landed event, so on a busy machine it can be stamped a few
+                // ms later: the fix task's own `land` attempts and its own rounds that did
+                // not fail are left out whatever their stamp (task 3329).
+                after_stats.attempts.retain(|a| {
+                    a.at > landed_at && !(a.task == f.task && (a.step == "land" || !a.failed()))
+                });
                 if f.metric == "duration_median_ms" {
                     after_stats.durations =
                         crate::timings::durations(d, &f, landed_at.saturating_add(1), now);
