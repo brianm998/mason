@@ -40,8 +40,7 @@ accepted.
 An interactive agent asks the user before filing when the level is unclear. An automated filer
 that cannot ask uses `medium`.
 
-This change adds the vocabulary, storage, filing and docs. The test step and landing obey the
-level in a follow-up task.
+Vocabulary, storage and filing came first (#3302); the test step and landing obey the level below.
 
 ## What the test step and landing do with it
 
