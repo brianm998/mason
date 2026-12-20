@@ -10,6 +10,9 @@ each test executable's tests (`<exe> --list`), keeps the ones that belong to thi
 them with `--exact`. libtest's lines are printed unchanged, under cargo's own
 `     Running <src> (<exe>)` line, so the suite's regex parser reads them as it does for one run.
 
+MASON_TEST_ENGINE=nextest hands the whole command to scripts/nextest-run.py (cargo-nextest, a hash
+partition, per-test timeouts); everything below is the libtest engine, kept as the fallback.
+
 A test belongs to the shard whose list names it. A test in no list (new since the times were
 recorded) belongs to shard `fnv1a64(name) % shards + 1`, so every test runs on exactly one shard.
 An executable that cannot list its tests (`harness = false`) runs whole, on the shard its target
@@ -641,6 +644,12 @@ def run_doc_tests(g, root, shard, shards, lists, skip, doc_done):
 
 
 def main():
+    if os.environ.get("MASON_TEST_ENGINE") == "nextest":
+        # #3347, decision 3137: the same command line, run by cargo-nextest. This file stays the
+        # entry the daemon and the workflow know; scripts/nextest-run.py does the work.
+        here = os.path.dirname(os.path.abspath(__file__))
+        target = os.path.join(here, "nextest-run.py")
+        os.execv(sys.executable, [sys.executable, "-I", target] + sys.argv[1:])
     ap = argparse.ArgumentParser(usage="test-shard.py [--run-json F] [--shard K] [--shards N] -- <cargo test command>")
     ap.add_argument("--run-json", default=".mason/run.json")
     ap.add_argument("--shard", type=int, default=int(os.environ.get("MASON_SHARD", "0") or "0"))

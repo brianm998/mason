@@ -46,6 +46,8 @@ mod green;
 mod judge;
 mod ledger_group;
 mod narrow;
+#[cfg(test)]
+mod nextest;
 mod run;
 
 pub use self::debts::*;
