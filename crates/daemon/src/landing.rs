@@ -200,6 +200,8 @@ struct Running {
     slot: usize,
     footprint: Footprint,
     link: Arc<Link>,
+    /// Every member fixes a red on the base: no other batch starts while it runs.
+    red: bool,
 }
 
 /// Where a running batch stands, for the batch stacked on it.
@@ -1016,6 +1018,7 @@ impl Landing {
                 slot: 0,
                 footprint: Footprint::default(),
                 link: Arc::new(Link::default()),
+                red: false,
             });
         }
     }
@@ -1227,8 +1230,9 @@ fn read_config_text(p: &crate::config::ProjectCfg) -> Result<String, String> {
 /// The path of the landing configuration on the base.
 const CONFIG_PATH: &str = ".mason/landing.toml";
 
-/// Entries kept by [`read_config_text`]: a few projects at their current tips.
-const CONFIG_TEXT_KEPT: usize = 8;
+/// Entries kept by [`read_config_text`]: every project at its current tip. It was 8, and with 9
+/// projects the oldest-first eviction missed on every pass (task 3298).
+const CONFIG_TEXT_KEPT: usize = 64;
 
 type ConfigKey = (std::path::PathBuf, String, String);
 
@@ -3178,6 +3182,14 @@ fn existing_branches(repo: &Path, branches: Vec<String>) -> Vec<String> {
     {
         return branches;
     }
+    // A repository with a `.git` directory answers from its ref files (the loose file, else
+    // `packed-refs`): no process on a pass where nothing has moved (task 3298).
+    if repo.join(".git").is_dir() {
+        return branches
+            .into_iter()
+            .filter(|b| crate::file_hold::read_ref(repo, &format!("refs/heads/{b}")).is_some())
+            .collect();
+    }
     match git::run(repo, &["for-each-ref", "--format=%(refname)", &prefix]) {
         Ok(out) => {
             let have: std::collections::HashSet<&str> = out.lines().collect();
@@ -3943,6 +3955,29 @@ pub fn queue_waits(d: &Daemon, pid: ProjectId) -> Vec<QueueWait> {
         .unwrap_or_default()
 }
 
+/// The ids of the tasks that fix a red on the base and have not ended.
+fn red_fix_ids(d: &Daemon) -> BTreeSet<u64> {
+    d.world().map_or_else(
+        |_| BTreeSet::new(),
+        |w| {
+            w.tasks
+                .values()
+                .filter(|t| !t.state.is_terminal() && crate::redfix::is_red_fix(t))
+                .map(|t| t.id.0)
+                .collect()
+        },
+    )
+}
+
+/// Does a running batch of `pid` consist of red fixes?
+fn red_batch_running(d: &Daemon, pid: ProjectId) -> bool {
+    d.landing
+        .lock()
+        .running
+        .get(&pid)
+        .is_some_and(|v| v.iter().any(|r| r.red))
+}
+
 /// The queued tasks that would form batches (not land-now, not frozen out), and the config.
 fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, LandingConfig)> {
     let waiting: Vec<Wait> = d
@@ -3963,6 +3998,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    let red_tasks = red_fix_ids(d);
     for w in &waiting {
         let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
@@ -3994,6 +4030,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             passed_over,
             difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
             risk: risk_of(d, pid, w.task, &w.footprint.files),
+            red: red_tasks.contains(&w.task.0),
         });
     }
     Some((normal, cfg))
@@ -4562,6 +4599,12 @@ fn form_and_start(
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
+    // A red fix waiting (or a batch of them running) is the project's one landing business:
+    // only red fixes form batches until it is on the base. A batch already verifying is left
+    // to finish; the owner's force and land-now marks still stand.
+    let red_tasks = red_fix_ids(d);
+    let red_lane = waiting.iter().any(|w| red_tasks.contains(&w.task.0))
+        || red_batch_running(d, pid);
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
@@ -4574,6 +4617,11 @@ fn form_and_start(
                 if freeze.as_ref().is_none_or(|f| f.fix_task == Some(w.task.0)) =>
             {
                 singles.push((w.clone(), "now".to_string()))
+            }
+            _ if red_lane && !red_tasks.contains(&w.task.0) => {
+                // Waits for the red fix: the queue looks again when its batch has ended.
+                let text = "waits: a red fix lands first".to_string();
+                d.progress_report(w.run, |p, now| p.set_message(&text, now));
             }
             _ => {
                 // A change that breaks code already on the base goes back at once, before any
@@ -4646,6 +4694,7 @@ fn form_and_start(
                     passed_over,
                     difficult: difficult_of(d, pid, w.task.0, &w.footprint.files, &cfg).is_some(),
                     risk: risk_of(d, pid, w.task, &w.footprint.files),
+                    red: red_tasks.contains(&w.task.0),
                 });
             }
         }
@@ -5034,6 +5083,10 @@ fn start(
     let fp = members
         .iter()
         .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let red = !members.is_empty() && {
+        let reds = red_fix_ids(d);
+        members.iter().all(|w| reds.contains(&w.task.0))
+    };
     let link = Arc::new(Link::default());
     link.set_ahead(ahead);
     // A reopened batch goes back to the worktree it was verified in.
@@ -5062,6 +5115,7 @@ fn start(
             slot,
             footprint: fp,
             link: link.clone(),
+            red,
         });
         g.owed.extend(members.iter().map(|w| w.task));
         slot
@@ -17019,7 +17073,14 @@ impl Runner {
                 .unwrap_or(false)
         });
         let mut fix = held.and_then(|h| h.fix).filter(|_| open);
-        if !open {
+        // One task per red: an open one for these suites at this tip is the fix.
+        let sig = crate::redfix::signature(&names, &tip);
+        if fix.is_none() {
+            fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+        }
+        if fix.is_none() {
             let landed = d
                 .store
                 .batches(Some(&p.id), 500)
@@ -17031,9 +17092,10 @@ impl Runner {
                 format!(
                 "{reason}.\n\nThe landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`). Fix the base, or revert the landing:\n\
-                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}",
+                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
-                r.notes.join("\n")
+                r.notes.join("\n"),
+                crate::redfix::mark_line(&sig)
             );
             fix = d
                 .emit(EventKind::TaskFiled {
@@ -17406,14 +17468,25 @@ impl Runner {
                 "after batch #{batch_id} landed, {} went red on the base",
                 r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
             );
-            let fix = d
+            let sig = crate::redfix::signature(
+                &r.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                commit,
+            );
+            let open_fix = d.world().ok().and_then(|w| {
+                crate::redfix::open_task(w.tasks.values(), self.pid, &sig).map(|t| t.id.0)
+            });
+            let fix = open_fix.or_else(|| d
                 .emit(EventKind::TaskFiled {
                     project: self.pid,
                     title: format!(
                         "Fix the base: {} red after batch #{batch_id}",
                         r.failed.iter().cloned().collect::<Vec<_>>().join(", ")
                     ),
-                    body: format!("{reason}.\n\n{}", r.notes.join("\n")),
+                    body: format!(
+                        "{reason}.\n\n{}\n\n{}\n",
+                        r.notes.join("\n"),
+                        crate::redfix::mark_line(&sig)
+                    ),
                     priority: Priority::Urgent,
                     trust: TrustSource::Owner,
                     explored: false,
@@ -17427,7 +17500,7 @@ impl Runner {
                         Effect::TaskCreated { task } => Some(task.0),
                         _ => None,
                     })
-                });
+                }));
             let _ = d.store.set_freeze(&p.id, &reason, fix, now_ms());
         }
         d.landing.wake();
@@ -18865,6 +18938,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         let first = c(1, &["a.rs"]);
         let mut predicted = c(2, &["b.rs"]);
@@ -19030,6 +19104,27 @@ mod tests {
         }
         let kept = super::CONFIG_TEXTS.lock().unwrap().len();
         assert!(kept <= super::CONFIG_TEXT_KEPT, "kept {kept}");
+    }
+
+    #[test]
+    fn landing_config_text_is_cached_by_base_sha() {
+        use super::{config_text_cache_get as get, config_text_cache_put as put};
+        // More projects than the cache once held (8): each stays at its tip, none is evicted by
+        // the others' reads, so a pass over all of them starts no git after the first.
+        let n = 20;
+        for i in 0..n {
+            put(key(&format!("/cfgsha/{i}"), "tip"), format!("text{i}"));
+        }
+        for _round in 0..3 {
+            for i in 0..n {
+                assert_eq!(
+                    get(&key(&format!("/cfgsha/{i}"), "tip")).as_deref(),
+                    Some(format!("text{i}").as_str()),
+                    "project {i} missed"
+                );
+            }
+        }
+        const { assert!(super::CONFIG_TEXT_KEPT >= 2 * 9) };
     }
 
     #[test]
@@ -19488,6 +19583,7 @@ mod tests {
             passed_over: 0,
             difficult: false,
             risk: Default::default(),
+            red: false,
         };
         assert!(matches!(
             plan::form_batch(&[cand(4000)], clock, window, 0, 1),
