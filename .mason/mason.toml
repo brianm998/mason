@@ -74,7 +74,7 @@ build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-
 # their build scripts when it changes, and a run or build that differs from the last recompiles
 # most of the workspace (the in-test `cargo build` of tests/support strips it for the same reason).
 command = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MASON_SHARDS=1 RUSTDOC="${MASON_GATES:-$PWD}/scripts/rustdoc-bootstrap.sh" python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} --config 'target."cfg(unix)".runner=["env","RUSTC_BOOTSTRAP=1"]' -- -Z unstable-options --report-time'''
-rerun = "MASON_TEST_HELPERS_BUILT=1 {project_test} -- --exact {tests}"
+rerun = '''MASON_TEST_HELPERS_BUILT=1 MASON_TEST_ENGINE=nextest MASON_SHARD=1 MASON_SHARDS=1 python3 -I "${MASON_GATES:-.}/scripts/test-shard.py" -- {project_test} -- --exact {tests}'''
 # The fast unit tier (#500, #2152): a landing batch whose tasks were all skipped by the owner runs this
 # instead of nothing, so two green tasks whose merge breaks a quick test are parked naming it (develop
 # went red twice on codec::tests::every_event_kind_round_trips). The library and binary tests of the
