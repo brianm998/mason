@@ -8,7 +8,9 @@
 //! parts live in `mason_definition::tiers`; this module only reads the files.
 
 use crate::config::Provider;
-use mason_definition::tiers::{parse_diagnose, parse_table, Entry, MapSource, Mapping};
+use mason_definition::tiers::{
+    parse_diagnose, parse_table, Entry, Level, MapSource, Mapping, Tier,
+};
 use std::path::Path;
 use toml_edit::DocumentMut;
 
@@ -42,32 +44,17 @@ pub fn effective(config_dir: &Path, provider: Provider, project_text: &str) -> E
 
     let path = config_dir.join("providers").join(format!("{pname}.toml"));
     match std::fs::read_to_string(&path) {
-        Ok(text) => match text.parse::<DocumentMut>() {
-            Ok(doc) => {
-                let (good, mut bad) = parse_table(doc.as_table(), &efforts);
-                if let Some(t) = doc.get("diagnose") {
-                    match t.as_table_like().map(|t| parse_diagnose(t, &efforts)) {
-                        Some(Ok(e)) => diagnose_file = Some(e),
-                        Some(Err(b)) => bad.extend(b),
-                        None => bad.push("diagnose must be a table like { model = \"...\", effort = \"...\" }".into()),
-                    }
-                }
-                if bad.is_empty() {
-                    mapping.overlay(good, MapSource::ProviderFile);
-                } else {
-                    diagnose_file = None;
-                    problems.extend(bad.into_iter().map(|b| {
-                        format!(
-                            "{}: {b}; the built-in mapping is used for {pname} until it is fixed",
-                            path.display()
-                        )
-                    }));
-                }
+        Ok(text) => match parse_provider_text(&text, &efforts) {
+            Ok((good, dg)) => {
+                diagnose_file = dg;
+                mapping.overlay(good, MapSource::ProviderFile);
             }
-            Err(e) => problems.push(format!(
-                "{}: not valid TOML ({e}); the built-in mapping is used for {pname} until it is fixed",
-                path.display()
-            )),
+            Err(bad) => problems.extend(bad.into_iter().map(|b| {
+                format!(
+                    "{}: {b}; the built-in mapping is used for {pname} until it is fixed",
+                    path.display()
+                )
+            })),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => problems.push(format!("{}: cannot be read ({e})", path.display())),
@@ -94,6 +81,98 @@ pub fn effective(config_dir: &Path, provider: Provider, project_text: &str) -> E
         diagnose_file,
         problems,
     }
+}
+
+/// What a provider file says: its tier entries and its `[diagnose]` pair, or every problem.
+/// Any problem voids the whole file (see [`effective`]); [`set_cell`] runs its result through this.
+pub type FileEntries = (Vec<(Tier, Level, Entry)>, Option<Entry>);
+
+pub fn parse_provider_text(text: &str, efforts: &[String]) -> Result<FileEntries, Vec<String>> {
+    let doc = text
+        .parse::<DocumentMut>()
+        .map_err(|e| vec![format!("not valid TOML ({e})")])?;
+    let (good, mut bad) = parse_table(doc.as_table(), efforts);
+    let mut diagnose = None;
+    if let Some(t) = doc.get("diagnose") {
+        match t.as_table_like().map(|t| parse_diagnose(t, efforts)) {
+            Some(Ok(e)) => diagnose = Some(e),
+            Some(Err(b)) => bad.extend(b),
+            None => bad.push(
+                "diagnose must be a table like { model = \"...\", effort = \"...\" }".into(),
+            ),
+        }
+    }
+    if bad.is_empty() {
+        Ok((good, diagnose))
+    } else {
+        Err(bad)
+    }
+}
+
+/// The text of a provider file with one cell set (`model` non-empty) or removed (`model` empty:
+/// back to the built-in mapping). `tier` is deep, light, strong or `diagnose` (then `level` is
+/// ignored). Comments and every other cell stay. The result is parsed like [`effective`] parses
+/// it; any problem refuses the edit and the caller leaves the file as it was.
+pub fn set_cell(
+    text: &str,
+    efforts: &[String],
+    tier: &str,
+    level: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<String, String> {
+    use toml_edit::{value, InlineTable, Item, Table};
+    let mut doc = text
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("the provider file is not valid TOML ({e}); fix it by hand first"))?;
+    let diagnose = tier == "diagnose";
+    if !diagnose {
+        Tier::parse(tier)
+            .filter(|_| tier != "fast")
+            .ok_or_else(|| format!("`{tier}` is not a tier; tiers are deep, light, strong, diagnose"))?;
+        Level::parse(level)
+            .ok_or_else(|| format!("`{level}` is not a level; levels are low, medium, high"))?;
+    }
+    if model.trim().is_empty() {
+        if diagnose {
+            doc.remove("diagnose");
+        } else if let Some(t) = doc.get_mut(tier).and_then(|t| t.as_table_like_mut()) {
+            t.remove(level);
+            if t.is_empty() {
+                doc.remove(tier);
+            }
+        }
+    } else {
+        let mut cell = InlineTable::new();
+        cell.insert("model", model.into());
+        if let Some(e) = effort {
+            cell.insert("effort", e.into());
+        }
+        if diagnose {
+            let mut t = Table::new();
+            t.insert("model", value(model));
+            if let Some(e) = effort {
+                t.insert("effort", value(e));
+            }
+            doc.insert("diagnose", Item::Table(t));
+        } else {
+            if doc.get(tier).and_then(|t| t.as_table_like()).is_none() {
+                doc.insert(tier, Item::Table(Table::new()));
+            }
+            doc[tier]
+                .as_table_like_mut()
+                .ok_or_else(|| format!("`{tier}` is not a table"))?
+                .insert(level, value(cell));
+        }
+    }
+    let new = doc.to_string();
+    parse_provider_text(&new, efforts).map_err(|bad| {
+        format!(
+            "the provider file would have problems, so nothing was written: {}",
+            bad.join("; ")
+        )
+    })?;
+    Ok(new)
 }
 
 /// The model and effort of the diagnosis session: the project's `diagnose_model` and
@@ -412,5 +491,20 @@ mod tests {
             (en.model.as_deref(), en.effort.as_deref(), src),
             (Some("opus"), Some("medium"), MapSource::Builtin)
         );
+    }
+
+    #[test]
+    fn set_cell_keeps_comments_and_other_cells() {
+        let efforts = effort_levels(Provider::Claude);
+        let text = "# mine\n[deep]\nhigh = { model = \"opus\", effort = \"high\" } # keep\nlow = { model = \"o2\" }\n";
+        let new = set_cell(text, &efforts, "deep", "low", "sonnet", None).unwrap();
+        assert!(new.contains("# mine") && new.contains("# keep"), "{new}");
+        assert!(new.contains("high = { model = \"opus\", effort = \"high\" }"));
+        assert!(new.contains("low = { model = \"sonnet\" }"), "{new}");
+        let new = set_cell(&new, &efforts, "light", "low", "haiku", Some("low")).unwrap();
+        assert!(new.contains("[light]"), "{new}");
+        let back = set_cell(&new, &efforts, "light", "low", "", None).unwrap();
+        assert!(!back.contains("[light]") && back.contains("# keep"), "{back}");
+        assert!(set_cell(text, &efforts, "deep", "low", "x", Some("ultra")).is_err());
     }
 }
