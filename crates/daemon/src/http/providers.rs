@@ -25,6 +25,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             "/providers/{name}/test",
             get(providers_test_get).post(providers_test_start),
         )
+        .route("/providers/{name}/label", post(provider_label))
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/usage", get(usage_status))
@@ -130,6 +131,24 @@ async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> 
     let v = d
         .pool
         .run(move || crate::provider_api::add(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /providers/{name}/label`: `{"label": "text"}`; an empty label clears it.
+async fn provider_label(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let label = b["label"].as_str().unwrap_or_default().to_string();
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::set_label(&d2, &who, &name, &label))
         .await
         .map_err(pool_err)?
         .map_err(api_err)?;
