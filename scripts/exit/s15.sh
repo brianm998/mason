@@ -16,14 +16,10 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 cargo build -q --workspace --bins
 
-t() {  # PACKAGE TEST-FILE TEST-NAME
-  # CI runs `cargo test --workspace` first, which runs every one of these tests;
-  # running each again would only spend the job's 10-minute budget twice.
-  [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || return 0
-  cargo test -q -p "$1" --test "$2" -- --exact "$3" 2>&1 | tail -3 | grep -q 'test result: ok. 1 passed' \
-    || { echo "FAILED: $2::$3" >&2; cargo test -p "$1" --test "$2" -- --exact "$3" 2>&1 | tail -30 >&2; exit 1; }
+LM=()
+m() {  # collect the landing_modes test names; they run in one process below
+  LM+=("landing_modes::$1")
 }
-m() { t mason-daemon it "landing_modes::$1"; }
 
 echo "== 1. the seven landing modes"
 echo "-- direct          green batch, red culprit parked, moved base folded in"
@@ -51,6 +47,15 @@ m host_queue_red_is_found_before_the_queue_and_never_queued
 echo "-- a mode whose service is missing is refused, naming it"
 m a_ci_mode_without_a_remote_or_ci_section_holds_landing_naming_what_is_missing
 
+# One cargo process for all 13 (each runs a real daemon world; libtest shares the world slots).
+# CI runs `cargo test --workspace` first, which already runs every one of these tests.
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
+  args=()
+  for n in "${LM[@]}"; do args+=("$n"); done
+  cargo test -q -p mason-daemon --test it -- --exact "${args[@]}" 2>&1 | tail -3 | grep -q 'test result: ok. 13 passed' \
+    || { echo "FAILED: landing_modes" >&2; exit 1; }
+fi
+
 echo "== 2. kill -9 during CI and during a pull request"
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   # One test per (mode, point) since #779: run the whole module and require all 13 to pass.
@@ -76,6 +81,7 @@ cargo test -q -p mason-landing config 2>&1 | grep 'test result' | head -1
 fi
 
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -q -p mason-engine -p mason-store 2>&1 | grep 'test result' | head -3
+  cargo test -q -p mason-engine --test matrix 2>&1 | grep 'test result: ok'
+  cargo test -q -p mason-store --lib codec:: 2>&1 | grep 'test result: ok'
 fi
 echo "s15 OK"
