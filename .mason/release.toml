@@ -52,6 +52,11 @@ version = "version"
 build = "build"
 dry_run = "dry_run"
 
+# A red build files one urgent fix task and builds again when it lands, at most twice.
+[train.fix]
+enabled = true
+attempts = 2
+
 # The EXPECTED-ASSETS block of release.yml, plus the signature over SHA256SUMS.
 [train.assets]
 patterns = [
