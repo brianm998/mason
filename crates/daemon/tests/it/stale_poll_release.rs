@@ -69,7 +69,8 @@ fn a_stale_github_run_is_released_and_its_step_redispatched_once() {
     go_out(&d, t, &format!("t{}r1-u", t.0), t0);
     // Polled lately: left alone.
     assert!(pass(&d, t0 + 1_000).is_empty());
-    let now = t0 + POLL_STALE_MS + 1_000;
+    // Past the poll limit and the time after which a quiet step host counts as silent.
+    let now = t0 + POLL_STALE_MS.max(d.cfg.health.limits.host_silent_ms) + 1_000;
     assert_eq!(pass(&d, now), vec![t.0]);
     wait_for("the step to run again", 60, || test_runs(&d, t) > before);
     let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
