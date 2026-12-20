@@ -149,7 +149,7 @@ pub struct Daemon {
     worst_stall_ms: AtomicU64,
     /// The last work marked on the loop, and the worst stall since the last health check with
     /// the label it saw.
-    work_label: Mutex<&'static str>,
+    work_label: Mutex<WorkMark>,
     late_window: Mutex<(u64, &'static str)>,
     /// When the last stall of alert size ended (ms since epoch; 0: none) and how long it was.
     last_big_stall_at: AtomicU64,
@@ -498,7 +498,11 @@ impl Daemon {
             disk_sizes: Default::default(),
             worktree_sizes: Default::default(),
             worst_stall_ms: AtomicU64::new(0),
-            work_label: Mutex::new("none"),
+            work_label: Mutex::new(WorkMark {
+                label: "none",
+                thread: std::thread::current().id(),
+                at: Instant::now(),
+            }),
             late_window: Mutex::new((0, "none")),
             last_big_stall_at: AtomicU64::new(0),
             last_big_stall_ms: AtomicU64::new(0),
@@ -1091,7 +1095,10 @@ impl Daemon {
             .fetch_max(late.as_millis() as u64, Ordering::SeqCst);
         tracing::warn!(late_ms = late.as_millis() as u64, "the event loop stalled");
         let ms = late.as_millis() as u64;
-        let label = *self.work_label.lock().unwrap_or_else(|e| e.into_inner());
+        let label = {
+            let m = self.work_label.lock().unwrap_or_else(|e| e.into_inner());
+            window_label(&m, std::thread::current().id(), late, Instant::now())
+        };
         let mut w = self.late_window.lock().unwrap_or_else(|e| e.into_inner());
         if ms > w.0 {
             *w = (ms, label);
@@ -1106,7 +1113,11 @@ impl Daemon {
 
     /// Note the work now running on the loop, so a stall recorded next names it.
     pub fn mark_work(&self, label: &'static str) {
-        *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = label;
+        *self.work_label.lock().unwrap_or_else(|e| e.into_inner()) = WorkMark {
+            label,
+            thread: std::thread::current().id(),
+            at: Instant::now(),
+        };
     }
 
     /// The worst stall (ms, last marked work) since the previous call; resets the window.
@@ -2500,6 +2511,60 @@ mod admission_tests {
         assert_eq!(check_hold_decision(500, Some(0), 2), None);
         // No test-suite slots at all is not a reason to hold everything.
         assert_eq!(check_hold_decision(500, None, 0), None);
+    }
+}
+
+/// The work last marked, the thread that marked it and when.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkMark {
+    label: &'static str,
+    thread: std::thread::ThreadId,
+    at: Instant,
+}
+
+/// The label a stall of `late` may name: the mark, only if it was set on the recording thread
+/// (the loop) within the stall window; otherwise `unknown`.
+pub(crate) fn window_label(
+    mark: &WorkMark,
+    me: std::thread::ThreadId,
+    late: Duration,
+    now: Instant,
+) -> &'static str {
+    if mark.thread == me && now.saturating_duration_since(mark.at) <= late + Duration::from_millis(50)
+    {
+        mark.label
+    } else {
+        "unknown"
+    }
+}
+
+#[cfg(test)]
+mod window_label_tests {
+    use super::{window_label, WorkMark};
+    use std::time::{Duration, Instant};
+
+    fn mark(thread: std::thread::ThreadId, at: Instant) -> WorkMark {
+        WorkMark {
+            label: "disk-probe",
+            thread,
+            at,
+        }
+    }
+
+    #[test]
+    fn only_a_recent_mark_on_the_same_thread_is_named() {
+        let me = std::thread::current().id();
+        let now = Instant::now();
+        let late = Duration::from_millis(700);
+        assert_eq!(window_label(&mark(me, now), me, late, now), "disk-probe");
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        assert_eq!(window_label(&mark(other, now), me, late, now), "unknown");
+        let old = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
+        if old != now {
+            assert_eq!(window_label(&mark(me, old), me, late, now), "unknown");
+        }
     }
 }
 
