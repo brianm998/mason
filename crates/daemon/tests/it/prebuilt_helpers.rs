@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! #3327: the prebuilt pack of a narrowed run carries the helper binaries (`fake-claude`, ...), and
+//! a pack that lacks one is a build failure or an infrastructure verdict, never ~2,000 red tests.
+//! `scripts/test-shard.py --emit-manifest` runs here against a fake `cargo`; no real build runs
+//! and nothing is timed.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
+}
+
+/// A `cargo` that answers `test --no-run` with one `mason-daemon` `it` executable (and no helper
+/// binary, as a narrowed pick builds none) and `build` by creating each `--bin` it is given in
+/// `$FAKE_TARGET/debug`, except those named in `$FAKE_SKIP`.
+const FAKE_CARGO: &str = r#"#!/bin/sh
+case "$1" in
+test)
+  T="$FAKE_TARGET/debug/deps"
+  mkdir -p "$T"
+  printf '#!/bin/sh\nexit 0\n' > "$T/it-1234"; chmod +x "$T/it-1234"
+  echo '{"reason":"compiler-artifact","profile":{"test":true},"executable":"'"$T"'/it-1234","manifest_path":"'"$FAKE_PKG"'/Cargo.toml","package_id":"path+file:///x/crates/daemon#mason-daemon@0.1.0","target":{"name":"it","kind":["test"],"src_path":"'"$FAKE_PKG"'/tests/it/main.rs"}}'
+  ;;
+build)
+  shift
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--bin" ]; then
+      case " $FAKE_SKIP " in *" $2 "*) ;; *) mkdir -p "$FAKE_TARGET/debug"; printf '#!/bin/sh\nexit 0\n' > "$FAKE_TARGET/debug/$2"; chmod +x "$FAKE_TARGET/debug/$2" ;; esac
+    fi
+    shift
+  done
+  ;;
+esac
+"#;
+
+struct Run {
+    out: Output,
+    pack: PathBuf,
+    _tmp: tempfile::TempDir,
+}
+
+fn emit(pick: &[&str], skip: &str) -> Run {
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let bindir = t.join("bin");
+    let pkg = t.join("pkg");
+    std::fs::create_dir_all(&bindir).unwrap();
+    std::fs::create_dir_all(&pkg).unwrap();
+    let cargo = bindir.join("cargo");
+    std::fs::write(&cargo, FAKE_CARGO).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run_json = t.join("run.json");
+    std::fs::write(&run_json, r#"{"shards":2,"shard_lists":[["a"],["b"]]}"#).unwrap();
+    let pack = t.join("pack");
+    let path = format!("{}:{}", bindir.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg(root().join("scripts/test-shard.py"))
+        .arg("--run-json")
+        .arg(&run_json)
+        .arg("--emit-manifest")
+        .arg(&pack)
+        .arg("--")
+        .arg("cargo")
+        .arg("test")
+        .args(pick)
+        .current_dir(root())
+        .env("PATH", path)
+        .env("FAKE_TARGET", t.join("target"))
+        .env("FAKE_PKG", &pkg)
+        .env("FAKE_SKIP", skip)
+        .env("CARGO_TARGET_DIR", t.join("target"))
+        .env_remove("MASON_GATES")
+        .env_remove("MASON_PREBUILT")
+        .env_remove("MASON_EMIT_MANIFEST")
+        .output()
+        .unwrap();
+    Run { out, pack, _tmp: tmp }
+}
+
+fn helper_names() -> Vec<String> {
+    std::fs::read_to_string(root().join("scripts/lib/test-helpers.txt"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().nth(1).map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn a_narrowed_pick_without_adapters_still_packs_fake_claude() {
+    let r = emit(&["-p", "mason-daemon", "--test", "it"], "");
+    assert!(r.out.status.success(), "{}", String::from_utf8_lossy(&r.out.stderr));
+    for n in helper_names() {
+        assert!(r.pack.join("debug").join(&n).is_file(), "{n} is not in the pack");
+    }
+    assert!(r.pack.join("debug/fake-claude").is_file());
+    let man: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(r.pack.join("manifest.json")).unwrap()).unwrap();
+    assert!(man["helpers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h == "debug/fake-claude"));
+}
+
+#[test]
+fn a_pack_missing_a_helper_fails_the_build_job_naming_it() {
+    let r = emit(&["-p", "mason-daemon", "--test", "it"], "fake-claude");
+    assert!(!r.out.status.success());
+    let err = String::from_utf8_lossy(&r.out.stderr);
+    assert!(err.contains("fake-claude"), "{err}");
+    assert!(err.contains("lacks the helper"), "{err}");
+}
+
+#[test]
+fn all_shards_failing_on_a_missing_helper_is_an_infra_verdict() {
+    use mason_daemon::suites::all_failures_missing_helper as missing;
+    let panic = "the helper binaries are built by the suite's build step";
+    let out = format!(
+        "---- a::one stdout ----\nthread panicked: /x/fake-claude is missing: {panic}\n\n---- a::two stdout ----\nthread panicked: {panic}\n\nfailures:\n    a::one\n    a::two\n"
+    );
+    let both = vec!["a::one".to_string(), "a::two".to_string()];
+    assert!(missing(&out, &both));
+    // A test that failed for another reason is never excused.
+    let mixed = format!(
+        "---- a::one stdout ----\n{panic}\n\n---- a::two stdout ----\nassertion failed\n\nfailures:\n"
+    );
+    assert!(!missing(&mixed, &both));
+    assert!(!missing(&out, &[]));
+    assert!(!missing("no sections here", &both));
+}
