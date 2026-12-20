@@ -57,6 +57,7 @@ struct ProjectCardsGrid: View {
             }
         }
         .releaseSetupDialog(model)
+        .problemSheet(model)
     }
 }
 
@@ -80,7 +81,7 @@ struct ProjectCardView: View {
                 .buttonStyle(.plain).touchTarget()
                 .hint("Show only \(c.project) and go Home")
                 .accessibilityIdentifier("project-card:title:\(c.project)")
-                if !c.healthLine.isEmpty {
+                if c.showsHealthLine {
                     Button { model.openHealth(c.healthOpen) } label: {
                         Text(c.healthLine).font(theme.body(.semibold))
                             .foregroundStyle(c.healthLevel == "error" ? theme.attention : theme.slow)
@@ -88,6 +89,11 @@ struct ProjectCardView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("project-card:health:\(c.project)")
+                }
+                ForEach(c.problems) { p in problemRow(p) }
+                if let n = model.problemNotice, !c.problems.isEmpty {
+                    Text(n).font(theme.small()).foregroundStyle(theme.attention)
+                        .accessibilityIdentifier("project-card:problem-notice:\(c.project)")
                 }
                 if !c.tiles.isEmpty {
                     WrapLayout(spacing: theme.spacingSmall) {
@@ -123,6 +129,51 @@ struct ProjectCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("project-card:\(c.project)")
         .accessibilityValue(String(describing: c.tone))
+    }
+
+    /// One red problem: its line on the left (it still opens what it opened), what to do about it
+    /// on the right (task 3293).
+    private func problemRow(_ p: ProjectProblemRow) -> some View {
+        let control = model.problemControl(project: content.project, p)
+        return HStack(alignment: .firstTextBaseline, spacing: theme.spacing) {
+            Button { model.openHealth(p.open) } label: {
+                Text(p.line).font(theme.body(.semibold)).foregroundStyle(theme.attention)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("project-card:problem:\(content.project):\(p.key)")
+            problemControl(p, control)
+        }
+    }
+
+    @ViewBuilder
+    private func problemControl(_ p: ProjectProblemRow, _ control: ProblemControl) -> some View {
+        let id = "project-card:problem-control:\(content.project):\(p.key)"
+        switch control {
+        case .fix:
+            if model.canAct {
+                Button("Fix") { model.fixProblem(project: content.project, key: p.key) }
+                    .buttonStyle(.bordered)
+                    .hint("Start a diagnosis of this problem with the strongest agent")
+                    .accessibilityIdentifier(id)
+            }
+        case .makeFixes(let d):
+            Button("Make fixes") { model.openProblemSheet(project: content.project, key: p.key, diagnosis: d) }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier(id)
+        case .diagnosing, .fixing:
+            if let a = model.problemAddress(project: content.project, p) {
+                Button { model.openHealth(a) } label: {
+                    Text(control.label).font(theme.small(.semibold)).foregroundStyle(theme.accent).underline()
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(id)
+            } else {
+                Text(control.label).font(theme.small(.semibold)).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier(id)
+            }
+        }
     }
 
     /// The CI card: a status dot, the word, the commit and its age, and a link to the run. Red only
