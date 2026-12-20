@@ -43,8 +43,8 @@ N=$2
 GATE=$3
 mkdir -p "$G/running"
 touch "$G/running/$N"
-touch "$G/started-$N"
 ls "$G/running" | wc -l | tr -d ' ' >> "$G/counts"
+touch "$G/started-$N"
 i=0
 while [ "$(ls "$G" | grep -c '^started-')" -lt "$GATE" ] && [ $i -lt 900 ]; do sleep 0.1; i=$((i+1)); done
 i=0
@@ -175,7 +175,9 @@ fn a_checks_off_machine_suites_are_requested_together() {
     // Each suite is green only if all three have started: one after another, the first would
     // end red when the others never start.
     let fx = start(3, 3, &[]);
-    let logs = fx.logs_with("lint-c: ");
+    fx.logs_with("lint-a: passed");
+    fx.logs_with("lint-b: passed");
+    let logs = fx.logs_with("lint-c: passed");
     for n in ["lint-a", "lint-b", "lint-c"] {
         assert!(logs.contains(&format!("{n}: passed")), "{logs}");
     }
