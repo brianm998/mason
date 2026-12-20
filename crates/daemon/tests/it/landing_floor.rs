@@ -326,7 +326,9 @@ fn a_floor_red_built_here_parks_the_task() {
     assert!(!w.on_main("a/red.build.alpha"));
     // The global switch is GitHub, so the task's own test run may reach the stub; only the
     // floor's `-floor-` build must stay on this Mac.
-    wait_for("every request to be recorded", 30, || {
+    // The stub records a connection only when it closes, and the GitHub client gives up a silent
+    // request after `--max-time 30` (adapter-api/src/http.rs), so allow well over 30 s.
+    wait_for("every request to be recorded", 90, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let floor: Vec<String> = reqs
