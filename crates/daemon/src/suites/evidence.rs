@@ -1333,15 +1333,17 @@ fn ledger_run_tasks(
                 results: Some(res),
                 ..
             } => {
-                lift_proven(d, &name, &res);
-                report.push(format!("{name}: green"));
+                let n = lift_proven(d, &name, &res).len();
+                report.push(format!("{name}: green, lifted {n} entries"));
                 continue;
             }
             SuiteRun::Done { notes, results, .. } => {
                 // A red run still answers for the tests that passed in it (#2655).
-                if let Some(res) = &results {
-                    lift_proven(d, &name, res);
-                }
+                let n = results
+                    .as_ref()
+                    .map_or(0, |res| lift_proven(d, &name, res).len());
+                report.push(format!("{name}: not green, lifted {n} entries"));
+                tracing::info!(suite = %name, lifted = n, "ledger re-run lifted entries");
                 notes.join("; ")
             }
             SuiteRun::Product { feedback, .. } => feedback,
