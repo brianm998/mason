@@ -2957,6 +2957,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         // Maintenance class (#3121): behind test and develop work, never promoted, with a
@@ -3348,6 +3349,7 @@ mod tests {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         let mut promoted = false;

@@ -90,7 +90,7 @@ fn body_of(runner: &Runner, r: &BuildRecord) -> String {
         "Build {} of the `{}` train (version {}, tag {}) failed at step `{}`: {}\n\n\
          Fix the cause in this repository. When this task lands MASON checks the release gate \
          and builds {} again with the next build number.\n\n\
-         Failing log:\n```\n{}\n```\n\n{TASK_MARK} {}\n",
+         Failing log:\n```\n{}\n```\n\n{TASK_MARK} {}\n{}\n",
         r.build,
         r.train,
         r.version,
@@ -99,7 +99,11 @@ fn body_of(runner: &Runner, r: &BuildRecord) -> String {
         reason,
         r.version,
         log.trim(),
-        r.id.0
+        r.id.0,
+        crate::redfix::mark_line(&crate::redfix::release_signature(
+            &r.train,
+            &r.build.to_string()
+        ))
     )
 }
 
@@ -148,7 +152,7 @@ pub fn pass(
                         class.name()
                     ),
                     body: body_of(runner, r),
-                    priority: Priority::High,
+                    priority: Priority::Urgent,
                     trust: TrustSource::OwnerAgent,
                     explored: false,
                     proposed: false,
