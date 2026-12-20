@@ -1049,7 +1049,8 @@ mod tests {
             step(20_000, 0, State::Landed),
         ];
         // A step success for a task that does not exist: the reducer refuses it.
-        let refused = step(5_000, 77, State::Landed);
+        // (not to Landed: the landing count reads the event before the reducer sees it).
+        let refused = step(5_000, 77, State::Testing);
         let run = |evs: &[mason_core::Event]| {
             let mut c = Collector::new(0, DAY_MS);
             for e in evs {
