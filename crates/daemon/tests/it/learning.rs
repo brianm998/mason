@@ -66,17 +66,24 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
             ..Default::default()
         })
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Order the attempts by the recorded landing time, not by sleeping.
+    let landed_at = introspect::replay(d, 0, now_ms()).lands[&t.0].0;
+    wait_for("the clock to pass the landing", 10, || {
+        now_ms() > landed_at + 10
+    });
     for i in 0..6 {
         d.store
-            .record_attempt(&permanent_retry(t.0, now_ms() + i))
+            .record_attempt(&permanent_retry(t.0, landed_at + 1 + i))
             .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
     let out = introspect::close_loops(d);
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0]["verdict"], "didnt_help");
     assert!(out[0]["revert_proposal"].as_u64().is_some(), "{out:?}");
+    let prefix = format!("Revert or replace the fix from #{}", t.0);
+    wait_for("the revert proposal's task", 30, || {
+        bodies(d).iter().any(|(title, _)| title.starts_with(&prefix))
+    });
     let revert: Vec<_> = bodies(d)
         .into_iter()
         .filter(|(title, _)| title.starts_with(&format!("Revert or replace the fix from #{}", t.0)))
