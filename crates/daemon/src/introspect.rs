@@ -1203,7 +1203,7 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 // that did not fail are left out whatever their stamp (task 3329).
                 after_stats
                     .attempts
-                    .retain(|a| a.at > landed_at && !(a.task == f.task && !a.failed()));
+                    .retain(|a| a.at > landed_at && (a.task != f.task || a.failed()));
                 if f.metric == "duration_median_ms" {
                     after_stats.durations =
                         crate::timings::durations(d, &f, landed_at.saturating_add(1), now);
