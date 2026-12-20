@@ -66,6 +66,10 @@ pub enum Verdict {
     /// The host refused our credentials: nothing is wrong with the change. Landing is held for
     /// the project; the task stays in landing and submits again when the hold lifts.
     Held,
+    /// The environment (git, GitHub, a node, an unreadable base file) kept a step from giving
+    /// a result: nothing is the task's fault. The task stays in landing, shows why, and joins
+    /// the queue again after a pause; no failure and no strike is charged (decision 3127).
+    Waiting(String),
 }
 
 /// The store's step rows as the pure module reads them.
@@ -354,6 +358,16 @@ struct State {
     /// Projects whose tasks failed by a refused landing configuration were looked at since the
     /// configuration was last refused (#2852).
     config_swept: HashSet<ProjectId>,
+    /// What the pre-check predicts a waiting task breaks in the base tip (a semantic finding).
+    /// It no longer sends the task back: the batch's build decides. Kept from the pass that
+    /// found it until the task has a verdict.
+    semantic_pending: HashMap<TaskId, Vec<String>>,
+    /// The last landing configuration of each project that this daemon read and accepted: used
+    /// while the base's file is refused (a key or value this build does not know).
+    last_good_config: HashMap<ProjectId, LandingConfig>,
+    /// Projects whose batches wait for the environment (git, GitHub, a node gave no result):
+    /// when the next batch may start. Nobody is blamed meanwhile.
+    env_hold: HashMap<ProjectId, Instant>,
     /// The base tip at which a freeze's failed fix task was last sent back to landing (#2918).
     fix_swept: HashMap<(ProjectId, u64), String>,
     /// Since when a project's landing configuration could not be read (git failed).
@@ -1010,6 +1024,13 @@ impl Landing {
         self.lock().offline.insert(p, Instant::now() + wait);
     }
 
+    /// Hold the project's batches back for `wait` because the environment gave no result, and
+    /// say so while it holds.
+    fn hold_environment(&self, p: ProjectId, wait: Duration, text: &str) {
+        self.lock().env_hold.insert(p, Instant::now() + wait);
+        self.raise(p, ENV_HOLD_KEY, "environment", text);
+    }
+
     /// The projects with a batch running now.
     pub fn busy_projects(&self) -> Vec<ProjectId> {
         let mut v: Vec<ProjectId> = self
@@ -1491,6 +1512,7 @@ pub fn submit_and_wait(c: &Ctx, head: &str) -> Option<Verdict> {
     if let Some(v) = check_append_only(c) {
         return Some(v);
     }
+    d.landing.clear(pid, ENV_WAIT_KEY);
     let footprint = task_footprint(d, &c.project, c.task, head);
     let priority = d
         .world()
@@ -1620,6 +1642,67 @@ fn first_submit_age_s(d: &Daemon, c: &Ctx) -> u64 {
     now.saturating_sub(first) / 1000
 }
 
+/// Test seam: failures a test makes the environment give, per repository and place (`"audit"`
+/// for the pre-queue audit of a task's merges, `"lint"` for a batch's lint check). Nothing is set
+/// outside tests; a set text is returned in place of the real step's result until it is cleared.
+static INJECTED: Mutex<Vec<(PathBuf, String, String)>> = Mutex::new(Vec::new());
+
+/// Make `at` of `repo` end with `text` (or, with `None`, clear it). Tests only.
+pub fn inject_failure(repo: &Path, at: &str, text: Option<&str>) {
+    let mut g = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(r, a, _)| !(r == repo && a == at));
+    if let Some(t) = text {
+        g.push((repo.to_path_buf(), at.to_string(), t.to_string()));
+    }
+}
+
+fn injected(repo: &Path, at: &str) -> Option<String> {
+    let g = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter()
+        .find(|(r, a, _)| r == repo && a == at)
+        .map(|(_, _, t)| t.clone())
+}
+
+/// The alert key of a project whose batches wait for the environment.
+const ENV_HOLD_KEY: &str = "environment-hold";
+/// The alert key of a task's pre-queue check that waits for the environment.
+const ENV_WAIT_KEY: &str = "environment-wait";
+
+/// Whether a failure's text says the environment (git, GitHub, a node, the machine) gave no
+/// answer, rather than the code being wrong. Such an end is waited out, not charged to a task
+/// (decision 3127). A refused push credential is not one: the host's refusal has its own hold.
+pub fn environment_failure(why: &str) -> bool {
+    if git::auth_failure(why).is_some() {
+        return false;
+    }
+    crate::remote::environmental(why).is_some()
+        || why.contains("remote-environmental")
+        || why.contains(crate::hostedcheck::OUTAGE_PREFIX)
+        || why.contains("gave no result")
+        || why.contains("for the environment")
+        || why.contains("not for any task")
+        || why.contains("no GitHub runner could take")
+        || crate::jobs::environment_wait_ended(why)
+}
+
+/// The verdict for a pre-queue check that ended with `why`: a wait the environment cut short
+/// keeps the task in landing (with an alert naming it); anything else fails as before.
+fn check_ended(c: &Ctx, why: String) -> Verdict {
+    if crate::jobs::environment_wait_ended(&why) {
+        c.d.landing.raise(
+            c.project_id,
+            ENV_WAIT_KEY,
+            "environment",
+            &format!(
+                "task #{} waits in landing: {why}; it is tried again shortly and nobody is blamed",
+                c.task.0
+            ),
+        );
+        return Verdict::Waiting(why);
+    }
+    Verdict::Failed(why)
+}
+
 /// A task that adds a stage note, exit script or decision record under a number that is
 /// not one of its reserved numbers, or under a number the base already uses, goes back.
 fn check_numbers(c: &Ctx) -> Option<Verdict> {
@@ -1638,7 +1721,7 @@ fn check_numbers(c: &Ctx) -> Option<Verdict> {
     });
     let (added, base) = match read {
         Ok(v) => v,
-        Err(why) => return Some(Verdict::Failed(why)),
+        Err(why) => return Some(check_ended(c, why)),
     };
     let bad = crate::numbers::check_added(&added, &base, &mine);
     if bad.is_empty() {
@@ -1675,7 +1758,7 @@ fn check_markers(c: &Ctx) -> Option<Verdict> {
         || crate::markers::added_since(&c.project.path, &c.project.base_ref(), &c.branch),
     );
     match read {
-        Err(why) => Some(Verdict::Failed(why)),
+        Err(why) => Some(check_ended(c, why)),
         Ok(found) if found.is_empty() => None,
         Ok(found) => Some(Verdict::SentBack {
             reason: format!(
@@ -1696,7 +1779,7 @@ fn check_definition(c: &Ctx) -> Option<Verdict> {
         || crate::defcheck::check_branch(&c.d, &c.project, &c.branch),
     );
     match read {
-        Err(why) => Some(Verdict::Failed(why)),
+        Err(why) => Some(check_ended(c, why)),
         Ok(None) => None,
         Ok(Some(r)) => Some(Verdict::SentBack {
             reason: r.reason,
@@ -1728,7 +1811,7 @@ fn check_content(c: &Ctx) -> Option<Verdict> {
         },
     );
     match read {
-        Err(why) => Some(Verdict::Failed(why)),
+        Err(why) => Some(check_ended(c, why)),
         Ok(scan) if scan.hits.is_empty() => None,
         Ok(scan) => Some(Verdict::SentBack {
             reason: format!(
@@ -2419,6 +2502,9 @@ fn resolve_commit(repo: &Path, rev: &str) -> Result<String, git::GitError> {
 fn dropped_in_merges(c: &Ctx, removes: &[Removal]) -> Result<Vec<audit::Dropped>, String> {
     let (repo, base_ref) = (&c.project.path, c.project.base_ref());
     let dir = c.d.task_dir(c.task);
+    if let Some(e) = injected(repo, "audit") {
+        return Err(e);
+    }
     crate::jobs::wait_out_environment(c, "auditing the task's merges with the base", || {
         dropped_audited(repo, &base_ref, &c.branch, removes, Some(&dir), || {
             // Waiting holds no lock, and ends when the daemon stops or the step is superseded
@@ -2590,7 +2676,7 @@ fn check_dropped(c: &Ctx) -> Option<Verdict> {
     let removes = removals_in(&c.d.task_dir(c.task));
     let dropped = match dropped_in_merges(c, &removes) {
         Ok(v) => v,
-        Err(why) => return Some(Verdict::Failed(why)),
+        Err(why) => return Some(check_ended(c, why)),
     };
     if dropped.is_empty() {
         return None;
@@ -2664,7 +2750,7 @@ fn check_append_only(c: &Ctx) -> Option<Verdict> {
         },
     );
     match read {
-        Err(why) => Some(Verdict::Failed(why)),
+        Err(why) => Some(check_ended(c, why)),
         Ok(None) => None,
         Ok(Some((path, what))) => Some(Verdict::SentBack {
             reason: format!("rewrites the append-only file {path}: {what}"),
@@ -2736,6 +2822,9 @@ pub(crate) fn deliver(d: &Arc<Daemon>, task: TaskId, v: Verdict) {
         let mut g = d.landing.lock();
         g.owed.remove(&task);
         g.deferrals.remove(&task);
+        if !matches!(v, Verdict::Held | Verdict::Waiting(_)) {
+            g.semantic_pending.remove(&task);
+        }
         g.verdicts.insert(task, v);
     }
     d.landing.wake();
@@ -3269,23 +3358,8 @@ pub(crate) fn send_back_unresolved(d: &Arc<Daemon>, pid: ProjectId, task: u64, h
     true
 }
 
-/// File in a task directory: the semantic findings of the last send-back and the head they were for.
+/// File in a task directory: the semantic findings last recorded for the task and the head they were for.
 const SEMANTIC_SENT_FILE: &str = "semantic-sent.json";
-
-/// Is `findings` the very set the last semantic send-back of `task` gave, for the same head?
-fn repeated_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) -> bool {
-    let Some(head) = head else { return false };
-    let Ok(text) = std::fs::read_to_string(d.task_dir(task).join(SEMANTIC_SENT_FILE)) else {
-        return false;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    v["head"].as_str() == Some(head)
-        && v["findings"].as_array().is_some_and(|a| {
-            a.iter().filter_map(|x| x.as_str()).eq(findings.iter().map(String::as_str))
-        })
-}
 
 /// File in a task directory: the findings of the pre-check that were not acted on because the
 /// task changes the scanner itself.
@@ -3321,20 +3395,12 @@ fn note_semantic(d: &Daemon, task: TaskId, findings: &[String]) {
         .set_progress_message(&[task.0], &format!("semantic pre-check findings kept as a note: {}", findings[0]));
 }
 
-/// Remember what a semantic send-back said, so a restart keeps it.
+/// Remember what the pre-check predicted for a task, for the owner to read.
 fn record_semantic(d: &Daemon, task: TaskId, head: Option<&str>, findings: &[String]) {
     let Some(head) = head else { return };
     let v = serde_json::json!({ "head": head, "findings": findings });
     let _ = std::fs::create_dir_all(d.task_dir(task));
     let _ = std::fs::write(d.task_dir(task).join(SEMANTIC_SENT_FILE), v.to_string());
-}
-
-/// What the task's submission said about itself (`change.json`), if anything.
-fn submission_summary(dir: &std::path::Path) -> Option<String> {
-    let v: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.join("change.json")).ok()?).ok()?;
-    let s = v["summary"].as_str()?.trim();
-    (!s.is_empty()).then(|| s.to_string())
 }
 
 /// What `task`'s change breaks in the base tip that no text conflict shows (#2926).
@@ -3977,7 +4043,9 @@ fn parked_at_head(d: &Daemon, batch: u64, task: u64, now_head: Option<&str>) -> 
     }
 }
 
-/// The task's risk class (#3025): never when its test step was skipped (#3011's check), iffy when
+/// The task's risk class (#3025): never when its test step was skipped (#3011's check; this is
+/// the batch path, where a skipped task still goes alone: under `verify = "after"` it lands
+/// alone before it gets here, #3373), iffy when
 /// a batch sent it back before, a resolver resolved its conflict, or it changes the landing code.
 pub fn risk_of(
     d: &Daemon,
@@ -4035,6 +4103,26 @@ fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
     (!landing_only).then_some(id)
 }
 
+/// The open debt that skips the task's whole test step (`step:test` or `tests:all`), if it has
+/// one and it is not a landing-only pause. Such a task has no test result to go stale, so it may
+/// land alone (#3373). A task that ran its direct tests and owes the rest (`tests:list`) is not
+/// one.
+fn owner_skip_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
+    let def = d.current_def(pid);
+    let step = def
+        .steps
+        .iter()
+        .find(|s| s.kind == mason_definition::StepType::Test)?;
+    let id = crate::suites::skip_for(d, task, "", &step.name)?;
+    let landing_only = d
+        .store
+        .open_debt_snapshot()
+        .ok()
+        .and_then(|s| s.reasons.get(&id).map(|r| crate::testing_pause::landing_only_reason(r)))
+        .unwrap_or(false);
+    (!landing_only).then_some(id)
+}
+
 /// Whether the "not landed alone" line for this task and head is new: true once per pair, so a
 /// task that waits does not log it every tick (#3130).
 pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
@@ -4046,7 +4134,7 @@ pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
-/// (and none that shifts every build). `Err` says why not, and the task goes through the batch
+/// (and none that shifts every build), or its test step was skipped (nothing to go stale). `Err` says why not, and the task goes through the batch
 /// path as it would under `verify = "before"`.
 fn qualifies_alone(
     d: &Daemon,
@@ -4057,8 +4145,14 @@ fn qualifies_alone(
     if cfg.verify != config::Verify::After {
         return Err("verify is \"before\"".into());
     }
-    if let Some(debt) = untested_debt(d, pid, w.task) {
-        return Err(format!("its test step was skipped (debt #{debt})"));
+    // A task whose whole test step was skipped has no test result to go stale: it lands alone
+    // whatever the base moved in, and its post-land run owes and pays the skipped suites (#3373).
+    // One that ran only its direct tests and owes the rest still counts as untested here.
+    let skipped = owner_skip_debt(d, pid, w.task).is_some();
+    if !skipped {
+        if let Some(debt) = untested_debt(d, pid, w.task) {
+            return Err(format!("its test step was skipped (debt #{debt})"));
+        }
     }
     if cfg.mode != config::Mode::Direct {
         return Err("only the direct mode lands alone".into());
@@ -4080,7 +4174,7 @@ fn qualifies_alone(
         .map_err(|e| e.to_string())?
         .trim()
         .to_string();
-    if mb == tip {
+    if mb == tip || skipped {
         return Ok(());
     }
     // The base moved since the task was tested.
@@ -4227,10 +4321,15 @@ fn form_and_start(
         d.landing.lock().idle_ms.remove(&pid);
         return (waiting.len(), Some(wait));
     }
+    if let Some(wait) = environment_held(d, pid) {
+        d.landing.lock().idle_ms.remove(&pid);
+        return (waiting.len(), Some(wait));
+    }
     let cfg = match read_config(d, pid) {
         Ok(c) => {
             note_read(d, pid, None, UNREAD_ALERT_AFTER);
             d.landing.clear(pid, "config-refused");
+            d.landing.lock().last_good_config.insert(pid, c.clone());
             requeue_config_failed(d, pid);
             requeue_failed_fix(d, pid);
             c
@@ -4244,8 +4343,11 @@ fn form_and_start(
             return (waiting.len(), Some(Duration::from_secs(2)));
         }
         Err(ConfigError::Refused(e)) => {
-            // MASON's own file may use a key only a newer build reads (#1735): hold, and
-            // update urgently. Nothing lands while the file is refused, so this loosens nothing.
+            // The base's file says something this build does not accept (a key or a value only
+            // a newer build reads, or a mistake). No task is failed for it (decision 3127): the
+            // last configuration this daemon accepted keeps the queue moving, and with none the
+            // queue holds. A condition names the file and key either way. MASON's own file also
+            // asks for an urgent update (#1735).
             let key = "config-refused";
             let first = !d
                 .landing
@@ -4253,25 +4355,26 @@ fn form_and_start(
                 .attention
                 .contains_key(&(pid, key.to_string()));
             d.landing.lock().config_swept.remove(&pid);
-            if let Some(text) = crate::update_plan::landing_hold(d, pid, &e, first) {
-                d.landing.raise(pid, key, "landing-config-refused", &text);
-                d.landing.lock().idle_ms.remove(&pid);
-                return (waiting.len(), Some(Duration::from_secs(5)));
+            let update_text = crate::update_plan::landing_hold(d, pid, &e, first);
+            let good = d.landing.lock().last_good_config.get(&pid).cloned();
+            let text = update_text.unwrap_or_else(|| {
+                format!(
+                    "landing configuration refused: {e}; fix .mason/landing.toml on the base (the file and key named here){}",
+                    if good.is_some() {
+                        "; meanwhile the last configuration this daemon accepted is used"
+                    } else {
+                        "; tasks wait in landing until it is readable"
+                    }
+                )
+            });
+            d.landing.raise(pid, key, "landing-config-refused", &text);
+            match good {
+                Some(c) => c,
+                None => {
+                    d.landing.lock().idle_ms.remove(&pid);
+                    return (waiting.len(), Some(Duration::from_secs(5)));
+                }
             }
-            d.landing.clear(pid, key);
-            // Another project's file is a mistake in that repository: say which file and key,
-            // and that fixing the file is the way out.
-            for w in &waiting {
-                take(d, pid, w.task);
-                deliver(
-                    d,
-                    w.task,
-                    Verdict::Failed(format!(
-                        "landing is not configured: {e}; fix .mason/landing.toml on the base (the file and key named here), then retry the task from landing"
-                    )),
-                );
-            }
-            return (0, None);
         }
     };
     // Trial merges of the waiting tasks run in the background; forming uses what is cached (#2822).
@@ -4366,35 +4469,21 @@ fn form_and_start(
                     note_semantic(d, w.task, &broken);
                     broken.clear();
                 }
-                if !broken.is_empty() {
-                    let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
-                    take(d, pid, w.task);
-                    if repeated_semantic(d, w.task, head.as_deref(), &broken) {
-                        let said = submission_summary(&d.task_dir(w.task));
-                        deliver(
-                            d,
-                            w.task,
-                            Verdict::Failed(format!(
-                                "the same semantic finding again with no change to the task: the finding may be false, the owner decides{}\n- {}",
-                                said.map(|s| format!(" (submission: {s})")).unwrap_or_default(),
-                                broken.join("\n- ")
-                            )),
-                        );
-                        continue;
+                // The finding is a guess made by name: it no longer sends the task back (decision
+                // 3127). The task stays in the queue and the batch's build decides. It is never
+                // landed without that build: the solo lane builds, and a batch is verified.
+                let semantic = !broken.is_empty();
+                {
+                    let mut g = d.landing.lock();
+                    if semantic {
+                        g.semantic_pending.insert(w.task, broken.clone());
+                    } else {
+                        g.semantic_pending.remove(&w.task);
                     }
+                }
+                if semantic {
+                    let head = submitted_head(d, w.task).or_else(|| Some(w.head.clone()));
                     record_semantic(d, w.task, head.as_deref(), &broken);
-                    deliver(
-                        d,
-                        w.task,
-                        Verdict::Conflict {
-                            reason: format!("breaks code on the base: {}", broken[0]),
-                            feedback: format!(
-                                "This change compiles alone but not with the base, which has moved:\n- {}\nUpdate those places, then submit again. If you believe a finding is false, resubmit without changes and say why in the submission; the owner will see it.",
-                                broken.join("\n- ")
-                            ),
-                        },
-                    );
-                    continue;
                 }
                 // Frozen: only the fix passes, and for a base-red freeze only the tasks whose
                 // impact pick reaches the red tests wait (#3137).
@@ -4405,7 +4494,9 @@ fn form_and_start(
                     continue;
                 }
                 // `verify = "after"`: a task tested on the base as it is lands alone, now.
-                if cfg.verify == config::Verify::After && freeze.is_none() {
+                // A task the freeze does not hold (the check above) may land alone under it too
+                // (#3373).
+                if cfg.verify == config::Verify::After {
                     match qualifies_alone(d, pid, &cfg, w) {
                         Ok(()) => {
                             solos.push(w.clone());
@@ -4732,6 +4823,18 @@ fn tampered_note(expected: &str, found: &str, dirty: &[String]) -> String {
 
 fn base_busy_note(max_fold: u32) -> String {
     format!("the base moved more than {max_fold} times while landing")
+}
+
+/// How long the project is still held because the environment gave no result, if it is. When
+/// the time is up the hold ends and a batch may start; the alert stays until one succeeds.
+fn environment_held(d: &Arc<Daemon>, pid: ProjectId) -> Option<Duration> {
+    let due = *d.landing.lock().env_hold.get(&pid)?;
+    let left = due.saturating_duration_since(Instant::now());
+    if !left.is_zero() {
+        return Some(left);
+    }
+    d.landing.lock().env_hold.remove(&pid);
+    None
 }
 
 /// How long the project is still held for the network, if it is: at the time to look, a fetch
@@ -7111,6 +7214,34 @@ impl Runner {
                 if self.yield_now() {
                     yield_batch!('outer);
                 }
+                // The pre-check predicted that a member breaks code on the base, and the build
+                // is red: the prediction was right until proven otherwise. Those members are
+                // blamed first, before any other rung (decision 3127).
+                if floor {
+                    let predicted: Vec<u64> = {
+                        let g = self.d.landing.lock();
+                        active
+                            .iter()
+                            .filter(|t| g.semantic_pending.contains_key(&TaskId(t.id)))
+                            .map(|t| t.id)
+                            .collect()
+                    };
+                    if !predicted.is_empty() {
+                        self.park(&mut parked, &mut active, &predicted, batch_id, &vr);
+                        let n = format!(
+                            "batch #{batch_id}: the build is red and the pre-check had predicted it for task(s) {}; they are parked before any other rung",
+                            predicted
+                                .iter()
+                                .map(|t| format!("#{t}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        self.say(&n);
+                        provisional.clear();
+                        note = n;
+                        continue 'outer;
+                    }
+                }
                 // A lint-only red whose files exactly one member touches (typically adds) is that
                 // member's: parked at once, before a repair is tried (#3007). Compile errors and
                 // files several members touch keep the order: fix first, then the lint blame.
@@ -9068,6 +9199,41 @@ impl Runner {
             outcome = Ok(());
         }
 
+        // The environment gave no result (a runner that could not take the check, a node that
+        // failed for its own reasons, git that did not answer): not the tasks' fault. They wait in
+        // the queue, a condition says why, and the batch is tried again after a pause.
+        let stopping = d.is_shutting_down()
+            || self.yielded.load(std::sync::atomic::Ordering::SeqCst)
+            || self.link.abandoned().is_some();
+        if let Err(why) = &outcome {
+            if !stopping && environment_failure(why) {
+                held = true;
+                for t in &active {
+                    if !deferred.contains(&t.id)
+                        && !landed.contains(&t.id)
+                        && !parked.iter().any(|p| p.task == t.id)
+                    {
+                        deferred.push(t.id);
+                    }
+                }
+                note = format!(
+                    "waiting for the environment: {why}; its tasks are back in the queue, nobody is blamed"
+                );
+                self.say(&format!(
+                    "waiting for the environment (batch #{batch_id} is held): {why}"
+                ));
+                d.landing.hold_environment(
+                    self.pid,
+                    d.cfg.env_retry.max(Duration::from_secs(1)),
+                    &format!("batch #{batch_id} waits for the environment: {why}"),
+                );
+                outcome = Ok(());
+            }
+        }
+        if outcome.is_ok() && !held {
+            d.landing.clear(self.pid, ENV_HOLD_KEY);
+        }
+
         // The owner abandoned the batch: whatever the stopped runs showed, nobody is blamed and
         // every member that has not landed queues again.
         if self.link.abandoned().is_some() {
@@ -9179,6 +9345,34 @@ impl Runner {
             format!("{LANDED_ALONE}; {final_note}")
         } else {
             final_note
+        };
+        // A finding of the pre-check that the build did not confirm: the members landed, so what
+        // verified the batch built them, and the finding was false.
+        let final_note = {
+            let g = d.landing.lock();
+            let said: Vec<String> = ids
+                .iter()
+                .filter(|i| landed.contains(i))
+                .filter_map(|i| {
+                    g.semantic_pending
+                        .get(&TaskId(*i))
+                        .and_then(|f| f.first())
+                        .map(|f| format!("#{i}: {f}"))
+                })
+                .collect();
+            if said.is_empty() {
+                final_note
+            } else {
+                let m = format!(
+                    "semantic finding not confirmed by the build: {}",
+                    said.join("; ")
+                );
+                if final_note.is_empty() {
+                    m
+                } else {
+                    format!("{final_note}; {m}")
+                }
+            }
         };
         let used_now: Vec<u64> = ids
             .iter()
@@ -11285,21 +11479,24 @@ impl Runner {
                 }
             };
             let known = self.union_files();
-            let result = self.retry_check(&spec, || {
-                let o = self.run_held(
-                    def,
-                    d,
-                    &spec,
-                    crate::sched::needs_of(&crate::jobs::build_uses(), None),
-                )?;
-                if !o.passed && o.stopped.is_none() && env_lint_failure(&o.full, &known) {
-                    // #2491: a registry or network error without a changed file supplies no lint verdict.
-                    return Err(crate::remote::env_err(
-                        &crate::jobs::tail(&o.output, 3).replace('\n', " | "),
-                    ));
-                }
-                Ok(o)
-            });
+            let result = match injected(&self.project().path, "lint") {
+                Some(e) => Err(e),
+                None => self.retry_check(&spec, || {
+                    let o = self.run_held(
+                        def,
+                        d,
+                        &spec,
+                        crate::sched::needs_of(&crate::jobs::build_uses(), None),
+                    )?;
+                    if !o.passed && o.stopped.is_none() && env_lint_failure(&o.full, &known) {
+                        // #2491: a registry or network error without a changed file supplies no lint verdict.
+                        return Err(crate::remote::env_err(
+                            &crate::jobs::tail(&o.output, 3).replace('\n', " | "),
+                        ));
+                    }
+                    Ok(o)
+                }),
+            };
             match result {
                 Ok(o) if o.stopped.is_some() => out.notes.push(format!(
                     "{name}: not run to the end: {}",
@@ -13907,21 +14104,39 @@ impl Runner {
         for id in blamed {
             self.leave_jobs(*id, &jobs);
             crate::batch_jobs::record_landing_red(&self.d, TaskId(*id), &vr.failed, &vr.failing);
+            // What the pre-check predicted for it, if anything: the build now confirmed it.
+            let predicted = self
+                .d
+                .landing
+                .lock()
+                .semantic_pending
+                .get(&TaskId(*id))
+                .cloned()
+                .unwrap_or_default();
+            let mut reason = format!(
+                "red in batch #{batch_id}: {}{}",
+                vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                self.lint_reason_places(vr)
+            );
+            let mut feedback = self.with_ci_logs(
+                *id,
+                format!(
+                    "Your change made {} red when it landed with the others (batch #{batch_id}).\n{}",
+                    vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
+                    vr.notes.join("\n")
+                ),
+            );
+            if let Some(first) = predicted.first() {
+                reason.push_str(&format!("; breaks code on the base: {first}"));
+                feedback.push_str(&format!(
+                    "\n\nThe landing pre-check had predicted this change breaks code on the base, and the build is red:\n- {}",
+                    predicted.join("\n- ")
+                ));
+            }
             parked.push(Parked {
                 task: *id,
-                reason: format!(
-                    "red in batch #{batch_id}: {}{}",
-                    vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                    self.lint_reason_places(vr)
-                ),
-                feedback: self.with_ci_logs(
-                    *id,
-                    format!(
-                        "Your change made {} red when it landed with the others (batch #{batch_id}).\n{}",
-                        vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                        vr.notes.join("\n")
-                    ),
-                ),
+                reason,
+                feedback,
                 conflict: false,
             });
         }
@@ -18140,6 +18355,31 @@ fn retry_outage<T>(
                 step = (step * 2).min(OUTAGE_STEP_MAX_S);
             }
             r => return r,
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_failure_tests {
+    use super::environment_failure;
+
+    #[test]
+    fn what_the_environment_did_is_told_from_what_the_code_did() {
+        for env in [
+            "lint: the lint check gave no result (remote environment): no GitHub runner could take the check",
+            "lint: the lint check failed twice for the environment on node marmot, not for any task",
+            "auditing the task's merges with the base: the step was superseded while waiting",
+            "reading the base's numbered files: still failing after 900 s of waiting: index.lock",
+            "no result (infrastructure): GitHub did not answer",
+        ] {
+            assert!(environment_failure(env), "{env}");
+        }
+        for code in [
+            "could not push mason/ci/t12: Permission denied (publickey)",
+            "alpha: the batch does not build",
+            "the banned-word list cannot be applied: x",
+        ] {
+            assert!(!environment_failure(code), "{code}");
         }
     }
 }

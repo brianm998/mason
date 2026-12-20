@@ -178,6 +178,8 @@ fn a_green_batch_never_split_reports_split_round_0_and_verify_round_1() {
 #[test]
 fn a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound() {
     let w = world(TOML, &[]);
+    // Batch ids restart at 1 in every store: give this batch ids of its own, as the green test does.
+    own_batch_ids(&w);
     let t1 = w.task("one", &[("x/one.txt", "1")]);
     let t2 = w.task("two", &[("x/two.txt", "2")]);
     let bad = w.task("three", &[("x/red.integration", "boom")]);

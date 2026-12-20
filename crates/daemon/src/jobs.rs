@@ -2118,6 +2118,12 @@ pub(crate) fn wait_out_environment<T>(
     }
 }
 
+/// Whether an error of [`wait_out_environment`] says the wait was cut short or ran out (the
+/// environment never answered), not that the step itself failed.
+pub(crate) fn environment_wait_ended(why: &str) -> bool {
+    why.ends_with(": the step was superseded while waiting") || why.contains(": still failing after ")
+}
+
 /// How often a queued check looks for a fix that reached the base.
 const FIX_POLL: Duration = Duration::from_secs(2);
 
@@ -10725,6 +10731,25 @@ fn land_job(c: &Ctx) {
             }
             continue;
         }
+        if let crate::landing::Verdict::Waiting(why) = &v {
+            // The environment gave no answer: the task stays in landing, shows why, and submits
+            // again after a pause. Nothing is charged to it.
+            if !c.emit(EventKind::WaitStarted {
+                task: c.task,
+                on: format!("waiting for the environment: {why}"),
+                class: Some("environment".into()),
+            }) {
+                return;
+            }
+            let until = Instant::now() + c.d.cfg.env_retry.max(Duration::from_secs(1));
+            while Instant::now() < until {
+                if c.d.wait_for_shutdown(Duration::from_millis(200)) || !still_open(c) {
+                    return;
+                }
+            }
+            c.emit(EventKind::WaitEnded { task: c.task });
+            continue;
+        }
         break v;
     };
     match verdict {
@@ -10769,7 +10794,7 @@ fn land_job(c: &Ctx) {
         crate::landing::Verdict::Tampered(why) => {
             c.fail_cause(FailCause::Tampered, format!("landing failed: {why}"))
         }
-        crate::landing::Verdict::Held => {}
+        crate::landing::Verdict::Held | crate::landing::Verdict::Waiting(_) => {}
     }
 }
 
