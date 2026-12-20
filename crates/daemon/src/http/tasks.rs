@@ -15,6 +15,7 @@ use mason_core::{
     Activity, Effect, EventKind, LandedOutcome, Priority, ProjectId, Route, State, StepRunId, Task,
     TaskId, TrustSource, WaitReason,
 };
+use mason_core::testing_level::TestingLevel;
 use mason_definition::Definition;
 use mason_engine::World;
 use mason_store::{state_name, StoreError};
@@ -61,6 +62,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/tasks/{id}/update-priority", post(task_update_priority))
         .route("/tasks/{id}/edit", post(task_edit))
         .route("/tasks/{id}/run_on", post(task_run_on))
+        .route("/tasks/{id}/testing", post(task_testing))
         .route("/tasks/{id}/logs", get(logs))
         .route("/tasks/{id}/progress", get(task_progress))
         .route("/tasks/{id}/skip", post(skip_task))
@@ -303,6 +305,8 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
             .map(|r| crate::running::run_json(r, now))
             .collect::<Vec<_>>());
         v["run_on"] = crate::place::effective_line(d, t.id.0);
+        // How much testing the filer asked for (#3302).
+        v["testing"] = testing_json(d, t.id.0);
         // The live GitHub runs of its step and of its landing batch, each with a link (#2663).
         v["active_github"] = json!(crate::views::Ctx::new(d, w)
             .row(t)
@@ -680,6 +684,34 @@ pub(crate) fn file_request_guarded(
             Some(v.to_string())
         }
     };
+    // How much testing the task asks for (#3302): the level is accepted from anyone, the
+    // `override` flag only from the owner.
+    let from_owner = trust == TrustSource::Owner;
+    let level = match b["testing"].as_str() {
+        Some(v) => Some(TestingLevel::parse(v).map_err(|e| fail(StatusCode::BAD_REQUEST, e))?),
+        None => mason_definition::filing::testing_claim(&filing)
+            .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?,
+    };
+    let claimed_exact = mason_definition::filing::testing_override_claim(&filing, from_owner)
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let asked_exact = b["testing_override"].as_bool().unwrap_or(false);
+    if asked_exact && !from_owner {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "`testing_override` is the owner's choice; it cannot be set in a filing from a \
+             tracker or an agent (the level itself is accepted)",
+        ));
+    }
+    let exact = asked_exact || claimed_exact;
+    if exact && level.is_none() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "`testing_override` needs a level: say --testing {}",
+                mason_core::testing_level::WORDS.join("|")
+            ),
+        ));
+    }
     // Only the owner's own text may claim to be explored already.
     let explored = trust == TrustSource::Owner
         && (b["explored"].as_bool().unwrap_or(false) || filing.explored);
@@ -744,7 +776,96 @@ pub(crate) fn file_request_guarded(
             .set_task_override(t, mason_definition::layers::RUN_ON, &v, "owner", now_ms())
             .map_err(store_err)?;
     }
+    if let Some(t) = task {
+        record_testing(d, t, level, exact, "owner").map_err(store_err)?;
+    }
     Ok((task, appended.seq))
+}
+
+/// Store the testing request of a new task as task overrides (#3302).
+pub(crate) fn record_testing(
+    d: &Daemon,
+    task: u64,
+    level: Option<TestingLevel>,
+    exact: bool,
+    by: &str,
+) -> Result<(), StoreError> {
+    use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
+    if let Some(l) = level {
+        d.store
+            .set_task_override(task, KEY_LEVEL, l.word(), by, now_ms())?;
+        if exact {
+            d.store
+                .set_task_override(task, KEY_OVERRIDE, "true", by, now_ms())?;
+        }
+    }
+    Ok(())
+}
+
+/// A task's testing request as JSON: `{level, override, filed, line}`.
+pub(crate) fn testing_json(d: &Daemon, task: u64) -> Value {
+    let t = mason_core::testing_level::Testing::from_overrides(
+        &d.store.task_overrides(task).unwrap_or_default(),
+    );
+    json!({"level": t.level.word(), "override": t.exact, "filed": t.filed, "line": t.line()})
+}
+
+/// `mason task testing <id> <level> [--override]` (owner only): change the testing a task asks
+/// for. Refused once the task's test step has started.
+async fn task_testing(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<u64>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    let level = TestingLevel::parse(b["level"].as_str().unwrap_or_default())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
+    let exact = b["override"].as_bool().unwrap_or(false);
+    let d2 = d.clone();
+    let line = d
+        .pool
+        .run(move || {
+            use mason_core::testing_level::{KEY_LEVEL, KEY_OVERRIDE};
+            owner_only(&d2, &who, "change a task's testing level")?;
+            let w = d2.world().map_err(store_err)?;
+            let t = w
+                .tasks
+                .get(&TaskId(id))
+                .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("no task #{id}")))?;
+            let def = task_def(&d2, t);
+            let here = def.steps.iter().position(|s| s.name == t.step);
+            let first_test = def
+                .steps
+                .iter()
+                .position(|s| s.kind == mason_definition::StepType::Test);
+            let started = matches!(t.state, State::Landed | State::Canceled)
+                || matches!((here, first_test), (Some(h), Some(f)) if h >= f);
+            if started {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "task #{id} has reached its test step (or is over); its testing level can be changed only before that"
+                    ),
+                ));
+            }
+            d2.store
+                .set_task_override(id, KEY_LEVEL, level.word(), &who, now_ms())
+                .map_err(store_err)?;
+            if exact {
+                d2.store
+                    .set_task_override(id, KEY_OVERRIDE, "true", &who, now_ms())
+                    .map_err(store_err)?;
+            } else {
+                d2.store
+                    .clear_task_override(id, KEY_OVERRIDE)
+                    .map_err(store_err)?;
+            }
+            Ok::<_, (StatusCode, Json<Value>)>(testing_json(&d2, id))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "testing": line})))
 }
 
 // ---- proposals and self-improvement (Part 13) ----

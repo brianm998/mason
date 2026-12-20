@@ -989,7 +989,7 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
             "File a problem you noticed that is not part of this task, instead of fixing it yourself.",
             json!({
                 "title": {"type": "string", "description": "Up to 120 characters"},
-                "body": {"type": "string"},
+                "body": {"type": "string", "description": "What is wrong and what to change. Say how much testing the task needs with front matter `testing: none|smoke|medium|full` (smoke: a one-label fix; full: a change to a gate or the landing rule); `medium` when you cannot tell"},
                 "evidence": {"type": "string", "description": "What you saw: file, line, output"},
                 "blocks_task": {"type": "boolean", "description": "True if this task cannot finish without it"}
             }),

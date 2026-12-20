@@ -79,6 +79,8 @@ mod resources;
 mod service;
 mod submit;
 mod testing;
+#[cfg(test)]
+mod testing_words;
 mod tiers;
 
 use client::{CallError, Daemon};
@@ -94,6 +96,11 @@ mason: command-line client for the MASON pipeline
   mason task add <title> [--project P] [--body TEXT | --body-file F | --body -]
                          [--priority urgent|high|normal|low] [--proposed] [--explored]
                          [--after ID[,ID...]]   wait for those tasks to land first
+                         [--testing none|smoke|medium|full] [--testing-override]
+                            how much testing it needs (none: lint and build only; smoke: plus
+                            the smoke set; medium: the default, selected tests; full: full
+                            regression); the override (owner only) makes the level exact
+  mason task testing <id> <none|smoke|medium|full> [--override]   owner: change it before testing
   mason task add <title> --owner-action ITEMS.json --body SUMMARY   an owner-action task
                          (owner only): a checklist of items {name, scope (repo, var,
                          env:<name> or manual), how and/or blocks (typed: text,
@@ -4733,6 +4740,15 @@ fn main() {
                             die(&format!("{f} is not JSON (a list of items): {e}"))
                         })
                     });
+                    let testing = a.opt("--testing");
+                    let testing_override = a.flag("--testing-override");
+                    if let Some(w) = &testing {
+                        if let Err(e) = mason_core::testing_level::TestingLevel::parse(w) {
+                            die(&format!("--testing: {e}"));
+                        }
+                    } else if testing_override {
+                        die("--testing-override needs --testing none|smoke|medium|full");
+                    }
                     let run_on = a.opt("--run-on");
                     if let Some(r) = &run_on {
                         if !matches!(
@@ -4772,7 +4788,7 @@ fn main() {
                     let r = if owner_action.is_some() {
                         or_die(d.call("POST", "/tasks", Some(&req)))
                     } else {
-                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after}))))
+                        or_die(d.call("POST", "/tasks", Some(&json!({"project": project, "title": title, "body": body, "priority": priority, "proposed": proposed, "explored": explored, "after": after, "run_on": run_on, "strict_after": strict_after, "testing": testing, "testing_override": testing_override}))))
                     };
                     if json_out {
                         return println!("{r:#}");
@@ -4780,6 +4796,9 @@ fn main() {
                     println!("Filed task #{} in {project}", r["task"]);
                     if let Some(w) = r["warning"].as_str() {
                         println!("warning: {w}");
+                    }
+                    if testing.is_none() {
+                        println!("testing: medium (default); say --testing none|smoke|medium|full");
                     }
                 }
                 "list" => {
@@ -4931,6 +4950,9 @@ fn main() {
                     }
                     if let Some(l) = t["run_on"]["line"].as_str() {
                         println!("  {l}");
+                    }
+                    if let Some(l) = t["testing"]["line"].as_str() {
+                        println!("  testing   {l}");
                     }
                     if let Some(l) = hosts::running_line(&t["running_on"]) {
                         println!("  {l}");
@@ -6128,6 +6150,28 @@ fn main() {
                     println!(
                         "Task #{id}: {} (from the next suite or check; a run in progress is not moved)",
                         r["run_on"]["line"].as_str().unwrap_or("?")
+                    );
+                }
+                "testing" => {
+                    let id = task_id(&mut a);
+                    let level = a
+                        .pos()
+                        .unwrap_or_else(|| die("which level? none, smoke, medium or full"));
+                    let exact = a.flag("--override");
+                    finish(&a);
+                    if let Err(e) = mason_core::testing_level::TestingLevel::parse(&level) {
+                        die(&e);
+                    }
+                    // Owner only, as `priority` is.
+                    act_as_owner();
+                    let r = or_die(d.call(
+                        "POST",
+                        &format!("/tasks/{id}/testing"),
+                        Some(&json!({"level": level, "override": exact})),
+                    ));
+                    println!(
+                        "Task #{id}: testing {}",
+                        r["testing"]["line"].as_str().unwrap_or("?")
                     );
                 }
                 other => die(&format!("unknown task command {other:?}\n\n{HELP}")),

@@ -846,7 +846,9 @@ pub fn prompt(
          whose note names it), not `file_task`. The state of each is in brackets: `wait_for` only a task \
          that is queued or started; for a proposed one recommend queuing it (a `wait_for` on a \
          proposed task is marked so that the owner's answer queues it first); for a landed one, \
-         just `retry`; a canceled or failed one is never waited for.\n",
+         just `retry`; a canceled or failed one is never waited for. A task you file says how much \
+         testing it needs in its body's front matter (`testing: none|smoke|medium|full`, from what \
+         it changes; `medium` when you cannot tell).\n",
         related = if related.is_empty() {
             "(none)".to_string()
         } else {
