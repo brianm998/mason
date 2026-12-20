@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Files whose first inner attribute is `#![cfg(target_os = "macos")]`: they compile to nothing
 /// elsewhere, so `--list` shows none of their tests off macOS.
-const MACOS_ONLY: &[&str] = &["bundle_relaunch", "stable_bundle"];
+const MACOS_ONLY: &[&str] = &["bundle_relaunch"];
 
 fn rs_files(dir: &Path) -> BTreeSet<String> {
     std::fs::read_dir(dir)

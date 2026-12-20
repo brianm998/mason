@@ -24,8 +24,26 @@ fn now() -> u64 {
         .as_millis() as u64
 }
 
+/// Step notes and the stuck tracker are process-wide lists keyed by the batch id, and every
+/// daemon's store counts from 1, so any other test in the binary that records a batch writes
+/// under the same ids (and can overwrite a note between a write and the read below). Ended
+/// batches of another project use up the low ids: this module's batches get ids no other test
+/// reaches (`landing_progress.rs` stops at 40; these start past 300).
+fn own_batch_ids(w: &W) {
+    if !w.d.store.batches(Some("other"), 1).unwrap().is_empty() {
+        return;
+    }
+    for _ in 0..300 {
+        let id = w.d.store.add_batch("other", "", 1).unwrap();
+        w.d.store
+            .set_batch(id, "landed", "", "", "", "", true, 1)
+            .unwrap();
+    }
+}
+
 /// A live batch in `step`, entered `ago` ms before `at`.
 fn live_batch(w: &W, step: &str, at: u64, ago: u64) -> u64 {
+    own_batch_ids(w);
     let st = &w.d.store;
     let b = st.add_batch("scratch", "1,2,3", at).unwrap();
     st.set_batch(b, "merged", "", "", "", "", false, at).unwrap();

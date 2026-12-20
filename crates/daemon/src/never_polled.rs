@@ -88,6 +88,16 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
     let stale = d.cfg.health.limits.stuck_min_ms;
     let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
     let mut done = vec![];
+    // A wait that has outlived twice the limit with no request behind it in the broker is not a
+    // queue place (#3297): drop it, so the guard sees the step as silent.
+    let waits = d.broker.waits_snapshot();
+    crate::remote_runs::drop_orphan_waits(&hosts, now.saturating_sub(stale * 2), &|task| {
+        waits.contains_key(&TaskId(task))
+            || w.tasks.get(&TaskId(task)).is_some_and(|t| {
+                d.project(t.project)
+                    .is_some_and(|p| d.broker.task_waits_for_runner(p.id.as_str(), task))
+            })
+    });
     for t in w.tasks.values().filter(|t| t.state == State::Testing) {
         let Some(run) = w.open_run(t.id).and_then(|r| w.step_runs.get(&r)) else {
             continue;
