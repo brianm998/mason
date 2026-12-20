@@ -4,7 +4,8 @@
 #  1. Over a real repository and a hand-made map, `masond exitcov-select` picks: the script that
 #     executed the changed function (not the one that executed another function of the file), a
 #     new script, an edited script, and a script that opened a changed doc; it picks nothing for a
-#     comment-only edit of a script, a `mod` line, or a new source file.
+#     comment-only edit of a script; a `mod` line or a new source file picks the scripts that
+#     touched that crate (decision 2335).
 #  2. A hunk outside the known functions selects every script that ran the file.
 #  3. No map: every script, saying so.
 #  4. The rules also hold as the daemon's unit tests.
@@ -60,13 +61,21 @@ sed -i.bak 's/^const K: u32 = 1;/const K: u32 = 2;/' crates/x/src/a.rs; rm -f cr
 g commit -qam const
 [ "$(sel)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "const edit selected: $(sel)"
 
-echo "== mod lines, new source files and a comment-only script edit select nothing"
+echo "== a mod line or a new source file selects the scripts that touched that crate"
 g reset -q --hard "$base"
 printf 'mod newmod;\npub fn lib() {}\n' > crates/x/src/lib.rs
+g commit -qam modline
+[ "$(sel)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "mod line selected: $(sel)"
+g reset -q --hard "$base"
 printf 'pub fn n() {}\n' > crates/x/src/newmod.rs
+g add -A; g commit -qm newfile
+[ "$(sel)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "new source file selected: $(sel)"
+
+echo "== a comment-only script edit selects nothing"
+g reset -q --hard "$base"
 printf '#!/usr/bin/env bash\n# a new header\n# another\necho 3\n' > scripts/exit/s3.sh
-g add -A; g commit -qm quiet
-[ -z "$(sel)" ] || fail "quiet edits selected: $(sel)"
+g commit -qam quiet
+[ -z "$(sel)" ] || fail "comment-only script edit selected: $(sel)"
 
 echo "== a changed doc selects the script that opened it; a new and an edited script run"
 g reset -q --hard "$base"
@@ -85,7 +94,8 @@ cd - >/dev/null
 for t in \
   a_changed_function_selects_the_scripts_that_executed_it \
   a_hunk_outside_the_known_functions_selects_every_script_that_ran_the_file \
-  mod_use_comment_and_blank_hunks_select_nothing \
+  comment_and_blank_hunks_select_nothing \
+  a_use_or_mod_hunk_picks_the_scripts_that_touched_the_crate \
   new_and_edited_scripts_run_and_a_comment_only_edit_does_not \
   a_script_whose_text_differs_from_the_maps_runs \
   a_decision_reads_the_diff_and_the_scripts_from_a_repository; do

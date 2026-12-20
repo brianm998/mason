@@ -6449,6 +6449,46 @@ public nonisolated struct Mason_V1_ProjectHealth: Sendable {
   /// A `mason://` address that opens it; empty when ok.
   public var `open`: String = String()
 
+  /// Every red problem as its own row, worst first, each with who is on it (task 3290).
+  public var problems: [Mason_V1_ProjectProblem] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// One red problem of a project and the state of its fix.
+public nonisolated struct Mason_V1_ProjectProblem: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// frozen, red_base, red_batch, failed_task, stuck_task, release_failed.
+  public var kind: String = String()
+
+  /// Stable while it is the same problem; a new one has a new key.
+  public var key: String = String()
+
+  public var line: String = String()
+
+  /// A `mason://` address that opens it.
+  public var `open`: String = String()
+
+  /// none (nobody is on it), diagnosing, ready (a proposal waits), fixing.
+  public var fixState: String = String()
+
+  /// What the state is about, in words: the card's question, the fix task.
+  public var fixLine: String = String()
+
+  /// The diagnosis that is running or whose card waits; 0 when none or not yet stored.
+  public var diagnosisID: UInt64 = 0
+
+  /// The open task that is the fix; 0 when none.
+  public var fixTask: UInt64 = 0
+
+  /// When the diagnosing session started.
+  public var startedMs: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -20073,7 +20113,7 @@ nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Mason_V1_ProjectHealth: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectHealth"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}level\0\u{1}line\0\u{1}open\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}level\0\u{1}line\0\u{1}open\0\u{1}problems\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -20084,6 +20124,7 @@ nonisolated extension Mason_V1_ProjectHealth: SwiftProtobuf.Message, SwiftProtob
       case 1: try { try decoder.decodeSingularStringField(value: &self.level) }()
       case 2: try { try decoder.decodeSingularStringField(value: &self.line) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.`open`) }()
+      case 4: try { try decoder.decodeRepeatedMessageField(value: &self.problems) }()
       default: break
       }
     }
@@ -20099,6 +20140,9 @@ nonisolated extension Mason_V1_ProjectHealth: SwiftProtobuf.Message, SwiftProtob
     if !self.`open`.isEmpty {
       try visitor.visitSingularStringField(value: self.`open`, fieldNumber: 3)
     }
+    if !self.problems.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.problems, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -20106,6 +20150,77 @@ nonisolated extension Mason_V1_ProjectHealth: SwiftProtobuf.Message, SwiftProtob
     if lhs.level != rhs.level {return false}
     if lhs.line != rhs.line {return false}
     if lhs.`open` != rhs.`open` {return false}
+    if lhs.problems != rhs.problems {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProjectProblem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProjectProblem"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}key\0\u{1}line\0\u{1}open\0\u{3}fix_state\0\u{3}fix_line\0\u{3}diagnosis_id\0\u{3}fix_task\0\u{3}started_ms\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.key) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.line) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.`open`) }()
+      case 5: try { try decoder.decodeSingularStringField(value: &self.fixState) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.fixLine) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.diagnosisID) }()
+      case 8: try { try decoder.decodeSingularUInt64Field(value: &self.fixTask) }()
+      case 9: try { try decoder.decodeSingularUInt64Field(value: &self.startedMs) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 1)
+    }
+    if !self.key.isEmpty {
+      try visitor.visitSingularStringField(value: self.key, fieldNumber: 2)
+    }
+    if !self.line.isEmpty {
+      try visitor.visitSingularStringField(value: self.line, fieldNumber: 3)
+    }
+    if !self.`open`.isEmpty {
+      try visitor.visitSingularStringField(value: self.`open`, fieldNumber: 4)
+    }
+    if !self.fixState.isEmpty {
+      try visitor.visitSingularStringField(value: self.fixState, fieldNumber: 5)
+    }
+    if !self.fixLine.isEmpty {
+      try visitor.visitSingularStringField(value: self.fixLine, fieldNumber: 6)
+    }
+    if self.diagnosisID != 0 {
+      try visitor.visitSingularUInt64Field(value: self.diagnosisID, fieldNumber: 7)
+    }
+    if self.fixTask != 0 {
+      try visitor.visitSingularUInt64Field(value: self.fixTask, fieldNumber: 8)
+    }
+    if self.startedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.startedMs, fieldNumber: 9)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProjectProblem, rhs: Mason_V1_ProjectProblem) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.key != rhs.key {return false}
+    if lhs.line != rhs.line {return false}
+    if lhs.`open` != rhs.`open` {return false}
+    if lhs.fixState != rhs.fixState {return false}
+    if lhs.fixLine != rhs.fixLine {return false}
+    if lhs.diagnosisID != rhs.diagnosisID {return false}
+    if lhs.fixTask != rhs.fixTask {return false}
+    if lhs.startedMs != rhs.startedMs {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

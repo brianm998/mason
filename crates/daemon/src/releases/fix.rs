@@ -39,6 +39,12 @@ fn task_of<'a>(w: &'a World, r: &BuildRecord) -> Option<&'a Task> {
         .max_by_key(|t| t.id)
 }
 
+/// The fix task of build `release` (its record id), when there is one: the newest task carrying
+/// the marker.
+pub(crate) fn fix_task_of(w: &World, release: u64) -> Option<&Task> {
+    task_of(w, w.releases.get(&ReleaseId(release))?)
+}
+
 fn task_state(t: Option<&Task>) -> FixTask {
     match t.map(|t| t.state) {
         None => FixTask::None,

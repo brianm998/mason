@@ -1725,7 +1725,47 @@ fn main() {
         "project" => {
             let sub = a
                 .pos()
-                .unwrap_or_else(|| die("project what? reload or rename"));
+                .unwrap_or_else(|| die("project what? reload, rename or problems"));
+            if sub == "problems" {
+                // Every red problem of a project and who is on it (task 3290).
+                let project = a
+                    .opt("--project")
+                    .or_else(|| a.pos())
+                    .unwrap_or_else(|| die("which project? mason project problems NAME"));
+                finish(&a);
+                let r = or_die(d.call("GET", "/views/projects", None));
+                let card = r["cards"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c["project"] == project.as_str())
+                    .unwrap_or_else(|| die(&format!("no project {project}")));
+                let rows = card["health"]["problems"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if json_out {
+                    return println!("{:#}", json!({"project": project, "problems": rows}));
+                }
+                if rows.is_empty() {
+                    println!("{project}: no red problems");
+                }
+                for p in &rows {
+                    let line = p["fixLine"].as_str().unwrap_or("");
+                    println!(
+                        "{:<15} {:<10} {}{}",
+                        p["kind"].as_str().unwrap_or("?"),
+                        p["fixState"].as_str().unwrap_or("none"),
+                        p["line"].as_str().unwrap_or(""),
+                        if line.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({line})")
+                        }
+                    );
+                }
+                return;
+            }
             if sub == "rename" {
                 let yes = a.flag("--yes") || a.flag("-y");
                 let old = a
