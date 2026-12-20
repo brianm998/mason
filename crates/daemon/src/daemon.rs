@@ -1523,6 +1523,32 @@ impl Daemon {
         crate::update::reached(crate::update::Milestone::Admitted);
     }
 
+    /// Admit one queued task now, outside the develop queue and the project's in-flight cap
+    /// (task 3292: the owner chose a fix-now route for it). The account is the project's own.
+    /// Everything after the develop step runs as for any task.
+    pub fn admit_now(self: &Arc<Self>, task: TaskId) -> Result<(), String> {
+        let w = self.store.world().map_err(|e| e.to_string())?;
+        let t = w.tasks.get(&task).ok_or("no such task")?;
+        if t.state != State::Queued {
+            return Err(format!("#{} is not queued", task.0));
+        }
+        let account = self.account_of(t.project).to_string();
+        self.record_account(task, &account);
+        let entry = self.entry_for(t);
+        if let Err(why) = self.ensure_numbers(t.id) {
+            self.record_bug(
+                "numbers",
+                &format!("no numbers could be reserved for task {}: {why}", t.id),
+            );
+        }
+        self.emit(EventKind::Admitted {
+            task: t.id,
+            entry: Some(entry),
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
     /// Run `f` while no task is admitted (a filing that must be finished before its task may
     /// start). Admission resumes, and runs once more, when `f` returns.
     pub fn with_admission_held<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {

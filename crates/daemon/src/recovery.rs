@@ -367,6 +367,7 @@ fn decide(
             Cause::Stuck(k) => Some(k.clone()),
             _ => None,
         },
+        ..Default::default()
     };
     match crate::diagnose::start_with(d, task, StepRunId(latest), opts) {
         Ok(()) if rejected => Decision::Card,
@@ -463,7 +464,13 @@ pub fn default_to_step(steps: &[String]) -> Option<String> {
 
 /// Apply a recommended `repair` option: a session makes the change in the task's worktree, then
 /// the task is retried from `to_step`. Returns at once; the session runs on a thread.
-pub fn repair(d: &Arc<Daemon>, task: u64, a: &Value, auto: bool) -> Result<String, String> {
+pub fn repair(
+    d: &Arc<Daemon>,
+    task: u64,
+    a: &Value,
+    auto: bool,
+    tier: Option<mason_definition::tiers::Tier>,
+) -> Result<String, String> {
     let summary = a["summary"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -519,6 +526,7 @@ pub fn repair(d: &Arc<Daemon>, task: u64, a: &Value, auto: bool) -> Result<Strin
                         title,
                         failure,
                         auto,
+                        tier,
                     },
                 )
             }));
@@ -546,6 +554,8 @@ struct Repair {
     title: String,
     failure: String,
     auto: bool,
+    /// The tier the session runs at when the owner chose one (task 3292); else the diagnosis's.
+    tier: Option<mason_definition::tiers::Tier>,
 }
 
 fn run_repair(d: &Arc<Daemon>, r: Repair) {
@@ -569,6 +579,11 @@ fn run_repair(d: &Arc<Daemon>, r: Repair) {
     let mut spec = SessionSpec::new(StepKind::Develop, &text, &c.wt);
     spec.model = diag.model.clone();
     spec.effort = diag.effort.clone();
+    if let Some(t) = r.tier {
+        let e = eff.mapping.entry(t, mason_definition::tiers::Level::default());
+        spec.model = e.model;
+        spec.effort = e.effort;
+    }
     let contract = crate::jobs::repair_contract(&c);
     let key = format!("t{}r{}repair", r.task.0, r.run.0);
     if contract

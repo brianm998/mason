@@ -51,6 +51,11 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/projects/{name}/editor/apply", post(editor_apply))
         .route("/projects/{name}/editor/{what}", post(editor_history))
         .route("/projects/{name}/reload", post(project_reload))
+        .route(
+            "/projects/{name}/problems/{key}/diagnose",
+            post(problem_diagnose),
+        )
+        .route("/projects/{name}/problems/{key}/answer", post(problem_answer))
         .route("/projects/{name}/register", post(project_register))
         .route("/projects/{name}/rename", post(project_rename))
         .route("/onboarding/candidates", get(onboarding_candidates))
@@ -1038,4 +1043,102 @@ async fn project_plan(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) 
     crate::newproject_plan::project_plan(&d, &name)
         .map(Json)
         .map_err(|(c, e)| fail(code(c), e))
+}
+
+/// The Fix button (task 3292): start the strong-tier diagnosis of a red problem, past the day's
+/// cap. For a failed task's problem it starts that task's diagnosis, one request past its budget
+/// for each failure. 409 with the running diagnosis when one runs.
+async fn problem_diagnose(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((name, key)): Path<(String, String)>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "ask for a diagnosis of a problem")?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || {
+            if let Some(task) = key
+                .strip_prefix("task:")
+                .and_then(|r| r.split(':').next())
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                let latest = {
+                    let w = d2.world().map_err(store_err)?;
+                    if !w.tasks.contains_key(&mason_core::TaskId(task)) {
+                        return Err(fail(StatusCode::NOT_FOUND, format!("no task #{task}")));
+                    }
+                    crate::http::latest_run(&w, mason_core::TaskId(task))
+                };
+                crate::diagnose::start_with(
+                    &d2,
+                    mason_core::TaskId(task),
+                    mason_core::StepRunId(latest),
+                    crate::diagnose::Opts {
+                        manual: true,
+                        past_budget: true,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+                crate::diagproblem::log(&d2, "problem_diagnosis_started", &name, "owner", &key, "the task's diagnosis");
+                return Ok(json!({"ok": true, "task": task}));
+            }
+            if crate::diagproblem::project_of(&key).as_deref() != Some(name.as_str()) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("{key} is not a problem of {name}")));
+            }
+            match crate::diagproblem::start(&d2, &key, true) {
+                Ok(id) => Ok(json!({"ok": true, "diagnosis": id})),
+                Err(r) => {
+                    let mut body = json!({"error": r.why});
+                    if let Some(id) = r.running {
+                        body["running"] = json!(id);
+                    }
+                    Err((
+                        StatusCode::from_u16(r.status).unwrap_or(StatusCode::CONFLICT),
+                        Json(body),
+                    ))
+                }
+            }
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(v))
+}
+
+/// Answer a problem's card (task 3292): `{option, route, context}`. The route is `tasks`, `deep`
+/// or `strong`, for an option that changes code.
+async fn problem_answer(
+    Shared(d): Shared<Arc<Daemon>>,
+    headers: axum::http::HeaderMap,
+    Path((name, key)): Path<(String, String)>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = who_of(&headers);
+    owner_only(&d, &who, "answer a problem's card")?;
+    let route = match b["route"].as_str() {
+        None | Some("") => None,
+        Some(r) => Some(crate::diagproblem::Route::parse(r).ok_or_else(|| {
+            fail(StatusCode::BAD_REQUEST, "route is tasks, deep or strong")
+        })?),
+    };
+    let option = b["option"].as_str().unwrap_or_default().to_string();
+    let context = b["context"].as_str().unwrap_or_default().to_string();
+    if option.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "option is required"));
+    }
+    let d2 = d.clone();
+    let said = d
+        .pool
+        .run(move || {
+            if !key.starts_with("task:") && crate::diagproblem::project_of(&key).as_deref() != Some(name.as_str()) {
+                return Err(fail(StatusCode::BAD_REQUEST, format!("{key} is not a problem of {name}")));
+            }
+            crate::diagproblem::answer(&d2, &key, &option, route, &context)
+                .map_err(|(s, e)| fail(StatusCode::from_u16(s).unwrap_or(StatusCode::CONFLICT), e))
+        })
+        .await
+        .map_err(pool_err)??;
+    Ok(Json(json!({"ok": true, "said": said})))
 }

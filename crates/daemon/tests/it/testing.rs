@@ -1070,6 +1070,11 @@ fn a_debt_whose_task_added_the_skipped_test_is_not_paid_by_a_green_that_skipped_
     let t = file_it(&d, "Add a test");
     mason_daemon::suites::skip(&d, t, "suite:checks", "later", "brian", false).unwrap();
     wait_state(&d, t, State::Landed, 120);
+    // Landing runs the debt once on its own thread (s426); let that finish before clearing.
+    wait_for("the landing's own run of the debt", 60, || {
+        let row = &d.store.debts(Some(t.0), false).unwrap()[0];
+        row.status == "paid" || row.tried_at > 0
+    });
     d.store
         .write(|c| c.execute("DELETE FROM suite_green", []).map(|_| ()))
         .unwrap();

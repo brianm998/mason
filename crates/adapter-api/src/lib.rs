@@ -6,6 +6,9 @@
 //! A step ends only by passing validation: the agent calls a contract tool and
 //! the contract replies "accepted" or says precisely what is wrong.
 
+// The contract tools' JSON schemas are one `json!` each; `submit_diagnosis`'s is deep.
+#![recursion_limit = "256"]
+
 pub mod apns;
 pub mod card;
 pub mod conformance;

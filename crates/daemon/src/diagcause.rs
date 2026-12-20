@@ -785,13 +785,16 @@ impl Source for Delegate {
     fn log_long(&self, job: u64) -> Option<String> {
         self.0.log_long(job)
     }
+    fn rerun_failed(&self, run: u64) -> Result<(), String> {
+        self.0.rerun_failed(run)
+    }
 }
 
 fn scope(d: &Daemon) -> String {
     d.cfg.data_dir.display().to_string()
 }
 
-fn with_source<R>(d: &Daemon, pid: ProjectId, f: impl FnOnce(Option<&dyn Source>) -> R) -> R {
+pub(crate) fn with_source<R>(d: &Daemon, pid: ProjectId, f: impl FnOnce(Option<&dyn Source>) -> R) -> R {
     let over = SOURCES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1250,7 +1253,7 @@ pub fn diagnosis_dir(d: &Daemon, id: u64) -> std::path::PathBuf {
     d.cfg.data_dir.join("diagnoses").join(id.to_string())
 }
 
-fn save_json(dir: &std::path::Path, name: &str, v: &Value) {
+pub(crate) fn save_json(dir: &std::path::Path, name: &str, v: &Value) {
     let _ = std::fs::create_dir_all(dir);
     let text = serde_json::to_string_pretty(v).unwrap_or_default();
     if let Err(e) = std::fs::write(dir.join(name), text) {
@@ -1478,6 +1481,8 @@ fn repeats(d: &Daemon, task: u64, sig: &str) -> bool {
 /// for a burst of failures, and keep the tasks told to wait for another.
 pub fn pass(d: &Arc<Daemon>) {
     pass_waits(d);
+    // Every red problem of a project that nobody is on (task 3292).
+    crate::diagproblem::pass(d);
     let Ok(w) = d.world() else { return };
     // A batch whose CI has not changed: the `ci-stuck` alert of landing.
     for (key, _kind, text) in d.landing.attention() {

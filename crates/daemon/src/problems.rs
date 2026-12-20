@@ -169,6 +169,10 @@ fn fix_of_task(w: &World, task: Option<u64>) -> Seen {
 /// Who is on `p`.
 pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
     let (project, last) = key_parts(&p.key);
+    // A diagnosis of the problem itself (task 3292) speaks first.
+    if let Some(f) = crate::diagproblem::state_of(d, w, &p.key) {
+        return f;
+    }
     match p.kind {
         "failed_task" | "stuck_task" | "red_batch" => {
             let seen: Vec<Seen> = p

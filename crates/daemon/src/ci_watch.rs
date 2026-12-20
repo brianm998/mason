@@ -48,9 +48,16 @@ pub trait Source {
     fn red_jobs(&self, _run: &str, _workflow: &str) -> Vec<JobFailure> {
         vec![]
     }
+    /// Run the failed jobs of a finished run again (task 3292); a source that cannot says so.
+    fn rerun_failed(&self, _run: u64) -> Result<(), String> {
+        Err("this source cannot rerun jobs".into())
+    }
 }
 
 impl Source for GitHub {
+    fn rerun_failed(&self, run: u64) -> Result<(), String> {
+        GitHub::rerun_failed(self, run).map_err(|e| e.to_string())
+    }
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
         self.base_runs(branch).map_err(|e| e.to_string())
     }

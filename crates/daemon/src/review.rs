@@ -280,6 +280,24 @@ pub fn model_and_effort(d: &Daemon, s: &Settings) -> Entry {
     )
 }
 
+/// The review's own built-in pair: Claude `opus` at `medium`, Codex its CLI's model at `medium`,
+/// any other provider the `light` tier. (The diagnosis follows the `strong` tier instead, task
+/// 3292; the review keeps what it had.)
+fn builtin_review(provider: &str, mapping: &mason_definition::tiers::Mapping) -> Entry {
+    use mason_definition::tiers::{Level, Tier};
+    match provider {
+        "claude" => Entry {
+            model: Some("opus".into()),
+            effort: Some("medium".into()),
+        },
+        "codex" => Entry {
+            model: None,
+            effort: Some("medium".into()),
+        },
+        _ => mapping.entry(Tier::Light, Level::default()),
+    }
+}
+
 /// The pair for a review that runs on `provider`'s account. The settings name a model of the
 /// project's `preferred` provider, so on another provider's account they are not used and the
 /// account provider's built-in pair stands (task 2961).
@@ -290,11 +308,11 @@ pub(crate) fn entry_for(
     overlay_text: &str,
     s: &Settings,
 ) -> Entry {
-    use mason_definition::tiers::{builtin_diagnose, resolve_diagnose};
+    use mason_definition::tiers::resolve_diagnose;
     let eff = crate::tiermap::effective(config_dir, provider, overlay_text);
     let mine = preferred == provider;
     resolve_diagnose(
-        builtin_diagnose(crate::tiermap::name(provider), &eff.mapping),
+        builtin_review(crate::tiermap::name(provider), &eff.mapping),
         None,
         Entry {
             model: s.model.clone().filter(|_| mine),

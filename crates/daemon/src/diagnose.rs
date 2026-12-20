@@ -254,6 +254,16 @@ pub fn budget(rows: &[DiagnosisRow], failed_at: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// [`budget`] for the owner's Fix: the per-task limit does not apply, but a failure that has a
+/// session already (so this one, once it ends) is not diagnosed again. That is one request past
+/// the budget for each failure entry.
+pub fn budget_past(rows: &[DiagnosisRow], failed_at: u64) -> Result<(), String> {
+    if failed_at != 0 && rows.iter().any(|r| r.failed_at == failed_at) {
+        return Err("this failure has been diagnosed already".into());
+    }
+    Ok(())
+}
+
 /// Diagnoses that are running now: (daemon, task, started ms, model and effort). The daemon is
 /// part of the key because task numbers repeat between daemons: one process can hold several
 /// (the tests start many), and each numbers its tasks from 0.
@@ -313,7 +323,7 @@ impl Drop for RunMark {
 }
 
 /// The keys an option's action carries.
-const ACTION_KEYS: [&str; 22] = [
+const ACTION_KEYS: [&str; 25] = [
     "action",
     "step",
     "note",
@@ -336,6 +346,9 @@ const ACTION_KEYS: [&str; 22] = [
     "new",
     "hash",
     "queue",
+    "parts",
+    "route_hint",
+    "route_why",
 ];
 
 fn pick_keys(o: &Value) -> Value {
@@ -395,6 +408,13 @@ pub fn recommended(a: &Value) -> (String, Value) {
 
 /// What a card asks: for a cause that speaks for several tasks, all of them.
 fn card_ask(task: u64, a: &Value) -> String {
+    // A project problem has no task (task 3292).
+    if a["kind"].as_str() == Some("problem") {
+        return format!(
+            "{}: what should happen next?",
+            a["problem_line"].as_str().unwrap_or("A project problem")
+        );
+    }
     let tasks: Vec<u64> = a["tasks"]
         .as_array()
         .map(|l| l.iter().filter_map(Value::as_u64).collect())
@@ -912,6 +932,8 @@ pub struct Opts {
     /// The task is not failed but stuck: the key of the health finding that says so. Such a
     /// session may only fix by `unblock` or `release_holder`, or hand off.
     pub stall: Option<String>,
+    /// The owner pressed Fix: one session past the budget of [`MAX_PER_TASK`] for each failure.
+    pub past_budget: bool,
 }
 
 /// [`start`] with its options.
@@ -948,7 +970,11 @@ pub fn start_with(d: &Arc<Daemon>, task: TaskId, run: StepRunId, opts: Opts) -> 
     // Counted before the session, and the mark taken before the thread: two callers do not start
     // two sessions.
     let rows = d.store.diagnoses(Some(task.0)).map_err(|e| e.to_string())?;
-    budget(&rows, failed_at)?;
+    if opts.past_budget {
+        budget_past(&rows, failed_at)?;
+    } else {
+        budget(&rows, failed_at)?;
+    }
     // The streak of sessions without a verdict is a pipeline fault: nothing new starts until it
     // has stood down, and the tasks wait (a "no session started" row) instead of being handed
     // off one by one (#2922).
@@ -1736,7 +1762,7 @@ pub fn apply_args_by(
             Ok(said.join(" | "))
         }
         // A change in the task's own branch, made by a session of its own (task 1111).
-        "repair" => crate::recovery::repair(d, task, a, auto),
+        "repair" => crate::recovery::repair(d, task, a, auto, None),
         "unblock" | "release_holder" => crate::health::act(
             d,
             verdict,

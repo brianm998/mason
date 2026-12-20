@@ -190,8 +190,20 @@ fn a_branch_that_adds_conflict_markers_goes_back_before_it_joins_a_batch() {
     let w = world("window = \"2s\"\n", &[]);
     let bad = w.task("a merge left its markers", &[("x/m.txt", &conflicted())]);
     let fine = w.task("clean", &[("y/c.txt", "1")]);
-    wait_for("the clean task to land", 90, || w.landed(fine));
-    wait_for("the other to go back", 60, || w.sent_back(bad).is_some());
+    // One bound for both outcomes: the order they finish in under load does not matter.
+    if let Err(e) = try_wait_for_exact("the clean task to land and the other to go back", 900, 50, || {
+        w.landed(fine) && w.sent_back(bad).is_some()
+    }) {
+        panic!(
+            "{e}\nmarker task: {}\nclean task: {}\nmarker sent back: {:?}\nclean sent back: {:?}\nbatches: {:?}\nfast-tier logs:\n{}",
+            describe_task(&w.d, bad),
+            describe_task(&w.d, fine),
+            w.sent_back(bad),
+            w.sent_back(fine),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            w.fast_tier_logs()
+        );
+    }
     let why = w.sent_back(bad).unwrap();
     assert!(
         why.contains("conflict markers") && why.contains("x/m.txt:2"),
