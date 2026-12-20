@@ -59,6 +59,9 @@ fn world(after: Duration, max: usize) -> (Scratch, Arc<Daemon>, TaskId) {
         c.debt_interval = Duration::ZERO;
         c.repay_after = after;
         c.max_repay_tasks = max;
+        // The limit is the configured one, whatever the hour: no reserved share here (#3301).
+        c.debt_budget.min_share_day = 0.0;
+        c.debt_budget.min_share_night = 0.0;
     });
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let pid = d.project_id_by_name("scratch").unwrap();
