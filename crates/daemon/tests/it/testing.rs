@@ -1386,15 +1386,8 @@ fn owe(d: &Arc<mason_daemon::Daemon>, t: TaskId, scopes: &[&str]) {
     wait_for("the landed task's run to finish", 60, || {
         d.jobs_running() == 0
     });
-    for sc in scopes {
-        let id = d
-            .store
-            .add_debt(t.0, "scratch", sc, "owner skipped", "brian", false, 0)
-            .unwrap();
-        // The task's branch is deleted some time after it lands, so the commit it landed as is
-        // pinned now: the base tip holds it.
-        d.store.set_debt_landed(id, &base_tip(d)).unwrap();
-    }
+    // Clear the green records first: the settle loop is woken by the landing and may list a debt
+    // as soon as it exists, and would close it if a green for the tip were still on record.
     d.store
         .write(|c| {
             c.execute("DELETE FROM suite_green", [])?;
@@ -1404,6 +1397,15 @@ fn owe(d: &Arc<mason_daemon::Daemon>, t: TaskId, scopes: &[&str]) {
             c.execute("DELETE FROM evidence", []).map(|_| ())
         })
         .unwrap();
+    for sc in scopes {
+        let id = d
+            .store
+            .add_debt(t.0, "scratch", sc, "owner skipped", "brian", false, 0)
+            .unwrap();
+        // The task's branch is deleted some time after it lands, so the commit it landed as is
+        // pinned now: the base tip holds it.
+        d.store.set_debt_landed(id, &base_tip(d)).unwrap();
+    }
 }
 
 fn open_debts(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
@@ -1554,8 +1556,12 @@ fn a_ci_run_with_every_mapped_job_green_records_the_suite_and_settles_a_debt_one
     };
     assert_eq!(mason_daemon::suites::record_ci_greens(&d, pid, &green), 1);
     // The debt-settle loop pays it (s2700); this pass is the same work, run here.
-    mason_daemon::suites::settle_debts(&d);
-    assert_eq!(open_debts(&d, t), 0);
+    // settle_debts returns at once when a pass is already in flight (single-flight), and that
+    // pass then runs again for the new green, so wait for the debt to close.
+    wait_for("the green to settle the debt", 60, || {
+        mason_daemon::suites::settle_debts(&d);
+        open_debts(&d, t) == 0
+    });
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("checks green on"), "{how}");
     assert_eq!(runs_of(&log), before, "the suite was not run");

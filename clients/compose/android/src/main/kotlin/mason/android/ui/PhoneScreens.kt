@@ -12,6 +12,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
@@ -88,6 +90,10 @@ fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
     Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 24.dp, vertical = 8.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("#${r.id}  ${r.title}", Modifier.weight(1f, fill = false), style = MaterialTheme.typography.bodyLarge)
+            TaskPriority.cardWord(r.priority, TaskCardSize.S).takeIf { it.isNotEmpty() }?.let {
+                Text(it, Modifier.testTag("row:${r.id}:priority").semantics { contentDescription = TaskPriority.spoken(r.priority) },
+                    color = phonePriorityColor(r.priority) ?: MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+            }
             mason.monitor.TaskBadgeStyle.of(r.badge)?.let { PhoneBadge(it, 14.dp, Modifier.testTag("row:${r.id}:badge")) }
         }
         // The account serving it, only when there is more than one to tell apart (task 2181).
@@ -379,6 +385,7 @@ private fun TaskPage(model: MonitorModel, id: Long) {
         }
     }
     Text("#${row.id}  ${row.state}  ${row.project}", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+    PriorityRow(model, row, d.can_set_priority)
     mason.monitor.ProviderServing.pageLine(row)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
     val sub = row.why_waiting.ifEmpty { row.activity }
     if (sub.isNotEmpty()) Text(sub, Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
@@ -415,6 +422,41 @@ private fun TaskPage(model: MonitorModel, id: Long) {
             confirmButton = { TextButton(onClick = { confirmCancel = false; model.cancel(row.id) }) { Text("Cancel task") } },
             dismissButton = { TextButton(onClick = { confirmCancel = false }) { Text("Keep") } },
         )
+    }
+}
+
+/**
+ * The Priority row beside the state: a menu in a bottom sheet while the daemon accepts a change and this device is the
+ * owner's, plain text otherwise, none from a daemon that sends no level. It shows `TaskRow.priority` only: a choice
+ * sends the command and the row follows the daemon's next update; a refusal shows the daemon's message.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun PriorityRow(model: MonitorModel, row: TaskRow, canSet: Boolean) {
+    val kind = TaskPriority.row(row.priority, canSet, model.canAct)
+    if (kind == TaskPriority.Row.NONE) return
+    var open by remember(row.id) { mutableStateOf(false) }
+    val label = "Priority: ${TaskPriority.label(row.priority)}"
+    val base = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+    if (kind == TaskPriority.Row.TEXT) {
+        Text(label, base.testTag("detail:priority"), style = MaterialTheme.typography.bodyMedium)
+    } else {
+        Text("$label ▾", base.clickable { open = true }.testTag("detail:priority"), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+    }
+    model.actionError(row.id)?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+    if (open) {
+        ModalBottomSheet(onDismissRequest = { open = false }) {
+            for (level in TaskPriority.LEVELS) {
+                val current = level == row.priority
+                Text((if (current) "✓ " else "") + TaskPriority.label(level),
+                    Modifier.fillMaxWidth().clickable {
+                        open = false
+                        if (!current) model.setPriority(row.id, level)
+                    }.padding(horizontal = 24.dp, vertical = 14.dp).testTag("detail:priority:$level"),
+                    style = MaterialTheme.typography.titleMedium, fontWeight = if (current) FontWeight.Bold else FontWeight.Normal)
+            }
+            Spacer(Modifier.height(24.dp))
+        }
     }
 }
 
