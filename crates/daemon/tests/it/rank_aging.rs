@@ -30,6 +30,7 @@ fn an_aged_normal_task_request_is_granted_before_a_later_high_one() {
         steps_remaining: 1,
         priority,
         started_at,
+        ..Default::default()
     };
     let normal = d
         .broker
@@ -57,6 +58,7 @@ fn without_aging_the_high_request_wins() {
         steps_remaining: 1,
         priority,
         started_at,
+        ..Default::default()
     };
     let normal = d
         .broker

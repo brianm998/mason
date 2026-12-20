@@ -49,5 +49,7 @@
 -p mason-daemon --test it -- known_red_debt::the_same_test_red_with_another_message_goes_back_to_its_task
 -p mason-daemon --test it -- debt_repay_narrow::a_repay_after_a_restart_continues_at_the_first_unfinished_suite
 -p mason-daemon --test it -- landing_progress::a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound
+-p mason-daemon --test it -- fallback_lease::a_run_borrows_what_its_caller_holds_and_asks_for_the_rest_only
 -p mason-daemon --test it -- landing_modes::a_ci_mode_without_a_remote_or_ci_section_holds_landing_naming_what_is_missing
 -p mason-daemon --test it -- testing::a_debt_whose_task_added_the_skipped_test_is_not_paid_by_a_green_that_skipped_it
+-p mason-daemon --test it -- append_only::an_edit_to_a_gate_script_waits_for_the_owner_when_holds_is_owner
