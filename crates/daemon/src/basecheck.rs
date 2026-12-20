@@ -340,6 +340,11 @@ fn lists_test(t: &Task, test: &str) -> bool {
         && t.body.contains(&format!("\n- `{test}`\n"))
 }
 
+/// Does fix task `t` cover `test` (by its title or its list)?
+pub(crate) fn names_test(t: &Task, test: &str) -> bool {
+    is_fix_title(&t.title, test) || lists_test(t, test)
+}
+
 pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(10)]
 }
@@ -727,6 +732,10 @@ fn file_group(
         if let Some(f) = existing_group(d, s, c) {
             return Some(f);
         }
+    }
+    // Fixed on develop after this base: an old merge base reporting it again files nothing.
+    if crate::fix_moot::known_fixed(d, s.project, s.project_name, s.base, tests).is_some() {
+        return None;
     }
     if !has_evidence(s.log_tail) {
         no_evidence(d, s.project_name, s.base, tests);

@@ -195,6 +195,9 @@ pub fn record_red(
                     now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
                 );
             }
+            if crate::fix_moot::known_fixed(d, pid, project, tip, &group).is_some() {
+                continue;
+            }
             let names = group
                 .iter()
                 .take(30)
