@@ -3980,8 +3980,37 @@ fn waits_for_red_fix(red_lane: bool, task_is_red_fix: bool) -> bool {
     red_lane && !task_is_red_fix
 }
 
-/// Does a running batch of `pid` consist of red fixes?
+/// Is a red fix waiting that can land now, so the rest of the queue waits for it? Only a fix the
+/// red pause counts as live (it fails nothing, asks the owner nothing, waits for no approval),
+/// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
+/// the lane off with the pause). A red fix that cannot move never holds the queue.
+fn red_fix_can_land(
+    d: &Daemon,
+    pid: ProjectId,
+    waiting: &[Wait],
+    red_tasks: &BTreeSet<u64>,
+    freeze: Option<&mason_store::FreezeRow>,
+) -> bool {
+    let Ok(w) = d.world() else { return false };
+    let cap = d.project(pid).map_or(0, |p| p.red_pause_max_s);
+    let ids: Vec<TaskId> = waiting
+        .iter()
+        .filter(|x| red_tasks.contains(&x.task.0))
+        .map(|x| x.task)
+        .collect();
+    crate::redlane::fix_holds_landing(&w, pid, cap, now_ms(), &ids, &|t| {
+        waiting.iter().find(|x| x.task == t).is_some_and(|x| {
+            freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(d, pid, f, x))
+        })
+    })
+}
+
+/// Does a running batch of `pid` consist of red fixes? Always no when the project turned the
+/// red pause off (`red_pause_max_s = 0`): the lane and the pause are one switch.
 fn red_batch_running(d: &Daemon, pid: ProjectId) -> bool {
+    if d.project(pid).is_none_or(|p| p.red_pause_max_s == 0) {
+        return false;
+    }
     d.landing
         .lock()
         .running
@@ -4013,7 +4042,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
     // What `form_and_start` does: while a red fix waits or a batch of them runs, only red fixes
     // form batches, so the plan leaves the other groups out (they wait for the red fix).
     let red_lane = in_red_lane(
-        waiting.iter().any(|w| red_tasks.contains(&w.task.0)),
+        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
         red_batch_running(d, pid),
     );
     for w in &waiting {
@@ -4622,7 +4651,7 @@ fn form_and_start(
     // to finish; the owner's force and land-now marks still stand.
     let red_tasks = red_fix_ids(d);
     let red_lane = in_red_lane(
-        waiting.iter().any(|w| red_tasks.contains(&w.task.0)),
+        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
         red_batch_running(d, pid),
     );
     let mut singles: Vec<(Wait, String)> = vec![];
