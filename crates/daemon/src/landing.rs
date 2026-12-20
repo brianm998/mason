@@ -9771,27 +9771,45 @@ impl Runner {
         self.forced_run
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let mut reasons = BTreeMap::new();
-        let narrowed = self.narrowed_def(
-            def,
-            &local,
-            wt,
-            base,
-            &impact,
-            &mut notes,
-            &mut not_run,
-            &mut sized,
-            &mut reasons,
-        );
-        let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
-        let narrowed_exit = self.narrow_exit_tier(
-            narrowed.as_ref().unwrap_or(def),
-            &local,
-            wt,
-            base,
-            &impact,
-            &mut notes,
-            &mut not_run,
-        );
+        // The widest testing level of the batch's members (#3303): `full` runs the tier whole,
+        // `none` and `smoke` run lint, build and the smoke set. A batch none of whose members
+        // filed a level is selected as before.
+        let level = self.batch_level(wt, base, paths.as_deref());
+        let (narrowed, forced, narrowed_exit) = match level.as_ref().map(|e| e.level) {
+            Some(mason_core::testing_level::TestingLevel::Full) => {
+                notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
+                (None, false, None)
+            }
+            Some(lv) if lv < mason_core::testing_level::TestingLevel::Medium => {
+                notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
+                let out = self.level_def(def, &local, &impact, lv, wt, &mut notes, &mut not_run);
+                (out, false, None)
+            }
+            _ => {
+                let narrowed = self.narrowed_def(
+                    def,
+                    &local,
+                    wt,
+                    base,
+                    &impact,
+                    &mut notes,
+                    &mut not_run,
+                    &mut sized,
+                    &mut reasons,
+                );
+                let forced = self.forced_run.load(std::sync::atomic::Ordering::SeqCst);
+                let narrowed_exit = self.narrow_exit_tier(
+                    narrowed.as_ref().unwrap_or(def),
+                    &local,
+                    wt,
+                    base,
+                    &impact,
+                    &mut notes,
+                    &mut not_run,
+                );
+                (narrowed, forced, narrowed_exit)
+            }
+        };
         let narrowed = narrowed_exit.or(narrowed);
         let local: Vec<String> = local.into_iter().filter(|s| !not_run.contains(s)).collect();
         let reuse = base_excuses && narrowed.is_none();
@@ -10122,6 +10140,86 @@ impl Runner {
         } else {
             "whole"
         }
+    }
+
+    /// The effective testing level of the batch: the widest of its members' (#3303). A member that
+    /// filed no level counts as `medium` and is not widened, so a batch of such members is `None`
+    /// here and selected as always. Members below `medium` get their debt for the full test.
+    fn batch_level(&self, wt: &Path, base: &str, paths: Option<&[String]>) -> Option<crate::scope::Effective> {
+        use mason_core::testing_level::TestingLevel as L;
+        let union: Vec<String> = match paths {
+            Some(p) => p.to_vec(),
+            None => definition_selection::paths_between(wt, base, "HEAD").unwrap_or_default(),
+        };
+        let wants = crate::scope::wants_for(wt, &union);
+        let members: Vec<_> = self
+            .member_tasks
+            .iter()
+            .map(|t| crate::suites::testing_of(&self.d, t.0))
+            .collect();
+        let widest = crate::scope::widest_level(&members, &wants)?;
+        // Landing never lands code that ran less than the full test without a debt for it.
+        for (t, eff) in self
+            .member_tasks
+            .iter()
+            .zip(crate::scope::member_levels(&members, &wants))
+        {
+            if eff.level < L::Medium || eff.forced.is_some() {
+                let _ = crate::suites::ensure_level_debt(&self.d, *t, eff.level, eff.forced.as_deref());
+            }
+        }
+        Some(widest)
+    }
+
+    /// The batch tier at testing level `none` or `smoke`: cargo suites run the smoke set (or
+    /// nothing), the exit tier does not run, and the full test is owed as a debt.
+    #[allow(clippy::too_many_arguments)]
+    fn level_def(
+        &self,
+        def: &mason_definition::Definition,
+        local: &[String],
+        impact: &Impact,
+        level: mason_core::testing_level::TestingLevel,
+        wt: &Path,
+        notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
+    ) -> Option<mason_definition::Definition> {
+        let tier = self.cfg.batch_suites()?;
+        let exit = self.cfg.exit_suites().unwrap_or_default();
+        let mut out = def.clone();
+        let mut any = false;
+        for name in local
+            .iter()
+            .filter(|s| (tier.contains(s) || exit.contains(s)) && !impact.whole(s))
+        {
+            let Some(suite) = def.testing.suite(name) else {
+                continue;
+            };
+            let smoke = level == mason_core::testing_level::TestingLevel::Smoke
+                && !exit.contains(name)
+                && suite.dev_command.is_some();
+            if !smoke {
+                notes.push(format!(
+                    "{name}: not run at testing level {}; the full test is owed as a debt",
+                    level.word()
+                ));
+                not_run.push(name.clone());
+                continue;
+            }
+            match crate::suites::narrow_for_batch_smoke(suite, wt) {
+                Ok((s, note, _)) => {
+                    if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
+                        *slot = s;
+                        any = true;
+                        notes.push(note);
+                    }
+                }
+                Err(why) => notes.push(format!(
+                    "{name}: testing level smoke, but the smoke set cannot be given ({why}); it runs as selected"
+                )),
+            }
+        }
+        any.then_some(out)
     }
 
     /// The definition with the batch tier's suites narrowed to the union diff of `wt` against

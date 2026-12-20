@@ -693,6 +693,70 @@ pub(super) fn whole_later_holds(c: &Ctx, suite: &Suite) -> Option<mason_testing:
         .then_some(w)
 }
 
+/// A task's testing request, read from its overrides.
+pub(crate) fn testing_of(d: &Daemon, task: u64) -> mason_core::testing_level::Testing {
+    mason_core::testing_level::Testing::from_overrides(&d.store.task_overrides(task).unwrap_or_default())
+}
+
+/// The effective testing level of the task's change (#3303): what it filed, widened by what the
+/// selector wants of the changed files, never narrowed unless the filer said `override`.
+pub(super) fn effective_for(c: &Ctx, paths: Option<&[String]>) -> crate::scope::Effective {
+    let all = match paths {
+        Some(p) => p.to_vec(),
+        None => worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default(),
+    };
+    crate::scope::effective_level(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+}
+
+/// The level line the test step says, when the level is anything but the untouched default.
+pub(super) fn level_line(c: &Ctx) -> Option<String> {
+    let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
+    crate::scope::step_line(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+}
+
+/// What the effective level does to `suite` in the test step; `None` leaves it to the ordinary
+/// selection (`medium`, the default: nothing changes).
+fn level_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<StepNarrow> {
+    use mason_core::testing_level::TestingLevel as L;
+    // A filed level is read only when the task has one: the default changes nothing.
+    let t = testing_of(&c.d, c.task.0);
+    if !t.filed && !t.exact {
+        return None;
+    }
+    // The task's own diff against the base, not only what changed since the last green step.
+    let eff = effective_for(c, None);
+    if eff.forced.is_some() {
+        let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
+    }
+    match eff.level {
+        L::Medium => None,
+        L::Full => Some(StepNarrow::Whole),
+        L::None | L::Smoke => {
+            let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
+            // A suite red since its last green is never left to a thinner run.
+            if reds.is_some() || compile_only(&c.def, &c.step, suite) {
+                return None;
+            }
+            let word = eff.level.word();
+            if eff.level == L::Smoke && suite.narrow_packages {
+                return Some(match narrow_packages_for_step(c, suite, None, None, Some(&[])) {
+                    Ok((s, note, groups)) => StepNarrow::Run(
+                        Box::new(s),
+                        format!("{note}; testing level smoke: the smoke set only, the full test is owed"),
+                        groups,
+                    ),
+                    Err(Some(note)) => StepNarrow::NotRun(note),
+                    Err(None) => StepNarrow::Whole,
+                });
+            }
+            Some(StepNarrow::NotRun(format!(
+                "{}: not run at testing level {word}; the full test is owed as a debt",
+                suite.name
+            )))
+        }
+    }
+}
+
 pub(super) fn narrow_step(
     c: &Ctx,
     suite: &Suite,
@@ -700,6 +764,10 @@ pub(super) fn narrow_step(
     reds: Option<&Vec<String>>,
     paths: Option<&[String]>,
 ) -> StepNarrow {
+    // The task's testing level (#3303): `full` runs everything, `none` and `smoke` run less.
+    if let Some(n) = level_step(c, suite, reds) {
+        return n;
+    }
     // The exit scripts of a task's test step are its own (decision 1762), not the coverage map's.
     if let Some(own) = exit_own_step(c, suite, reds) {
         return own;
@@ -1343,6 +1411,50 @@ pub(crate) fn narrow_for_batch_paths(
     let groups = match n {
         crate::scope::Narrow::Targets(t) => t,
         crate::scope::Narrow::Packages(_) => vec![],
+    };
+    Ok((s, note, groups))
+}
+
+/// A batch-tier suite at testing level `smoke` (#3303): its `dev_command` over the smoke set
+/// alone. `Err` says why it cannot be given (no `dev_command`, no smoke set).
+pub fn narrow_for_batch_smoke(
+    suite: &Suite,
+    wt: &Path,
+) -> Result<(Suite, String, Vec<String>), String> {
+    use crate::scope::{LevelRun, Narrow};
+    let dc = suite
+        .dev_command
+        .as_ref()
+        .ok_or_else(|| "it has no dev_command".to_string())?;
+    let named = [Some(suite.command.as_str()), suite.dev_command.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let n = match crate::scope::level_run(
+        wt,
+        &[],
+        mason_core::testing_level::TestingLevel::Smoke,
+        &named,
+    )? {
+        LevelRun::Pick(n) => n,
+        _ => return Err("no smoke selection".into()),
+    };
+    let mut s = suite.clone();
+    s.command = crate::scope::expand(dc, &n, false);
+    if let Some(db) = &suite.dev_build {
+        s.build = Some(crate::scope::expand(db, &n, true));
+    }
+    s.min_tests = 1;
+    s.narrowed = true;
+    let note = format!(
+        "{}: testing level smoke, the smoke set only ({}); the scheduled full test runs it whole",
+        suite.name,
+        n.describe()
+    );
+    let groups = match n {
+        Narrow::Targets(t) => t,
+        Narrow::Packages(_) => vec![],
     };
     Ok((s, note, groups))
 }

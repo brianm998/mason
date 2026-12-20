@@ -708,14 +708,195 @@ pub const REGRESSION_FILE: &str = ".mason/regression-tests.txt";
 /// Does a change touch C0 code (the integrity tier of `.mason/tiers.toml`, #2897)? A path the
 /// manifest does not name is C2, and a missing or unreadable manifest names none.
 pub fn touches_c0(wt: &Path, paths: &[String]) -> bool {
+    first_c0_path(wt, paths).is_some()
+}
+
+/// The first of `paths` that is C0 code, if any (see [`touches_c0`]).
+pub fn first_c0_path(wt: &Path, paths: &[String]) -> Option<String> {
     use mason_definition::code_tiers::{Tier, Tiers};
-    let Ok(text) = std::fs::read_to_string(wt.join(".mason/tiers.toml")) else {
-        return false;
+    let text = std::fs::read_to_string(wt.join(".mason/tiers.toml")).ok()?;
+    let tiers = Tiers::parse(&text).ok()?;
+    paths
+        .iter()
+        .find(|p| tiers.tier_of(p, None).0 == Tier::C0)
+        .cloned()
+}
+
+/// What the selector wants of a change, apart from the level the task filed (#3303): C0 code
+/// wants at least `medium`; a path no test selection can place, or that reaches every target,
+/// wants `full`. A change of docs and text only wants nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wants {
+    /// The first C0 path.
+    pub c0: Option<String>,
+    /// Why the change cannot be placed or reaches everything.
+    pub whole: Option<String>,
+}
+
+/// The first of `paths` that no coverage pick can place or that reaches every target: a root
+/// manifest or lock, `build.rs`, a package manifest, `.mason/**`, a migration, or a file outside
+/// `crates/` that is not docs, text or client source.
+pub fn whole_run_why(paths: &[String]) -> Option<String> {
+    paths.iter().find_map(|p| {
+        let file = p.rsplit('/').next().unwrap_or(p);
+        let why = if crate::affected::reaches_all(p, "") {
+            "reaches every test target"
+        } else if p.starts_with(".mason/")
+            && p != SMOKE_FILE
+            && p != REGRESSION_FILE
+        {
+            "is the pipeline's own configuration"
+        } else if file == "Cargo.toml" || file == "build.rs" {
+            "is a manifest or build script"
+        } else if p.contains("migrations") {
+            "is a migration"
+        } else if !crate::affected::ignorable(p)
+            && !p.starts_with("crates/")
+            && !p.starts_with("clients/")
+            && !p.starts_with(".mason/")
+        {
+            "is outside every package, so no coverage pick can place it"
+        } else {
+            return None;
+        };
+        Some(format!("`{p}` {why}"))
+    })
+}
+
+/// [`Wants`] for a change to `paths` in `wt`.
+pub fn wants_for(wt: &Path, paths: &[String]) -> Wants {
+    Wants {
+        c0: first_c0_path(wt, paths),
+        whole: whole_run_why(paths),
+    }
+}
+
+/// The level a test step or batch runs, and why (#3303).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effective {
+    pub level: mason_core::testing_level::TestingLevel,
+    pub filed: mason_core::testing_level::TestingLevel,
+    /// The filer's word was exact.
+    pub exact: bool,
+    /// Why the selector widened the level (the level then differs from `filed`).
+    pub widened_by: Option<String>,
+    /// With `override`: what the selector wanted, when it was more than was run (forced narrowing).
+    pub forced: Option<String>,
+}
+
+impl Effective {
+    /// "filed smoke, widened to medium: C0 code in x.rs", "smoke (override); ...".
+    pub fn line(&self) -> String {
+        let (l, f) = (self.level.word(), self.filed.word());
+        let mut s = match &self.widened_by {
+            Some(why) => format!("testing level: filed {f}, widened to {l}: {why}"),
+            None if self.exact => format!("testing level: {l} (override)"),
+            None => format!("testing level: {l}"),
+        };
+        if let Some(why) = &self.forced {
+            s.push_str(&format!("; forced narrowing, the selector wanted more: {why}"));
+        }
+        s
+    }
+}
+
+/// The effective level: the filed one, widened by what the selector wants, never narrowed;
+/// with `override` exactly the filed one (the narrowing is noted in `forced`).
+pub fn effective_level(t: mason_core::testing_level::Testing, w: &Wants) -> Effective {
+    use mason_core::testing_level::TestingLevel as L;
+    let wanted = match (&w.whole, &w.c0) {
+        (Some(why), _) => Some((L::Full, why.clone())),
+        (None, Some(p)) => Some((L::Medium, format!("C0 code in {p}"))),
+        (None, None) => None,
     };
-    let Ok(tiers) = Tiers::parse(&text) else {
-        return false;
+    let mut e = Effective {
+        level: t.level,
+        filed: t.level,
+        exact: t.exact,
+        widened_by: None,
+        forced: None,
     };
-    paths.iter().any(|p| tiers.tier_of(p, None).0 == Tier::C0)
+    if let Some((lv, why)) = wanted.filter(|(lv, _)| *lv > t.level) {
+        if t.exact {
+            e.forced = Some(format!("{} wanted, {why}", lv.word()));
+        } else {
+            e.level = lv;
+            e.widened_by = Some(why);
+        }
+    }
+    e
+}
+
+/// Each member's effective level for a batch whose union change wants `w`. A member that filed
+/// no level counts as plain `medium`: it is neither widened nor narrowed, so a batch of such
+/// members is selected as it always was.
+pub fn member_levels(members: &[mason_core::testing_level::Testing], w: &Wants) -> Vec<Effective> {
+    members
+        .iter()
+        .map(|t| {
+            if t.filed || t.exact {
+                effective_level(*t, w)
+            } else {
+                effective_level(Default::default(), &Wants::default())
+            }
+        })
+        .collect()
+}
+
+/// The widest of the members' levels: what the batch runs. `None` when no member filed a level.
+pub fn widest_level(members: &[mason_core::testing_level::Testing], w: &Wants) -> Option<Effective> {
+    if !members.iter().any(|t| t.filed || t.exact) {
+        return None;
+    }
+    member_levels(members, w)
+        .into_iter()
+        .reduce(|a, b| if b.level > a.level { b } else { a })
+}
+
+/// The line a test step says about the task's level; `None` for a task that filed none (the
+/// default changes nothing).
+pub fn step_line(t: mason_core::testing_level::Testing, w: &Wants) -> Option<String> {
+    (t.filed || t.exact).then(|| effective_level(t, w).line())
+}
+
+/// What a level runs in a cargo suite, apart from lint and the build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LevelRun {
+    /// `none`: no test target.
+    LintBuildOnly,
+    /// `smoke` and `medium`: these targets.
+    Pick(Narrow),
+    /// `full`: the whole workspace and, too, the regression set's lines.
+    Whole { regression: Vec<String> },
+}
+
+/// The selection a level maps to for a change to `paths`. `medium` is [`narrow_for`] with the
+/// smoke set and, for C0 code, the regression set, as every test step made it before levels.
+pub fn level_run(
+    wt: &Path,
+    paths: &[String],
+    level: mason_core::testing_level::TestingLevel,
+    named: &str,
+) -> Result<LevelRun, String> {
+    use mason_core::testing_level::TestingLevel as L;
+    match level {
+        L::None => Ok(LevelRun::LintBuildOnly),
+        L::Smoke => narrow_for(wt, &[], true, true, false, named).map(LevelRun::Pick),
+        L::Medium => narrow_for(wt, paths, true, true, regression_on(wt, paths, true), named)
+            .map(LevelRun::Pick),
+        L::Full => {
+            let regression = std::fs::read_to_string(wt.join(REGRESSION_FILE))
+                .map(|t| {
+                    t.lines()
+                        .map(|l| l.split('#').next().unwrap_or("").trim())
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(LevelRun::Whole { regression })
+        }
+    }
 }
 
 /// The regression set runs where the smoke set does (a task's test step, a batch) when the
@@ -844,6 +1025,139 @@ mod tests {
         for pkg in ["mason-core", "mason-engine", "mason-daemon", "lonely"] {
             assert!(t.contains(&format!("-p {pkg} --lib")), "{pkg}: {t:?}");
         }
+    }
+
+    fn testing(level: mason_core::testing_level::TestingLevel, exact: bool) -> mason_core::testing_level::Testing {
+        mason_core::testing_level::Testing {
+            level,
+            exact,
+            filed: true,
+        }
+    }
+
+    fn level_fixture() -> tempfile::TempDir {
+        let d = fixture();
+        write(&d.path().join(SMOKE_FILE), "-p mason-core --lib\n");
+        write(
+            &d.path().join(REGRESSION_FILE),
+            "-p lonely --lib -- once::tests::went_red\n",
+        );
+        git_init(&d);
+        d
+    }
+
+    #[test]
+    fn level_none_selects_lint_and_build_only() {
+        let d = level_fixture();
+        let p = vec!["crates/mason-core/src/lib.rs".to_string()];
+        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::None, "cargo test");
+        assert_eq!(r, Ok(LevelRun::LintBuildOnly));
+    }
+
+    #[test]
+    fn level_smoke_selects_the_smoke_set() {
+        let d = level_fixture();
+        let p = vec!["crates/mason-engine/src/lib.rs".to_string()];
+        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::Smoke, "cargo test");
+        assert_eq!(
+            r,
+            Ok(LevelRun::Pick(Narrow::Targets(vec!["-p mason-core --lib".to_string()])))
+        );
+    }
+
+    #[test]
+    fn level_medium_matches_todays_selection() {
+        let d = level_fixture();
+        let p = vec!["crates/mason-engine/src/lib.rs".to_string()];
+        let today = narrow_for(d.path(), &p, true, true, regression_on(d.path(), &p, true), "cargo test");
+        let r = level_run(d.path(), &p, mason_core::testing_level::TestingLevel::Medium, "cargo test");
+        assert_eq!(r, today.map(LevelRun::Pick));
+        // A C0 change keeps the regression lines, as today.
+        write(
+            &d.path().join(".mason/tiers.toml"),
+            "[[rule]]\ntier = \"C0\"\npaths = [\"crates/mason-core/src/**\"]\nreason = \"the log\"\n",
+        );
+        let c0 = vec!["crates/mason-core/src/lib.rs".to_string()];
+        let today = narrow_for(d.path(), &c0, true, true, regression_on(d.path(), &c0, true), "cargo test");
+        let r = level_run(d.path(), &c0, mason_core::testing_level::TestingLevel::Medium, "cargo test");
+        assert_eq!(r, today.clone().map(LevelRun::Pick));
+        assert!(targets(today).iter().any(|l| l.contains("went_red")));
+    }
+
+    #[test]
+    fn level_full_selects_the_whole_workspace_and_regression_set() {
+        let d = level_fixture();
+        let r = level_run(d.path(), &[], mason_core::testing_level::TestingLevel::Full, "cargo test");
+        assert_eq!(
+            r,
+            Ok(LevelRun::Whole {
+                regression: vec!["-p lonely --lib -- once::tests::went_red".to_string()]
+            })
+        );
+    }
+
+    #[test]
+    fn c0_change_widens_smoke_to_medium() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = level_fixture();
+        write(
+            &d.path().join(".mason/tiers.toml"),
+            "[[rule]]\ntier = \"C0\"\npaths = [\"crates/mason-core/src/**\"]\nreason = \"the log\"\n",
+        );
+        let w = wants_for(d.path(), &["crates/mason-core/src/lib.rs".to_string()]);
+        let e = effective_level(testing(L::Smoke, false), &w);
+        assert_eq!(e.level, L::Medium);
+        assert_eq!(
+            e.line(),
+            "testing level: filed smoke, widened to medium: C0 code in crates/mason-core/src/lib.rs"
+        );
+        // Not C0, not whole-run: the filed level stands.
+        let w = wants_for(d.path(), &["crates/mason-engine/src/lib.rs".to_string()]);
+        assert_eq!(effective_level(testing(L::Smoke, false), &w).level, L::Smoke);
+    }
+
+    #[test]
+    fn unplaced_path_widens_to_full() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = level_fixture();
+        for p in ["Cargo.toml", "Makefile", ".mason/suites.toml", "crates/a/build.rs", "crates/store/src/migrations.rs"] {
+            let w = wants_for(d.path(), &[p.to_string()]);
+            assert!(w.whole.is_some(), "{p}");
+            assert_eq!(effective_level(testing(L::None, false), &w).level, L::Full, "{p}");
+        }
+        // Docs and text keep the filed level.
+        let w = wants_for(d.path(), &["docs/a.md".to_string(), "README.md".to_string()]);
+        assert_eq!(w, Wants::default());
+        assert_eq!(effective_level(testing(L::None, false), &w).level, L::None);
+    }
+
+    #[test]
+    fn override_keeps_the_filed_level() {
+        use mason_core::testing_level::TestingLevel as L;
+        let w = Wants { c0: None, whole: Some("`Cargo.toml` is a manifest or build script".into()) };
+        let e = effective_level(testing(L::Smoke, true), &w);
+        assert_eq!(e.level, L::Smoke);
+        assert!(e.widened_by.is_none());
+        let line = e.line();
+        assert!(line.contains("forced narrowing") && line.contains("full wanted"), "{line}");
+        // Nothing wanted more: no forced note.
+        assert!(effective_level(testing(L::Smoke, true), &Wants::default()).forced.is_none());
+    }
+
+    #[test]
+    fn selector_never_narrows_below_the_filed_level() {
+        use mason_core::testing_level::TestingLevel as L;
+        for filed in [L::None, L::Smoke, L::Medium, L::Full] {
+            for w in [
+                Wants::default(),
+                Wants { c0: Some("a.rs".into()), whole: None },
+                Wants { c0: None, whole: Some("x".into()) },
+            ] {
+                assert!(effective_level(testing(filed, false), &w).level >= filed);
+            }
+        }
+        let e = effective_level(testing(L::Full, false), &Wants::default());
+        assert_eq!((e.level, e.widened_by), (L::Full, None));
     }
 
     fn git_init(d: &tempfile::TempDir) {

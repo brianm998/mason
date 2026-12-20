@@ -97,6 +97,63 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
     assert_eq!(row.verdict, "didnt_help");
 }
 
+/// The fix's own landing attempt can be stamped after its Landed event (the two are written
+/// separately); it is no evidence about the fix and must not count in the after-window.
+#[test]
+fn the_fix_tasks_own_late_landing_attempt_is_not_after_evidence() {
+    let w = world(LANDING, &[]);
+    let d = &w.d;
+    let t = w.task("The fix", &[("fix.txt", "x\n")]);
+    wait_for("the fix to land", 60, || w.landed(t));
+    let id = d
+        .store
+        .add_finding(&FindingRow {
+            rule: "retry_loop".into(),
+            subject: "m-x".into(),
+            project: "scratch".into(),
+            metric: "retry_loop_rate".into(),
+            title: "Retries of an unknown model".into(),
+            task: t.0,
+            before_num: 1.0,
+            before_den: 2.0,
+            before_n: 10,
+            at: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // A landing attempt stamped after the Landed event, for the fix task itself.
+    d.store
+        .record_attempt(&Attempt {
+            task: t.0,
+            project: "scratch".into(),
+            step: "land".into(),
+            outcome: "green".into(),
+            reason: String::new(),
+            signature: String::new(),
+            retry_n: 1,
+            at: now_ms(),
+        })
+        .unwrap();
+    for i in 0..6 {
+        d.store
+            .record_attempt(&permanent_retry(t.0, now_ms() + i))
+            .unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let out = introspect::close_loops(d);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0]["verdict"], "didnt_help");
+    let row = d
+        .store
+        .findings()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.id == id)
+        .unwrap();
+    assert_eq!((row.after_num, row.after_den), (6.0, 6.0), "{row:?}");
+}
+
 #[test]
 fn source_keys_are_kept_on_the_finding() {
     let w = world(LANDING, &[]);

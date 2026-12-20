@@ -373,7 +373,7 @@ pub struct Facts {
     pub restarts: u32,
     pub late_loops: u32,
     /// The worst stall in the late rows of the last day (ms, 0 = unknown) and the last work
-    /// marked on the loop when it was recorded.
+    /// marked on the loop during that stall (`unknown` or `none`: no work was marked then).
     pub late_worst_ms: u64,
     pub late_work: String,
     /// Tasks whose landing failed lately and tasks that landed lately (MASON's own project).
@@ -1195,10 +1195,17 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             Severity::Warn,
             format!("the event loop woke late {} times lately", x.late_loops),
             if x.late_worst_ms > 0 {
-                vec![format!(
-                    "worst stall {} ms, last work marked: {}",
-                    x.late_worst_ms, x.late_work
-                )]
+                if matches!(x.late_work.as_str(), "" | "none" | "unknown") {
+                    vec![format!(
+                        "worst stall {} ms, no work marked on the loop during it",
+                        x.late_worst_ms
+                    )]
+                } else {
+                    vec![format!(
+                        "worst stall {} ms, work on the loop: {}",
+                        x.late_worst_ms, x.late_work
+                    )]
+                }
             } else {
                 vec![]
             },
@@ -2547,6 +2554,26 @@ mod tests {
             .unwrap()
             .evidence
             .is_empty());
+    }
+
+    #[test]
+    fn a_late_loop_with_no_marked_work_names_no_work() {
+        let x = Facts {
+            late_loops: 3,
+            late_worst_ms: 715,
+            late_work: "unknown".into(),
+            ..Default::default()
+        };
+        let found = judge(&x, &l());
+        let ev = &found
+            .iter()
+            .find(|f| f.key == "daemon:late-loop")
+            .unwrap()
+            .evidence;
+        assert!(ev.iter().any(|e| e.contains("715 ms")));
+        assert!(!ev
+            .iter()
+            .any(|e| e.contains("disk-probe") || e.contains("work on the loop")));
     }
 
     #[test]

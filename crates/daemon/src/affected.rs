@@ -304,7 +304,7 @@ pub(crate) fn family<'a>(pkgs: &'a [Pkg], name: &'a str) -> BTreeSet<&'a str> {
 }
 
 /// Can this path reach every target? `named` is the suite's command text.
-fn reaches_all(path: &str, named: &str) -> bool {
+pub(crate) fn reaches_all(path: &str, named: &str) -> bool {
     let file = path.rsplit('/').next().unwrap_or(path);
     path == "Cargo.toml"
         || path == "Cargo.lock"

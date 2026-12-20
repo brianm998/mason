@@ -231,6 +231,43 @@ pub fn skip(
     Ok(id)
 }
 
+/// A task at testing level `none` or `smoke` owes the full test (#3303): record that debt once,
+/// in the shape of a `task skip` debt, so the debt machinery and the nightly full test pay it.
+/// Returns the debt's id, or `None` when the task is gone, done, or the store refused.
+pub fn ensure_level_debt(
+    d: &Arc<Daemon>,
+    task: TaskId,
+    level: mason_core::testing_level::TestingLevel,
+    forced: Option<&str>,
+) -> Option<u64> {
+    let w = d.world().ok()?;
+    let t = w.tasks.get(&task)?;
+    if matches!(t.state, State::Landed | State::Canceled) {
+        return None;
+    }
+    if let Some(open) = d.store.debts(Some(task.0), true).ok().and_then(|v| {
+        v.into_iter()
+            .find(|x| x.scope == LEVEL_TESTS || x.scope == ALL_TESTS)
+    }) {
+        return Some(open.id);
+    }
+    let project = d.project(t.project)?.id.clone();
+    let mut reason = format!(
+        "testing level {}: the test step and the batch ran less than the full test, which is owed",
+        level.word()
+    );
+    // An override below what the selector wanted is a forced narrowing, like a `land-now`.
+    if let Some(f) = forced {
+        reason.push_str(&format!("; forced narrowing, the selector wanted more: {f}"));
+    }
+    let id = d
+        .store
+        .add_debt(task.0, &project, LEVEL_TESTS, &reason, "mason", true, now_ms())
+        .ok()?;
+    record_owed(d, id, task, &d.current_def(t.project), LEVEL_TESTS);
+    Some(id)
+}
+
 /// Whether an open debt skips a step that nothing reads a skip of (any step but the Test
 /// step), so it has no effect. Debts recorded before such skips were refused (s1007).
 pub fn skip_has_no_effect(d: &Arc<Daemon>, debt: &mason_store::DebtRow) -> bool {
@@ -279,7 +316,7 @@ pub fn landing_scope(def: &Definition, state: State, scope: &str) -> String {
 /// and owes its suites: `tier` (the batch tier's suite names; empty when the project has none,
 /// then the Test step's suites).
 pub(super) fn debt_suites(def: &Definition, tier: &[String], scope: &str) -> Vec<Suite> {
-    if scope == ALL_TESTS {
+    if scope == ALL_TESTS || scope == LEVEL_TESTS {
         return match test_step_name(def) {
             Some(test) => debt_suites(def, tier, &format!("step:{test}")),
             None => def.testing.suites.clone(),

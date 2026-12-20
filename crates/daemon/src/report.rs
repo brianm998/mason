@@ -9,7 +9,7 @@ use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::DIAGNOSIS_CAUSES;
 use mason_core::introspect::{median, p90};
 use mason_core::{EventKind, FailClass, Next, State, TaskId};
-use mason_engine::{reduce, World};
+use mason_engine::{reduce_in_place, World};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -214,35 +214,56 @@ impl Collector {
             }
             _ => {}
         }
-        if let Ok((next, _)) = reduce(&self.w, event) {
-            let ended: Vec<_> = self
-                .w
-                .open_runs()
-                .iter()
-                .filter(|(t, r)| next.open_run(**t) != Some(**r))
-                .map(|(t, r)| (*t, *r))
-                .collect();
-            for (t, r) in ended {
-                if let Some(run) = self.w.step_runs.get(&r).cloned() {
+        // Only what the comparison needs, taken before the event is applied.
+        let open: Vec<(TaskId, mason_core::StepRunId, Option<mason_core::StepRun>)> = self
+            .w
+            .open_runs()
+            .iter()
+            .map(|(t, r)| (*t, *r, self.w.step_runs.get(r).cloned()))
+            .collect();
+        let waits: Vec<mason_core::Wait> = self.w.waits.values().cloned().collect();
+        let Ok((_, touched)) = reduce_in_place(&mut self.w, event) else {
+            return;
+        };
+        for (t, r, run) in open {
+            if self.w.open_run(t) != Some(r) {
+                if let Some(run) = run {
                     self.note_run(&t, &run, at);
                 }
             }
-            let ended: Vec<mason_core::Wait> = self
+        }
+        for wait in &waits {
+            if self
                 .w
                 .waits
-                .iter()
-                .filter(|(task, wait)| next.waits.get(task).is_none_or(|n| n.since != wait.since))
-                .map(|(_, wait)| wait.clone())
-                .collect();
-            for wait in &ended {
+                .get(&wait.task)
+                .is_none_or(|n| n.since != wait.since)
+            {
                 self.note_wait(wait, at);
             }
-            for (id, t) in &next.tasks {
-                if let Some(p) = next.projects.get(&t.project) {
-                    self.projects.insert(id.0, p.name.clone());
-                }
+        }
+        // A project's name changes every task under it; those events are rare.
+        if touched.projects.is_empty() {
+            for id in &touched.tasks {
+                self.record_project(*id);
             }
-            self.w = next;
+        } else {
+            let ids: Vec<TaskId> = self.w.tasks.keys().copied().collect();
+            for id in ids {
+                self.record_project(id);
+            }
+        }
+    }
+
+    fn record_project(&mut self, id: TaskId) {
+        let name = self
+            .w
+            .tasks
+            .get(&id)
+            .and_then(|t| self.w.projects.get(&t.project))
+            .map(|p| p.name.clone());
+        if let Some(name) = name {
+            self.projects.insert(id.0, name);
         }
     }
 
@@ -998,6 +1019,72 @@ mod tests {
                 {"step": "develop", "bucket": "compacted", "runs": 1, "sent_back": 0, "rate_percent": 0},
             ])
         );
+    }
+
+    #[test]
+    fn a_refused_event_leaves_the_report_as_it_was() {
+        let wstart = ev(
+            3_000,
+            EventKind::WaitStarted {
+                task: TaskId(0),
+                on: "x".into(),
+                class: Some("test-suite".into()),
+            },
+        );
+        let wend = ev(13_000, EventKind::WaitEnded { task: TaskId(0) });
+        let register = ev(
+            0,
+            EventKind::ProjectRegistered {
+                project: ProjectId(1),
+                name: "p".into(),
+            },
+        );
+        let log = vec![
+            register,
+            filed(0, 1),
+            admit(1_000, 0),
+            step(2_000, 0, State::Testing),
+            wstart,
+            wend,
+            step(20_000, 0, State::Landed),
+        ];
+        // A step success for a task that does not exist: the reducer refuses it.
+        // (not to Landed: the landing count reads the event before the reducer sees it).
+        let refused = step(5_000, 77, State::Testing);
+        let run = |evs: &[mason_core::Event]| {
+            let mut c = Collector::new(0, DAY_MS);
+            for e in evs {
+                c.feed(e);
+            }
+            c.finish(&Rows::default(), None)
+        };
+        let mut with = log.clone();
+        with.insert(5, refused);
+        assert_eq!(run(&log), run(&with));
+        let v = run(&log);
+        assert_eq!(v["waits"][0]["total_ms"], 10_000, "{v:#}");
+    }
+
+    #[test]
+    fn a_task_filed_after_its_project_is_counted_under_that_project() {
+        let mut c = Collector::new(0, DAY_MS);
+        for e in [
+            ev(
+                0,
+                EventKind::ProjectRegistered {
+                    project: ProjectId(1),
+                    name: "p".into(),
+                },
+            ),
+            filed(10, 1),
+            admit(20, 0),
+            step(30, 0, State::Landed),
+        ] {
+            c.feed(&e);
+        }
+        assert_eq!(c.projects.get(&0).map(String::as_str), Some("p"));
+        let v = c.finish(&Rows::default(), Some("p"));
+        assert_eq!(v["landed"]["total"], 1, "{v:#}");
     }
 
     #[test]
