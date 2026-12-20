@@ -664,7 +664,7 @@ pub fn status(d: &Daemon) -> Value {
 // ---- the facts ---------------------------------------------------------------------------
 
 /// What the event log says of the window, beyond the digest.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Walk {
     failed: Vec<Value>,
     retries: Vec<Value>,
@@ -688,16 +688,27 @@ fn walk(d: &Daemon, from: u64, to: u64, mine: &dyn Fn(&str) -> bool) -> Walk {
         }
         for se in batch {
             after = se.seq;
-            let at = se.event.at.0;
-            if at >= from && at < to {
-                note(&mut out, &w, &se.event.kind, at, mine);
-            }
-            if let Ok((next, _)) = mason_engine::reduce(&w, &se.event) {
-                w = next;
-            }
+            walk_one(&mut out, &mut w, &se.event, from, to, mine);
         }
     }
     out
+}
+
+/// One event of the walk: note it if it is in the window, then apply it to `w` in place (a
+/// refused event leaves `w` as it was).
+fn walk_one(
+    out: &mut Walk,
+    w: &mut mason_engine::World,
+    event: &mason_core::Event,
+    from: u64,
+    to: u64,
+    mine: &dyn Fn(&str) -> bool,
+) {
+    let at = event.at.0;
+    if at >= from && at < to {
+        note(out, w, &event.kind, at, mine);
+    }
+    let _ = mason_engine::reduce_in_place(w, event);
 }
 
 fn note(
@@ -1375,6 +1386,70 @@ pub fn validator(wt: PathBuf) -> mason_adapter_api::contract::Validator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_walk_of_a_log_with_a_refused_event_gives_the_same_facts() {
+        use mason_core::{Priority, ProjectId, Timestamp, TrustSource};
+        let ev = |at, kind| mason_core::Event {
+            at: Timestamp(at),
+            kind,
+        };
+        let events = vec![
+            ev(
+                0,
+                EventKind::ProjectRegistered {
+                    project: ProjectId(1),
+                    name: "p".into(),
+                },
+            ),
+            ev(
+                1,
+                EventKind::TaskFiled {
+                    project: ProjectId(1),
+                    title: "t".into(),
+                    body: String::new(),
+                    priority: Priority::Normal,
+                    trust: TrustSource::Owner,
+                    explored: true,
+                    proposed: false,
+                    blockers: vec![],
+                    not_before: None,
+                },
+            ),
+            ev(
+                2,
+                EventKind::SentBack {
+                    task: TaskId(0),
+                    reason: "red".into(),
+                    to_step: "develop".into(),
+                },
+            ),
+        ];
+        // An event for a task that does not exist: the reducer refuses it.
+        let refused = ev(
+            2,
+            EventKind::SentBack {
+                task: TaskId(99),
+                reason: "nope".into(),
+                to_step: "develop".into(),
+            },
+        );
+        let run = |evs: &[mason_core::Event]| {
+            let mut out = Walk::default();
+            let mut w = mason_engine::World::new();
+            for e in evs {
+                walk_one(&mut out, &mut w, e, 0, 100, &|_| true);
+            }
+            (format!("{:?}", out), w.tasks.len(), w.projects.len())
+        };
+        let mut with = events.clone();
+        with.insert(2, refused);
+        assert_eq!(run(&events).1, 1);
+        assert_eq!(run(&events).2, 1);
+        let (a, b) = (run(&events), run(&with));
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+    }
 
     #[test]
     fn the_review_model_follows_the_account_the_review_runs_on() {

@@ -84,6 +84,10 @@ pub struct Cost {
     pub tool_errors: Vec<ToolErrors>,
     pub batches: Vec<BatchNote>,
     pub hosts_lost: u64,
+    /// Suite runs the new daemon cancelled instead of reattaching to.
+    pub runs_discarded: u64,
+    /// Suite runs the new daemon reattached to (or took the finished result of).
+    pub runs_kept: u64,
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -110,6 +114,7 @@ impl Cost {
             "tool_errors": self.tool_errors.iter().map(|t| json!({"task": t.task, "calls": t.calls, "down_ms": t.down_ms})).collect::<Vec<_>>(),
             "batches": self.batches.iter().map(|b| json!({"batch": b.batch, "outcome": b.outcome, "reason": b.reason})).collect::<Vec<_>>(),
             "hosts_lost": self.hosts_lost,
+            "runs_discarded": self.runs_discarded, "runs_kept": self.runs_kept,
         })
     }
 
@@ -148,6 +153,8 @@ impl Cost {
                 reason: b["reason"].as_str().unwrap_or("").into(),
             }),
             hosts_lost: u("hosts_lost"),
+            runs_discarded: u("runs_discarded"),
+            runs_kept: u("runs_kept"),
         }
     }
 
@@ -171,7 +178,7 @@ impl Cost {
     /// The totals, on one line.
     pub fn totals(&self) -> String {
         let mut s = format!(
-            "drain {}{}; waited for {}, held {} at the door ({}), abandoned {}; recovered {} agent run(s){}; run_check {} replayed, {} new, {} folded the base; {} tool call(s) failed; batches {} reopened, {} abandoned; {} step host(s) lost",
+            "drain {}{}; waited for {}, held {} at the door ({}), abandoned {}; recovered {} agent run(s){}; run_check {} replayed, {} new, {} folded the base; {} tool call(s) failed; batches {} reopened, {} abandoned; {} step host(s) lost; {} suite run(s) discarded, {} kept",
             secs(self.drain_end_ms.saturating_sub(self.drain_start_ms)),
             if self.hit_cap {
                 " (hit the wait cap)"
@@ -195,6 +202,8 @@ impl Cost {
             self.batches_of("reopened"),
             self.batches_of("abandoned"),
             self.hosts_lost,
+            self.runs_discarded,
+            self.runs_kept,
         );
         if self.drain_start_ms == 0 {
             s = s.replacen("drain 0s; ", "no drain; ", 1);
@@ -358,6 +367,10 @@ pub fn detail_lines(row: &TakeoverRow) -> Vec<String> {
             .collect(),
     );
     out.push(format!("  step hosts lost: {}", c.hosts_lost));
+    out.push(format!(
+        "  suite runs discarded: {}, kept: {}",
+        c.runs_discarded, c.runs_kept
+    ));
     out
 }
 
@@ -642,6 +655,14 @@ pub fn batch(d: &Daemon, batch: u64, outcome: &str, reason: &str) {
             outcome: outcome.into(),
             reason: reason.into(),
         })
+    });
+}
+
+/// A recovered suite step cancelled `discarded` earlier runs and kept `kept` (0 or 1).
+pub fn suite_runs(d: &Daemon, discarded: u64, kept: u64) {
+    record(d, |c, _| {
+        c.runs_discarded += discarded;
+        c.runs_kept += kept;
     });
 }
 
