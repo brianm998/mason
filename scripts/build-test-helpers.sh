@@ -29,10 +29,10 @@ for a in "$@"; do
     prev="$a"
 done
 [ "$need" = 1 ] || exit 0
-# The list is scripts/test-helpers.txt (shared with test-shard.py). A helper with features, as
+# The list is scripts/lib/test-helpers.txt (shared with test-shard.py). A helper with features, as
 # `masond`'s `test-config`, is its own invocation, as `bin_build_args` builds it; the rest build
 # together, without the feature, as the nested build did.
-list="${MASON_GATES:-.}/scripts/test-helpers.txt"
+list="${MASON_GATES:-.}/scripts/lib/test-helpers.txt"
 plain=""
 while read -r pkg bin feat; do
     case "$pkg" in "" | "#"*) continue ;; esac

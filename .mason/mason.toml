@@ -531,7 +531,6 @@ when = ["development", "test_step"]
 "scripts/gen-app-icon-macos.swift" = ["swift-clients"]
 "scripts/install.sh" = []
 "scripts/rustdoc-bootstrap.sh" = ["cargo-workspace"]
-"scripts/test-helpers.txt" = ["cargo-workspace"]
 # Python helpers (rerun-failed.py, test-parallel.py, test-shard.py behind shard_command, s729/#722)
 # have no suite of their own; the cargo tests are what exercises them.
 "scripts/*.py" = ["cargo-workspace"]

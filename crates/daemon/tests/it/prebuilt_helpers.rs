@@ -84,7 +84,7 @@ fn emit(pick: &[&str], skip: &str) -> Run {
 }
 
 fn helper_names() -> Vec<String> {
-    std::fs::read_to_string(root().join("scripts/test-helpers.txt"))
+    std::fs::read_to_string(root().join("scripts/lib/test-helpers.txt"))
         .unwrap()
         .lines()
         .filter(|l| !l.starts_with('#'))

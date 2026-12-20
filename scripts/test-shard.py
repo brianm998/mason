@@ -202,9 +202,9 @@ def target_root(path):
 
 
 def helper_names(path=None):
-    """The helper binaries the tests start: the second column of scripts/test-helpers.txt, the list
+    """The helper binaries the tests start: the second column of scripts/lib/test-helpers.txt, the list
     scripts/build-test-helpers.sh builds from."""
-    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "test-helpers.txt")
+    path = path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "test-helpers.txt")
     names = []
     with open(path, encoding="utf-8") as f:
         for line in f:
