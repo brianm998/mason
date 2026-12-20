@@ -1107,8 +1107,11 @@ public final class MonitorModel {
     public func cancel(_ task: UInt64) { command { $0.cancel = .with { $0.task = task } } }
     public func retry(_ task: UInt64, from: String = "", seen: UInt64 = 0, restart: Bool = false) { command { $0.retry = .with { $0.task = task; $0.from = from; $0.seen = seen; $0.restart = restart } } }
     public func approve(_ task: UInt64, priority: String = "") { command { $0.approve = .with { $0.task = task; $0.priority = priority } } }
-    /// Change a task's priority (urgent, high, normal or low); the owner only, and the page follows the daemon's next update.
-    public func setPriority(_ task: UInt64, _ priority: String) { command { $0.setTaskPriority = .with { $0.task = task; $0.priority = priority } } }
+    /// Change a task's priority ("urgent", "high", "normal", "low"). Owner only; the page follows the daemon's next update.
+    public func setPriority(_ task: UInt64, _ level: String) {
+        guard canAct else { return }
+        command { $0.setTaskPriority = .with { $0.task = task; $0.priority = level } }
+    }
     /// Put a proposed task aside; it comes back only by hand.
     public func deferTask(_ task: UInt64) { command { $0.defer = .with { $0.task = task } } }
     /// Move a deferred task back to proposed.

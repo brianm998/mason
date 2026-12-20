@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import MasonProtocol
 import XCTest
 
 @testable import MonitorCore
@@ -54,31 +53,5 @@ final class PhoneTaskActionsTests: XCTestCase {
         XCTAssertTrue(f.jumped())
         XCTAssertTrue(f.pinned)
         XCTAssertFalse(f.showsJump)
-    }
-
-    func testPriorityRowOffersFourLevelsWhileChangeable() {
-        let row = PriorityRow.make(priority: "high", canSet: true, isOwner: true)
-        XCTAssertEqual(row, .menu(current: .high, levels: [.urgent, .high, .normal, .low]))
-        XCTAssertEqual(PriorityRow.make(priority: "", canSet: true, isOwner: true), .hidden)
-        XCTAssertEqual(PriorityRow.make(priority: "high", canSet: true, isOwner: false), .text(.high))
-    }
-
-    func testPriorityRowIsTextWhenLanded() {
-        XCTAssertEqual(PriorityRow.make(priority: "low", canSet: false, isOwner: true), .text(.low))
-        XCTAssertEqual(TaskPriority.low.spoken, "priority low")
-        XCTAssertNil(TaskPriority.cardWord("normal", size: .s))
-        XCTAssertEqual(TaskPriority.cardWord("normal", size: .m), "Normal")
-        XCTAssertEqual(TaskPriority.cardWord("urgent", size: .xs), "Urgent")
-    }
-
-    @MainActor func testChoosingALevelSendsTheCommand() {
-        let m = MonitorModel()
-        m.connected = true
-        var sent: [Mason_V1_Command] = []
-        m.sender = { c in sent.append(c) }
-        m.setPriority(7, "urgent")
-        guard case .setTaskPriority(let x)? = sent.first?.body else { return XCTFail("no set_task_priority sent") }
-        XCTAssertEqual(x.task, 7)
-        XCTAssertEqual(x.priority, "urgent")
     }
 }

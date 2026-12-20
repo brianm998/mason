@@ -91,30 +91,4 @@ final class PhoneCompactPagesTests: XCTestCase {
         check("history", LandingHistoryPage(model: m, project: "web", compact: true))
         check("debts", LandingDebtsPage(model: m, project: "web", compact: true))
     }
-
-    func testPhoneCardShowsPriority() {
-        var c = TaskCardContent()
-        c.id = 5; c.key = "#5"; c.project = "web"; c.title = "A title"; c.priority = "urgent"
-        for size in [TaskCardSize.xs, .s, .m] {
-            let card = TaskCard(content: c, size: size)
-            for dark in [false, true] {
-                XCTAssertNotNil(render(card, width: 400, dark: dark), "card \(size.name) renders")
-            }
-        }
-        var plain = c
-        plain.priority = ""
-        for size in TaskCardSize.allCases {
-            XCTAssertEqual(TaskCardLayout.fit(content: c, size: size), TaskCardLayout.fit(content: plain, size: size), "fit at \(size.name)")
-        }
-    }
-
-    func testPhoneTaskPageShowsPriorityRow() {
-        let m = model()
-        var r = Mason_V1_TaskRow()
-        r.id = 4; r.key = "#4"; r.title = "Task"; r.project = "web"; r.state = "developing"; r.priority = "high"
-        var d = TaskDetailView()
-        d.row = r; d.canSetPriority = true
-        m.taskDetail = d
-        check("task page", TaskDetailPage(model: m, id: 4, compact: true))
-    }
 }

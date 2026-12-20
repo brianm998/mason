@@ -80,6 +80,13 @@ public enum TaskCardSize: Int, CaseIterable, Equatable, Sendable, Comparable {
     }
 }
 
+/// The task priorities, highest first, as the daemon names them.
+public enum TaskPriorityLevel: String, CaseIterable, Sendable {
+    case urgent, high, normal, low
+    /// "Urgent", "High", "Normal", "Low"; the text itself for anything else.
+    public static func title(_ p: String) -> String { p.prefix(1).uppercased() + p.dropFirst() }
+}
+
 /// One link on a card: a task and its state ("" when not known).
 public struct TaskCardLink: Equatable, Sendable {
     public var id: UInt64
@@ -124,14 +131,30 @@ public struct TaskCardContent: Equatable, Sendable {
     public var badge: Mason_V1_TaskBadge?
     /// What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "".
     public var waitingOn = ""
-    /// `TaskRow.priority`: "urgent", "high", "normal" or "low"; "" from an older daemon (no mark).
-    public var priority = ""
     /// The running cell's count (set by the view from the live bar); shown above the bar from M.
     public var countText = ""
     /// The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon.
     public var github: [GithubLink] = []
+    /// `TaskRow.priority`: "urgent", "high", "normal", "low", or "" from an older daemon.
+    public var priority = ""
 
     public init() {}
+
+    /// The word the key line shows for the priority at a size: nothing for Normal at XS and S
+    /// (the common case stays quiet), every level from M, nothing for XS (a mark, no word) or an empty level.
+    public func priorityWord(size: TaskCardSize) -> String? {
+        guard size >= .s, TaskPriorityLevel(rawValue: priority) != nil else { return nil }
+        if priority == "normal" && size < .m { return nil }
+        return TaskPriorityLevel.title(priority)
+    }
+
+    /// Whether the XS card draws its priority mark (no word): any level but Normal.
+    public var showsPriorityMark: Bool { ["urgent", "high", "low"].contains(priority) }
+
+    /// "priority high", or "" when the level is not known.
+    public var spokenPriority: String {
+        TaskPriorityLevel(rawValue: priority) == nil ? "" : "priority \(priority)"
+    }
 
     /// The status colour a sidebar row's state stands for.
     public static func status(forState s: String) -> String {
@@ -194,6 +217,7 @@ public struct TaskCardContent: Equatable, Sendable {
             c.status = n.status.isEmpty ? Self.status(forState: n.state) : n.status
             c.activity = n.statusText; c.step = n.step
             c.blockers = n.needs.map { TaskCardLink(id: $0.id, state: $0.state) }
+            c.priority = n.priority
         }
         c.summary = n.summary
         if c.badge == nil, n.hasBadge { c.badge = n.badge }

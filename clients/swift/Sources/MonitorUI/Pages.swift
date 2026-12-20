@@ -493,7 +493,10 @@ struct TaskDetailPage: View {
                 }
                 Text("\(r.project), \(r.state.replacingOccurrences(of: "_", with: " ")), \(Format.duration(ms: r.inState(now: model.daemonNow()))) in this state")
                     .font(theme.body()).foregroundStyle(theme.muted)
-                if compact { PhonePriorityRow(model: model, task: r.id, priority: r.priority, canSet: d.canSetPriority) }
+                if TaskPriorityRow.shows(level: r.priority) {
+                    TaskPriorityRow(model: model, task: r.id, level: r.priority,
+                                    canSet: TaskPriorityRow.isMenu(level: r.priority, canSet: d.canSetPriority, canAct: model.canAct))
+                }
                 if !r.whyWaiting.isEmpty {
                     HStack(spacing: theme.spacing) {
                         if r.hasWait { WaitBadge(cause: r.wait.cause) }
@@ -2027,6 +2030,57 @@ struct StandingNotice: View {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+
+/// The detail page's "Priority" row: a menu while the daemon accepts a change and the viewer is the
+/// owner, plain text otherwise. It shows `TaskRow.priority` only: a choice sends the command and the
+/// row follows the daemon's next update; a refusal shows the daemon's message.
+struct TaskPriorityRow: View {
+    @Environment(\.theme) private var theme
+    let model: MonitorModel
+    let task: UInt64
+    let level: String
+    let canSet: Bool
+
+    /// No row from an older daemon (empty level).
+    static func shows(level: String) -> Bool { !level.isEmpty }
+    /// A menu only while the daemon accepts a change and the viewer is the owner.
+    static func isMenu(level: String, canSet: Bool, canAct: Bool) -> Bool { shows(level: level) && canSet && canAct }
+
+    var body: some View {
+        HStack(spacing: theme.spacingSmall) {
+            Text("Priority").font(theme.body()).foregroundStyle(theme.muted)
+            if canSet {
+                Menu {
+                    ForEach(TaskPriorityLevel.allCases, id: \.rawValue) { p in
+                        Button {
+                            if p.rawValue != level { model.setPriority(task, p.rawValue) }
+                        } label: {
+                            if p.rawValue == level {
+                                Label(TaskPriorityLevel.title(p.rawValue), systemImage: "checkmark")
+                            } else {
+                                Text(TaskPriorityLevel.title(p.rawValue))
+                            }
+                        }
+                    }
+                } label: {
+                    Text(TaskPriorityLevel.title(level)).font(theme.body(.semibold))
+                        .foregroundStyle(theme.priorityColor(level))
+                }
+                .fixedSize()
+                .accessibilityIdentifier("detail:priority-menu")
+            } else {
+                Text(TaskPriorityLevel.title(level)).font(theme.body(.semibold))
+                    .foregroundStyle(theme.priorityColor(level))
+                    .accessibilityIdentifier("detail:priority")
+            }
+            if let e = model.actionErrors[task], !e.isEmpty {
+                Text(e).font(theme.small()).foregroundStyle(theme.attention)
+                    .accessibilityIdentifier("detail:priority-error")
             }
         }
     }

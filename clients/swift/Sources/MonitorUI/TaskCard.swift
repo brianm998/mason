@@ -110,12 +110,12 @@ struct TaskCard: View {
     private func spokenLabel(_ resting: [ProgressCell]) -> String {
         let running = model == nil ? "" : (GraphProgressBar(cells: resting, status: content.status)?.spoken ?? "")
         let badge = style.map { " " + $0.spoken + "." } ?? ""
-        if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + badge }
+        let prio = content.spokenPriority.isEmpty ? "" : " \(content.spokenPriority)."
+        if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + prio + badge }
         let word = GraphHoverPanel.word(GraphTone(status: content.status))
-        let prio = TaskPriority(word: content.priority).map { " \($0.spoken)." } ?? ""
-        return "\(content.key) \(content.title).\(prio) \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
+        return "\(content.key) \(content.title). \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
             + (content.waitingPhrase.isEmpty ? "" : " \(content.waitingPhrase).")
-            + (running.isEmpty ? "" : " \(running).") + badge
+            + (running.isEmpty ? "" : " \(running).") + prio + badge
     }
 
     /// Text on top, the bar block under it: one column, so no two lines share pixels.
@@ -145,15 +145,13 @@ struct TaskCard: View {
         HStack(spacing: 4) {
             Text(content.key).font(theme.body(.semibold)).lineLimit(1).layoutPriority(1)
             Text(content.project).font(theme.body()).lineLimit(1).truncationMode(.tail).opacity(0.85)
-            if let p = TaskPriority.cardWord(content.priority, size: size).flatMap({ _ in TaskPriority(word: content.priority) }) {
-                Spacer(minLength: 0)
-                if TaskPriority.cardShowsWord(size: size) {
-                    Text(p.label).font(theme.body(.semibold)).lineLimit(1).fixedSize()
-                        .foregroundStyle(theme.priority(p)).accessibilityIdentifier("card:\(content.id):priority")
-                } else {
-                    Circle().fill(theme.priority(p)).frame(width: 8 * zoom, height: 8 * zoom)
-                        .accessibilityHidden(true).accessibilityIdentifier("card:\(content.id):priority")
-                }
+            if size == .xs, content.showsPriorityMark {
+                Circle().fill(theme.priorityColor(content.priority)).frame(width: 6 * zoom, height: 6 * zoom)
+                    .accessibilityIdentifier("card:\(content.id):priority-mark")
+            } else if let w = content.priorityWord(size: size) {
+                Text(w).font(theme.body(.semibold)).lineLimit(1).fixedSize()
+                    .foregroundStyle(theme.priorityColor(content.priority))
+                    .accessibilityIdentifier("card:\(content.id):priority")
             }
             if let g = content.github.first {
                 Spacer(minLength: 0)
@@ -373,15 +371,3 @@ struct EquatableGraphCard: View, Equatable {
 /// Card bodies built, for the offscreen test that counts them.
 enum GraphCardBuilds { nonisolated(unsafe) static var n = 0 }
 #endif
-
-extension Theme {
-    /// Urgent: the attention colour; High: the warm one; Normal: text; Low: the muted one.
-    func priority(_ p: TaskPriority) -> Color {
-        switch p {
-        case .urgent: return attention
-        case .high: return slow
-        case .normal: return text
-        case .low: return muted
-        }
-    }
-}
