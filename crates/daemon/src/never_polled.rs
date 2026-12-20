@@ -70,6 +70,14 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
     done
 }
 
+/// The start of the daemon's own "no job running" progress note. It is not the step's life.
+pub const IDLE_NOTE: &str = "no job running for ";
+
+/// Is this progress message the daemon's idle note?
+pub fn is_idle_note(message: &str) -> bool {
+    message.starts_with(IDLE_NOTE)
+}
+
 /// The reason a silent test step's automatic restart is recorded with.
 pub const SILENT_REASON: &str = "silent test step: no run open and no wait, restarted";
 
@@ -139,7 +147,7 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         if let Some(id) = w.open_run(t.id) {
             d.progress_report(id, |p, at| {
                 p.set_message(
-                    &format!("no job running for {suite}; step open {quiet_min} min{last}"),
+                    &format!("{IDLE_NOTE}{suite}; step open {quiet_min} min{last}"),
                     at,
                 )
             });
