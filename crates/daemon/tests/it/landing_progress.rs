@@ -45,6 +45,7 @@ fn own_batch_ids(w: &W) {
 
 /// A live batch of three members, as the daemon records it, in `step`.
 fn live_batch(w: &W, step: &str) -> u64 {
+    own_batch_ids(w);
     let st = &w.d.store;
     let b = st.add_batch("scratch", "1,2,3", now()).unwrap();
     st.set_batch(b, "verifying", "", "", "", "", false, now())
