@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! #3011: a task whose own test step was skipped meets its tests for the first time in landing,
-//! so it never shares a batch (a red blames it directly), and `verify = "after"` never lands it
-//! alone on lint and a build. Paying the skip debt makes it an ordinary task again.
+//! so it never shares a batch (a red blames it directly). (Under `verify = "after"` it lands
+//! alone since #3373: see `landing_skipped_solo.rs`.) Paying the skip debt makes it an ordinary task again.
 //!
 //! Real git and the real coordinator, as in `landing_collect.rs`; no timing is asserted.
 
@@ -64,29 +64,6 @@ fn a_task_with_a_skipped_test_step_lands_in_a_batch_of_one() {
     }
     assert!(!shares_a_batch(&w, a, b) && !shares_a_batch(&w, a, c));
     assert!(shares_a_batch(&w, b, c), "{:?}", batch_sets(&w));
-}
-
-#[test]
-fn a_skipped_test_step_does_not_qualify_to_land_alone_under_verify_after() {
-    let toml = String::from(
-        "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 5\nverify = \"after\"\n\
-         [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
-         [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
-    );
-    let w = world_built(&toml, &[]);
-    let t = w.task_with("skipped", &[("a/x.txt", "1")], |w, t| {
-        skip_test_step(w, t);
-    });
-    wait_for("it to land", 300, || w.landed(t));
-    let alone = w
-        .d
-        .store
-        .batches(Some("scratch"), 50)
-        .unwrap()
-        .iter()
-        .filter(|b| b.note.contains(mason_daemon::landing::LANDED_ALONE))
-        .count();
-    assert_eq!(alone, 0, "an untested task must go through the batch path");
 }
 
 #[test]
