@@ -104,6 +104,19 @@ private fun NeedLink(need: GraphNeed, open: (Long) -> Unit) {
         color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodyMedium)
 }
 
+/** The priority's colour from the theme tokens: urgent the attention colour, high the warm one, low the muted one; null for Normal and unknown. */
+@Composable
+internal fun phonePriorityColor(priority: String): Color? {
+    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val hex = when (priority) {
+        "urgent" -> if (dark) mason.MasonTokens.colorDarkAttention else mason.MasonTokens.colorLightAttention
+        "high" -> if (dark) mason.MasonTokens.colorDarkSlow else mason.MasonTokens.colorLightSlow
+        "low" -> if (dark) mason.MasonTokens.colorDarkTextMuted else mason.MasonTokens.colorLightTextMuted
+        else -> return null
+    }
+    return Color(("FF" + hex.removePrefix("#")).toLong(16))
+}
+
 /** The phone graph card's text styles: all from the theme's typography, none with a size of their own. */
 internal class PhoneCardStyles(val key: TextStyle, val project: TextStyle, val title: TextStyle, val status: TextStyle)
 
@@ -119,7 +132,12 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     // Task #2835: the text uses the theme's styles (sp, so it follows the system text size) and the box and
     // line metrics grow with that same zoom.
     val zoom = LocalDensity.current.fontScale.toDouble()
-    val fit = TaskCardLayout.fit(TaskCardContent.of(n), geo.size ?: TaskCardSize.S, geo.cardWidth, zoom)
+    val content = TaskCardContent.of(n)
+    val cardSize = geo.size ?: TaskCardSize.S
+    val fit = TaskCardLayout.fit(content, cardSize, geo.cardWidth, zoom)
+    val prio = content.priority
+    val prioWord = TaskPriority.cardWord(prio, cardSize).ifEmpty { TaskPriority.mark(prio, cardSize) }
+    val prioColor = phonePriorityColor(prio) ?: ink
     val styles = phoneCardStyles(MaterialTheme.typography)
     var panel by remember { mutableStateOf(false) }
     val badge = TaskBadgeStyle.of(n.badge)
@@ -131,11 +149,15 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
             .clipToBounds()
             .padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp, end = (TaskCardLayout.RIGHT_PAD * zoom).dp)
             .testTag("graph:card:${n.id}")
-            .semantics { contentDescription = "${n.key} ${n.title}. ${n.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") },
+            .semantics {
+                contentDescription = "${n.key} ${n.title}. ${n.status_text}" + (badge?.let { " ${it.spoken}." } ?: "") +
+                    (TaskPriority.spoken(prio).takeIf { it.isNotEmpty() }?.let { " $it." } ?: "")
+            },
     ) {
         Row(Modifier.height((TaskCardLayout.KEY_LINE * zoom).dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(n.key, color = ink, style = styles.key, maxLines = 1)
             Text(n.project, color = ink, style = styles.project, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (prioWord.isNotEmpty()) Text(prioWord, color = prioColor, style = styles.key, maxLines = 1, softWrap = false, modifier = Modifier.testTag("graph:card:${n.id}:priority"))
         }
         if (fit.titleLines > 0) Text(n.title, color = ink, style = styles.title, maxLines = fit.titleLines, overflow = TextOverflow.Ellipsis)
         if (fit.shows(TaskCardLayout.Line.ACTIVITY)) Text(n.status_text, color = ink, style = styles.status, maxLines = 1, overflow = TextOverflow.Ellipsis)
