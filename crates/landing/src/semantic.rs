@@ -936,8 +936,8 @@ struct Home {
 enum Reach {
     /// It names the defining module (or the crate, for a struct declared in the crate root).
     Yes,
-    /// It names the defining crate, but the struct is in a submodule: only a re-export could
-    /// make it reachable there.
+    /// It names the defining crate, but the struct is in a submodule: a glob does not reach it,
+    /// a named path may (a re-export).
     CrateOnly,
     No,
 }
@@ -987,7 +987,8 @@ fn reach(homes: &[Home], m: &str) -> Reach {
 
 /// Is the site a use of the changed struct? `Some(true)` yes, `Some(false)` another struct of
 /// the same name, `None` cannot tell. A struct re-exported under its name elsewhere is not followed;
-/// a glob of the defining crate reaches only a struct declared in the crate root.
+/// a glob of the defining crate reaches only a struct declared in the crate root;
+/// a named import or qualifier through the crate is taken as a re-export.
 fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
     if change.defined_in.is_empty() || change.defined_in.contains(&site.path) {
         return Some(true);
@@ -998,25 +999,18 @@ fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
         return if relative(q) {
             None
         } else {
-            match reach(&homes, q) {
-                Reach::Yes => Some(true),
-                Reach::CrateOnly => None,
-                Reach::No => Some(false),
-            }
+            // A named path through the crate is taken as a re-export of the struct.
+            Some(reach(&homes, q) != Reach::No)
         };
     }
     if site.local {
         return Some(false);
     }
     if !site.imports.is_empty() {
-        if site.imports.iter().any(|m| reach(&homes, m) == Reach::Yes) {
+        if site.imports.iter().any(|m| reach(&homes, m) != Reach::No) {
             return Some(true);
         }
-        return if site
-            .imports
-            .iter()
-            .any(|m| relative(m) || reach(&homes, m) == Reach::CrateOnly)
-        {
+        return if site.imports.iter().any(|m| relative(m)) {
             None
         } else {
             Some(false)

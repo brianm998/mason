@@ -5,4 +5,4 @@ that crate's `lib.rs`/`main.rs`. Otherwise the site is "another struct" (no othe
 ambiguous (another glob may supply the name), and ambiguous is a warning.
 
 Why: eight structs are named `Facts`; the bare crate-name match refused #3290 falsely twice.
-Cost: a struct re-exported at the crate root is missed (a warning for named imports, nothing for globs).
+Cost: a struct re-exported at the crate root is missed for globs; named imports keep matching.
