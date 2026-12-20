@@ -20,6 +20,7 @@ fn a_ledger_run_starts_on_a_real_node_and_its_status_and_ack_find_it() {
     d.node
         .add_coordinator(&fp, "coord", 1, None)
         .expect("the coordinator is paired");
+    mason_daemon::node_serve::set_switch(&d, true, "test").unwrap();
     let sha = sh(&s.repo, &["rev-parse", "HEAD"]).trim().to_string();
     let mirror = d
         .node
