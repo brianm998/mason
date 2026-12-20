@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
-    s.write_project("scratch", "true", "");
+    // The tests record the card by hand, so no background diagnosis may add a row.
+    s.write_project("scratch", "true", "diagnose = false\n");
     let d = s.start();
     attention::pause(&d, "", "claims", "test", 3600).unwrap();
     (s, d)
