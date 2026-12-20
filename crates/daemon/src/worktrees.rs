@@ -1039,6 +1039,10 @@ struct SizesInner {
     got: HashMap<PathBuf, Size>,
     plan: Vec<Item>,
     planned_ms: u64,
+    /// Plans begun, and the begin number of the newest plan published: a slower measurement
+    /// that began earlier never replaces a newer plan.
+    gen_started: u64,
+    gen_published: u64,
     working: bool,
     /// The monitor has asked for the totals since the last measurement began.
     wanted: bool,
@@ -1075,6 +1079,7 @@ fn measure(item: &Item, now: u64) -> Size {
 /// Plan, and measure on this thread whatever was last measured more than `max_age_ms` ago.
 fn refresh(d: &Daemon, now: u64, max_age_ms: u64) {
     let started = std::time::Instant::now();
+    let my = begin_plan(&d.worktree_sizes);
     let items = plan(d, now, true);
     for i in &items {
         let fresh = d
@@ -1088,11 +1093,27 @@ fn refresh(d: &Daemon, now: u64, max_age_ms: u64) {
             d.worktree_sizes.lock().got.insert(i.path.clone(), s);
         }
     }
-    let mut g = d.worktree_sizes.lock();
+    // When it finished: a walk longer than `max_age_ms` must not look old at once.
+    let done = now.saturating_add(started.elapsed().as_millis() as u64);
+    publish_plan(&d.worktree_sizes, my, items, done);
+}
+
+fn begin_plan(sizes: &Sizes) -> u64 {
+    let mut g = sizes.lock();
+    g.gen_started += 1;
+    g.gen_started
+}
+
+/// Publish `items` unless a plan that began later is already published.
+fn publish_plan(sizes: &Sizes, my: u64, items: Vec<Item>, planned_ms: u64) {
+    let mut g = sizes.lock();
+    if my <= g.gen_published {
+        return;
+    }
+    g.gen_published = my;
     g.got.retain(|p, _| items.iter().any(|i| &i.path == p));
     g.plan = items;
-    // When it finished: a walk longer than `max_age_ms` must not look old at once.
-    g.planned_ms = now.saturating_add(started.elapsed().as_millis() as u64);
+    g.planned_ms = planned_ms;
 }
 
 /// Start [`refresh`] in the background if the last plan is older than `max_age_ms` and none is
@@ -1473,6 +1494,35 @@ mod tests {
 #[cfg(test)]
 mod panic_guard_tests {
     use super::*;
+
+    fn item(outputs: &[&str]) -> Item {
+        Item {
+            kind: Kind::Task,
+            project: "p".into(),
+            project_id: Default::default(),
+            task: None,
+            state: "developing".into(),
+            path: PathBuf::from("/w/x"),
+            outputs: outputs.iter().map(|s| s.to_string()).collect(),
+            action: None,
+            skipped: None,
+            idle_since_ms: 0,
+        }
+    }
+
+    #[test]
+    fn a_slower_measure_never_replaces_a_newer_plan() {
+        let s = Sizes::default();
+        let older = begin_plan(&s);
+        let newer = begin_plan(&s);
+        publish_plan(&s, newer, vec![item(&["target"])], 20);
+        // The older measurement finishes last, with a plan from before the output existed.
+        publish_plan(&s, older, vec![item(&[])], 30);
+        let g = s.lock();
+        assert_eq!(g.plan.len(), 1);
+        assert_eq!(g.plan[0].outputs, vec!["target".to_string()]);
+        assert_eq!(g.planned_ms, 20);
+    }
 
     #[test]
     fn a_panicking_measurer_clears_working() {
