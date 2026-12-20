@@ -1366,6 +1366,18 @@ fn run_suite_credited(
                         feedback: out(""),
                     };
                 }
+                // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
+                // no test ran for real. No rerun, no base check, not charged to the task (#3327).
+                if all_failures_missing_helper(&j.output, failures) {
+                    env_down(who, def, suite, cwd, dev.as_ref());
+                    return infra_run(
+                        "the prebuilt pack lacks a helper binary",
+                        format!(
+                            "`{}`: every failed test panicked because a helper binary was missing from the pack; no result.\n",
+                            suite.name
+                        ),
+                    );
+                }
                 // A red target is never reused on these inputs, even if a rerun is green (s707).
                 if let Some(plan) = &who.reuse {
                     plan.record_red(

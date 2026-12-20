@@ -29,10 +29,18 @@ for a in "$@"; do
     prev="$a"
 done
 [ "$need" = 1 ] || exit 0
-# `masond` carries the test hooks (`--features test-config`, as `bin_build_args` builds it), so it
-# is its own invocation: the other helpers are built without the feature, as the nested build did.
-cargo build -q -p mason-daemon --bin masond --features test-config || exit 1
-exec cargo build -q \
-    -p mason-pipeline --bin mason \
-    -p mason-step-host --bin step-host \
-    -p mason-adapters --bin mason-mcp --bin fake-claude --bin fake-codex --bin fake-github --bin fake-opencode
+# The list is scripts/test-helpers.txt (shared with test-shard.py). A helper with features, as
+# `masond`'s `test-config`, is its own invocation, as `bin_build_args` builds it; the rest build
+# together, without the feature, as the nested build did.
+list="${MASON_GATES:-.}/scripts/test-helpers.txt"
+plain=""
+while read -r pkg bin feat; do
+    case "$pkg" in "" | "#"*) continue ;; esac
+    if [ "$feat" = "-" ] || [ -z "$feat" ]; then
+        plain="$plain -p $pkg --bin $bin"
+    else
+        cargo build -q -p "$pkg" --bin "$bin" --features "$feat" || exit 1
+    fi
+done <"$list"
+# shellcheck disable=SC2086
+exec cargo build -q $plain
