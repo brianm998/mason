@@ -1026,7 +1026,11 @@ pub fn answer(
                 dismissed = true;
                 format!("dismissed: {}", act["reason"].as_str().unwrap_or(""))
             }
-            "file_task" => file_task(d, &project, act).map_err(|e| (409, e))?,
+            "file_task" => {
+                let (said, t) = file_task(d, &project, act).map_err(|e| (409, e))?;
+                fixed.push(t);
+                said
+            }
             "wait_for" | "land_now" | "open_session" => {
                 let tasks: Vec<u64> = a["tasks"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
                 if tasks.is_empty() {
@@ -1133,26 +1137,59 @@ fn rerun_ci(d: &Arc<Daemon>, project: &str) -> Result<String, String> {
     })
 }
 
-fn file_task(d: &Arc<Daemon>, project: &str, act: &Value) -> Result<String, String> {
+/// File one explored task at the project's normal priority, the owner's own filing.
+fn file_explored(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    title: &str,
+    body: String,
+    blockers: Vec<TaskId>,
+) -> Result<TaskId, String> {
+    let appended = d
+        .emit(EventKind::TaskFiled {
+            project: pid,
+            title: title.chars().take(120).collect(),
+            body,
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: true,
+            proposed: false,
+            blockers,
+            not_before: None,
+        })
+        .map_err(|e| e.to_string())?;
+    appended
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .ok_or_else(|| "the task was not created".to_string())
+}
+
+/// A `file_task` option: the diagnosis's ticket, filed as an explored task; the problem then
+/// reads `fixing` until it is done.
+fn file_task(d: &Arc<Daemon>, project: &str, act: &Value) -> Result<(String, u64), String> {
     let pid = act["project"]
         .as_str()
         .and_then(|n| d.project_id_by_name(n))
         .or_else(|| d.project_id_by_name(project))
         .ok_or("no such project")?;
-    let f = crate::proposals::Filing {
-        from_task: None,
-        project: pid,
-        title: act["title"].as_str().unwrap_or_default().to_string(),
-        body: act["body"].as_str().unwrap_or_default().to_string(),
-        evidence: act["evidence"].as_str().unwrap_or_default().to_string(),
-        blocks_task: false,
-        explored: false,
-        estimate: None,
-        lookback: None,
-    };
-    crate::proposals::file_for_owner(d, &f)
-        .map(|x| format!("filed #{}", x.task.0))
-        .map_err(|e| format!("the ticket was refused: {e}"))
+    let title = act["title"].as_str().unwrap_or_default().trim();
+    let body = act["body"].as_str().unwrap_or_default();
+    if title.is_empty() || body.trim().is_empty() {
+        return Err("the ticket needs a title and a body".into());
+    }
+    let after: Vec<TaskId> = act["after"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(TaskId)
+        .collect();
+    let t = file_explored(d, pid, title, body.to_string(), after)?;
+    Ok((format!("filed #{}", t.0), t.0))
 }
 
 /// The body of the task a part becomes.
@@ -1199,27 +1236,8 @@ pub fn file_parts(
                 blockers.extend(now_parts.iter().map(|t| TaskId(*t)));
             }
             let start_now = route != Route::Tasks && blockers.is_empty();
-            let appended = d
-                .emit(EventKind::TaskFiled {
-                    project: pid,
-                    title: p.title.chars().take(120).collect(),
-                    body: part_body(p, key, context),
-                    priority: Priority::Normal,
-                    trust: TrustSource::Owner,
-                    explored: true,
-                    proposed: false,
-                    blockers,
-                    not_before: None,
-                })
+            let task = file_explored(d, pid, &p.title, part_body(p, key, context), blockers)
                 .map_err(|e| format!("part {} could not be filed: {e}", i + 1))?;
-            let task = appended
-                .effects
-                .iter()
-                .find_map(|e| match e {
-                    Effect::TaskCreated { task } => Some(*task),
-                    _ => None,
-                })
-                .ok_or_else(|| format!("part {} was not created", i + 1))?;
             ids.push(task.0);
             if let Some(e) = &entry {
                 for (attr, v) in [("model", &e.model), ("effort", &e.effort)] {
