@@ -241,7 +241,7 @@ mod tests {
         );
         let e = effective(d.path(), Provider::Codex, "");
         let (en, _) = diagnose_entry(&e, Provider::Codex, (None, None));
-        assert_eq!((en.model, en.effort.as_deref()), (None, Some("medium")));
+        assert_eq!((en.model, en.effort.as_deref()), (None, Some("high")));
     }
 
     #[test]

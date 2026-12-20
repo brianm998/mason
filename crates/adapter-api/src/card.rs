@@ -518,7 +518,11 @@ pub fn option_who(has_steps: bool, actions: &[String]) -> Who {
     if !owner_work {
         return Who::Mason;
     }
-    const AT_ONCE: [&str; 6] = [
+    const AT_ONCE: [&str; 10] = [
+        "fix",
+        "rebuild_release",
+        "rerun_ci",
+        "dismiss",
         "file_task",
         "land_now",
         "wait_for",

@@ -259,14 +259,16 @@ pub fn bad_effort(at: &str, e: &str, efforts: &[String]) -> String {
     )
 }
 
-/// The model and effort of the diagnosis session when nothing sets them: Claude uses
-/// `opus` at `medium`, Codex its CLI's model at `medium`, any other provider the `light`
-/// tier at `medium` of its mapping.
+/// The model and effort of the diagnosis session when nothing sets them: the `strong` tier's
+/// entry of the provider's mapping (Claude: `opus` at `medium`); a provider that maps no `strong`
+/// tier gets its `light` entry.
 pub fn builtin_diagnose(provider: &str, mapping: &Mapping) -> Entry {
-    match provider {
-        "claude" => Entry::of(Some("opus"), Some("medium")),
-        "codex" => Entry::of(None, Some("medium")),
-        _ => mapping.entry(Tier::Light, Level::default()),
+    if provider == "claude" {
+        return Entry::of(Some("opus"), Some("medium"));
+    }
+    match mapping.get(Tier::Strong, Level::default()) {
+        Some((e, _)) => e.clone(),
+        None => mapping.entry(Tier::Light, Level::default()),
     }
 }
 
@@ -488,6 +490,34 @@ mod tests {
         assert_eq!(Tier::parse("huge"), None);
         assert_eq!(Level::default(), Level::Medium);
         assert_eq!(Level::parse("max"), None);
+    }
+
+    #[test]
+    fn builtin_diagnose_is_the_strong_tier_for_every_mapped_provider() {
+        for p in ["claude", "codex"] {
+            let m = Mapping::builtin(p);
+            let e = builtin_diagnose(p, &m);
+            let strong = m.entry(Tier::Strong, Level::default());
+            assert_eq!(e.model, strong.model, "{p}");
+            if p == "codex" {
+                assert_eq!(e.effort, strong.effort);
+            } else {
+                assert_eq!(e.effort.as_deref(), Some("medium"));
+            }
+        }
+        // A provider with its own strong entry is followed, whatever its names.
+        let mut m = Mapping::default();
+        m.set(
+            Tier::Strong,
+            Level::Medium,
+            Entry::of(Some("big"), Some("high")),
+            MapSource::ProviderFile,
+        );
+        assert_eq!(builtin_diagnose("other", &m), Entry::of(Some("big"), Some("high")));
+        // No strong entry: the light one, as before.
+        let mut m = Mapping::default();
+        m.set(Tier::Light, Level::Medium, Entry::of(Some("small"), None), MapSource::ProviderFile);
+        assert_eq!(builtin_diagnose("other", &m), Entry::of(Some("small"), None));
     }
 
     #[test]
