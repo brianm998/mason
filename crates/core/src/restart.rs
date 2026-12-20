@@ -37,6 +37,10 @@ pub struct Facts {
     pub waiting: Option<String>,
     /// The run that is alive, as words that follow "has a live run:".
     pub live: Option<String>,
+    /// How long the step has had no live run and no wait (0: it has, or it is not known).
+    pub silent_ms: u64,
+    /// The quiet time past which such a step may be retried without `--restart` (0: never).
+    pub silent_limit_ms: u64,
 }
 
 /// May `actor` retry the task? `Err` names the fact that refuses it.
@@ -54,7 +58,11 @@ pub fn judge(actor: Actor, f: &Facts) -> Result<(), String> {
     }
     match actor {
         Actor::Owner { confirmed } => {
-            if f.state.is_step() && !confirmed {
+            let silent = f.silent_limit_ms > 0
+                && f.live.is_none()
+                && f.waiting.is_none()
+                && f.silent_ms >= f.silent_limit_ms;
+            if f.state.is_step() && !confirmed && !silent {
                 return Err(format!(
                     "#{t} is not failed (its step is running); restarting it throws away that \
                      work: send \"restart\": true (`--restart`) to restart the step"
@@ -91,6 +99,8 @@ mod tests {
             queued_to_land: false,
             waiting: None,
             live: None,
+            silent_ms: 0,
+            silent_limit_ms: 0,
         }
     }
 
@@ -102,6 +112,26 @@ mod tests {
             }),
             ..facts(state)
         }
+    }
+
+    #[test]
+    fn a_step_silent_past_the_limit_is_retried_without_restart() {
+        let quiet = Facts {
+            silent_ms: 40,
+            silent_limit_ms: 30,
+            ..facts(State::Testing)
+        };
+        assert!(judge(OWNER, &quiet).is_ok());
+        let young = Facts {
+            silent_ms: 10,
+            ..quiet.clone()
+        };
+        assert!(judge(OWNER, &young).is_err());
+        let live = Facts {
+            live: Some("a run".into()),
+            ..quiet
+        };
+        assert!(judge(OWNER, &live).is_err());
     }
 
     #[test]
