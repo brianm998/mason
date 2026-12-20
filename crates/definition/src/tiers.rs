@@ -513,11 +513,22 @@ mod tests {
             Entry::of(Some("big"), Some("high")),
             MapSource::ProviderFile,
         );
-        assert_eq!(builtin_diagnose("other", &m), Entry::of(Some("big"), Some("high")));
+        assert_eq!(
+            builtin_diagnose("other", &m),
+            Entry::of(Some("big"), Some("high"))
+        );
         // No strong entry: the light one, as before.
         let mut m = Mapping::default();
-        m.set(Tier::Light, Level::Medium, Entry::of(Some("small"), None), MapSource::ProviderFile);
-        assert_eq!(builtin_diagnose("other", &m), Entry::of(Some("small"), None));
+        m.set(
+            Tier::Light,
+            Level::Medium,
+            Entry::of(Some("small"), None),
+            MapSource::ProviderFile,
+        );
+        assert_eq!(
+            builtin_diagnose("other", &m),
+            Entry::of(Some("small"), None)
+        );
     }
 
     #[test]

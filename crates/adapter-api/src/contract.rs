@@ -1569,11 +1569,9 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>, task_less: bool) {
         let who = crate::card::option_who(!steps.is_empty(), &names);
         if who.owner_acts()
             && !task_less
-            && !names
-                .iter()
-                .any(|n| {
-                    ["retry", "explore", "close", "cancel", "wait_for", "dismiss"].contains(&n.as_str())
-                })
+            && !names.iter().any(|n| {
+                ["retry", "explore", "close", "cancel", "wait_for", "dismiss"].contains(&n.as_str())
+            })
         {
             q.push(
                 "actions: an option the owner acts on must also hold `retry`, `explore`, `close`, \
@@ -1798,7 +1796,10 @@ pub fn fix_problems(o: &Value) -> Vec<String> {
         return q;
     };
     if !(1..=FIX_PARTS_MAX).contains(&parts.len()) {
-        q.push(format!("parts: {} given, need 1 to {FIX_PARTS_MAX}", parts.len()));
+        q.push(format!(
+            "parts: {} given, need 1 to {FIX_PARTS_MAX}",
+            parts.len()
+        ));
         return q;
     }
     let mut files: Vec<Vec<String>> = vec![];

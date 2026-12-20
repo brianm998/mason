@@ -52,7 +52,7 @@ pub fn kind_of(key: &str) -> Option<&'static str> {
 
 /// The project a problem key names (its second part).
 pub fn project_of(key: &str) -> Option<String> {
-    key.splitn(3, ':')
+    key.split(':')
         .nth(1)
         .filter(|p| !p.is_empty())
         .map(String::from)

@@ -1793,12 +1793,12 @@ fn main() {
                 // Answer a project problem's card: an option, and for a code change its route.
                 let route = a.opt("--route");
                 let context = a.opt("--context");
-                let project = a
-                    .pos()
-                    .unwrap_or_else(|| die("which project? mason project answer PROJECT KEY OPTION"));
-                let key = a
-                    .pos()
-                    .unwrap_or_else(|| die("which problem? mason project answer PROJECT KEY OPTION"));
+                let project = a.pos().unwrap_or_else(|| {
+                    die("which project? mason project answer PROJECT KEY OPTION")
+                });
+                let key = a.pos().unwrap_or_else(|| {
+                    die("which problem? mason project answer PROJECT KEY OPTION")
+                });
                 let option = a
                     .pos()
                     .unwrap_or_else(|| die("which option? its number on the card, from 1"));
