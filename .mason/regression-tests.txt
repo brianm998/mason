@@ -49,3 +49,4 @@
 -p mason-daemon --test it -- known_red_debt::the_same_test_red_with_another_message_goes_back_to_its_task
 -p mason-daemon --test it -- debt_repay_narrow::a_repay_after_a_restart_continues_at_the_first_unfinished_suite
 -p mason-daemon --test it -- landing_progress::a_red_batch_reports_its_rung_and_split_runs_never_past_the_bound
+-p mason-daemon --test it -- landing_modes::a_ci_mode_without_a_remote_or_ci_section_holds_landing_naming_what_is_missing
