@@ -44,6 +44,38 @@ fn permanent_retry(task: u64, n: u64) -> Attempt {
     }
 }
 
+/// When the fix's Landed event was stamped, read from the event log, so the test's own clock
+/// never has to agree with the daemon's.
+fn landed_at(d: &Arc<Daemon>, t: TaskId) -> u64 {
+    let mut at = 0;
+    wait_for("the Landed event in the log", 60, || {
+        match introspect::replay(d, 0, now_ms() + DAY).lands.get(&t.0) {
+            Some((a, _)) => {
+                at = *a;
+                true
+            }
+            None => false,
+        }
+    });
+    at
+}
+
+/// Wait until the clock is past `ms`, so every stamp up to it is inside a window ending now.
+fn wait_past(ms: u64) {
+    wait_for("the clock to pass the last attempt", 60, || now_ms() > ms);
+}
+
+fn attempts_text(d: &Arc<Daemon>) -> String {
+    let v: Vec<_> = d
+        .store
+        .attempts_between(None, 0, u64::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| (a.task, a.step, a.outcome, a.at))
+        .collect();
+    format!("{v:?}")
+}
+
 #[test]
 fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
     let w = world(LANDING, &[]);
@@ -66,19 +98,17 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
             ..Default::default()
         })
         .unwrap();
-    // Order the attempts by the recorded landing time, not by sleeping.
-    let landed_at = introspect::replay(d, 0, now_ms()).lands[&t.0].0;
-    wait_for("the clock to pass the landing", 10, || {
-        now_ms() > landed_at + 10
-    });
+    let landed = landed_at(d, t);
     for i in 0..6 {
         d.store
-            .record_attempt(&permanent_retry(t.0, landed_at + 1 + i))
+            .record_attempt(&permanent_retry(t.0, landed + 1 + i))
             .unwrap();
     }
+    wait_past(landed + 10);
     let out = introspect::close_loops(d);
-    assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0]["verdict"], "didnt_help");
+    let seen = attempts_text(d);
+    assert_eq!(out.len(), 1, "{out:?} attempts {seen}");
+    assert_eq!(out[0]["verdict"], "didnt_help", "{out:?} attempts {seen}");
     assert!(out[0]["revert_proposal"].as_u64().is_some(), "{out:?}");
     let prefix = format!("Revert or replace the fix from #{}", t.0);
     wait_for("the revert proposal's task", 30, || {
@@ -128,7 +158,7 @@ fn the_fix_tasks_own_late_landing_attempt_is_not_after_evidence() {
             ..Default::default()
         })
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    let landed = landed_at(d, t);
     // A landing attempt stamped after the Landed event, for the fix task itself.
     d.store
         .record_attempt(&Attempt {
@@ -144,13 +174,14 @@ fn the_fix_tasks_own_late_landing_attempt_is_not_after_evidence() {
         .unwrap();
     for i in 0..6 {
         d.store
-            .record_attempt(&permanent_retry(t.0, now_ms() + i))
+            .record_attempt(&permanent_retry(t.0, landed + 2 + i))
             .unwrap();
     }
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    wait_past(landed + 10);
     let out = introspect::close_loops(d);
-    assert_eq!(out.len(), 1, "{out:?}");
-    assert_eq!(out[0]["verdict"], "didnt_help");
+    let seen = attempts_text(d);
+    assert_eq!(out.len(), 1, "{out:?} attempts {seen}");
+    assert_eq!(out[0]["verdict"], "didnt_help", "{out:?} attempts {seen}");
     let row = d
         .store
         .findings()
@@ -158,7 +189,7 @@ fn the_fix_tasks_own_late_landing_attempt_is_not_after_evidence() {
         .into_iter()
         .find(|f| f.id == id)
         .unwrap();
-    assert_eq!((row.after_num, row.after_den), (6.0, 6.0), "{row:?}");
+    assert_eq!((row.after_num, row.after_den), (6.0, 6.0), "{row:?} attempts {seen}");
 }
 
 #[test]
