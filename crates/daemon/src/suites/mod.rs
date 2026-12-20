@@ -598,6 +598,14 @@ pub(crate) const EXIT_IN_CHECK_ENV: &str = "MASON_EXIT_IN_CHECK";
 /// is skipped for it, from develop's checks to landing, and the full run is owed.
 pub const ALL_TESTS: &str = "tests:all";
 
+/// The debt scope of a task whose testing level is below `medium` (#3303): its test step and its
+/// batch ran less than the whole suite, and the full test is owed. Unlike [`ALL_TESTS`] it skips
+/// nothing: the level decides what runs.
+pub const LEVEL_TESTS: &str = "tests:level";
+
+/// The file in a task's directory that holds the effective testing level line of its last test step.
+pub const LEVEL_FILE: &str = "testing-effective.txt";
+
 /// The landing flag Land now sets on a task that is already in a running batch.
 pub const LAND_NOW_RUNNING: &str = "now_running";
 
@@ -1387,6 +1395,18 @@ fn run_suite_credited(
                         line,
                         feedback: out(""),
                     };
+                }
+                // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
+                // no test ran for real. No rerun, no base check, not charged to the task (#3327).
+                if all_failures_missing_helper(&j.output, failures) {
+                    env_down(who, def, suite, cwd, dev.as_ref());
+                    return infra_run(
+                        "the prebuilt pack lacks a helper binary",
+                        format!(
+                            "`{}`: every failed test panicked because a helper binary was missing from the pack; no result.\n",
+                            suite.name
+                        ),
+                    );
                 }
                 // A red target is never reused on these inputs, even if a rerun is green (s707).
                 if let Some(plan) = &who.reuse {

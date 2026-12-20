@@ -49,7 +49,7 @@ echo "-- host-queue      handed to the host's own merge queue; a red is found be
 m host_queue_hands_the_pull_request_to_the_hosts_own_queue
 m host_queue_red_is_found_before_the_queue_and_never_queued
 echo "-- a mode whose service is missing is refused, naming it"
-m a_ci_mode_without_a_remote_or_ci_section_is_refused_naming_what_is_missing
+m a_ci_mode_without_a_remote_or_ci_section_holds_landing_naming_what_is_missing
 
 echo "== 2. kill -9 during CI and during a pull request"
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
