@@ -892,9 +892,27 @@ pub fn against_sites(sym: &Symbols, sites: &[Site]) -> Vec<Finding> {
     against_sites_warned(sym, sites).0
 }
 
+/// [`against_sites`], where a crate-root glob (`use mason_core::*;`) also matches the modules in
+/// `reexports` (the stems the crate root re-exports with `pub use <stem>::*;`).
+pub fn against_sites_in(
+    sym: &Symbols,
+    sites: &[Site],
+    reexports: &BTreeSet<String>,
+) -> Vec<Finding> {
+    warned_in(sym, sites, reexports).0
+}
+
 /// [`against_sites`], and the `path:line` of each site that matches by name, would break, and
 /// cannot be told from another struct of that name (a glob import of some other module).
 pub fn against_sites_warned(sym: &Symbols, sites: &[Site]) -> (Vec<Finding>, Vec<String>) {
+    warned_in(sym, sites, &BTreeSet::new())
+}
+
+fn warned_in(
+    sym: &Symbols,
+    sites: &[Site],
+    reexports: &BTreeSet<String>,
+) -> (Vec<Finding>, Vec<String>) {
     let mut out = vec![];
     let mut warnings = vec![];
     for (name, change) in &sym.structs {
@@ -903,7 +921,7 @@ pub fn against_sites_warned(sym: &Symbols, sites: &[Site]) -> (Vec<Finding>, Vec
             .iter()
             .filter(|s| &s.name == name && breaks(s, change))
         {
-            match resolve(s, change) {
+            match resolve(s, change, reexports) {
                 Some(true) => hits.push(format!(
                     "`{}:{}` builds or destructures `{name}` exhaustively",
                     s.path, s.line
@@ -985,11 +1003,24 @@ fn reach(homes: &[Home], m: &str) -> Reach {
     out
 }
 
+/// The module stem of a file (its directory for `mod.rs`), if it is not a crate root.
+fn module_stem(path: &str) -> Option<String> {
+    let parts: Vec<&str> = path.split('/').collect();
+    let file = parts.last().copied()?;
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    match stem {
+        "lib" | "main" => None,
+        "mod" => parts.len().checked_sub(2).map(|i| parts[i].to_string()),
+        _ => Some(stem.to_string()),
+    }
+}
+
 /// Is the site a use of the changed struct? `Some(true)` yes, `Some(false)` another struct of
-/// the same name, `None` cannot tell. A struct re-exported under its name elsewhere is not followed;
+/// the same name, `None` cannot tell. A struct re-exported under its name elsewhere is not followed,
+/// except that a crate-root glob reaches a module the root re-exports (`pub use <stem>::*;`);
 /// a glob of the defining crate reaches only a struct declared in the crate root;
 /// a named import or qualifier through the crate is taken as a re-export.
-fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
+fn resolve(site: &Site, change: &FieldChange, reexports: &BTreeSet<String>) -> Option<bool> {
     if change.defined_in.is_empty() || change.defined_in.contains(&site.path) {
         return Some(true);
     }
@@ -1017,13 +1048,22 @@ fn resolve(site: &Site, change: &FieldChange) -> Option<bool> {
         };
     }
     if !site.globs.is_empty() {
-        let reaches = site.globs.iter().any(|m| reach(&homes, m) == Reach::Yes);
+        let reexported = |m: &str| {
+            change.defined_in.iter().any(|p| {
+                home_of(p).crates.iter().any(|c| c == m)
+                    && module_stem(p).is_some_and(|s| reexports.contains(&s))
+            })
+        };
+        let reaches = site
+            .globs
+            .iter()
+            .any(|m| reach(&homes, m) == Reach::Yes || reexported(m));
         // Another module's glob may supply a struct of this name; a glob of the defining crate's
         // root cannot, for a struct in a submodule.
         let unknown = site
             .globs
             .iter()
-            .any(|m| relative(m) || reach(&homes, m) == Reach::No);
+            .any(|m| relative(m) || (reach(&homes, m) == Reach::No && !reexported(m)));
         return match (reaches, unknown) {
             (true, false) => Some(true),
             (false, false) => Some(false),
@@ -1134,7 +1174,30 @@ pub fn against_base(repo: &Path, tip: &str, head: &str, sym: &Symbols) -> Vec<Fi
     let Some(tree) = merged_tree(repo, head, tip) else {
         return vec![];
     };
-    against_sites(sym, &sites_in_tree(repo, &tree, &names))
+    let mut reexports = BTreeSet::new();
+    for p in sym.structs.values().flat_map(|c| c.defined_in.iter()) {
+        let Some(dir) = p.rsplit_once('/').map(|x| x.0) else {
+            continue;
+        };
+        let root = dir.split("/src").next().unwrap_or(dir);
+        for f in ["lib.rs", "main.rs"] {
+            if let Ok(body) = git::run(repo, &["show", &format!("{tree}:{root}/src/{f}")]) {
+                reexports.extend(reexported_stems(&body));
+            }
+        }
+    }
+    against_sites_in(sym, &sites_in_tree(repo, &tree, &names), &reexports)
+}
+
+/// The `X` of each `pub use X::*;` line (the glob re-exports of a crate root).
+fn reexported_stems(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim().strip_prefix("pub use ")?;
+            let m = l.strip_suffix("::*;")?;
+            (!m.contains("::") && !m.contains('{')).then(|| m.to_string())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1170,27 +1233,27 @@ mod tests {
     #[test]
     fn a_glob_of_the_defining_crate_does_not_reach_a_struct_in_a_submodule() {
         let s = site(&[], &["mason_core"]);
-        assert_eq!(resolve(&s, &change()), Some(false));
+        assert_eq!(resolve(&s, &change(), &BTreeSet::new()), Some(false));
         // ... but it does reach one declared in the crate root.
         let root = FieldChange {
             defined_in: ["crates/core/src/lib.rs".to_string()].into(),
             ..change()
         };
-        assert_eq!(resolve(&s, &root), Some(true));
+        assert_eq!(resolve(&s, &root, &BTreeSet::new()), Some(true));
     }
 
     #[test]
     fn two_structs_named_facts_in_different_modules_are_told_apart_by_the_site_imports() {
         let other = site(&["introspect"], &[]);
-        assert_eq!(resolve(&other, &change()), Some(false));
+        assert_eq!(resolve(&other, &change(), &BTreeSet::new()), Some(false));
         let ours = site(&["project_health"], &[]);
-        assert_eq!(resolve(&ours, &change()), Some(true));
+        assert_eq!(resolve(&ours, &change(), &BTreeSet::new()), Some(true));
     }
 
     #[test]
     fn an_ambiguous_site_is_a_warning_not_a_finding() {
         let s = site(&[], &["project_health", "introspect"]);
-        assert_eq!(resolve(&s, &change()), None);
+        assert_eq!(resolve(&s, &change(), &BTreeSet::new()), None);
         let mut sym = Symbols::default();
         sym.structs.insert("Facts".into(), change());
         let (found, warned) = against_sites_warned(&sym, &[s]);
@@ -1198,6 +1261,6 @@ mod tests {
         assert_eq!(warned, [format!("{SITE}:955")]);
         // The real site: two globs, neither of them the defining module.
         let real = site(&[], &["introspect", "mason_core"]);
-        assert_ne!(resolve(&real, &change()), Some(true));
+        assert_ne!(resolve(&real, &change(), &BTreeSet::new()), Some(true));
     }
 }
