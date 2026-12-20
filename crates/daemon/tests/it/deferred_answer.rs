@@ -11,7 +11,8 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
-    world_with("")
+    // The tests record the card by hand, so no background diagnosis may add a row.
+    world_with("diagnose = false\n")
 }
 
 fn world_with(extra: &str) -> (Scratch, Arc<Daemon>) {
