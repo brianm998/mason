@@ -21,10 +21,15 @@ fn landing_wait(w: &W, t: TaskId) -> Option<String> {
 #[test]
 fn a_queued_task_behind_a_batch_records_a_landing_wait() {
     let w = world(TOML, &[]);
-    let id = w.d.store.add_batch("scratch", "9999", 1).unwrap();
     let t = w.task("queued", &[("x/q.txt", "1")]);
     wait_for("the landing wait to be recorded", 60, || {
         landing_wait(&w, t).is_some()
+    });
+    // The coordinator's first pass abandons open batches, so the batch is opened after it; the
+    // wait is restated when the reason changes.
+    let id = w.d.store.add_batch("scratch", "9999", 1).unwrap();
+    wait_for("the wait to name the batch", 60, || {
+        landing_wait(&w, t).is_some_and(|on| on.contains("behind batch"))
     });
     let on = landing_wait(&w, t).unwrap();
     assert!(on.contains(&format!("behind batch #{id}")), "{on}");
