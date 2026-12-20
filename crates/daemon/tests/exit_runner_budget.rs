@@ -187,7 +187,7 @@ fn a_script_is_held_to_the_time_left_and_the_runner_ends_by_itself() {
     ]);
     assert_ne!(code, 0, "{out}");
     assert!(
-        out.lines().any(|l| l.starts_with("FAIL s10 (over ")),
+        out.lines().any(|l| l.starts_with("FAIL s10 (not run: out of time; cut at the run's time budget")),
         "{out}"
     );
     assert!(
@@ -196,7 +196,7 @@ fn a_script_is_held_to_the_time_left_and_the_runner_ends_by_itself() {
     );
     assert!(
         out.lines()
-            .any(|l| l == "exit-scripts: 0 passed, 1 failed, 1 not run (time budget 4 s)"),
+            .any(|l| l == "exit-scripts: 0 passed, 0 failed, 2 not run (time budget 4 s)"),
         "{out}"
     );
 }
@@ -447,7 +447,7 @@ fn a_script_over_its_limit_is_a_failure_outside_a_check() {
 
 #[test]
 fn in_a_check_only_the_per_script_limit_makes_a_script_not_run() {
-    // A script that exits 124 by itself failed; so did one the run's budget cut short.
+    // A script that exits 124 by itself failed; one the run's budget cut short is out of time (still red).
     let r = Repo::new(&[("s10", "exit 124"), ("s11", WAITS)]);
     let (out, code) = r.run(&[
         ("MASON_EXIT_IN_CHECK", "1"),
