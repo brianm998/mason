@@ -240,6 +240,28 @@ pub fn ensure_level_debt(
     level: mason_core::testing_level::TestingLevel,
     forced: Option<&str>,
 ) -> Option<u64> {
+    let mut reason = format!(
+        "testing level {}: the test step and the batch ran less than the full test, which is owed",
+        level.word()
+    );
+    // An override below what the selector wanted is a forced narrowing, like a `land-now`.
+    if let Some(f) = forced {
+        reason.push_str(&format!("; forced narrowing, the selector wanted more: {f}"));
+    }
+    ensure_owed_debt(d, task, &reason)
+}
+
+/// The same debt for a red-fix batch that ran less than the full test (the red check, lint, the
+/// build and what the change selects): the full test is owed, once per task.
+pub fn ensure_red_fix_debt(d: &Arc<Daemon>, task: TaskId, why: &str) -> Option<u64> {
+    ensure_owed_debt(
+        d,
+        task,
+        &format!("red-fix batch: ran less than the full test, which is owed ({why})"),
+    )
+}
+
+fn ensure_owed_debt(d: &Arc<Daemon>, task: TaskId, reason: &str) -> Option<u64> {
     let w = d.world().ok()?;
     let t = w.tasks.get(&task)?;
     if matches!(t.state, State::Landed | State::Canceled) {
@@ -252,17 +274,9 @@ pub fn ensure_level_debt(
         return Some(open.id);
     }
     let project = d.project(t.project)?.id.clone();
-    let mut reason = format!(
-        "testing level {}: the test step and the batch ran less than the full test, which is owed",
-        level.word()
-    );
-    // An override below what the selector wanted is a forced narrowing, like a `land-now`.
-    if let Some(f) = forced {
-        reason.push_str(&format!("; forced narrowing, the selector wanted more: {f}"));
-    }
     let id = d
         .store
-        .add_debt(task.0, &project, LEVEL_TESTS, &reason, "mason", true, now_ms())
+        .add_debt(task.0, &project, LEVEL_TESTS, reason, "mason", true, now_ms())
         .ok()?;
     record_owed(d, id, task, &d.current_def(t.project), LEVEL_TESTS);
     Some(id)
