@@ -161,6 +161,9 @@ pub struct Rank {
     node_only: bool,
     /// A repay task's run (#3301): task work that pays a debt, counted in the debt budget.
     repay: bool,
+    /// Task work placed in the debt band (a develop step's ad-hoc run, #1955): it orders like a
+    /// debt but is not a debt payment ([`Rank::is_debt`]) and takes no `gha-debt` share (#3390).
+    after_tests: bool,
 }
 
 impl Rank {
@@ -193,6 +196,7 @@ impl Rank {
             guaranteed: false,
             node_only: false,
             repay: false,
+            after_tests: false,
         }
         .recompute()
     }
@@ -252,6 +256,16 @@ impl Rank {
     pub fn debt(mut self) -> Rank {
         if !self.interactive() {
             self.debt = true;
+        }
+        self.recompute()
+    }
+
+    /// The same rank for task work that goes after test steps and landings, like a debt, but is
+    /// no debt payment: [`Rank::is_debt`] stays false, so it takes no `gha-debt` share (#3390).
+    pub fn after_tests(mut self) -> Rank {
+        if !self.interactive() {
+            self.debt = true;
+            self.after_tests = true;
         }
         self.recompute()
     }
@@ -342,7 +356,7 @@ impl Rank {
 
     /// Is this a debt payment's rank?
     pub fn is_debt(&self) -> bool {
-        !self.interactive() && self.debt && !self.landing && !self.holding
+        !self.interactive() && self.debt && !self.after_tests && !self.landing && !self.holding
     }
 
     /// The same rank for a request made while its caller holds a slot that cannot come free
