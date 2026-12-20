@@ -124,6 +124,8 @@ public struct TaskCardContent: Equatable, Sendable {
     public var badge: Mason_V1_TaskBadge?
     /// What the task waits on (`TaskRow.waiting_on`): `landing`, `resource`, `other` or "".
     public var waitingOn = ""
+    /// `TaskRow.priority`: "urgent", "high", "normal" or "low"; "" from an older daemon (no mark).
+    public var priority = ""
     /// The running cell's count (set by the view from the live bar); shown above the bar from M.
     public var countText = ""
     /// The GitHub chips of a task waiting on GitHub (`active_github`); empty from an older daemon.
@@ -164,6 +166,7 @@ public struct TaskCardContent: Equatable, Sendable {
         badge = r.hasBadge ? r.badge : nil
         github = GithubLinks.chips(r)
         waitingOn = r.waitingOn
+        priority = r.priority
     }
 
     /// Whether the card is drawn faded (#3057).

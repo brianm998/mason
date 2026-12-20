@@ -493,6 +493,7 @@ struct TaskDetailPage: View {
                 }
                 Text("\(r.project), \(r.state.replacingOccurrences(of: "_", with: " ")), \(Format.duration(ms: r.inState(now: model.daemonNow()))) in this state")
                     .font(theme.body()).foregroundStyle(theme.muted)
+                if compact { PhonePriorityRow(model: model, task: r.id, priority: r.priority, canSet: d.canSetPriority) }
                 if !r.whyWaiting.isEmpty {
                     HStack(spacing: theme.spacing) {
                         if r.hasWait { WaitBadge(cause: r.wait.cause) }

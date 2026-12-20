@@ -112,7 +112,8 @@ struct TaskCard: View {
         let badge = style.map { " " + $0.spoken + "." } ?? ""
         if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + badge }
         let word = GraphHoverPanel.word(GraphTone(status: content.status))
-        return "\(content.key) \(content.title). \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
+        let prio = TaskPriority(word: content.priority).map { " \($0.spoken)." } ?? ""
+        return "\(content.key) \(content.title).\(prio) \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
             + (content.waitingPhrase.isEmpty ? "" : " \(content.waitingPhrase).")
             + (running.isEmpty ? "" : " \(running).") + badge
     }
@@ -144,6 +145,16 @@ struct TaskCard: View {
         HStack(spacing: 4) {
             Text(content.key).font(theme.body(.semibold)).lineLimit(1).layoutPriority(1)
             Text(content.project).font(theme.body()).lineLimit(1).truncationMode(.tail).opacity(0.85)
+            if let p = TaskPriority.cardWord(content.priority, size: size).flatMap({ _ in TaskPriority(word: content.priority) }) {
+                Spacer(minLength: 0)
+                if TaskPriority.cardShowsWord(size: size) {
+                    Text(p.label).font(theme.body(.semibold)).lineLimit(1).fixedSize()
+                        .foregroundStyle(theme.priority(p)).accessibilityIdentifier("card:\(content.id):priority")
+                } else {
+                    Circle().fill(theme.priority(p)).frame(width: 8 * zoom, height: 8 * zoom)
+                        .accessibilityHidden(true).accessibilityIdentifier("card:\(content.id):priority")
+                }
+            }
             if let g = content.github.first {
                 Spacer(minLength: 0)
                 GithubChip(link: g)
@@ -362,3 +373,15 @@ struct EquatableGraphCard: View, Equatable {
 /// Card bodies built, for the offscreen test that counts them.
 enum GraphCardBuilds { nonisolated(unsafe) static var n = 0 }
 #endif
+
+extension Theme {
+    /// Urgent: the attention colour; High: the warm one; Normal: text; Low: the muted one.
+    func priority(_ p: TaskPriority) -> Color {
+        switch p {
+        case .urgent: return attention
+        case .high: return slow
+        case .normal: return text
+        case .low: return muted
+        }
+    }
+}
