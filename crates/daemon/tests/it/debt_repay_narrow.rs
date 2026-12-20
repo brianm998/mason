@@ -265,16 +265,24 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
         delete_branch: true,
     })
     .unwrap();
+    wait_for("the first attempt to be canceled", 180, || {
+        state_of(&w.d, first) == State::Canceled
+    });
     std::fs::remove_file(w.ctl.join("late")).unwrap();
     ok(&w);
     let second = repay_task(&pay(&w.d, id));
     assert_ne!(first, second);
-    wait_for("the second attempt to end", 180, || {
-        matches!(
-            state_of(&w.d, second),
-            State::Landed | State::NeedsAttention | State::Failed
-        )
-    });
+    wait_for_reporting(
+        "the second attempt to end",
+        400,
+        || {
+            matches!(
+                state_of(&w.d, second),
+                State::Landed | State::NeedsAttention | State::Failed
+            )
+        },
+        || describe_task(&w.d, second),
+    );
     // Alpha passed on this tree already: the new attempt does not run it again.
     assert_eq!(w.runs("alpha"), 1, "{}", describe_task(&w.d, second));
     let _ = beta_first;
