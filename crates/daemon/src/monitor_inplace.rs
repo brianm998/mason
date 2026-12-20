@@ -450,7 +450,7 @@ pub fn start(
             let go = || -> Result<(), String> {
                 let cfg = UpdateCfg::load(&d.cfg.config_dir)?;
                 update::fetch_locked(&d, &cfg, &rt)?;
-                let tip = update::resolve(&cfg.channel, &rt.mirror())?;
+                let tip = update::resolve_for(&d, &cfg.channel, &rt.mirror())?;
                 let sha = update::latest_of(kind, &rt.mirror(), &tip)?;
                 check_direction(&rt.mirror(), &own_version, &sha)?;
                 // A node builds it when the slot would be waited for (#1953): its binary and
