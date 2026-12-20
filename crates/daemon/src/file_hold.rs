@@ -290,7 +290,10 @@ impl Daemon {
         t: &Task,
         cache: &InFlightCache,
     ) -> Option<(TaskId, String)> {
-        if t.state != State::Queued || t.priority == Priority::Urgent {
+        if t.state != State::Queued
+            || t.priority == Priority::Urgent
+            || crate::redfix::is_red_fix(t)
+        {
             return None;
         }
         let p = self.project(t.project)?;
@@ -410,6 +413,9 @@ impl Daemon {
             .filter(|_| crate::agentbin::holds_claims(self, t.project))
         {
             return Some((crate::agentbin::wait_sentence(&why), None));
+        }
+        if let Some(p) = crate::redlane::hold_for(self, w, t, crate::daemon::now_ms()) {
+            return Some((crate::redlane::sentence(&p), None));
         }
         if let Some(why) =
             crate::selfguard::nightly_hold_in(self, t, crate::daemon::now_ms(), nightly)

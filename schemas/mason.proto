@@ -800,6 +800,9 @@ message TaskRow {
   // `task move` refuses with). Both empty when the task does not wait at a limit. Additive.
   string move_offered = 39;
   string move_refusal = 40;
+  // The task's priority: "urgent" | "high" | "normal" | "low" (the words GraphNode.priority
+  // uses); "" from an older daemon. Additive.
+  string priority = 41;
 }
 
 // The task health badge (#2206): the one thing that is not right with a task, and what.
@@ -3006,6 +3009,28 @@ message ProviderModelOption {
   string model = 1;     // what is written in the mapping; empty for the "CLI default" entry
   string name = 2;      // what to show
   bool cli_default = 3; // the adapter leaves the model unset
+  // Task 3313: facts for the model's ? popover.
+  string description = 4;     // one line; empty when nothing is known
+  uint64 context_window = 5;  // tokens; 0 when not known
+  ProviderModelWeek week = 6; // the account's adapter over the last 7 days
+}
+
+// One model's use over the last 7 days, across the account's adapter.
+message ProviderModelWeek {
+  uint32 sessions = 1;          // runs recorded; 0 means "no sessions in 7 days"
+  string summary = 2;           // "no sessions in 7 days" or a one-line account
+  bool has_input = 3;
+  uint64 input = 4;
+  bool has_output = 5;
+  uint64 output = 6;
+  bool has_cache = 7;
+  uint64 cache_read = 8;
+  uint64 cache_write = 9;
+  bool has_cost = 10;
+  double cost_usd = 11;
+  double share_percent = 12;    // of all tokens the adapter's models used
+  uint32 sessions_with_tokens = 13;
+  uint64 avg_tokens_per_session = 14; // over the runs that reported tokens only
 }
 
 // `GET /providers/{name}/models`: which provider model MASON calls for each tier of one account.

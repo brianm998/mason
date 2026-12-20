@@ -681,6 +681,7 @@ fn linked(d: &Arc<Daemon>, label: &str, steps: u32) -> u64 {
             steps_remaining: steps,
             priority: 3,
             started_at: u64::MAX,
+            ..Default::default()
         }),
     )
 }

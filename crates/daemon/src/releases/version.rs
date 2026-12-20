@@ -121,10 +121,8 @@ impl From<&ProjectCfg> for Repo {
 }
 
 pub(crate) fn show(p: &Repo, path: &str) -> Option<String> {
-    let spec = format!("{}:{path}", p.base_ref());
-    // One git run: `show` of a path the base does not have fails, which is the `None` the
-    // `cat-file -e` run before it used to give.
-    git::run(&p.path, &["show", &spec]).ok()
+    // Kept by the commit the base names: a pass that asks again starts no git.
+    crate::tip_cache::show(&p.path, &p.base_ref(), path)
 }
 
 /// The train's configuration at the base commit.
@@ -337,5 +335,44 @@ mod tests {
     fn the_date_is_civil() {
         assert_eq!(calver(0), "1970.01.01");
         assert_eq!(calver(1_796_515_200_000), "2026.12.06");
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn config_in_reads_git_once_per_base_sha() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q", "-b", "main"]);
+        std::fs::create_dir_all(p.join(".mason")).unwrap();
+        std::fs::write(p.join(".mason/release.toml"), "# none\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "one"]);
+        let repo = Repo {
+            path: p.to_path_buf(),
+            base: "main".into(),
+            remote: None,
+        };
+        let before = crate::tip_cache::git_reads();
+        let first = config_in(&repo).is_ok();
+        for _ in 0..5 {
+            assert_eq!(config_in(&repo).is_ok(), first);
+        }
+        assert_eq!(crate::tip_cache::git_reads() - before, 1);
+        // The base moves: the next read asks git again, once.
+        std::fs::write(p.join(".mason/release.toml"), "# two\n").unwrap();
+        git(p, &["commit", "-q", "-a", "-m", "two"]);
+        config_in(&repo).ok();
+        config_in(&repo).ok();
+        assert_eq!(crate::tip_cache::git_reads() - before, 2);
     }
 }

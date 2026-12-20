@@ -23,6 +23,7 @@ fn lease_of_task(d: &std::sync::Arc<mason_daemon::Daemon>, label: &str, task: u6
             steps_remaining: 3,
             priority: 1,
             started_at: 1,
+            ..Default::default()
         }),
         None,
         Some("task"),
