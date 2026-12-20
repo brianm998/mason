@@ -19,7 +19,7 @@ use crate::daemon::{now_ms, Daemon};
 use mason_core::introspect::Verdict;
 use mason_core::introspect::*;
 use mason_core::*;
-use mason_engine::{reduce, World};
+use mason_engine::{reduce_in_place, World};
 use mason_store::{state_name, FindingRow, ScheduleRow, TriageRow};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -584,30 +584,65 @@ pub struct WaitRuns {
 
 /// Note every wait that `before` had and `after` no longer has (it ended, or was replaced by a
 /// newer one), clipped to `[from, to)`.
-fn close_waits(before: &World, after: &World, from: u64, to: u64, end: u64, r: &mut Replay) {
-    for (task, wait) in &before.waits {
-        if after.waits.get(task).is_some_and(|n| n.since == wait.since) {
+/// The waits of `before`, each with the project name it resolves to now, so they can be closed
+/// after the world has moved on in place.
+fn waits_of(before: &World) -> Vec<(mason_core::Wait, Option<String>)> {
+    before
+        .waits
+        .values()
+        .map(|wait| (wait.clone(), wait_project(before, wait)))
+        .collect()
+}
+
+fn wait_project(w: &World, wait: &mason_core::Wait) -> Option<String> {
+    w.tasks
+        .get(&wait.task)
+        .and_then(|t| w.projects.get(&t.project))
+        .map(|p| p.name.clone())
+}
+
+fn close_waits(
+    before: &[(mason_core::Wait, Option<String>)],
+    after: &World,
+    from: u64,
+    to: u64,
+    end: u64,
+    r: &mut Replay,
+) {
+    for (wait, project) in before {
+        if after
+            .waits
+            .get(&wait.task)
+            .is_some_and(|n| n.since == wait.since)
+        {
             continue;
         }
-        note_wait(before, wait, from, to, end, r);
+        note_wait_in(project.as_deref(), wait, from, to, end, r);
     }
 }
 
 fn note_wait(w: &World, wait: &mason_core::Wait, from: u64, to: u64, end: u64, r: &mut Replay) {
+    note_wait_in(wait_project(w, wait).as_deref(), wait, from, to, end, r);
+}
+
+fn note_wait_in(
+    project: Option<&str>,
+    wait: &mason_core::Wait,
+    from: u64,
+    to: u64,
+    end: u64,
+    r: &mut Replay,
+) {
     let (lo, hi) = (wait.since.0.max(from), end.min(to));
     if hi <= lo {
         return;
     }
-    let Some(p) = w
-        .tasks
-        .get(&wait.task)
-        .and_then(|t| w.projects.get(&t.project))
-    else {
+    let Some(p) = project else {
         return;
     };
     let e = r
         .wait_runs
-        .entry(p.name.clone())
+        .entry(p.to_string())
         .or_default()
         .entry(wait.class_name())
         .or_default();
@@ -791,9 +826,10 @@ impl Replayer {
                 }
             }
         }
-        if let Ok((next, _)) = reduce(w, event) {
-            close_waits(w, &next, from, to, at, r);
-            self.w = next;
+        // Advance the world in place: a refusal leaves it as it was.
+        let before = waits_of(w);
+        if reduce_in_place(&mut self.w, event).is_ok() {
+            close_waits(&before, &self.w, from, to, at, &mut self.r);
         }
     }
 
@@ -2408,7 +2444,15 @@ mod tests {
     /// One task, waiting three times: twice for a compile slot (old events, no class, texts that
     /// differ in position and holder) and once for the test suite (new event, with a class).
     fn waits_log() -> Replay {
+        waits_log_with(&[])
+    }
+
+    /// `waits_log` with `extra` events fed first.
+    fn waits_log_with(extra: &[mason_core::Event]) -> Replay {
         let mut rp = Replayer::new(0, 100_000);
+        for e in extra {
+            rp.feed(e);
+        }
         for e in [
             ev(
                 0,
@@ -2476,6 +2520,26 @@ mod tests {
             (10_000, 0)
         );
         assert_eq!(runs["test-suite"].count, 1);
+    }
+
+    #[test]
+    fn a_refused_event_leaves_the_replay_as_it_was() {
+        // An event for a task that was never filed is refused by the reducer; the world stays
+        // as it was, so every later number matches the log without it.
+        let refused = ev(
+            1,
+            EventKind::Admitted {
+                task: TaskId(99),
+                entry: None,
+            },
+        );
+        let (plain, with) = (waits_log(), waits_log_with(&[refused]));
+        assert_eq!(with.events, plain.events + 1);
+        assert_eq!(with.state_ms, plain.state_ms);
+        assert_eq!(with.wait_ms, plain.wait_ms);
+        assert_eq!(with.wait_runs["p"]["compile"].count, 2);
+        assert_eq!(with.wait_runs["p"]["test-suite"].count, 1);
+        assert_eq!(with.wait_runs["p"]["compile"].longest_ms, 10_000);
     }
 
     #[test]
