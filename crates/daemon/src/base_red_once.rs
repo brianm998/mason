@@ -47,6 +47,7 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
     let store = &d.store;
     let now = now_ms();
     let first = names[0];
+    let sig = crate::redfix::signature(first.0, c.tip);
     let fix = c.covering.or_else(|| {
         let _g = crate::basecheck::FILING
             .lock()
@@ -65,7 +66,19 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
         d.emit(EventKind::TaskFiled {
             project: pid,
             title: mason_testing::basered::title(first.0, short(c.tip), &error),
-            body: c.body.to_string(),
+            body: format!(
+                "{}\n\nTests of `{}` that fail at this tip:\n{}\n\n{}\n",
+                c.body.trim_end(),
+                first.0,
+                c.failing
+                    .get(first.0)
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("- `{t}`"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                crate::redfix::mark_line(&sig)
+            ),
             priority: Priority::Urgent,
             trust: TrustSource::Owner,
             explored: false,

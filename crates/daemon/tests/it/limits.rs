@@ -332,6 +332,7 @@ fn priority_orders_waiters_before_start_and_start_before_progress() {
             steps_remaining: steps,
             priority,
             started_at,
+            ..Default::default()
         })
     };
     b.lease_open_as("near, P2, young", &compile(), as_task(2, 2, 20));
