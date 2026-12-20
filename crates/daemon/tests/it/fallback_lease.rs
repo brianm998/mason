@@ -96,6 +96,7 @@ fn a_debts_fallback_run_goes_after_a_live_tasks_request() {
             steps_remaining: 40,
             priority: 9,
             started_at: 1,
+            ..Default::default()
         }),
     );
     drop(held);

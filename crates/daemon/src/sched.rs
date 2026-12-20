@@ -1333,7 +1333,7 @@ impl Drop for Lease {
 
 /// Where a task stands in the pipeline, for ranking a `mason run` made on its
 /// behalf.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     /// Steps left, for display; they do not order anything.
     pub steps_remaining: u32,
@@ -1341,6 +1341,8 @@ pub struct Standing {
     /// When the task was first admitted, in ms (#1273): the place every request of the task
     /// holds in every queue, among work of its priority.
     pub started_at: u64,
+    /// The task fixes a red on the base: its requests go ahead of all other pipeline work.
+    pub red_fix: bool,
 }
 
 /// The origin of a request made by a person at a terminal (s552).
@@ -4773,9 +4775,15 @@ impl Broker {
                 (s.steps_remaining, s.priority, s.started_at)
             });
             let rank = Rank::new(false, steps, priority, started, st.rank_seq, false);
+            let red = standing.is_some_and(|s| s.red_fix);
             // A develop step's ad-hoc run ranks after test steps and landings that want the
-            // same units, whatever its task's age (#1955).
-            if standing.is_some() && origin == Some(TASK_ORIGIN) {
+            // same units, whatever its task's age (#1955); a red fix's runs go ahead of all.
+            if red && origin == Some(TASK_ORIGIN) {
+                rank.red_fix().check()
+            } else if red {
+                rank.red_fix()
+            } else if standing.is_some() && origin == Some(TASK_ORIGIN) {
+                // Task work after test steps, not a debt payment (#3390).
                 rank.after_tests().check()
             } else {
                 rank
@@ -8412,6 +8420,7 @@ pub(crate) mod tests {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         let task = {

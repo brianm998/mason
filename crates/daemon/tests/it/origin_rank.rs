@@ -226,6 +226,7 @@ fn a_develop_step_run_ranks_after_a_test_step_for_the_same_unit() {
             steps_remaining: 1,
             priority: 1,
             started_at: 1,
+            ..Default::default()
         }),
         None,
         Some("task"),

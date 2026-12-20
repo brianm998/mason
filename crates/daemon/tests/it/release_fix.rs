@@ -503,3 +503,21 @@ fn a_canceled_fix_task_stops_the_loop() {
     assert_eq!(done.stopped.len(), 1);
     assert_eq!(rig.records().len(), 1);
 }
+
+#[test]
+fn the_release_fix_task_is_urgent_and_carries_both_markers() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.runner.start(&rig.job(on(2))).unwrap();
+    rig.pass(on(2));
+    let tasks = rig.fix_tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].priority, Priority::Urgent);
+    assert!(tasks[0].body.contains("release-fix-of:"));
+    let rec = &rig.records()[0];
+    assert_eq!(
+        mason_daemon::redfix::signature_of(&tasks[0].body),
+        Some(format!("release:{}@{}", rec.train, rec.build).as_str())
+    );
+    assert!(mason_daemon::redfix::is_red_fix(&tasks[0]));
+}
