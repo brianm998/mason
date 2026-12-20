@@ -6,7 +6,7 @@
 use crate::client::Daemon;
 use serde_json::{json, Map, Value};
 
-pub const COMMANDS: &str = "provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | label NAME \"TEXT\" | label NAME --clear | reload";
+pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | label NAME \"TEXT\" | label NAME --clear | reload";
 
 /// The settings `add` takes as `--key value` (underscores or hyphens), and how each is typed.
 const KEYS: &[(&str, Kind)] = &[
@@ -197,6 +197,22 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             );
         }
+        "models" => {
+            let name = match rest.as_slice() {
+                [n] => n.clone(),
+                [] => return Err("which account?".into()),
+                [.., x] => return Err(format!("unexpected argument {x:?}")),
+            };
+            let r = call("GET", &format!("/providers/{name}/models"), None)?;
+            print!(
+                "{}",
+                if json_out {
+                    format!("{r:#}\n")
+                } else {
+                    models_text(&r)
+                }
+            );
+        }
         "order" => {
             if rest.is_empty() {
                 return Err("name every account, first choice first: provider order A B C".into());
@@ -268,6 +284,51 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
         other => return Err(format!("provider {other}?\n  {COMMANDS}")),
     }
     Ok(0)
+}
+
+/// `provider models NAME` as text: the rows, then the adapter's models strongest first.
+pub fn models_text(r: &Value) -> String {
+    let s = |v: &Value, k: &str| v[k].as_str().unwrap_or("").to_string();
+    let mut out = format!("{} ({})\n", s(r, "account"), s(r, "adapter"));
+    if r["shared"].as_bool().unwrap_or(false) {
+        out += &format!("  {}\n", s(r, "sharedText"));
+    }
+    for row in r["rows"].as_array().into_iter().flatten() {
+        let label = if row["level"].as_str().unwrap_or("").is_empty() {
+            s(row, "tier")
+        } else {
+            format!("{} {}", s(row, "tier"), s(row, "level"))
+        };
+        let model = match s(row, "model") {
+            m if m.is_empty() => "CLI default".to_string(),
+            m => m,
+        };
+        let effort = match s(row, "effort") {
+            e if e.is_empty() => String::new(),
+            e => format!(", effort {e}"),
+        };
+        out += &format!("  {label:<16} {model}{effort}  [{}]", s(row, "source"));
+        for o in row["overrides"].as_array().into_iter().flatten() {
+            let m = s(o, "model");
+            let e = s(o, "effort");
+            out += &format!(
+                "  (project {}: {})",
+                s(o, "project"),
+                [m, e]
+                    .iter()
+                    .filter(|x| !x.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        out += "\n";
+    }
+    out += "models, strongest first:\n";
+    for m in r["models"].as_array().into_iter().flatten() {
+        out += &format!("  {}\n", s(m, "name"));
+    }
+    out
 }
 
 #[cfg(test)]
