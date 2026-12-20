@@ -552,11 +552,21 @@ fn host_queue_red_is_found_before_the_queue_and_never_queued() {
 }
 
 #[test]
-fn a_ci_mode_without_a_remote_or_ci_section_is_refused_naming_what_is_missing() {
+fn a_ci_mode_without_a_remote_or_ci_section_holds_landing_naming_what_is_missing() {
     let w = world("mode = \"direct-ci\"\n", &[]);
     let t = w.task("never", &[("x/n.txt", "1")]);
-    wait_state(&w.d, t, State::Failed, 60);
-    assert!(task_of(&w.d, t).failure.unwrap().contains("[ci]"));
+    // Decision 3127: the refused file fails nobody; a condition names what is missing.
+    let refusal = || {
+        w.d.landing()
+            .attention()
+            .into_iter()
+            .find(|(k, _, _)| k.ends_with(":config-refused"))
+            .map(|(_, _, text)| text)
+    };
+    wait_for("the hold", 60, || refusal().is_some());
+    assert!(refusal().unwrap().contains("[ci]"));
+    assert_ne!(state_of(&w.d, t), State::Failed);
+    assert!(task_of(&w.d, t).failure.is_none());
     let _ = Duration::from_secs(1);
 }
 

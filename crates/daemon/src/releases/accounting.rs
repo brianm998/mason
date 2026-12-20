@@ -76,6 +76,14 @@ pub struct Accounts {
 }
 
 impl Accounts {
+    /// Keep `snap` as `project`'s numbers until the next refresh.
+    pub fn put(&self, project: &str, snap: ProjectSnap) {
+        self.snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project.to_string(), snap);
+    }
+
     pub fn get(&self, project: &str) -> Option<ProjectSnap> {
         self.snap
             .lock()

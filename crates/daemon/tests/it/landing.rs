@@ -311,25 +311,40 @@ fn a_red_post_land_tier_freezes_landing_until_the_fix_lands() {
     wait_for("the ordinary task to land", 90, || w.landed(other));
 }
 
+/// The text of the project's refused-configuration condition, if one is raised (decision 3127).
+fn config_refusal(w: &W) -> Option<String> {
+    w.d.landing()
+        .attention()
+        .into_iter()
+        .find(|(k, _, _)| k.ends_with(":config-refused"))
+        .map(|(_, _, text)| text)
+}
+
 #[test]
-fn a_tier_that_names_ci_is_refused_with_a_pointer_to_the_ci_mode() {
+fn a_tier_that_names_ci_holds_landing_with_a_pointer_to_the_ci_mode() {
     let w = world(
         "mode = \"direct\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\nci = \"github\"\n",
         &[],
     );
     let t = w.task("never lands", &[("x/n.txt", "1")]);
-    wait_state(&w.d, t, State::Failed, 60);
-    let why = task_of(&w.d, t).failure.unwrap();
+    // Decision 3127: the refused file fails nobody; the task waits and a condition names the pointer.
+    wait_for("the hold", 60, || config_refusal(&w).is_some());
+    let why = config_refusal(&w).unwrap();
     assert!(why.contains("direct-ci"), "{why}");
+    assert_ne!(state_of(&w.d, t), State::Failed);
+    assert!(task_of(&w.d, t).failure.is_none());
     assert!(!w.on_main("x/n.txt"));
 }
 
 #[test]
-fn a_mode_that_needs_a_service_the_project_lacks_is_refused_naming_it() {
+fn a_mode_that_needs_a_service_the_project_lacks_holds_landing_naming_it() {
     let w = world("mode = \"pr-batch\"\n", &[]);
     let t = w.task("never lands", &[("x/n.txt", "1")]);
-    wait_state(&w.d, t, State::Failed, 60);
-    assert!(task_of(&w.d, t).failure.unwrap().contains("[host]"));
+    wait_for("the hold", 60, || config_refusal(&w).is_some());
+    assert!(config_refusal(&w).unwrap().contains("[host]"));
+    assert_ne!(state_of(&w.d, t), State::Failed);
+    assert!(task_of(&w.d, t).failure.is_none());
+    assert!(!w.on_main("x/n.txt"));
 }
 
 #[test]
