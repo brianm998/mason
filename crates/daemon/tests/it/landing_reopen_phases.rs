@@ -60,6 +60,11 @@ fn a_promoting_batch_finishes_after_a_restart() {
     // The base moved, or already holds the head: it verifies again.
     assert_eq!(reopen::promote_plan(false, false), PromotePlan::Reverify);
     assert_eq!(reopen::promote_plan(true, true), PromotePlan::Reverify);
+    // After a red round, with a task already landed or parked, the record is not enough.
+    let mut later = b.clone();
+    later.landed = "1".into();
+    let e = reopen::classify(&later, r.as_ref(), 10).unwrap_err();
+    assert!(e.contains("promoting after a red round"), "{e}");
     // A forced batch kept no record and is still abandoned, saying so.
     let forced = unfinished(&s, "promoting", "skipped:forced");
     let e = reopen::classify(&forced, s.batch_resume(forced.id).unwrap().as_ref(), 10).unwrap_err();

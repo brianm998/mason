@@ -192,6 +192,15 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
             ));
         }
     }
+    // A batch promoting after a red round (early landing, #1396, or a fix) holds in memory what
+    // it landed and parked; a restart would lose that, so only a plain first promotion reopens.
+    if b.phase == "promoting" && (b.round > 1 || !b.landed.is_empty() || !b.parked.is_empty()) {
+        return Err(
+            "it was promoting after a red round, with tasks already landed or parked that a \
+             reopened batch would not remember"
+                .to_string(),
+        );
+    }
     let r = resume.ok_or(
         "it has no resume record (none was written by this or an older daemon, or it was pruned)",
     )?;
@@ -461,6 +470,7 @@ mod tests {
             slot: 1,
         };
         assert!(classify(&row("promoting", 1), Some(&r), 5).is_ok());
+        assert!(classify(&row("promoting", 2), Some(&r), 5).is_err());
         let e = classify(&row("forming", 1), Some(&r), 5).unwrap_err();
         assert!(e.contains("next batch"), "{e}");
         let e = classify(&row("sideways", 1), Some(&r), 5).unwrap_err();
