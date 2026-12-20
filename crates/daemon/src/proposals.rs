@@ -337,6 +337,10 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
     evidence_ok(&f.evidence)?;
     // Where a task runs is the owner's choice: an agent's filing cannot claim it (#699).
     mason_definition::filing::refuse_run_on_claim(&mason_definition::filing::parse(&f.body))?;
+    // The testing level is accepted from an agent's filing; `testing_override` is not (#3302).
+    let parsed = mason_definition::filing::parse(&f.body);
+    mason_definition::filing::testing_override_claim(&parsed, false)?;
+    let level = mason_definition::filing::testing_claim(&parsed)?;
     let w = d.world().map_err(|e| e.to_string())?;
     let working = d.project(f.project).ok_or("no such project")?;
     let cfg_here = working.proposals();
@@ -589,6 +593,7 @@ fn file_as(d: &Arc<Daemon>, f: &Filing, filer: Filer) -> Result<Filed, String> {
             }
         })
         .ok_or("the task was not created")?;
+    let _ = crate::http::record_testing(d, task.0, level, false, "agent");
     d.store
         .put_proposal(&ProposalRow {
             task: task.0,
