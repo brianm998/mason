@@ -123,6 +123,7 @@ fn gated(rec: &Path, args: Value) -> Value {
 }
 
 fn rig(turn: impl FnOnce(&Path) -> Value, failing: bool) -> R {
+    // A failing world lets the scheduler claim; the others place their tasks themselves.
     let rec = tempfile::tempdir().unwrap();
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([turn(rec.path())]);
@@ -149,7 +150,9 @@ fn rig(turn: impl FnOnce(&Path) -> Value, failing: bool) -> R {
         c.auto_retry_tick = Duration::from_secs(3600);
     });
     diagcause::set_source(&d, Arc::new(NoCi));
-    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    if !failing {
+        mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    }
     // A failed release build, the problem the sessions look at.
     let pid = d.project_id_by_name("scratch").unwrap();
     for kind in [
@@ -243,28 +246,14 @@ impl R {
             json!({"option": option, "route": route, "context": "mind the tests"}),
         )
     }
-    fn filed_since(&self, before: u64) -> Vec<Task> {
-        let mut v: Vec<Task> = self
-            .d
-            .world()
-            .unwrap()
-            .tasks
-            .values()
-            .filter(|t| t.id.0 > before)
-            .cloned()
-            .collect();
+    /// The tasks filed after the first `before` (task numbers start at 0).
+    fn filed_since(&self, before: usize) -> Vec<Task> {
+        let mut v: Vec<Task> = self.d.world().unwrap().tasks.values().cloned().collect();
         v.sort_by_key(|t| t.id.0);
-        v
+        v.split_off(before.min(v.len()))
     }
-    fn top(&self) -> u64 {
-        self.d
-            .world()
-            .unwrap()
-            .tasks
-            .keys()
-            .map(|t| t.0)
-            .max()
-            .unwrap_or(0)
+    fn top(&self) -> usize {
+        self.d.world().unwrap().tasks.len()
     }
     fn overrides(&self, t: &Task) -> Vec<(String, String)> {
         self.d.store.task_overrides(t.id.0).unwrap()
