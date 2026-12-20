@@ -1040,7 +1040,7 @@ mod tests {
         write(&d.path().join(SMOKE_FILE), "-p mason-core --lib\n");
         write(
             &d.path().join(REGRESSION_FILE),
-            "-p mason-engine --lib -- once::tests::went_red\n",
+            "-p lonely --lib -- once::tests::went_red\n",
         );
         git_init(&d);
         d
@@ -1091,7 +1091,7 @@ mod tests {
         assert_eq!(
             r,
             Ok(LevelRun::Whole {
-                regression: vec!["-p mason-engine --lib -- once::tests::went_red".to_string()]
+                regression: vec!["-p lonely --lib -- once::tests::went_red".to_string()]
             })
         );
     }
