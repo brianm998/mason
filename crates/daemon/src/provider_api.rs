@@ -247,7 +247,7 @@ pub fn set_tier_model_with(
         effort = None;
     } else if let Some(e) = effort.clone() {
         if let Some(info) = model_efforts.iter().find(|i| i.slug == model) {
-            if !info.efforts.is_empty() && !info.efforts.iter().any(|x| *x == e) {
+            if !info.efforts.is_empty() && !info.efforts.contains(&e) {
                 note = format!("{model} does not take effort {e}; the effort was dropped");
                 effort = None;
             }
