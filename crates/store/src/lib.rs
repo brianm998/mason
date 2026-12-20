@@ -4429,6 +4429,29 @@ impl Store {
         })
     }
 
+    /// Delete the base-red rows of the tasks `keep` refuses (ended or unknown ones). Returns the
+    /// tasks whose row went.
+    pub fn prune_base_reds(
+        &self,
+        keep: impl Fn(u64) -> bool + Send + 'static,
+    ) -> Result<Vec<u64>, StoreError> {
+        self.write(move |c| {
+            let tasks: Vec<i64> = {
+                let mut q = c.prepare("SELECT task FROM base_red ORDER BY task")?;
+                let rows = q.query_map([], |r| r.get::<_, i64>(0))?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let mut gone = vec![];
+            for t in tasks {
+                if !keep(t as u64) {
+                    c.execute("DELETE FROM base_red WHERE task = ?1", params![t])?;
+                    gone.push(t as u64);
+                }
+            }
+            Ok(gone)
+        })
+    }
+
     pub fn put_explore_close(&self, c: &ExploreClose) -> Result<(), StoreError> {
         let c = c.clone();
         self.write(move |db| {
@@ -9390,6 +9413,28 @@ mod published_world_tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("store.db")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn prune_base_reds_drops_the_rows_the_filter_refuses_and_keeps_the_rest() {
+        let (_d, s) = open();
+        for task in [5u64, 6, 7] {
+            s.put_base_red(&BaseRedWait {
+                task,
+                suite: "unit".into(),
+                kind: "build".into(),
+                first_error: "boom".into(),
+                base: "abc".into(),
+                text: String::new(),
+                at_ms: 1,
+            })
+            .unwrap();
+        }
+        let gone = s.prune_base_reds(|t| t == 6).unwrap();
+        assert_eq!(gone, vec![5, 7]);
+        let left: Vec<u64> = s.base_reds().unwrap().iter().map(|b| b.task).collect();
+        assert_eq!(left, vec![6]);
+        assert!(s.prune_base_reds(|_| true).unwrap().is_empty());
     }
 
     #[test]
