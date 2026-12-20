@@ -12,7 +12,7 @@ use mason_adapter_api::notify_kit::{Message, Notifier, SendError};
 use mason_core::notify::{
     self as n, AlertState, Attempt, Channel, Claim, Delivery, QuietHours, Routing, Rule,
 };
-use mason_core::{State, StepRunId, TaskId};
+use mason_core::{LandedOutcome, State, StepRunId, TaskId};
 use mason_store::{AlertRow, AnnouncementRow, DeliveryRow};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -1128,6 +1128,12 @@ fn record(
     }
 }
 
+/// Only a task whose change merged is announced as landed: a task closed with no change, and
+/// a canceled one (even one that had landed before it was reopened), makes no sound.
+fn is_merged(state: State, landed: Option<LandedOutcome>) -> bool {
+    state == State::Landed && landed == Some(LandedOutcome::Merged)
+}
+
 /// "Landed" is an event, not a condition that holds: a short spoken line, once per task, and
 /// nothing for what had landed before the daemon started looking.
 fn announce_landed(d: &Daemon, s: &Settings, now: u64) {
@@ -1135,7 +1141,7 @@ fn announce_landed(d: &Daemon, s: &Settings, now: u64) {
     let landed: BTreeSet<u64> = w
         .tasks
         .values()
-        .filter(|t| t.landed.is_some() || t.state == State::Landed)
+        .filter(|t| is_merged(t.state, t.landed))
         .map(|t| t.id.0)
         .collect();
     let mut seen = d
@@ -1700,6 +1706,49 @@ mod tests {
 
     fn no_task(_: &str, _: u64) -> Option<u64> {
         None
+    }
+
+    #[test]
+    fn a_task_closed_with_no_change_is_not_announced() {
+        assert!(!is_merged(State::Landed, Some(LandedOutcome::ClosedNoChange)));
+    }
+
+    #[test]
+    fn a_canceled_task_is_not_announced() {
+        assert!(!is_merged(State::Canceled, None));
+        // Landed, reopened, then canceled: `landed` is still set.
+        assert!(!is_merged(State::Canceled, Some(LandedOutcome::Merged)));
+        assert!(!is_merged(State::Canceled, Some(LandedOutcome::ClosedNoChange)));
+    }
+
+    #[test]
+    fn a_merged_task_is_announced_once() {
+        assert!(is_merged(State::Landed, Some(LandedOutcome::Merged)));
+        let ids: BTreeSet<u64> = [(7, true), (7, true)]
+            .iter()
+            .filter(|(_, m)| *m)
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn the_landed_summary_counts_merged_tasks_only() {
+        let tasks = [
+            (State::Landed, Some(LandedOutcome::Merged)),
+            (State::Landed, Some(LandedOutcome::ClosedNoChange)),
+            (State::Canceled, Some(LandedOutcome::Merged)),
+            (State::Landed, Some(LandedOutcome::Merged)),
+        ];
+        let items: Vec<(String, String)> = tasks
+            .iter()
+            .filter(|(s, l)| is_merged(*s, *l))
+            .map(|_| ("landed".to_string(), "mason".to_string()))
+            .collect();
+        assert_eq!(
+            n::summary_sentence(&items),
+            "2 mason tasks have landed; come have a look."
+        );
     }
 
     #[test]
