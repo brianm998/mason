@@ -480,6 +480,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     _ => None,
                 },
                 hold_on: hold_on.clone(),
+                base_red: match &t.activity {
+                    Activity::Waiting(WaitReason::On(on)) => health::base_red_wait(on),
+                    _ => None,
+                },
                 never_starts: wait
                     .as_deref()
                     .filter(|w| w.contains("can never start here"))
@@ -507,6 +511,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     ci_progress_ms: 0,
                     provider_pause: None,
                     hold_on: None,
+                    base_red: None,
                     never_starts: None,
                 });
             }

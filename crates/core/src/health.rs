@@ -186,6 +186,14 @@ pub struct TaskFact {
     /// The step waits for a slot that can never be granted (`can never start here: ...`): an
     /// operator config change ends it, so it is no stuck:task.
     pub never_starts: Option<String>,
+    /// The task waits on a base that is red with a fix task: the wait text
+    /// (`` `<suite>` is red on <sha> too: ... (fix: task #N) ``). Nothing is silent or stuck.
+    pub base_red: Option<String>,
+}
+
+/// The wait text when `on` is a base-red wait, else `None`.
+pub fn base_red_wait(on: &str) -> Option<String> {
+    (crate::wait_class(on, None) == "base-red").then(|| on.to_string())
 }
 
 /// The account of a wait text that names a provider pause (`waiting for <account>: paused by …`).
@@ -599,6 +607,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             ));
             continue;
         }
+        if let Some(text) = &t.base_red {
+            out.push(f(
+                format!("wait-base-red:{}", t.id),
+                "wait",
+                Severity::Note,
+                format!("#{} is {} and waits on a red base: {text}", t.id, t.state),
+                vec![format!(
+                    "no progress for {} min, not counted as silent or stuck",
+                    mins(t.silent_ms)
+                )],
+            ));
+            continue;
+        }
         if let Some(text) = &t.hold_on {
             out.push(f(
                 format!("wait-owner:{}", t.id),
@@ -885,6 +906,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 || k.pool_only_wait
                 || k.grant_wait
                 || k.provider_pause.is_some()
+                || k.base_red.is_some()
         });
         let limit = if task.is_some_and(|k| k.suites_running) {
             l.suites_silent_ms
@@ -1362,6 +1384,7 @@ mod tests {
             provider_pause: None,
             hold_on: None,
             never_starts: None,
+            base_red: None,
         };
         let x = |t: TaskFact, rounds: u32| Facts {
             tasks: vec![t],
@@ -1423,6 +1446,7 @@ mod tests {
                 provider_pause: None,
                 hold_on: None,
                 never_starts: None,
+                base_red: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1543,6 +1567,7 @@ mod tests {
                 provider_pause: None,
                 hold_on: None,
                 never_starts: None,
+                base_red: None,
             }],
             rounds: vec![RoundFact {
                 task: 5,
@@ -1601,6 +1626,7 @@ mod tests {
                 provider_pause: None,
                 hold_on: None,
                 never_starts: None,
+                base_red: None,
             }],
             load_pct: Some(40),
             ..Default::default()
@@ -1631,6 +1657,7 @@ mod tests {
             provider_pause: None,
             hold_on: None,
             never_starts: None,
+            base_red: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1885,6 +1912,7 @@ mod tests {
             provider_pause: None,
             hold_on: None,
             never_starts: None,
+            base_red: None,
         };
         let x = Facts {
             tasks: vec![t.clone()],
@@ -1930,6 +1958,7 @@ mod tests {
             provider_pause: None,
             hold_on: None,
             never_starts: None,
+            base_red: None,
         };
         let x = |t: &TaskFact| Facts {
             tasks: vec![t.clone()],
@@ -2209,6 +2238,7 @@ mod tests {
             provider_pause: None,
             hold_on: None,
             never_starts: None,
+            base_red: None,
         }
     }
 
@@ -2650,5 +2680,44 @@ mod tests {
             ..Default::default()
         };
         assert!(cannot_land(&z, &l()).unwrap().contains("launch"));
+    }
+
+    #[test]
+    fn a_base_red_wait_is_named_not_silent() {
+        let text = "`ios-unit` is red on 86cd53c392 too: x (fix: task #3344)";
+        let t = TaskFact {
+            id: 9,
+            state: "testing".into(),
+            is_step: true,
+            in_state_ms: 188 * MIN,
+            silent_ms: 188 * MIN,
+            base_red: Some(text.into()),
+            ..Default::default()
+        };
+        let x = Facts {
+            tasks: vec![t],
+            silent_hosts: vec![(9, 188 * MIN)],
+            ..Default::default()
+        };
+        let out = judge(&x, &l());
+        let ks = keys(&out);
+        assert!(ks.contains(&"wait-base-red:9".to_string()), "{ks:?}");
+        for p in [
+            "stuck:host:9",
+            "stuck:task:9",
+            "stuck:long:9",
+            "stuck:wait:9",
+        ] {
+            assert!(!ks.contains(&p.to_string()), "{ks:?}");
+        }
+        assert!(out.iter().any(|f| f.summary.contains("task #3344")));
+    }
+
+    #[test]
+    fn base_red_wait_only_names_a_red_base() {
+        assert!(base_red_wait("`ios-unit` is red on 86cd53c392 too: x").is_some());
+        assert!(base_red_wait("compile slot").is_none());
+        assert!(base_red_wait("Waiting for the machine").is_none());
+        assert!(base_red_wait("waiting for claude: paused by brian").is_none());
     }
 }
