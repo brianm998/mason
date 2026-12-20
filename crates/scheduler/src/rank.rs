@@ -159,6 +159,8 @@ pub struct Rank {
     guaranteed: bool,
     /// Work that has no host but a node.
     node_only: bool,
+    /// A repay task's run (#3301): task work that pays a debt, counted in the debt budget.
+    repay: bool,
 }
 
 impl Rank {
@@ -190,6 +192,7 @@ impl Rank {
             order: ClassOrder::default(),
             guaranteed: false,
             node_only: false,
+            repay: false,
         }
         .recompute()
     }
@@ -316,6 +319,25 @@ impl Rank {
     /// Is this work that no host but a node can take?
     pub fn is_node_only(&self) -> bool {
         self.node_only
+    }
+
+    /// The same rank for a repay task's run (#3301): it keeps its place as task work and is
+    /// counted in the debt budget ([`Rank::is_owed`]).
+    pub fn repaying(mut self) -> Rank {
+        if !self.interactive() {
+            self.repay = true;
+        }
+        self
+    }
+
+    /// Is this a repay task's run?
+    pub fn is_repay(&self) -> bool {
+        !self.interactive() && self.repay
+    }
+
+    /// Is this work that pays a debt: a debt payment or a repay task's run?
+    pub fn is_owed(&self) -> bool {
+        self.is_debt() || self.is_repay()
     }
 
     /// Is this a debt payment's rank?
