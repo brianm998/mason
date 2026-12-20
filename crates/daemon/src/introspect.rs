@@ -1197,9 +1197,11 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                     continue;
                 };
                 let mut after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
-                // The fix's own landing attempt is stamped in the same millisecond
-                // as the Landed event; it is no evidence about the fix.
-                after_stats.attempts.retain(|a| a.at > landed_at);
+                // The fix's own landing attempt is written apart from the Landed event, so it
+                // can be stamped after it; it is no evidence about the fix.
+                after_stats
+                    .attempts
+                    .retain(|a| a.at > landed_at && !(a.task == f.task && a.step == "land"));
                 if f.metric == "duration_median_ms" {
                     after_stats.durations =
                         crate::timings::durations(d, &f, landed_at.saturating_add(1), now);
