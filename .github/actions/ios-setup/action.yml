@@ -4,36 +4,18 @@ description: Pin Xcode, install XcodeGen and cache XcodeGen and SwiftPM for the 
 runs:
   using: composite
   steps:
-    # One Xcode for ios.yml and ios-testflight.yml: the newest release Xcode 26 or later on the
-    # runner image (Xcode_<major>[.<minor>[.<patch>]].app; betas and release candidates carry a
-    # suffix and are skipped). It moves to Xcode 27 once the image has it, which App Store Connect
-    # requires from April 2027 (ITMS-90725). Never older than 26: Xcode 16.4 segfaulted in SILGen
-    # on the Release build (docs/decisions/2300). Fails loudly if the image has none.
+    # One Xcode for ios.yml and ios-testflight.yml: Xcode 27.2, pinned in one place (XCODE_VERSION).
+    # App Store Connect requires the iOS 27 SDK from April 2027 (ITMS-90725). The runner label is
+    # `xcode-27` (not macos-26); the image also has 27.0, 27.1 (default) and 27.3 (release
+    # candidate), so the version is explicit rather than "newest". Fails loudly if it is absent.
     - name: Select Xcode
       shell: bash
+      env:
+        XCODE_VERSION: "27.2"
       run: |
         set -euo pipefail
-        xcode=""
-        best=""
-        for d in /Applications/Xcode_*.app; do
-          test -d "$d" || continue
-          v=${d#/Applications/Xcode_}
-          v=${v%.app}
-          case "$v" in
-            [0-9]*) ;;
-            *) continue ;;
-          esac
-          case "$v" in
-            *[!0-9.]*) continue ;;
-          esac
-          major=${v%%.*}
-          test "$major" -ge 26 || continue
-          if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$v" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$v" ]; then
-            best="$v"
-            xcode="$d"
-          fi
-        done
-        test -n "$xcode" || { echo "no release Xcode 26 or later on this runner image" >&2; ls /Applications | grep -i xcode >&2 || true; exit 1; }
+        xcode="/Applications/Xcode_${XCODE_VERSION}.app"
+        test -d "$xcode" || { echo "$xcode is not on this runner image" >&2; ls -d /Applications/Xcode* >&2 || true; exit 1; }
         sudo xcode-select -s "$xcode/Contents/Developer"
         xcodebuild -version
         echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
