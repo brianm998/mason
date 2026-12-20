@@ -40,13 +40,25 @@ pub fn facts(d: &Daemon, w: &World, t: &Task) -> Facts {
 pub fn facts_at(d: &Daemon, w: &World, t: &Task, now: u64) -> Facts {
     let batch = d.landing.in_batch(t.id).then(|| batch_of(d, t));
     let queued_to_land = d.landing.queued(t.project).contains(&t.id);
+    let waiting = waiting(d, t);
+    let live = live(d, w, t.id, now);
+    // How long a testing step has had nothing behind it: its open run's age (#3297).
+    let silent_ms = if t.state == State::Testing && waiting.is_none() && live.is_none() {
+        w.open_run(t.id)
+            .and_then(|r| w.step_runs.get(&r))
+            .map_or(0, |r| now.saturating_sub(r.started_at.0))
+    } else {
+        0
+    };
     Facts {
         task: t.id.0,
         state: t.state,
         batch,
         queued_to_land,
-        waiting: waiting(d, t),
-        live: live(d, w, t.id, now),
+        waiting,
+        live,
+        silent_ms,
+        silent_limit_ms: d.cfg.health.limits.stuck_min_ms,
     }
 }
 
