@@ -98,7 +98,6 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
             ..Default::default()
         })
         .unwrap();
-<<<<<<< HEAD
     let landed = landed_at(d, t);
     for i in 0..6 {
         d.store
@@ -106,18 +105,6 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
             .unwrap();
     }
     wait_past(landed + 10);
-=======
-    // Order the attempts by the recorded landing time, not by sleeping.
-    let landed_at = introspect::replay(d, 0, now_ms()).lands[&t.0].0;
-    wait_for("the clock to pass the landing", 10, || {
-        now_ms() > landed_at + 10
-    });
-    for i in 0..6 {
-        d.store
-            .record_attempt(&permanent_retry(t.0, landed_at + 1 + i))
-            .unwrap();
-    }
->>>>>>> origin/develop
     let out = introspect::close_loops(d);
     let seen = attempts_text(d);
     assert_eq!(out.len(), 1, "{out:?} attempts {seen}");
