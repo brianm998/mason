@@ -4052,7 +4052,9 @@ fn parked_at_head(d: &Daemon, batch: u64, task: u64, now_head: Option<&str>) -> 
     }
 }
 
-/// The task's risk class (#3025): never when its test step was skipped (#3011's check), iffy when
+/// The task's risk class (#3025): never when its test step was skipped (#3011's check; this is
+/// the batch path, where a skipped task still goes alone: under `verify = "after"` it lands
+/// alone before it gets here, #3373), iffy when
 /// a batch sent it back before, a resolver resolved its conflict, or it changes the landing code.
 pub fn risk_of(
     d: &Daemon,
@@ -4110,6 +4112,26 @@ fn untested_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
     (!landing_only).then_some(id)
 }
 
+/// The open debt that skips the task's whole test step (`step:test` or `tests:all`), if it has
+/// one and it is not a landing-only pause. Such a task has no test result to go stale, so it may
+/// land alone (#3373). A task that ran its direct tests and owes the rest (`tests:list`) is not
+/// one.
+fn owner_skip_debt(d: &Daemon, pid: ProjectId, task: TaskId) -> Option<u64> {
+    let def = d.current_def(pid);
+    let step = def
+        .steps
+        .iter()
+        .find(|s| s.kind == mason_definition::StepType::Test)?;
+    let id = crate::suites::skip_for(d, task, "", &step.name)?;
+    let landing_only = d
+        .store
+        .open_debt_snapshot()
+        .ok()
+        .and_then(|s| s.reasons.get(&id).map(|r| crate::testing_pause::landing_only_reason(r)))
+        .unwrap_or(false);
+    (!landing_only).then_some(id)
+}
+
 /// Whether the "not landed alone" line for this task and head is new: true once per pair, so a
 /// task that waits does not log it every tick (#3130).
 pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
@@ -4121,7 +4143,7 @@ pub fn not_alone_first(d: &Daemon, task: u64, head: &str) -> bool {
 
 /// May this task land alone, with only the cheap tiers, under `verify = "after"`? `Ok` when its
 /// head sits on the base's current tip, or the base moved only in files the task does not touch
-/// (and none that shifts every build). `Err` says why not, and the task goes through the batch
+/// (and none that shifts every build), or its test step was skipped (nothing to go stale). `Err` says why not, and the task goes through the batch
 /// path as it would under `verify = "before"`.
 fn qualifies_alone(
     d: &Daemon,
@@ -4132,8 +4154,14 @@ fn qualifies_alone(
     if cfg.verify != config::Verify::After {
         return Err("verify is \"before\"".into());
     }
-    if let Some(debt) = untested_debt(d, pid, w.task) {
-        return Err(format!("its test step was skipped (debt #{debt})"));
+    // A task whose whole test step was skipped has no test result to go stale: it lands alone
+    // whatever the base moved in, and its post-land run owes and pays the skipped suites (#3373).
+    // One that ran only its direct tests and owes the rest still counts as untested here.
+    let skipped = owner_skip_debt(d, pid, w.task).is_some();
+    if !skipped {
+        if let Some(debt) = untested_debt(d, pid, w.task) {
+            return Err(format!("its test step was skipped (debt #{debt})"));
+        }
     }
     if cfg.mode != config::Mode::Direct {
         return Err("only the direct mode lands alone".into());
@@ -4155,7 +4183,7 @@ fn qualifies_alone(
         .map_err(|e| e.to_string())?
         .trim()
         .to_string();
-    if mb == tip {
+    if mb == tip || skipped {
         return Ok(());
     }
     // The base moved since the task was tested.
@@ -4475,7 +4503,9 @@ fn form_and_start(
                     continue;
                 }
                 // `verify = "after"`: a task tested on the base as it is lands alone, now.
-                if cfg.verify == config::Verify::After && freeze.is_none() {
+                // A task the freeze does not hold (the check above) may land alone under it too
+                // (#3373).
+                if cfg.verify == config::Verify::After {
                     match qualifies_alone(d, pid, &cfg, w) {
                         Ok(()) => {
                             solos.push(w.clone());
