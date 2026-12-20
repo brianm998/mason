@@ -300,6 +300,9 @@ mason: command-line client for the MASON pipeline
   mason project reload [--project P]      re-read ~/.config/mason/projects/P.toml, no restart
   mason project set --project P KEY VALUE  change one setting (e.g. max_in_flight 10, the tasks in flight not counting those waiting to land; VALUE `none` unsets it); applies at once
   mason project rename OLD NEW [--yes]    rename a project and keep its history (lists first without --yes)
+  mason project fix P KEY                 start a strong-tier diagnosis of a red problem (the Fix button)
+  mason project answer P KEY OPTION [--route tasks|deep|strong] [--context TEXT]
+                                          answer a problem's card; a code change goes by the route
   mason project show NAME                 the adapters a project runs on and the protections of each
   mason extension list|show|approve [NAME] [--project P]   project extensions; approving is the owner's
   mason intake list [--project P] [--all] [--json]   open issues MASON did not take that you may want to look at, with why (--all adds counts)
@@ -1725,7 +1728,7 @@ fn main() {
         "project" => {
             let sub = a
                 .pos()
-                .unwrap_or_else(|| die("project what? reload, rename or problems"));
+                .unwrap_or_else(|| die("project what? reload, rename, problems, fix or answer"));
             if sub == "problems" {
                 // Every red problem of a project and who is on it (task 3290).
                 let project = a
@@ -1764,6 +1767,56 @@ fn main() {
                         }
                     );
                 }
+                return;
+            }
+            if sub == "fix" {
+                // The Fix button: a strong-tier diagnosis of one red problem (task 3292).
+                let project = a
+                    .pos()
+                    .unwrap_or_else(|| die("which project? mason project fix PROJECT KEY"));
+                let key = a
+                    .pos()
+                    .unwrap_or_else(|| die("which problem? mason project fix PROJECT KEY (see `mason project problems`)"));
+                finish(&a);
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/problems/{key}/diagnose"),
+                    None,
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                println!("{project}: diagnosing {key}");
+                return;
+            }
+            if sub == "answer" {
+                // Answer a project problem's card: an option, and for a code change its route.
+                let route = a.opt("--route");
+                let context = a.opt("--context");
+                let project = a.pos().unwrap_or_else(|| {
+                    die("which project? mason project answer PROJECT KEY OPTION")
+                });
+                let key = a.pos().unwrap_or_else(|| {
+                    die("which problem? mason project answer PROJECT KEY OPTION")
+                });
+                let option = a
+                    .pos()
+                    .unwrap_or_else(|| die("which option? its number on the card, from 1"));
+                finish(&a);
+                if let Some(r) = &route {
+                    if !["tasks", "deep", "strong"].contains(&r.as_str()) {
+                        die("--route is tasks, deep or strong");
+                    }
+                }
+                let r = or_die(d.call(
+                    "POST",
+                    &format!("/projects/{project}/problems/{key}/answer"),
+                    Some(&json!({"option": option, "route": route, "context": context})),
+                ));
+                if json_out {
+                    return println!("{r:#}");
+                }
+                println!("{project}: {}", r["said"].as_str().unwrap_or("done"));
                 return;
             }
             if sub == "rename" {

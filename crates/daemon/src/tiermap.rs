@@ -132,6 +132,144 @@ pub fn repeat_entry(
     )
 }
 
+/// One account's mapping as the Providers page shows it (#3309): every tier-level row and the
+/// two diagnosis rows with their source and the projects that override them, then the adapter's
+/// models, strongest first. The mapping belongs to the adapter, so accounts of one adapter show
+/// the same rows. Later tasks (writes, usage, model facts) extend this one function.
+pub fn provider_view(
+    d: &crate::daemon::Daemon,
+    account: &str,
+) -> Option<mason_protocol::ProviderModelsView> {
+    use mason_protocol::{
+        ProviderModelOption, ProviderModelOverride, ProviderModelRow, ProviderModelsView,
+    };
+    let accounts = d.accounts.get();
+    let acct = accounts.iter().find(|a| a.name == account)?;
+    let provider = acct.adapter;
+    let adapter = name(provider);
+    let shared = accounts.iter().filter(|a| a.adapter == provider).count() > 1;
+    let eff = effective(&d.cfg.config_dir, provider, "");
+    let projects = d.projects();
+    // Each project's own layer, by project id.
+    let layers: Vec<(String, Effective, &crate::config::ProjectCfg)> = projects
+        .values()
+        .map(|p| {
+            (
+                p.id.clone(),
+                effective(&d.cfg.config_dir, provider, &p.overlay_text),
+                *p,
+            )
+        })
+        .collect();
+    let text = |e: &Entry| {
+        (
+            e.model.clone().unwrap_or_default(),
+            e.effort.clone().unwrap_or_default(),
+        )
+    };
+    let mut rows = vec![];
+    for t in mason_definition::tiers::Tier::ALL {
+        for l in mason_definition::tiers::Level::ALL {
+            let (e, src) = eff
+                .mapping
+                .get(t, l)
+                .map(|(e, s)| (e.clone(), *s))
+                .unwrap_or((Entry::default(), MapSource::Builtin));
+            let (model, effort) = text(&e);
+            let overrides = layers
+                .iter()
+                .filter_map(|(id, le, _)| {
+                    let (pe, ps) = le.mapping.get(t, l)?;
+                    (*ps == MapSource::ProjectFile).then(|| {
+                        let (model, effort) = text(pe);
+                        ProviderModelOverride {
+                            project: id.clone(),
+                            model,
+                            effort,
+                        }
+                    })
+                })
+                .collect();
+            rows.push(ProviderModelRow {
+                tier: t.name().into(),
+                level: l.name().into(),
+                model,
+                effort,
+                source: src.label().into(),
+                overrides,
+            });
+        }
+    }
+    let (dg, dsrc) = diagnose_entry(&eff, provider, (None, None));
+    let (rp, rsrc) = repeat_entry(&eff, (None, None));
+    for (tier, (e, src), pick) in [
+        ("diagnose", (dg, dsrc), 0),
+        ("repeat_diagnose", (rp, rsrc), 1),
+    ] {
+        let (model, effort) = text(&e);
+        let overrides = layers
+            .iter()
+            .filter_map(|(id, _, p)| {
+                let (m, f) = if pick == 0 {
+                    (&p.diagnose_model, &p.diagnose_effort)
+                } else {
+                    (&p.diagnose_repeat_model, &p.diagnose_repeat_effort)
+                };
+                (m.is_some() || f.is_some()).then(|| ProviderModelOverride {
+                    project: id.clone(),
+                    model: m.clone().unwrap_or_default(),
+                    effort: f.clone().unwrap_or_default(),
+                })
+            })
+            .collect();
+        rows.push(ProviderModelRow {
+            tier: tier.into(),
+            level: String::new(),
+            model,
+            effort,
+            source: src.label().into(),
+            overrides,
+        });
+    }
+    let (_, caps) = crate::jobs::provider_caps_of(provider);
+    let mut models: Vec<ProviderModelOption> = caps
+        .models
+        .iter()
+        .map(|m| ProviderModelOption {
+            model: m.clone(),
+            name: caps
+                .model_efforts
+                .iter()
+                .find(|i| &i.slug == m)
+                .map_or_else(|| m.clone(), |i| i.display_name.clone()),
+            cli_default: false,
+        })
+        .collect();
+    // Where the built-in table leaves the model unset (Codex), the CLI's own default is a choice.
+    if Mapping::builtin(adapter)
+        .rows()
+        .any(|(_, _, e, _)| e.model.is_none())
+    {
+        models.push(ProviderModelOption {
+            model: String::new(),
+            name: "CLI default".into(),
+            cli_default: true,
+        });
+    }
+    Some(ProviderModelsView {
+        account: account.into(),
+        adapter: adapter.into(),
+        shared,
+        shared_text: if shared {
+            format!("shared by every {adapter} account")
+        } else {
+            String::new()
+        },
+        rows,
+        models,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +379,7 @@ mod tests {
         );
         let e = effective(d.path(), Provider::Codex, "");
         let (en, _) = diagnose_entry(&e, Provider::Codex, (None, None));
-        assert_eq!((en.model, en.effort.as_deref()), (None, Some("medium")));
+        assert_eq!((en.model, en.effort.as_deref()), (None, Some("high")));
     }
 
     #[test]

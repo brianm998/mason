@@ -6547,8 +6547,21 @@ impl Runner {
             // none, means what is running is not for this tree: it starts over in a new round.
             let mut resumed = false;
             let asm = match reopen.take() {
-                Some(o) if rounds == o.round.max(1) as usize && stack.is_none() => {
-                    let there = git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
+                Some(o) if rounds == o.round.max(1) as usize => {
+                    // A stacked batch's tree holds its parent's commits, which may not exist now:
+                    // it is assembled again. A promoting one finishes only on a fast-forward of
+                    // the base that does not hold its head yet (#3346).
+                    let promotable = !o.promoting || {
+                        let tip = git::rev_parse(&p.path, &batch.base_ref()).unwrap_or_default();
+                        crate::reopen::promote_plan(
+                            !tip.is_empty() && git::is_ancestor(&p.path, &tip, &o.head),
+                            !tip.is_empty() && git::is_ancestor(&p.path, &o.head, &tip),
+                        ) == crate::reopen::PromotePlan::Finish
+                    };
+                    let there = o.stacked_on.is_none()
+                        && stack.is_none()
+                        && promotable
+                        && git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
                         && git::rev_parse(&p.path, &int_branch).ok().as_deref() == Some(&o.head)
                         && active.len() == o.tasks.len();
                     if there {
@@ -6564,7 +6577,14 @@ impl Runner {
                         d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
                         let _ = d.store.append_batch_note(
                             batch_id,
-                            "its verified tree was not where it was left; verifying again",
+                            if o.stacked_on.is_some() {
+                                "it was stacked on another batch; its tree is assembled again"
+                            } else if o.promoting {
+                                "it was promoting and its head is no longer a fast-forward of the \
+                                 base, or its tree was not where it was left; verifying again"
+                            } else {
+                                "its verified tree was not where it was left; verifying again"
+                            },
                         );
                         rounds += 1;
                         limit += 1;
@@ -6572,7 +6592,7 @@ impl Runner {
                         self.step_round
                             .store(rounds as u64, std::sync::atomic::Ordering::SeqCst);
                         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        batch.assemble_on(None, &active, &point)
+                        batch.assemble_on(stack.as_ref().map(|s| s.sha.as_str()), &active, &point)
                     }
                 }
                 _ => {
@@ -6897,13 +6917,22 @@ impl Runner {
             );
             // What a restarted daemon needs to reopen this batch (#2033, #2089): kept, for every
             // round, only for a batch that is not stacked on another.
-            if !force && stack.is_none() {
+            if !force {
                 let heads = crate::reopen::format_heads(
                     &active
                         .iter()
                         .map(|t| (t.id, t.head.clone()))
                         .collect::<Vec<_>>(),
                 );
+                // A stacked batch names its parent (#3346): after a restart it is assembled again,
+                // not resumed, because its tree holds the parent's commits.
+                let heads = match &stack {
+                    Some(s) => crate::reopen::format_stacked(
+                        s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst),
+                        &heads,
+                    ),
+                    None => heads,
+                };
                 let _ = d.store.put_batch_resume(
                     batch_id,
                     &p.id,
@@ -6915,17 +6944,10 @@ impl Runner {
                 let _ = d.store.put_batch_held_back(batch_id, &held_back);
             } else {
                 // Say why there is nothing to resume, so a restart's note is exact (#2791).
-                let why = match &stack {
-                    Some(s) if !force => format!(
-                        "stacked on #{}",
-                        s.ahead.batch.load(std::sync::atomic::Ordering::SeqCst)
-                    ),
-                    _ => "forced".to_string(),
-                };
                 let _ = d.store.put_batch_resume(
                     batch_id,
                     &p.id,
-                    &format!("{}{why}", crate::reopen::SKIPPED),
+                    &format!("{}forced", crate::reopen::SKIPPED),
                     &asm.base_tip,
                     self.slot as u64,
                     now_ms(),
@@ -16713,6 +16735,21 @@ impl Runner {
             if !owed.is_empty() {
                 crate::suites::request_settle(d);
             }
+            let results: Vec<crate::suites::RunSuite> = suites
+                .iter()
+                .map(|s| crate::suites::RunSuite {
+                    suite: s.clone(),
+                    failing: vec![],
+                    green: true,
+                })
+                .collect();
+            crate::suites::settle_by_run(
+                d,
+                &p.id,
+                &format!("post-land run b{last_batch}"),
+                &tip,
+                &results,
+            );
             return;
         }
         let ladder = &self.cfg.ladder;
@@ -16729,6 +16766,31 @@ impl Runner {
                 Some(again) => r = again,
                 None => return,
             }
+        }
+        // A suite red only on known-red ledger tests still pays the debts of the range (#3348).
+        {
+            let results: Vec<crate::suites::RunSuite> = suites
+                .iter()
+                .map(|s| {
+                    let timed_out = r.timed_out.contains(s);
+                    crate::suites::RunSuite {
+                        suite: s.clone(),
+                        failing: if timed_out {
+                            vec![]
+                        } else {
+                            r.failing.get(s).cloned().unwrap_or_default()
+                        },
+                        green: !r.failed.contains(s),
+                    }
+                })
+                .collect();
+            crate::suites::settle_by_run(
+                d,
+                &p.id,
+                &format!("post-land run b{last_batch}"),
+                &tip,
+                &results,
+            );
         }
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;

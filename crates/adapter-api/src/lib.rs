@@ -6,6 +6,9 @@
 //! A step ends only by passing validation: the agent calls a contract tool and
 //! the contract replies "accepted" or says precisely what is wrong.
 
+// The contract tools' JSON schemas are one `json!` each; `submit_diagnosis`'s is deep.
+#![recursion_limit = "256"]
+
 pub mod apns;
 pub mod card;
 pub mod conformance;
@@ -581,7 +584,8 @@ pub struct AgentCaps {
     pub read_only_mode: bool,
     /// A resumed session takes a different model than it started with.
     pub model_on_resume: bool,
-    /// Model names worth offering (aliases the CLI takes); any other name may still be typed.
+    /// Model names worth offering (aliases the CLI takes), strongest first; any other name may
+    /// still be typed.
     pub models: Vec<String>,
     /// What the CLI itself says about each of its models (Codex's own catalogue): the
     /// efforts each takes and its default. Empty when the adapter has no such source.
