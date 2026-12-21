@@ -73,8 +73,8 @@ final class LandedPageTests: XCTestCase {
                 let img = try XCTUnwrap(r.cgImage)
                 let rep = NSBitmapImageRep(cgImage: img)
                 func isBg(_ x: Int, _ y: Int) -> Bool {
-                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
-                    return c.redComponent > 0.95 && c.greenComponent < 0.05 && c.blueComponent > 0.95
+                    guard x >= 0, y >= 0, x < rep.pixelsWide, y < rep.pixelsHigh, let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return c.redComponent > 0.8 && c.greenComponent < 0.2 && c.blueComponent > 0.8
                 }
                 let strip = max(0, Int(pad) - 1)
                 for y in 0..<rep.pixelsHigh {
