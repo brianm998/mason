@@ -19,8 +19,8 @@ const PROVIDERS: &str =
 
 fn script(gate: &Path, prompts: &Path) -> Value {
     let hold = format!(
-        "touch '{0}/started'; while [ ! -f '{0}/release' ] && [ -d '{0}' ]; do sleep 0.2; done",
-        gate.display()
+        "touch '{0}/started'; while [ ! -f '{0}/release' ] && [ -d '{0}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done",
+        gate.display(), owner = std::process::id()
     );
     json!({"steps": {"explore": [explore_turn()], "develop": [
         [

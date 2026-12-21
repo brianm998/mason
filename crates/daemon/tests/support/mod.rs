@@ -376,6 +376,22 @@ impl Drop for GroupChild {
     }
 }
 
+/// A shell loop that blocks until `gate` exists and ends by itself when the test that made it
+/// is gone: a killed test never runs its cleanup, and a loop with no such exit runs for ever
+/// once its step host is dead, spawning a `sleep` every tick. Use it in place of a bare
+/// `while [ ! -f F ]; do sleep T; done`.
+pub fn gate_loop(gate: &Path, tick: &str) -> String {
+    gate_loop_for(&gate.display().to_string(), tick)
+}
+
+/// As [`gate_loop`], for a gate named by a shell word (`$G/go`, `{dir}/go` already filled in).
+pub fn gate_loop_for(gate: &str, tick: &str) -> String {
+    format!(
+        "while [ ! -e '{gate}' ] && kill -0 {} 2>/dev/null; do sleep {tick}; done",
+        std::process::id()
+    )
+}
+
 /// Creates the file a test's `while [ ! -f F ]` gate loop waits for when dropped, so a failing
 /// test lets the loop end.
 pub struct OpenOnDrop(pub PathBuf);
@@ -479,7 +495,11 @@ pub mod orphans {
     /// root, so the sweep by root cannot find them. A live fixture always has its step host
     /// as its parent, so an old orphan is never one that is still wanted.
     fn leaked_fixtures(table: &[Proc], min_age: std::time::Duration) -> Vec<i32> {
-        let uid = nix::unistd::getuid().as_raw();
+        // This process's own uid, read from the same table (nix's `getuid` needs a feature).
+        let me = std::process::id() as i32;
+        let Some(uid) = table.iter().find(|p| p.pid == me).map(|p| p.uid) else {
+            return vec![];
+        };
         table
             .iter()
             .filter(|p| p.ppid == 1 && p.pid > 1 && p.uid == uid && p.age >= min_age)

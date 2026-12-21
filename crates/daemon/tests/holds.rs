@@ -641,7 +641,7 @@ fn login_refusal() -> Value {
 fn accepted_then_blocked(go: &std::path::Path, tail: Vec<Value>) -> Value {
     let mut v = vec![
         json!({"say": "working"}),
-        json!({"sh": format!("while [ ! -f '{}' ]; do sleep 0.05; done", go.display())}),
+        json!({"sh": crate::support::gate_loop(&go, "0.05")}),
     ];
     v.extend(tail);
     Value::Array(v)

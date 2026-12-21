@@ -191,7 +191,7 @@ fn a_running_check_records_the_slots_it_holds_beside_its_host_until_it_ends() {
     let d = s.start();
     let work = tempfile::tempdir().unwrap();
     let gate = work.path().join("release");
-    let cmd = format!("while [ ! -e {} ]; do sleep 0.1; done", gate.display());
+    let cmd = crate::support::gate_loop(&gate, "0.1");
     let mut sp = spec(&d, work.path(), &cmd, "tree-h", 120);
     sp.holds = [("test-suite".to_string(), 1)].into();
     sp.label = "#9 check".into();
