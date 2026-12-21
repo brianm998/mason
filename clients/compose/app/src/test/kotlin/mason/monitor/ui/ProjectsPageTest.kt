@@ -16,6 +16,8 @@ import mason.v1.ProjectPlacement
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.doubleClick
@@ -219,7 +221,7 @@ class ProjectsPageTest {
         assertTrue(onAllNodesWithText("Fix now: standard agents (recommended) · Sonnet", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(onAllNodesWithText("Fix now: strongest agent · Opus", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
         assertTrue(onAllNodesWithText("File tasks · waits in the pipeline queue", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
-        onNodeWithTag("problem-sheet:route:0:strong").performClick()
+        onAllNodesWithTag("problem-sheet:route:0:strong").onFirst().performClick()
         val raw = sent.last().raw!!
         assertEquals("/projects/mason/problems/c/answer", raw.path)
         assertEquals("""{"option":1,"route":"strong"}""", raw.json)
