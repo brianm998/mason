@@ -26,8 +26,7 @@ full=0
 if [ -e right ] && { [ -e bad ] || [ -e left ]; }; then full=1; fi
 if [ "$full" = 0 ] && [ "$leg" = 0 ] && [ -e "$M/search-hold" ]; then hold search-release; fi
 flake=0
-if [ "$full" = 0 ] && [ "$leg" = 0 ] && [ -e "$M/flaky2" ]; then touch "$M/search-started"; fi
-if [ "$full" = 1 ] && [ ! -e repair ] && [ -e "$M/flaky2" ] && [ -e "$M/search-started" ]; then
+if [ "$full" = 1 ] && [ ! -e repair ] && [ -e "$M/flaky2" ] && [ -e "$M/fixer-verifying" ]; then
     flake=1
 fi
 if [ -e repair ] && [ -e "$M/fixer-hold" ]; then touch "$M/fixer-verifying"; hold fixer-release; fi
@@ -379,7 +378,7 @@ fn no_llm_slot_runs_the_search_alone() {
 
 #[test]
 fn inconclusive_search_waits_for_live_leg() {
-    // The full tree is red until the search has started (the round and its rerun) and green after that, and every
+    // The full tree is red until the fixer's verification has started (the round and its rerun) and green after that, and every
     // part of it is green: the search cannot reproduce the red, so it settles on nobody. The
     // batch then waits for the live fixer, whose verification is held until the test has seen
     // it start.
@@ -387,6 +386,7 @@ fn inconclusive_search_waits_for_live_leg() {
     let _r = reviewer(&w, "approve");
     touch(&w, "fixer-hold");
     touch(&w, "flaky2");
+    touch(&w, "search-hold");
     let (a, b) = pair(&w, "bad");
     wait_for("the fixer's verification to start or the batch to end", 240, || {
         marker(&w, "fixer-verifying").exists()
@@ -398,6 +398,9 @@ fn inconclusive_search_waits_for_live_leg() {
         batch(&w).note,
         outcomes(&w)
     );
+    // The search goes on now, over a tree that is green everywhere; the fixer is let go
+    // right after it.
+    touch(&w, "search-release");
     touch(&w, "fixer-release");
     wait_for("both tasks and their batch to finish", 240, || {
         w.landed(a) && w.landed(b) && batch(&w).finished_at.is_some()
