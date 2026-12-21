@@ -6,7 +6,7 @@
 use crate::client::Daemon;
 use serde_json::{json, Map, Value};
 
-pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload";
+pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | map ADAPTER TIER.LEVEL MODEL|builtin | add NAME --adapter A --billing B [--KEY V]... | remove NAME | label NAME \"TEXT\" | label NAME --clear | reload";
 
 /// The settings `add` takes as `--key value` (underscores or hyphens), and how each is typed.
 const KEYS: &[(&str, Kind)] = &[
@@ -213,6 +213,38 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             );
         }
+        "map" => {
+            let [adapter, cell, model] = rest.as_slice() else {
+                return Err(
+                    "usage: provider map <adapter> <tier>.<level> <model|builtin> \
+                            (tier: deep, light, strong; or `diagnose` for the diagnosis session)"
+                        .into(),
+                );
+            };
+            let (tier, level) = cell.split_once('.').unwrap_or((cell.as_str(), ""));
+            let model = if model == "builtin" {
+                ""
+            } else {
+                model.as_str()
+            };
+            let r = call(
+                "POST",
+                &format!("/providers/mapping/{adapter}"),
+                Some(&json!({"tier": tier, "level": level, "model": model})),
+            )?;
+            if json_out {
+                println!("{r:#}");
+            } else {
+                println!(
+                    "{adapter} {cell}: {}",
+                    if model.is_empty() { "built-in" } else { model }
+                );
+                if let Some(n) = r["note"].as_str().filter(|n| !n.is_empty()) {
+                    println!("note: {n}");
+                }
+                println!("(shared by every {adapter} account; the next session launch uses it)");
+            }
+        }
         "order" => {
             if rest.is_empty() {
                 return Err("name every account, first choice first: provider order A B C".into());
@@ -247,6 +279,27 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("{r:#}");
             } else {
                 println!("removed {name}");
+            }
+        }
+        "label" => {
+            let (name, label) = match rest.as_slice() {
+                [n, f] if f == "--clear" => (n.clone(), String::new()),
+                [n, l] if !l.starts_with("--") => (n.clone(), l.clone()),
+                [n] if n != "--clear" => return Err("give the label in quotes, or --clear".into()),
+                [] => return Err("which account?".into()),
+                _ => return Err("usage: provider label NAME \"TEXT\" | label NAME --clear".into()),
+            };
+            let r = call(
+                "POST",
+                &format!("/providers/{name}/label"),
+                Some(&json!({"label": label})),
+            )?;
+            if json_out {
+                println!("{r:#}");
+            } else if label.is_empty() {
+                println!("{name}: label cleared");
+            } else {
+                println!("{name}: label {label:?}");
             }
         }
         "reload" => {
