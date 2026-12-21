@@ -119,3 +119,17 @@ fn more_entries_than_the_ceiling_freeze_landing_and_show_in_the_header() {
     );
     assert!(w.d.store.freezes().unwrap().is_empty());
 }
+
+#[test]
+fn each_daemon_reports_its_own_ceiling_in_the_header() {
+    let one = debt_world(TOML, &[("t_one", "e1")]);
+    let five = debt_world(
+        "window = \"2s\"\nmax_size = 3\nknown_red_max = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        &[("t_one", "e1")],
+    );
+    mason_daemon::attention::known_red_ceiling_pass(&one.d, now());
+    mason_daemon::attention::known_red_ceiling_pass(&five.d, now());
+    let (wo, wf) = (one.d.world().unwrap(), five.d.world().unwrap());
+    assert_eq!(Ctx::new(&one.d, &wo).header("").known_red_max, 1);
+    assert_eq!(Ctx::new(&five.d, &wf).header("").known_red_max, 5);
+}

@@ -45,6 +45,10 @@ pub struct Daemon {
     /// The release runner's owner commands: shared locks, the last attempt per train.
     pub release_cmds: crate::releases::commands::Service,
     pub store: Store,
+    /// `known_red_max` of each project as the last pass read it (per daemon, not per process).
+    pub(crate) known_red_max: Mutex<BTreeMap<String, usize>>,
+    /// `ledger_rerun_grace` of each project as the last pass read it, in ms.
+    pub(crate) known_red_grace: Mutex<BTreeMap<String, u64>>,
     /// The answers `mason report` and `mason digest` are served from (F2).
     pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
@@ -452,6 +456,8 @@ impl Daemon {
         let d = Arc::new(Daemon {
             report_rollup: Default::default(),
             store,
+            known_red_max: Mutex::default(),
+            known_red_grace: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
             view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
