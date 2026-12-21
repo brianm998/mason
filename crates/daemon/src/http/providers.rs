@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
+        .route("/providers/mapping/{adapter}", post(providers_mapping_set))
         .route("/providers/reload", post(providers_reload))
         .route("/providers/{name}", axum::routing::delete(providers_remove))
         .route("/providers/{name}/models", get(providers_models))
@@ -26,6 +27,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             "/providers/{name}/test",
             get(providers_test_get).post(providers_test_start),
         )
+        .route("/providers/{name}/label", post(provider_label))
         .route("/providers/{name}/pause", post(provider_pause))
         .route("/providers/{name}/resume", post(provider_resume))
         .route("/usage", get(usage_status))
@@ -105,6 +107,23 @@ async fn providers_models(
     Ok(Json(v))
 }
 
+/// `POST /providers/mapping/{adapter}`: change which model a tier uses (owner only).
+async fn providers_mapping_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(adapter): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::set_tier_model(&d2, &who, &adapter, &b))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
 async fn providers_adapters() -> Res {
     Ok(Json(crate::provider_api::adapters()))
 }
@@ -146,6 +165,24 @@ async fn providers_add(Shared(d): Shared<Arc<Daemon>>, Json(b): Json<Value>) -> 
     let v = d
         .pool
         .run(move || crate::provider_api::add(&d2, &who, &b))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /providers/{name}/label`: `{"label": "text"}`; an empty label clears it.
+async fn provider_label(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let label = b["label"].as_str().unwrap_or_default().to_string();
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::set_label(&d2, &who, &name, &label))
         .await
         .map_err(pool_err)?
         .map_err(api_err)?;
