@@ -145,13 +145,22 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(pa.minY, ch.maxY)
         XCTAssertGreaterThanOrEqual(ch.minY, ro.maxY)
         XCTAssertEqual(ch.minX, ro.minX, accuracy: 0.5)
+        for dx in [0, 0.25, 0.33, 0.5, 0.67] as [CGFloat] {
+            let shifted = view.offset(x: dx)
+            let g = frames(of: shifted, width: CGFloat(LandingCards.initialWidth))
+            guard let r = g["runs-on"], let t = g["placement-text"], let c = g["change"]
+            else { XCTFail("no frames at \(dx): \(g.keys)"); continue }
+            XCTAssertEqual(r.minY, t.minY, accuracy: 0.5, "offset \(dx)")
+            XCTAssertGreaterThanOrEqual(c.minY, t.maxY, "offset \(dx)")
+        }
     }
 
     func testPlacementTextWrapsByWords() {
         let m = ownerModel()
         let narrow = PlacementControl(model: m, scope: .project("mason"), stacked: true).frame(width: 200)
         let f = frames(of: narrow, width: 200)
-        guard let text = f["placement-text"] else { return XCTFail("no frames: \(f.keys)") }
+        guard let text = f["placement-text"], let change = f["change"] else { return XCTFail("no frames: \(f.keys)") }
+        XCTAssertGreaterThanOrEqual(change.minY, text.maxY)
         let line = NSFont.systemFont(ofSize: 20).boundingRectForFont.height * 2
         XCTAssertLessThanOrEqual(text.height, line)
         XCTAssertLessThanOrEqual(text.width, 200)

@@ -1533,6 +1533,7 @@ struct PlacementControl: View {
                             runsOn
                             placementText(p)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         change(pending)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
