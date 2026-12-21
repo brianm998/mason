@@ -162,10 +162,24 @@ fn a_push_reaches_owner_devices_with_a_jwt_that_verifies_and_skips_viewers() {
         .unwrap()
         .starts_with("MASON"));
     // Delivered once, however often it is looked at, and recorded.
-    let a = &d.store.alerts(true).unwrap()[0];
+    // An unrelated alert can sort ahead of the pause. Force that order locally.
+    let mut alerts = d.store.alerts(true).unwrap();
+    alerts.insert(
+        0,
+        mason_store::AlertRow {
+            key: "other:test".into(),
+            kind: "other".into(),
+            ..Default::default()
+        },
+    );
+    let pause = alerts
+        .iter()
+        .find(|a| a.key == "paused::all")
+        .expect("the global pause must be active");
+    assert_eq!(pause.kind, "paused");
     assert!(d
         .store
-        .deliveries_for(&a.key, a.since)
+        .deliveries_for(&pause.key, pause.since)
         .unwrap()
         .iter()
         .any(|r| r.channel == "apns" && r.ok));

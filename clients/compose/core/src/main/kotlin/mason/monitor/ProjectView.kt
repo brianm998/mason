@@ -108,6 +108,8 @@ data class ProjectTile(val state: String, val count: Int, val label: String, val
 data class ProjectCardContent(
     val project: String,
     val isSelf: Boolean,
+    /** "MASON" marks the self project, unless it is named mason; null otherwise. */
+    val selfLabel: String?,
     val tone: ProjectCardTone,
     /** Only for warn and error; empty otherwise. */
     val healthLine: String,
@@ -144,6 +146,7 @@ data class ProjectCardContent(
             return ProjectCardContent(
                 project = c.project,
                 isSelf = c.is_self,
+                selfLabel = if (c.is_self && !c.project.equals("mason", ignoreCase = true)) "MASON" else null,
                 tone = ProjectCardTone.of(c),
                 healthLine = if (shows) c.health?.line.orEmpty() else "",
                 healthLevel = level,

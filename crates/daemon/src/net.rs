@@ -144,6 +144,16 @@ fn cause(line: &str) -> Option<String> {
 /// ask of a run that names failing tests.
 pub fn tool_failure(output: &str) -> Option<String> {
     let kept = outside_captures(output);
+    // A package repository throttling the build (Gradle/Maven: "Could not GET '<url>'. Received
+    // status code 429 from server: Too Many Requests") is a rate limit, never the product's.
+    if let Some(l) = kept.iter().find(|l| {
+        let l = l.to_ascii_lowercase();
+        l.contains("received status code 429") || (l.contains("could not get") && l.contains("status code 429"))
+    }) {
+        if !kept.iter().any(|l| refused(l)) {
+            return Some(l.trim().chars().take(200).collect());
+        }
+    }
     let by_tool = kept.iter().any(|line| {
         let l = line.to_ascii_lowercase();
         CARGO_FAILED.iter().any(|m| l.contains(m))
@@ -316,6 +326,19 @@ mod tests {
         }
         assert!(is_transient(" ! [remote rejected] x -> y (failed)"));
         assert!(!is_network(" ! [remote rejected] x -> y (failed)"));
+    }
+
+    #[test]
+    fn a_maven_central_429_is_a_rate_limit_not_a_product_failure() {
+        // The real compose-build lines of the outside-push rerun at 8e918c9438.
+        let log = "     > Could not get resource 'https://repo.maven.apache.org/maven2/io/outfoxx/swiftpoet/1.6.5/swiftpoet-1.6.5.pom'.\n\
+                   > Could not GET 'https://repo.maven.apache.org/maven2/io/outfoxx/swiftpoet/1.6.5/swiftpoet-1.6.5.pom'. Received status code 429 from server: Too Many Requests\n\
+                   > There are 11 more failures with identical causes.\n\nBUILD FAILED in 1m 14s\n";
+        assert!(tool_failure(log).unwrap().contains("status code 429"));
+        assert!(log_failure(log).is_some());
+        // A 429 a test printed in its own captured output is the product talking.
+        let own = "---- t::a stdout ----\nReceived status code 429 from server\n\nfailures:\n";
+        assert_eq!(tool_failure(own), None);
     }
 
     #[test]

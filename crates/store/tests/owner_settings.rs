@@ -97,3 +97,15 @@ fn ended_sessions_list_newest_first_by_task_and_reopen() {
     s.reopen_owner_session(b, 99).unwrap();
     assert_eq!(s.owner_session(b).unwrap().unwrap().last_ms, 2);
 }
+
+#[test]
+fn keeping_a_session_open_never_resurrects_an_ended_one() {
+    let (_d, s) = store();
+    let id = s.add_owner_session(None, "task", "alpha", "x", 1).unwrap();
+    s.keep_owner_session_open(id, 4).unwrap();
+    let r = s.owner_session(id).unwrap().unwrap();
+    assert_eq!((r.state.as_str(), r.last_ms), ("open", 4));
+    s.set_owner_session_state(id, "ended", 6).unwrap();
+    s.keep_owner_session_open(id, 9).unwrap();
+    assert_eq!(s.owner_session(id).unwrap().unwrap().state, "ended");
+}

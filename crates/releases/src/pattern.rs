@@ -136,7 +136,7 @@ pub fn check_rel_path(s: &str) -> Result<(), String> {
 /// A file rule's pattern: a regex, matched line by line, with exactly one capture group,
 /// the text that holds the version (or build number).
 pub fn check_file_pattern(s: &str) -> Result<(), String> {
-    let re = Regex::new(&format!("(?m){s}")).map_err(|e| {
+    let re = Regex::new(&format!("(?mR){s}")).map_err(|e| {
         format!(
             "is not a valid regex: {}",
             e.to_string().lines().last().unwrap_or("")

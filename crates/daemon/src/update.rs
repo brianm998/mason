@@ -3412,12 +3412,13 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                         let msg = format!(
                             "the replacement to {what} failed: {why}; the waiting update to {holding} goes ahead"
                         );
+                        // The alert goes first, so whoever sees `error` also sees it.
+                        Runtimes::new(&d.cfg.data_dir).leave_alert(&msg);
                         st.log.push(msg.clone());
                         st.error = Some(msg.clone());
                         st.target = Some(holding.clone());
                         st.replacing = false;
                         drop(st);
-                        Runtimes::new(&d.cfg.data_dir).leave_alert(&msg);
                         tracing::warn!("{msg}");
                         said.clear();
                     }

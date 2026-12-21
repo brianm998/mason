@@ -75,3 +75,23 @@ fn a_mismatch_writes_nothing() {
     let e = apply(&f, &[rule("Cargo.toml", r#"^version = "(.*)""#)], "0.2.0").unwrap_err();
     assert!(e.contains("Cargo.lock"), "{e}");
 }
+
+#[test]
+fn a_crlf_text_is_rewritten_only_at_the_capture() {
+    let text = "a\r\nversion = 0.1.0\r\nb\r\n";
+    let out = write_capture(text, r"^version = (\d+\.\d+\.\d+)$", "0.2.0").unwrap();
+    assert_eq!(out, "a\r\nversion = 0.2.0\r\nb\r\n");
+    assert_eq!(
+        read_capture(text, r"^version = (\d+\.\d+\.\d+)$").unwrap(),
+        ["0.1.0"]
+    );
+}
+
+#[test]
+fn a_trailing_newline_survives_an_edit() {
+    let r = [rule("VERSION", r"^(\d+\.\d+\.\d+)$")];
+    let out = apply(&files(), &r, "9.9.9").unwrap();
+    assert_eq!(out["VERSION"], "9.9.9\n");
+    let out = write_capture("1.2.3\r\n", r"^(\d+\.\d+\.\d+)$", "9.9.9").unwrap();
+    assert_eq!(out, "9.9.9\r\n");
+}

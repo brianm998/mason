@@ -333,6 +333,25 @@ impl Rig {
             .to_string()
     }
 
+    /// A file on the origin's base, byte for byte (`on_origin` trims).
+    fn raw_on_origin(&self, path: &str) -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.origin)
+            .args(["cat-file", "-p", &format!("main:{path}")])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    }
+
+    /// Replace `VERSION` with `bytes` on the base, on the origin too.
+    fn set_version_file(&self, bytes: &[u8]) {
+        std::fs::write(self.repo.join("VERSION"), bytes).unwrap();
+        gi(&self.repo, &["commit", "-q", "-a", "-m", "odd VERSION"]);
+        gi(&self.repo, &["push", "-q", "origin", "main"]);
+    }
+
     /// A landing: another clone pushes a commit to the origin's base.
     fn land_elsewhere(&self) {
         land_from(&self.other);
@@ -1099,4 +1118,76 @@ fn the_rerun_record_survives_a_restart() {
         [("4242".to_string(), 1), ("4242".to_string(), 2)].into();
     save_requested(&path, &set);
     assert_eq!(load_requested(&path), set);
+}
+
+#[test]
+fn a_bump_keeps_the_trailing_newline_of_the_files_it_rewrites() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.raw_on_origin("VERSION"), b"3.0.4\n");
+    assert_eq!(rig.raw_on_origin("BUILD"), b"1\n");
+}
+
+#[test]
+fn reverting_a_bump_restores_the_files_byte_for_byte() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.raw_on_origin("VERSION"), b"0.1.0\n");
+    assert_eq!(rig.raw_on_origin("BUILD"), b"0\n");
+}
+
+#[test]
+fn a_file_without_a_trailing_newline_gets_none_from_a_bump_or_its_revert() {
+    let rig = Rig::new();
+    rig.set_version_file(b"0.1.0");
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.raw_on_origin("VERSION"), b"3.0.4");
+
+    let rig = Rig::new();
+    rig.set_version_file(b"0.1.0");
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(rig.raw_on_origin("VERSION"), b"0.1.0");
+}
+
+#[test]
+fn a_file_with_crlf_and_leading_whitespace_changes_only_its_version() {
+    let odd: &[u8] = b"\n  \r\n0.1.0\r\n\r\n";
+    let rig = Rig::new();
+    rig.set_version_file(odd);
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.raw_on_origin("VERSION"), b"\n  \r\n3.0.4\r\n\r\n");
+
+    let rig = Rig::new();
+    rig.set_version_file(odd);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(rig.raw_on_origin("VERSION"), odd);
+}
+
+#[test]
+fn a_rule_file_that_is_not_utf8_fails_the_bump_naming_it() {
+    let rig = Rig::new();
+    let bad: &[u8] = b"0.1.0\n\xff\xfe\n";
+    rig.set_version_file(bad);
+    rig.fake.script(Scenario::Ready);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    let step = r.steps.iter().find(|s| s.name == "bump").unwrap();
+    assert_eq!(step.state, ReleaseStepState::Failed, "{r:?}");
+    assert!(
+        step.reason.contains("VERSION") && step.reason.contains("not valid UTF-8"),
+        "{}",
+        step.reason
+    );
+    assert_eq!(rig.raw_on_origin("VERSION"), bad, "left untouched");
 }

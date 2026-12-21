@@ -204,3 +204,35 @@ fn a_red_fix_passes_the_in_flight_cap_the_flow_gate_and_the_check_hold() {
     assert_eq!(d.flow_hold(&w, &w.tasks[&f.id]), None);
     assert_eq!(d.post_land_admission_hold(&w.tasks[&f.id]), None);
 }
+
+#[test]
+fn a_red_fix_in_landing_holds_the_queue_only_while_it_can_move() {
+    let (_s, d, pid) = started("");
+    let f = fix(&d, pid, 1);
+    let ids = [f.id];
+    let never = |_: TaskId| false;
+    let holds = |w: &World, cap: u64, now: u64, frozen: &dyn Fn(TaskId) -> bool| {
+        redlane::fix_holds_landing(w, pid, cap, now, &ids, frozen)
+    };
+    let w = world_of(&[(&f, State::Landing, Some(5))]);
+    assert!(holds(&w, 3 * 3600, 10, &never));
+    // Held back by a freeze for another fix: it cannot form a batch, so it holds nothing.
+    assert!(!holds(&w, 3 * 3600, 10, &|t| t == f.id));
+    // Past the cap, or with the pause off.
+    assert!(!holds(&w, 3600, 5 + 2 * H, &never));
+    assert!(!holds(&w, 0, 10, &never));
+    // Waiting for the owner's approval, or paused: it cannot move.
+    for a in [
+        Activity::Waiting(WaitReason::On(APPROVAL_WAIT.to_string())),
+        Activity::Waiting(WaitReason::Owner),
+        Activity::Paused,
+    ] {
+        let mut w = world_of(&[(&f, State::Landing, Some(5))]);
+        w.tasks.get_mut(&f.id).unwrap().activity = a.clone();
+        assert!(!holds(&w, 3 * 3600, 10, &never), "{a:?}");
+    }
+    // A task of another project in the list holds nothing here.
+    let mut w = world_of(&[(&f, State::Landing, Some(5))]);
+    w.tasks.get_mut(&f.id).unwrap().project = ProjectId(pid.0 + 1);
+    assert!(!holds(&w, 3 * 3600, 10, &never));
+}

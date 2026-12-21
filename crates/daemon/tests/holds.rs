@@ -107,7 +107,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     let t0 = now();
     let s = Scratch::new(
         "test -f hello.txt",
-        script(vec![limit_turn(8), develop_turn()]),
+        script(vec![limit_turn(40), develop_turn()]),
     );
     let d = s.start();
     let tasks: Vec<TaskId> = (1..=3)
@@ -119,7 +119,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     let h = holds::hold_of(&d, "claude").unwrap();
     assert_eq!(h.kind, "limit");
     let reset = h.until_ms.expect("a reset") / 1000;
-    assert!((t0 + 8..=now() + 8).contains(&reset), "{reset} vs {t0}");
+    assert!((t0 + 40..=now() + 40).contains(&reset), "{reset} vs {t0}");
     // The daemon runs two tasks at once: two wait on the account, the third is queued.
     wait_for("the running tasks to wait on the account", 12, || {
         let w = d.world().unwrap();
@@ -183,7 +183,8 @@ fn no_readable_reset_backs_off_with_one_probe_at_a_time() {
             develop_turn(),
         ]),
     );
-    let d = s.start();
+    let base = 1000;
+    let d = s.start_with(|c| c.hold_retry = Duration::from_millis(base));
     let tasks: Vec<TaskId> = (1..=3)
         .map(|i| file_task(&d, &format!("Task {i}")))
         .collect();
@@ -199,12 +200,21 @@ fn no_readable_reset_backs_off_with_one_probe_at_a_time() {
         if tasks.iter().all(|t| w.tasks[t].state == State::Landed) {
             break;
         }
-        assert!(Instant::now() < end, "tasks never landed");
+        assert!(Instant::now() < end, "tasks never landed: {backoffs:?}");
         std::thread::sleep(Duration::from_millis(15));
     }
     assert!(most <= 1, "more than one probe at once: {most}");
-    assert!(backoffs.contains(&300), "{backoffs:?}");
-    assert!(backoffs.contains(&600), "doubles: {backoffs:?}");
+    // Every observed backoff is a rung of the ladder, and one doubling was seen.
+    let mut ladder = vec![holds::next_backoff(0, base)];
+    for _ in 0..4 {
+        ladder.push(holds::next_backoff(*ladder.last().unwrap(), base));
+    }
+    assert!(!backoffs.is_empty(), "never held");
+    assert!(backoffs.iter().all(|b| ladder.contains(b)), "{backoffs:?}");
+    assert!(
+        backoffs.iter().any(|b| backoffs.contains(&(b * 2))),
+        "doubles: {backoffs:?}"
+    );
     for t in &tasks {
         assert_eq!(d.world().unwrap().tasks[t].failures, 0);
     }

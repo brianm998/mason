@@ -21,6 +21,8 @@ public enum Page: Hashable, Sendable {
     case release(UInt64)
     /// The downloads of the current project's releases (D6).
     case downloads
+    /// One diagnosis session (`mason://diagnosis/<id>`, task 3293): by its number, or its `live-..` key.
+    case diagnosis(String)
     case usage
     case pipeline
     case health
@@ -62,6 +64,7 @@ public enum Page: Hashable, Sendable {
         case .releases: return URL(string: "mason://releases")!
         case .release(let id): return URL(string: "mason://release/\(id)")!
         case .downloads: return URL(string: "mason://downloads")!
+        case .diagnosis(let id): return URL(string: "mason://diagnosis/\(id)") ?? URL(string: "mason://diagnosis")!
         case .usage: return URL(string: "mason://usage")!
         case .pipeline: return URL(string: "mason://pipeline")!
         case .health: return URL(string: "mason://health")!
@@ -99,6 +102,7 @@ public enum Page: Hashable, Sendable {
         case ("releases", nil): return .releases
         case ("release", let id?) where rest.count == 1: return UInt64(id).map(Page.release)
         case ("downloads", nil): return .downloads
+        case ("diagnosis", let id?) where rest.count == 1: return .diagnosis(id)
         case ("usage", nil): return .usage
         case ("pipeline", nil): return .pipeline
         case ("health", nil): return .health

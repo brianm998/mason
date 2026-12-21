@@ -1023,6 +1023,30 @@ mod tests {
     }
 
     #[test]
+    fn debt_share_keeps_nothing_for_a_debt_waiter_that_cannot_start() {
+        // The repay run asks for more `compile` than the machine has: it can never start, so
+        // task work takes every slot and no wait is a debt-share wait (#3390).
+        let mut l = budget_ledger(10, 30);
+        let tasks: Vec<u64> = (1..=15).map(|i| task(&mut l, i)).collect();
+        let r = l.submit(
+            rank(1, 100, 100).repaying(),
+            Needs::of(&[("compile", 11)]),
+            "#r",
+            0,
+        );
+        let p = l.schedule(1, None, None);
+        let granted = tasks.iter().filter(|t| p.grants.contains(t)).count();
+        assert_eq!(granted, 10, "task work takes every slot");
+        assert!(!p.grants.contains(&r));
+        assert!(
+            !p.waits
+                .values()
+                .any(|w| matches!(w.cause, WaitCause::DebtShare { .. })),
+            "no units are kept for a waiter that cannot start"
+        );
+    }
+
+    #[test]
     fn debt_share_is_held_while_task_work_waits() {
         // Ten slots, 30% for debt: more task work than slots, and one repay run waiting.
         let mut l = budget_ledger(10, 30);

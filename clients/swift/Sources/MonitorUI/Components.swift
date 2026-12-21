@@ -2044,24 +2044,27 @@ struct WrapLayout: Layout {
         return v.sizeThatFits(ProposedViewSize(width: width, height: nil))
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let w = proposal.width ?? .infinity
+    /// Row breaks, shared by measuring and placing so the two cannot disagree. Frames are relative to the origin.
+    private func rows(width limit: CGFloat, subviews: Subviews) -> (frames: [CGRect], size: CGSize) {
         var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
+        var frames: [CGRect] = []
         for v in subviews {
-            let s = Self.fit(v, width: w)
-            if x > 0, x + s.width > w { x = 0; y += rowH + spacing; rowH = 0 }
+            let s = Self.fit(v, width: limit)
+            if x > 0, x + s.width > limit + 0.5 { x = 0; y += rowH + spacing; rowH = 0 }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: s))
             x += s.width + spacing; rowH = max(rowH, s.height); maxX = max(maxX, x - spacing)
         }
-        return CGSize(width: maxX, height: y + rowH)
+        return (frames, CGSize(width: maxX, height: y + rowH))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        rows(width: proposal.width ?? .infinity, subviews: subviews).size
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, rowH: CGFloat = 0
-        for v in subviews {
-            let s = Self.fit(v, width: bounds.width)
-            if x > bounds.minX, x + s.width > bounds.maxX { x = bounds.minX; y += rowH + spacing; rowH = 0 }
-            v.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(s))
-            x += s.width + spacing; rowH = max(rowH, s.height)
+        let r = rows(width: bounds.width, subviews: subviews)
+        for (v, f) in zip(subviews, r.frames) {
+            v.place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY), proposal: ProposedViewSize(f.size))
         }
     }
 }

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# actionlint's built-in list of GitHub-hosted runner labels predates the Xcode 27 image, which
+# GitHub selects by the label `xcode-27` (s2754, ITMS-90725). Declare it so actionlint accepts it.
+self-hosted-runner:
+  labels:
+    - xcode-27
+    - xcode-27-xlarge

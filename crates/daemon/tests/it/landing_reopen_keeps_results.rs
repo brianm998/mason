@@ -166,6 +166,15 @@ fn scenario(crash_at: &str, what: Tamper) -> Counts {
     for t in ["one", "two"] {
         let _ = s.mason(&["task", "add", t, "--body", "Do it.", "--explored"]);
     }
+    // Both tasks must be recorded before the crash is waited for, so that batch formation
+    // under load does not change which batch the crash hits (unless the daemon died first).
+    wait_for("both tasks to be recorded", 120, || {
+        first.child.try_wait().ok().flatten().is_some()
+            || serde_json::from_slice::<Value>(&s.mason(&["task", "list", "--json"]).stdout)
+                .ok()
+                .and_then(|v| v["tasks"].as_array().map(Vec::len))
+                == Some(2)
+    });
     wait_for("the injected crash", 270, || {
         first.child.try_wait().unwrap().is_some()
     });

@@ -80,6 +80,7 @@ func phoneTitle(_ page: Page, model: MonitorModel) -> String {
     case .releases: return "Releases"
     case .release(let id): return "Release #\(id)"
     case .downloads: return "Downloads"
+    case .diagnosis(let id): return "Diagnosis \(id)"
     case .landingBatch(let id): return "Batch #\(id)"
     case .landingHistory(let p): return "\(p) batches"
     case .landingDebts(let p): return "\(p) debts"

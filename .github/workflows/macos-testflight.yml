@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   testflight-macos:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     env:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -124,6 +124,17 @@ jobs:
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift/macos
         run: xcodegen generate --spec project.yml
+      - name: Check the macOS SDK
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          sdk=$(xcrun --sdk macosx --show-sdk-version)
+          xcodebuild -version
+          echo "macOS SDK $sdk"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::built with the macOS $sdk SDK; App Store Connect requires the macOS 27 SDK (Xcode 27) for uploads from April 2027 (ITMS-90725)"
+            exit 1
+          fi
       - name: Archive
         if: steps.mode.outputs.signed == 'true'
         working-directory: clients/swift

@@ -28,6 +28,7 @@ struct PhoneDetailScreen: View {
             case .releases: ReleasesPage(model: model, readOnly: true)
             case .release(let id): ReleaseBuildPage(model: model, id: id, readOnly: true)
             case .downloads: DownloadsPage(model: model, readOnly: true)
+            case .diagnosis(let id): DiagnosisPage(model: model, id: id)
             case .landingBatch(let id): LandingBatchPage(model: model, id: id, compact: true)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p, compact: true)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p, compact: true)

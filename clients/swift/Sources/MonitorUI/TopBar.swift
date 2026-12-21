@@ -160,10 +160,12 @@ struct TopBar: View {
                 #if os(macOS)
                 ProjectAddButtons(model: model)
                 #endif
+                #if !os(macOS)
                 Button { model.go(.projects) } label: { Image(systemName: "square.grid.2x2") }
                     .buttonStyle(.bordered)
                     .touchTarget().hint(ProjectCardContent.buttonHint)
                     .accessibilityIdentifier(ProjectCardContent.buttonIdentifier)
+                #endif
             }
 
             TopBarProviders(model: model)

@@ -7,7 +7,7 @@ f=.github/workflows/ios.yml
 grep -q 'clients/swift/\*\*' "$f"
 grep -q 'cancel-in-progress: true' "$f"
 grep -q 'group: ios-' "$f"
-grep -q 'macos-15' "$f"
+grep -q 'runs-on: xcode-27' "$f"
 grep -q 'make ios' "$f"
 t=$(sed -n 's/.*timeout-minutes: *\([0-9]*\).*/\1/p' "$f")
 [ "$t" -le 25 ]

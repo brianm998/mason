@@ -240,6 +240,19 @@ impl Store {
         })
     }
 
+    /// Mark a session `open`, unless it already ended: a session ended by its owner
+    /// timeout stays ended when the thread that ran its verdict finishes late.
+    pub fn keep_owner_session_open(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE owner_sessions SET state = 'open', last_ms = ?2 \
+                 WHERE id = ?1 AND state != 'ended'",
+                params![id as i64, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// Set the state. Ending records when; any other state counts as activity.
     pub fn set_owner_session_state(
         &self,

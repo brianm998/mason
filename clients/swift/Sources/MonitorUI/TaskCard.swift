@@ -110,11 +110,12 @@ struct TaskCard: View {
     private func spokenLabel(_ resting: [ProgressCell]) -> String {
         let running = model == nil ? "" : (GraphProgressBar(cells: resting, status: content.status)?.spoken ?? "")
         let badge = style.map { " " + $0.spoken + "." } ?? ""
-        if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + badge }
+        let prio = content.spokenPriority.isEmpty ? "" : " \(content.spokenPriority)."
+        if let node { return GraphHoverPanel(node).accessibilityLabel(key: node.key, running: running) + prio + badge }
         let word = GraphHoverPanel.word(GraphTone(status: content.status))
         return "\(content.key) \(content.title). \(word)" + (content.activity.isEmpty ? "." : ", \(content.activity).")
             + (content.waitingPhrase.isEmpty ? "" : " \(content.waitingPhrase).")
-            + (running.isEmpty ? "" : " \(running).") + badge
+            + (running.isEmpty ? "" : " \(running).") + prio + badge
     }
 
     /// Text on top, the bar block under it: one column, so no two lines share pixels.
@@ -144,6 +145,14 @@ struct TaskCard: View {
         HStack(spacing: 4) {
             Text(content.key).font(theme.body(.semibold)).lineLimit(1).layoutPriority(1)
             Text(content.project).font(theme.body()).lineLimit(1).truncationMode(.tail).opacity(0.85)
+            if size == .xs, content.showsPriorityMark {
+                Circle().fill(theme.priorityColor(content.priority)).frame(width: 6 * zoom, height: 6 * zoom)
+                    .accessibilityIdentifier("card:\(content.id):priority-mark")
+            } else if let w = content.priorityWord(size: size) {
+                Text(w).font(theme.body(.semibold)).lineLimit(1).fixedSize()
+                    .foregroundStyle(theme.priorityColor(content.priority))
+                    .accessibilityIdentifier("card:\(content.id):priority")
+            }
             if let g = content.github.first {
                 Spacer(minLength: 0)
                 GithubChip(link: g)

@@ -167,6 +167,9 @@ pub fn provider_view(
             e.effort.clone().unwrap_or_default(),
         )
     };
+    let now = crate::daemon::now_ms();
+    let (launches, usage) = crate::tier_uses::load(d, now);
+    let stats = crate::tier_uses::summarize(&launches, &usage, adapter, now);
     let mut rows = vec![];
     for t in mason_definition::tiers::Tier::ALL {
         for l in mason_definition::tiers::Level::ALL {
@@ -190,6 +193,7 @@ pub fn provider_view(
                     })
                 })
                 .collect();
+            let cell = crate::tier_uses::cell(&stats, t.name(), l.name());
             rows.push(ProviderModelRow {
                 tier: t.name().into(),
                 level: l.name().into(),
@@ -197,6 +201,14 @@ pub fn provider_view(
                 effort,
                 source: src.label().into(),
                 overrides,
+                uses: crate::tier_uses::uses_of(d, adapter, t.name(), l.name()),
+                last_7_days: Some(mason_protocol::ProviderTierUsage {
+                    sessions: cell.sessions,
+                    tasks: cell.tasks,
+                    tokens: cell.tokens,
+                    share: cell.share,
+                }),
+                idle: cell.idle,
             });
         }
     }
@@ -229,6 +241,20 @@ pub fn provider_view(
             effort,
             source: src.label().into(),
             overrides,
+            // Diagnosis sessions leave no launch row yet, so they have no counts and are never
+            // flagged idle.
+            uses: vec![mason_protocol::ProviderTierUse {
+                kind: "internal".into(),
+                name: tier.into(),
+                project: String::new(),
+                description: if pick == 0 {
+                    "diagnoses a red test run".into()
+                } else {
+                    "diagnoses a run that went red again".into()
+                },
+            }],
+            last_7_days: None,
+            idle: false,
         });
     }
     let (_, caps) = crate::jobs::provider_caps_of(provider);

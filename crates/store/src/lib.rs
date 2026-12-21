@@ -4997,6 +4997,20 @@ impl Store {
         })
     }
 
+    /// Delete the flaky rows of every step run (same task and suite within one minute) that holds more than
+    /// `limit` rows: a shard that died is not that many flaky tests (task 3433). Returns the
+    /// number of rows deleted.
+    pub fn delete_mass_flaky(&self, limit: usize) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM flaky WHERE (task, suite, at / 60000) IN \
+                 (SELECT task, suite, at / 60000 FROM flaky \
+                  GROUP BY task, suite, at / 60000 HAVING COUNT(*) > ?1)",
+                params![limit as i64],
+            )
+        })
+    }
+
     /// `(suite, test, at_ms, task, project)` for every flake since `since_ms`; the project is
     /// `None` on rows recorded before it was stored.
     #[allow(clippy::type_complexity)]
@@ -7529,14 +7543,25 @@ impl Store {
         })
     }
 
-    /// Every launch of one run, oldest first.
+    /// Every launch of one run, oldest first (not an internal session's, which has no run).
     pub fn launches(&self, run: u64) -> Result<Vec<LaunchRow>, StoreError> {
-        self.launch_query("WHERE run = ?1 ORDER BY run, seq", run)
+        self.launch_query(
+            "WHERE run = ?1 AND kind <> 'internal' ORDER BY run, seq",
+            run,
+        )
     }
 
     /// Every launch of a task, oldest run first.
     pub fn launches_for_task(&self, task: u64) -> Result<Vec<LaunchRow>, StoreError> {
-        self.launch_query("WHERE task = ?1 ORDER BY run, seq", task)
+        self.launch_query(
+            "WHERE task = ?1 AND kind <> 'internal' ORDER BY run, seq",
+            task,
+        )
+    }
+
+    /// Every launch row since `since_ms`, internal sessions' too (#3312), oldest first.
+    pub fn launches_since(&self, since_ms: u64) -> Result<Vec<LaunchRow>, StoreError> {
+        self.launch_query("WHERE at_ms >= ?1 ORDER BY at_ms, run, seq", since_ms)
     }
 
     fn launch_query(&self, tail: &'static str, key: u64) -> Result<Vec<LaunchRow>, StoreError> {

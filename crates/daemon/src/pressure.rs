@@ -78,11 +78,81 @@ pub fn credits(now: u64, cycle_day: u8, amount: f64, runs: &[(u64, f64)]) -> (f6
     )
 }
 
+/// Spend starts at zero on reset. Compare that reading to the cumulative spend at
+/// `now` so the projection uses the full cycle to date, including idle time.
+pub fn spend_window(
+    label: &str,
+    now: u64,
+    start: u64,
+    next: u64,
+    amount: f64,
+    runs: &[(u64, f64)],
+) -> crate::proxy::WindowLoad {
+    let spent: f64 = runs
+        .iter()
+        .filter(|r| (start..=now).contains(&r.0))
+        .map(|r| r.1)
+        .sum();
+    let used = spent / amount;
+    crate::proxy::WindowLoad {
+        label: label.into(),
+        used,
+        resets_in: Some(next - now),
+        length_secs: Some(next - start),
+        runs_out_in: runs_out_at((now, used), &[(start, 0.0)], now).map(|at| at - now),
+    }
+}
+
+/// A credits account's prepaid amount as the one limit window routing sees: the fraction spent
+/// this cycle, the seconds to the next cycle, and, at the cycle's average rate so far, the
+/// seconds until the amount is gone. A credits account reports spend, not utilization, so this
+/// gives `balanced` and the threshold modes the same pressure figures a plan's windows give.
+pub fn credit_window(
+    now: u64,
+    cycle_day: u8,
+    amount: f64,
+    spent: f64,
+) -> crate::proxy::WindowLoad {
+    let start = crate::usage::cycle_start(now, cycle_day);
+    let next = crate::usage::next_cycle(now, cycle_day);
+    let used = if amount > 0.0 {
+        (spent / amount).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let elapsed = now.saturating_sub(start);
+    let runs_out_in = (spent > 0.0 && spent < amount && elapsed > 0)
+        .then(|| ((amount - spent) / (spent / elapsed as f64)).round() as u64);
+    crate::proxy::WindowLoad {
+        label: "credits".into(),
+        used,
+        resets_in: Some(next.saturating_sub(now)),
+        runs_out_in,
+        length_secs: Some(next.saturating_sub(start)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const T: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_spend_cycle_reads_as_a_window_with_its_used_fraction_and_length() {
+        let window =
+            |runs: &[(u64, f64)]| spend_window("credit cycle", T, T - 650, T + 350, 100.0, runs);
+        let w = window(&[(T - 651, 99.0), (T - 650, 40.0), (T, 25.0)]);
+        assert_eq!(w.used, 0.65);
+        assert_eq!(w.length_secs, Some(1000));
+        assert_eq!(w.elapsed(), Some(0.65));
+        assert_eq!(w.pace(), Some(0.0));
+        assert_eq!(w.runs_out_in, Some(350));
+        assert_eq!(window(&[]).used, 0.0);
+        assert_eq!(window(&[]).runs_out_in, None);
+        assert!(window(&[(T, 101.0)]).used > 1.0);
+        assert!(window(&[(T, 80.0)]).pressures());
+    }
 
     #[test]
     fn no_trend_means_no_projection() {
@@ -171,5 +241,35 @@ mod tests {
     fn left_floors_at_zero() {
         assert_eq!(left(200.0, 50.0), 150.0);
         assert_eq!(left(200.0, 250.0), 0.0);
+    }
+
+    #[test]
+    fn a_credits_window_is_the_share_spent_and_runs_out_at_the_cycle_rate() {
+        const DAY: u64 = 86_400;
+        let start = crate::usage::cycle_start(T, 1);
+        let now = start + 10 * DAY;
+        // $20 of $100 in 10 days: $2 a day, 40 days to go for the other $80.
+        let w = credit_window(now, 1, 100.0, 20.0);
+        assert_eq!(w.label, "credits");
+        assert!((w.used - 0.2).abs() < 1e-9);
+        assert_eq!(w.runs_out_in, Some(40 * DAY));
+        assert_eq!(w.resets_in, Some(crate::usage::next_cycle(now, 1) - now));
+        assert_eq!(w.length_secs, Some(crate::usage::next_cycle(now, 1) - start));
+        // The amount outlasts the cycle: no pressure.
+        assert!(!w.pressures());
+        // $80 in 10 days: gone in 2.5 days, before the cycle ends.
+        let w = credit_window(now, 1, 100.0, 80.0);
+        assert_eq!(w.runs_out_in, Some(DAY * 5 / 2));
+        assert!(w.pressures());
+    }
+
+    #[test]
+    fn a_credits_window_with_nothing_spent_or_all_spent_has_no_projection() {
+        let now = crate::usage::cycle_start(T, 1) + 86_400;
+        let w = credit_window(now, 1, 100.0, 0.0);
+        assert_eq!((w.used, w.runs_out_in), (0.0, None));
+        let w = credit_window(now, 1, 100.0, 150.0);
+        assert_eq!((w.used, w.runs_out_in), (1.0, None));
+        assert!(credit_window(now, 1, 0.0, 0.0).used >= 1.0);
     }
 }

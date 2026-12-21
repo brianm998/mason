@@ -183,7 +183,9 @@ echo "refusal cleared"
 # layers, dry run) and the daemon's definition end-to-end tests.
 trap - EXIT; cleanup
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-definition
-  cargo test -p mason-daemon --test it definitions::
+  cargo test -p mason-definition --test properties
+  cargo test -p mason-daemon --test it -- --exact definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores
+  cargo test -p mason-daemon --test it -- --exact definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running
+  cargo test -p mason-daemon --test it -- --exact definitions::two_different_definitions_run_through_the_same_daemon
 fi
 echo "s07 OK"

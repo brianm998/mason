@@ -123,7 +123,13 @@ fn the_flow_gate_reason_is_shown_in_resources() {
     let a = file(&d, pid, 1, Priority::Normal);
     landing(&d, a);
     let port = serve(&d);
-    let v: Value = serde_json::from_str(&http_get(port, "/resources")).unwrap();
+    // The server is still starting up its background work; read until the flow row shows the
+    // landing task rather than trusting the first answer.
+    let mut v = Value::Null;
+    wait_for("the flow row to show the landing task", 20, || {
+        v = serde_json::from_str(&http_get(port, "/resources")).unwrap_or(Value::Null);
+        v["flow"][0]["waiting"] == 1
+    });
     let f = &v["flow"][0];
     assert_eq!(f["project"], "scratch");
     assert_eq!(f["waiting"], 1);

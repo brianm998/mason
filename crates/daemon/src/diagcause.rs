@@ -819,6 +819,8 @@ struct Live {
     scope: String,
     key: String,
     tasks: Vec<u64>,
+    /// Findings that joined while the session ran.
+    findings: Vec<u64>,
     started: u64,
     ran_on: String,
 }
@@ -1133,6 +1135,7 @@ pub fn start_cause(
         scope: sc.clone(),
         key: key.clone(),
         tasks: tasks.clone(),
+        findings: vec![],
         started: now,
         ran_on: String::new(),
     });
@@ -1174,6 +1177,9 @@ pub fn start_slowdown(d: &Arc<Daemon>, f: &mason_store::FindingRow) -> Result<St
         if let Some(l) = live.iter_mut().find(|l| l.scope == sc && l.key == key) {
             if !l.tasks.contains(&f.task) {
                 l.tasks.push(f.task);
+            }
+            if !l.findings.contains(&f.id) {
+                l.findings.push(f.id);
             }
             return Ok(Started::Joined(format!(
                 "an investigation of this slowdown is running (finding #{})",
@@ -1225,6 +1231,7 @@ pub fn start_slowdown(d: &Arc<Daemon>, f: &mason_store::FindingRow) -> Result<St
         scope: sc.clone(),
         key: key.clone(),
         tasks: vec![f.task],
+        findings: vec![],
         started: now,
         ran_on: String::new(),
     });
@@ -1374,7 +1381,21 @@ fn run_slowdown(
             json!(facts.chars().take(30_000).collect::<String>()),
         );
     }
+    // Storing the card and ending the live mark are one step under the gate, so a finding
+    // either joins the session (and is put on the card here) or finds the card.
+    let _gate = lock(&GATE);
+    let joined: Vec<u64> = lock(&LIVE)
+        .iter()
+        .find(|l| l.scope == guard.scope && l.key == guard.key)
+        .map(|l| l.findings.clone())
+        .unwrap_or_default();
+    if let Some(s) = a["slowdown"].as_object_mut() {
+        let also: Vec<Value> = joined.iter().filter(|i| **i != f.id).map(|i| json!(i)).collect();
+        s.insert("also".into(), Value::Array(also));
+    }
     record_slowdown(d, f, a, &facts_json);
+    guard.release();
+    lock(&LIVE).retain(|l| !(l.scope == guard.scope && l.key == guard.key));
 }
 
 /// Store a submitted slowdown card as a pending diagnosis of the finding's proposal task, and

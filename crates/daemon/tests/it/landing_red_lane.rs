@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The red lane in the real landing loop: while a red fix waits or its batch runs, only red fixes
+//! form batches; the other task says "waits: a red fix lands first", is left out of the plan, and
+//! lands after. A batch of red fixes runs less than the full set and owes the rest as a debt,
+//! unless a member has an owner testing override (a change to a protected or definition path is
+//! covered by `redfix::tests`: a task that changes one is held for the owner before it lands).
+//! No timing assertions: each step waits for a state, and the red fix's suite is held at a gate file the test removes.
+
+use crate::support;
+use mason_core::*;
+use mason_daemon::redfix;
+use support::lw::*;
+use support::*;
+
+const TOML: &str = "window = \"1s\"\nmax_size = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
+
+fn pid(w: &W) -> ProjectId {
+    w.d.project_id_by_name("scratch").unwrap()
+}
+
+/// Gives the task a body with the red-fix marker, as the routes that file a fix write it.
+fn mark_red(w: &W, t: TaskId) {
+    let task = w.d.world().unwrap().tasks.get(&t).cloned().unwrap();
+    w.d.emit(EventKind::TrackerEdited {
+        task: t,
+        title: task.title.clone(),
+        body: format!("red\n{}\n", redfix::mark_line("integration@0123456789")),
+        priority: task.priority,
+    })
+    .unwrap();
+}
+
+fn message_of(w: &W, t: TaskId) -> String {
+    w.d.progress_of_task(t)
+        .into_iter()
+        .map(|p| p.message)
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[test]
+fn a_red_fix_lands_first_in_a_batch_of_its_own_and_the_other_task_waits() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let gate = dir.join("gate");
+    std::fs::write(&gate, "").unwrap();
+    // The suite holds while the gate file is there, so the red fix's batch stays running.
+    let checks = CHECKS.replacen(
+        "echo \"1..1\"\n",
+        &format!(
+            "[ \"$n\" = integration ] && [ -n \"$(find . -name fix.txt -not -path './.git/*')\" ] && while [ -f '{}' ]; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display()
+        ),
+        1,
+    );
+    let w = world(TOML, &[("checks.sh", &checks)]);
+    w.d.landing().set_draining(true);
+    let other = w.task("other work", &[("o/other.txt", "1")]);
+    let fix = w.task_with("the fix", &[("x/fix.txt", "1")], mark_red);
+    wait_for("both to queue", 120, || w.d.landing().queued(pid(&w)).len() == 2);
+    w.d.landing().set_draining(false);
+    w.d.poke();
+    let batch_of = |t: TaskId| {
+        w.d.store
+            .batches(Some("scratch"), 20)
+            .unwrap()
+            .into_iter()
+            .find(|b| b.tasks.split(',').any(|x| x == t.0.to_string()))
+    };
+    wait_for("the red fix's batch to run", 240, || {
+        batch_of(fix).is_some_and(|b| b.finished_at.is_none())
+    });
+    assert_eq!(batch_of(fix).unwrap().tasks, fix.0.to_string(), "a batch of its own");
+    wait_for("the other task to say it waits", 120, || {
+        message_of(&w, other).contains("waits: a red fix lands first")
+    });
+    assert!(batch_of(other).is_none(), "{:?}", batch_of(other));
+    // The plan leaves the waiting task out: no group of it is planned while the fix runs.
+    let planned: Vec<u64> = mason_daemon::landing::planned_groups(&w.d, pid(&w))
+        .iter()
+        .flat_map(|g| g.tasks.clone())
+        .collect();
+    assert!(!planned.contains(&other.0), "{planned:?}");
+    std::fs::remove_file(&gate).unwrap();
+    wait_for("both to land", 300, || w.landed(fix) && w.landed(other));
+    assert!(w.on_main("x/fix.txt") && w.on_main("o/other.txt"));
+}
+
+#[test]
+fn a_red_fix_batch_runs_less_and_owes_the_rest() {
+    let w = world(TOML, &[]);
+    let fix = w.task_with("the fix", &[("x/fix.txt", "1")], mark_red);
+    wait_for("the fix to land", 300, || w.landed(fix));
+    let notes: String = w
+        .d
+        .store
+        .batches(Some("scratch"), 20)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.note)
+        .collect();
+    assert!(notes.contains("red-fix batch: runs lint, the build"), "{notes}");
+    let debts = w.d.store.debts(Some(fix.0), false).unwrap();
+    assert!(
+        debts.iter().any(|d| d.reason.contains("red-fix batch")),
+        "{debts:?}"
+    );
+}
+
+#[test]
+fn a_red_fix_with_an_owner_testing_override_runs_the_full_set() {
+    let w = world(TOML, &[]);
+    let fix = w.task_with("the fix", &[("x/fix.txt", "1")], |w, t| {
+        mark_red(w, t);
+        w.d.store
+            .set_task_override(t.0, "testing.level", "medium", "owner", 1)
+            .unwrap();
+        w.d.store
+            .set_task_override(t.0, "testing.override", "true", "owner", 1)
+            .unwrap();
+    });
+    wait_for("the fix to land", 300, || w.landed(fix));
+    let notes: String = w
+        .d
+        .store
+        .batches(Some("scratch"), 20)
+        .unwrap()
+        .into_iter()
+        .map(|b| b.note)
+        .collect();
+    assert!(notes.contains("red-fix batch: runs the full set"), "{notes}");
+    let debts = w.d.store.debts(Some(fix.0), false).unwrap();
+    assert!(
+        !debts.iter().any(|d| d.reason.contains("red-fix batch")),
+        "{debts:?}"
+    );
+}

@@ -48,10 +48,7 @@ impl NotesAgent for SessionAgent {
     fn write(&self, d: &Arc<Daemon>, project: ProjectId, prompt: &str) -> Result<String, String> {
         let p = d.project(project).ok_or("the project is gone")?;
         let (_, eff) = crate::jobs::session_agent_for(d, p);
-        let entry = eff.mapping.entry(
-            mason_definition::tiers::Tier::Light,
-            mason_definition::tiers::Level::default(),
-        );
+        let entry = crate::tier_uses::entry(&eff, "release-notes");
         let dir = d.cfg.data_dir.join("release-notes");
         std::fs::create_dir_all(&dir).map_err(|e| format!("no directory for the session: {e}"))?;
         let adapter = crate::jobs::adapter_for(d, p, &dir);
@@ -60,6 +57,14 @@ impl NotesAgent for SessionAgent {
         spec.tools = Some(vec![]);
         spec.model = entry.model;
         spec.effort = entry.effort;
+        crate::tier_uses::record(
+            d,
+            "release-notes",
+            0,
+            p.agent().provider.name(),
+            &spec.model,
+            &spec.effort,
+        );
         spec.access = Some(mason_adapter_api::Access::ReadOnly);
         spec.env = p.agent_env.clone();
         spec.env.retain(|(k, _)| k != "MASON_TASK");

@@ -9,8 +9,10 @@ use crate::config::FileRule;
 use regex::Regex;
 use std::collections::BTreeMap;
 
+/// Multi-line and CRLF-aware: `^` and `$` meet `\r\n` as well as `\n`, so a file read byte for
+/// byte matches an anchored pattern whatever its line endings.
 fn compile(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&format!("(?m){pattern}")).map_err(|e| format!("bad pattern {pattern:?}: {e}"))
+    Regex::new(&format!("(?mR){pattern}")).map_err(|e| format!("bad pattern {pattern:?}: {e}"))
 }
 
 /// Every value `pattern`'s capture group matches in `text`.

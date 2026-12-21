@@ -22,8 +22,30 @@ pub fn check_name(failed: &std::collections::BTreeSet<String>) -> String {
         .unwrap_or_else(|| "landing".to_string())
 }
 
+/// Whether a line is not an error to name: a libtest summary (`test result: ok. 4 passed; 0
+/// failed`), a zero count, or a line of a diff or of source code shown in a diff.
+fn is_noise(l: &str) -> bool {
+    let low = l.to_lowercase();
+    low.starts_with("test result:")
+        || low.starts_with("diff in ")
+        || l.starts_with(['+', '-'])
+        || l.starts_with("@@")
+        || has_zero_count(&low)
+        || (low.starts_with("assert") && low.contains("!("))
+}
+
+/// Whether `low` has a count of zero before `failed` or `errors` (`0 failed`).
+fn has_zero_count(low: &str) -> bool {
+    ["failed", "errors", "error"].iter().any(|w| {
+        low.match_indices(&format!("0 {w}")).any(|(i, _)| {
+            !low[..i].ends_with(|c: char| c.is_ascii_digit() || c == '.')
+        })
+    })
+}
+
 /// The first error of a red base: the first note line that reads as an error (an `error`, a
-/// panic, a failed assert or a `has no` rule), else the first line at all.
+/// panic, a failed assert or a `has no` rule), else the first line at all. Libtest summaries
+/// and diff lines are never the error.
 pub fn first_error(notes: &[String]) -> String {
     let lines: Vec<&str> = notes
         .iter()
@@ -33,16 +55,45 @@ pub fn first_error(notes: &[String]) -> String {
         .collect();
     let key = |l: &&&str| {
         let low = l.to_lowercase();
-        ["error", "panicked", "assert", "has no ", "failed", "missing"]
-            .iter()
-            .any(|k| low.contains(k))
+        !is_noise(l)
+            && ["error", "panicked", "assert", "has no ", "failed", "missing"]
+                .iter()
+                .any(|k| low.contains(k))
     };
     lines
         .iter()
         .find(key)
+        .or_else(|| lines.iter().find(|l| !is_noise(l)))
         .or_else(|| lines.first())
         .map(|l| l.to_string())
         .unwrap_or_default()
+}
+
+/// The open fix task that already lists one of `tests` (the ledger's grouped task or one
+/// filed for the test), with this red's evidence added. Names that are no test are skipped.
+pub fn join_existing_fix(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    project: &str,
+    tests: &[String],
+    tip: &str,
+    batch_id: u64,
+    why: &str,
+) -> Option<u64> {
+    let _g = crate::basecheck::FILING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let n = tests
+        .iter()
+        .filter(|t| mason_testing::gates::is_test_name(t))
+        .find_map(
+            |t| match crate::basecheck::existing_fix_in(d, pid, project, t) {
+                Some(crate::basecheck::Fix::Task(n)) => Some(n),
+                _ => None,
+            },
+        )?;
+    add_evidence(d, n, &evidence(batch_id, tip, why));
+    Some(n)
 }
 
 /// The open task of `tasks` filed for this red signature (check plus first error).
@@ -154,4 +205,40 @@ fn is_doc(p: &str) -> bool {
 /// only the red check (lint) runs. Never true for an empty change.
 pub fn docs_only_fix(title: &str, paths: &[String]) -> bool {
     is_fix_title(title) && !paths.is_empty() && paths.iter().all(|p| is_doc(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn first_error_skips_a_libtest_summary_with_zero_failed() {
+        let notes = n(&[
+            "cargo-workspace: test result: ok. 4 passed; 0 failed; 0 ignored",
+            "thread 'x' panicked at a.rs:1:1:",
+        ]);
+        assert_eq!(first_error(&notes), "thread 'x' panicked at a.rs:1:1:");
+        // With nothing else, the summary is still not preferred over a plain line.
+        let only = n(&["test result: ok. 4 passed; 0 failed", "see the log"]);
+        assert_eq!(first_error(&only), "see the log");
+        // A real count of failures is a failure, but not by the summary line.
+        assert!(has_zero_count("0 failed"));
+        assert!(!has_zero_count("10 failed"));
+    }
+
+    #[test]
+    fn first_error_skips_rustfmt_diff_lines() {
+        let notes = n(&[
+            "lint: Diff in /w/crates/a/src/x.rs:12:",
+            "-    assert_ne!(code, 0);",
+            "+    assert_ne!(code, 0, \"{out}\");",
+            "     assert_ne!(code, 0, \"{out}\");",
+            "error: process exited with 1",
+        ]);
+        assert_eq!(first_error(&notes), "error: process exited with 1");
+    }
 }

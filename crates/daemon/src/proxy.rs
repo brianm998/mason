@@ -114,7 +114,7 @@ pub struct AccountState {
     /// The account's limit windows with their trend (task 2192); filled only when a routing
     /// mode other than `preferred-always` asks for it.
     pub windows: Vec<WindowLoad>,
-    /// The account's adapter reports no usage figures at all (task 2195), so pressure cannot
+    /// The account has neither adapter windows nor a spend window (task 2195), so pressure cannot
     /// tell whether it is full. Under every routing mode but `preferred-always` it takes only
     /// overflow.
     pub no_usage: bool,
@@ -125,7 +125,7 @@ pub struct AccountState {
 pub struct WindowLoad {
     /// The window's name, such as `5-hour`.
     pub label: String,
-    /// Used fraction, 0..=1.
+    /// Used fraction, possibly above 1 for spend.
     pub used: f64,
     /// Seconds until the window resets, if known.
     pub resets_in: Option<u64>,
@@ -470,7 +470,7 @@ pub fn select(
     if usable.is_empty() {
         return Choice::Wait { skipped };
     }
-    // An account whose adapter reports no usage figures is never chosen by pressure: outside
+    // An account without usage figures is never chosen by pressure: outside
     // `preferred-always` it takes only overflow, when the accounts that do report are all past
     // their threshold (task 2195).
     if req.routing != Routing::PreferredAlways
@@ -1313,6 +1313,52 @@ mod tests {
         assert_eq!(n.pace(), None);
     }
 
+    fn balance_credits(spent: f64, subscription_used: f64) -> Choice {
+        let mut accounts = two();
+        accounts[1].billing = Billing::Credits;
+        accounts[1].monthly_credit_usd = Some(100.0);
+        let mut states = free(&["pref", "other"]);
+        states.get_mut("pref").unwrap().windows.push(paced(
+            "weekly",
+            subscription_used,
+            WEEK / 2,
+            WEEK,
+        ));
+        states
+            .get_mut("other")
+            .unwrap()
+            .windows
+            .push(crate::pressure::spend_window(
+                "credit cycle",
+                65,
+                0,
+                100,
+                100.0,
+                &[(50, spent)],
+            ));
+        select(
+            &accounts,
+            &states,
+            &Request {
+                routing: Routing::Balanced,
+                ..req()
+            },
+        )
+    }
+
+    #[test]
+    fn balanced_sends_work_to_a_credits_account_behind_its_cycle() {
+        assert_eq!(balance_credits(40.0, 0.5).account(), Some("other"));
+        assert_eq!(balance_credits(70.0, 0.5).account(), Some("pref"));
+    }
+
+    #[test]
+    fn a_spent_credit_cycle_is_never_chosen_by_balance() {
+        for spent in [100.0, 110.0] {
+            assert_eq!(balance_credits(spent, 0.99).account(), Some("pref"));
+        }
+    }
+
     #[test]
     fn balanced_prefers_the_account_behind_its_schedule() {
         let (a, _) = balanced_pick(0.12);
@@ -1596,6 +1642,42 @@ mod tests {
             r.routing = routing;
             assert_eq!(select(&v, &blind_states(0.0), &r).account(), Some("x"));
         }
+    }
+
+    #[test]
+    fn a_credits_account_with_a_spend_window_is_weighed_like_a_plan_in_every_mode() {
+        // The preferred account is a credits account (its window is the amount spent this
+        // cycle, `pressure::credit_window`), the next a plan at 86% of its week.
+        let mut k = Account::plain("k", Provider::Claude, Billing::Credits);
+        k.priority = Some(1);
+        k.monthly_credit_usd = Some(100.0);
+        let mut c = acct("c", Some(2), Tier::Frontier);
+        c.warn_at = 0.8;
+        c.critical_at = 0.9;
+        let v = vec![k, c];
+        let window = |label: &str, used: f64, elapsed: f64, runs_out: Option<u64>| WindowLoad {
+            label: label.into(),
+            used,
+            resets_in: Some(((1.0 - elapsed) * 1000.0) as u64),
+            length_secs: Some(1000),
+            runs_out_in: runs_out,
+        };
+        let mut st = free(&["k", "c"]);
+        // $35 of $100 a third into the cycle (ahead of pace, but it outlasts the cycle).
+        st.get_mut("k").unwrap().windows = vec![window("credits", 0.35, 0.33, None)];
+        // The plan is at 86% with the week 40% gone, and runs out first.
+        st.get_mut("c").unwrap().windows = vec![window("weekly", 0.86, 0.4, Some(100))];
+        let mut r = req();
+        for routing in Routing::ALL {
+            r.routing = routing;
+            assert_eq!(select(&v, &st, &r).account(), Some("k"), "{routing:?}");
+        }
+        // With the plan idle, balanced prefers whichever is further behind its schedule.
+        st.get_mut("c").unwrap().windows = vec![window("weekly", 0.05, 0.5, None)];
+        r.routing = Routing::Balanced;
+        assert_eq!(select(&v, &st, &r).account(), Some("c"));
+        r.routing = Routing::PreferredNormally;
+        assert_eq!(select(&v, &st, &r).account(), Some("k"));
     }
 
     #[test]

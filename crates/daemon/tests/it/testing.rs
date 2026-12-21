@@ -1386,15 +1386,8 @@ fn owe(d: &Arc<mason_daemon::Daemon>, t: TaskId, scopes: &[&str]) {
     wait_for("the landed task's run to finish", 60, || {
         d.jobs_running() == 0
     });
-    for sc in scopes {
-        let id = d
-            .store
-            .add_debt(t.0, "scratch", sc, "owner skipped", "brian", false, 0)
-            .unwrap();
-        // The task's branch is deleted some time after it lands, so the commit it landed as is
-        // pinned now: the base tip holds it.
-        d.store.set_debt_landed(id, &base_tip(d)).unwrap();
-    }
+    // Clear the green records first: the settle loop is woken by the landing and may list a debt
+    // as soon as it exists, and would close it if a green for the tip were still on record.
     d.store
         .write(|c| {
             c.execute("DELETE FROM suite_green", [])?;
@@ -1404,6 +1397,15 @@ fn owe(d: &Arc<mason_daemon::Daemon>, t: TaskId, scopes: &[&str]) {
             c.execute("DELETE FROM evidence", []).map(|_| ())
         })
         .unwrap();
+    for sc in scopes {
+        let id = d
+            .store
+            .add_debt(t.0, "scratch", sc, "owner skipped", "brian", false, 0)
+            .unwrap();
+        // The task's branch is deleted some time after it lands, so the commit it landed as is
+        // pinned now: the base tip holds it.
+        d.store.set_debt_landed(id, &base_tip(d)).unwrap();
+    }
 }
 
 fn open_debts(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {

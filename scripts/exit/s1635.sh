@@ -7,6 +7,6 @@ cd "$(git rev-parse --show-toplevel)"
 [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || { echo "s1635 OK"; exit 0; }
 cargo test -q -p mason-daemon --lib proxy:: 2>&1 | grep -q 'test result: ok' \
   || { echo "FAILED: selection unit tests" >&2; exit 1; }
-cargo test -q -p mason-daemon --test it proxy:: 2>&1 | grep -q 'test result: ok. 3 passed' \
+cargo test -q -p mason-daemon --test it proxy:: -- --skip expired_hold_proxy:: 2>&1 | grep -q 'test result: ok. 3 passed' \
   || { echo "FAILED: held first account / release / pin" >&2; exit 1; }
 echo "s1635 OK"

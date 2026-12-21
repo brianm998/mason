@@ -166,6 +166,66 @@ fn fix_of_task(w: &World, task: Option<u64>) -> Seen {
     }
 }
 
+/// The open fix task of a red base: the freeze's, and for a CI freeze the CI watch's filed one.
+fn base_fix(d: &Daemon, w: &World, project: &str, ci: bool) -> Option<u64> {
+    let freeze = d
+        .store
+        .freezes()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|f| f.project == project && (f.source == "ci") == ci);
+    let mut task = freeze.and_then(|f| f.fix_task).filter(|t| open(w, *t));
+    if task.is_none() && ci {
+        task = crate::ci_watch::load(d, project)
+            .state
+            .filed
+            .iter()
+            .rev()
+            .filter_map(|f| f.task)
+            .find(|t| open(w, *t));
+    }
+    task
+}
+
+/// The open base-red fix task of a project, whichever way it was filed.
+fn base_fix_task(d: &Daemon, w: &World, project: &str) -> Option<u64> {
+    base_fix(d, w, project, true).or_else(|| base_fix(d, w, project, false))
+}
+
+/// The build was refused by the gate only because the base is red.
+pub fn is_base_red_refusal(r: &mason_core::BuildRecord) -> bool {
+    crate::releases::alerts::class_of(r).is_some_and(|c| c.name() == "gate-refused")
+        && r.errors
+            .iter()
+            .chain(r.steps.iter().map(|s| &s.reason))
+            .any(|e| e.contains("the base branch is red"))
+}
+
+fn refused_for_base_red(w: &World, project: &str, build: u64) -> bool {
+    w.releases.values().any(|r| {
+        r.build == build
+            && w.projects.get(&r.project).is_some_and(|p| p.name == project)
+            && is_base_red_refusal(r)
+    })
+}
+
+/// Words for a red batch whose own cause search has not ended, from its recorded steps.
+pub fn search_line(entries: &[mason_core::landing_step::Entry]) -> Option<String> {
+    use mason_core::landing_step::{current, place, steps_view, StepId};
+    let cur = current(entries)?;
+    if !(matches!(cur.step, StepId::FindingCause | StepId::Fixing) || cur.step.is_check()) {
+        return None;
+    }
+    let views = steps_view(entries);
+    let (k, n) = place(&views, cur.step)?;
+    Some(format!("the batch is finding the cause (rung {k} of {n})"))
+}
+
+fn batch_search_line(d: &Daemon, batch: u64) -> Option<String> {
+    let rows = d.store.batch_steps(batch).unwrap_or_default();
+    search_line(&crate::landing::step_entries(&rows))
+}
+
 /// Who is on `p`.
 pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
     let (project, last) = key_parts(&p.key);
@@ -182,6 +242,18 @@ pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
                 .map(|t| seen_task(d, w, t))
                 .collect();
             if p.kind == "red_batch" {
+                // The batch's own cause search counts as someone on it (task 3435).
+                if let Some(line) = last
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|b| batch_search_line(d, b))
+                {
+                    return Fix {
+                        state: "fixing",
+                        line,
+                        ..Fix::default()
+                    };
+                }
                 // Any task of the batch that someone looks at speaks for the batch.
                 return seen
                     .iter()
@@ -196,30 +268,16 @@ pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
         }
         "frozen" | "red_base" => {
             let ci = p.kind == "red_base";
-            let freeze = d
-                .store
-                .freezes()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|f| f.project == project && (f.source == "ci") == ci);
-            let mut task = freeze.and_then(|f| f.fix_task).filter(|t| open(w, *t));
-            if task.is_none() && ci {
-                task = crate::ci_watch::load(d, &project)
-                    .state
-                    .filed
-                    .iter()
-                    .rev()
-                    .filter_map(|f| f.task)
-                    .find(|t| open(w, *t));
-            }
-            resolve(&fix_of_task(w, task))
+            resolve(&fix_of_task(w, base_fix(d, w, &project, ci)))
         }
         "release_failed" => {
-            let task = last
-                .parse::<u64>()
-                .ok()
+            let rel = last.parse::<u64>().ok();
+            let mut task = rel
                 .and_then(|r| crate::releases::fix::fix_task_of(w, r))
                 .map(|t| t.id.0);
+            if task.is_none() && rel.is_some_and(|r| refused_for_base_red(w, &project, r)) {
+                task = base_fix_task(d, w, &project);
+            }
             resolve(&fix_of_task(w, task))
         }
         _ => resolve(&Seen::default()),

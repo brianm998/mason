@@ -86,6 +86,7 @@ fn a_replacement_that_fails_to_build_leaves_the_waiting_update_to_take_over() {
     );
     assert!(!s.replacing);
     let rt = update::Runtimes::new(&w.d.cfg.data_dir);
+    wait_for("the alert to be left", 120, || rt.alert().is_some());
     assert!(
         rt.alert().is_some_and(|a| a.contains("the replacement to")),
         "{:?}",

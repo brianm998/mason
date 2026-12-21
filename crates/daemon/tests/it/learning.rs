@@ -99,6 +99,17 @@ fn a_fix_that_did_not_help_files_one_revert_proposal_with_both_numbers() {
         })
         .unwrap();
     let landed = landed_at(d, t);
+    // The fix's own landing round, stamped after Landed as a busy machine can do: it is no
+    // evidence about the fix and stays out of the after count (task 3329).
+    d.store
+        .record_attempt(&Attempt {
+            outcome: "green".into(),
+            reason: String::new(),
+            signature: String::new(),
+            retry_n: 1,
+            ..permanent_retry(t.0, now_ms())
+        })
+        .unwrap();
     for i in 0..6 {
         d.store
             .record_attempt(&permanent_retry(t.0, landed + 1 + i))

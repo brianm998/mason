@@ -373,6 +373,32 @@ pub struct Located {
     pub key: Option<String>,
 }
 
+/// The row is stored before the session's folder moves and `MOVED` is told, so for that moment a
+/// number has no key. A chat opened under the key would then not be found by the number: find the
+/// key from the live folder of the same task that still stands.
+fn key_before_move(d: &Daemon, n: u64) -> Option<String> {
+    let task = d.store.diagnoses(None).ok()?.into_iter().find(|r| r.id == n)?.task;
+    let mut found: Vec<(u64, String)> = std::fs::read_dir(root(d))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("live-"))
+        .filter_map(|e| {
+            let m: Value =
+                serde_json::from_str(&std::fs::read_to_string(e.path().join("meta.json")).ok()?)
+                    .ok()?;
+            if m["task"].as_u64() != Some(task) {
+                return None;
+            }
+            Some((
+                m["started_ms"].as_u64().unwrap_or(0),
+                m["key"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    found.sort();
+    found.pop().map(|(_, k)| k)
+}
+
 /// Find a diagnosis by its number or by its live key.
 pub fn locate(d: &Daemon, id: &str) -> Option<Located> {
     let id = id.trim().trim_start_matches('#');
@@ -390,7 +416,8 @@ pub fn locate(d: &Daemon, id: &str) -> Option<Located> {
         let key = lock(&MOVED)
             .iter()
             .find(|(sc, _, i)| *sc == s && *i == n)
-            .map(|(_, k, _)| k.clone());
+            .map(|(_, k, _)| k.clone())
+            .or_else(|| key_before_move(d, n));
         return Some(Located {
             dir,
             id: Some(n),
@@ -467,10 +494,17 @@ pub fn view(d: &Daemon, id: &str, after: u64, limit: usize) -> Option<Value> {
     if lines.len() > limit {
         lines.drain(..lines.len() - limit);
     }
-    let card: Value = row
+    let mut card: Value = row
         .as_ref()
         .and_then(|r| serde_json::from_str(&r.card).ok())
         .unwrap_or(Value::Null);
+    // A project problem's card also says which model each fix-now route would run on, so a
+    // client shows it beside the route without knowing any model names (task 3293).
+    if card.is_object() && args["kind"] == "problem" {
+        if let Some(p) = args["key"].as_str().and_then(crate::diagproblem::project_of) {
+            card["route_models"] = crate::diagproblem::route_models(d, &p);
+        }
+    }
     let ran_on = args["ran_on"]
         .as_str()
         .or_else(|| meta["ran_on"].as_str())

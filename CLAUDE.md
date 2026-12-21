@@ -28,6 +28,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   `python3 -I scripts/rerun-failed.py <log> [--run]` (prints, or with `--run` runs, one
   `cargo test -p <pkg> <target> -- --exact <names>` per target, failed and world-starved tests only).
 - Never rerun the whole workspace to check a few failures.
+- A fix task titled `<test> fails on <sha>` or `` `<suite>` is red on <sha> ``: first read the test and the code it checks on `origin/develop` (`git show origin/develop:<path>`), and if develop already holds the fix (or the test was renamed), call `request_exploration` naming the commit, and change nothing.
 - **No timing assertions.** They go red when the machine is busy, which it usually is.
 - Deleting or renaming a test trips the weakening scan: in the same commit message, name each removed
   test and the test (or deleted code) that replaces it. At `submit_change` the trust reviewer judges
@@ -61,6 +62,7 @@ re-queues the in-flight test steps. Restart only for a change to `path`, `base`,
   or test step only: a landing batch whose runner ran out of time is held, not sent back, so a
   landing send-back never turns on a `not run` line and you do not resubmit unchanged for one.
 - A `cargo-workspace` red whose only named failures are marked "not yours" (base reds with a fix task), and that GitHub cut at its 3600 s runner limit, is not yours: change no code for it; resubmit unchanged and name the fix tasks it waits on.
+- A red outside your diff — a test binary that panics in its support code before any test runs (a helper missing from the prebuilt pack), a red only on one node (green on GitHub or another host), or a round cut at its time limit — is not yours: change no code, resubmit unchanged, and name the cause and the run in the submission.
 - A red that also hangs or fails on develop and already has a fix task is not yours: make "Hold this task until #N lands, then resubmit unchanged" the recommended option of your card, naming #N, never a code change or a waiver.
 - `run_check` `build` and `unit` are cargo-only and select nothing for clients/swift or
   clients/compose: before `submit_change` on a client change, run `run_check` name `tests` with

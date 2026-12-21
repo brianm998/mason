@@ -140,16 +140,21 @@ pub(crate) fn run_session(
     let started = std::time::Instant::now();
     let mut tokens = mason_adapters::runner::TokenTotals::default();
     let (_, eff) = crate::jobs::session_agent_for(d, p);
-    let entry = eff.mapping.entry(
-        mason_definition::tiers::Tier::Light,
-        mason_definition::tiers::Level::default(),
-    );
+    let entry = crate::tier_uses::entry(&eff, "conflict-resolver");
     let adapter = crate::jobs::adapter_for(d, p, wt);
     let mut spec = SessionSpec::new(StepKind::Chat, prompt, wt);
     // Not an owner chat: no owner to offer choices to (task 2263).
     spec.tools = Some(vec![]);
     spec.model = entry.model.or_else(|| p.agent().ladder.first().cloned());
     spec.effort = entry.effort;
+    crate::tier_uses::record(
+        d,
+        "conflict-resolver",
+        side.2.unwrap_or(0),
+        p.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.access = Some(Access::Write);
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");

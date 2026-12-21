@@ -210,6 +210,67 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
     ans
 }
 
+/// The kept ancestor set of `tip`, if there is one; never starts git.
+fn cached_set(repo: &Path, tip: &str) -> Option<Arc<HashSet<Key>>> {
+    let tip = tip.to_ascii_lowercase();
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|e| e.repo == repo && e.tip == tip)
+        .map(|e| e.set.clone())
+}
+
+/// Asks "is `a` an ancestor of this tip?" for many tips, in the caller's order, and gives the
+/// answers git would give with fewer questions. If `a` is not an ancestor of tip `g`, it is not
+/// an ancestor of any commit inside `g`'s history either, so a later tip found in the ancestor
+/// set of an earlier `false` tip is answered `false` without asking. Greens recorded for a
+/// suite are mostly tips of one line of history, so one `false` answers nearly all of them.
+pub struct AncProbe<'a> {
+    repo: &'a Path,
+    a: &'a str,
+    /// Ancestor sets of the tips that answered `false`, held for the life of the probe.
+    falses: Vec<Arc<HashSet<Key>>>,
+}
+
+impl<'a> AncProbe<'a> {
+    pub fn new(repo: &'a Path, a: &'a str) -> Self {
+        AncProbe {
+            repo,
+            a,
+            falses: Vec::new(),
+        }
+    }
+
+    /// Whether `a` is an ancestor of `tip`, as [`is_ancestor`].
+    pub fn is_ancestor_of(&mut self, tip: &str) -> bool {
+        let Some(kt) = key(tip) else {
+            return is_ancestor(self.repo, self.a, tip);
+        };
+        if self.falses.iter().any(|s| s.contains(&kt)) {
+            return false;
+        }
+        let ans = is_ancestor(self.repo, self.a, tip);
+        if !ans && key(self.a).is_some() {
+            if let Some(set) = cached_set(self.repo, tip) {
+                self.falses.push(set);
+            }
+        }
+        ans
+    }
+}
+
+/// The index of the first tip, in the order given, that has `a` as an ancestor (or is `a`):
+/// the same answer as asking [`is_ancestor`] of each tip in turn, with fewer questions.
+pub fn first_descendant<'a>(
+    repo: &Path,
+    a: &str,
+    tips: impl IntoIterator<Item = &'a str>,
+) -> Option<usize> {
+    let mut probe = AncProbe::new(repo, a);
+    tips.into_iter().position(|t| probe.is_ancestor_of(t))
+}
+
 /// Whether `a` is a commit this repository has (kept once known).
 fn commit_exists(repo: &Path, rid: Option<u16>, a: &str, ka: Key) -> bool {
     let id = rid.map(|r| (r, ka));
@@ -611,5 +672,70 @@ mod tests {
         let before = git_calls();
         assert_eq!(pass(t.path()), first);
         assert_eq!(git_calls(), before, "second pass started git");
+    }
+
+    #[test]
+    fn first_descendant_matches_asking_each_tip() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let b = commit(t.path(), "b");
+        g(t.path(), &["checkout", "-q", "-b", "side", &a]);
+        let s = commit(t.path(), "s");
+        g(t.path(), &["checkout", "-q", "main"]);
+        let c = commit(t.path(), "c");
+        let d = commit(t.path(), "d");
+        let none = "0".repeat(40);
+        let tips: Vec<&str> = vec![&s, &none, "main~3", &d, &c, "main", &b];
+        for x in [&a, &b, &c, &d, &s, &none] {
+            for start in 0..tips.len() {
+                let sl = &tips[start..];
+                let want = sl.iter().position(|y| git::is_ancestor(t.path(), x, y));
+                let got = first_descendant(t.path(), x, sl.iter().copied());
+                assert_eq!(got, want, "{x} from {start}");
+            }
+        }
+        // A missing `a` is under nothing.
+        assert_eq!(first_descendant(t.path(), &none, tips.iter().copied()), None);
+        // No tips.
+        assert_eq!(first_descendant(t.path(), &a, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn tips_inside_a_false_tip_are_not_asked_about() {
+        let t = repo();
+        let base = commit(t.path(), "base");
+        let mut line = vec![base];
+        for i in 0..40 {
+            line.push(commit(t.path(), &format!("c{i}")));
+        }
+        // `x` sits on a side branch from the first commit: under none of the line's tips.
+        g(t.path(), &["checkout", "-q", "-b", "side", &line[0]]);
+        let x = commit(t.path(), "x");
+        // Newest first, as greens are.
+        let tips: Vec<&str> = line.iter().rev().map(String::as_str).collect();
+        let before = git_calls();
+        assert_eq!(first_descendant(t.path(), &x, tips.iter().copied()), None);
+        let asked = git_calls() - before;
+        assert!(asked <= 3, "git started {asked} times for {} tips", tips.len());
+        // The answer for the whole line is the same as git's.
+        assert!(tips.iter().all(|y| !git::is_ancestor(t.path(), &x, y)));
+        // Contained tips are skipped, yet a later tip that holds `a` is still found.
+        let tips2 = [line[40].as_str(), line[20].as_str()];
+        assert_eq!(first_descendant(t.path(), &line[30], tips2.iter().copied()), Some(0));
+        assert_eq!(first_descendant(t.path(), &line[30], tips2[1..].iter().copied()), None);
+    }
+
+    #[test]
+    fn a_probe_answers_one_tip_at_a_time_like_is_ancestor() {
+        let t = repo();
+        let a = commit(t.path(), "a");
+        let b = commit(t.path(), "b");
+        let c = commit(t.path(), "c");
+        let mut p = AncProbe::new(t.path(), &b);
+        assert!(!p.is_ancestor_of(&a));
+        assert!(p.is_ancestor_of(&c));
+        assert!(p.is_ancestor_of(&b));
+        assert!(!p.is_ancestor_of(&a));
+        assert!(p.is_ancestor_of("main"));
     }
 }

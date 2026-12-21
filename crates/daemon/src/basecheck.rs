@@ -349,7 +349,7 @@ pub(crate) fn existing_fix(c: &Ctx, test: &str) -> Option<Fix> {
     existing_fix_in(&c.d, c.project_id, &c.project.id, test)
 }
 
-fn existing_fix_in(
+pub(crate) fn existing_fix_in(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     project: ProjectId,
     project_name: &str,
