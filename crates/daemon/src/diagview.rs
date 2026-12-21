@@ -373,6 +373,32 @@ pub struct Located {
     pub key: Option<String>,
 }
 
+/// The row is stored before the session's folder moves and `MOVED` is told, so for that moment a
+/// number has no key. A chat opened under the key would then not be found by the number: find the
+/// key from the live folder of the same task that still stands.
+fn key_before_move(d: &Daemon, n: u64) -> Option<String> {
+    let task = d.store.diagnoses(None).ok()?.into_iter().find(|r| r.id == n)?.task;
+    let mut found: Vec<(u64, String)> = std::fs::read_dir(root(d))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("live-"))
+        .filter_map(|e| {
+            let m: Value =
+                serde_json::from_str(&std::fs::read_to_string(e.path().join("meta.json")).ok()?)
+                    .ok()?;
+            if m["task"].as_u64() != Some(task) {
+                return None;
+            }
+            Some((
+                m["started_ms"].as_u64().unwrap_or(0),
+                m["key"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    found.sort();
+    found.pop().map(|(_, k)| k)
+}
+
 /// Find a diagnosis by its number or by its live key.
 pub fn locate(d: &Daemon, id: &str) -> Option<Located> {
     let id = id.trim().trim_start_matches('#');
@@ -390,7 +416,8 @@ pub fn locate(d: &Daemon, id: &str) -> Option<Located> {
         let key = lock(&MOVED)
             .iter()
             .find(|(sc, _, i)| *sc == s && *i == n)
-            .map(|(_, k, _)| k.clone());
+            .map(|(_, k, _)| k.clone())
+            .or_else(|| key_before_move(d, n));
         return Some(Located {
             dir,
             id: Some(n),
