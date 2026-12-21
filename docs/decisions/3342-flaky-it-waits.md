@@ -1,5 +1,3 @@
-<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-
 # 3342: flaky integration tests wait for the effect they read
 
 Status: accepted (task #3557, stage s3589).
