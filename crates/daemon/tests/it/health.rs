@@ -446,6 +446,10 @@ fn health_facts_total_a_steps_capacity_waits_from_the_log() {
     let (_s, d, t, _g) = world(submit(json!({
         "summary": "long", "false_alarm": {"finding": "stuck:long", "why": "x"}
     })));
+    // No daemon-side wait of the task may be open: a later one would close ours early.
+    wait_for("the task has no open wait", 60, || {
+        !d.world().unwrap().waits.contains_key(&t)
+    });
     d.emit(mason_core::EventKind::WaitStarted {
         task: t,
         on: "Waiting for a GitHub runner".into(),
@@ -453,10 +457,21 @@ fn health_facts_total_a_steps_capacity_waits_from_the_log() {
     })
     .unwrap();
     // Ten hours after the wait began, as the log timed it.
-    let since = d.world().unwrap().waits[&t].since.0;
+    let since = d
+        .store
+        .wait_events_since(0)
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(&e.kind, mason_core::EventKind::WaitStarted { task, class, .. }
+                if *task == t && class.as_deref() == Some("gha"))
+        })
+        .map(|e| e.at.0)
+        .max()
+        .expect("the logged WaitStarted");
     let (x, findings) = health::report(&d, since + 10 * H);
     let fact = x.tasks.iter().find(|f| f.id == t.0).unwrap();
-    assert_eq!(fact.capacity_wait_ms, 10 * H);
+    assert_eq!(fact.capacity_wait_ms, 10 * H, "{fact:?} {findings:?}");
     let long = format!("stuck:long:{}", t.0);
     assert!(!findings.iter().any(|f| f.key == long), "{findings:?}");
 }
