@@ -54,8 +54,9 @@ final class LandedPageTests: XCTestCase {
     }
 
     func testCardsStayInsideTheProjectCardAtNarrowWidths() throws {
-        let m = MonitorModel()
-        for _ in 0..<8 { m.stepTaskCardSize(view: TaskCardGrid.landedView, up: true, fallback: TaskCardGrid.landedDefault) }
+        let prefs = MemoryPreferences()
+        prefs.setString(TaskCardSize.xxl.name, for: "taskCard.size.\(TaskCardGrid.landedView)")
+        let m = MonitorModel(preferences: prefs)
         XCTAssertEqual(m.taskCardSize(view: TaskCardGrid.landedView, fallback: TaskCardGrid.landedDefault), .xxl)
         let bg = Color(red: 1, green: 0, blue: 1)
         for zoom in [1.0, 1.5] {
