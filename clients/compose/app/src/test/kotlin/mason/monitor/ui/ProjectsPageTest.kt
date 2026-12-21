@@ -3,6 +3,8 @@ package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.unit.dp
@@ -11,6 +13,8 @@ import androidx.compose.ui.unit.width
 import mason.v1.HeaderView
 import mason.v1.Placement
 import mason.v1.ProjectPlacement
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -53,6 +57,14 @@ class ProjectsPageTest {
         }
     }
 
+    @Test fun selfProjectNamedMasonShowsNameOnce() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val self = card("mason", true, "ok").copy(is_self = true)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(self)) } }
+        onNodeWithTag("project-card:title:mason").assertIsDisplayed()
+        onAllNodesWithText("MASON", useUnmergedTree = true).assertCountEquals(0)
+    }
+
     @Test fun titleAndTileClicksNavigate() = runComposeUiTest {
         val m = MonitorModel().also { it.connected = true; it.isOwner = true; it.go(Page.Landing) }
         setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(card("mason", true, "ok"))) } }
@@ -81,7 +93,8 @@ class ProjectsPageTest {
 
     @Test fun theTopBarButtonOpensTheProjectView() = runComposeUiTest {
         val m = MonitorModel()
-        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectViewButton(m) } }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TopBar(m) } }
+        onAllNodesWithTag("nav:projects").assertCountEquals(1)
         onNodeWithTag("nav:projects").performClick()
         assertEquals(Page.Projects, m.page)
     }

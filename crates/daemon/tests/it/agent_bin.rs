@@ -113,11 +113,13 @@ fn a_launch_that_fails_to_start_is_not_retried_or_counted() {
     point_at(&s, &broken);
     let d = s.start();
     let t = file_task(&d, "The CLI will not start");
-    wait_for("the hold", 120, || {
+    // The task's wait text and the alert are read by different paths: wait for both.
+    wait_for("the hold and its notice", 180, || {
         let k = task_of(&d, t);
         assert_ne!(k.state, State::Failed, "{:?}", k.failure);
         matches!(&k.activity, Activity::Waiting(WaitReason::On(on))
             if on.contains("failed to start"))
+            && notice(&d).is_some_and(|n| n.2.contains("failed to start"))
     });
     assert_eq!(launches(&d, t), 1, "not tried again, on any model");
     assert_eq!(step_failures(&d, t), 0);

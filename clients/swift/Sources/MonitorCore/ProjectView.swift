@@ -115,11 +115,16 @@ public struct ProjectTile: Equatable, Sendable {
 public struct ProjectCardContent: Equatable, Sendable {
     public var project: String
     public var isSelf: Bool
+    /// "MASON" marks the self project, unless it is named mason (then the title says it); nil otherwise.
+    public var selfLabel: String?
     public var tone: ProjectCardTone
     /// Only for `warn` and `error`; empty otherwise.
     public var healthLine: String
     public var healthLevel: String
     public var healthOpen: String
+    /// Every red problem as its own row, each with what to do about it (task 3293). Empty for an
+    /// older daemon and for a card that is not red: the single `healthLine` stands then.
+    public var problems: [ProjectProblemRow]
     /// Only states with a count above zero.
     public var tiles: [ProjectTile]
     public var releasesConfigured: Bool
@@ -139,12 +144,14 @@ public struct ProjectCardContent: Equatable, Sendable {
         ci = CiCardContent(c.hasCi ? c.ci : Mason_V1_CiStatus.with { $0.state = "none" }, now: now)
         project = c.project
         isSelf = c.isSelf
+        selfLabel = c.isSelf && c.project.lowercased() != "mason" ? "MASON" : nil
         tone = ProjectCardTone.of(c)
         let level = c.hasHealth ? c.health.level : "ok"
         healthLevel = level
         let shows = level == "warn" || level == "error"
         healthLine = shows && c.hasHealth ? c.health.line : ""
         healthOpen = shows && c.hasHealth ? c.health.open : ""
+        problems = level == "error" && c.hasHealth ? c.health.problems.map { ProjectProblemRow($0, now: now) } : []
         tiles = c.counts.filter { $0.count > 0 }.map {
             ProjectTile(state: $0.state, count: $0.count, label: $0.label.isEmpty ? $0.state : $0.label, wantsYou: $0.wantsYou)
         }
@@ -164,6 +171,9 @@ public struct ProjectCardContent: Equatable, Sendable {
         paused = c.paused
         pauseLabel = c.paused ? "Resume" : "Pause"
     }
+
+    /// Whether the card draws the single health line: when it has one and no problem rows.
+    public var showsHealthLine: Bool { problems.isEmpty && !healthLine.isEmpty }
 
     /// The one-line confirm before Pause / Resume.
     public var pauseConfirm: String {

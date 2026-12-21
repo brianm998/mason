@@ -363,16 +363,16 @@ android_reason = "Deliberately not required: the Android phone app has its own n
 [feature.task-priority-change]
 description = "The task page shows the task's priority as a menu (Urgent, High, Normal, Low) while the daemon accepts a change (can_set_priority), and as plain text once the task landed or was canceled; owner only"
 swift = "done"
-compose = "todo"
-ios = "todo"
+compose = "done"
+ios = "done"
 android = "done"
 platform_reason = "Drawn by #2585 (protocol and daemon first); the Swift monitor has it first, the Compose and iPad pages and the phone page follow in their own tasks"
 
 [feature.task-priority-shown]
 description = "Every task card and the task page show the task's priority (Urgent, High, Normal, Low)"
 swift = "done"
-compose = "todo"
-ios = "todo"
+compose = "done"
+ios = "done"
 android = "done"
 platform_reason = "Drawn by the client tasks that follow the TaskRow.priority protocol field, one per client"
 
@@ -648,6 +648,15 @@ ios = "todo"
 android = "done"
 android_reason = "The Android phone's read-only Project view shows the CI card line"
 platform_reason = "The iPhone and iPad get the Project view in a follow-up; the Mac, Compose desktop and Android phone have the CI card"
+
+[feature.project-problem-fix]
+description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"
+swift = "done"
+compose = "todo"
+ios = "todo"
+android = "todo"
+android_reason = "The Android phone gets the problem buttons in the Compose and Android follow-up"
+platform_reason = "The Mac monitor has them first; the Compose desktop, iPhone, iPad and Android phone follow"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"

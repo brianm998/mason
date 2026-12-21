@@ -232,4 +232,33 @@ class TaskCardTest {
             assertEquals(12.0, g.cardRect(1, 0).minX - g.cardRect(0, 0).maxX, 0.001)
         }
     }
+
+    @Test fun contentCarriesThePriority() {
+        val c = TaskCardContent.of(TaskRow(id = 3, key = "#3", priority = "high"))
+        assertEquals("high", c.priority)
+        assertEquals("High", c.priorityWord)
+        assertEquals("priority high", c.priorityPhrase)
+        assertEquals("", TaskCardContent.of(TaskRow(id = 3)).priorityPhrase)
+    }
+
+    @Test fun normalIsQuietAtSmallSizes() {
+        val n = TaskCardContent(priority = "normal")
+        assertEquals("", n.priorityShown(TaskCardSize.XS))
+        assertEquals("", n.priorityShown(TaskCardSize.S))
+        assertEquals("Normal", n.priorityShown(TaskCardSize.M))
+        for (l in listOf("urgent", "high", "low")) {
+            val c = TaskCardContent(priority = l)
+            for (size in TaskCardSize.entries) assertEquals(TaskPriority.label(l), c.priorityShown(size))
+        }
+    }
+
+    @Test fun fitStillHoldsTheKeyLine() {
+        for (size in TaskCardSize.entries) {
+            val plain = TaskCardLayout.fit(full(), size)
+            for (l in TaskPriority.LEVELS) {
+                val f = TaskCardLayout.fit(full().copy(priority = l), size)
+                assertEquals(plain, f, "${size.name} $l")
+            }
+        }
+    }
 }
