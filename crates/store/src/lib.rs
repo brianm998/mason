@@ -3124,6 +3124,41 @@ impl Store {
         })
     }
 
+    /// Every `(tree, test)` red row of this project under this definition key, in any tree.
+    pub fn reds_for_key(
+        &self,
+        project: &str,
+        def_hash: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let (p, d) = (project.to_string(), def_hash.to_string());
+        self.read(move |c| {
+            let mut q =
+                c.prepare("SELECT tree, test FROM test_reds WHERE project = ?1 AND def_hash = ?2")?;
+            let rows = q.query_map(params![p, d], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// The trees (with when) this project saw `test` red on, under any suite definition. A
+    /// recorded name that is `test` plus a run note (`s14 (over 900 s)`) is the same test.
+    pub fn red_trees_of(
+        &self,
+        project: &str,
+        test: &str,
+    ) -> Result<Vec<(String, u64)>, StoreError> {
+        let (p, t) = (project.to_string(), test.to_string());
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT tree, MAX(at_ms) FROM test_reds WHERE project = ?1 \
+                 AND (test = ?2 OR substr(test, 1, length(?2) + 2) = ?2 || ' (') GROUP BY tree",
+            )?;
+            let rows = q.query_map(params![p, t], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// The names seen red on this tree under this suite definition.
     pub fn red_names(
         &self,
@@ -8618,10 +8653,7 @@ impl Store {
     /// a row that failed on exactly those tests; a red that named none, or other tests, starts
     /// the count again. Returns the count.
     pub fn debt_red_run(&self, id: u64, now_ms: u64, tests: &[String]) -> Result<u64, StoreError> {
-        let mut t = tests.to_vec();
-        t.sort();
-        t.dedup();
-        let joined = t.join("\n");
+        let joined = red_run_names(tests).join("\n");
         self.write(move |c| {
             let (prev, streak): (String, i64) = c.query_row(
                 "SELECT red_tests, red_streak FROM debts WHERE id = ?1",
@@ -9529,4 +9561,28 @@ mod published_world_tests {
             t.join().unwrap();
         }
     }
+}
+
+/// A failing name without the runner's note after it: `s14 (over 900 s)` is `s14`. `None` for a
+/// script that never ran (`s12 (not run: ...)`): that is no red of its own.
+pub fn red_run_name(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.contains("(not run") {
+        return None;
+    }
+    let base = match n.find(" (") {
+        Some(i) if n.ends_with(')') => &n[..i],
+        _ => n,
+    };
+    (!base.is_empty()).then(|| base.to_string())
+}
+
+/// The names a red run is counted by (`debt_red_run`): notes stripped, scripts that never ran
+/// dropped, sorted, no duplicates. Two runs that fail on the same tests count as the same red
+/// whatever note each carried.
+pub fn red_run_names(tests: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = tests.iter().filter_map(|t| red_run_name(t)).collect();
+    v.sort();
+    v.dedup();
+    v
 }
