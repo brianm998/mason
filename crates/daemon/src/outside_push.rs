@@ -157,6 +157,17 @@ fn suite_notes(notes: &[String], suite: &str) -> Vec<String> {
         .collect()
 }
 
+/// The suites of `r` that are really red: one that only ran out of time (stopped at its limit,
+/// or scripts that never started and no script that ran failed) is not run, not red. Nothing is
+/// recorded and no task filed for it; its scripts continue on a later run (#3388).
+pub fn real_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<String> {
+    r.failed
+        .iter()
+        .filter(|s| !r.unfinished_without_failure(s))
+        .cloned()
+        .collect()
+}
+
 /// The reds of a post-land run at `tip` go into the ledger, with one fix task per (suite, error
 /// signature). Returns the tasks, each once.
 pub fn record_red(
@@ -168,8 +179,8 @@ pub fn record_red(
 ) -> Vec<u64> {
     let now = now_ms();
     let mut fixes: Vec<u64> = vec![];
-    for suite in &r.failed {
-        if r.unfinished_without_failure(suite) {
+    for suite in &real_red(r) {
+        if r.timed_out.contains(suite) {
             continue;
         }
         let tests: Vec<String> = r
@@ -412,6 +423,48 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn over(failed: &[&str]) -> crate::suites::OverRun {
+        crate::suites::OverRun {
+            failed: failed.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_that_only_ran_out_of_time_is_not_red() {
+        // exit-scripts-landing at eb6d9cc16c: 10 passed, 0 failed, 309 not run (time budget 1200 s).
+        let mut r = over(&["exit-scripts-landing"]);
+        r.unfinished.insert(
+            "exit-scripts-landing".into(),
+            vec!["s100 (not run: out of time; cut at the run's time budget (1200 s))".into()],
+        );
+        r.notes.push(
+            "exit-scripts-landing: unfinished, 303 script(s) left to continue: they did not run (out of time), no script that ran failed"
+                .into(),
+        );
+        assert!(real_red(&r).is_empty());
+        let mut t = over(&["exit-scripts-landing"]);
+        t.timed_out.insert("exit-scripts-landing".into());
+        assert!(real_red(&t).is_empty());
+    }
+
+    #[test]
+    fn a_script_that_ran_and_failed_is_still_red() {
+        let mut r = over(&["exit-scripts-landing", "other"]);
+        r.unfinished.insert(
+            "exit-scripts-landing".into(),
+            vec!["s100 (not run: out of time)".into()],
+        );
+        r.failing
+            .insert("exit-scripts-landing".into(), vec!["s7".into()]);
+        let red = real_red(&r);
+        assert!(red.contains("exit-scripts-landing"));
+        assert!(
+            red.contains("other"),
+            "a red that named nothing and is not unfinished stays red"
+        );
+    }
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

@@ -1024,7 +1024,13 @@ pub(super) const BASE_EXCUSED_MARK: &str = "excused, also failing at the merge b
 /// a suite called `build-x` contains `build`.
 pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
     let named: Vec<&str> = match run {
-        SuiteRun::Product { failing, .. } => failing.iter().map(String::as_str).collect(),
+        // A script the runner never started (`sN (not run: out of time; ...)`) failed nothing:
+        // an unfinished run proves nothing either way, so it leaves the entry owed.
+        SuiteRun::Product { failing, .. } => failing
+            .iter()
+            .map(String::as_str)
+            .filter(|n| crate::exhausted::ran(n))
+            .collect(),
         SuiteRun::Done {
             results: Some(res), ..
         } => res
@@ -1032,6 +1038,7 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             .iter()
             .filter(|c| matches!(c.status, mason_testing::Status::Fail(_)))
             .map(|c| c.name.as_str())
+            .filter(|n| crate::exhausted::ran(n))
             .collect(),
         // A re-run is on the base itself, so its failing tests come back as "also failing at
         // the merge base" and are named only in that note.
@@ -1047,12 +1054,13 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             .collect(),
         _ => vec![],
     };
+    // A nameless red whose only reason is the clock says nothing about the test either.
     let whole_failure = matches!(
         run,
         SuiteRun::Product {
-            red: Some((RedKind::Build | RedKind::Nameless, _)),
+            red: Some((RedKind::Build | RedKind::Nameless, why)),
             ..
-        }
+        } if why.as_str() != RAN_OUT_OF_TIME
     ) || (matches!(run, SuiteRun::Product { .. }) && !named.is_empty());
     tests
         .iter()
@@ -2679,6 +2687,36 @@ mod ledger_reopen_tests {
         };
         assert!(reopened(&t(&["build"]), &net).is_empty());
         assert!(reopened(&t(&["build"]), &SuiteRun::Gone).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_only_ran_out_of_time_reopens_nothing() {
+        // The real output of exit-scripts-landing at b882f0f8b4: 8 passed, 0 failed, 378 not run.
+        let unrun: Vec<&str> = vec![
+            "s100 (not run: out of time; cut at the run's time budget (1200 s))",
+            "s101 (not run: out of time; cut at the run's time budget (1200 s))",
+        ];
+        let r = product(&unrun, None);
+        assert!(reopened(&t(&["build"]), &r).is_empty());
+        assert!(reopened(&t(&["s100"]), &r).is_empty());
+        let clock = SuiteRun::Product {
+            feedback: "`exit-scripts` is red (it ran out of time).".into(),
+            failing: vec![],
+            red: Some((RedKind::Nameless, RAN_OUT_OF_TIME.into())),
+        };
+        assert!(reopened(&t(&["build"]), &clock).is_empty());
+    }
+
+    #[test]
+    fn a_real_fail_among_unrun_scripts_still_reopens() {
+        let r = product(
+            &[
+                "s7",
+                "s100 (not run: out of time; cut at the run's time budget (1200 s))",
+            ],
+            None,
+        );
+        assert_eq!(reopened(&t(&["build", "s7", "s100"]), &r), t(&["build", "s7"]));
     }
 
     #[test]
