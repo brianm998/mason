@@ -33,17 +33,17 @@ pub struct Pause {
 /// Is `t` a red fix that the pause waits for: it ends nothing, fails nothing and asks the owner
 /// nothing. A fix held by blockers or paused cannot move, so it does not stop others.
 pub fn is_live_fix(w: &World, t: &Task) -> bool {
-    is_red_fix(t)
-        && matches!(
-            t.state,
-            State::Queued
-                | State::Exploring
-                | State::Developing
-                | State::Testing
-                | State::Review
-                | State::Landing
-        )
-        && !t.paused
+    // The cheap tests come first and the body scan of `is_red_fix` last: most tasks of a project
+    // have ended, and the scan reads every line of the body.
+    matches!(
+        t.state,
+        State::Queued
+            | State::Exploring
+            | State::Developing
+            | State::Testing
+            | State::Review
+            | State::Landing
+    ) && !t.paused
         && !w.owner_actions.contains_key(&t.id)
         && match &t.activity {
             Activity::Held(_) | Activity::Paused | Activity::Waiting(WaitReason::Owner) => false,
@@ -51,6 +51,7 @@ pub fn is_live_fix(w: &World, t: &Task) -> bool {
             Activity::Waiting(WaitReason::On(r)) => r != mason_core::APPROVAL_WAIT,
             _ => true,
         }
+        && is_red_fix(t)
 }
 
 /// The live fixes of `project`, earliest admitted first.
@@ -174,4 +175,69 @@ pub fn alerts(d: &Daemon, w: &World, now: u64) -> Vec<(String, String, String)> 
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::redfix::mark_line;
+    use mason_core::{Priority, Timestamp, TrustSource};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn task(id: u64, state: State, body: &str) -> Task {
+        Task {
+            approved_text: None,
+            id: TaskId(id),
+            project: ProjectId(1),
+            title: String::new(),
+            body: body.to_string(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            enqueued_at: Timestamp(0),
+            state_entered_at: Timestamp(0),
+            state,
+            activity: Activity::Waiting(WaitReason::Slot),
+            landed: None,
+            explored: false,
+            blockers: BTreeSet::new(),
+            needed: BTreeSet::new(),
+            not_before: None,
+            paused: false,
+            failures: 0,
+            attempts: BTreeMap::new(),
+            decision: None,
+            cancel_keeps_branch: false,
+            failure: None,
+            failure_class: None,
+            failure_cause: None,
+            def: String::new(),
+            step: String::new(),
+            step_attempts: BTreeMap::new(),
+            route: None,
+            explore_returns: 0,
+            approved: false,
+            force_explore: false,
+            refine: None,
+            split_into: vec![],
+            started_at: None,
+            state_log: vec![],
+        }
+    }
+
+    #[test]
+    fn only_a_task_that_has_not_ended_is_a_live_fix() {
+        let w = World::new();
+        let body = format!("red\n{}\n", mark_line("lint@0123456789"));
+        assert!(is_live_fix(&w, &task(1, State::Queued, &body)));
+        assert!(is_live_fix(&w, &task(2, State::Developing, &body)));
+        for state in [State::Landed, State::Failed, State::Canceled] {
+            assert!(!is_live_fix(&w, &task(3, state, &body)), "{state:?}");
+        }
+        // Not a red fix at all, whatever its state.
+        assert!(!is_live_fix(&w, &task(4, State::Queued, "plain work\n")));
+        // A paused fix cannot move.
+        let mut paused = task(5, State::Queued, &body);
+        paused.paused = true;
+        assert!(!is_live_fix(&w, &paused));
+    }
 }
