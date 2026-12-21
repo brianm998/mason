@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # 3223: a wait on a cancelled fix is settled by the ledger
 
 Decision: when the task a failed task waits for is cancelled or failed, `pass_waits` reads the
