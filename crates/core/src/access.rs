@@ -364,6 +364,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/providers/{name}/models", Read),
     ("GET", "/providers/{name}/test", Read),
     ("POST", "/providers/{name}/test", OwnerOnly),
+    ("POST", "/providers/{name}/label", OwnerOnly),
     ("POST", "/providers/{name}/pause", OwnerOnly),
     ("POST", "/providers/{name}/resume", OwnerOnly),
     ("GET", "/projects/{name}/ssh-keys", Read),

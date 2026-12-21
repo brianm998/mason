@@ -1158,6 +1158,11 @@ fn call_for(c: &Command) -> Result<Call, String> {
             Some(json!({"as": c.actor})),
             None,
         ),
+        Cmd::SetProviderLabel(l) => post(
+            format!("/providers/{}/label", l.name),
+            Some(json!({"label": l.label})),
+            None,
+        ),
         Cmd::Force(t) => post(
             format!("/tasks/{}/force", t.task),
             Some(json!({"reason": c.reason, "as": c.actor})),
@@ -1610,6 +1615,21 @@ mod tests {
         assert_eq!(call.method, "POST");
         assert_eq!(call.path, "/tasks/12/priority");
         assert_eq!(call.body.unwrap()["priority"], "urgent");
+    }
+
+    #[test]
+    fn set_provider_label_posts_to_the_label_route() {
+        let c = cmd(
+            "p",
+            Cmd::SetProviderLabel(mason_protocol::SetProviderLabel {
+                name: "alpha".into(),
+                label: "Work".into(),
+            }),
+        );
+        let call = call_for(&c).unwrap();
+        assert_eq!(call.method, "POST");
+        assert_eq!(call.path, "/providers/alpha/label");
+        assert_eq!(call.body.unwrap()["label"], "Work");
     }
 
     fn approve(id: &str, task: u64) -> Command {

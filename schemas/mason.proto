@@ -193,6 +193,8 @@ message Command {
     ProjectRef close_window = 33;
     // Change which provider model a tier uses (#3310). Owner only.
     SetTierModel set_tier_model = 34;
+    // Rename an LLM account's shown label (empty clears it). Owner only.
+    SetProviderLabel set_provider_label = 35;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
@@ -289,6 +291,13 @@ message SetTierModel {
   string tier = 2;
   string level = 3;
   string model = 4;
+}
+
+// The name an LLM account is shown under; the account's key `name` does not change.
+message SetProviderLabel {
+  string name = 1;
+  // Empty clears the label.
+  string label = 2;
 }
 
 message SetTaskPriority {

@@ -338,6 +338,23 @@ pub fn order(d: &Arc<Daemon>, who: &str, names: &[String]) -> Result<Value, ApiE
     Ok(json!({"order": names}))
 }
 
+/// `POST /providers/{name}/label`: rename the label an account is shown under (empty clears it).
+pub fn set_label(d: &Arc<Daemon>, who: &str, name: &str, label: &str) -> Result<Value, ApiError> {
+    let _g = EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let text = file_text(d)?;
+    let new = providers::label_text(&text, name, label).map_err(bad)?;
+    commit(d, &new)?;
+    crate::attention::intervene(
+        d,
+        "provider_label",
+        None,
+        who,
+        &format!("provider {name} label: {label:?}"),
+        "",
+    );
+    Ok(json!({"name": name, "label": label}))
+}
+
 /// `POST /providers`: add an account. `body` holds `name` and the keys of `providers.toml`.
 /// The reply says what the owner does next (install, log in); MASON does none of it.
 pub fn add(d: &Arc<Daemon>, who: &str, body: &Value) -> Result<Value, ApiError> {

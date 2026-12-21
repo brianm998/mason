@@ -843,6 +843,15 @@ public nonisolated struct Mason_V1_Command: Sendable {
     set {body = .setTierModel(newValue)}
   }
 
+  /// Rename an LLM account's shown label (empty clears it). Owner only.
+  public var setProviderLabel: Mason_V1_SetProviderLabel {
+    get {
+      if case .setProviderLabel(let v)? = body {return v}
+      return Mason_V1_SetProviderLabel()
+    }
+    set {body = .setProviderLabel(newValue)}
+  }
+
   /// Who is acting and, optionally, why (recorded with overrides).
   public var actor: String = String()
 
@@ -906,6 +915,8 @@ public nonisolated struct Mason_V1_Command: Sendable {
     case closeWindow(Mason_V1_ProjectRef)
     /// Change which provider model a tier uses (#3310). Owner only.
     case setTierModel(Mason_V1_SetTierModel)
+    /// Rename an LLM account's shown label (empty clears it). Owner only.
+    case setProviderLabel(Mason_V1_SetProviderLabel)
 
   }
 
@@ -1127,6 +1138,22 @@ public nonisolated struct Mason_V1_SetTierModel: Sendable {
   public var level: String = String()
 
   public var model: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// The name an LLM account is shown under; the account's key `name` does not change.
+public nonisolated struct Mason_V1_SetProviderLabel: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  /// Empty clears the label.
+  public var label: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -9764,7 +9791,7 @@ nonisolated extension Mason_V1_Ping: SwiftProtobuf.Message, SwiftProtobuf._Messa
 
 nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Command"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{3}set_task_priority\0\u{3}close_window\0\u{3}set_tier_model\0\u{2}\u{6}actor\0\u{1}reason\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}add_task\0\u{1}cancel\0\u{1}retry\0\u{1}approve\0\u{1}reject\0\u{3}explore_anyway\0\u{1}answer\0\u{1}skip\0\u{3}land_now\0\u{1}force\0\u{1}pause\0\u{1}resume\0\u{3}set_limit\0\u{3}approve_hold\0\u{1}unblock\0\u{1}block\0\u{1}revive\0\u{3}set_gate\0\u{1}defer\0\u{1}undefer\0\u{3}land_now_batch\0\u{3}set_placement\0\u{1}diagnose\0\u{3}pay_debt\0\u{3}waive_debt\0\u{3}batch_detail\0\u{3}batch_history\0\u{3}list_debts\0\u{1}raw\0\u{1}release\0\u{3}set_task_priority\0\u{3}close_window\0\u{3}set_tier_model\0\u{3}set_provider_label\0\u{2}\u{5}actor\0\u{1}reason\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -10202,6 +10229,19 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
           self.body = .setTierModel(v)
         }
       }()
+      case 35: try {
+        var v: Mason_V1_SetProviderLabel?
+        var hadOneofValue = false
+        if let current = self.body {
+          hadOneofValue = true
+          if case .setProviderLabel(let m) = current {v = m}
+        }
+        try decoder.decodeSingularMessageField(value: &v)
+        if let v = v {
+          if hadOneofValue {try decoder.handleConflictingOneOf()}
+          self.body = .setProviderLabel(v)
+        }
+      }()
       case 40: try { try decoder.decodeSingularStringField(value: &self.actor) }()
       case 41: try { try decoder.decodeSingularStringField(value: &self.reason) }()
       default: break
@@ -10349,6 +10389,10 @@ nonisolated extension Mason_V1_Command: SwiftProtobuf.Message, SwiftProtobuf._Me
     case .setTierModel?: try {
       guard case .setTierModel(let v)? = self.body else { preconditionFailure() }
       try visitor.visitSingularMessageField(value: v, fieldNumber: 34)
+    }()
+    case .setProviderLabel?: try {
+      guard case .setProviderLabel(let v)? = self.body else { preconditionFailure() }
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 35)
     }()
     case nil: break
     }
@@ -10850,6 +10894,41 @@ nonisolated extension Mason_V1_SetTierModel: SwiftProtobuf.Message, SwiftProtobu
     if lhs.tier != rhs.tier {return false}
     if lhs.level != rhs.level {return false}
     if lhs.model != rhs.model {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_SetProviderLabel: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".SetProviderLabel"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}label\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.label) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if !self.label.isEmpty {
+      try visitor.visitSingularStringField(value: self.label, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_SetProviderLabel, rhs: Mason_V1_SetProviderLabel) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.label != rhs.label {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
