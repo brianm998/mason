@@ -2359,6 +2359,222 @@ impl Drop for ExtraWorktrees<'_> {
     }
 }
 
+/// Who settled a red batch first, the fix leg or the search (decision 3274).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Race {
+    Open,
+    /// The leg's repair was verified green: the whole batch lands with this commit.
+    FixWon(String),
+    /// The search parked someone, raised the base, or landed a half early: its answer stands.
+    SearchCommitted,
+}
+
+/// The verdict cell of a fix race: the first side to leave `Open` wins.
+struct RaceCell {
+    state: Mutex<Race>,
+    /// Asks the leg to stop (the search won, or the batch is being left).
+    stop: std::sync::atomic::AtomicBool,
+    /// Set when the leg's thread is over.
+    done: Mutex<bool>,
+    done_cv: Condvar,
+    /// What the leg did, for the batch's note.
+    notes: Mutex<Vec<String>>,
+    /// The interaction pair a fixer named (`Needs a decision: #A and #B`).
+    pair: Mutex<Option<(u64, u64)>>,
+    began: Instant,
+    /// Probes of the search that ended before the verdict (for the record).
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl RaceCell {
+    fn new() -> RaceCell {
+        RaceCell {
+            state: Mutex::new(Race::Open),
+            stop: Default::default(),
+            done: Mutex::new(false),
+            done_cv: Condvar::new(),
+            notes: Default::default(),
+            pair: Default::default(),
+            began: Instant::now(),
+            probes: Default::default(),
+        }
+    }
+
+    /// The leg's verified win. True when it is the first to settle.
+    fn fix_wins(&self, head: &str) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *s == Race::Open {
+            *s = Race::FixWon(head.to_string());
+            true
+        } else {
+            matches!(&*s, Race::FixWon(h) if h == head)
+        }
+    }
+
+    /// The search's answer (or a half landing early). True when the search's answer stands;
+    /// false when the fix had already won. The leg is stopped when the search stands.
+    fn search_commits(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*s {
+            Race::Open => {
+                *s = Race::SearchCommitted;
+                self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+            Race::SearchCommitted => true,
+            Race::FixWon(_) => false,
+        }
+    }
+
+    fn fix_head(&self) -> Option<String> {
+        match &*self.state.lock().unwrap_or_else(|e| e.into_inner()) {
+            Race::FixWon(h) => Some(h.clone()),
+            _ => None,
+        }
+    }
+
+    fn search_won(&self) -> bool {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) == Race::SearchCommitted
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn note(&self, line: impl Into<String>) {
+        self.notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(line.into());
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.done_cv.notify_all();
+    }
+
+    /// Wait until the leg's thread is over or `limit` passes. True when it is over.
+    fn wait_done(&self, limit: Duration) -> bool {
+        let g = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) = self
+            .done_cv
+            .wait_timeout_while(g, limit, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *g
+    }
+}
+
+/// The fix leg of a race, on the batch's side: told to stop when dropped, however the round ends
+/// (a re-assembly, a departed member, a yield). Its thread is not waited for: it may be inside a
+/// verification, and ends by itself at its next check, cleaning up its own worktree.
+struct RaceLeg {
+    cell: Arc<RaceCell>,
+    /// When the leg began: its `fix_timeout` runs from here.
+    began: Instant,
+}
+
+impl Drop for RaceLeg {
+    fn drop(&mut self) {
+        self.cell.stop();
+    }
+}
+
+/// The trailers the daemon amends into a race repair before the gate: the batch, its members and
+/// the red, so the commit says on whose behalf it landed.
+fn race_trailers(batch_id: u64, members: &[u64], signature: &str) -> String {
+    let members = members
+        .iter()
+        .map(|m| format!("#{m}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let red = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("Landing-Batch: {batch_id}\nLanding-Members: {members}\nLanding-Red: {red}")
+}
+
+/// `message` with `trailers` at its end: in its trailer block when it ends with one (the
+/// sign-off), else in a paragraph of their own.
+fn with_trailers(message: &str, trailers: &str) -> String {
+    let message = message.trim_end();
+    let is_trailer_block = |para: &str| {
+        !para.is_empty()
+            && para.lines().all(|l| {
+                l.split_once(": ")
+                    .is_some_and(|(k, _)| !k.is_empty() && !k.contains(' '))
+            })
+    };
+    match message.rsplit_once("\n\n") {
+        Some((_, last)) if is_trailer_block(last) => format!("{message}\n{trailers}\n"),
+        _ => format!("{message}\n\n{trailers}\n"),
+    }
+}
+
+/// The two task ids of a `Needs a decision: #A and #B` line.
+fn decision_pair(text: &str) -> Option<(u64, u64)> {
+    let lower = text.to_ascii_lowercase();
+    let rest = &text[lower.find("needs a decision:")? + "needs a decision:".len()..];
+    let mut ids = rest
+        .split(|c: char| !c.is_ascii_digit() && c != '#')
+        .filter_map(|w| w.strip_prefix('#'))
+        .filter_map(|w| w.parse::<u64>().ok());
+    Some((ids.next()?, ids.next()?))
+}
+
+/// What the leg's thread owns: a copy of everything the repair needs, so the thread outlives
+/// the borrows of the ladder.
+struct RaceInputs {
+    def: mason_definition::Definition,
+    asm: Assembled,
+    active: Vec<BatchTask>,
+    suites: Vec<String>,
+    red: crate::suites::OverRun,
+    log_dir: PathBuf,
+    int_wt: PathBuf,
+    int_branch: String,
+    batch_id: u64,
+    round: usize,
+    fix_attempts: usize,
+    failed_before: Vec<(String, String)>,
+    signature: String,
+    floor: bool,
+    /// The CI links and lint places of the red, as the session's context names them.
+    links: String,
+    lint: String,
+}
+
+/// A copy of what a red run said that the repair needs.
+fn red_copy(r: &crate::suites::OverRun) -> crate::suites::OverRun {
+    crate::suites::OverRun {
+        green: false,
+        failed: r.failed.clone(),
+        notes: r.notes.clone(),
+        failing: r.failing.clone(),
+        unfinished: r.unfinished.clone(),
+        network: r.network.clone(),
+        timed_out: r.timed_out.clone(),
+        ..Default::default()
+    }
+}
+
+/// Whether `result` is red in something `red` was not: a suite, or a failing test of a suite.
+fn newly_red(result: &crate::suites::OverRun, red: &crate::suites::OverRun) -> bool {
+    result.failed.iter().any(|s| !red.failed.contains(s))
+        || result.failing.iter().any(|(s, tests)| {
+            tests.iter().any(|t| {
+                !red.failing
+                    .get(s)
+                    .is_some_and(|known| known.iter().any(|k| k == t))
+            })
+        })
+}
+
 /// A sub-batch that was green on its probe: the tree probed, what the probe ran besides the red
 /// tests, and whether it ran only those (or lint).
 #[derive(Clone)]
@@ -5480,6 +5696,9 @@ impl Runner {
         let member_tasks: Vec<TaskId> = members.iter().map(|w| w.task).collect();
         Runner {
                     d,
+                    ev: Default::default(),
+                    race: Default::default(),
+                    slot_deadline: Default::default(),
                     pid,
                     cfg,
                     slot,
@@ -5496,9 +5715,6 @@ impl Runner {
                     steps: Default::default(),
                     step_round: Default::default(),
                     ci,
-                    real_ci_red: std::sync::atomic::AtomicBool::new(false),
-                    ci_red_jobs: Default::default(),
-                    ci_infra: Default::default(),
                     ci_focus: Default::default(),
                     split_delta: Default::default(),
                     picks: Default::default(),
@@ -5509,25 +5725,18 @@ impl Runner {
                     whole_pending: Default::default(),
                     whole_cover: Default::default(),
                     interacts: Default::default(),
-                    probe_runs: Default::default(),
                     sub_notes: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
-                    ci_red_pages: Default::default(),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
-                    floor_red: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
-                    lint_files: Mutex::new(vec![]),
-                    lint_where: Mutex::new(String::new()),
                     lint_clean_at: Mutex::new(None),
                     windows_clean_at: Mutex::new(None),
-                    lint_text: Mutex::new(String::new()),
                     host,
                     pr: Mutex::new(None),
                     merged_ref: Mutex::new(None),
-                    service_error: Mutex::new(None),
                     waiting_checks: Mutex::new((0, None)),
                     offline: Mutex::new(None),
                     stopped: Default::default(),
@@ -5537,8 +5746,42 @@ impl Runner {
     }
 }
 
+/// What a verification writes about the red it found (decision 3274). The ladder and the
+/// search read the Runner's own; a fix-race leg has a Runner of its own, so its verifications
+/// cannot overwrite the search's evidence.
+#[derive(Default)]
+struct Evidence {
+    /// Set by the last CI or PR verdict when a red job was judged a real failure (the
+    /// judge is on): the red ladder then sends the batch back without a rerun.
+    real_ci_red: std::sync::atomic::AtomicBool,
+    /// The jobs the last CI or PR verdict named as failed (decision 1329).
+    ci_red_jobs: Mutex<Vec<String>>,
+    /// Set by the last CI verdict when it was red and every failed job looked like infrastructure.
+    ci_infra: Mutex<Option<String>>,
+    /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
+    probe_runs: Mutex<Vec<BaseRun>>,
+    /// The last CI red's failed jobs that have a page (task 1466).
+    ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
+    /// Set when the last verification's red came from the build floor.
+    floor_red: std::sync::atomic::AtomicBool,
+    /// The files the last lint red named (s691).
+    lint_files: Mutex<Vec<String>>,
+    /// The `file:line` places of the last red lint.
+    lint_where: Mutex<String>,
+    /// The whole output of the last red lint or build.
+    lint_text: Mutex<String>,
+    /// Set when a service could not answer: the batch (or a race leg) ends with this reason.
+    service_error: Mutex<Option<String>>,
+}
+
 struct Runner {
     d: Arc<Daemon>,
+    /// The red evidence of the last verification run by this Runner.
+    ev: Evidence,
+    /// The fix race of the round in hand, while a leg lives.
+    race: Mutex<Option<Arc<RaceCell>>>,
+    /// While a race leg waits for an LLM slot: when it gives up.
+    slot_deadline: Mutex<Option<Instant>>,
     pid: ProjectId,
     cfg: LandingConfig,
     slot: usize,
@@ -5568,16 +5811,6 @@ struct Runner {
     /// The verification round the batch is in, as its steps are recorded.
     step_round: std::sync::atomic::AtomicU64,
     ci: Option<crate::services::Ci>,
-    /// Set by the last CI or PR verdict when a red job was judged a real failure (the
-    /// judge is on): the red ladder then sends the batch back without a rerun.
-    real_ci_red: std::sync::atomic::AtomicBool,
-    /// The jobs the last CI or PR verdict named as failed: what a send-back for them leaves for
-    /// the task's next test step to run (decision 1329).
-    ci_red_jobs: Mutex<Vec<String>>,
-    /// Set by the last CI verdict when it was red and every failed job looked like infrastructure
-    /// (cancelled, timed out, failed to start, a lost runner): why, one job per entry. Nobody is
-    /// to be blamed for such a red; the ladder reruns once and then holds the batch.
-    ci_infra: Mutex<Option<String>>,
     /// While a split of a red batch runs: the CI jobs that were red. Each half is judged by
     /// those jobs alone, and its local suites and lint (green over the whole batch) are not run.
     ci_focus: Mutex<Option<Vec<String>>>,
@@ -5606,25 +5839,15 @@ struct Runner {
     /// (the interaction of two halves that were each green): each with the tasks it breaks it
     /// with. Read by `settle_pin` for the message the task is sent back with.
     interacts: Mutex<HashMap<u64, Vec<u64>>>,
-    /// The runs the search in hand made, oldest first, each with the members it held: the runs of
-    /// the base alone (no member) are the only evidence a base red may rest on ([`base_proof`]),
-    /// and the single members' runs say which of them the batch's red is on.
-    probe_runs: Mutex<Vec<BaseRun>>,
     /// What each sub-batch of a split ran and decided (probe of the red test(s), finish of what
     /// the red round had not proven, landed early), for the batch's note.
     sub_notes: Mutex<Vec<String>>,
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
-    /// The last CI red's failed jobs that have a page, for the logs saved with a send-back
-    /// (task 1466).
-    ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
-    /// Set when the last verification's red came from the build floor (`build_floor`): the
-    /// ladder reruns that as a build, and looks at the base before it blames anyone.
-    floor_red: std::sync::atomic::AtomicBool,
     /// Run results taken from an earlier batch over the same base and task heads (s705).
     reused: std::sync::atomic::AtomicUsize,
     /// Set when a split search stopped at a run boundary because an update is taking over.
@@ -5632,26 +5855,16 @@ struct Runner {
     /// A split stopped before it had an answer because an update is waiting (it is read and
     /// cleared by [`Runner::pin_cut`]); an answer it did reach is settled first (#2014).
     pin_cut: std::sync::atomic::AtomicBool,
-    /// The files the last lint red named (rustfmt's `Diff in`, clippy's `-->`): the ladder
-    /// parks the tasks whose diff touches one, before it reruns or splits anything (s691).
-    lint_files: Mutex<Vec<String>>,
-    /// The `file:line` places of the last red lint, as ` (at a.rs:1)`: a task parked for a
-    /// lint red is told where to look.
-    lint_where: Mutex<String>,
     /// The commit the lint tier last ran clean on, every suite of it run to the end (R9): what
     /// `mason/lint` may be posted for.
     lint_clean_at: Mutex<Option<String>>,
     /// The commit the `windows-check` suite last passed on in this batch's verification.
     windows_clean_at: Mutex<Option<String>>,
-    /// The whole output of the last red lint or build, for blaming a compile error by its cause.
-    lint_text: Mutex<String>,
     host: Option<Arc<dyn GitHostAdapter>>,
     /// The pull request the batch is about to merge (pr modes).
     pr: Mutex<Option<OpenPr>>,
     /// The candidate ref of the pull request that landed: its runs are not cancelled.
     merged_ref: Mutex<Option<u64>>,
-    /// Set when a service could not answer: the batch ends with this reason.
-    service_error: Mutex<Option<String>>,
     /// Checks in parallel split probes share the batch row while they wait.
     waiting_checks: Mutex<(usize, Option<mason_store::BatchRow>)>,
     /// Set when the network stopped the batch (#1185): why, and how long to hold the next one.
@@ -7181,9 +7394,9 @@ impl Runner {
                     now_ms(),
                 );
             }
-            self.real_ci_red
+            self.ev.real_ci_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            self.floor_red
+            self.ev.floor_red
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             let run_key = mason_store::batch_run_key(
                 &active
@@ -7275,7 +7488,7 @@ impl Runner {
             *self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner()) = if vr.green {
                 vec![]
             } else {
-                self.ci_red_jobs
+                self.ev.ci_red_jobs
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
@@ -7405,7 +7618,7 @@ impl Runner {
                 // every batch red, and the ladder would blame the first task of each one in
                 // turn: look at the base alone first. If it does not build, nobody is blamed,
                 // nothing lands, and the owner is told.
-                let floor = self.floor_red.load(std::sync::atomic::Ordering::SeqCst);
+                let floor = self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst);
                 if floor {
                     let failed: Vec<String> = vr.failed.iter().cloned().collect();
                     match self.base_builds(
@@ -7501,13 +7714,11 @@ impl Runner {
                     && self.cfg.ladder.contains(&Rung::Fix)
                     && self.lint_only_red(&vr.failed.iter().cloned().collect::<Vec<_>>())
                 {
-                    let files = self
-                        .lint_files
+                    let files = self.ev.lint_files
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let text = self
-                        .lint_text
+                    let text = self.ev.lint_text
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
@@ -7546,6 +7757,34 @@ impl Runner {
                     }
                 }
                 let mut env_checked = false;
+                // The fix leg racing the search (decision 3274), when `fix_race` is on. Dropped
+                // (stopped and joined) however the round ends.
+                let mut race_leg: Option<RaceLeg> = None;
+                *self.race.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                // The leg's verified win ends the ladder: the branch moves to its commit.
+                macro_rules! race_apply {
+                    ($l:lifetime, $head:expr) => {{
+                        let head: String = $head;
+                        if let Err(e) = crate::fixagent::restore(&int_wt, &int_branch, &head) {
+                            break $l Err(e);
+                        }
+                        fix_notes.extend(
+                            race_leg.as_ref().map(|l| l.cell.notes()).unwrap_or_default(),
+                        );
+                        fix_attempts += 1;
+                        asm.head = head.clone();
+                        round_fix = Some(head);
+                        resolved = true;
+                    }};
+                }
+                macro_rules! race_win {
+                    ($l:lifetime) => {
+                        if let Some(head) = race_leg.as_ref().and_then(|l| l.cell.fix_head()) {
+                            race_apply!($l, head);
+                            break;
+                        }
+                    };
+                }
                 let mut ladder: Vec<Option<Rung>> =
                     self.cfg.ladder.iter().copied().map(Some).collect();
                 // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
@@ -7555,11 +7794,12 @@ impl Runner {
                     .map_or(0, |i| i + 1);
                 ladder.insert(shortcut, None);
                 for step in ladder {
+                    race_win!('outer);
                     let Some(rung) = step else {
                         // s213: a red confined to CI jobs that map to local suites is searched for
                         // locally. CI still has the last word: the next round verifies the remaining
                         // union through it once.
-                        if !self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                        if !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
                             if let Some(mapped) = self.local_suites(&def, &vr.failed) {
                                 let jobs: Vec<String> = vr.failed.iter().cloned().collect();
                                 let jobs_list = jobs.join(", ");
@@ -7683,8 +7923,7 @@ impl Runner {
                             &format!("b{batch_id}-r{rounds}-lintblame"),
                             floor,
                         ) {
-                            let text = self
-                                .lint_text
+                            let text = self.ev.lint_text
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
@@ -7789,7 +8028,7 @@ impl Runner {
                     }
                     // A diagnosed product CI failure can be repaired, but the existing
                     // fallback ladder still stops before rerunning, blaming or bisecting it.
-                    if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                    if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
                         && rung != Rung::Fix
                     {
                         if rung == Rung::RerunFailed && self.cfg.ladder.contains(&Rung::Fix) {
@@ -7812,8 +8051,7 @@ impl Runner {
                         env_checked = true;
                         let failed: Vec<String> = vr.failed.iter().cloned().collect();
                         // The batch's own CI jobs, before the base check replaces them.
-                        let own_pages = self
-                            .ci_red_pages
+                        let own_pages = self.ev.ci_red_pages
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
@@ -7868,8 +8106,7 @@ impl Runner {
                         Rung::BlameByAuthor | Rung::BlameByImpact | Rung::Bisect
                     ) && !floor
                     {
-                        let infra = self
-                            .ci_infra
+                        let infra = self.ev.ci_infra
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
@@ -7884,8 +8121,7 @@ impl Runner {
                             let repo = crate::cifiles::site(self.project())
                                 .ok()
                                 .map(|s| s.gh.repo().to_string());
-                            let pages = self
-                                .ci_red_pages
+                            let pages = self.ev.ci_red_pages
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
@@ -8229,9 +8465,9 @@ impl Runner {
                                 }
                                 alone_green = true;
                             }
-                            self.real_ci_red
+                            self.ev.real_ci_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            self.floor_red
+                            self.ev.floor_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                             let narrow = if alone_green {
                                 self.narrow_rerun(&def, &vr, &log_dir)
@@ -8309,7 +8545,7 @@ impl Runner {
                                 break;
                             }
                             // The rerun may itself be red for a real reason.
-                            if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                            if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
                                 vr.notes.extend(r2.notes.clone());
                             }
                         }
@@ -8344,8 +8580,7 @@ impl Runner {
                                     .tier("lint")
                                     .is_some_and(|t| t.suites.iter().any(|s| vr.failed.contains(s)))
                             {
-                                let text = self
-                                    .lint_text
+                                let text = self.ev.lint_text
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .clone();
@@ -8424,9 +8659,73 @@ impl Runner {
                                 }
                                 break 'outer Err(why);
                             }
+                            if self.cfg.fix_race {
+                                if race_leg.is_some() {
+                                    continue;
+                                }
+                                if !self.ci_jobs_of(&vr).is_empty() {
+                                    fix_notes.push(
+                                        "fix race skipped: the red is CI's, the search runs alone"
+                                            .to_string(),
+                                    );
+                                    continue;
+                                }
+                                let repo = crate::cifiles::site(self.project())
+                                    .ok()
+                                    .map(|s| s.gh.repo().to_string());
+                                let inputs = RaceInputs {
+                                    def: (*def).clone(),
+                                    asm: asm.clone(),
+                                    active: active.clone(),
+                                    suites: suites.clone(),
+                                    red: red_copy(&vr),
+                                    log_dir: log_dir.clone(),
+                                    int_wt: int_wt.clone(),
+                                    int_branch: int_branch.clone(),
+                                    batch_id,
+                                    round: rounds,
+                                    fix_attempts,
+                                    failed_before: failed_before.clone(),
+                                    signature: signature.clone(),
+                                    floor,
+                                    links: red_links(
+                                        repo.as_deref(),
+                                        &self
+                                            .ev
+                                            .ci_red_pages
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .clone(),
+                                    ),
+                                    lint: self
+                                        .ev
+                                        .lint_where
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone(),
+                                };
+                                match self.race_start(inputs) {
+                                    Ok(leg) => {
+                                        self.say(&format!(
+                                            "batch #{batch_id}: fix-forward runs beside the search"
+                                        ));
+                                        race_leg = Some(leg);
+                                    }
+                                    Err(e) => fix_notes
+                                        .push(format!("fix race not started ({e}): the search runs alone")),
+                                }
+                                continue;
+                            }
                             if !floor {
                                 let at_base = self.fix_base_reading(
-                                    &def, &vr, &batch, &asm, &log_dir, batch_id, rounds,
+                                    &def,
+                                    &vr,
+                                    batch.int_wt,
+                                    batch.int_branch,
+                                    &asm,
+                                    &log_dir,
+                                    batch_id,
+                                    rounds,
                                 );
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
@@ -8438,8 +8737,7 @@ impl Runner {
                                     Ok(Some(true)) => {
                                         let evidence = base_proof(
                                             &RedShape::of(&vr),
-                                            &self
-                                                .probe_runs
+                                            &self.ev.probe_runs
                                                 .lock()
                                                 .unwrap_or_else(|e| e.into_inner()),
                                         )
@@ -8538,6 +8836,10 @@ impl Runner {
                                         attempt: number,
                                         outcome,
                                         detail,
+                                        mode: "serial",
+                                        won: false,
+                                        search_ms: 0,
+                                        probes: 0,
                                     },
                                 );
                                 let one_line: String = detail
@@ -8662,7 +8964,13 @@ impl Runner {
                                 if self.take_pin_cut() {
                                     yield_batch!('outer);
                                 }
+                                race_win!('outer);
                                 if matches!(&found, plan::Pin::Groups(g) if !g.is_empty()) {
+                                    if let Some(l) = &race_leg {
+                                        if !l.cell.search_commits() {
+                                            race_win!('outer);
+                                        }
+                                    }
                                     if let Settled::Parked(n) = self.settle_pin(
                                         found,
                                         &runs,
@@ -8704,7 +9012,12 @@ impl Runner {
                             // A half that passed its split and landed while the search
                             // goes on (#1396): it is landed for good, whatever the search
                             // finds next, so its tasks are told at once.
+                            let race_cell = race_leg.as_ref().map(|l| l.cell.clone());
                             let mut on_early = |ids: &[u64], c: String, onto: String| {
+                                // A half that lands closes the race: the search's answer stands.
+                                if let Some(c) = &race_cell {
+                                    c.search_commits();
+                                }
                                 // The revert of a red base (1401) takes a batch back to one
                                 // base: a batch that pushed twice has none it can name.
                                 let onto = if early_ids.is_empty() {
@@ -8784,6 +9097,20 @@ impl Runner {
                             if self.take_pin_cut() {
                                 yield_batch!('outer);
                             }
+                            // The leg's verified win discards the search's answer; a search
+                            // answer that names someone closes the race.
+                            race_win!('outer);
+                            if let Some(l) = &race_leg {
+                                l.cell
+                                    .probes
+                                    .store(runs.len(), std::sync::atomic::Ordering::SeqCst);
+                                if matches!(&found, plan::Pin::Groups(g) if !g.is_empty())
+                                    && !l.cell.search_commits()
+                                {
+                                    race_win!('outer);
+                                }
+                            }
+                            let parked_before = parked.len();
                             match self.settle_pin(
                                 found,
                                 &runs,
@@ -8793,6 +9120,19 @@ impl Runner {
                                 &vr,
                             ) {
                                 Settled::Parked(mut n) => {
+                                    if race_leg.is_some() {
+                                        for p in &mut parked[parked_before..] {
+                                            p.feedback.push_str(&format!(
+                                                "\n\nA fix-forward repair raced the search for this red. If it made a commit, that commit is unverified and is saved as fix-race-<n>.patch in the batch's log directory (batch #{batch_id}); it was not landed."
+                                            ));
+                                        }
+                                    }
+                                    if let Some(l) = &race_leg {
+                                        let extra = l.cell.notes();
+                                        if !extra.is_empty() {
+                                            n = format!("{n}; {}", extra.join("; "));
+                                        }
+                                    }
                                     if let Some(g) = guess.filter(|g| {
                                         n.contains(&format!("#{g} reproduces it alone"))
                                     }) {
@@ -8823,6 +9163,11 @@ impl Runner {
                                     continue 'outer;
                                 }
                                 Settled::Base(why) => {
+                                    if let Some(l) = &race_leg {
+                                        if !l.cell.search_commits() {
+                                            race_win!('outer);
+                                        }
+                                    }
                                     if self.freeze_fix_in(&active).is_some() {
                                         fix_notes.push(base_fix_not_blamed(&why));
                                         continue;
@@ -8847,13 +9192,30 @@ impl Runner {
                     }
                 }
                 if !resolved {
+                    if let Some(l) = &race_leg {
+                        // The search found nothing to park: the leg has the rest of its
+                        // fix_timeout before every task goes back.
+                        if l.cell.fix_head().is_none() && !l.cell.stopped() {
+                            let left = self.cfg.fix_timeout.saturating_sub(l.began.elapsed());
+                            l.cell.wait_done(left);
+                        }
+                        if !l.cell.search_commits() {
+                            if let Some(head) = l.cell.fix_head() {
+                                race_apply!('outer, head);
+                            }
+                        } else {
+                            fix_notes.extend(l.cell.notes());
+                        }
+                    }
+                }
+                if !resolved {
                     // Before every task goes back, a light session reads the failing tests, each
                     // task's diff and what the ladder found, and may name one task (or an
                     // interacting pair) to send back with a note (#2100). It names none: every
                     // task goes back as before.
                     if self.cfg.llm_blame
                         && active.len() > 1
-                        && !self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                        && !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
                     {
                         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
                         let p = self.project().clone();
@@ -8946,7 +9308,7 @@ impl Runner {
                     // tasks go back with the evidence rather than waiting on a guess.
                     let all: Vec<u64> = active.iter().map(|t| t.id).collect();
                     let failed_list = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
-                    let why = if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                    let why = if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
                         format!(
                             "batch #{batch_id} is red in {failed_list}: CI reports a real failure ({}), not rerun",
                             vr.notes
@@ -11125,15 +11487,15 @@ impl Runner {
             failing: Default::default(),
             ..Default::default()
         };
-        self.ci_red_jobs
+        self.ev.ci_red_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.ci_red_pages
+        self.ev.ci_red_pages
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Force lands past verification, CI included.
         if self.kind == "force" {
             return green();
@@ -11178,7 +11540,7 @@ impl Runner {
             // lands must build; the other tiers run on the new tip once it is pushed.
             let f = self.build_floor(def, wt, base, log_dir, prefix);
             if !f.green {
-                self.floor_red
+                self.ev.floor_red
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let mut notes = l.notes;
@@ -11235,7 +11597,7 @@ impl Runner {
             if self.cfg.batch_suites().is_none() || land_now {
                 let f = self.build_floor(def, wt, base, log_dir, prefix);
                 if !f.green {
-                    self.floor_red
+                    self.ev.floor_red
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 r.green = f.green;
@@ -11274,7 +11636,7 @@ impl Runner {
                 if ci_skipped && self.cfg.mode.uses_candidate_ref() {
                     let f = self.build_floor(def, wt, base, log_dir, prefix);
                     if !f.green {
-                        self.floor_red
+                        self.ev.floor_red
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                     r.green = f.green;
@@ -11290,14 +11652,14 @@ impl Runner {
             }
             Ok((false, notes, failed)) => {
                 r.green = false;
-                *self.ci_red_jobs.lock().unwrap_or_else(|e| e.into_inner()) = failed.clone();
+                *self.ev.ci_red_jobs.lock().unwrap_or_else(|e| e.into_inner()) = failed.clone();
                 r.failed.extend(failed);
                 r.notes.extend(notes);
             }
             Err(e) => {
                 // The service could not say: not the task's fault, and not red.
                 // The batch cannot go on; it ends with this reason.
-                self.service_error
+                self.ev.service_error
                     .lock()
                     .unwrap_or_else(|x| x.into_inner())
                     .get_or_insert(e.clone());
@@ -11541,7 +11903,7 @@ impl Runner {
     ) {
         let t = self.new_tests(def, wt, base, log_dir, prefix);
         if !t.green {
-            self.floor_red
+            self.ev.floor_red
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         r.green = t.green;
@@ -11603,7 +11965,7 @@ impl Runner {
             return out;
         }
         self.step(StepId::Fast);
-        self.lint_files
+        self.ev.lint_files
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -11710,7 +12072,7 @@ impl Runner {
                         )
                         .files()
                     };
-                    let mut lf = self.lint_files.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut lf = self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner());
                     for f in blame {
                         if !lf.contains(&f) {
                             lf.push(f);
@@ -11766,16 +12128,14 @@ impl Runner {
             return None;
         }
         if vr.failed.iter().all(|f| tier_suites.contains(f)) {
-            let f = self
-                .lint_files
+            let f = self.ev.lint_files
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             return Some(f);
         }
         if floor_red && !vr.failed.is_empty() {
-            let f = self
-                .lint_files
+            let f = self.ev.lint_files
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
@@ -11786,8 +12146,7 @@ impl Runner {
             if l.green {
                 return None;
             }
-            let f = self
-                .lint_files
+            let f = self.ev.lint_files
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
@@ -11935,11 +12294,11 @@ impl Runner {
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
-                    *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_files(&o.full, &known);
-                    *self.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self.ev.lint_where.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_places(&o.full);
-                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
+                    *self.ev.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: the batch is not lint clean ({ran_on}){}{}\n{}",
                         if o.timed_out { " (timed out)" } else { "" },
@@ -12018,7 +12377,7 @@ impl Runner {
         }
         let f = self.build_floor(def, wt, base, log_dir, prefix);
         if !f.green {
-            self.floor_red
+            self.ev.floor_red
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             return red(f);
         }
@@ -12295,9 +12654,9 @@ impl Runner {
                     out.green = false;
                     out.failed.insert(name.clone());
                     // A build error names `--> file:line` too: the floor blames by file.
-                    *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
                         lint_files(&o.full, &self.union_files());
-                    *self.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
+                    *self.ev.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = o.full.clone();
                     out.notes.push(format!(
                         "{name}: {what} does not build ({ran_on}, {}){}{}\n{}",
                         took(),
@@ -12473,7 +12832,7 @@ impl Runner {
 
     /// Note why the batch cannot go on; it ends with this reason.
     fn fail_service(&self, e: String) {
-        self.service_error
+        self.ev.service_error
             .lock()
             .unwrap_or_else(|x| x.into_inner())
             .get_or_insert(e);
@@ -12543,7 +12902,15 @@ impl Runner {
             Ok(None) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let alive = || !d.is_shutting_down() && owner.alive(d);
+        let slot_deadline = *self
+            .slot_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let alive = || {
+            !d.is_shutting_down()
+                && owner.alive(d)
+                && slot_deadline.is_none_or(|t| Instant::now() < t)
+        };
         let label = format!(
             "batch #{}",
             self.batch_id.load(std::sync::atomic::Ordering::SeqCst)
@@ -12870,15 +13237,15 @@ impl Runner {
                     .unwrap_or_default(),
             },
         };
-        self.floor_red.store(
+        self.ev.floor_red.store(
             v["floor"].as_bool().unwrap_or(false),
             std::sync::atomic::Ordering::SeqCst,
         );
-        self.real_ci_red.store(
+        self.ev.real_ci_red.store(
             v["real_ci"].as_bool().unwrap_or(false),
             std::sync::atomic::Ordering::SeqCst,
         );
-        *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()) = strs(&v["lint"]);
+        *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) = strs(&v["lint"]);
         self.reused
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(r)
@@ -12886,8 +13253,7 @@ impl Runner {
 
     /// Keep what a run found, unless the run failed for a reason of the service.
     fn keep_run(&self, base: &str, key: &str, filter: &str, r: &crate::suites::OverRun) {
-        if self
-            .service_error
+        if self.ev.service_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
@@ -12916,9 +13282,9 @@ impl Runner {
             "notes": r.notes,
             "failing": r.failing,
             "timed_out": r.timed_out,
-            "floor": self.floor_red.load(std::sync::atomic::Ordering::SeqCst),
-            "real_ci": self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
-            "lint": *self.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
+            "floor": self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst),
+            "real_ci": self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
+            "lint": *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
         })
         .to_string();
         let _ = self.d.store.put_batch_run(
@@ -12994,11 +13360,11 @@ impl Runner {
         let project_test = self.legacy_cmd(def).map(|t| t.test);
         let why_not = if !vr.unfinished.is_empty() || !vr.timed_out.is_empty() {
             Some("a suite of the red round ran out of time".to_string())
-        } else if self.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
             Some("the red round's build floor was red".to_string())
         } else if alone.is_none() {
             Some("the red round was not red only in named tests the bisect ran alone".to_string())
-        } else if self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
             Some("CI reported a real failure in the red round".to_string())
         } else {
             vr.failed
@@ -13210,7 +13576,7 @@ impl Runner {
     }
 
     fn take_service_error(&self) -> Option<String> {
-        self.service_error
+        self.ev.service_error
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
@@ -13726,7 +14092,7 @@ impl Runner {
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
         self.step(StepId::Ci);
         let (ci, cfg) = self.ci.clone().ok_or("the project has no [ci] section")?;
-        self.real_ci_red
+        self.ev.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
         let next_name = || format!("mason/ci/{}-b{batch}-{}", self.project().id, self.next_n());
@@ -14037,7 +14403,7 @@ impl Runner {
                 let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
                 // Nothing but infrastructure failed: the run says nothing about the change.
                 if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
-                    *self.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                    *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                         jobs.iter()
                             .map(|j| {
                                 format!(
@@ -14093,7 +14459,7 @@ impl Runner {
                 }
             })
             .collect();
-        self.real_ci_red
+        self.ev.real_ci_red
             .store(real, std::sync::atomic::Ordering::SeqCst);
         notes
     }
@@ -14111,7 +14477,7 @@ impl Runner {
         jobs: &[mason_adapter_api::service::JobFailure],
         excuse: bool,
     ) -> (Vec<String>, bool) {
-        *self.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()) = jobs
+        *self.ev.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()) = jobs
             .iter()
             .filter_map(|j| {
                 let (run, job) = mason_adapters::github::run_and_job_of(j.url.as_deref()?)?;
@@ -14183,7 +14549,7 @@ impl Runner {
             .host
             .clone()
             .ok_or("the project has no [host] section")?;
-        self.real_ci_red
+        self.ev.real_ci_red
             .store(false, std::sync::atomic::Ordering::SeqCst);
         let timeout = self
             .project()
@@ -14611,8 +14977,7 @@ impl Runner {
     /// The CI jobs `vr`'s red is made of, when it is the CI's red alone (not a suite's, which a
     /// task's own test step runs); none otherwise.
     fn ci_jobs_of(&self, vr: &crate::suites::OverRun) -> Vec<String> {
-        let jobs = self
-            .ci_red_jobs
+        let jobs = self.ev.ci_red_jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -14635,8 +15000,7 @@ impl Runner {
     /// `feedback` for a task sent back, with the failed CI jobs' whole logs saved into its
     /// folder and named, when the batch's red was CI's (task 1466).
     fn with_ci_logs(&self, task: u64, feedback: String) -> String {
-        let jobs = self
-            .ci_red_pages
+        let jobs = self.ev.ci_red_pages
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -14653,17 +15017,482 @@ impl Runner {
     fn with_red_evidence<T>(&self, run: impl FnOnce() -> T) -> T {
         macro_rules! preserve {
             ($($field:ident),+ $(,)?) => {{
-                $(let $field = self.$field.lock().unwrap_or_else(|e| e.into_inner()).clone();)+
-                let floor = self.floor_red.load(std::sync::atomic::Ordering::SeqCst);
-                let real_ci = self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst);
+                $(let $field = self.ev.$field.lock().unwrap_or_else(|e| e.into_inner()).clone();)+
+                let floor = self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst);
+                let real_ci = self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst);
                 let result = run();
-                $( *self.$field.lock().unwrap_or_else(|e| e.into_inner()) = $field; )+
-                self.floor_red.store(floor, std::sync::atomic::Ordering::SeqCst);
-                self.real_ci_red.store(real_ci, std::sync::atomic::Ordering::SeqCst);
+                $( *self.ev.$field.lock().unwrap_or_else(|e| e.into_inner()) = $field; )+
+                self.ev.floor_red.store(floor, std::sync::atomic::Ordering::SeqCst);
+                self.ev.real_ci_red.store(real_ci, std::sync::atomic::Ordering::SeqCst);
                 result
             }};
         }
         preserve!(ci_red_jobs, ci_red_pages, ci_infra, lint_files, lint_where)
+    }
+
+    /// True once the fix leg of a race has its repair verified green: the search stops at its
+    /// next probe boundary (runs in flight finish into the cache).
+    fn race_fix_won(&self) -> bool {
+        self.race
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| c.fix_head().is_some())
+    }
+
+    /// A Runner for a race leg: the same batch and project, evidence of its own, so its
+    /// verifications cannot overwrite what the search reads (decision 3274).
+    fn leg_runner(&self) -> Result<Runner, String> {
+        let p = self.project();
+        let ci = crate::services::ci(p)?;
+        let host = crate::services::host(p)?;
+        let mut leg = Runner::new(
+            self.d.clone(),
+            self.pid,
+            self.slot,
+            self.waits.clone(),
+            self.cfg.clone(),
+            self.kind.clone(),
+            self.link.clone(),
+            ci,
+            host,
+        );
+        leg.dropped = self.dropped.clone();
+        leg.stopped = self.stopped.clone();
+        leg.batch_id.store(
+            self.batch_id.load(std::sync::atomic::Ordering::SeqCst),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        // Host ids name one run: the leg's are in a range of their own.
+        leg.runs.store(1 << 32, std::sync::atomic::Ordering::SeqCst);
+        leg.fast_tier.store(
+            self.fast_tier.load(std::sync::atomic::Ordering::SeqCst),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(leg)
+    }
+
+    /// Start the fix leg of a race on its own thread and worktree.
+    fn race_start(&self, inputs: RaceInputs) -> Result<RaceLeg, String> {
+        let leg = self.leg_runner()?;
+        let cell = Arc::new(RaceCell::new());
+        *self.race.lock().unwrap_or_else(|e| e.into_inner()) = Some(cell.clone());
+        let c = cell.clone();
+        std::thread::Builder::new()
+            .name(format!("fix-race-b{}", inputs.batch_id))
+            .spawn(move || {
+                leg.race_leg(&inputs, &c);
+                c.finish();
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(RaceLeg {
+            cell,
+            began: Instant::now(),
+        })
+    }
+
+    /// The leg: its worktree, the base reading, then repair attempts until one verifies green,
+    /// the budgets are spent, or the search settles first.
+    fn race_leg(&self, inp: &RaceInputs, cell: &RaceCell) {
+        use crate::fixagent::{begin, finish, record, restore, Failure};
+        let d = &self.d;
+        let lock = d.repo_lock(self.pid);
+        let mut name = inp.int_wt.as_os_str().to_owned();
+        // A later round's leg has a name of its own: the last round's may still be ending.
+        let tag = if inp.round <= 1 {
+            "-fix".to_string()
+        } else {
+            format!("-fix{}", inp.round)
+        };
+        name.push(&tag);
+        let wt = PathBuf::from(name);
+        let branch = format!("{}{tag}", inp.int_branch);
+        {
+            let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let repo = &self.project().path;
+            let _ = git::run(repo, &["worktree", "prune"]);
+            let made = if wt.join(".git").exists() {
+                git::run(&wt, &["checkout", "--force", "-B", &branch, &inp.asm.head])
+                    .and_then(|_| git::run(&wt, &["clean", "-fd", "--quiet"]))
+            } else {
+                git::run(
+                    repo,
+                    &[
+                        "worktree",
+                        "add",
+                        "--force",
+                        "-B",
+                        &branch,
+                        &wt.display().to_string(),
+                        &inp.asm.head,
+                    ],
+                )
+            };
+            if let Err(e) = made {
+                cell.note(format!("fix race: no worktree for the fixer ({e}): the search runs alone"));
+                return;
+            }
+        }
+        let _cleanup = ExtraWorktrees {
+            repo: &self.project().path,
+            lock: &lock,
+            items: vec![(wt.clone(), branch.clone())],
+        };
+        if let Err(e) = crate::jobs::setup_checkout(&inp.def, &wt) {
+            tracing::warn!(batch = inp.batch_id, "{e}");
+        }
+        if !inp.floor {
+            match self.fix_base_reading(
+                &inp.def,
+                &inp.red,
+                &wt,
+                &branch,
+                &inp.asm,
+                &inp.log_dir,
+                inp.batch_id,
+                inp.round,
+            ) {
+                Ok(Some(true)) => {
+                    cell.note(
+                        "fix race: the failing checks are red on the base too: no repair tried, the search decides",
+                    );
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    cell.note(format!("fix race: the base reading failed ({e}): no repair tried"));
+                    return;
+                }
+            }
+            let _ = self.take_service_error();
+        }
+        let mut red = red_copy(&inp.red);
+        let mut signature = inp.signature.clone();
+        let mut fails = inp.failed_before.clone();
+        let done = inp.fix_attempts;
+        loop {
+            if cell.stopped() || d.is_shutting_down() || self.yield_now() {
+                return;
+            }
+            if done >= self.cfg.fix_attempts || fails.len() >= self.cfg.fix_failures {
+                return;
+            }
+            if fails.iter().any(|(_, s)| *s == signature) {
+                cell.note("fix race: an attempt already failed on this red");
+                return;
+            }
+            let number = done + fails.len() + 1;
+            let prefix = format!("b{}-r{}-race{number}", inp.batch_id, inp.round);
+            if let Err(e) = begin(&inp.log_dir, &signature) {
+                cell.note(format!("fix race: could not reserve an attempt: {e}"));
+                return;
+            }
+            let mut newest = None;
+            let outcome = self.race_round(inp, &red, &wt, &branch, &prefix, &signature, cell, &mut newest);
+            let search_ms = cell.began.elapsed().as_millis() as u64;
+            let probes = cell.probes.load(std::sync::atomic::Ordering::SeqCst);
+            let (label, detail) = match &outcome {
+                Ok(head) => ("fixed", head.clone()),
+                Err(f) => {
+                    let (l, w) = f.result();
+                    (l, w.to_string())
+                }
+            };
+            let won = match &outcome {
+                Ok(head) => cell.fix_wins(head),
+                Err(_) => false,
+            };
+            // A repair the search outran, or that the gate would not let through for the owner's
+            // want, is kept as a patch for the owner and named as unverified.
+            let keep_patch = match &outcome {
+                Ok(_) => !won,
+                Err(Failure::Refused(why)) => why.contains("needs the owner"),
+                Err(Failure::Stopped(_)) => cell.search_won(),
+                _ => false,
+            };
+            if keep_patch {
+                if let Ok(diff) = git::run(&wt, &["diff", "--no-ext-diff", &inp.asm.head, "HEAD"]) {
+                    if !diff.trim().is_empty() {
+                        let path = inp.log_dir.join(format!("fix-race-{number}.patch"));
+                        if std::fs::write(&path, diff).is_ok() {
+                            cell.note(format!(
+                                "an unverified fixer patch is saved as {}",
+                                path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            let stopped = matches!(&outcome, Err(Failure::Stopped(_))) || (outcome.is_ok() && !won);
+            finish(
+                &inp.log_dir,
+                &signature,
+                (outcome.is_err() && !stopped).then_some(label),
+            );
+            record(
+                d,
+                crate::fixagent::Record {
+                    at_ms: now_ms(),
+                    batch: inp.batch_id,
+                    project: &self.project().id,
+                    round: inp.round,
+                    attempt: number,
+                    outcome: if outcome.is_ok() && !won { "stopped" } else { label },
+                    detail: &detail,
+                    mode: "race",
+                    won,
+                    search_ms,
+                    probes,
+                },
+            );
+            let one_line: String = detail
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(1000)
+                .collect();
+            if won {
+                let marker = inp.log_dir.join(format!("fix-attempt-{}", done + 1));
+                let _ = std::fs::write(marker, &signature);
+                cell.note(format!("fix-forward fixed in a race with the search ({one_line})"));
+                return;
+            }
+            if stopped {
+                cell.note(format!("fix race attempt {number} stopped ({one_line}); not counted"));
+                return;
+            }
+            if let Err(Failure::Unrepaired(text)) = &outcome {
+                if let Some(pair) = decision_pair(text) {
+                    *cell.pair.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+                    cell.note(format!(
+                        "fix race: the fixer needs a decision between #{} and #{} (an interaction red); recorded here, the search is not told",
+                        pair.0, pair.1
+                    ));
+                }
+            }
+            cell.note(format!(
+                "fix race attempt {number} {label} ({one_line}) [counted against fix_failures, {} of {}]",
+                fails.len() + 1,
+                self.cfg.fix_failures
+            ));
+            fails.push((label.to_string(), signature.clone()));
+            if restore(&wt, &branch, &inp.asm.head).is_err() {
+                return;
+            }
+            // The next attempt is on the newest red: the original and what the last one added.
+            if let Some(n) = newest.take() {
+                let n: crate::suites::OverRun = n;
+                red.failed.extend(n.failed.iter().cloned());
+                for (suite, tests) in &n.failing {
+                    let e = red.failing.entry(suite.clone()).or_default();
+                    for t in tests {
+                        if !e.contains(t) {
+                            e.push(t.clone());
+                        }
+                    }
+                }
+                red.notes = n.notes.clone();
+                signature = crate::fixagent::signature_with(&red.failed, &red.failing, "");
+            }
+        }
+    }
+
+    /// One repair attempt of a race leg, in the leg's worktree. As [`Runner::fix_round`], with
+    /// the race gate: every repair is reviewed, a protected path is refused, the daemon adds
+    /// the trailers, and a failure the red did not have is rerun once before it counts.
+    #[allow(clippy::too_many_arguments)]
+    fn race_round(
+        &self,
+        inp: &RaceInputs,
+        red: &crate::suites::OverRun,
+        wt: &Path,
+        branch: &str,
+        prefix: &str,
+        signature: &str,
+        cell: &RaceCell,
+        newest: &mut Option<crate::suites::OverRun>,
+    ) -> Result<String, crate::fixagent::Failure> {
+        use crate::fixagent::{gate_race, remaining, restore, session, Failure};
+        let asm = &inp.asm;
+        let batch_id = inp.batch_id;
+        let def = &inp.def;
+        let member_heads: Vec<&str> = inp.active.iter().map(|t| t.head.as_str()).collect();
+        let stop = || -> Option<String> {
+            if cell.stopped() {
+                return Some("the search settled first".to_string());
+            }
+            self.link
+                .abandoned()
+                .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| {
+                    (self.forced() || self.land_now())
+                        .then(|| "stopped by the owner (Force or Land now on a member)".to_string())
+                })
+        };
+        let began = Instant::now();
+        let timeout = self.cfg.fix_timeout;
+        restore(wt, branch, &asm.head).map_err(Failure::Refused)?;
+        let failed: Vec<String> = red.failed.iter().cloned().collect();
+        let diff = git::run(
+            wt,
+            &["diff", "--no-ext-diff", "--no-textconv", &asm.base_tip, &asm.head],
+        )
+        .map_err(|e| Failure::Unrepaired(e.to_string()))?;
+        let world = self.d.world().map_err(|e| Failure::Unrepaired(e.to_string()))?;
+        let tasks = inp
+            .active
+            .iter()
+            .filter_map(|t| world.tasks.get(&TaskId(t.id)))
+            .map(|t| format!("#{} {}\n{}", t.id.0, t.title, t.body))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let failing = red
+            .failing
+            .iter()
+            .map(|(s, tests)| format!("{s}: {}", tests.join(", ")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes = mason_landing::judge::tail(&red.notes.join("\n"), 80);
+        let context = format!(
+            "This repair runs beside the search for the culprit; protected files are off limits to it (a repair that touches one is refused).\nBase: {}\nFailing suites: {}\n{failing}\nCI:{}\nLint places:{}\n\n{notes}\n\nTask descriptions\n{tasks}\n\nCombined diff\n{diff}",
+            asm.base_tip,
+            failed.join(", "),
+            inp.links,
+            inp.lint,
+        );
+        // One LLM slot for the session, waited for at most `fix_race_slot_wait`.
+        *self.slot_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Instant::now() + self.cfg.fix_race_slot_wait);
+        let lease = self.hold(
+            def,
+            crate::sched::needs_of(&Default::default(), Some(&self.project().account)),
+            true,
+        );
+        *self.slot_deadline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let lease = match lease {
+            Ok(l) => l,
+            Err(_) => {
+                cell.note("no LLM slot free: the search runs alone");
+                cell.stop();
+                return Err(Failure::Stopped("no LLM slot free".into()));
+            }
+        };
+        let session_result = session(
+            &self.d,
+            self.project(),
+            wt,
+            batch_id,
+            &context,
+            &[],
+            remaining(began, timeout)?,
+            Some(&stop),
+        );
+        drop(lease);
+        session_result?;
+        remaining(began, timeout)?;
+        // The trailers go in before the gate pins the commit.
+        let message = git::run(wt, &["log", "-1", "--format=%B"])
+            .map_err(|e| Failure::Refused(e.to_string()))?;
+        let ids: Vec<u64> = inp.active.iter().map(|t| t.id).collect();
+        let amended = with_trailers(&message, &race_trailers(batch_id, &ids, signature));
+        git::run(wt, &["commit", "--amend", "--quiet", "-m", &amended])
+            .map_err(|e| Failure::Refused(e.to_string()))?;
+        let review = |found: &crate::protect::Inspection,
+                      change: &crate::selfguard::Change,
+                      head: &str|
+         -> Result<(), String> {
+            let tasks: Vec<crate::trustreview::TaskText> = inp
+                .active
+                .iter()
+                .filter_map(|t| crate::trustreview::Subject::task_text(&self.d, t.id))
+                .collect();
+            let context = format!(
+                "This is a repair made by a fix-forward agent racing the search for landing batch #{batch_id}, not a task's own change. The checks of the batch were red: {}.\n{}",
+                failed.join(", "),
+                mason_landing::judge::tail(&red.notes.join("\n"), 40),
+            );
+            let subject = crate::trustreview::Subject::landing(
+                &self.d,
+                self.project(),
+                wt,
+                format!("batch #{batch_id}'s fix-forward repair (race)"),
+                crate::trustreview::Subject::repair_key(batch_id),
+                u64::MAX - batch_id,
+                tasks,
+                context,
+            );
+            let model = self
+                .project()
+                .self_cfg
+                .as_ref()
+                .and_then(|c| c.review_model.as_deref());
+            match crate::trustreview::judge(&subject, found, &change.files, &change.diff, head, model) {
+                crate::trustreview::Judged::Approved(_) => Ok(()),
+                crate::trustreview::Judged::Refused(text)
+                | crate::trustreview::Judged::Unavailable(text) => {
+                    Err(format!("the reviewer set the repair aside: {text}"))
+                }
+            }
+        };
+        let check = || -> Result<String, Failure> {
+            let head = gate_race(
+                self.project(),
+                wt,
+                branch,
+                &asm.base_tip,
+                &member_heads,
+                &asm.head,
+                self.cfg.fix_max_lines,
+                &review,
+            )?;
+            if let Some((path, why)) =
+                append_only_violation(wt, &self.cfg.append_only, &asm.base_tip, &head)
+                    .map_err(|e| Failure::Refused(e.to_string()))?
+            {
+                return Err(Failure::Refused(format!("append-only path {path}: {why}")));
+            }
+            Ok(head)
+        };
+        let head = check()?;
+        if let Some(why) = stop() {
+            return Err(Failure::Stopped(why));
+        }
+        self.say(&format!("batch #{batch_id}: verifying race fix-forward commit {head}"));
+        let mut result = self.verify(def, &inp.suites, wt, &asm.base_tip, &inp.log_dir, prefix);
+        if !result.green && newly_red(&result, red) && stop().is_none() {
+            let _ = self.take_service_error();
+            result = self.verify(
+                def,
+                &inp.suites,
+                wt,
+                &asm.base_tip,
+                &inp.log_dir,
+                &format!("{prefix}-rerun"),
+            );
+        }
+        if let Some(e) = self.take_service_error() {
+            return Err(Failure::Stopped(format!("the verification service failed: {e}")));
+        }
+        if let Some(why) = stop() {
+            return Err(Failure::Stopped(why));
+        }
+        if self.forced() || self.land_now() {
+            return Err(Failure::Stopped("stopped by the owner".into()));
+        }
+        if !result.green {
+            let detail = still_red_detail(&result.failed, &result.failing, &result.notes);
+            *newest = Some(red_copy(&result));
+            return Err(Failure::Unrepaired(detail));
+        }
+        // The gate (and its review) ran once; verification must not have changed the commit.
+        let verified = git::rev_parse(wt, "HEAD").map_err(|e| Failure::Refused(e.to_string()))?;
+        let clean = git::run(wt, &["status", "--porcelain"])
+            .map_err(|e| Failure::Refused(e.to_string()))?;
+        if verified != head || !clean.is_empty() {
+            return Err(Failure::Refused("verification changed the fix commit".into()));
+        }
+        Ok(head)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14671,13 +15500,13 @@ impl Runner {
         &self,
         def: &mason_definition::Definition,
         red: &crate::suites::OverRun,
-        batch: &Batch,
+        wt: &Path,
+        branch: &str,
         asm: &Assembled,
         log_dir: &Path,
         batch_id: u64,
         round: usize,
     ) -> Result<Option<bool>, String> {
-        let wt = batch.int_wt;
         let read = |args: &[&str]| git::run(wt, args).map_err(|e| e.to_string());
         // Do not cover up a verification command that changed the tree it tested.
         if read(&["rev-parse", "HEAD"])?.trim() != asm.head
@@ -14712,7 +15541,7 @@ impl Runner {
             "batch #{batch_id}: checking the failing checks on the base before fix-forward"
         ));
         read(&["checkout", "--detach", "--force", &asm.base_tip])?;
-        self.probe_runs
+        self.ev.probe_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -14764,7 +15593,7 @@ impl Runner {
             self.note_probe_run(run);
             Some(same)
         });
-        crate::fixagent::restore(wt, batch.int_branch, &asm.head)?;
+        crate::fixagent::restore(wt, branch, &asm.head)?;
         Ok(reading)
     }
 
@@ -14947,9 +15776,9 @@ impl Runner {
             let failing = red.failing.iter().map(|(s, tests)| format!("{s}: {}", tests.join(", ")))
                 .collect::<Vec<_>>().join("\n");
             let repo = crate::cifiles::site(self.project()).ok().map(|s| s.gh.repo().to_string());
-            let pages = self.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pages = self.ev.ci_red_pages.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let links = red_links(repo.as_deref(), &pages);
-            let lint = self.lint_where.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let lint = self.ev.lint_where.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let notes = mason_landing::judge::tail(&red.notes.join("\n"), 80);
             let context = format!(
                 "Base: {}\nFailing suites: {}\n{failing}\nCI:{links}\nLint places:{lint}\n\n{notes}\n{mechanical_notes}\n\nTask descriptions\n{tasks}\n\nCombined diff\n{diff}",
@@ -14992,7 +15821,7 @@ impl Runner {
 
     /// Keep a run of the failing suites on the base alone: what a base red is proven by.
     fn note_probe_run(&self, run: BaseRun) {
-        self.probe_runs
+        self.ev.probe_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(run);
@@ -15051,7 +15880,7 @@ impl Runner {
         if vr.failed.is_empty() || !vr.failed.iter().all(|f| tier.contains(f)) {
             return String::new();
         }
-        self.lint_where
+        self.ev.lint_where
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -15279,7 +16108,7 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.probe_runs
+        self.ev.probe_runs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -15299,7 +16128,7 @@ impl Runner {
         let ledger: Option<Ledger> = round.as_ref().map(|r| {
             let mut l = Ledger::default();
             let project_test = self.legacy_cmd(def).map(|t| t.test);
-            if r.delta || lint_only || self.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+            if r.delta || lint_only || self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
                 return l;
             }
             l.ci = focus.is_some();
@@ -15311,7 +16140,7 @@ impl Runner {
                 .collect();
             let unfinished = !r.vr.unfinished.is_empty()
                 || !r.vr.timed_out.is_empty()
-                || self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst);
+                || self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst);
             if let (Some(a), false) = (alone, unfinished) {
                 for name in a.keys() {
                     if def.testing.suite(name).is_some_and(|s| {
@@ -15419,8 +16248,7 @@ impl Runner {
             }
             // The CI could not say (an earlier run of this search gave no answer): the search is
             // over, and the caller leaves the batch with that reason. Nothing more is run.
-            if self
-                .service_error
+            if self.ev.service_error
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_some()
@@ -15583,8 +16411,7 @@ impl Runner {
                 if again.green || !self.ci_infra_now() {
                     again
                 } else {
-                    let why = self
-                        .ci_infra
+                    let why = self.ev.ci_infra
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone()
@@ -15782,9 +16609,9 @@ impl Runner {
         let gone: std::cell::RefCell<Vec<u64>> = Default::default();
         // The search must stop: an update is waiting, or the CI gave no answer.
         let halt = || {
-            self.pin_cut.load(std::sync::atomic::Ordering::SeqCst)
-                || self
-                    .service_error
+            self.race_fix_won()
+                || self.pin_cut.load(std::sync::atomic::Ordering::SeqCst)
+                || self.ev.service_error
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some()
@@ -16162,7 +16989,7 @@ impl Runner {
 
     /// Did the last CI verdict say nothing about the change (every failed job infrastructure)?
     fn ci_infra_now(&self) -> bool {
-        self.ci_infra
+        self.ev.ci_infra
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
@@ -16181,7 +17008,7 @@ impl Runner {
         if vr.failed.is_empty()
             || !vr.unfinished.is_empty()
             || !vr.timed_out.is_empty()
-            || self.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+            || self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
         }
@@ -16691,7 +17518,7 @@ impl Runner {
             plan::Pin::Base => {
                 let proof = base_proof(
                     &RedShape::of(vr),
-                    &self.probe_runs.lock().unwrap_or_else(|e| e.into_inner()),
+                    &self.ev.probe_runs.lock().unwrap_or_else(|e| e.into_inner()),
                 );
                 match proof {
                     Ok(evidence) => {
@@ -16704,8 +17531,7 @@ impl Runner {
                         // The members whose own subset was red are the ones the red is on.
                         let batch = RedShape::of(vr);
                         let mut singles: Vec<Vec<u64>> = vec![];
-                        for r in self
-                            .probe_runs
+                        for r in self.ev.probe_runs
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .iter()
@@ -19003,6 +19829,75 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn race_cell_first_side_wins() {
+        // The fix first: the search's answer is discarded.
+        let c = super::RaceCell::new();
+        assert!(c.fix_wins("aaa"));
+        assert!(!c.search_commits());
+        assert_eq!(c.fix_head().as_deref(), Some("aaa"));
+        assert!(!c.stopped());
+        // The search first: the fix does not win, and the leg is told to stop.
+        let c = super::RaceCell::new();
+        assert!(c.search_commits());
+        assert!(c.stopped());
+        assert!(!c.fix_wins("bbb"));
+        assert_eq!(c.fix_head(), None);
+        assert!(c.search_won());
+        // A half landing early closes it the same way (it calls `search_commits`).
+        let c = super::RaceCell::new();
+        assert!(c.search_commits());
+        assert!(c.search_commits());
+        assert!(!c.fix_wins("ccc"));
+        // The leg may confirm its own win twice, never another commit.
+        let c = super::RaceCell::new();
+        assert!(c.fix_wins("ddd"));
+        assert!(c.fix_wins("ddd"));
+        assert!(!c.fix_wins("eee"));
+    }
+
+    #[test]
+    fn race_fix_trailers_name_batch_members_and_red() {
+        let t = super::race_trailers(7, &[11, 12], "lint,integration::batch\n  x");
+        assert_eq!(
+            t,
+            "Landing-Batch: 7\nLanding-Members: #11, #12\nLanding-Red: lint,integration::batch x"
+        );
+        // Into the sign-off's own block.
+        let m = super::with_trailers("Repair the batch\n\nbody\n\nSigned-off-by: A <a@b>\n", &t);
+        assert!(m.contains("Signed-off-by: A <a@b>\nLanding-Batch: 7\n"), "{m}");
+        assert!(m.ends_with("Landing-Red: lint,integration::batch x\n"));
+        // Without one, a paragraph of its own.
+        let m = super::with_trailers("Repair the batch", &t);
+        assert_eq!(m, format!("Repair the batch\n\n{t}\n"));
+        assert_eq!(super::decision_pair("Needs a decision: #4 and #9: they conflict"), Some((4, 9)));
+        assert_eq!(super::decision_pair("fixed"), None);
+    }
+
+    #[test]
+    fn leg_evidence_does_not_touch_runner_evidence() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let runner = super::Evidence::default();
+        runner.floor_red.store(true, SeqCst);
+        *runner.ci_red_jobs.lock().unwrap() = vec!["job".into()];
+        *runner.lint_where.lock().unwrap() = " (at a.rs:1)".into();
+        // The leg's own evidence starts empty and its writes stay in it.
+        let leg = super::Evidence::default();
+        assert!(!leg.floor_red.load(SeqCst));
+        assert!(leg.ci_red_jobs.lock().unwrap().is_empty());
+        leg.floor_red.store(false, SeqCst);
+        leg.real_ci_red.store(true, SeqCst);
+        *leg.ci_red_jobs.lock().unwrap() = vec!["other".into()];
+        *leg.service_error.lock().unwrap() = Some("down".into());
+        *leg.lint_text.lock().unwrap() = "boom".into();
+        assert!(runner.floor_red.load(SeqCst));
+        assert!(!runner.real_ci_red.load(SeqCst));
+        assert_eq!(*runner.ci_red_jobs.lock().unwrap(), vec!["job".to_string()]);
+        assert!(runner.service_error.lock().unwrap().is_none());
+        assert!(runner.lint_text.lock().unwrap().is_empty());
+        assert_eq!(*runner.lint_where.lock().unwrap(), " (at a.rs:1)");
+    }
+
     #[test]
     fn lint_status_plan_posts_on_a_fast_forward_green_batch() {
         let plan = super::lint_status_plan("aaa", true, Some("aaa"), None);

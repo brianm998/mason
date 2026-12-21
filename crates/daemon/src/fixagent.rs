@@ -212,9 +212,76 @@ pub(crate) fn remaining(began: Instant, timeout: Duration) -> Result<Duration, F
 pub(crate) type Reviewer<'a> =
     &'a dyn Fn(&crate::protect::Inspection, &crate::selfguard::Change, &str) -> Result<(), String>;
 
+/// Which rung a repair is gated for. The serial rung keeps #2940: a protected edit goes to the
+/// reviewer when one is on. A race repair (decision 3274) has no owner to ask and runs beside
+/// the search, so it is stricter: every repair is reviewed, and a protected path is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Serial,
+    Race,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gate(
     p: &ProjectCfg,
+    wt: &Path,
+    branch: &str,
+    base: &str,
+    member_heads: &[&str],
+    before: &str,
+    max_lines: usize,
+    review: Reviewer,
+) -> Result<String, Failure> {
+    let protects = p
+        .self_cfg
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.protect.as_slice());
+    gate_in(
+        Mode::Serial,
+        protects,
+        wt,
+        branch,
+        base,
+        member_heads,
+        before,
+        max_lines,
+        review,
+    )
+}
+
+/// [`gate`] for a race repair.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gate_race(
+    p: &ProjectCfg,
+    wt: &Path,
+    branch: &str,
+    base: &str,
+    member_heads: &[&str],
+    before: &str,
+    max_lines: usize,
+    review: Reviewer,
+) -> Result<String, Failure> {
+    let protects = p
+        .self_cfg
+        .as_ref()
+        .map_or(&[][..], |cfg| cfg.protect.as_slice());
+    gate_in(
+        Mode::Race,
+        protects,
+        wt,
+        branch,
+        base,
+        member_heads,
+        before,
+        max_lines,
+        review,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_in(
+    mode: Mode,
+    protects: &[String],
     wt: &Path,
     branch: &str,
     base: &str,
@@ -232,11 +299,16 @@ pub(crate) fn gate(
     })?;
     let change =
         crate::selfguard::read_change(wt, format!("{before}..{head}")).map_err(Failure::Refused)?;
-    let protects = p
-        .self_cfg
-        .as_ref()
-        .map_or(&[][..], |cfg| cfg.protect.as_slice());
     let mut found = crate::protect::inspect_changed(&change.files, &change.diff, protects);
+    // A race repair never edits a protected path, not even one a member added and not even with
+    // the reviewer's approval: that needs the owner, who is not asked mid-race.
+    if mode == Mode::Race {
+        if let Some((path, why)) = found.protected.first() {
+            return Err(Failure::Refused(format!(
+                "protected path {path} ({why}): a race repair cannot edit it, it needs the owner"
+            )));
+        }
+    }
     // A protected file that is new in this batch (absent at the base, added by a member) goes
     // to the reviewer all the same, but a repair of it is no change to anything landed.
     found.protected.retain(|(path, _)| {
@@ -245,7 +317,8 @@ pub(crate) fn gate(
     });
     // A protected file or a weakening finding is the reviewer's call, not a refusal: it may
     // approve, and an objection (or no answer) sets the repair aside with its words (#2940).
-    if !found.protected.is_empty() || !found.weakening.is_empty() {
+    // A race repair is reviewed whatever the scan found.
+    if mode == Mode::Race || !found.protected.is_empty() || !found.weakening.is_empty() {
         review(&found, &change, &head).map_err(Failure::Refused)?;
     }
     let forks = member_heads
@@ -284,6 +357,14 @@ pub(crate) struct Record<'a> {
     pub attempt: usize,
     pub outcome: &'a str,
     pub detail: &'a str,
+    /// "serial" for the rung before the search, "race" for a leg beside it.
+    pub mode: &'a str,
+    /// A race leg's repair was verified green and the batch landed with it.
+    pub won: bool,
+    /// How long the search had run when the attempt ended, and how many probes it had made
+    /// (0 for a serial attempt).
+    pub search_ms: u64,
+    pub probes: usize,
 }
 
 /// What a red is, for remembering that an attempt failed on it: the sorted failing suites and,
@@ -381,6 +462,10 @@ pub(crate) fn record(d: &Daemon, record: Record<'_>) {
         "attempt": record.attempt,
         "outcome": record.outcome,
         "detail": record.detail,
+        "mode": record.mode,
+        "won": record.won,
+        "search_ms": record.search_ms,
+        "probes": record.probes,
     });
     let line = format!("{line}\n");
     if let Err(e) = std::fs::OpenOptions::new()
@@ -489,5 +574,97 @@ mod tests {
         let want = "never remove a command line: the weakening scan refuses a removed check";
         assert!(instructions(&[]).contains(want));
         assert!(instructions(&["scripts/exit/s1.sh".into()]).contains(want));
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn write(dir: &Path, path: &str, text: &str) {
+        let full = dir.join(path);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(full, text).unwrap();
+    }
+
+    #[test]
+    fn race_gate_refuses_protected_even_when_a_member_added_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q", "-b", "int"]);
+        write(wt, "README", "base\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "base"]);
+        let base = git(wt, &["rev-parse", "HEAD"]);
+        // A member adds a protected file; the assembled batch holds it.
+        write(wt, "crates/daemon/src/landing.rs", "// member\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "member"]);
+        let member = git(wt, &["rev-parse", "HEAD"]);
+        // The repair edits that very file.
+        write(wt, "crates/daemon/src/landing.rs", "// member\n// repaired\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "repair"]);
+        let asked = std::cell::Cell::new(0);
+        let review = |_: &crate::protect::Inspection,
+                      _: &crate::selfguard::Change,
+                      _: &str|
+         -> Result<(), String> {
+            asked.set(asked.get() + 1);
+            Ok(())
+        };
+        // Serial: the member-added file is repairable and nothing protected is left to judge.
+        let ok = gate_in(Mode::Serial, &[], wt, "int", &base, &[&member], &member, 100, &review);
+        assert!(ok.is_ok(), "{ok:?}");
+        assert_eq!(asked.get(), 0);
+        // Race: refused outright, the reviewer is not even asked.
+        let err = gate_in(Mode::Race, &[], wt, "int", &base, &[&member], &member, 100, &review)
+            .unwrap_err();
+        match err {
+            Failure::Refused(why) => assert!(why.contains("needs the owner"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(asked.get(), 0);
+    }
+
+    #[test]
+    fn race_gate_reviews_an_unflagged_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path();
+        git(wt, &["init", "-q", "-b", "int"]);
+        write(wt, "a.txt", "1\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "base"]);
+        let base = git(wt, &["rev-parse", "HEAD"]);
+        write(wt, "a.txt", "2\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "member"]);
+        let member = git(wt, &["rev-parse", "HEAD"]);
+        write(wt, "a.txt", "3\n");
+        git(wt, &["add", "-A"]);
+        git(wt, &["commit", "-qm", "repair"]);
+        let asked = std::cell::Cell::new(0);
+        let refuse = |_: &crate::protect::Inspection,
+                      _: &crate::selfguard::Change,
+                      _: &str|
+         -> Result<(), String> {
+            asked.set(asked.get() + 1);
+            Err("no".into())
+        };
+        let err = gate_in(Mode::Race, &[], wt, "int", &base, &[&member], &member, 100, &refuse)
+            .unwrap_err();
+        assert!(matches!(err, Failure::Refused(_)));
+        assert_eq!(asked.get(), 1);
     }
 }
