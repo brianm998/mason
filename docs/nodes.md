@@ -669,6 +669,35 @@ classes is set to 0 under it, is refused the same way on its next poll. With the
 limit of 0 is an owner's pause: the request waits, and its row under "Commands with no task" on
 the monitor says "can never start here: test-suite limit is 0".
 
+## Adding a large node
+
+For a node with a lot of room (the 36-core, 256 GB Studio), in this order:
+
+1. Pair it (section 2), then on the iMac `mason node list` shows it.
+2. `mason node use on` lets runs go to nodes at all.
+3. Set its room: `mason node set NAME max_jobs N` (1 to 64; the default is 2, so a big node takes
+   two jobs until you raise it) and `mason node set NAME max_other_cpu_pct N` (1 to 100), then watch
+   `mason node show NAME` for swap and disk pressure before raising further. Raise `max_jobs` in
+   steps; marmot's was retuned about ten times for swap and disk.
+4. Keep the iMac as the coordinator: `[nodes] coordinator_only = true` (see "A coordinator that
+   only coordinates").
+5. Run `mason placement audit --project P` to see which suites a node with room takes and which
+   still go to GitHub, with the reason. It assumes mode `remote`, one macOS node with unlimited room
+   and `prefer = "nodes"`, and starts nothing. A suite with no `runs_on` of its own is read as the
+   project's `[remote_runs]` runner, which is `ubuntu-latest` unless set: the audit then shows it on
+   GitHub ("which this machine cannot give") even with a node free.
+
+Where a node keeps its files: under its data directory, `<data dir>/node/work/<coordinator>/<project>/<project>-slot-<k>`
+(the checkouts, with each slot's `target` build cache inside) and `<data dir>/node/mirrors/`. The
+data directory is the node user's own; this page does not describe a setting that moves only the
+worktrees or the build cache, and I found none. Put the whole data directory on the volume that
+should hold them, and keep its path short (section 1.4). Cargo home and the toolchains are in the
+node user's home.
+
+Not verified: any of this on the Studio itself, how the data directory is chosen on a node
+(read from the code, not run), and whether the Studio's disk keeps `min_disk_free_gb` with eight
+slots of Rust `target` directories.
+
 ## One task at a time
 
 The cap lives on the **coordinator**, not on the node: the node reads its settings from every
