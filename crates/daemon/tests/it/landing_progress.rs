@@ -111,6 +111,7 @@ fn a_merging_batch_reads_member_k_of_n_and_then_the_resolver() {
 fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
+    own_batch_ids(&w);
     let b = live_batch(&w, "suites");
     let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let planned: Vec<(String, String)> = names
