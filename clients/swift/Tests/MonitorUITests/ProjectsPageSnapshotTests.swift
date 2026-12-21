@@ -165,4 +165,22 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertLessThanOrEqual(text.height, line)
         XCTAssertLessThanOrEqual(text.width, 200)
     }
+
+    /// Task 3293: a red card with a Fix, a Diagnosing… and a Make fixes row draws, and differs from
+    /// the same card with its single health line.
+    func testCardWithFixDiagnosingAndMakeFixesRows() {
+        func problem(_ key: String, _ state: String) -> Mason_V1_ProjectProblem {
+            .with { $0.kind = "red_base"; $0.key = key; $0.line = "Problem \(key)"; $0.open = "mason://landing"; $0.fixState = state; $0.diagnosisID = 5; $0.startedMs = 1 }
+        }
+        var rows = card("broken", active: true, level: "error")
+        rows.health.problems = [problem("a", "none"), problem("b", "diagnosing"), problem("c", "ready")]
+        let c = ProjectCardContent(rows, canAct: true)
+        XCTAssertEqual(c.problems.count, 3)
+        let withRows = render(dark: false, cards: [rows])
+        let plain = render(dark: false, cards: [card("broken", active: true, level: "error")])
+        XCTAssertNotNil(withRows)
+        XCTAssertNotNil(plain)
+        XCTAssertNotEqual(withRows, plain)
+        XCTAssertNotNil(render(dark: true, cards: [rows]))
+    }
 }
