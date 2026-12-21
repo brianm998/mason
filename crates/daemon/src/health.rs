@@ -1102,6 +1102,8 @@ pub fn on_start(d: &Arc<Daemon>) {
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
     let _ = d.store.add_health("start", "", None, "", now_ms());
+    // One-shot: flaky rows a dead shard left (task 3433); harmless to repeat.
+    crate::massflake::cleanup(d, crate::massflake::MASS_FLAKE);
     // A session that was running when the daemon stopped did not finish: end it.
     for s in d.store.open_owner_sessions().unwrap_or_default() {
         if s.kind == KIND && s.adapter_session.is_empty() && s.turns == 0 {

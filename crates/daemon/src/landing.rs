@@ -415,6 +415,9 @@ struct State {
     in_base_marked: HashMap<ProjectId, u64>,
     /// When the base was last fetched for the in-base look, so a pass does not fetch every second.
     in_base_fetched: HashMap<ProjectId, Instant>,
+    /// Per project, the (task, head) pairs the in-base look found not on the base tip it last
+    /// saw, so a pass with the same tip does not ask git again.
+    in_base_memo: HashMap<ProjectId, InBaseMemo>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -4392,7 +4395,43 @@ fn qualifies_alone(
 }
 
 /// How long the fetched base is trusted by the in-base look before it is fetched again.
-const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(5);
+///
+/// The 60 s is enough: MASON's own landings move the remote-tracking base when they push, and the
+/// outside-push watcher fetches on its own cadence for a merge made by hand.
+const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(60);
+
+/// The (task, head) pairs found not to be on the base at one tip. A pass at the same tip skips
+/// them; a new tip empties the set.
+#[derive(Default)]
+struct InBaseMemo {
+    tip: String,
+    not_in: HashSet<(u64, String)>,
+}
+
+impl InBaseMemo {
+    /// Whether this pair is known not to be on `tip`. A different tip forgets everything first.
+    fn known_not_in(&mut self, tip: &str, task: u64, head: &str) -> bool {
+        if self.tip != tip {
+            self.tip = tip.to_string();
+            self.not_in.clear();
+        }
+        self.not_in.contains(&(task, head.to_string()))
+    }
+
+    /// Note that this pair is not on `tip`. An answer for a tip other than the one held (another
+    /// pass moved it meanwhile) is dropped rather than filed under the wrong tip.
+    fn note_not_in(&mut self, tip: &str, task: u64, head: &str) {
+        if self.tip == tip {
+            self.not_in.insert((task, head.to_string()));
+        }
+    }
+
+    /// Drop pairs no longer queued, so the set does not outgrow the queue.
+    fn keep_only(&mut self, waiting: &[Wait]) {
+        self.not_in
+            .retain(|(t, h)| waiting.iter().any(|w| w.task.0 == *t && &w.head == h));
+    }
+}
 
 /// Queued tasks (not in a batch: members of a forming or running batch are left to it) whose
 /// recorded head is already an ancestor of the base tip are marked landed with no batch, whether
@@ -4426,6 +4465,12 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
     let Ok(tip) = git::rev_parse(&p.path, &base_ref) else {
         return 0;
     };
+    d.landing
+        .lock()
+        .in_base_memo
+        .entry(pid)
+        .or_default()
+        .keep_only(&waiting);
     let mut n = 0;
     // The members of a dead daemon's batch that may be reopened are left to it: it waits for them
     // to rejoin the queue, and a member marked landed here would never rejoin (it would be
@@ -4437,7 +4482,26 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
         .flat_map(|o| o.tasks.iter().map(|(t, _)| *t))
         .collect();
     for w in &waiting {
-        if offered.contains(&w.task.0) || !git::is_ancestor(&p.path, &w.head, &tip) {
+        if offered.contains(&w.task.0) {
+            continue;
+        }
+        let known = d
+            .landing
+            .lock()
+            .in_base_memo
+            .entry(pid)
+            .or_default()
+            .known_not_in(&tip, w.task.0, &w.head);
+        if known {
+            continue;
+        }
+        if !git::is_ancestor(&p.path, &w.head, &tip) {
+            d.landing
+                .lock()
+                .in_base_memo
+                .entry(pid)
+                .or_default()
+                .note_not_in(&tip, w.task.0, &w.head);
             continue;
         }
         // Still queued (a batch may have taken it since the list was read)?
@@ -19003,6 +19067,34 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
+    use super::InBaseMemo;
+
+    #[test]
+    fn in_base_memo_skips_a_known_pair_at_the_same_tip_and_asks_again_after_it_moves() {
+        let mut m = InBaseMemo::default();
+        assert!(!m.known_not_in("t1", 7, "h1"), "never asked: ask");
+        m.note_not_in("t1", 7, "h1");
+        assert!(m.known_not_in("t1", 7, "h1"), "same tip, same head: skip");
+        assert!(!m.known_not_in("t1", 7, "h2"), "a new head is asked");
+        assert!(!m.known_not_in("t1", 8, "h1"), "a new task is asked");
+        assert!(!m.known_not_in("t2", 7, "h1"), "the tip moved: ask again");
+        assert!(m.not_in.is_empty());
+        // An answer for the old tip, arriving after another pass moved the memo on, is dropped.
+        m.note_not_in("t1", 7, "h1");
+        assert!(!m.known_not_in("t2", 7, "h1"), "an old tip's answer is not kept");
+    }
+
+    #[test]
+    fn in_base_memo_forgets_pairs_that_left_the_queue() {
+        let mut m = InBaseMemo::default();
+        m.known_not_in("t1", 1, "a");
+        m.note_not_in("t1", 1, "a");
+        m.note_not_in("t1", 2, "b");
+        m.keep_only(&[]);
+        assert!(!m.known_not_in("t1", 1, "a"));
+        assert!(!m.known_not_in("t1", 2, "b"));
+    }
+
     #[test]
     fn lint_status_plan_posts_on_a_fast_forward_green_batch() {
         let plan = super::lint_status_plan("aaa", true, Some("aaa"), None);
