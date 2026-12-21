@@ -8027,6 +8027,67 @@ public nonisolated struct Mason_V1_ProviderModelRow: Sendable {
   /// The projects whose own file overrides this cell.
   public var overrides: [Mason_V1_ProviderModelOverride] = []
 
+  /// When MASON uses this cell (#3312): the steps naming it across registered projects, and the
+  /// internal sessions that do.
+  public var uses: [Mason_V1_ProviderTierUse] = []
+
+  /// The last seven days, from step_launches for this adapter.
+  public var last7Days: Mason_V1_ProviderTierUsage {
+    get {_last7Days ?? Mason_V1_ProviderTierUsage()}
+    set {_last7Days = newValue}
+  }
+  /// Returns true if `last7Days` has been explicitly set.
+  public var hasLast7Days: Bool {self._last7Days != nil}
+  /// Clears the value of `last7Days`. Subsequent reads from it will return its default value.
+  public mutating func clearLast7Days() {self._last7Days = nil}
+
+  /// No session in 30 days: the dialog dims it.
+  public var idle: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _last7Days: Mason_V1_ProviderTierUsage? = nil
+}
+
+public nonisolated struct Mason_V1_ProviderTierUse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// "step" (an agent step of a project's definition) | "internal" (a session MASON starts itself).
+  public var kind: String = String()
+
+  /// The step's name, or the internal use's ("trust-review").
+  public var name: String = String()
+
+  /// The project of a step; empty for an internal use.
+  public var project: String = String()
+
+  /// One line for an internal use; empty for a step.
+  public var description_p: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Mason_V1_ProviderTierUsage: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var sessions: UInt64 = 0
+
+  /// distinct tasks
+  public var tasks: UInt64 = 0
+
+  public var tokens: UInt64 = 0
+
+  /// of this adapter's sessions in the window, 0 to 1
+  public var share: Double = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -23043,7 +23104,7 @@ nonisolated extension Mason_V1_UsageTokens: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_ProviderModelRow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderModelRow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tier\0\u{1}level\0\u{1}model\0\u{1}effort\0\u{1}source\0\u{1}overrides\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tier\0\u{1}level\0\u{1}model\0\u{1}effort\0\u{1}source\0\u{1}overrides\0\u{1}uses\0\u{3}last_7_days\0\u{1}idle\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -23057,12 +23118,19 @@ nonisolated extension Mason_V1_ProviderModelRow: SwiftProtobuf.Message, SwiftPro
       case 4: try { try decoder.decodeSingularStringField(value: &self.effort) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.source) }()
       case 6: try { try decoder.decodeRepeatedMessageField(value: &self.overrides) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.uses) }()
+      case 8: try { try decoder.decodeSingularMessageField(value: &self._last7Days) }()
+      case 9: try { try decoder.decodeSingularBoolField(value: &self.idle) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.tier.isEmpty {
       try visitor.visitSingularStringField(value: self.tier, fieldNumber: 1)
     }
@@ -23081,6 +23149,15 @@ nonisolated extension Mason_V1_ProviderModelRow: SwiftProtobuf.Message, SwiftPro
     if !self.overrides.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.overrides, fieldNumber: 6)
     }
+    if !self.uses.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.uses, fieldNumber: 7)
+    }
+    try { if let v = self._last7Days {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    } }()
+    if self.idle != false {
+      try visitor.visitSingularBoolField(value: self.idle, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -23091,6 +23168,99 @@ nonisolated extension Mason_V1_ProviderModelRow: SwiftProtobuf.Message, SwiftPro
     if lhs.effort != rhs.effort {return false}
     if lhs.source != rhs.source {return false}
     if lhs.overrides != rhs.overrides {return false}
+    if lhs.uses != rhs.uses {return false}
+    if lhs._last7Days != rhs._last7Days {return false}
+    if lhs.idle != rhs.idle {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderTierUse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderTierUse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}kind\0\u{1}name\0\u{1}project\0\u{1}description\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.description_p) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 1)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 2)
+    }
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 3)
+    }
+    if !self.description_p.isEmpty {
+      try visitor.visitSingularStringField(value: self.description_p, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderTierUse, rhs: Mason_V1_ProviderTierUse) -> Bool {
+    if lhs.kind != rhs.kind {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.project != rhs.project {return false}
+    if lhs.description_p != rhs.description_p {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderTierUsage: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderTierUsage"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}sessions\0\u{1}tasks\0\u{1}tokens\0\u{1}share\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularUInt64Field(value: &self.sessions) }()
+      case 2: try { try decoder.decodeSingularUInt64Field(value: &self.tasks) }()
+      case 3: try { try decoder.decodeSingularUInt64Field(value: &self.tokens) }()
+      case 4: try { try decoder.decodeSingularDoubleField(value: &self.share) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.sessions != 0 {
+      try visitor.visitSingularUInt64Field(value: self.sessions, fieldNumber: 1)
+    }
+    if self.tasks != 0 {
+      try visitor.visitSingularUInt64Field(value: self.tasks, fieldNumber: 2)
+    }
+    if self.tokens != 0 {
+      try visitor.visitSingularUInt64Field(value: self.tokens, fieldNumber: 3)
+    }
+    if self.share.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.share, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderTierUsage, rhs: Mason_V1_ProviderTierUsage) -> Bool {
+    if lhs.sessions != rhs.sessions {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.tokens != rhs.tokens {return false}
+    if lhs.share != rhs.share {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
