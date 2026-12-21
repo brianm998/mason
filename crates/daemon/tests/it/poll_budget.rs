@@ -32,13 +32,14 @@ fn http_by_pollers() -> usize {
 
 #[test]
 fn an_idle_daemon_stays_under_the_git_and_http_budgets() {
-    const CHILD: &str = "MASON_POLL_BUDGET_CHILD";
     const TEST: &str = "poll_budget::an_idle_daemon_stays_under_the_git_and_http_budgets";
     const DONE: &str = "idle poll budget assertions passed";
-    if std::env::var_os(CHILD).is_none() {
+    // Match the entire argument list so extra test filters cannot admit siblings.
+    // A direct invocation with these arguments is already isolated.
+    let child_args = ["--exact", TEST, "--nocapture"];
+    if !std::env::args_os().skip(1).eq(child_args) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
+            .args(child_args)
             .output()
             .expect("run isolated poll budget test");
         // Libtest also exits successfully when the filter matches no tests.

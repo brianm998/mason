@@ -7,9 +7,11 @@ git spawn between the baseline and the final read, making an idle pass appear
 active. Reading the final count twice also allowed an increase between reads to
 cause subtraction underflow.
 
-Run the existing test by exact name in a child process. A child-only environment
-variable prevents recursion. Require a successful exit and a line emitted after
-the assertions because libtest accepts an empty selection. This costs one process
+Run the existing test by exact name in a child process. The complete argument
+list identifies the isolated invocation and prevents recursion. A direct run
+with those same arguments also selects this test alone. Require a successful exit
+and a line emitted after the assertions because libtest accepts an empty
+selection. This costs one process
 launch and lets other tests keep running in parallel. A lock local to the budget
 test would leave other callers free to update the counters.
 
