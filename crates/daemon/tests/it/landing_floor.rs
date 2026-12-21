@@ -179,6 +179,32 @@ fn a_base_that_does_not_build_holds_the_batch_and_blames_nobody() {
 }
 
 #[test]
+fn a_base_build_that_gives_no_result_once_is_looked_at_again() {
+    let w = world_built(
+        "window = \"2s\"\n",
+        &[("a/red.build.alpha", "the base does not build")],
+    );
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let repo = w.d.project(pid).unwrap().path.clone();
+    mason_daemon::landing::inject_failure(
+        &repo,
+        "base",
+        Some("the build of the base gave no result: node unreachable"),
+    );
+    let t = w.task("innocent", &[("x/one.txt", "1")]);
+    let failed = || {
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.phase == "failed" && b.note.contains("does not build"))
+    };
+    wait_for("the base verdict in the same round", 900, failed);
+    assert!(!w.on_main("x/one.txt"));
+    assert!(w.sent_back(t).is_none());
+}
+
+#[test]
 fn a_tree_that_already_passed_the_suite_is_not_built_again() {
     // `alpha` would not build, but this exact tree is on record as having passed it (the
     // evidence a task's own test step leaves): identical code never tests twice.

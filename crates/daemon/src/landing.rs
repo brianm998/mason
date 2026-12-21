@@ -1686,6 +1686,14 @@ fn injected(repo: &Path, at: &str) -> Option<String> {
         .map(|(_, _, t)| t.clone())
 }
 
+/// Like `injected`, but the text is used once: the first look takes it away (the base's build
+/// at `"base"` gives no result once, and the retry then sees the real base).
+fn injected_once(repo: &Path, at: &str) -> Option<String> {
+    let mut g = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = g.iter().position(|(r, a, _)| r == repo && a == at)?;
+    Some(g.remove(i).2)
+}
+
 /// The alert key of a project whose batches wait for the environment.
 const ENV_HOLD_KEY: &str = "environment-hold";
 /// The alert key of a task's pre-queue check that waits for the environment.
@@ -12419,14 +12427,31 @@ impl Runner {
                 format!("could not check out {branch} to see whether it builds: {e}")
             })?;
         }
-        let r = self.build_suites(def, names, wt, log_dir, prefix, "the base", false);
+        // A build that gives no result is the environment's, not the base's verdict: look again
+        // a few times in place (decision 3162) before the batch is held for it.
+        let mut attempt = 0u32;
+        let (r, err) = loop {
+            attempt += 1;
+            let r = if let Some(t) = injected_once(&self.project().path, "base") {
+                self.fail_service(t);
+                crate::suites::OverRun::default()
+            } else {
+                self.build_suites(def, names, wt, log_dir, prefix, "the base", false)
+            };
+            match self.take_service_error() {
+                Some(e) if environment_failure(&e) && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
+                }
+                err => break (r, err),
+            }
+        };
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::run(wt, &["checkout", "--force", "--detach", head]).map_err(|e| {
                 format!("could not put the batch's tree back after building {branch}: {e}")
             })?;
         }
-        if let Some(e) = self.take_service_error() {
+        if let Some(e) = err {
             return Err(e);
         }
         if r.green {
