@@ -114,7 +114,7 @@ pub struct AccountState {
     /// The account's limit windows with their trend (task 2192); filled only when a routing
     /// mode other than `preferred-always` asks for it.
     pub windows: Vec<WindowLoad>,
-    /// The account's adapter reports no usage figures at all (task 2195), so pressure cannot
+    /// The account has neither adapter windows nor a spend window (task 2195), so pressure cannot
     /// tell whether it is full. Under every routing mode but `preferred-always` it takes only
     /// overflow.
     pub no_usage: bool,
@@ -125,7 +125,7 @@ pub struct AccountState {
 pub struct WindowLoad {
     /// The window's name, such as `5-hour`.
     pub label: String,
-    /// Used fraction, 0..=1.
+    /// Used fraction, possibly above 1 for spend.
     pub used: f64,
     /// Seconds until the window resets, if known.
     pub resets_in: Option<u64>,
@@ -470,7 +470,7 @@ pub fn select(
     if usable.is_empty() {
         return Choice::Wait { skipped };
     }
-    // An account whose adapter reports no usage figures is never chosen by pressure: outside
+    // An account without usage figures is never chosen by pressure: outside
     // `preferred-always` it takes only overflow, when the accounts that do report are all past
     // their threshold (task 2195).
     if req.routing != Routing::PreferredAlways
@@ -1311,6 +1311,52 @@ mod tests {
         n = w.clone();
         n.resets_in = None;
         assert_eq!(n.pace(), None);
+    }
+
+    fn balance_credits(spent: f64, subscription_used: f64) -> Choice {
+        let mut accounts = two();
+        accounts[1].billing = Billing::Credits;
+        accounts[1].monthly_credit_usd = Some(100.0);
+        let mut states = free(&["pref", "other"]);
+        states.get_mut("pref").unwrap().windows.push(paced(
+            "weekly",
+            subscription_used,
+            WEEK / 2,
+            WEEK,
+        ));
+        states
+            .get_mut("other")
+            .unwrap()
+            .windows
+            .push(crate::pressure::spend_window(
+                "credit cycle",
+                65,
+                0,
+                100,
+                100.0,
+                &[(50, spent)],
+            ));
+        select(
+            &accounts,
+            &states,
+            &Request {
+                routing: Routing::Balanced,
+                ..req()
+            },
+        )
+    }
+
+    #[test]
+    fn balanced_sends_work_to_a_credits_account_behind_its_cycle() {
+        assert_eq!(balance_credits(40.0, 0.5).account(), Some("other"));
+        assert_eq!(balance_credits(70.0, 0.5).account(), Some("pref"));
+    }
+
+    #[test]
+    fn a_spent_credit_cycle_is_never_chosen_by_balance() {
+        for spent in [100.0, 110.0] {
+            assert_eq!(balance_credits(spent, 0.99).account(), Some("pref"));
+        }
     }
 
     #[test]

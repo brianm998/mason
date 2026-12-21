@@ -1814,6 +1814,50 @@ impl Daemon {
                     .collect();
                 g.1.insert(acct, rows);
             }
+
+            // Read costs once per refresh, starting at the earliest applicable reset.
+            use crate::providers::Billing;
+            let cycles: Vec<_> = self
+                .accounts
+                .iter()
+                .filter_map(|account| {
+                    let (label, day, amount) = match account.billing {
+                        Billing::Credits => (
+                            "credit cycle",
+                            account.cycle_day.unwrap_or(1),
+                            account.monthly_credit_usd?,
+                        ),
+                        Billing::Api => ("monthly budget", 1, account.monthly_budget_usd?),
+                        _ => return None,
+                    };
+                    Some((
+                        &account.name,
+                        label,
+                        crate::usage::cycle_start(now, day),
+                        crate::usage::next_cycle(now, day),
+                        amount,
+                    ))
+                })
+                .collect();
+            if let Some(runs) = cycles
+                .iter()
+                .map(|c| c.2)
+                .min()
+                .and_then(|since| self.store.usage_runs_since(since).ok())
+            {
+                for (name, label, start, next, amount) in cycles {
+                    let costs: Vec<_> = runs
+                        .iter()
+                        .filter(|r| &r.account == name)
+                        .filter_map(|r| r.cost_usd.map(|cost| (r.at, cost)))
+                        .collect();
+                    g.1.entry(name.clone())
+                        .or_default()
+                        .push(crate::pressure::spend_window(
+                            label, now, start, next, amount, &costs,
+                        ));
+                }
+            }
         }
         g.1.get(&a.name).cloned().unwrap_or_default()
     }
@@ -1917,6 +1961,11 @@ impl Daemon {
                 // The store is read only for the account kinds whose cost depends on use.
                 let extra = crate::proxy::costs_extra(a, false)
                     || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
+                let windows = if routed {
+                    self.routing_windows_of(a, now_s)
+                } else {
+                    vec![]
+                };
                 (
                     a.name.clone(),
                     crate::proxy::AccountState {
@@ -1925,12 +1974,8 @@ impl Daemon {
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
-                        no_usage: crate::usage::reports_no_usage(a),
-                        windows: if routed {
-                            self.routing_windows_of(a, now_s)
-                        } else {
-                            vec![]
-                        },
+                        no_usage: windows.is_empty() && crate::usage::reports_no_usage(a),
+                        windows,
                     },
                 )
             })
@@ -1954,21 +1999,31 @@ impl Daemon {
             .collect()
     }
 
-    /// The proxy's answer for one queued task.
-    pub fn proxy_choice(&self, w: &mason_engine::World, t: &Task) -> crate::proxy::Choice {
+    /// Routing inputs for a single task, with window and pace calculations as of `now_s`.
+    pub fn proxy_states_at(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        now_s: u64,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
             .iter()
             .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
             .collect();
-        let st = self.proxy_states(
+        self.proxy_states(
             t,
             &free,
             &self.proxy_holds(),
-            crate::usage::now_secs(),
+            now_s,
             &mut Default::default(),
             w,
-        );
+        )
+    }
+
+    /// The proxy's answer for one queued task.
+    pub fn proxy_choice(&self, w: &mason_engine::World, t: &Task) -> crate::proxy::Choice {
+        let st = self.proxy_states_at(w, t, crate::usage::now_secs());
         crate::proxy::select(&self.accounts, &st, &self.proxy_request(t))
     }
 
@@ -1983,19 +2038,7 @@ impl Daemon {
         to: Option<&str>,
         force: bool,
     ) -> Result<String, String> {
-        let free: std::collections::HashMap<&str, u32> = self
-            .accounts
-            .iter()
-            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
-            .collect();
-        let st = self.proxy_states(
-            t,
-            &free,
-            &self.proxy_holds(),
-            crate::usage::now_secs(),
-            &mut Default::default(),
-            w,
-        );
+        let st = self.proxy_states_at(w, t, crate::usage::now_secs());
         crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to, force)
     }
 

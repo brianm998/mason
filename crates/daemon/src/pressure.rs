@@ -78,11 +78,52 @@ pub fn credits(now: u64, cycle_day: u8, amount: f64, runs: &[(u64, f64)]) -> (f6
     )
 }
 
+/// Spend starts at zero on reset. Compare that reading to the cumulative spend at
+/// `now` so the projection uses the full cycle to date, including idle time.
+pub fn spend_window(
+    label: &str,
+    now: u64,
+    start: u64,
+    next: u64,
+    amount: f64,
+    runs: &[(u64, f64)],
+) -> crate::proxy::WindowLoad {
+    let spent: f64 = runs
+        .iter()
+        .filter(|r| (start..=now).contains(&r.0))
+        .map(|r| r.1)
+        .sum();
+    let used = spent / amount;
+    crate::proxy::WindowLoad {
+        label: label.into(),
+        used,
+        resets_in: Some(next - now),
+        length_secs: Some(next - start),
+        runs_out_in: runs_out_at((now, used), &[(start, 0.0)], now).map(|at| at - now),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const T: u64 = 1_800_000_000;
+
+    #[test]
+    fn a_spend_cycle_reads_as_a_window_with_its_used_fraction_and_length() {
+        let window =
+            |runs: &[(u64, f64)]| spend_window("credit cycle", T, T - 650, T + 350, 100.0, runs);
+        let w = window(&[(T - 651, 99.0), (T - 650, 40.0), (T, 25.0)]);
+        assert_eq!(w.used, 0.65);
+        assert_eq!(w.length_secs, Some(1000));
+        assert_eq!(w.elapsed(), Some(0.65));
+        assert_eq!(w.pace(), Some(0.0));
+        assert_eq!(w.runs_out_in, Some(350));
+        assert_eq!(window(&[]).used, 0.0);
+        assert_eq!(window(&[]).runs_out_in, None);
+        assert!(window(&[(T, 101.0)]).used > 1.0);
+        assert!(window(&[(T, 80.0)]).pressures());
+    }
 
     #[test]
     fn no_trend_means_no_projection() {
