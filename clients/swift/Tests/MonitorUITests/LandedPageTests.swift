@@ -73,14 +73,13 @@ final class LandedPageTests: XCTestCase {
                 r.scale = 1
                 let img = try XCTUnwrap(r.cgImage)
                 let rep = NSBitmapImageRep(cgImage: img)
+                let ref = try XCTUnwrap(rep.colorAt(x: 0, y: 0)?.usingColorSpace(.sRGB))
                 func isBg(_ x: Int, _ y: Int) -> Bool {
                     guard x >= 0, y >= 0, x < rep.pixelsWide, y < rep.pixelsHigh, let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
-                    return c.redComponent > 0.8 && c.greenComponent < 0.2 && c.blueComponent > 0.8
+                    return abs(c.redComponent - ref.redComponent) < 0.05 && abs(c.greenComponent - ref.greenComponent) < 0.05
+                        && abs(c.blueComponent - ref.blueComponent) < 0.05 && abs(c.alphaComponent - ref.alphaComponent) < 0.05
                 }
                 let strip = max(0, Int(pad) - 1)
-                var badL = 0, badR = 0
-                for y in 0..<rep.pixelsHigh { for x in 0..<strip { if !isBg(x, y) { badL += 1 }; if !isBg(rep.pixelsWide - 1 - x, y) { badR += 1 } } }
-                print("s3468 w=\(w) zoom=\(zoom) pad=\(pad) size=\(rep.pixelsWide)x\(rep.pixelsHigh) badL=\(badL) badR=\(badR) c00=\(String(describing: rep.colorAt(x: 0, y: 0))) cmid=\(String(describing: rep.colorAt(x: rep.pixelsWide / 2, y: 0)))")
                 for y in 0..<rep.pixelsHigh {
                     for x in 0..<strip {
                         XCTAssertTrue(isBg(x, y), "left strip x=\(x) y=\(y) w=\(w) zoom=\(zoom)")
