@@ -19,9 +19,9 @@ fn logged_gated_checks(gate: &std::path::Path, log: &std::path::Path) -> String 
     CHECKS.replacen(
         "echo \"1..1\"\n",
         &format!(
-            "[ \"$n\" = integration ] && echo start >> {}\n[ \"$n\" = integration ] && while [ ! -f {} ]; do sleep 0.2; done\necho \"1..1\"\n",
+            "[ \"$n\" = integration ] && echo start >> {}\n[ \"$n\" = integration ] && while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
             log.display(),
-            gate.display()
+            gate.display(), owner = std::process::id()
         ),
         1,
     )

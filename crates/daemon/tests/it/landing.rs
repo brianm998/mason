@@ -705,8 +705,8 @@ fn gated_checks(gate: &std::path::Path) -> String {
     CHECKS.replacen(
         "echo \"1..1\"\n",
         &format!(
-            "[ \"$n\" = integration ] && while [ ! -f {} ]; do sleep 0.2; done\necho \"1..1\"\n",
-            gate.display()
+            "[ \"$n\" = integration ] && while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display(), owner = std::process::id()
         ),
         1,
     )
@@ -718,31 +718,38 @@ fn land_now_blocked_batch(extra: &[(&str, &str)]) -> (W, std::path::PathBuf, [Ta
     let gate_dir = tempfile::tempdir().unwrap().keep();
     let gate = gate_dir.join("gate");
     let checks = gated_checks(&gate);
+    // Git setup for the second task can outlast a short window, leaving the first
+    // blocked alone on the gate. Let the second admission fill and start the batch.
     let w = world(
-        "window = \"3s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+        "window = \"600s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[("checks.sh", &checks)],
     );
     let mut one: Vec<(&str, &str)> = vec![("x/one.txt", "1")];
     one.extend_from_slice(extra);
     let t1 = w.task("one", &one);
     let t2 = w.task("two", &[("x/two.txt", "2")]);
-    wait_for("both tasks in one running batch", 90, || {
-        w.d.landing().in_batch(t1)
-            && w.d.landing().in_batch(t2)
-            && w.d
-                .store
-                .batches(Some("scratch"), 5)
-                .unwrap()
-                .iter()
-                .any(|b| b.finished_at.is_none() && b.phase == "verifying" && b.tasks.contains(','))
-    });
-    let b =
-        w.d.store
-            .batches(Some("scratch"), 5)
-            .unwrap()
-            .into_iter()
-            .find(|b| b.finished_at.is_none())
-            .unwrap();
+    let mut batch = None;
+    wait_for_reporting(
+        "both tasks in one running batch",
+        90,
+        || {
+            batch =
+                w.d.store
+                    .batches(Some("scratch"), 5)
+                    .unwrap()
+                    .into_iter()
+                    .find(|b| {
+                        b.finished_at.is_none()
+                            && b.phase == "verifying"
+                            && [t1, t2]
+                                .iter()
+                                .all(|t| b.tasks.split(',').any(|id| id.parse() == Ok(t.0)))
+                    });
+            batch.is_some()
+        },
+        || describe_batches(&w.d),
+    );
+    let b = batch.unwrap();
     // The views offer it while the batch runs.
     let v = mason_daemon::views::Ctx::new(&w.d, &w.d.world().unwrap()).landing("scratch");
     assert!(
@@ -806,7 +813,7 @@ fn a_red_suite_run_after_land_now_leaves_the_debt_owed_and_raises_the_alert() {
     wait_for("the debt to be tried and still red", 120, || {
         deferred_integration_debts(&w, tasks[0])
             .iter()
-            .any(|x| x.status == "open" && x.tried_at > 0)
+            .any(|x| x.status == "open" && x.tried_at > 0 && x.last_result == "red")
     });
     let alerts = mason_daemon::attention::alerts_now(&w.d);
     assert!(

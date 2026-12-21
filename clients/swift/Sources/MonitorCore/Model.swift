@@ -93,6 +93,18 @@ public final class MonitorModel {
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
     public var releaseBuild: Mason_V1_ReleaseView?
+    /// The diagnosis the page or the Make fixes sheet shows (task 3293), and its transcript lines
+    /// merged by id across pushes (a push carries only the newest ones).
+    public var diagnosisView: Mason_V1_DiagnosisView?
+    public var diagnosisMessages: [ChatMessage] = []
+    /// A problem's Fix that was sent and whose row the daemon has not yet shown as diagnosing,
+    /// by `project/key`, with when it was pressed.
+    public var problemsStarting: [String: Date] = [:]
+    /// The Make fixes sheet, when open.
+    public var problemSheet: ProblemSheet?
+    /// Why the last Fix or answer was refused, or what an answer did.
+    public var problemNotice: String?
+    public var diagnosisChatError: String?
     /// The Downloads page's view (D6), for the bucket width and the other-releases switch below.
     public var downloads: Mason_V1_Downloads?
     /// The bucket width the Downloads page asks for: `day`, `week` or `month`.
@@ -2211,7 +2223,9 @@ public final class MonitorModel {
             settleAfterView()
         case .landing(let x)?: if landing != x { landing = x }
         case .landed(let x)?: if landed != x { landed = x }
-        case .projects(let x)?: if projectCards != x { projectCards = x }
+        case .projects(let x)?:
+            if projectCards != x { projectCards = x }
+            settleProblems(x)
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
         case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
@@ -2219,6 +2233,7 @@ public final class MonitorModel {
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.
             if x.by == downloadsBy, x.other == downloadsOther, downloads != x { downloads = x }
+        case .diagnosis(let x)?: noteDiagnosis(x)
         case .release(let x)?:
             // Only the build the page shows; a view for another id is dropped.
             if case .release(let id) = page, id == x.id, releaseBuild != x { releaseBuild = x }
@@ -2262,6 +2277,7 @@ public final class MonitorModel {
             }
         }
         handleChat(result: r)
+        handleProblems(result: r)
         handleInstructions(result: r)
         if r.id.hasPrefix("use-ssh:") {
             let project = String(r.id.dropFirst("use-ssh:".count))

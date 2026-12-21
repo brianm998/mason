@@ -484,6 +484,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     _ => None,
                 },
                 hold_on: hold_on.clone(),
+                base_red: match &t.activity {
+                    Activity::Waiting(WaitReason::On(on)) => health::base_red_wait(on),
+                    _ => None,
+                },
                 never_starts: wait
                     .as_deref()
                     .filter(|w| w.contains("can never start here"))
@@ -511,6 +515,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     ci_progress_ms: 0,
                     provider_pause: None,
                     hold_on: None,
+                    base_red: None,
                     never_starts: None,
                 });
             }
@@ -1102,6 +1107,8 @@ pub fn on_start(d: &Arc<Daemon>) {
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
     let _ = d.store.add_health("start", "", None, "", now_ms());
+    // One-shot: flaky rows a dead shard left (task 3433); harmless to repeat.
+    crate::massflake::cleanup(d, crate::massflake::MASS_FLAKE);
     // A session that was running when the daemon stopped did not finish: end it.
     for s in d.store.open_owner_sessions().unwrap_or_default() {
         if s.kind == KIND && s.adapter_session.is_empty() && s.turns == 0 {
@@ -1457,7 +1464,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     // A verdict an active challenge refuted goes to the owner, whatever the second one says.
     if waits || refuted {
         // The session stays open for the owner, who can write in it.
-        let _ = d.store.set_owner_session_state(sid, "open", now);
+        let _ = d.store.keep_owner_session_open(sid, now);
         d.poke();
     } else {
         end_session(d, sid);

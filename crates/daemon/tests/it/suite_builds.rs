@@ -84,21 +84,21 @@ max_rounds = 2
 next = "land"
 
 [suite.checks]
-build = "echo b >> {g}/builds; touch {g}/building; while [ ! -f {g}/go-build ]; do sleep 0.1; done"
-command = "touch {g}/running; while [ ! -f {g}/go-run ]; do sleep 0.1; done; sh checks.sh"
+build = "echo b >> {g}/builds; touch {g}/building; while [ ! -f {g}/go-build ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done"
+command = "touch {g}/running; while [ ! -f {g}/go-run ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; sh checks.sh"
 parser = "tap"
 min_tests = 3
 level = "unit"
 uses = {{ test-suite = 1 }}
 
 [suite.again]
-build = "echo b >> {g}/builds; touch {g}/building; while [ ! -f {g}/go-build ]; do sleep 0.1; done"
+build = "echo b >> {g}/builds; touch {g}/building; while [ ! -f {g}/go-build ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done"
 command = "sh checks.sh"
 parser = "tap"
 min_tests = 3
 level = "unit"
 uses = {{ test-suite = 1 }}
-"#
+"#, owner = std::process::id()
     );
     let (_s, d) = start(
         vec![commit(

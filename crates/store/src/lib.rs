@@ -4180,6 +4180,38 @@ impl Store {
         })
     }
 
+    /// Every base commit where some suite's recorded baseline ran `test` and it passed: the
+    /// run executed something, built, was not vacuous, and the name is in `names` and not in
+    /// `failing`. Any suite, any project (baselines carry no project). Oldest first.
+    pub fn baseline_green_bases(&self, test: &str) -> Result<Vec<String>, StoreError> {
+        let t = test.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT base, failing, names FROM baselines
+                 WHERE executed > 0 AND build_error = '' AND vacuous = 0 AND instr(names, ?1) > 0
+                 ORDER BY at",
+            )?;
+            let rows = st.query_map(params![t], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out: Vec<String> = vec![];
+            for row in rows {
+                let (base, failing, names) = row?;
+                if names.lines().any(|n| n == t)
+                    && !failing.lines().any(|n| n == t)
+                    && !out.contains(&base)
+                {
+                    out.push(base);
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Every baseline recorded for `suite`, newest first: `(base, at_ms, profile, complete)`.
     /// A row that is not `complete` was written by an ordinary whole-suite run and only has
     /// `failing`, `names` and `executed`; its other fields are defaults and mean nothing.
@@ -4994,6 +5026,20 @@ impl Store {
                 params![now_ms as i64, s, t, task as i64, p, own as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Delete the flaky rows of every step run (same task and suite within one minute) that holds more than
+    /// `limit` rows: a shard that died is not that many flaky tests (task 3433). Returns the
+    /// number of rows deleted.
+    pub fn delete_mass_flaky(&self, limit: usize) -> Result<usize, StoreError> {
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM flaky WHERE (task, suite, at / 60000) IN \
+                 (SELECT task, suite, at / 60000 FROM flaky \
+                  GROUP BY task, suite, at / 60000 HAVING COUNT(*) > ?1)",
+                params![limit as i64],
+            )
         })
     }
 

@@ -2842,10 +2842,14 @@ fn clear_foreign_failures(dir: &Path) {
 /// One look at every project. Idle time only: no compile waiting, and a `test-suite` slot taken
 /// as work behind every task.
 pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
+    if let Some(dir) = DIR.get() {
+        pass_in(d, dir.clone());
+    }
+}
+
+/// Run the map job against a particular state directory.
+pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
     use mason_landing::git;
-    let Some(dir) = DIR.get().cloned() else {
-        return;
-    };
     clear_foreign_failures(&dir);
     for (pid, p) in d.projects() {
         if d.is_shutting_down() {
@@ -2864,6 +2868,11 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         let adopted = adoptable_tip(&p.path, &dir.join("remote"));
         if let Some(t) = &adopted {
             tracing::info!(tip = %t, "coverage map: attaching to the run left going by an earlier daemon");
+            if let Some(site) = crate::remote::site_for(d, &p.id, &p.path) {
+                if crate::remote::collect_finished_map(&site, &dir, t) {
+                    continue;
+                }
+            }
             tip = t.clone();
         }
         let old = std::fs::read_to_string(file_in(&dir))
@@ -2886,7 +2895,9 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
             )
             .map_or(true, |o| !o.trim().is_empty())
         });
-        let forced = request_file(&dir).exists();
+        let refresh = dir.join("remote/refresh");
+        let replacing = adopted.is_none() && refresh.exists();
+        let forced = replacing || request_file(&dir).exists();
         let changed_src = changed_src || adopted.is_some();
         // Staleness is looked at only once the age floor has passed: it costs git calls.
         let stale_over = old.as_ref().is_some_and(|m| {
@@ -2899,10 +2910,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         // One run at a time, and not again at once after a failure (#1618). A run already out
         // is attached to, not started, so the back-off does not hold it.
-        if let Err(why) = load_state(&dir)
-            .may_start(now_secs())
-            .or_else(|e| if adopted.is_some() { Ok(()) } else { Err(e) })
-        {
+        if let Err(why) = load_state(&dir).may_start(now_secs()).or_else(|e| {
+            if adopted.is_some() || replacing {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }) {
             tracing::debug!("coverage map: not started: {why}");
             continue;
         }
@@ -2966,7 +2980,7 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         // Full `gha` pool: the lease waits in the broker's queue; it is not promoted after a
         // bounded wait (this runs on the job's own thread).
         let granted = await_runners(d, id, &dir, "coverage map", units, &|| {
-            tip_of(&p.path, &p.base_ref()) != tip
+            wait_moved(&tip, adopted.as_deref(), || tip_of(&p.path, &p.base_ref()))
         });
         if granted {
             let mut st = load_state(&dir);
@@ -2989,6 +3003,9 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         if granted {
             // A request is answered by the run it asked for.
             let _ = std::fs::remove_file(request_file(&dir));
+            if replacing {
+                let _ = std::fs::remove_file(refresh);
+            }
         }
         if granted {
             // Whatever the run did not record, it is no longer out.
@@ -3000,6 +3017,25 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
         }
         d.broker.lease_close(id);
     }
+}
+
+// A dispatched run is pinned to its own commit. Only an unstarted run tracks the base.
+fn wait_moved(tip: &str, adopted: Option<&str>, base: impl FnOnce() -> String) -> bool {
+    adopted.map_or_else(|| base() != tip, |commit| commit != tip)
+}
+
+pub(crate) fn save_adopted(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
+    write_map(dir, m)?;
+    note(
+        dir,
+        &if m.partial() {
+            Made::Partial
+        } else {
+            Made::Whole
+        },
+    );
+    let _ = std::fs::remove_file(request_file(dir));
+    Ok(())
 }
 
 /// Where the records of the map's GitHub runs are kept, once the job is on.
@@ -3231,15 +3267,17 @@ const REMOTE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2 * 360
 
 /// Keep a made map (a temporary file, then a rename).
 pub fn store(dir: &Path, m: &CoverageMap, tip: &str) {
-    let tmp = dir.join("covmap.kv.tmp");
-    if std::fs::write(&tmp, m.encode())
-        .and_then(|()| std::fs::rename(&tmp, file_in(dir)))
-        .is_err()
-    {
+    if write_map(dir, m).is_err() {
         tracing::warn!("coverage map: cannot write it");
     } else {
         tracing::info!(commit = tip, tests = m.test_count(), "coverage map made");
     }
+}
+
+fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
+    let tmp = dir.join("covmap.kv.tmp");
+    std::fs::write(&tmp, m.encode())?;
+    std::fs::rename(tmp, file_in(dir))
 }
 
 fn make(
@@ -3335,6 +3373,13 @@ mod tests {
             crate::sched::LeaseState::Granted { .. }
         ));
         (b, held)
+    }
+
+    #[test]
+    fn an_adopted_runs_wait_is_judged_against_its_own_tip() {
+        assert!(!wait_moved("old", Some("old"), || "new".into()));
+        assert!(wait_moved("old", None, || "new".into()));
+        assert!(wait_moved("old", Some("other"), || "old".into()));
     }
 
     #[test]

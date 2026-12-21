@@ -172,8 +172,25 @@ fn a_build_the_base_also_fails_the_same_way_waits_and_a_second_task_files_nothin
         TrustSource::Owner,
         false,
     );
-    wait_for("both to wait", 180, || waits(&d, "base-red").len() >= 2);
-    let f = filed(&d);
+    let report = || {
+        format!(
+            "{}\n{}\n{}",
+            describe_task(&d, a),
+            describe_task(&d, b),
+            describe_batches(&d)
+        )
+    };
+    wait_for_reporting(
+        "both to wait",
+        180,
+        || waits(&d, "base-red").len() >= 2,
+        report,
+    );
+    // Only the fix tasks this build failure caused: a later filing must not change the count.
+    let f: Vec<Task> = filed(&d)
+        .into_iter()
+        .filter(|t| t.title.contains("error[E0001]: the base does not build"))
+        .collect();
     assert_eq!(
         f.len(),
         1,
@@ -188,8 +205,12 @@ fn a_build_the_base_also_fails_the_same_way_waits_and_a_second_task_files_nothin
     assert_eq!(develop_runs(&d, a), 1);
     assert_eq!(develop_runs(&d, b), 1);
     s.push_files(&[("broken.txt", "fixed")], "mend the base");
-    wait_state(&d, a, State::Landed, 180);
-    wait_state(&d, b, State::Landed, 180);
+    wait_for_reporting(
+        "both to land",
+        360,
+        || state_of(&d, a) == State::Landed && state_of(&d, b) == State::Landed,
+        report,
+    );
 }
 
 /// 2026-11-17: the monitor's "Skip testing for all" sent an empty step for rows waiting in

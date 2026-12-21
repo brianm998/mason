@@ -52,7 +52,7 @@ fn kill9(m: &mut Masond) {
 /// command waits for the file `gate` to exist.
 fn world(gate: &Path, extra_project: &str) -> Scratch {
     let s = Scratch::new(
-        &format!("while [ ! -e {} ]; do sleep 0.1; done", gate.display()),
+        &crate::support::gate_loop(&gate, "0.1"),
         unique_script(),
     );
     std::fs::write(

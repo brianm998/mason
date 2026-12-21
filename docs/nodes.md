@@ -698,6 +698,29 @@ Not verified: any of this on the Studio itself, how the data directory is chosen
 (read from the code, not run), and whether the Studio's disk keeps `min_disk_free_gb` with eight
 slots of Rust `target` directories.
 
+## One task at a time
+
+The cap lives on the **coordinator**, not on the node: the node reads its settings from every
+status poll, and a node that has heard nothing uses the default of 2. Set it in the
+coordinator's `daemon.toml`, under the node's own name (`mason node list` shows it):
+
+```toml
+[nodes.<name>]
+max_jobs = 1     # read live; `mason node` and the monitor change the same key (decision 1321)
+```
+
+`max_jobs` counts jobs the coordinator places on the node. A task's check can still be several
+jobs, so the node also checks, read-only, that no more than one `step-host` runs:
+
+```sh
+sh scripts/node-one-task-check.sh masonnode --say   # exit 1 and a spoken alert when more run
+```
+
+Run it from launchd (`StartInterval`) as the node's user. A node whose test runs left orphans
+behind (gate loops, `hangs` binaries, `git` with `core.hooksPath=/dev/null`) is swept by the next
+test run (`crates/daemon/tests/support`, `sweep_leftovers`): it stops this user's fixtures that
+are orphans of launchd and over 15 minutes old.
+
 ## 4. Taking a coordinator away
 
 On the Studio: `mason node coordinators remove <name>` (as the node user). On the iMac:

@@ -1207,10 +1207,12 @@ pub(super) fn suite_proof(
         .store
         .suite_green_bases(&row.project, suite)
         .unwrap_or_default();
-    if let Some((base, _)) = greens
-        .iter()
-        .find(|(base, _)| is_anc(&p.path, landed, base))
-    {
+    if let Some(i) = crate::anc::first_descendant(
+        &p.path,
+        landed,
+        greens.iter().map(|(base, _)| base.as_str()),
+    ) {
+        let base = &greens[i].0;
         return Some(format!(
             "{suite} green on {} at {} since",
             p.base,
@@ -1221,8 +1223,9 @@ pub(super) fn suite_proof(
         .store
         .suite_skip_green_bases(&row.project, suite)
         .unwrap_or_default();
+    let mut probe = crate::anc::AncProbe::new(&p.path, landed);
     for (base, skipped) in skips {
-        if !is_anc(&p.path, landed, &base) {
+        if !probe.is_ancestor_of(&base) {
             continue;
         }
         if task_touched(p, landed, tip, &skipped).is_some() {
