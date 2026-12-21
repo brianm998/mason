@@ -1459,7 +1459,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     // A verdict an active challenge refuted goes to the owner, whatever the second one says.
     if waits || refuted {
         // The session stays open for the owner, who can write in it.
-        let _ = d.store.set_owner_session_state(sid, "open", now);
+        let _ = d.store.keep_owner_session_open(sid, now);
         d.poke();
     } else {
         end_session(d, sid);
