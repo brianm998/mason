@@ -57,6 +57,7 @@ fn world(after: Duration, max: usize) -> (Scratch, Arc<Daemon>, TaskId) {
     );
     let d = s.start_with(|c| {
         c.debt_interval = Duration::ZERO;
+        c.debt_pay = mason_daemon::config::DebtPay::Repay;
         c.repay_after = after;
         c.max_repay_tasks = max;
         // The limit is the configured one, whatever the hour: no reserved share here (#3301).
