@@ -212,8 +212,21 @@ fn a_project_with_a_batch_tier_is_left_to_it() {
         &[],
     );
     let t = w.task("alpha does not build", &[("a/red.build.alpha", "x")]);
-    wait_for("it to land: only `integration` is run", 120, || w.landed(t));
+    // Same bound as the sibling waits, and a timeout says what the batch was doing.
+    if let Err(e) = try_wait_for_exact("it to land: only `integration` is run", 900, 50, || {
+        w.landed(t)
+    }) {
+        panic!(
+            "{e}\ntask: {}\nsent back: {:?}\nbatches: {:?}\nfast-tier logs:\n{}",
+            describe_task(&w.d, t),
+            w.sent_back(t),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            w.fast_tier_logs()
+        );
+    }
     assert!(w.on_main("a/red.build.alpha"));
+    let floor = logs_named(&w.s.data_dir, "-floor-");
+    assert!(floor.is_empty(), "the build floor ran:\n{floor}");
 }
 
 #[test]
