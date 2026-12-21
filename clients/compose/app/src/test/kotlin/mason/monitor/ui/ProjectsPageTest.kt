@@ -13,6 +13,8 @@ import androidx.compose.ui.unit.width
 import mason.v1.HeaderView
 import mason.v1.Placement
 import mason.v1.ProjectPlacement
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
@@ -96,7 +98,8 @@ class ProjectsPageTest {
 
     @Test fun theTopBarButtonOpensTheProjectView() = runComposeUiTest {
         val m = MonitorModel()
-        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectViewButton(m) } }
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { TopBar(m) } }
+        onAllNodesWithTag("nav:projects").assertCountEquals(1)
         onNodeWithTag("nav:projects").performClick()
         assertEquals(Page.Projects, m.page)
     }
