@@ -214,7 +214,7 @@ pub fn warm_place(f: &Facts) -> Option<Place> {
 }
 
 /// A node with room for a run (the multi-machine plan, §3.9).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeRoom {
     pub nid: String,
     pub name: String,
@@ -223,6 +223,8 @@ pub struct NodeRoom {
     /// The node holds a slot checkout of this project already, so its build is warm.
     pub warm: bool,
     pub die_c: Option<f32>,
+    /// The OS the node reports (a node that reports none is a Mac).
+    pub os: crate::nodes::Os,
 }
 
 /// The best of the nodes with room: a warm one first, then the most free units, then the cooler
@@ -1120,14 +1122,34 @@ fn decide_here_or_off(f: &Facts) -> Place {
                 && f.suite_github
                 && f.setup_failed.is_none()
             {
-                return Place::GitHub {
-                    runs_on: r.to_string(),
-                    from,
-                    why: format!("the suite runs on {r}, which this machine cannot give"),
-                };
+                // A node with room may take it before GitHub (#3461). A runner the suite names
+                // itself needs a node of that OS; the project's default label is only a default,
+                // so any node may take it. Nothing is eligible: GitHub, as before.
+                let own = f.suite_runs_on.is_some() && !stays;
+                let eligible: Vec<NodeRoom> = f
+                    .nodes
+                    .iter()
+                    .filter(|n| !own || n.os == os)
+                    .filter(|n| own || os != crate::nodes::Os::Windows || n.os == os)
+                    .cloned()
+                    .collect();
+                if eligible.is_empty() {
+                    return Place::GitHub {
+                        runs_on: r.to_string(),
+                        from,
+                        why: format!("the suite runs on {r}, which this machine cannot give"),
+                    };
+                }
+                let mut g = f.clone();
+                g.nodes = eligible;
+                return decide_past_runner(&g, mode, from);
             }
         }
     }
+    decide_past_runner(f, mode, from)
+}
+
+fn decide_past_runner(f: &Facts, mode: Mode, from: Source) -> Place {
     if f.project_runs_on.is_none() && f.project.is_some() {
         return decide_nodes_only(f, mode, from);
     }
@@ -2734,6 +2756,7 @@ mod tests {
             free,
             warm,
             die_c: die,
+            ..Default::default()
         }
     }
 
@@ -3742,6 +3765,7 @@ mod workflow_edit_tests {
             free: 1,
             warm: false,
             die_c: None,
+            ..Default::default()
         }
     }
 
