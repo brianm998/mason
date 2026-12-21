@@ -1645,6 +1645,42 @@ mod tests {
     }
 
     #[test]
+    fn a_credits_account_with_a_spend_window_is_weighed_like_a_plan_in_every_mode() {
+        // The preferred account is a credits account (its window is the amount spent this
+        // cycle, `pressure::credit_window`), the next a plan at 86% of its week.
+        let mut k = Account::plain("k", Provider::Claude, Billing::Credits);
+        k.priority = Some(1);
+        k.monthly_credit_usd = Some(100.0);
+        let mut c = acct("c", Some(2), Tier::Frontier);
+        c.warn_at = 0.8;
+        c.critical_at = 0.9;
+        let v = vec![k, c];
+        let window = |label: &str, used: f64, elapsed: f64, runs_out: Option<u64>| WindowLoad {
+            label: label.into(),
+            used,
+            resets_in: Some(((1.0 - elapsed) * 1000.0) as u64),
+            length_secs: Some(1000),
+            runs_out_in: runs_out,
+        };
+        let mut st = free(&["k", "c"]);
+        // $35 of $100 a third into the cycle (ahead of pace, but it outlasts the cycle).
+        st.get_mut("k").unwrap().windows = vec![window("credits", 0.35, 0.33, None)];
+        // The plan is at 86% with the week 40% gone, and runs out first.
+        st.get_mut("c").unwrap().windows = vec![window("weekly", 0.86, 0.4, Some(100))];
+        let mut r = req();
+        for routing in Routing::ALL {
+            r.routing = routing;
+            assert_eq!(select(&v, &st, &r).account(), Some("k"), "{routing:?}");
+        }
+        // With the plan idle, balanced prefers whichever is further behind its schedule.
+        st.get_mut("c").unwrap().windows = vec![window("weekly", 0.05, 0.5, None)];
+        r.routing = Routing::Balanced;
+        assert_eq!(select(&v, &st, &r).account(), Some("c"));
+        r.routing = Routing::PreferredNormally;
+        assert_eq!(select(&v, &st, &r).account(), Some("k"));
+    }
+
+    #[test]
     fn a_resumed_session_stays_on_its_adapter() {
         let (mut v, mut r) = two_agents();
         v[1].priority = Some(0);

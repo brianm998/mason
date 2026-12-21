@@ -1817,45 +1817,55 @@ impl Daemon {
 
             // Read costs once per refresh, starting at the earliest applicable reset.
             use crate::providers::Billing;
-            let cycles: Vec<_> = self
+            let since = self
                 .accounts
                 .iter()
-                .filter_map(|account| {
-                    let (label, day, amount) = match account.billing {
-                        Billing::Credits => (
-                            "credit cycle",
-                            account.cycle_day.unwrap_or(1),
-                            account.monthly_credit_usd?,
-                        ),
-                        Billing::Api => ("monthly budget", 1, account.monthly_budget_usd?),
-                        _ => return None,
-                    };
-                    Some((
-                        &account.name,
-                        label,
-                        crate::usage::cycle_start(now, day),
-                        crate::usage::next_cycle(now, day),
-                        amount,
-                    ))
+                .filter_map(|c| match c.billing {
+                    Billing::Credits if c.monthly_credit_usd.is_some() => {
+                        Some(crate::usage::cycle_start(now, c.cycle_day.unwrap_or(1)))
+                    }
+                    Billing::Api if c.monthly_budget_usd.is_some() => {
+                        Some(crate::usage::cycle_start(now, 1))
+                    }
+                    _ => None,
                 })
-                .collect();
-            if let Some(runs) = cycles
-                .iter()
-                .map(|c| c.2)
-                .min()
-                .and_then(|since| self.store.usage_runs_since(since).ok())
-            {
-                for (name, label, start, next, amount) in cycles {
-                    let costs: Vec<_> = runs
+                .min();
+            if let Some(runs) = since.and_then(|since| self.store.usage_runs_since(since).ok()) {
+                for c in &self.accounts {
+                    let costs = runs
                         .iter()
-                        .filter(|r| &r.account == name)
-                        .filter_map(|r| r.cost_usd.map(|cost| (r.at, cost)))
-                        .collect();
-                    g.1.entry(name.clone())
-                        .or_default()
-                        .push(crate::pressure::spend_window(
-                            label, now, start, next, amount, &costs,
-                        ));
+                        .filter(|r| r.account == c.name)
+                        .filter_map(|r| r.cost_usd.map(|cost| (r.at, cost)));
+                    // A credits account reports spend, not utilization: its prepaid amount is its window.
+                    let window = if let (crate::providers::Billing::Credits, Some(amount)) =
+                        (c.billing, c.monthly_credit_usd)
+                    {
+                        let day = c.cycle_day.unwrap_or(1);
+                        let start = crate::usage::cycle_start(now, day);
+                        let spent = costs
+                            .filter(|r| (start..=now).contains(&r.0))
+                            .map(|r| r.1)
+                            .sum();
+                        let mut window = crate::pressure::credit_window(now, day, amount, spent);
+                        window.label = "credit cycle".into();
+                        // Keep overages visible in the routing cache.
+                        if amount > 0.0 && spent > amount {
+                            window.used = spent / amount;
+                        }
+                        window
+                    } else if let (Billing::Api, Some(amount)) = (c.billing, c.monthly_budget_usd) {
+                        crate::pressure::spend_window(
+                            "monthly budget",
+                            now,
+                            crate::usage::cycle_start(now, 1),
+                            crate::usage::next_cycle(now, 1),
+                            amount,
+                            &costs.collect::<Vec<_>>(),
+                        )
+                    } else {
+                        continue;
+                    };
+                    g.1.entry(c.name.clone()).or_default().push(window);
                 }
             }
         }

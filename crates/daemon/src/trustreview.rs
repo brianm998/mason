@@ -552,10 +552,7 @@ fn review_as(
     let agent = c.project.agent();
     let eff =
         crate::tiermap::effective(&c.d.cfg.config_dir, agent.provider, &c.project.overlay_text);
-    let mapped = eff.mapping.entry(
-        mason_definition::tiers::Tier::Strong,
-        mason_definition::tiers::Level::default(),
-    );
+    let mapped = crate::tier_uses::entry(&eff, "trust-review");
     let model = review_model
         .map(String::from)
         .or(mapped.model.clone())
@@ -567,6 +564,14 @@ fn review_as(
         remember(dir, c.cache_id, i.hash, &r);
         return Ok(r);
     }
+    crate::tier_uses::record(
+        &c.d,
+        "trust-review",
+        c.budget.map_or(0, |t| t.0),
+        agent.provider.name(),
+        &review_model.map(String::from).or(mapped.model.clone()),
+        &mapped.effort,
+    );
     let r = ask_session(c, ctx, &text, review_model, &mapped, &model)?;
     remember(dir, c.cache_id, i.hash, &r);
     Ok(r)

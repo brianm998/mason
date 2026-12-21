@@ -479,6 +479,11 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
 /// Does the account's adapter promise no usage windows at all (task 2195)? Routing can still
 /// derive a window from a configured spending limit.
 pub fn reports_no_usage(a: &crate::providers::Account) -> bool {
+    // A credits account with a prepaid amount has a window of its own: the amount spent this
+    // cycle (`pressure::credit_window`), so routing can weigh it like any other account.
+    if a.billing == crate::providers::Billing::Credits && a.monthly_credit_usd.is_some() {
+        return false;
+    }
     model_of(a).windows.is_empty()
 }
 
@@ -1136,6 +1141,17 @@ pub fn spawn_probe(d: &Arc<Daemon>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_credits_account_with_an_amount_has_usage_figures_but_a_bare_api_account_has_none() {
+        use crate::providers::{Account, Billing};
+        let mut c = Account::plain("k", crate::config::Provider::Claude, Billing::Credits);
+        assert!(super::reports_no_usage(&c));
+        c.monthly_credit_usd = Some(100.0);
+        assert!(!super::reports_no_usage(&c));
+        let api = Account::plain("a", crate::config::Provider::Claude, Billing::Api);
+        assert!(super::reports_no_usage(&api));
+    }
+
     #[test]
     fn a_subscription_codex_account_reports_usage_windows() {
         let a = crate::providers::Account::plain(
