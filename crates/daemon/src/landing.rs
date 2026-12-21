@@ -15739,6 +15739,9 @@ impl Runner {
         };
         let runs = std::cell::RefCell::new(runs);
         let tried = std::cell::Cell::new(0usize);
+        // Set while a half is probed again because a sibling landed and moved the base: that is
+        // a new question over a new base, not a rerun of a kept verdict, and its row says so.
+        let moved_base = std::cell::Cell::new(false);
         // "split run k of ~K" (#2658): K is `plan::bisect`'s bound for these candidates; a search that needs more runs raises it. Reporting only.
         let split_k = std::cell::Cell::new(0u64);
         let split_total = std::cell::Cell::new(plan::bisect_bound(ids.len()) as u64);
@@ -15833,7 +15836,15 @@ impl Runner {
                         keep(
                             sub,
                             !r.green,
-                            split_why(!r.green, "run", Some(&r.notes)),
+                            split_why(
+                                !r.green,
+                                if moved_base.get() {
+                                    "rerun on the moved base"
+                                } else {
+                                    "run"
+                                },
+                                Some(&r.notes),
+                            ),
                             Some(&r.test_report),
                         );
                         if !r.green {
@@ -15956,7 +15967,10 @@ impl Runner {
                 let mut t = tried.get();
                 let p = prepare(&k, 0, &mut t, Some(a.clone()));
                 tried.set(t);
-                if run_sets(vec![p], std::slice::from_ref(&k))[0] {
+                moved_base.set(true);
+                let again = run_sets(vec![p], std::slice::from_ref(&k))[0];
+                moved_base.set(false);
+                if again {
                     note("red on the red test(s) with what landed before it".into());
                     return F::RedOnR;
                 }
