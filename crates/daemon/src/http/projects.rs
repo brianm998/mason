@@ -66,6 +66,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
             post(registration_reload),
         )
         .route("/projects/{name}/config", get(project_config))
+        .route("/projects/{name}/placement-audit", get(placement_audit))
         .route(
             "/projects/{name}/overrides",
             get(overrides_list).post(overrides_add),
@@ -806,6 +807,19 @@ async fn project_config(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>
         .await
         .map_err(pool_err)?;
     Ok(Json(v))
+}
+
+/// `mason placement audit` (#3460): where each suite goes with a node free. Read only.
+async fn placement_audit(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {
+    project_of(&d, &name)?;
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::placement_audit::audit_view(&d2, &name))
+        .await
+        .map_err(pool_err)?;
+    v.map(Json)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "no such project"))
 }
 
 async fn overrides_list(Shared(d): Shared<Arc<Daemon>>, Path(name): Path<String>) -> Res {

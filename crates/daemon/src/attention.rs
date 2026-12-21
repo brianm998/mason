@@ -1160,12 +1160,9 @@ pub fn alert_pass(d: &Arc<Daemon>) -> (Vec<String>, Vec<String>) {
 
 /// The ceiling each project was last seen with (`known_red_max` of its landing.toml), for the
 /// header, which must not read the base branch on every call.
-static KNOWN_RED_MAX: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
 /// `known_red_max` of `project` as the last pass read it; the default before the first pass.
-pub fn known_red_max_of(project: &str) -> usize {
-    KNOWN_RED_MAX
+pub fn known_red_max_of(d: &Daemon, project: &str) -> usize {
+    d.known_red_max
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(project)
@@ -1173,16 +1170,12 @@ pub fn known_red_max_of(project: &str) -> usize {
         .unwrap_or(mason_landing::config::DEFAULT_KNOWN_RED_MAX)
 }
 
-/// `ledger_rerun_grace` of each project as the last pass read it (ms).
-static KNOWN_RED_GRACE: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
 /// The default `ledger_rerun_grace`, in ms.
 const DEFAULT_RERUN_GRACE_MS: u64 = 2 * 3_600_000;
 
 /// `ledger_rerun_grace` of `project` as the last pass read it, in ms; 2 hours before the first.
-pub fn rerun_grace_ms(project: &str) -> u64 {
-    KNOWN_RED_GRACE
+pub fn rerun_grace_ms(d: &Daemon, project: &str) -> u64 {
+    d.known_red_grace
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(project)
@@ -1248,7 +1241,7 @@ pub fn known_red_tally(
             continue;
         }
         if let Some(n) = entry_project_name(d, w, &r) {
-            if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(&n)) {
+            if owed_landed_at(w, &r).is_some_and(|at| now.saturating_sub(at) > rerun_grace_ms(d, &n)) {
                 continue;
             }
             causes.entry(n.clone()).or_default().insert(cause_key(&r));
@@ -1292,7 +1285,7 @@ pub fn known_red_owed(
             continue;
         };
         let e = out.entry(n.clone()).or_default();
-        if now.saturating_sub(at) > rerun_grace_ms(&n) {
+        if now.saturating_sub(at) > rerun_grace_ms(d, &n) {
             e.1 += 1;
         } else {
             e.0 += 1;
@@ -1330,7 +1323,7 @@ pub fn project_frozen(d: &Daemon, w: &mason_engine::World, project: &str, now: u
     }
     known_red_counts(d, w, now)
         .get(project)
-        .is_some_and(|n| *n > known_red_max_of(project))
+        .is_some_and(|n| *n > known_red_max_of(d, project))
 }
 
 /// Does a frozen `project` let task `t` past `max_in_flight`: it is the fix task of one of the
@@ -1360,7 +1353,8 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
     let tally = known_red_tally(d, &w, now);
     for (pid, p) in d.projects() {
         let (n, tests) = tally.get(&p.id).copied().unwrap_or((0, 0));
-        let cached = KNOWN_RED_MAX
+        let cached = d
+            .known_red_max
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains_key(&p.id);
@@ -1374,17 +1368,17 @@ pub fn known_red_ceiling_pass(d: &Arc<Daemon>, now: u64) {
             let g = cfg.as_ref().map_or(DEFAULT_RERUN_GRACE_MS, |c| {
                 c.ledger_rerun_grace.as_millis() as u64
             });
-            KNOWN_RED_GRACE
+            d.known_red_grace
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(p.id.clone(), g);
-            KNOWN_RED_MAX
+            d.known_red_max
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(p.id.clone(), m);
             m
         } else {
-            known_red_max_of(&p.id)
+            known_red_max_of(d, &p.id)
         };
         if n > max {
             let waiting = known_red_owed(d, &w, now).get(&p.id).map_or(0, |o| o.0);
@@ -1730,7 +1724,7 @@ fn ceiling_alerts(d: &Daemon, w: &mason_engine::World) -> Vec<(String, String, S
     let mut out = vec![];
     for (_, p) in d.projects() {
         let n = counts.get(&p.id).copied().unwrap_or(0);
-        let max = known_red_max_of(&p.id);
+        let max = known_red_max_of(d, &p.id);
         if n <= max {
             continue;
         }

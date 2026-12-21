@@ -1459,7 +1459,7 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 let (c, tests) = counts.get(&p.id).copied().unwrap_or((0, 0));
-                let m = crate::attention::known_red_max_of(&p.id);
+                let m = crate::attention::known_red_max_of(self.d, &p.id);
                 n += c as u32;
                 max += m as u32;
                 if c > m {
