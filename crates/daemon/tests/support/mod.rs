@@ -22,6 +22,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Landing's step notes are kept by batch number for the whole process, so tests that write them
+/// take turns.
+pub static BATCH_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A binary from another package. Cargo only builds (and rebuilds) every
 /// package's binaries for `cargo test --workspace`, so build it, once per run:
 /// a stale binary would silently test old behaviour.

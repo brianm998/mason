@@ -30,6 +30,19 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(ProjectCardTone.of(card(level: "error")), .error)
     }
 
+    func testSelfLabelHiddenWhenNamedMason() {
+        func label(_ name: String, isSelf: Bool) -> String? {
+            var c = card()
+            c.project = name
+            c.isSelf = isSelf
+            return ProjectCardContent(c, canAct: true).selfLabel
+        }
+        XCTAssertNil(label("mason", isSelf: true))
+        XCTAssertNil(label("MASON", isSelf: true))
+        XCTAssertEqual(label("pipeline", isSelf: true), "MASON")
+        XCTAssertNil(label("pipeline", isSelf: false))
+    }
+
     func testZeroCountsAreHidden() {
         let c = ProjectCardContent(card(zero: true), canAct: true)
         XCTAssertEqual(c.tiles.map(\.state), ["developing"])

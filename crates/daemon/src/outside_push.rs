@@ -145,6 +145,16 @@ fn landing_commits(
     made
 }
 
+/// The notes `suite` wrote: those that start with its name and a colon.
+fn suite_notes(notes: &[String], suite: &str) -> Vec<String> {
+    let lead = format!("{suite}:");
+    notes
+        .iter()
+        .filter(|n| n.starts_with(&lead))
+        .cloned()
+        .collect()
+}
+
 /// The reds of a post-land run at `tip` go into the ledger, with one fix task per (suite, error
 /// signature). Returns the tasks, each once.
 pub fn record_red(
@@ -156,7 +166,6 @@ pub fn record_red(
 ) -> Vec<u64> {
     let now = now_ms();
     let output = r.notes.join("\n");
-    let fallback = crate::base_fix_once::first_error(&r.notes);
     let mut fixes: Vec<u64> = vec![];
     for suite in &r.failed {
         if r.timed_out.contains(suite) {
@@ -172,6 +181,9 @@ pub fn record_red(
                     .collect()
             })
             .unwrap_or_default();
+        // The run's notes are one entry per suite, led by its name: a suite takes its own first
+        // error, never another suite's.
+        let fallback = crate::base_fix_once::first_error(&suite_notes(&r.notes, suite));
         let tests = if tests.is_empty() {
             vec!["build".to_string()]
         } else {
@@ -215,7 +227,10 @@ pub fn record_red(
                 },
             ));
             let why = format!("`{suite}` red at {} (outside push)", short(tip));
-            let fix = crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body);
+            let fix = crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
+                .or_else(|| {
+                    crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body)
+                });
             if let Some(n) = fix {
                 for t in &group {
                     let _ = d.store.ledger_set_fix(suite, t, n);
@@ -406,6 +421,21 @@ mod tests {
     fn a_test_without_a_block_takes_the_runs_first_error() {
         let g = signatures(&names(&["x", "y"]), "", "error: boom");
         assert_eq!(g, vec![("error: boom".to_string(), names(&["x", "y"]))]);
+    }
+
+    #[test]
+    fn a_suite_with_no_test_names_takes_its_own_first_error_not_another_suites() {
+        let notes = vec![
+            "cargo-workspace: test result: ok. 4 passed; 0 failed".to_string(),
+            "exit-scripts-landing: s12 exited 1\nerror: no such file".to_string(),
+        ];
+        let own = suite_notes(&notes, "exit-scripts-landing");
+        assert_eq!(own.len(), 1);
+        assert_eq!(
+            crate::base_fix_once::first_error(&own),
+            "error: no such file"
+        );
+        assert!(suite_notes(&notes, "lint").is_empty());
     }
 
     #[test]

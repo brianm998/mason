@@ -98,7 +98,7 @@ internal fun TaskCard(
                     .let { if (selected) it.border(SidebarCard.RING.dp, theme.accent, shape) else it }
                     .clickable { open(id) }
                     .testTag(tag)
-                    .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (if (c.isWaiting) " ${c.waitingPhrase}." else "") + (badge?.let { " ${it.spoken}." } ?: "")) },
+                    .semantics { contentDescription = description ?: ("${c.key} ${c.title}. ${c.activity}" + (if (c.isWaiting) " ${c.waitingPhrase}." else "") + (if (c.priorityPhrase.isEmpty()) "" else ". ${c.priorityPhrase}") + (badge?.let { " ${it.spoken}." } ?: "")) },
             ) {
                 val textModifier = (if (width == null) Modifier.weight(1f) else Modifier).fillMaxWidth().clipToBounds()
                     .padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp, end = (TaskCardLayout.RIGHT_PAD * zoom).dp)
@@ -106,7 +106,7 @@ internal fun TaskCard(
                     Column(Modifier.fillMaxWidth().padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp,
                         end = (TaskCardLayout.RIGHT_PAD * zoom).dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = body)
                 } else Column(textModifier) {
-                    KeyLine(c)
+                    KeyLine(c, size)
                     for (line in fit.lines) CardLine(line, c, fit, model, open, approve)
                 }
                 if (fit.showCount) {
@@ -134,12 +134,18 @@ internal fun TaskCard(
 }
 
 @Composable
-private fun KeyLine(c: TaskCardContent) {
+private fun KeyLine(c: TaskCardContent, size: TaskCardSize) {
     val theme = LocalTheme.current
     Row(Modifier.height((TaskCardLayout.KEY_LINE * theme.scale).dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         Text(c.key, style = theme.body(FontWeight.SemiBold, theme.background), maxLines = 1)
         Text(c.project, style = theme.body(color = theme.background), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f, fill = false).testTag("graph:card:${c.id}:project"))
+        val word = c.priorityShown(size)
+        if (word.isNotEmpty()) {
+            val color = priorityColor(c.priority, theme)
+            Text(if (size == TaskCardSize.XS) "●" else word, style = theme.body(FontWeight.SemiBold, color), maxLines = 1, softWrap = false,
+                modifier = Modifier.testTag("card:${c.id}:priority"))
+        }
         // A chip has its own click, so it opens GitHub and not the task page.
         val uri = LocalUriHandler.current
         for (g in c.github.take(3)) {
@@ -148,6 +154,14 @@ private fun KeyLine(c: TaskCardContent) {
                     .testTag("card:${c.id}:github:${g.kind}"))
         }
     }
+}
+
+/** Urgent the attention colour, High the warm (slow) one, Low the muted one; Normal the card's own text colour. */
+internal fun priorityColor(level: String, theme: Theme): Color = when (level) {
+    "urgent" -> theme.attention
+    "high" -> theme.slow
+    "low" -> theme.muted
+    else -> theme.background
 }
 
 @Composable
