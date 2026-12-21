@@ -27,6 +27,11 @@ class PhoneProjectsTest {
         assertEquals(cs.map { ProjectCardTone.of(it) }, got.map { it.content.tone })
     }
 
+    @Test fun selfProjectNamedMasonTitleIsTheName() {
+        assertEquals("mason", phoneProjects(model(card("mason", self = true))).single().title)
+        assertEquals("pipeline · MASON", phoneProjects(model(card("pipeline", self = true))).single().title)
+    }
+
     @Test fun onlyStatesWithACountBecomeTiles() {
         val zero = card("a", counts = listOf(StateCount(state = "failed", count = 0), StateCount(state = "developing", count = 4)))
         assertEquals(listOf("developing"), phoneProjects(model(zero)).single().content.tiles.map { it.state })

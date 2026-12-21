@@ -101,12 +101,34 @@ fn two_changes_that_merge_cleanly_and_do_not_build_together_do_not_land() {
     let w = world_built("window = \"20m\"\nmax_size = 2\n", &[]);
     let left = w.task("left", &[("x/joint.a", "1")]);
     let right = w.task("right", &[("x/joint.b", "1")]);
-    wait_for("both to go back", 120, || {
+    // An exact bound (not the environment's floor): this is the only joint-red wait, and the
+    // ladder runs the floor over several rounds. A timeout says where both tasks stood.
+    let report = || {
+        format!(
+            "left: {:?}\nright: {:?}\nbatches: {:?}\nfloor and fast-tier logs:\n{}{}",
+            w.sent_back(left),
+            w.sent_back(right),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            logs_named(&w.s.data_dir, "-floor-"),
+            w.fast_tier_logs()
+        )
+    };
+    if let Err(e) = try_wait_for_exact("both to go back", 900, 50, || {
         w.sent_back(left).is_some() && w.sent_back(right).is_some()
-    });
-    assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
+    }) {
+        panic!("{e}\n{}", report());
+    }
+    assert!(
+        !w.on_main("x/joint.a") && !w.on_main("x/joint.b"),
+        "{}",
+        report()
+    );
     let why = w.sent_back(left).unwrap();
-    assert!(why.contains("alpha") || why.contains("beta"), "{why}");
+    assert!(
+        why.contains("alpha") || why.contains("beta"),
+        "{why}\n{}",
+        report()
+    );
 }
 
 #[test]
@@ -371,7 +393,11 @@ fn a_floor_red_built_here_parks_the_task() {
     assert!(!w.on_main("a/red.build.alpha"));
     // The global switch is GitHub, so the task's own test run may reach the stub; only the
     // floor's `-floor-` build must stay on this Mac.
-    let _ = support::try_wait_for_exact("every request to be recorded", 10, 50, || {
+    // The stub records a connection only when it closes, and the GitHub client gives up a silent
+    // request after `--max-time 30` (adapter-api/src/http.rs), so allow well over 30 s. The wait
+    // is bounded and does not panic: the count can lag for good, and the assertion below checks
+    // whatever was recorded.
+    let _ = support::try_wait_for_exact("every request to be recorded", 90, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let floor: Vec<String> = reqs
