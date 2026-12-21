@@ -7781,9 +7781,7 @@ impl Runner {
                     &format!(
                         "{}{}",
                         vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                        if vr.failing.is_empty()
-                            && !vr.unfinished.is_empty()
-                            && vr.failed.iter().all(|n| vr.unfinished.contains_key(n))
+                        if vr.only_unfinished()
                         {
                             format!(" ({TIMED_OUT_ONCE})")
                         } else {
@@ -7831,9 +7829,7 @@ impl Runner {
                 // search (s702): load can slow it past any limit and a subset would only finish
                 // sooner. It is rerun once whole, and held when it times out again.
                 let mut timeout_only = !floor
-                    && vr.failing.is_empty()
-                    && !vr.unfinished.is_empty()
-                    && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                    && vr.only_unfinished();
                 // A runner that stopped itself ("not run: out of time") proved nothing about the
                 // tasks: it is not a red to rerun, blame or bisect (#2398).
                 let not_run_only = !floor
@@ -8370,9 +8366,7 @@ impl Runner {
                                 resolved = true;
                                 break;
                             }
-                            let timed_out_again = r2.failing.is_empty()
-                                && !r2.unfinished.is_empty()
-                                && r2.failed.iter().all(|n| r2.unfinished.contains_key(n));
+                            let timed_out_again = r2.only_unfinished();
                             if !timed_out_again {
                                 // A different red: the ladder goes on with that one.
                                 vr.failed = r2.failed;
@@ -17967,6 +17961,7 @@ impl Runner {
             tip: tip.clone(),
             suites: suites.clone(),
             green: true,
+            unfinished: false,
             fixes: vec![],
         };
         if suites.is_empty() {
@@ -17986,8 +17981,9 @@ impl Runner {
             }
             return Some(ran);
         }
-        // A red that does not come back is nobody's.
-        if self.cfg.ladder.contains(&Rung::RerunFailed) {
+        // The suite runner already continued unfinished scripts while it made progress.
+        // Only a real red needs a second checkout of the whole selection.
+        if !r.only_unfinished() && self.cfg.ladder.contains(&Rung::RerunFailed) {
             let again = self.run_at(def, &suites, &tip, log_dir, &label("-rerun"))?;
             if again.network.is_some() {
                 return None;
@@ -18002,7 +17998,10 @@ impl Runner {
             r = again;
         }
         ran.green = false;
-        ran.fixes = crate::outside_push::record_red(d, self.pid, &p.id, &tip, &r);
+        ran.unfinished = r.only_unfinished();
+        if !ran.unfinished {
+            ran.fixes = crate::outside_push::record_red(d, self.pid, &p.id, &tip, &r);
+        }
         Some(ran)
     }
 
@@ -18138,10 +18137,7 @@ impl Runner {
         let real_red: std::collections::BTreeSet<String> = r
             .failed
             .iter()
-            .filter(|s| {
-                let not_run = r.timed_out.contains(*s) || r.unfinished.contains_key(*s);
-                !not_run || r.failing.get(*s).is_some_and(|f| !f.is_empty())
-            })
+            .filter(|s| !r.unfinished_without_failure(s))
             .cloned()
             .collect();
         if real_red.is_empty() {
