@@ -2303,6 +2303,7 @@ struct State {
     /// The run was seen `completed`: a 304 later (its ETag does not change after the end) still
     /// means "completed", so a failed artifact download is tried again (#1541).
     completed: bool,
+    completed_ms: Option<u64>,
     /// Artifact downloads that failed (an error, not "no such artifact") since the run ended,
     /// and when the first did.
     dl_fails: u32,
@@ -2319,7 +2320,7 @@ struct State {
     /// reaper, which cancels the run once it is listed ([`settle_pending`]).
     cancel_pending: bool,
     /// Who made the cancel MASON sent for this run: "shutdown", "backstop", "limit", "owner" or
-    /// "pickup". Empty while none was sent. A cancelled run's message names it.
+    /// "pickup". A finished map abandoned without sending a cancel uses "stale".
     cancelled_by: String,
     code: i32,
     signal: i32,
@@ -2370,6 +2371,7 @@ impl State {
                 ("runs_on", self.runs_on.clone()),
                 ("collected", (self.collected as u8).to_string()),
                 ("completed", (self.completed as u8).to_string()),
+                ("completed_ms", opt(self.completed_ms)),
                 ("dl_fails", self.dl_fails.to_string()),
                 ("dl_first_ms", opt(self.dl_first_ms)),
                 ("released", (self.released as u8).to_string()),
@@ -2427,6 +2429,7 @@ impl State {
             runs_on: s("runs_on"),
             collected: flag("collected"),
             completed: flag("completed"),
+            completed_ms: n("completed_ms"),
             dl_fails: s("dl_fails").parse().unwrap_or(0),
             dl_first_ms: n("dl_first_ms"),
             released: flag("released"),
@@ -2917,10 +2920,112 @@ fn retire_by(site: &Site, st: &mut State, rec: &Path, by: &str) {
     let _ = std::fs::remove_file(rec);
 }
 
+const MAP_MAX_AGE_MS: u64 = 6 * 3600 * 1000;
+const MAP_MAX_FAILURES: u32 = 3;
+
+fn give_up_map(rec: &Path, st: &mut State, reason: &str) {
+    st.cancelled_by = "stale".into();
+    st.save(rec);
+    let _ = std::fs::write(rec.with_file_name("refresh"), "");
+    tracing::warn!(run_id = ?st.run_id, %reason, "coverage map: giving up finished run");
+}
+
+/// Only read existing artifacts. The ordinary executor can dispatch replacement shards,
+/// which would require a lease. Return false when the run still needs a runner.
+pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
+    use crate::covmap;
+    let id = format!("covmap-{}", &tip[..12]);
+    let rec = record_path(&dir.join("remote"), &id);
+    let Some(mut st) = State::load(&rec) else {
+        return false;
+    };
+    let Some(run) = st.run_id else { return false };
+    if !st.completed && !st.released {
+        match site.gh.run_changed(run, None) {
+            Ok(Some((r, _))) if r.status == "completed" => {}
+            Ok(Some(_)) => return false,
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                st.released = true;
+                give_up_map(&rec, &mut st, "GitHub no longer has the run");
+                delete_ref(site, &mut st, &rec);
+                return true;
+            }
+            _ => return true, // status unknown, try again next pass
+        }
+    }
+    st.completed = true;
+    st.released = true;
+    st.completed_ms.get_or_insert(site.clock.now_ms());
+    st.save(&rec);
+    delete_ref(site, &mut st, &rec);
+    let zip = rec.with_extension("zip");
+    let mut map: Option<covmap::CoverageMap> = None;
+    let mut error = None;
+    let shards = if st.shards.is_empty() {
+        &[1][..]
+    } else {
+        &st.shards
+    };
+    for &k in shards {
+        let name = artifact_name(!st.shards.is_empty(), k);
+        match site.gh.download_artifact(run, &name, &zip) {
+            Ok(false) => continue,
+            Err(e) => {
+                error = Some(e.to_string());
+                continue;
+            }
+            Ok(true) => {}
+        }
+        // Read just the expected member, including from a cut-off shard without result.json.
+        let part = Command::new(unzip_program())
+            .arg("-p")
+            .arg(&zip)
+            .arg(format!("results/{}", covmap::results_name(k)))
+            .output()
+            .map_err(|e| e.to_string())
+            .and_then(|o| {
+                if !o.status.success() {
+                    return Err(format!("cannot unpack {name}: {}", o.status));
+                }
+                covmap::accept(std::str::from_utf8(&o.stdout).map_err(|e| e.to_string())?, tip)
+            });
+        let _ = std::fs::remove_file(&zip);
+        match part {
+            Ok(part) => match &mut map {
+                Some(m) => m.absorb(&part),
+                None => map = Some(part),
+            },
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(m) = map {
+        if let Err(e) = covmap::save_adopted(dir, &m) {
+            tracing::warn!("coverage map: cannot save adopted map: {e}");
+            return true;
+        }
+        st.collected = true;
+        st.save(&rec);
+    } else if let Some(e) = error {
+        st.dl_fails = st.dl_fails.saturating_add(1);
+        if st.dl_fails >= MAP_MAX_FAILURES {
+            give_up_map(&rec, &mut st, &format!("three failed artifact reads: {e}"));
+        } else {
+            st.save(&rec);
+        }
+    } else {
+        give_up_map(&rec, &mut st, "all artifacts missing or expired");
+    }
+    true
+}
+
 /// The ids of the runs recorded in `dir` (named `<prefix>...`) that a daemon left going: not
 /// collected, not cancelled, ref not deleted. Oldest record first. A later start attaches to
 /// them by running the same id again ([`execute`] finds the record).
 pub fn live_run_ids(dir: &Path, prefix: &str) -> Vec<String> {
+    live_run_ids_at(dir, prefix, now_ms())
+}
+
+fn live_run_ids_at(dir: &Path, prefix: &str, now: u64) -> Vec<String> {
     let mut found: Vec<(u64, String)> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
@@ -2931,14 +3036,38 @@ pub fn live_run_ids(dir: &Path, prefix: &str) -> Vec<String> {
             if !id.starts_with(prefix) || p.extension()? != "remote" {
                 return None;
             }
-            let st = State::load(&p)?;
-            // A coverage-map run the reaper released after GitHub finished it, before anyone
-            // read its shard artifacts, is still to be collected: they outlive the ref. A run
-            // that was cancelled (by anyone MASON recorded) has no artifacts to read.
-            let unread_map = id.starts_with("covmap-")
-                && st.released
-                && st.run_id.is_some()
-                && st.cancelled_by.is_empty();
+            let mut st = State::load(&p)?;
+            let map = id.starts_with("covmap-");
+            if map && !st.cancelled_by.is_empty() {
+                return None;
+            }
+            let unread_map =
+                map && st.released && st.run_id.is_some() && !st.collected && !st.cancel_pending;
+            if unread_map {
+                // Older reapers wrote the record at release without a completion timestamp.
+                let ended = st
+                    .completed_ms
+                    .or_else(|| {
+                        Some(
+                            e.metadata()
+                                .ok()?
+                                .modified()
+                                .ok()?
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()?
+                                .as_millis() as u64,
+                        )
+                    })
+                    .unwrap_or(st.pushed_ms);
+                if now.saturating_sub(ended) > MAP_MAX_AGE_MS {
+                    give_up_map(&p, &mut st, "completed over six hours ago");
+                    return None;
+                }
+                if st.dl_fails >= MAP_MAX_FAILURES {
+                    give_up_map(&p, &mut st, "three failed artifact reads");
+                    return None;
+                }
+            }
             (!st.collected
                 && !st.cancel_pending
                 && (!st.ref_deleted || unread_map)
@@ -3363,7 +3492,9 @@ pub fn execute(
     let _ = std::fs::create_dir_all(dir);
     let rec = record_path(dir, &spec.id);
     let log = dir.join(format!("{}.log", spec.id));
-    let mut loaded = State::load(&rec);
+    // A replacement map can have the same tip and tree key as the expired run.
+    let mut loaded = State::load(&rec)
+        .filter(|st| !(spec.id.starts_with("covmap-") && st.cancelled_by == "stale"));
     // A run is reused only for the tree and command it ran. A record for another key (or an old
     // one with none) is superseded: its run is cancelled if live, its ref and record go, and the
     // run starts again.
@@ -4099,6 +4230,7 @@ fn poll(
     }
     if !st.completed {
         st.completed = true;
+        st.completed_ms = Some(now);
         st.save(rec);
     }
     let conclusion = run.conclusion.clone().unwrap_or_default();
@@ -5990,6 +6122,10 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
     // no look, unless a live grant of this process still follows the run to collect it.
     if st.completed && !grant_holds(&id) && !grant_holds_record(record) {
         st.released = true;
+        if id.starts_with("covmap-") {
+            st.completed_ms.get_or_insert(site.clock.now_ms());
+            st.save(record);
+        }
         delete_ref(site, &mut st, record);
         remove_hold(holds, &id);
         return true;
@@ -6055,6 +6191,11 @@ pub fn reap_hold_etag(site: &Site, holds: &Path, record: &Path, etag: &mut Optio
     }
     let cancelled = run.conclusion.as_deref() == Some("cancelled");
     st.released = true;
+    if id.starts_with("covmap-") {
+        st.completed = true;
+        st.completed_ms = Some(site.clock.now_ms());
+        st.save(record);
+    }
     delete_ref(site, &mut st, record);
     if cancelled {
         let _ = std::fs::remove_file(record);
@@ -9877,6 +10018,53 @@ mod tests {
         assert_eq!(n, 1);
         assert_eq!(State::load(&rec).unwrap().cancelled_by, RECONCILE_CANCEL_BY);
         assert!(State::load(&other).unwrap().cancelled_by.is_empty());
+    }
+
+    fn released_map_record(dir: &Path) -> PathBuf {
+        let rec = dir.join("covmap-abc.remote");
+        State {
+            sha: "abc".into(),
+            ref_name: "mason/run/p/covmap-abc".into(),
+            run_id: Some(5),
+            released: true,
+            completed: true,
+            completed_ms: Some(1000),
+            ref_deleted: true,
+            ..Default::default()
+        }
+        .save(&rec);
+        rec
+    }
+
+    #[test]
+    fn a_released_map_run_completed_long_ago_is_no_longer_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = released_map_record(dir.path());
+        assert!(live_run_ids_at(dir.path(), "covmap-", 1001 + MAP_MAX_AGE_MS).is_empty());
+        assert_eq!(State::load(&rec).unwrap().cancelled_by, "stale");
+    }
+
+    #[test]
+    fn a_released_map_run_within_the_bound_is_still_live() {
+        let dir = tempfile::tempdir().unwrap();
+        released_map_record(dir.path());
+        assert_eq!(
+            live_run_ids_at(dir.path(), "covmap-", 1000 + MAP_MAX_AGE_MS),
+            vec!["covmap-abc"]
+        );
+    }
+
+    #[test]
+    fn three_failed_downloads_retire_a_recent_map_even_if_ref_cleanup_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = released_map_record(dir.path());
+        let mut st = State::load(&rec).unwrap();
+        st.ref_deleted = false;
+        st.dl_fails = 3;
+        st.save(&rec);
+        assert!(live_run_ids_at(dir.path(), "covmap-", 2000).is_empty());
+        assert_eq!(State::load(&rec).unwrap().cancelled_by, "stale");
+        assert!(live_run_ids_at(dir.path(), "covmap-", 2001).is_empty());
     }
 
     #[test]
