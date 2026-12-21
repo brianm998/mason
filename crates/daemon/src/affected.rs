@@ -569,6 +569,9 @@ pub struct BinPick {
     pub tests: Vec<(String, Vec<String>)>,
     /// Set when the filter list is too long for one run and is split: the number of runs.
     pub split: Option<usize>,
+    /// Set when the list was folded to module prefixes that match tests the pick does not name:
+    /// (prefixes used, tests run that were not picked).
+    pub folded: Option<(usize, usize)>,
     /// Source files that most of the binary's tests open: their reads pick nothing.
     pub ambient: Vec<String>,
 }
@@ -608,6 +611,9 @@ impl BinPick {
                     },
                     match self.split {
                         Some(n) => format!(", split into {n} runs"),
+                        None => String::new(),
+                    } + &match self.folded {
+                        Some((p, x)) => format!(", folded to {p} prefixes, +{x} tests not picked"),
                         None => String::new(),
                     }
                 )
@@ -806,12 +812,26 @@ fn filter_chars(names: &BTreeSet<String>) -> usize {
 /// `a::`) by that prefix, taking first the prefixes that add the fewest unpicked tests, until
 /// the list fits `max`. `picked` are the original filters. Returns the list and the number of
 /// prefixes used, or None when even the folds do not fit (the binary then runs whole).
+#[cfg(test)]
 fn fold(
     names: &BTreeSet<String>,
     picked: &BTreeSet<String>,
     all: &BTreeSet<&str>,
     max: usize,
 ) -> Option<(BTreeSet<String>, usize)> {
+    fold_inexact(names, picked, all, max, 0).map(|(f, n, _)| (f, n))
+}
+
+/// `fold`, but a prefix may also match unpicked tests while the prefixes in use together add at
+/// most `max_extra` of them (cheapest first). Returns the list, the prefixes used and the
+/// unpicked tests the list now runs.
+fn fold_inexact(
+    names: &BTreeSet<String>,
+    picked: &BTreeSet<String>,
+    all: &BTreeSet<&str>,
+    max: usize,
+    max_extra: usize,
+) -> Option<(BTreeSet<String>, usize, usize)> {
     let hit: Vec<&str> = all
         .iter()
         .copied()
@@ -837,10 +857,13 @@ fn fold(
         .collect();
     // Fewest extra tests first; among equals the shorter (higher-level) prefix saves more.
     // A prefix that matches a test the list does not pick is never used.
-    ranked.retain(|(extra, _, _)| *extra == 0);
+    ranked.retain(|(extra, _, _)| *extra <= max_extra);
     ranked.sort();
+    let extra_of: BTreeMap<String, usize> =
+        ranked.iter().map(|(e, _, c)| (c.clone(), *e)).collect();
     let mut cur = names.clone();
     let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut extra_total = 0usize;
     for (_, _, c) in ranked {
         if filter_chars(&cur) <= max {
             break;
@@ -857,6 +880,16 @@ fn fold(
         if saved <= c.len() + 1 {
             continue;
         }
+        let nested: usize = used
+            .iter()
+            .filter(|u| u.starts_with(c.as_str()))
+            .map(|u| extra_of[u])
+            .sum();
+        let new_total = extra_total - nested + extra_of[&c];
+        if new_total > max_extra {
+            continue;
+        }
+        extra_total = new_total;
         for n in covered {
             cur.remove(&n);
         }
@@ -864,7 +897,34 @@ fn fold(
         used.retain(|u| !u.starts_with(c.as_str()));
         used.insert(c);
     }
-    (filter_chars(&cur) <= max).then_some((cur, used.len()))
+    (filter_chars(&cur) <= max).then_some((cur, used.len(), extra_total))
+}
+
+/// Fold a list that is too long for one run so that it splits into at most `MAX_FILTER_RUNS`
+/// runs: first with exact prefixes only, then letting prefixes add unpicked tests (at most
+/// `spare`, what running the binary whole would add). The budget is shrunk a little at a time
+/// because the split packs runs unevenly.
+fn fold_to_runs(
+    names: &BTreeSet<String>,
+    picked: &BTreeSet<String>,
+    all: &BTreeSet<&str>,
+    spare: usize,
+) -> Option<(BTreeSet<String>, usize, usize)> {
+    for max_extra in [0, spare] {
+        let mut budget = MAX_FILTER_CHARS * MAX_FILTER_RUNS;
+        for _ in 0..8 {
+            if let Some(r) = fold_inexact(names, picked, all, budget, max_extra) {
+                if split_filters(&r.0).len() <= MAX_FILTER_RUNS {
+                    return Some(r);
+                }
+            }
+            budget = budget * 9 / 10;
+        }
+        if spare == 0 {
+            break;
+        }
+    }
+    None
 }
 
 /// The most characters of test filters one command carries; a longer list is split into several
@@ -1577,6 +1637,7 @@ pub(crate) fn select_inner(
                 })
                 .collect(),
             split: None,
+            folded: None,
             ambient: a.ambient.iter().cloned().collect(),
         };
         let mut names = if filter_chars(&a.names) > MAX_FILTER_CHARS {
@@ -1585,9 +1646,12 @@ pub(crate) fn select_inner(
             a.names.clone()
         };
         if filter_chars(&names) > MAX_FILTER_CHARS && !a.whole {
-            if let Some((f, prefixes)) = fold(&names, &a.names, &all_tests, MAX_FILTER_CHARS) {
-                let _ = prefixes;
+            let spare = all_tests.len().saturating_sub(n_picked);
+            if let Some((f, prefixes, extra)) = fold_to_runs(&names, &a.names, &all_tests, spare) {
                 names = f;
+                if extra > 0 {
+                    pick.folded = Some((prefixes, extra));
+                }
             }
         }
         let runs = split_filters(&names).len();
@@ -3987,6 +4051,98 @@ mod tests {
             .collect();
         let squeezed = compress(&picked, &all);
         assert!(fold(&squeezed, &picked, &all, 100).is_none());
+    }
+
+    /// Unpicked tests that the filters in `f` match.
+    fn extra_run(f: &BTreeSet<String>, all: &BTreeSet<&str>, picked: &BTreeSet<String>) -> usize {
+        all.iter()
+            .filter(|t| !picked.contains(**t) && f.iter().any(|x| picks(x, t)))
+            .count()
+    }
+
+    #[test]
+    fn a_pick_too_long_for_one_run_keeps_its_partial_folds_within_eight_runs() {
+        // 600 modules of three tests each, every one picked: the module prefixes are exact but
+        // together longer than one run.
+        let tests: Vec<String> = (0..600)
+            .flat_map(|m| (0..3).map(move |t| format!("a_module_with_a_long_name_{m:04}::test_{t}")))
+            .collect();
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picked: BTreeSet<String> = tests.iter().cloned().collect();
+        let squeezed = compress(&picked, &all);
+        assert!(filter_chars(&squeezed) > MAX_FILTER_CHARS);
+        assert!(fold(&squeezed, &picked, &all, MAX_FILTER_CHARS).is_none());
+        let (f, _, extra) = fold_to_runs(&squeezed, &picked, &all, 0).expect("fits in runs");
+        assert_eq!(extra, 0);
+        let runs = split_filters(&f).len();
+        assert!(runs > 1 && runs <= MAX_FILTER_RUNS, "{runs}");
+        for t in &picked {
+            assert!(f.iter().any(|x| picks(x, t)), "{t} lost");
+        }
+    }
+
+    /// 40 modules of 4 submodules of 20 long-named tests; all but the first of each submodule
+    /// are picked, so no exact prefix exists.
+    fn nearly_full() -> (Vec<String>, BTreeSet<String>) {
+        let tests = synthetic(40, 4, 20);
+        let picked = tests
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 20 != 0)
+            .map(|(_, t)| t.clone())
+            .collect();
+        (tests, picked)
+    }
+
+    #[test]
+    fn a_pick_too_long_for_exact_folds_uses_the_cheapest_inexact_prefixes_and_names_the_extra_tests(
+    ) {
+        let (tests, picked) = nearly_full();
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let squeezed = compress(&picked, &all);
+        assert!(fold_to_runs(&squeezed, &picked, &all, 0).is_none());
+        let spare = all.len() - picked.len();
+        let (f, n, extra) = fold_to_runs(&squeezed, &picked, &all, spare).expect("inexact fits");
+        assert!(split_filters(&f).len() <= MAX_FILTER_RUNS);
+        assert!(n > 0 && extra > 0);
+        assert_eq!(extra, extra_run(&f, &all, &picked));
+        for t in &picked {
+            assert!(f.iter().any(|x| picks(x, t)), "{t} lost");
+        }
+        // The cheapest prefixes are the submodules, one unpicked test each: none is a module.
+        assert!(f.iter().all(|x| x.matches("::").count() >= 2 || !x.ends_with("::")));
+        let bp = BinPick {
+            id: "x".into(),
+            total: all.len(),
+            picked: picked.len(),
+            folded: Some((n, extra)),
+            ..Default::default()
+        };
+        assert!(
+            bp.line("c")
+                .contains(&format!("folded to {n} prefixes, +{extra} tests not picked"))
+        );
+    }
+
+    #[test]
+    fn inexact_folds_never_add_more_tests_than_running_whole_would() {
+        let (tests, picked) = nearly_full();
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let squeezed = compress(&picked, &all);
+        let spare = all.len() - picked.len();
+        for cap in [1, 5, 50, spare] {
+            if let Some((f, _, extra)) =
+                fold_inexact(&squeezed, &picked, &all, MAX_FILTER_CHARS * MAX_FILTER_RUNS, cap)
+            {
+                assert!(extra <= cap);
+                assert_eq!(extra, extra_run(&f, &all, &picked));
+                assert!(extra <= spare);
+            }
+        }
+        // A cap of one test cannot fold 160 submodules: the list does not fit.
+        assert!(
+            fold_inexact(&squeezed, &picked, &all, MAX_FILTER_CHARS * MAX_FILTER_RUNS, 1).is_none()
+        );
     }
 
     /// `shapes.rs` of the by-item tests: a struct `Cfg`, `area` naming it, and `helper` that does
