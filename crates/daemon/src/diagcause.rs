@@ -1598,42 +1598,32 @@ pub fn pass_waits(d: &Arc<Daemon>) {
         match w.tasks.get(&TaskId(blocker)).map(|b| b.state) {
             Some(State::Landed) => {
                 let _ = d.store.clear_diagnosis_wait(task);
-                let latest = crate::http::latest_run(&w, TaskId(task));
-                let then: Value = then
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or(Value::Null);
-                let to = match then["action"].as_str() {
-                    Some("explore") => w
-                        .tasks
-                        .get(&TaskId(task))
-                        .and_then(|t| crate::jobs::first_step_in(d, t, State::Exploring)),
-                    Some("retry") => then["step"].as_str().map(String::from),
-                    _ => None,
-                };
-                let message = then["note"]
-                    .as_str()
-                    .or(then["reason"].as_str())
-                    .map(String::from);
-                let ask = crate::http::RetryAsk {
-                    to,
-                    message,
-                    seen: Some(latest),
-                    forget_red: true,
-                    auto: false,
-                    ..Default::default()
-                };
-                match crate::http::retry_task(d, task, ask) {
-                    Ok((_, step)) => {
-                        tracing::info!(task, blocker, %step, "retried: the task it waited for landed")
-                    }
-                    Err(_) => {
+                retry_after_wait(d, &w, task, blocker, then.as_deref(), None);
+            }
+            // The task it waits for will not land by itself: the wait ends, and recovery decides.
+            Some(State::Canceled | State::Failed) if cancelled_fix_outcome(d, &w, task, blocker) != WaitEnd::Recover => {
+                let _ = d.store.clear_diagnosis_wait(task);
+                match cancelled_fix_outcome(d, &w, task, blocker) {
+                    WaitEnd::MoveTo(fix) => {
+                        let _ = d.store.add_diagnosis_wait(
+                            task,
+                            fix,
+                            0,
+                            crate::daemon::now_ms(),
+                            then.as_deref(),
+                        );
                         tracing::info!(
                             task,
                             blocker,
-                            "the task it waited for landed; the retry was refused"
+                            fix,
+                            "the fix it waited for was cancelled; the ledger names another open fix: it waits for that"
                         );
-                        // Nobody else will look at it now: recovery decides.
-                        crate::recovery::on_stuck(d, TaskId(task), crate::recovery::Cause::GaveUp);
+                    }
+                    _ => {
+                        let msg = format!(
+                            "the fix it waited for (#{blocker}) was cancelled; the tests are green at the base"
+                        );
+                        retry_after_wait(d, &w, task, blocker, then.as_deref(), Some(msg));
                     }
                 }
             }
@@ -1648,6 +1638,113 @@ pub fn pass_waits(d: &Arc<Daemon>) {
                 crate::recovery::on_stuck(d, TaskId(task), crate::recovery::Cause::GaveUp);
             }
             _ => {}
+        }
+    }
+}
+
+/// What a wait on a cancelled or failed fix task turns into.
+#[derive(Debug, PartialEq, Eq)]
+enum WaitEnd {
+    /// The red tests are no longer held by the known-red ledger: retry.
+    Retry,
+    /// The ledger names another open fix task for them: wait for that one.
+    MoveTo(u64),
+    /// Still red with no open fix, or unknown: recovery decides.
+    Recover,
+}
+
+fn cancelled_fix_outcome(d: &Arc<Daemon>, w: &mason_engine::World, task: u64, blocker: u64) -> WaitEnd {
+    let Some(t) = w.tasks.get(&TaskId(task)) else {
+        return WaitEnd::Recover;
+    };
+    let tests = crate::repay::failing_tests(t.failure.as_deref().unwrap_or(""));
+    if tests.is_empty() {
+        return WaitEnd::Recover;
+    }
+    let Some(project) = d.project(t.project).map(|p| p.id.clone()) else {
+        return WaitEnd::Recover;
+    };
+    let Ok(rows) = d.store.ledger() else {
+        return WaitEnd::Recover;
+    };
+    let now = crate::daemon::now_ms();
+    let mut moved = None;
+    for test in &tests {
+        let held: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r.test == *test
+                    && r.expires_at > now
+                    && (r.project.is_empty() || r.project == project)
+            })
+            .collect();
+        if held.is_empty() {
+            continue;
+        }
+        let fix = held
+            .iter()
+            .filter(|r| r.source != "owner" && r.source != "flaky")
+            .filter_map(|r| r.fix_task)
+            .find(|n| {
+                *n != task
+                    && *n != blocker
+                    && w.tasks.get(&TaskId(*n)).is_some_and(|x| {
+                        !matches!(x.state, State::Landed | State::Canceled | State::Failed)
+                    })
+            });
+        match fix {
+            Some(n) => {
+                moved.get_or_insert(n);
+            }
+            None => return WaitEnd::Recover,
+        }
+    }
+    moved.map_or(WaitEnd::Retry, WaitEnd::MoveTo)
+}
+
+/// Retry a waiting task as its `then` says; a refused retry goes to recovery.
+fn retry_after_wait(
+    d: &Arc<Daemon>,
+    w: &mason_engine::World,
+    task: u64,
+    blocker: u64,
+    then: Option<&str>,
+    message: Option<String>,
+) {
+    let latest = crate::http::latest_run(w, TaskId(task));
+    let then: Value = then
+        .and_then(|t| serde_json::from_str(t).ok())
+        .unwrap_or(Value::Null);
+    let to = match then["action"].as_str() {
+        Some("explore") => w
+            .tasks
+            .get(&TaskId(task))
+            .and_then(|t| crate::jobs::first_step_in(d, t, State::Exploring)),
+        Some("retry") => then["step"].as_str().map(String::from),
+        _ => None,
+    };
+    let message = message.or_else(|| {
+        then["note"]
+            .as_str()
+            .or(then["reason"].as_str())
+            .map(String::from)
+    });
+    let ask = crate::http::RetryAsk {
+        to,
+        message,
+        seen: Some(latest),
+        forget_red: true,
+        auto: false,
+        ..Default::default()
+    };
+    match crate::http::retry_task(d, task, ask) {
+        Ok((_, step)) => {
+            tracing::info!(task, blocker, %step, "retried: the task it waited for is settled")
+        }
+        Err(_) => {
+            tracing::info!(task, blocker, "the wait ended; the retry was refused");
+            // Nobody else will look at it now: recovery decides.
+            crate::recovery::on_stuck(d, TaskId(task), crate::recovery::Cause::GaveUp);
         }
     }
 }
