@@ -6270,6 +6270,16 @@ pub(crate) fn broker_with_waiting(dir: &Path, n: u64) -> Arc<Broker> {
     b
 }
 
+/// `used` gha units less those held by debt work (`owed` holders).
+fn gha_used_without_debt(holders: &[mason_scheduler::Holder], used: u32) -> u32 {
+    let debt: u32 = holders
+        .iter()
+        .filter(|h| h.owed)
+        .map(|h| h.needs.amounts.get(GHA).copied().unwrap_or(0))
+        .sum();
+    used.saturating_sub(debt)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
