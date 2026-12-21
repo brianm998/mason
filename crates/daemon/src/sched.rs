@@ -1226,7 +1226,9 @@ impl Giver {
     fn with_debt_cap(&self, units: &BTreeMap<String, u32>) -> BTreeMap<String, u32> {
         let mut u = units.clone();
         if let (true, Some(n)) = (self.rank.is_debt(), units.get(GHA)) {
-            u.insert(mason_scheduler::GHA_DEBT.to_string(), *n);
+            // Never more than the pool holds, or the request could never be granted (#3390).
+            let cap = self.b.limit(mason_scheduler::GHA_DEBT).unwrap_or(*n);
+            u.insert(mason_scheduler::GHA_DEBT.to_string(), (*n).min(cap));
         }
         u
     }
@@ -1331,7 +1333,7 @@ impl Drop for Lease {
 
 /// Where a task stands in the pipeline, for ranking a `mason run` made on its
 /// behalf.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     /// Steps left, for display; they do not order anything.
     pub steps_remaining: u32,
@@ -1339,6 +1341,8 @@ pub struct Standing {
     /// When the task was first admitted, in ms (#1273): the place every request of the task
     /// holds in every queue, among work of its priority.
     pub started_at: u64,
+    /// The task fixes a red on the base: its requests go ahead of all other pipeline work.
+    pub red_fix: bool,
 }
 
 /// The origin of a request made by a person at a terminal (s552).
@@ -3310,7 +3314,10 @@ impl Broker {
                 .set_capacity(name, DEFAULT_DEBT_CAP_UNITS, Kind::Pool);
             st.pools.insert(name.to_string());
         }
-        amounts.insert(name.to_string(), gha);
+        // Clamped to the pool: an adopted run with more units than the pool is counted at the
+        // pool's size, not left to wait forever (#3390).
+        let cap = st.ledger.capacity(name).map_or(gha, |c| c.units);
+        amounts.insert(name.to_string(), gha.min(cap));
     }
 
     /// Count, as held, the runner units of every remote run whose record says it is still in
@@ -4768,10 +4775,16 @@ impl Broker {
                 (s.steps_remaining, s.priority, s.started_at)
             });
             let rank = Rank::new(false, steps, priority, started, st.rank_seq, false);
+            let red = standing.is_some_and(|s| s.red_fix);
             // A develop step's ad-hoc run ranks after test steps and landings that want the
-            // same units, whatever its task's age (#1955).
-            if standing.is_some() && origin == Some(TASK_ORIGIN) {
-                rank.debt().check()
+            // same units, whatever its task's age (#1955); a red fix's runs go ahead of all.
+            if red && origin == Some(TASK_ORIGIN) {
+                rank.red_fix().check()
+            } else if red {
+                rank.red_fix()
+            } else if standing.is_some() && origin == Some(TASK_ORIGIN) {
+                // Task work after test steps, not a debt payment (#3390).
+                rank.after_tests().check()
             } else {
                 rank
             }
@@ -8325,6 +8338,73 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_run_holds_no_debt_share_and_an_ad_hoc_run_still_ranks_after_test_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 8, 1, 0);
+        b.set_landing_units(0);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 2);
+        let step = Rank::new(false, 0, 0, 1, 1, false);
+        let ad_hoc = Rank::new(false, 0, 0, 1, 2, false).after_tests().check();
+        assert!(!ad_hoc.is_debt(), "task work is no debt payment");
+        assert!(step < ad_hoc, "it still goes after test steps");
+        let lease = b
+            .try_acquire_beside(TaskId(1), "t1 test", step, Needs::of(&[("gha", 8)]))
+            .unwrap();
+        let used = lock(&b.st).ledger.snapshot().used;
+        assert_eq!(used.get("gha"), Some(&8));
+        assert_eq!(used.get(mason_scheduler::GHA_DEBT), None);
+        let giver = lease.giver();
+        assert_eq!(giver.with_debt_cap(&BTreeMap::from([("gha".to_string(), 8)])).get("gha-debt"), None);
+        drop(lease);
+        let lease = b
+            .try_acquire_beside(TaskId(2), "t2 ad hoc", ad_hoc, Needs::of(&[("gha", 8)]))
+            .unwrap();
+        let used = lock(&b.st).ledger.snapshot().used;
+        assert_eq!(used.get(mason_scheduler::GHA_DEBT), None);
+        drop(lease);
+    }
+
+    #[test]
+    fn a_debt_share_is_clamped_to_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 16, 1, 0);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 2);
+        let debt = Rank::new(false, 0, 0, 1, 1, false).debt();
+        let lease = b
+            .try_acquire_beside(TaskId(1), "debt", debt, Needs::of(&[("gha", 2)]))
+            .unwrap();
+        let giver = lease.giver();
+        let capped = giver.with_debt_cap(&BTreeMap::from([("gha".to_string(), 8)]));
+        assert_eq!(capped.get("gha-debt"), Some(&2));
+    }
+
+    #[test]
+    fn an_adopted_debt_run_larger_than_the_pool_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 16, 1, 0);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 2);
+        let record = dir.path().join("debt9.remote");
+        mason_step_host::registry::write_kv(
+            &record,
+            &[("sha", "abc".to_string()), ("collected", "0".to_string())],
+        )
+        .unwrap();
+        let h = crate::remote::RemoteHold {
+            key: "debt9-u-x".into(),
+            label: "debt9-u-x".into(),
+            units: BTreeMap::from([("gha".to_string(), 8)]),
+            record,
+            kind: "debt".into(),
+            ..Default::default()
+        };
+        b.adopt_remote(std::slice::from_ref(&h));
+        assert_eq!(
+            b.lease_units_of_adopted(&h.record).get("gha-debt"),
+            Some(&2)
+        );
+    }
+
+    #[test]
     fn a_promoted_lease_goes_ahead_of_task_work() {
         let dir = tempfile::tempdir().unwrap();
         let b = runner_broker(dir.path(), 1, 1, 0);
@@ -8340,6 +8420,7 @@ pub(crate) mod tests {
                 steps_remaining: 100,
                 priority: 3,
                 started_at: 1,
+                ..Default::default()
             }),
         );
         let task = {

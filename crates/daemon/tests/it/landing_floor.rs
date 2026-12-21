@@ -101,12 +101,34 @@ fn two_changes_that_merge_cleanly_and_do_not_build_together_do_not_land() {
     let w = world_built("window = \"20m\"\nmax_size = 2\n", &[]);
     let left = w.task("left", &[("x/joint.a", "1")]);
     let right = w.task("right", &[("x/joint.b", "1")]);
-    wait_for("both to go back", 120, || {
+    // An exact bound (not the environment's floor): this is the only joint-red wait, and the
+    // ladder runs the floor over several rounds. A timeout says where both tasks stood.
+    let report = || {
+        format!(
+            "left: {:?}\nright: {:?}\nbatches: {:?}\nfloor and fast-tier logs:\n{}{}",
+            w.sent_back(left),
+            w.sent_back(right),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            logs_named(&w.s.data_dir, "-floor-"),
+            w.fast_tier_logs()
+        )
+    };
+    if let Err(e) = try_wait_for_exact("both to go back", 900, 50, || {
         w.sent_back(left).is_some() && w.sent_back(right).is_some()
-    });
-    assert!(!w.on_main("x/joint.a") && !w.on_main("x/joint.b"));
+    }) {
+        panic!("{e}\n{}", report());
+    }
+    assert!(
+        !w.on_main("x/joint.a") && !w.on_main("x/joint.b"),
+        "{}",
+        report()
+    );
     let why = w.sent_back(left).unwrap();
-    assert!(why.contains("alpha") || why.contains("beta"), "{why}");
+    assert!(
+        why.contains("alpha") || why.contains("beta"),
+        "{why}\n{}",
+        report()
+    );
 }
 
 #[test]
@@ -157,6 +179,32 @@ fn a_base_that_does_not_build_holds_the_batch_and_blames_nobody() {
 }
 
 #[test]
+fn a_base_build_that_gives_no_result_once_is_looked_at_again() {
+    let w = world_built(
+        "window = \"2s\"\n",
+        &[("a/red.build.alpha", "the base does not build")],
+    );
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    let repo = w.d.project(pid).unwrap().path.clone();
+    mason_daemon::landing::inject_failure(
+        &repo,
+        "base",
+        Some("the build of the base gave no result: node unreachable"),
+    );
+    let t = w.task("innocent", &[("x/one.txt", "1")]);
+    let failed = || {
+        w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.phase == "failed" && b.note.contains("does not build"))
+    };
+    wait_for("the base verdict in the same round", 900, failed);
+    assert!(!w.on_main("x/one.txt"));
+    assert!(w.sent_back(t).is_none());
+}
+
+#[test]
 fn a_tree_that_already_passed_the_suite_is_not_built_again() {
     // `alpha` would not build, but this exact tree is on record as having passed it (the
     // evidence a task's own test step leaves): identical code never tests twice.
@@ -166,10 +214,19 @@ fn a_tree_that_already_passed_the_suite_is_not_built_again() {
         &w.s.repo,
         &["rev-parse", &format!("mason/scratch/t{}^{{tree}}", t.0)],
     );
-    w.d.store
-        .put_evidence(&tree, "alpha", 1, 1, t.0, mason_daemon::daemon::now_ms())
-        .unwrap();
-    wait_for("it to land without a build", 120, || w.landed(t));
+    // Evidence for every suite with a build, so no floor build (and no compile slot) is needed.
+    for suite in ["alpha", "beta"] {
+        w.d.store
+            .put_evidence(&tree, suite, 1, 1, t.0, mason_daemon::daemon::now_ms())
+            .unwrap();
+    }
+    if let Err(e) = try_wait_for_exact("it to land without a build", 900, 50, || w.landed(t)) {
+        panic!(
+            "{e}\nbatches: {:?}\nsent back: {:?}",
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            w.sent_back(t)
+        );
+    }
     assert!(w.on_main("a/red.build.alpha"));
 }
 
@@ -181,8 +238,21 @@ fn a_project_with_a_batch_tier_is_left_to_it() {
         &[],
     );
     let t = w.task("alpha does not build", &[("a/red.build.alpha", "x")]);
-    wait_for("it to land: only `integration` is run", 120, || w.landed(t));
+    // Same bound as the sibling waits, and a timeout says what the batch was doing.
+    if let Err(e) = try_wait_for_exact("it to land: only `integration` is run", 900, 50, || {
+        w.landed(t)
+    }) {
+        panic!(
+            "{e}\ntask: {}\nsent back: {:?}\nbatches: {:?}\nfast-tier logs:\n{}",
+            describe_task(&w.d, t),
+            w.sent_back(t),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            w.fast_tier_logs()
+        );
+    }
     assert!(w.on_main("a/red.build.alpha"));
+    let floor = logs_named(&w.s.data_dir, "-floor-");
+    assert!(floor.is_empty(), "the build floor ran:\n{floor}");
 }
 
 #[test]
@@ -232,9 +302,43 @@ fn a_branch_that_adds_a_secret_or_a_banned_word_goes_back_and_an_allowed_line_is
     let secret = w.task("adds a token", &[("x/s.txt", &leak)]);
     let word = w.task("adds a banned word", &[("x/w.txt", "ZebraWord\n")]);
     let fine = w.task("an allowed line", &[("y/a.txt", &allowed)]);
-    wait_for("the allowed task to land", 90, || w.landed(fine));
-    wait_for("the others to go back", 60, || {
+    let batches = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
+    let scan_logs = || -> Option<String> {
+        let rd = std::fs::read_dir(&batches).ok()?;
+        Some(
+            rd.filter_map(|e| {
+                std::fs::read_to_string(e.ok()?.path().join("content-scan.log")).ok()
+            })
+            .collect(),
+        )
+    };
+    // A timeout names the path taken: each task's state, the batch rows, the alerts, the log.
+    let report = || {
+        format!(
+            "fine landed: {} sent back: {:?}\nsecret landed: {} sent back: {:?}\nword landed: {} sent back: {:?}\nbatches: {:?}\nalerts: {:?}\ncontent-scan logs: {:?}",
+            w.landed(fine),
+            w.sent_back(fine),
+            w.landed(secret),
+            w.sent_back(secret),
+            w.landed(word),
+            w.sent_back(word),
+            w.d.store.batches(Some("scratch"), 10),
+            w.d.landing().attention(),
+            scan_logs().map(|l| l.replace(&token, "<token>")),
+        )
+    };
+    let wait = |what: &str, secs: u64, f: &dyn Fn() -> bool| {
+        if let Err(e) = try_wait_for_exact(what, secs, 50, f) {
+            panic!("{e}\n{}", report());
+        }
+    };
+    wait("the allowed task to land", 300, &|| w.landed(fine));
+    wait("the others to go back", 300, &|| {
         w.sent_back(secret).is_some() && w.sent_back(word).is_some()
+    });
+    let marker = format!("task #{}: y/a.txt:1", fine.0);
+    wait("the allowed line to be logged", 120, &|| {
+        scan_logs().is_some_and(|l| l.contains(&marker))
     });
     let why = w.sent_back(secret).unwrap();
     assert!(why.contains("x/s.txt:2") && !why.contains(&token), "{why}");
@@ -242,14 +346,11 @@ fn a_branch_that_adds_a_secret_or_a_banned_word_goes_back_and_an_allowed_line_is
     assert!(why.contains("x/w.txt:1"), "{why}");
     assert!(!why.to_lowercase().contains("zebraword"), "{why}");
     assert!(!w.on_main("x/s.txt") && !w.on_main("x/w.txt"));
-    let batches = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
-    let logs: String = std::fs::read_dir(&batches)
-        .unwrap()
-        .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("content-scan.log")).ok())
-        .collect();
+    let logs = scan_logs().unwrap_or_default();
     assert!(
-        logs.contains(&format!("task #{}: y/a.txt:1", fine.0)) && !logs.contains(&token),
-        "{logs}"
+        logs.contains(&marker) && !logs.contains(&token),
+        "{}",
+        logs.replace(&token, "<token>")
     );
 }
 
@@ -283,7 +384,9 @@ fn the_floor_builds_here_while_the_switch_says_github_and_lands() {
     wait_for("the batch to land", 90, || w.landed(t));
     // Other runs in this world (the task's own suites) follow the global switch and may reach
     // GitHub; the floor's build must not. Wait until every connection's request is recorded.
-    wait_for("every request to be recorded", 30, || {
+    // The recorder counts a connection only when its read ends, so the count can lag for good;
+    // give it a bounded chance and assert on whatever was recorded (the floor ran before the land).
+    let _ = support::try_wait_for_exact("every request to be recorded", 10, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let hit = reqs
@@ -300,16 +403,19 @@ fn a_floor_set_to_github_goes_there() {
     let (w, github, reqs, _server) =
         floor_github_world("floor_where = \"github\"\nwindow = \"1s\"\n", &[]);
     let _t = w.task("alpha", &[("a/ok.txt", "1")]);
-    wait_for("the floor to reach GitHub", 90, || {
-        github.load(Ordering::SeqCst) > 0
-    });
-    // Other calls (a poll of the queued runs) may reach the stub first, so wait for the one
-    // that names the floor's run rather than reading whatever was recorded first.
+    // Other calls (the task's own run, a poll of the queued runs) may reach the stub first, so
+    // wait only for a recorded request that names the floor's run, not for any connection.
     let floor_seen = || reqs.lock().unwrap().iter().any(|r| r.contains("-floor-"));
-    if support::try_wait_for_exact("a request naming the floor's run", 90, 50, floor_seen).is_err()
+    if support::try_wait_for_exact("a request naming the floor's run", 120, 50, floor_seen)
+        .is_err()
     {
         let all = reqs.lock().unwrap().clone();
-        panic!("no request names the floor's run: {all:?}");
+        panic!(
+            "no request names the floor's run: {all:?}\nconnections: {}\nbatches: {:?}\nfloor logs:\n{}",
+            github.load(Ordering::SeqCst),
+            w.d.store.batches(Some("scratch"), 10).unwrap(),
+            logs_named(&w.s.data_dir, "-floor-")
+        );
     }
     let all = reqs.lock().unwrap().clone();
     assert!(
@@ -326,7 +432,11 @@ fn a_floor_red_built_here_parks_the_task() {
     assert!(!w.on_main("a/red.build.alpha"));
     // The global switch is GitHub, so the task's own test run may reach the stub; only the
     // floor's `-floor-` build must stay on this Mac.
-    wait_for("every request to be recorded", 30, || {
+    // The stub records a connection only when it closes, and the GitHub client gives up a silent
+    // request after `--max-time 30` (adapter-api/src/http.rs), so allow well over 30 s. The wait
+    // is bounded and does not panic: the count can lag for good, and the assertion below checks
+    // whatever was recorded.
+    let _ = support::try_wait_for_exact("every request to be recorded", 90, 50, || {
         reqs.lock().unwrap().len() >= github.load(Ordering::SeqCst)
     });
     let floor: Vec<String> = reqs

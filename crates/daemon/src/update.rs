@@ -3412,12 +3412,13 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                         let msg = format!(
                             "the replacement to {what} failed: {why}; the waiting update to {holding} goes ahead"
                         );
+                        // The alert goes first, so whoever sees `error` also sees it.
+                        Runtimes::new(&d.cfg.data_dir).leave_alert(&msg);
                         st.log.push(msg.clone());
                         st.error = Some(msg.clone());
                         st.target = Some(holding.clone());
                         st.replacing = false;
                         drop(st);
-                        Runtimes::new(&d.cfg.data_dir).leave_alert(&msg);
                         tracing::warn!("{msg}");
                         said.clear();
                     }
@@ -4547,6 +4548,47 @@ mod tests {
         let mut bad = cand("new", 5, &["a"]);
         bad.bad = true;
         let d = decide("old", Some("new"), &log, 3 * 60_000, None, &[bad], None);
+        assert!(!matches!(d, Decision::RollBack { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn a_build_that_never_reaches_the_milestones_is_never_healthy_and_never_comes_back() {
+        // A build that fails before the store opens records no milestone: not healthy even with a
+        // zero delay, however late it is.
+        assert_eq!(healthy_due(&[], 0, u64::MAX / 2, Duration::ZERO), None);
+        // Three starts, none healthy: the short rule rolls back to the old build.
+        let log = crashed("new");
+        assert_eq!(
+            plain("new", Some("old"), &log, 3 * 60_000),
+            Decision::RollBack {
+                from: "new".into(),
+                to: "old".into()
+            }
+        );
+        // Afterwards the old build runs and its crashes never send it back to the bad build.
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        rt.set_current("old").unwrap();
+        rt.set_current("new").unwrap();
+        rt.mark_bad("new");
+        rt.roll_back_to("old").unwrap();
+        assert_ne!(rt.previous().as_deref(), Some("new"));
+        let mut cands = vec![Candidate {
+            sha: "new".into(),
+            ready: true,
+            bad: true,
+            compat: None,
+        }];
+        cands.extend(rt.candidates("old").into_iter().filter(|c| c.sha != "new"));
+        let d = decide(
+            "old",
+            rt.previous().as_deref(),
+            &crashed("old"),
+            3 * 60_000,
+            None,
+            &cands,
+            None,
+        );
         assert!(!matches!(d, Decision::RollBack { .. }), "{d:?}");
     }
 

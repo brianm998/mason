@@ -303,6 +303,14 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k(
+        "red_pause_max_s",
+        "limits",
+        Int(0, NOLIM),
+        "10800",
+        Plain,
+        Live,
+    ),
     k("stuck_after_h", "limits", Int(0, NOLIM), "6", Plain, Live),
     k("small_run_s", "limits", Int(0, NOLIM), "180", Plain, Live),
     // -- Testing and builds

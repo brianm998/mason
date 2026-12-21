@@ -419,6 +419,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     })
                     .collect(),
                 remote: crate::remote_runs::open_of(&d.cfg.hosts_dir(), t.id.0, now),
+                stale_polls: crate::remote_runs::polled_stale_of(&d.cfg.hosts_dir(), t.id.0, now)
+                    .into_iter()
+                    .map(|(id, _, age)| (id, age))
+                    .collect(),
             });
             // A landing's CI time in which jobs completed; only a CI started in this landing
             // state counts.
@@ -1098,6 +1102,8 @@ pub fn on_start(d: &Arc<Daemon>) {
         .and_then(|v| v.last().map(|r| r.kind.clone()));
     crate::takeover_cost::served(d, previous.as_deref());
     let _ = d.store.add_health("start", "", None, "", now_ms());
+    // One-shot: flaky rows a dead shard left (task 3433); harmless to repeat.
+    crate::massflake::cleanup(d, crate::massflake::MASS_FLAKE);
     // A session that was running when the daemon stopped did not finish: end it.
     for s in d.store.open_owner_sessions().unwrap_or_default() {
         if s.kind == KIND && s.adapter_session.is_empty() && s.turns == 0 {
@@ -1317,14 +1323,8 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     let project = project.clone();
     let wt = make_checkout(d, sid, &project);
     let (_, eff) = crate::jobs::session_agent_for(d, &project);
-    let tier = if severe {
-        mason_definition::tiers::Tier::Deep
-    } else {
-        mason_definition::tiers::Tier::Light
-    };
-    let mapped = eff
-        .mapping
-        .entry(tier, mason_definition::tiers::Level::default());
+    let use_name = if severe { "health-severe" } else { "health" };
+    let mapped = crate::tier_uses::entry(&eff, use_name);
     let adapter = crate::jobs::adapter_for(d, &project, &wt);
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
     // One session; run again (`n` 1) when an active challenge refuted its verdict (task 2272).
@@ -1349,6 +1349,16 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
         let mut spec = SessionSpec::new(StepKind::Health, text, &wt);
         spec.model = mapped.model.clone();
         spec.effort = mapped.effort.clone();
+        if n == 0 {
+            crate::tier_uses::record(
+                d,
+                use_name,
+                0,
+                project.agent().provider.name(),
+                &spec.model,
+                &spec.effort,
+            );
+        }
         spec.env = project.agent_env.clone();
         spec.env.retain(|(k, _)| k != "MASON_TASK");
         spec.tool_timeout = Duration::from_secs(120);
@@ -1449,7 +1459,7 @@ fn run_session(d: &Arc<Daemon>, sid: u64, text: &str, severe: bool, now: u64) {
     // A verdict an active challenge refuted goes to the owner, whatever the second one says.
     if waits || refuted {
         // The session stays open for the owner, who can write in it.
-        let _ = d.store.set_owner_session_state(sid, "open", now);
+        let _ = d.store.keep_owner_session_open(sid, now);
         d.poke();
     } else {
         end_session(d, sid);

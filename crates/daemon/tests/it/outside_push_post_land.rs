@@ -79,6 +79,8 @@ fn an_outside_push_runs_the_post_land_suites_for_its_range() {
     // The first look only notes where the base is.
     assert!(pass_at(&w.d, T0).is_empty());
     w.s.push_files(&[("a/x.txt", "1\n")], "hand merge");
+    // The fetch interval has run out: the watch sees the push.
+    sh(&w.s.repo, &["fetch", "-q", "--prune", "origin"]);
     // A new tip stands for the grace first: a landing may still be recording its head.
     assert!(pass_at(&w.d, T0 + 1).is_empty());
     assert!(pass_at(&w.d, T0 + GRACE_MS).is_empty());
@@ -97,6 +99,8 @@ fn its_reds_enter_the_ledger_with_one_fix_task_per_signature() {
     let w = world();
     assert!(pass_at(&w.d, T0).is_empty());
     w.s.push_files(&[("a/red.many", "x\n")], "hand merge that breaks it");
+    // The fetch interval has run out: the watch sees the push.
+    sh(&w.s.repo, &["fetch", "-q", "--prune", "origin"]);
     assert!(pass_at(&w.d, T0 + 1).is_empty());
     let ran = pass_at(&w.d, T0 + 1 + GRACE_MS);
     assert_eq!(ran.len(), 1, "{ran:?}");
@@ -143,6 +147,8 @@ fn a_landing_push_is_not_run_twice() {
     assert!(pass_at(&w.d, T0 + 2 + GRACE_MS).is_empty());
     // A push beside it is outside, and is run once.
     w.s.push_files(&[("a/y.txt", "2\n")], "hand merge");
+    // The fetch interval has run out: the watch sees the push.
+    sh(&w.s.repo, &["fetch", "-q", "--prune", "origin"]);
     assert!(pass_at(&w.d, T0 + 3 + GRACE_MS).is_empty());
     assert_eq!(pass_at(&w.d, T0 + 4 + 2 * GRACE_MS).len(), 1);
     assert!(pass_at(&w.d, T0 + 5 + 2 * GRACE_MS).is_empty());

@@ -145,6 +145,16 @@ fn landing_commits(
     made
 }
 
+/// The notes `suite` wrote: those that start with its name and a colon.
+fn suite_notes(notes: &[String], suite: &str) -> Vec<String> {
+    let lead = format!("{suite}:");
+    notes
+        .iter()
+        .filter(|n| n.starts_with(&lead))
+        .cloned()
+        .collect()
+}
+
 /// The reds of a post-land run at `tip` go into the ledger, with one fix task per (suite, error
 /// signature). Returns the tasks, each once.
 pub fn record_red(
@@ -156,7 +166,6 @@ pub fn record_red(
 ) -> Vec<u64> {
     let now = now_ms();
     let output = r.notes.join("\n");
-    let fallback = crate::base_fix_once::first_error(&r.notes);
     let mut fixes: Vec<u64> = vec![];
     for suite in &r.failed {
         if r.timed_out.contains(suite) {
@@ -172,6 +181,9 @@ pub fn record_red(
                     .collect()
             })
             .unwrap_or_default();
+        // The run's notes are one entry per suite, led by its name: a suite takes its own first
+        // error, never another suite's.
+        let fallback = crate::base_fix_once::first_error(&suite_notes(&r.notes, suite));
         let tests = if tests.is_empty() {
             vec!["build".to_string()]
         } else {
@@ -215,7 +227,10 @@ pub fn record_red(
                 },
             ));
             let why = format!("`{suite}` red at {} (outside push)", short(tip));
-            let fix = crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body);
+            let fix = crate::base_fix_once::join_existing_fix(d, pid, project, &group, tip, 0, &why)
+                .or_else(|| {
+                    crate::base_fix_once::file_or_join(d, pid, suite, &error, tip, 0, &why, &body)
+                });
             if let Some(n) = fix {
                 for t in &group {
                     let _ = d.store.ledger_set_fix(suite, t, n);
@@ -268,14 +283,27 @@ pub fn pass_at(d: &Arc<Daemon>, now: u64) -> Vec<Ran> {
     out
 }
 
+/// Whether a fetch that started at `last` is recent enough, at `now`, that another is not
+/// wanted: the poll shares it.
+pub fn fetched_within(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    age: std::time::Duration,
+) -> bool {
+    last.is_some_and(|started| now.saturating_duration_since(started) < age)
+}
+
 fn watch(
     d: &Arc<Daemon>,
     pid: mason_core::ProjectId,
     p: &crate::config::ProjectCfg,
     now: u64,
 ) -> Option<Ran> {
-    let _ = d.fetch_remote(pid);
-    let tip = git::rev_parse(&p.path, &p.base_ref()).ok()?;
+    // The definition watcher fetches every `fetch_interval`; this pass shares that fetch.
+    let _ = d.fetch_remote_if_older_than(pid, d.cfg.fetch_interval);
+    // The ref files say the tip without a process; git is asked only when they cannot.
+    let tip = crate::file_hold::read_ref(&p.path, &p.base_ref())
+        .or_else(|| git::rev_parse(&p.path, &p.base_ref()).ok())?;
     let mut w = d.landing.outside_watch(pid);
     let save = |w: &Watch| d.landing.set_outside_watch(pid, w.clone());
     // An alert stands while the ledger still holds a red seen at its tip.
@@ -292,7 +320,7 @@ fn watch(
         }
     }
     // The first look, or a rewritten history: nothing to judge, only a place to start from.
-    if w.last.is_empty() || !git::is_ancestor(&p.path, &w.last, &tip) {
+    if w.last.is_empty() || (w.last != tip && !git::is_ancestor(&p.path, &w.last, &tip)) {
         w.last = tip;
         w.noticed = None;
         w.tries = 0;
@@ -393,6 +421,45 @@ mod tests {
     fn a_test_without_a_block_takes_the_runs_first_error() {
         let g = signatures(&names(&["x", "y"]), "", "error: boom");
         assert_eq!(g, vec![("error: boom".to_string(), names(&["x", "y"]))]);
+    }
+
+    #[test]
+    fn a_suite_with_no_test_names_takes_its_own_first_error_not_another_suites() {
+        let notes = vec![
+            "cargo-workspace: test result: ok. 4 passed; 0 failed".to_string(),
+            "exit-scripts-landing: s12 exited 1\nerror: no such file".to_string(),
+        ];
+        let own = suite_notes(&notes, "exit-scripts-landing");
+        assert_eq!(own.len(), 1);
+        assert_eq!(
+            crate::base_fix_once::first_error(&own),
+            "error: no such file"
+        );
+        assert!(suite_notes(&notes, "lint").is_empty());
+    }
+
+    #[test]
+    fn one_fetch_per_project_per_pass() {
+        use std::time::{Duration, Instant};
+        // Nine projects, many passes inside one fetch interval: each project is fetched once, by
+        // whoever comes first; the later passes (and the other callers) share that fetch.
+        let every = Duration::from_secs(120);
+        let t0 = Instant::now();
+        let mut last: Vec<Option<Instant>> = vec![None; 9];
+        let mut fetches = 0;
+        for pass in 0..10u64 {
+            let now = t0 + Duration::from_secs(10 * pass);
+            for l in last.iter_mut() {
+                if !fetched_within(*l, now, every) {
+                    fetches += 1;
+                    *l = Some(now);
+                }
+            }
+        }
+        assert_eq!(fetches, 9);
+        // Past the interval the next pass fetches again, once per project.
+        let later = t0 + Duration::from_secs(10 * 9 + 120);
+        assert!(last.iter().all(|l| !fetched_within(*l, later, every)));
     }
 
     #[test]

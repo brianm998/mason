@@ -336,7 +336,8 @@ fn class_marker(class: &str, base: &str) -> String {
 
 /// Does a grouped fix task's body list `test`?
 fn lists_test(t: &Task, test: &str) -> bool {
-    t.title.contains(" fail on ") && t.body.contains(&format!("\n- `{test}`\n"))
+    (t.title.contains(" fail on ") || crate::redfix::signature_of(&t.body).is_some())
+        && t.body.contains(&format!("\n- `{test}`\n"))
 }
 
 pub(crate) fn short(sha: &str) -> &str {
@@ -348,7 +349,7 @@ pub(crate) fn existing_fix(c: &Ctx, test: &str) -> Option<Fix> {
     existing_fix_in(&c.d, c.project_id, &c.project.id, test)
 }
 
-fn existing_fix_in(
+pub(crate) fn existing_fix_in(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     project: ProjectId,
     project_name: &str,
@@ -555,10 +556,15 @@ pub(crate) fn storm_task(
          limit of {limit} automatic filings, so they are one task instead of one each:\n\n{}\n\n\
          Each fails at the base without any task's change; tasks that hit them are excused until \
          this lands. Names that join this storm after this task was filed are in the known-red \
-         ledger with this task as their fix.\n\n{marker}\n\nCommand at the base (`{step}`):\n```\n{cmd}\n```\n\n\
+         ledger with this task as their fix.\n\n{marker}\n{red}\n\nCommand at the base (`{step}`):\n```\n{cmd}\n```\n\n\
          Output tail:\n```\n{log_tail}\n```\n\nFiled by the known-red filer's storm brake ({filer}).",
         all.len(),
-        lines.join("\n")
+        lines.join("\n"),
+        red = if filer == "basecheck" {
+            crate::redfix::mark_line(&crate::redfix::signature(step, base))
+        } else {
+            String::new()
+        },
     );
     let a = d
         .emit(EventKind::TaskFiled {
@@ -701,7 +707,8 @@ pub fn with_regression_note(body: String) -> String {
 
 /// One fix for `tests`, which failed together at one base (s512): a task already open for
 /// any of them, or for their class at this base, or one new urgent task naming all of them.
-/// Tests of different classes are filed separately by the caller.
+/// Tests of different classes are filed separately by the caller: each class is its own cause,
+/// as the known-red ceiling counts them.
 fn file_group(
     d: &std::sync::Arc<crate::daemon::Daemon>,
     s: &Seen,
@@ -765,14 +772,13 @@ fn file_group(
             "fail",
         ),
     };
-    let list = if tests.len() > 1 {
+    let list = {
         let lines: Vec<String> = tests.iter().map(|t| format!("- `{t}`")).collect();
         format!(
-            "\n\nThe tests, all of one class, to fix together:\n{}\n",
-            lines.join("\n")
+            "\n\nThe tests, all of one class, to fix together:\n{}\n\n{}\n",
+            lines.join("\n"),
+            crate::redfix::mark_line(&crate::redfix::signature(s.step, s.base))
         )
-    } else {
-        String::new()
     };
     let marker = class.as_ref().map_or(String::new(), |c| {
         format!("\n\n{}", class_marker(c, s.base))

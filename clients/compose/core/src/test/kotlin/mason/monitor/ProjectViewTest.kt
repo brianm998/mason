@@ -30,6 +30,14 @@ class ProjectViewTest {
         assertEquals(ProjectCardTone.ERROR, ProjectCardTone.of(card(level = "error")))
     }
 
+    @Test fun selfLabelHiddenWhenNamedMason() {
+        fun label(name: String, self: Boolean) = ProjectCardContent.of(card().copy(project = name, is_self = self), canAct = true).selfLabel
+        assertNull(label("mason", true))
+        assertNull(label("MASON", true))
+        assertEquals("MASON", label("pipeline", true))
+        assertNull(label("pipeline", false))
+    }
+
     @Test fun zeroCountsAreHidden() {
         assertEquals(listOf("developing"), ProjectCardContent.of(card(zero = true), true).tiles.map { it.state })
     }

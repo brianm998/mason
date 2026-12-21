@@ -249,6 +249,8 @@ struct Agg {
     cost: Option<f64>,
     attempts: u32,
     newest: u64,
+    /// Runs that reported any token figure.
+    with_tokens: u32,
 }
 
 fn plus(a: &mut Option<u64>, b: Option<u64>) {
@@ -267,6 +269,10 @@ impl Agg {
             self.cost = Some(self.cost.unwrap_or(0.0) + c);
         }
         self.attempts += 1;
+        if r.input.is_some() || r.output.is_some() || r.cache_read.is_some() || r.cache_create.is_some()
+        {
+            self.with_tokens += 1;
+        }
         self.newest = self.newest.max(r.at);
     }
 
@@ -291,6 +297,131 @@ impl Agg {
     }
 }
 
+impl Agg {
+    fn merge(&mut self, o: &Agg) {
+        plus(&mut self.input, o.input);
+        plus(&mut self.output, o.output);
+        plus(&mut self.cache_read, o.cache_read);
+        plus(&mut self.cache_write, o.cache_write);
+        if let Some(c) = o.cost {
+            self.cost = Some(self.cost.unwrap_or(0.0) + c);
+        }
+        self.attempts += o.attempts;
+        self.with_tokens += o.with_tokens;
+        self.newest = self.newest.max(o.newest);
+    }
+
+    /// Input plus output, the tokens a model is compared by.
+    fn total(&self) -> u64 {
+        self.input.unwrap_or(0) + self.output.unwrap_or(0)
+    }
+}
+
+/// Rows summed per model name (a row with no model under "(model not reported)").
+fn aggregate_by_model(rows: &[&UsageRun]) -> BTreeMap<String, Agg> {
+    let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    for r in rows {
+        let m = r
+            .model
+            .clone()
+            .unwrap_or_else(|| "(model not reported)".into());
+        by_model.entry(m).or_default().add(r);
+    }
+    by_model
+}
+
+/// The last 7 days of one adapter's models, by model name (task 3313): the same sums as the usage
+/// page's `by_model`, plus each model's share of the adapter's tokens and its average tokens per
+/// session over the runs that reported tokens.
+pub fn model_weeks(
+    d: &Daemon,
+    adapter: crate::config::Provider,
+    offered: &[String],
+) -> BTreeMap<String, mason_protocol::ProviderModelWeek> {
+    let now = now_secs();
+    let runs = d
+        .store
+        .usage_runs_since(now.saturating_sub(7 * DAY))
+        .unwrap_or_default();
+    let accounts = d.accounts.get();
+    let mine: Vec<&UsageRun> = runs
+        .iter()
+        .filter(|r| {
+            accounts
+                .iter()
+                .any(|a| a.name == r.account && a.adapter == adapter)
+        })
+        .collect();
+    // A run records the model's full name ("claude-opus-4-..."); a listed alias takes the runs
+    // whose name is it or contains it.
+    let mut merged: BTreeMap<String, Agg> = BTreeMap::new();
+    for (name, a) in aggregate_by_model(&mine) {
+        let key = offered
+            .iter()
+            .find(|o| **o == name)
+            .or_else(|| {
+                let n = name.to_lowercase();
+                offered
+                    .iter()
+                    .find(|o| !o.is_empty() && n.contains(&o.to_lowercase()))
+            })
+            .cloned()
+            .unwrap_or(name);
+        merged.entry(key).or_default().merge(&a);
+    }
+    model_weeks_of(&merged)
+}
+
+fn model_weeks_of(
+    by: &BTreeMap<String, Agg>,
+) -> BTreeMap<String, mason_protocol::ProviderModelWeek> {
+    let all: u64 = by.values().map(Agg::total).sum();
+    by.iter()
+        .map(|(k, a)| {
+            let share = if all == 0 {
+                0.0
+            } else {
+                a.total() as f64 * 100.0 / all as f64
+            };
+            let avg = if a.with_tokens == 0 {
+                0
+            } else {
+                a.total() / u64::from(a.with_tokens)
+            };
+            let w = mason_protocol::ProviderModelWeek {
+                sessions: a.attempts,
+                summary: format!(
+                    "{} sessions, {} tokens in/out, {:.0}% of this adapter, about {} per session",
+                    a.attempts,
+                    a.total(),
+                    share,
+                    avg
+                ),
+                has_input: a.input.is_some(),
+                input: a.input.unwrap_or(0),
+                has_output: a.output.is_some(),
+                output: a.output.unwrap_or(0),
+                has_cache: a.cache_read.is_some() || a.cache_write.is_some(),
+                cache_read: a.cache_read.unwrap_or(0),
+                cache_write: a.cache_write.unwrap_or(0),
+                has_cost: a.cost.is_some(),
+                cost_usd: a.cost.unwrap_or(0.0),
+                share_percent: share,
+                sessions_with_tokens: a.with_tokens,
+                avg_tokens_per_session: avg,
+            };
+            (k.clone(), w)
+        })
+        .collect()
+}
+
+pub(crate) fn no_sessions_week() -> mason_protocol::ProviderModelWeek {
+    mason_protocol::ProviderModelWeek {
+        summary: "no sessions in 7 days".into(),
+        ..Default::default()
+    }
+}
+
 fn tokens(
     rows: &[&UsageRun],
     period: &str,
@@ -298,15 +429,10 @@ fn tokens(
     title: &dyn Fn(u64) -> String,
 ) -> UsageTokens {
     let mut by_project: BTreeMap<String, Agg> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, Agg> = BTreeMap::new();
+    let by_model = aggregate_by_model(rows);
     let mut by_task: BTreeMap<u64, Agg> = BTreeMap::new();
     for r in rows {
         by_project.entry(r.project.clone()).or_default().add(r);
-        let m = r
-            .model
-            .clone()
-            .unwrap_or_else(|| "(model not reported)".into());
-        by_model.entry(m).or_default().add(r);
         by_task.entry(r.task).or_default().add(r);
     }
     let mut tasks: Vec<(u64, Agg)> = by_task.into_iter().collect();
@@ -350,9 +476,14 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
     (crate::adapter_registry::desc(a.adapter).bare)().usage_model(billing)
 }
 
-/// Does the account's adapter promise no usage windows at all (task 2195)? Then routing has no
-/// pressure figure for it.
+/// Does the account's adapter promise no usage windows at all (task 2195)? Routing can still
+/// derive a window from a configured spending limit.
 pub fn reports_no_usage(a: &crate::providers::Account) -> bool {
+    // A credits account with a prepaid amount has a window of its own: the amount spent this
+    // cycle (`pressure::credit_window`), so routing can weigh it like any other account.
+    if a.billing == crate::providers::Billing::Credits && a.monthly_credit_usd.is_some() {
+        return false;
+    }
     model_of(a).windows.is_empty()
 }
 
@@ -1010,6 +1141,17 @@ pub fn spawn_probe(d: &Arc<Daemon>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_credits_account_with_an_amount_has_usage_figures_but_a_bare_api_account_has_none() {
+        use crate::providers::{Account, Billing};
+        let mut c = Account::plain("k", crate::config::Provider::Claude, Billing::Credits);
+        assert!(super::reports_no_usage(&c));
+        c.monthly_credit_usd = Some(100.0);
+        assert!(!super::reports_no_usage(&c));
+        let api = Account::plain("a", crate::config::Provider::Claude, Billing::Api);
+        assert!(super::reports_no_usage(&api));
+    }
+
     #[test]
     fn a_subscription_codex_account_reports_usage_windows() {
         let a = crate::providers::Account::plain(

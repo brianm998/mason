@@ -1060,6 +1060,25 @@ impl Daemon {
         }
     }
 
+    /// [`Self::fetch_remote`] for a poller: skipped when a fetch of this repository (by any
+    /// caller) started less than `age` ago, so the loops that only watch for a moved remote
+    /// share one fetch instead of each making their own.
+    pub fn fetch_remote_if_older_than(
+        &self,
+        p: ProjectId,
+        age: std::time::Duration,
+    ) -> Result<(), String> {
+        let recent = {
+            let lock = self.fetch_lock(p);
+            let last = lock.lock().unwrap_or_else(|e| e.into_inner());
+            crate::outside_push::fetched_within(*last, std::time::Instant::now(), age)
+        };
+        if recent {
+            return Ok(());
+        }
+        self.fetch_remote(p)
+    }
+
     /// Projects whose fetches are failing: `(project, failing since ms, last error)`. Reads only the
     /// record; no git, no lock but its own.
     pub fn fetch_failing(&self) -> Vec<(ProjectId, u64, String)> {
@@ -1795,6 +1814,60 @@ impl Daemon {
                     .collect();
                 g.1.insert(acct, rows);
             }
+
+            // Read costs once per refresh, starting at the earliest applicable reset.
+            use crate::providers::Billing;
+            let since = self
+                .accounts
+                .iter()
+                .filter_map(|c| match c.billing {
+                    Billing::Credits if c.monthly_credit_usd.is_some() => {
+                        Some(crate::usage::cycle_start(now, c.cycle_day.unwrap_or(1)))
+                    }
+                    Billing::Api if c.monthly_budget_usd.is_some() => {
+                        Some(crate::usage::cycle_start(now, 1))
+                    }
+                    _ => None,
+                })
+                .min();
+            if let Some(runs) = since.and_then(|since| self.store.usage_runs_since(since).ok()) {
+                for c in &self.accounts {
+                    let costs = runs
+                        .iter()
+                        .filter(|r| r.account == c.name)
+                        .filter_map(|r| r.cost_usd.map(|cost| (r.at, cost)));
+                    // A credits account reports spend, not utilization: its prepaid amount is its window.
+                    let window = if let (crate::providers::Billing::Credits, Some(amount)) =
+                        (c.billing, c.monthly_credit_usd)
+                    {
+                        let day = c.cycle_day.unwrap_or(1);
+                        let start = crate::usage::cycle_start(now, day);
+                        let spent = costs
+                            .filter(|r| (start..=now).contains(&r.0))
+                            .map(|r| r.1)
+                            .sum();
+                        let mut window = crate::pressure::credit_window(now, day, amount, spent);
+                        window.label = "credit cycle".into();
+                        // Keep overages visible in the routing cache.
+                        if amount > 0.0 && spent > amount {
+                            window.used = spent / amount;
+                        }
+                        window
+                    } else if let (Billing::Api, Some(amount)) = (c.billing, c.monthly_budget_usd) {
+                        crate::pressure::spend_window(
+                            "monthly budget",
+                            now,
+                            crate::usage::cycle_start(now, 1),
+                            crate::usage::next_cycle(now, 1),
+                            amount,
+                            &costs.collect::<Vec<_>>(),
+                        )
+                    } else {
+                        continue;
+                    };
+                    g.1.entry(c.name.clone()).or_default().push(window);
+                }
+            }
         }
         g.1.get(&a.name).cloned().unwrap_or_default()
     }
@@ -1898,6 +1971,11 @@ impl Daemon {
                 // The store is read only for the account kinds whose cost depends on use.
                 let extra = crate::proxy::costs_extra(a, false)
                     || (crate::proxy::costs_extra(a, true) && self.account_past_limit(a));
+                let windows = if routed {
+                    self.routing_windows_of(a, now_s)
+                } else {
+                    vec![]
+                };
                 (
                     a.name.clone(),
                     crate::proxy::AccountState {
@@ -1906,12 +1984,8 @@ impl Daemon {
                         free: free.get(a.name.as_str()).copied().unwrap_or(0),
                         extra,
                         free_at,
-                        no_usage: crate::usage::reports_no_usage(a),
-                        windows: if routed {
-                            self.routing_windows_of(a, now_s)
-                        } else {
-                            vec![]
-                        },
+                        no_usage: windows.is_empty() && crate::usage::reports_no_usage(a),
+                        windows,
                     },
                 )
             })
@@ -1920,32 +1994,46 @@ impl Daemon {
 
     /// The accounts that hold: name -> why (any hold kind).
     fn proxy_holds(&self) -> std::collections::HashMap<String, (String, Option<u64>)> {
+        let now = now_ms();
         self.store
             .account_holds()
             .unwrap_or_default()
             .into_iter()
+            // A hold whose reset has passed is open; skipping its account would keep any task
+            // from reaching the gate that clears it (the expired-hold deadlock).
+            .filter(|h| crate::holds::in_force(h, now))
             .map(|h| {
-                let why = crate::holds::describe_with(&h, now_ms(), self.probes.owner(&h.account));
+                let why = crate::holds::describe_with(&h, now, self.probes.owner(&h.account));
                 (h.account, (why, h.until_ms))
             })
             .collect()
     }
 
-    /// The proxy's answer for one queued task.
-    pub fn proxy_choice(&self, w: &mason_engine::World, t: &Task) -> crate::proxy::Choice {
+    /// Routing inputs for a single task, with window and pace calculations as of `now_s`.
+    pub fn proxy_states_at(
+        &self,
+        w: &mason_engine::World,
+        t: &Task,
+        now_s: u64,
+    ) -> std::collections::BTreeMap<String, crate::proxy::AccountState> {
         let free: std::collections::HashMap<&str, u32> = self
             .accounts
             .iter()
             .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
             .collect();
-        let st = self.proxy_states(
+        self.proxy_states(
             t,
             &free,
             &self.proxy_holds(),
-            crate::usage::now_secs(),
+            now_s,
             &mut Default::default(),
             w,
-        );
+        )
+    }
+
+    /// The proxy's answer for one queued task.
+    pub fn proxy_choice(&self, w: &mason_engine::World, t: &Task) -> crate::proxy::Choice {
+        let st = self.proxy_states_at(w, t, crate::usage::now_secs());
         crate::proxy::select(&self.accounts, &st, &self.proxy_request(t))
     }
 
@@ -1960,19 +2048,7 @@ impl Daemon {
         to: Option<&str>,
         force: bool,
     ) -> Result<String, String> {
-        let free: std::collections::HashMap<&str, u32> = self
-            .accounts
-            .iter()
-            .map(|a| (a.name.as_str(), self.llm_free(w, &a.name)))
-            .collect();
-        let st = self.proxy_states(
-            t,
-            &free,
-            &self.proxy_holds(),
-            crate::usage::now_secs(),
-            &mut Default::default(),
-            w,
-        );
+        let st = self.proxy_states_at(w, t, crate::usage::now_secs());
         crate::moves::pick(&self.accounts, &st, &self.proxy_request(t), from, to, force)
     }
 
@@ -2023,7 +2099,7 @@ impl Daemon {
     /// count of the project's `run_check` and test-suite requests that wait, and the limit.
     /// Tasks already admitted are not asked; an urgent one is never held.
     pub fn check_hold(&self, w: &mason_engine::World, t: &Task) -> Option<(usize, u32)> {
-        if t.priority == Priority::Urgent {
+        if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         let def = self.current_def(t.project);
@@ -2047,7 +2123,7 @@ impl Daemon {
     /// (`verify = "after"`, #1673)? Says why. An urgent task (the fix) is never held; tasks
     /// already started are not asked.
     pub fn post_land_admission_hold(&self, t: &Task) -> Option<String> {
-        if t.priority == Priority::Urgent {
+        if t.priority == Priority::Urgent || crate::redfix::is_red_fix(t) {
             return None;
         }
         self.landing.post_land_hold(t.project).map(|h| h.reason)
@@ -2110,6 +2186,10 @@ impl Daemon {
                 let name = self.project(t.project).map_or("", |p| p.id.as_str());
                 crate::attention::paused(self, name, crate::attention::What::Claim).is_none()
             })
+            // A project with a live red fix admits nothing else until it is on the base, or
+            // the pause's cap passes (`red_pause_max_s`). The fix itself passes every hold
+            // below, whatever its priority.
+            .filter(|t| crate::redlane::hold_for(self, w, t, now_ms()).is_none())
             // A project whose last post-land run was red admits nothing new but the fix (an
             // urgent task); tasks already started go on (#1673).
             .filter(|t| self.post_land_admission_hold(t).is_none())
@@ -2179,6 +2259,7 @@ impl Daemon {
             steps_remaining: mason_definition::graph::steps_remaining(&def, &t.step),
             priority: t.priority as u8,
             started_at: crate::blockers::ranked_start(&w, t, self.unblock_credit_ms),
+            red_fix: crate::redfix::is_red_fix(t),
         })
     }
 
@@ -2216,8 +2297,10 @@ impl Daemon {
         let landing = def
             .step(step)
             .is_some_and(|s| s.kind == mason_definition::StepType::Landing);
-        if landing {
-            rank.landing()
+        let rank = if landing { rank.landing() } else { rank };
+        // A red fix's work goes ahead of everything else in every queue.
+        if crate::redfix::is_red_fix(t) {
+            rank.red_fix()
         } else {
             rank
         }

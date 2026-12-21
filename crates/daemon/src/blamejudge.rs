@@ -51,10 +51,7 @@ pub fn ask(
         return r;
     }
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
-    let mapped = eff.mapping.entry(
-        mason_definition::tiers::Tier::Light,
-        mason_definition::tiers::Level::default(),
-    );
+    let mapped = crate::tier_uses::entry(&eff, "blame-judge");
     let contract = ContractHandle::new(StepKind::Judge, Box::new(NoChecks));
     let key = format!("judge{}x{}", task.0, now_ms());
     contract
@@ -63,6 +60,14 @@ pub fn ask(
     let mut spec = SessionSpec::new(StepKind::Judge, prompt, wt);
     spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
+    crate::tier_uses::record(
+        d,
+        "blame-judge",
+        task.0,
+        p.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     spec.tool_timeout = Duration::from_secs(120);

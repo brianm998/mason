@@ -1017,6 +1017,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun sendBack(task: Long, a: Approval) =
         send(Command(retry = Retry(task = task, message = a.review?.let { sendBackMessage(it) } ?: "")))
     fun approve(task: Long, priority: String = "") = send(Command(approve = ApproveTask(task = task, priority = priority)))
+    /** Change a task's priority (#2585; urgent, high, normal or low); the page follows the daemon's next update, nothing is kept here. */
+    fun setPriority(task: Long, level: String) = send(Command(set_task_priority = SetTaskPriority(task = task, priority = level)))
     /** Put a proposed task aside; it comes back only by hand. */
     fun deferTask(task: Long) = send(Command(defer = TaskRef(task = task)))
     /** Move a deferred task back to proposed. */
