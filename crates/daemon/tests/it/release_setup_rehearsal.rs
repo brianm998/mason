@@ -207,7 +207,7 @@ pub(super) fn rehearse(f: &Fixture) -> Outcome {
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
     let hold =
-        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+        json!([{"sh": crate::support::gate_loop(&gate_file, "0.05")}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"release-setup": f.turns.clone(), "explore": [hold]}}),

@@ -21,11 +21,11 @@ n="$1"
 echo "1..1"
 if [ -n "$(find . -name "red.$n" -not -path "./.git/*")" ]; then
   echo "$PWD $$" >> {g}/reds
-  if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ]; do sleep 0.1; done; fi
+  if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; fi
   echo "not ok 1 - $n"; exit 1
 fi
 echo "ok 1 - $n"
-"#
+"#, owner = std::process::id()
     )
 }
 

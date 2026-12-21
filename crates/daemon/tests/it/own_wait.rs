@@ -63,9 +63,9 @@ fn an_agent_waiting_on_its_queued_command_frees_its_session_and_is_left_alone() 
     let quiet = s.root.path().join("quiet");
     // The first task's agent says it will go on when its command reports, and goes quiet.
     let wait = format!(
-        "[ \"$MASON_TASK\" != 0 ] || {{ touch {q}; while [ ! -f {g} ]; do sleep 0.1; done; }}",
+        "[ \"$MASON_TASK\" != 0 ] || {{ touch {q}; while [ ! -f {g} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; }}",
         q = quiet.display(),
-        g = go.display()
+        g = go.display(), owner = std::process::id()
     );
     let script = json!({"steps": {"explore": [explore_turn()], "develop": [[
         {"say": "I will continue when the build reports"},

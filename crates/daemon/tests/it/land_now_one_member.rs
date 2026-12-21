@@ -23,10 +23,10 @@ fn checks(gate: &std::path::Path) -> String {
 n="$1"
 trap 'echo x > {g}/stopped; exit 143' TERM HUP INT
 echo "1..1"
-if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ]; do sleep 0.1; done; fi
+if [ ! -f {g}/go ]; then echo x > {g}/first; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; fi
 echo "$n" >> {g}/done
 echo "ok 1 - $n"
-"#
+"#, owner = std::process::id()
     )
 }
 

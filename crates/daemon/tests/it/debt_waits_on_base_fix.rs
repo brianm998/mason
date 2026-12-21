@@ -51,21 +51,21 @@ fn checks(started: &std::path::Path, hold: &std::path::Path, nameless: bool) -> 
     if nameless {
         // Red with no test named, so nothing can be excused or held by the ledger.
         return format!(
-            "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
+            "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done\n\
              if [ -f hello.txt ]; then echo 1..3; echo ok 1 - alpha; echo ok 2 - hello; \
              echo ok 3 - gamma; exit 0; fi\necho boom\nexit 1\n",
             s = started.display(),
-            h = hold.display()
+            h = hold.display(), owner = std::process::id()
         );
     }
     format!(
-        "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ]; do sleep 0.1; done\n\
+        "#!/bin/sh\necho x > {s}\nwhile [ ! -f {h} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done\n\
          echo 1..3\necho ok 1 - alpha\n\
          if [ -f hello.txt ]; then echo 'ok 2 - hello'; else echo 'not ok 2 - hello'; fi\n\
          echo ok 3 - gamma\n\
          [ -f hello.txt ] || exit 1\nexit 0\n",
         s = started.display(),
-        h = hold.display()
+        h = hold.display(), owner = std::process::id()
     )
 }
 

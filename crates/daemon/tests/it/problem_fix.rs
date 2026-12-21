@@ -117,7 +117,7 @@ fn reject_pushes(s: &Scratch) {
 /// A turn that waits for `go` in `rec`, then submits `args`.
 fn gated(rec: &Path, args: Value) -> Value {
     json!([
-        {"sh": format!("while [ ! -f {}/go ]; do sleep 0.1; done", rec.display())},
+        {"sh": format!("while [ ! -f {}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done", rec.display(), owner = std::process::id())},
         {"call": {"tool": "submit_diagnosis", "args": args}}
     ])
 }

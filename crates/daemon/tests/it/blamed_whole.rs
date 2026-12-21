@@ -57,7 +57,7 @@ narrow_root = "tests/"
 
 fn commit(gate: &std::path::Path) -> Value {
     json!([
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.1; done", gate.display())},
+        {"sh": crate::support::gate_loop(gate, "0.1")},
         {"sh": "echo '# BREAK' >> tests/a_test.sh && git add -A && git -c user.name=t -c user.email=t@t commit -qm break"},
         {"call": {"tool": "submit_change", "args": {"summary": "break", "head": "$HEAD"}}}
     ])

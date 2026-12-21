@@ -48,8 +48,8 @@ fn a_red_fix_lands_first_in_a_batch_of_its_own_and_the_other_task_waits() {
     let checks = CHECKS.replacen(
         "echo \"1..1\"\n",
         &format!(
-            "[ \"$n\" = integration ] && [ -n \"$(find . -name fix.txt -not -path './.git/*')\" ] && while [ -f '{}' ]; do sleep 0.2; done\necho \"1..1\"\n",
-            gate.display()
+            "[ \"$n\" = integration ] && [ -n \"$(find . -name fix.txt -not -path './.git/*')\" ] && while [ -f '{}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display(), owner = std::process::id()
         ),
         1,
     );

@@ -91,8 +91,8 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
     let flag = tempfile::tempdir().unwrap();
     let flag_file = flag.path().join("go");
     let checks = format!(
-        "#!/bin/sh\nwhile [ ! -f {} ]; do sleep 0.1; done\necho 1..3\necho ok 1 - a\necho ok 2 - b\necho ok 3 - c\n",
-        flag_file.display()
+        "#!/bin/sh\nwhile [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done\necho 1..3\necho ok 1 - a\necho ok 2 - b\necho ok 3 - c\n",
+        flag_file.display(), owner = std::process::id()
     );
     let s = Scratch::new("false", json!({"steps": {}}));
     s.push_files(&[(".mason/mason.toml", DEF), ("checks.sh", &checks)], "setup");

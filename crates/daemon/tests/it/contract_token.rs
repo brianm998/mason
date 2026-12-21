@@ -50,7 +50,7 @@ fn explorer(rec: &Path) -> Value {
         {"sh": format!(
             "printf '%s\\n%s\\n' \"$MASON_CONTRACT_SOCK\" \"$MASON_CONTRACT_TOKEN\" > {}/$MASON_TASK.env",
             rec.display())},
-        {"sh": format!("while [ ! -f {}/go ]; do sleep 0.05; done", rec.display())},
+        {"sh": format!("while [ ! -f {}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done", rec.display(), owner = std::process::id())},
         {"call": {"tool": "submit_plan", "args": {
             "summary": "add hello.txt", "files": ["hello.txt"], "approach": "write the file",
             "acceptance_criteria": ["hello.txt exists"]}}}

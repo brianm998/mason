@@ -30,8 +30,8 @@ fn session(go: &std::path::Path) -> Value {
     json!([
         {"tool": {"name": "Edit", "input": {"file_path": "crates/core/src/access.rs"}}},
         {"sh": format!(
-            "while [ ! -e '{}' ]; do sleep 0.1; done; echo repaired > repair && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'",
-            go.display()
+            "while [ ! -e '{}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; echo repaired > repair && git add -A && git -c user.name=Fix -c user.email=fix@fixture commit -sm 'Repair the batch'",
+            go.display(), owner = std::process::id()
         )},
         {"say": "Removed the duplicate access rows. I could not run windows-check here."}
     ])

@@ -137,7 +137,7 @@ fn a_filing_selfguard_refuses_is_refused_and_no_task_is_made() {
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
     let hold =
-        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+        json!([{"sh": crate::support::gate_loop(&gate_file, "0.05")}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"release-setup": [[{"say": "ready"}]], "explore": [hold]}}),
@@ -174,7 +174,7 @@ fn a_setup_filing_is_not_held_to_the_weeks_allowance_or_the_step_limit_for_agent
     let gate = tempfile::tempdir().unwrap();
     let gate_file = gate.path().join("go");
     let hold =
-        json!([{"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate_file.display())}]);
+        json!([{"sh": crate::support::gate_loop(&gate_file, "0.05")}]);
     let s = Scratch::new(
         "true",
         json!({"steps": {"release-setup": [[{"say": "ready"}]], "explore": [hold]}}),

@@ -724,8 +724,8 @@ pub(crate) fn plan_text(v: &Value) -> String {
 /// A scripted agent whose `run_check` (no call id) blocks until `gate/release` exists.
 pub(crate) fn check_script(gate: &Path) -> (String, Value) {
     let cmd = format!(
-        "case ${{MASON_STEP+set}} in set) ;; *) touch '{0}/started'; while [ ! -e '{0}/release' ] && [ -d '{0}' ]; do sleep 0.1; done;; esac; test -f hello.txt",
-        gate.display()
+        "case ${{MASON_STEP+set}} in set) ;; *) touch '{0}/started'; while [ ! -e '{0}/release' ] && [ -d '{0}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done;; esac; test -f hello.txt",
+        gate.display(), owner = std::process::id()
     );
     let script = json!({"steps": {"explore": [explore_turn()], "develop": [[
         {"sh": TASK_SCRIPT_COMMIT},

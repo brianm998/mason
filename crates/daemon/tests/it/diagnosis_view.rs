@@ -86,7 +86,7 @@ fn world() -> World {
     let mut script = happy_script();
     script["steps"]["diagnose"] = json!([[
         {"say": SAYS},
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display())},
+        {"sh": crate::support::gate_loop(&gate, "0.05")},
         {"call": {"tool": "submit_diagnosis", "args": card}}
     ]]);
     let s = Scratch::new("test -f hello.txt", script);

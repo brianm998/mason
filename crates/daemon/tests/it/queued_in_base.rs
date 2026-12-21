@@ -53,8 +53,8 @@ fn a_member_of_a_running_batch_is_left_to_its_batch() {
     let checks = CHECKS.replacen(
         "echo \"1..1\"\n",
         &format!(
-            "[ \"$n\" = integration ] && while [ ! -f {} ]; do sleep 0.2; done\necho \"1..1\"\n",
-            gate.display()
+            "[ \"$n\" = integration ] && while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display(), owner = std::process::id()
         ),
         1,
     );

@@ -377,9 +377,9 @@ fn a_run_check_on_the_old_tree_is_stopped_when_develop_is_folded_and_made_again(
     let g = dir.path().display().to_string();
     // The suite waits for `go` on its first run; the second finds it and ends.
     let checks = format!(
-        "#!/bin/sh\ncase \"$PWD\" in *redwatch*) ;; *) echo x >> {g}/runs; while [ ! -f {g}/go ]; do sleep 0.1; done;; esac\n\
+        "#!/bin/sh\ncase \"$PWD\" in *redwatch*) ;; *) echo x >> {g}/runs; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done;; esac\n\
          if [ \"$(cat state.txt)\" = bad ]; then echo 'test alpha ... FAILED <0.05s>'; exit 1; fi\n\
-         echo 'test alpha ... ok <0.01s>'\n"
+         echo 'test alpha ... ok <0.01s>'\n", owner = std::process::id()
     );
     let turn = json!([
         {"sh": "echo hello > hello.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm change"},

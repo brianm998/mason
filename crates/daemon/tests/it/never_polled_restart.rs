@@ -13,8 +13,8 @@ use support::*;
 fn testing() -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let cmd = format!(
-        "while [ ! -f {} ]; do sleep 0.05; done; test -f hello.txt",
-        gate.path().join("go").display()
+        "while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; test -f hello.txt",
+        gate.path().join("go").display(), owner = std::process::id()
     );
     let s = Scratch::new(&cmd, happy_script());
     let d = s.start();
