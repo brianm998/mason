@@ -13,10 +13,6 @@ const TOML: &str =
     "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 const MIN: u64 = 60_000;
 
-/// Landing's step notes are kept by batch number for the whole process, so these tests take
-/// turns.
-static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,7 +88,7 @@ fn resolver_note(b: u64) {
 
 #[test]
 fn a_resolver_that_never_finishes_is_stuck_in_merging_and_alerts_once() {
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = support::BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     let t0 = now();
     let b = live_batch(&w, "merging", t0, 50 * MIN);
@@ -130,7 +126,7 @@ fn a_resolver_that_never_finishes_is_stuck_in_merging_and_alerts_once() {
 
 #[test]
 fn the_alert_clears_when_the_batch_moves_to_the_next_step() {
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = support::BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     let t0 = now();
     let b = live_batch(&w, "merging", t0, MIN);
@@ -148,7 +144,7 @@ fn the_alert_clears_when_the_batch_moves_to_the_next_step() {
 
 #[test]
 fn a_ci_alert_that_covers_the_batch_keeps_the_stuck_alert_off() {
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = support::BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     let t0 = now();
     let b = live_batch(&w, "merging", t0, MIN);
@@ -163,7 +159,7 @@ fn a_ci_alert_that_covers_the_batch_keeps_the_stuck_alert_off() {
 
 #[test]
 fn a_step_without_history_is_stuck_after_thirty_minutes_and_a_batch_behind_it_says_so() {
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = support::BATCH_TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
     let t0 = now();
     // A conflict-free step with no figure: the CI wait, with nothing recorded before.

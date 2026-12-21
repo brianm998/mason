@@ -223,16 +223,15 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     let s = scratch_with(Some(DEF_SKIP), unique);
     let d = s.start();
     let t = flagged(&d, "Wants exploring after all");
-    // The task may already have been admitted; use a second, held task for the "before" case.
+    // The admission-time case is covered by explore_anyway_before_start_is_honoured_at_admission.
     wait_state(&d, t, State::Landed, 90);
     let held = flagged(&d, "Held, then explore anyway");
-    // (Race-free: pause before admission is not possible here, so check the reducer path below instead.)
     wait_state(&d, held, State::Landed, 90);
 
     // After a skip: a long-running develop, interrupted by "Explore anyway".
     let develop = json!([
         [{"sh": UNIQUE_COMMIT}, {"sleep_ms": 60000}],
-        [{"sh": UNIQUE_COMMIT}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
+        [{"sh": "echo again > again.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm again"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
     ]);
     let s2 = scratch_with(
         Some(DEF_SKIP),
@@ -242,6 +241,19 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     let u = flagged(&d2, "Skips, then explores anyway");
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
+    // Developing is entered before the host launches: wait until it is really running.
+    let prefix = format!("t{}r1-", u.0);
+    let host_running = || {
+        mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
+            .scan()
+            .unwrap()
+            .iter()
+            .any(|h| {
+                h.info.id.starts_with(&prefix)
+                    && h.state == mason_step_host::registry::HostState::Running
+            })
+    };
+    wait_for("the first develop host to run", 60, host_running);
     d2.emit(EventKind::ExploreAnyway {
         task: u,
         step: "explore".into(),
@@ -252,14 +264,7 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
         (after.state, after.route, after.failures),
         (State::Exploring, Some(Route::ExploreAnyway), 0)
     );
-    wait_for("the old agent to be stopped", 20, || {
-        mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
-            .scan()
-            .unwrap()
-            .iter()
-            .filter(|h| h.info.id.starts_with(&format!("t{}r1-", u.0)))
-            .all(|h| h.state != mason_step_host::registry::HostState::Running)
-    });
+    wait_for("the old agent to be stopped", 20, || !host_running());
     wait_state(&d2, u, State::Landed, 90);
     assert_eq!(steps_run(&d2, u)[..3], ["develop", "explore", "develop"]);
 }
