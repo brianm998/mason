@@ -632,6 +632,9 @@ fn debt_budget(
             o.rank.is_owed()
                 && !granted.contains(&o.id)
                 && o.needs.amounts.contains_key(&res)
+                // A waiter that needs more of a pool than its limit can never start: it keeps
+                // nothing back (#3390).
+                && !matches!(fit(world.capacity, usage, &o.needs), Fit::Never(_))
                 && blocked_only_on(world.capacity, usage, &o.needs, &res)
         });
         if !owed_waits {
