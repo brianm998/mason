@@ -177,7 +177,12 @@ fn a_run_with_every_mapped_job_green_pays_a_step_test_debt_and_names_the_commit(
     };
     assert_eq!(mason_daemon::suites::record_ci_greens(&d, pid, &green), 1);
     // The debt-settle loop pays it (s2700); this pass is the same work, run here.
-    mason_daemon::suites::settle_debts(&d);
+    // A call made while the loop's pass is in flight returns (0, 0) at once, so poll
+    // until a pass has paid the debt.
+    wait_for("the green to pay the step:test debt", 60, || {
+        mason_daemon::suites::settle_debts(&d);
+        open_debts(&d, t) == 0
+    });
     assert_eq!(open_debts(&d, t), 0);
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains(&tip[..10]), "{how}");
