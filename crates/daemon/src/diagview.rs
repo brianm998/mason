@@ -467,10 +467,17 @@ pub fn view(d: &Daemon, id: &str, after: u64, limit: usize) -> Option<Value> {
     if lines.len() > limit {
         lines.drain(..lines.len() - limit);
     }
-    let card: Value = row
+    let mut card: Value = row
         .as_ref()
         .and_then(|r| serde_json::from_str(&r.card).ok())
         .unwrap_or(Value::Null);
+    // A project problem's card also says which model each fix-now route would run on, so a
+    // client shows it beside the route without knowing any model names (task 3293).
+    if card.is_object() && args["kind"] == "problem" {
+        if let Some(p) = args["key"].as_str().and_then(crate::diagproblem::project_of) {
+            card["route_models"] = crate::diagproblem::route_models(d, &p);
+        }
+    }
     let ran_on = args["ran_on"]
         .as_str()
         .or_else(|| meta["ran_on"].as_str())

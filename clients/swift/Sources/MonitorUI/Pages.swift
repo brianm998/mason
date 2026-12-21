@@ -26,6 +26,7 @@ struct MainPane: View {
             case .releases: ReleasesPage(model: model)
             case .release(let id): ReleaseBuildPage(model: model, id: id)
             case .downloads: DownloadsPage(model: model)
+            case .diagnosis(let id): DiagnosisPage(model: model, id: id)
             case .landingBatch(let id): LandingBatchPage(model: model, id: id)
             case .landingHistory(let p): LandingHistoryPage(model: model, project: p)
             case .landingDebts(let p): LandingDebtsPage(model: model, project: p)
