@@ -17986,6 +17986,11 @@ impl Runner {
             }
             return Some(ran);
         }
+        // A run that only ran out of time proves nothing: not red, nothing recorded or filed.
+        if crate::outside_push::real_red(&r).is_empty() {
+            tracing::info!(tip = %tip, "outside-push suites only ran out of time: not red");
+            return Some(ran);
+        }
         // A red that does not come back is nobody's.
         if self.cfg.ladder.contains(&Rung::RerunFailed) {
             let again = self.run_at(def, &suites, &tip, log_dir, &label("-rerun"))?;
@@ -18000,6 +18005,9 @@ impl Runner {
                 return Some(ran);
             }
             r = again;
+        }
+        if crate::outside_push::real_red(&r).is_empty() {
+            return Some(ran);
         }
         ran.green = false;
         ran.fixes = crate::outside_push::record_red(d, self.pid, &p.id, &tip, &r);
@@ -18135,15 +18143,7 @@ impl Runner {
         }
         // A suite that only ran out of time is "not run", not red: no hold, no task, no bisect.
         // Its scripts continue on the next post-land run, or stay owed as debts (#3388).
-        let real_red: std::collections::BTreeSet<String> = r
-            .failed
-            .iter()
-            .filter(|s| {
-                let not_run = r.timed_out.contains(*s) || r.unfinished.contains_key(*s);
-                !not_run || r.failing.get(*s).is_some_and(|f| !f.is_empty())
-            })
-            .cloned()
-            .collect();
+        let real_red = crate::outside_push::real_red(&r);
         if real_red.is_empty() {
             tracing::info!(
                 batch = last_batch,
