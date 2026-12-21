@@ -6,7 +6,7 @@
 use crate::client::Daemon;
 use serde_json::{json, Map, Value};
 
-pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload";
+pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | map ADAPTER TIER.LEVEL MODEL|builtin | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload";
 
 /// The settings `add` takes as `--key value` (underscores or hyphens), and how each is typed.
 const KEYS: &[(&str, Kind)] = &[
@@ -212,6 +212,38 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                     models_text(&r)
                 }
             );
+        }
+        "map" => {
+            let [adapter, cell, model] = rest.as_slice() else {
+                return Err(
+                    "usage: provider map <adapter> <tier>.<level> <model|builtin> \
+                            (tier: deep, light, strong; or `diagnose` for the diagnosis session)"
+                        .into(),
+                );
+            };
+            let (tier, level) = cell.split_once('.').unwrap_or((cell.as_str(), ""));
+            let model = if model == "builtin" {
+                ""
+            } else {
+                model.as_str()
+            };
+            let r = call(
+                "POST",
+                &format!("/providers/mapping/{adapter}"),
+                Some(&json!({"tier": tier, "level": level, "model": model})),
+            )?;
+            if json_out {
+                println!("{r:#}");
+            } else {
+                println!(
+                    "{adapter} {cell}: {}",
+                    if model.is_empty() { "built-in" } else { model }
+                );
+                if let Some(n) = r["note"].as_str().filter(|n| !n.is_empty()) {
+                    println!("note: {n}");
+                }
+                println!("(shared by every {adapter} account; the next session launch uses it)");
+            }
         }
         "order" => {
             if rest.is_empty() {

@@ -358,6 +358,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("POST", "/providers", OwnerOnly),
     ("GET", "/providers/adapters", Read),
     ("POST", "/providers/order", OwnerOnly),
+    ("POST", "/providers/mapping/{adapter}", OwnerOnly),
     ("POST", "/providers/reload", OwnerOnly),
     ("DELETE", "/providers/{name}", OwnerOnly),
     ("GET", "/providers/{name}/models", Read),

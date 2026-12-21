@@ -178,6 +178,126 @@ pub fn models_view(d: &Arc<Daemon>, name: &str) -> Result<Value, ApiError> {
     })
 }
 
+/// Serialises the provider mapping files' edits.
+static MAP_EDIT: Mutex<()> = Mutex::new(());
+
+/// `POST /providers/mapping/{adapter}`: set one cell of `<config>/providers/<adapter>.toml`, or
+/// with an empty `model` put it back to the built-in table. `body` has `tier` (deep, light,
+/// strong, diagnose), `level` (not for diagnose) and `model`. The effort of the cell stays when
+/// the new model takes it, else it is dropped and the reply says so. Takes effect for the next
+/// session launch; nothing running changes.
+pub fn set_tier_model(
+    d: &Arc<Daemon>,
+    who: &str,
+    adapter: &str,
+    body: &Value,
+) -> Result<Value, ApiError> {
+    let provider = crate::adapter_registry::lookup(adapter)
+        .ok_or_else(|| missing(format!("no adapter named {adapter:?}")))?;
+    let (_, caps) = crate::jobs::provider_caps_of(provider);
+    set_tier_model_with(d, who, adapter, body, &caps.model_efforts)
+}
+
+/// [`set_tier_model`] with the adapter's per-model efforts given (its CLI catalogue).
+pub fn set_tier_model_with(
+    d: &Arc<Daemon>,
+    who: &str,
+    adapter: &str,
+    body: &Value,
+    model_efforts: &[mason_adapter_api::ModelInfo],
+) -> Result<Value, ApiError> {
+    let provider = crate::adapter_registry::lookup(adapter)
+        .ok_or_else(|| missing(format!("no adapter named {adapter:?}")))?;
+    let adapter = provider.name();
+    let field = |k: &str| body[k].as_str().unwrap_or_default().trim().to_string();
+    let (tier, level, model) = (field("tier"), field("level"), field("model"));
+    if tier == "repeat_diagnose" {
+        return Err(bad(
+            "the repeated-red diagnosis follows deep medium; set deep.medium instead",
+        ));
+    }
+    let diagnose = tier == "diagnose";
+    let level = if diagnose { String::new() } else { level };
+    let efforts = crate::tiermap::effort_levels(provider);
+    let _g = MAP_EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let path = d
+        .cfg
+        .config_dir
+        .join("providers")
+        .join(format!("{adapter}.toml"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(bad(format!("{}: cannot be read ({e})", path.display()))),
+    };
+    // What is in force for the cell now (file and built-in; the project layers are not edited here).
+    let eff = crate::tiermap::effective(&d.cfg.config_dir, provider, "");
+    let (now, _) = if diagnose {
+        crate::tiermap::diagnose_entry(&eff, provider, (None, None))
+    } else {
+        let t = mason_definition::tiers::Tier::parse(&tier)
+            .ok_or_else(|| bad(format!("`{tier}` is not a tier; tiers are deep, light, strong, diagnose")))?;
+        let l = mason_definition::tiers::Level::parse(&level)
+            .ok_or_else(|| bad(format!("`{level}` is not a level; levels are low, medium, high")))?;
+        (eff.mapping.entry(t, l), mason_definition::tiers::MapSource::Builtin)
+    };
+    let mut effort = now.effort.clone();
+    let mut note = String::new();
+    if model.is_empty() {
+        effort = None;
+    } else if let Some(e) = effort.clone() {
+        if let Some(info) = model_efforts.iter().find(|i| i.slug == model) {
+            if !info.efforts.is_empty() && !info.efforts.contains(&e) {
+                note = format!("{model} does not take effort {e}; the effort was dropped");
+                effort = None;
+            }
+        }
+    }
+    let new = crate::tiermap::set_cell(&text, &efforts, &tier, &level, &model, effort.as_deref())
+        .map_err(bad)?;
+    if new != text {
+        let dir = path.parent().unwrap_or(&d.cfg.config_dir);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| bad(format!("{}: {e}", dir.display())))?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, &new)
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .map_err(|e| bad(format!("{}: {e}", path.display())))?;
+    }
+    let cell = if diagnose {
+        "diagnose".to_string()
+    } else {
+        format!("{tier}.{level}")
+    };
+    let shown = |m: &str| if m.is_empty() { "built-in".to_string() } else { m.to_string() };
+    let from = now.model.clone().unwrap_or_default();
+    crate::attention::intervene(
+        d,
+        "provider_mapping",
+        None,
+        who,
+        &format!("{adapter} {cell}: {} -> {}", shown(&from), shown(&model)),
+        &note,
+    );
+    let view = d
+        .accounts
+        .get()
+        .iter()
+        .find(|a| a.adapter == provider)
+        .and_then(|a| crate::tiermap::provider_view(d, &a.name))
+        .and_then(|v| serde_json::to_value(v).ok())
+        .unwrap_or(Value::Null);
+    Ok(json!({
+        "adapter": adapter,
+        "cell": cell,
+        "from": from,
+        "model": model,
+        "effort": effort.unwrap_or_default(),
+        "note": note,
+        "view": view,
+    }))
+}
+
 /// `GET /providers/adapters`: the registry, with what each adapter needs.
 pub fn adapters() -> Value {
     let rows: Vec<Value> = crate::adapter_registry::ADAPTERS

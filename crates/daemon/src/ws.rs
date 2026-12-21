@@ -1148,6 +1148,11 @@ fn call_for(c: &Command) -> Result<Call, String> {
             Some(json!({"as": c.actor})),
             None,
         ),
+        Cmd::SetTierModel(m) => post(
+            format!("/providers/mapping/{}", m.adapter),
+            Some(json!({"tier": m.tier, "level": m.level, "model": m.model, "as": c.actor})),
+            None,
+        ),
         Cmd::CloseWindow(p) => post(
             format!("/projects/{}/landing/close-window", p.project),
             Some(json!({"as": c.actor})),

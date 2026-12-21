@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/providers", get(providers_list).post(providers_add))
         .route("/providers/adapters", get(providers_adapters))
         .route("/providers/order", post(providers_order))
+        .route("/providers/mapping/{adapter}", post(providers_mapping_set))
         .route("/providers/reload", post(providers_reload))
         .route("/providers/{name}", axum::routing::delete(providers_remove))
         .route("/providers/{name}/models", get(providers_models))
@@ -99,6 +100,23 @@ async fn providers_models(
     let v = d
         .view_pool
         .run(move || crate::provider_api::models_view(&d2, &name))
+        .await
+        .map_err(pool_err)?
+        .map_err(api_err)?;
+    Ok(Json(v))
+}
+
+/// `POST /providers/mapping/{adapter}`: change which model a tier uses (owner only).
+async fn providers_mapping_set(
+    Shared(d): Shared<Arc<Daemon>>,
+    axum::extract::Path(adapter): axum::extract::Path<String>,
+    Json(b): Json<Value>,
+) -> Res {
+    let who = account_actor(&d, &b);
+    let d2 = d.clone();
+    let v = d
+        .pool
+        .run(move || crate::provider_api::set_tier_model(&d2, &who, &adapter, &b))
         .await
         .map_err(pool_err)?
         .map_err(api_err)?;
