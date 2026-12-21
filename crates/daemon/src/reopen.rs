@@ -223,6 +223,23 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
     })
 }
 
+/// Pure: will the new daemon reopen this unfinished batch from its recorded state (#3556)? Such a
+/// batch is never waited for or abandoned by a self-update takeover: its runs continue in step
+/// hosts and on nodes or GitHub, and the new daemon adopts them.
+pub fn survives_restart(b: &BatchRow, resume: Option<&ResumeRow>) -> bool {
+    classify(b, resume, 0).is_ok()
+}
+
+/// Pure: the batches among `rows` that a restart reopens, as `<project> #<id> (<phase>)`.
+pub fn resumed_lines<'a>(
+    rows: impl IntoIterator<Item = (&'a BatchRow, Option<&'a ResumeRow>)>,
+) -> Vec<String> {
+    rows.into_iter()
+        .filter(|(b, r)| survives_restart(b, *r))
+        .map(|(b, _)| format!("{} #{} ({})", b.project, b.id, b.phase))
+        .collect()
+}
+
 /// Pure: may the offered batch start again, given the queue as it is (`task`, `head`)?
 pub fn decide(o: &Offer, waiting: &[(u64, String)], now_ms: u64) -> Decision {
     let mut missing = vec![];
