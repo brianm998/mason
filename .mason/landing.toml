@@ -153,6 +153,12 @@ generated_lists = ["crates/daemon/src/lib.rs", "crates/daemon/tests/it/main.rs"]
 # forms (task 2818); each resolution is merged in queue order and redone in series if it no
 # longer applies.
 parallel     = 4
+# 2026-12-19, owner (#3351): a conflict resolution whose only protected change is an append-only
+# merge of crates/store/migrations.lock by the `migrations` resolver above (the base's lines first
+# and unchanged, new hashes after, well-formed and distinct) is approved without the owner, as
+# `standing:migrations-resolver`, with an intervention record. Anything else in the same
+# resolution still waits. false: every such resolution waits again. (Default true.)
+auto_approve_migrations = true
 
 # A task that is hard to merge (#3052): predicted to conflict with the base or with two or more
 # waiting tasks, a semantic overlap, or a change to a hotspot file. It is never in a batch of more

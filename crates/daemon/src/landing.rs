@@ -6825,6 +6825,32 @@ impl Runner {
                 return Ok(());
             }
             let hash = crate::protect::diff_hash(diff);
+            if let Some(note) =
+                crate::selfguard::migrations_resolution_approved(&int_wt, &found, &self.cfg)
+            {
+                let head = format!("resolution:{hash}");
+                let reasons = format!(
+                    "{}{}",
+                    crate::selfguard::RESOLUTION_HOLD,
+                    found.short(&format!("mason task show {task}"))
+                );
+                if d.store.put_hold(task, &head, &hash, &reasons, now_ms()).is_ok() {
+                    let _ = d.store.approve_hold(
+                        task,
+                        crate::selfguard::MIGRATIONS_APPROVER,
+                        now_ms(),
+                    );
+                    crate::attention::intervene(
+                        d,
+                        "standing_approval_migrations",
+                        Some(TaskId(task)),
+                        crate::selfguard::MIGRATIONS_APPROVER,
+                        &note,
+                        "",
+                    );
+                    return Ok(());
+                }
+            }
             if d.store
                 .hold(task)
                 .ok()
