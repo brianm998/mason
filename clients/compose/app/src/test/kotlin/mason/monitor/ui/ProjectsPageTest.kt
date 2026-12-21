@@ -3,6 +3,8 @@ package mason.monitor.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.unit.dp
@@ -53,6 +55,14 @@ class ProjectsPageTest {
             onNodeWithTag("project-card:broken:error").assertIsDisplayed()
             onNodeWithTag("project-card:health:worry").assertIsDisplayed()
         }
+    }
+
+    @Test fun selfProjectNamedMasonShowsNameOnce() = runComposeUiTest {
+        val m = MonitorModel().also { it.connected = true; it.isOwner = true }
+        val self = card("mason", true, "ok").copy(is_self = true)
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(self)) } }
+        onNodeWithTag("project-card:title:mason").assertIsDisplayed()
+        onAllNodesWithText("MASON", useUnmergedTree = true).assertCountEquals(0)
     }
 
     @Test fun titleAndTileClicksNavigate() = runComposeUiTest {
