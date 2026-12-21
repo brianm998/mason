@@ -52,4 +52,43 @@ final class LandedPageTests: XCTestCase {
             XCTAssertNotNil(r.cgImage)
         }
     }
+
+    func testCardsStayInsideTheProjectCardAtNarrowWidths() throws {
+        let m = MonitorModel()
+        for _ in 0..<8 { m.stepTaskCardSize(view: TaskCardGrid.landedView, up: true, fallback: TaskCardGrid.landedDefault) }
+        XCTAssertEqual(m.taskCardSize(view: TaskCardGrid.landedView, fallback: TaskCardGrid.landedDefault), .xxl)
+        let bg = Color(red: 1, green: 0, blue: 1)
+        for zoom in [1.0, 1.5] {
+            for w in [200.0, 325.0] {
+                let theme = Theme(dark: false, scale: zoom)
+                let pad = theme.spacing
+                let view = LandedColumnView(model: m, column: fixture().columns[0], nowMs: 2_000_000)
+                    .environment(\.landingInnerWidth, w)
+                    .padding(pad)
+                    .frame(width: w + 2 * pad, alignment: .leading)
+                    .background(bg)
+                    .environment(\.theme, theme)
+                let r = ImageRenderer(content: view)
+                r.scale = 1
+                let img = try XCTUnwrap(r.cgImage)
+                let rep = NSBitmapImageRep(cgImage: img)
+                func isBg(_ x: Int, _ y: Int) -> Bool {
+                    guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+                    return c.redComponent > 0.95 && c.greenComponent < 0.05 && c.blueComponent > 0.95
+                }
+                let strip = max(0, Int(pad) - 1)
+                for y in 0..<rep.pixelsHigh {
+                    for x in 0..<strip {
+                        XCTAssertTrue(isBg(x, y), "left strip x=\(x) y=\(y) w=\(w) zoom=\(zoom)")
+                        XCTAssertTrue(isBg(rep.pixelsWide - 1 - x, y), "right strip x=\(x) y=\(y) w=\(w) zoom=\(zoom)")
+                    }
+                }
+                var first: Int?
+                for y in Int(pad)..<min(rep.pixelsHigh, Int(pad) + 20) {
+                    for x in 0..<rep.pixelsWide where !isBg(x, y) { first = min(first ?? x, x); break }
+                }
+                XCTAssertGreaterThanOrEqual(try XCTUnwrap(first), strip)
+            }
+        }
+    }
 }
