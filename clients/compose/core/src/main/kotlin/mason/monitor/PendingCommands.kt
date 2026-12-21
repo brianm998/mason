@@ -82,6 +82,8 @@ data class PendingCommand(
             "test_provider" -> "Testing…" to "Tested"
             "move_task" -> "Moving…" to "Moved"
             "set_routing", "set_policy", "set_limit", "set_gate", "save_settings", "save_remote", "save_review", "save_notify" -> "Saving…" to "Saved"
+            "set_tier_model" -> "Saving model…" to "Model saved"
+            "set_provider_label" -> "Saving name…" to "Name saved"
             "revoke_device" -> "Revoking…" to "Revoked"
             "add_task" -> "Filing…" to "Filed"
             "answer" -> "Sending answer…" to "Answer sent"
@@ -131,6 +133,8 @@ data class PendingCommand(
         fun describeNamed(c: Command): NamedTarget? = when {
             c.add_task != null -> NamedTarget("add_task", "project", c.add_task!!.project)
             c.close_window != null -> NamedTarget("close_window", "close_window", c.close_window!!.project)
+            c.set_tier_model != null -> c.set_tier_model!!.let { NamedTarget("set_tier_model", "tier-model", "${it.adapter}/${it.tier}/${it.level}") }
+            c.set_provider_label != null -> NamedTarget("set_provider_label", "provider-label", c.set_provider_label!!.name)
             c.pause != null -> NamedTarget("pause", "work", c.pause!!.project)
             c.resume != null -> NamedTarget("resume", "work", c.resume!!.project)
             c.set_limit != null -> NamedTarget("set_limit", "limit", c.set_limit!!.resource)
