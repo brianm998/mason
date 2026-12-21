@@ -1686,6 +1686,14 @@ fn injected(repo: &Path, at: &str) -> Option<String> {
         .map(|(_, _, t)| t.clone())
 }
 
+/// Like `injected`, but the text is used once: the first look takes it away (the base's build
+/// at `"base"` gives no result once, and the retry then sees the real base).
+fn injected_once(repo: &Path, at: &str) -> Option<String> {
+    let mut g = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = g.iter().position(|(r, a, _)| r == repo && a == at)?;
+    Some(g.remove(i).2)
+}
+
 /// The alert key of a project whose batches wait for the environment.
 const ENV_HOLD_KEY: &str = "environment-hold";
 /// The alert key of a task's pre-queue check that waits for the environment.
@@ -4367,7 +4375,16 @@ fn qualifies_alone(
         ));
     }
     let p = d.project(pid).ok_or("no such project")?;
-    d.fetch_remote(pid)?;
+    // One fetch serves every queued task of a pass, and the passes after it until the base is
+    // `IN_BASE_FETCH_EVERY` old: a fetch per task per pass hit the remote about once a second. A
+    // base up to that old only picks the lane: the solo batch fetches again when it assembles and
+    // before its push, folds in what moved, and the push is a fast-forward the remote refuses
+    // otherwise. A failed fetch is returned and does not count as fresh.
+    let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+    if fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY) {
+        d.fetch_remote(pid)?;
+        d.landing.lock().in_base_fetched.insert(pid, Instant::now());
+    }
     let base_ref = match &p.remote {
         Some(r) => format!("{r}/{}", p.base),
         None => p.base.clone(),
@@ -4399,6 +4416,12 @@ fn qualifies_alone(
 /// The 60 s is enough: MASON's own landings move the remote-tracking base when they push, and the
 /// outside-push watcher fetches on its own cadence for a merge made by hand.
 const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the base is due a fetch: never fetched, or the last fetch is `every` old or older.
+/// The in-base look and the land-alone check read the same clock through this.
+fn fetch_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= every)
+}
 
 /// The (task, head) pairs found not to be on the base at one tip. A pass at the same tip skips
 /// them; a new tip empties the set.
@@ -4448,12 +4471,8 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
         return 0;
     }
     let Some(p) = d.project(pid) else { return 0 };
-    let due = fetch_now
-        || d.landing
-        .lock()
-        .in_base_fetched
-        .get(&pid)
-        .is_none_or(|t| t.elapsed() >= IN_BASE_FETCH_EVERY);
+    let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+    let due = fetch_now || fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY);
     if due {
         d.landing.lock().in_base_fetched.insert(pid, Instant::now());
         let _ = d.fetch_remote(pid);
@@ -12408,14 +12427,31 @@ impl Runner {
                 format!("could not check out {branch} to see whether it builds: {e}")
             })?;
         }
-        let r = self.build_suites(def, names, wt, log_dir, prefix, "the base", false);
+        // A build that gives no result is the environment's, not the base's verdict: look again
+        // a few times in place (decision 3162) before the batch is held for it.
+        let mut attempt = 0u32;
+        let (r, err) = loop {
+            attempt += 1;
+            let r = if let Some(t) = injected_once(&self.project().path, "base") {
+                self.fail_service(t);
+                crate::suites::OverRun::default()
+            } else {
+                self.build_suites(def, names, wt, log_dir, prefix, "the base", false)
+            };
+            match self.take_service_error() {
+                Some(e) if environment_failure(&e) && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
+                }
+                err => break (r, err),
+            }
+        };
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::run(wt, &["checkout", "--force", "--detach", head]).map_err(|e| {
                 format!("could not put the batch's tree back after building {branch}: {e}")
             })?;
         }
-        if let Some(e) = self.take_service_error() {
+        if let Some(e) = err {
             return Err(e);
         }
         if r.green {
@@ -15703,6 +15739,9 @@ impl Runner {
         };
         let runs = std::cell::RefCell::new(runs);
         let tried = std::cell::Cell::new(0usize);
+        // Set while a half is probed again because a sibling landed and moved the base: that is
+        // a new question over a new base, not a rerun of a kept verdict, and its row says so.
+        let moved_base = std::cell::Cell::new(false);
         // "split run k of ~K" (#2658): K is `plan::bisect`'s bound for these candidates; a search that needs more runs raises it. Reporting only.
         let split_k = std::cell::Cell::new(0u64);
         let split_total = std::cell::Cell::new(plan::bisect_bound(ids.len()) as u64);
@@ -15797,7 +15836,15 @@ impl Runner {
                         keep(
                             sub,
                             !r.green,
-                            split_why(!r.green, "run", Some(&r.notes)),
+                            split_why(
+                                !r.green,
+                                if moved_base.get() {
+                                    "rerun on the moved base"
+                                } else {
+                                    "run"
+                                },
+                                Some(&r.notes),
+                            ),
                             Some(&r.test_report),
                         );
                         if !r.green {
@@ -15920,7 +15967,10 @@ impl Runner {
                 let mut t = tried.get();
                 let p = prepare(&k, 0, &mut t, Some(a.clone()));
                 tried.set(t);
-                if run_sets(vec![p], std::slice::from_ref(&k))[0] {
+                moved_base.set(true);
+                let again = run_sets(vec![p], std::slice::from_ref(&k))[0];
+                moved_base.set(false);
+                if again {
                     note("red on the red test(s) with what landed before it".into());
                     return F::RedOnR;
                 }
@@ -19082,6 +19132,29 @@ mod tests {
         // An answer for the old tip, arriving after another pass moved the memo on, is dropped.
         m.note_not_in("t1", 7, "h1");
         assert!(!m.known_not_in("t2", 7, "h1"), "an old tip's answer is not kept");
+    }
+
+    #[test]
+    fn fetch_due_follows_the_age_of_the_last_fetch() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(60);
+        let now = Instant::now() + Duration::from_secs(1000);
+        assert!(super::fetch_due(None, now, every), "never fetched: due");
+        assert!(!super::fetch_due(Some(now), now, every), "just now: not due");
+        assert!(
+            !super::fetch_due(Some(now - Duration::from_secs(59)), now, every),
+            "younger than the bound: not due"
+        );
+        assert!(
+            super::fetch_due(Some(now - every), now, every),
+            "as old as the bound: due"
+        );
+        assert!(
+            super::fetch_due(Some(now - Duration::from_secs(300)), now, every),
+            "older than the bound: due"
+        );
+        // A clock reading later than `now` is never due (no panic on the subtraction).
+        assert!(!super::fetch_due(Some(now + Duration::from_secs(5)), now, every));
     }
 
     #[test]
