@@ -1199,9 +1199,14 @@ pub fn close_loops(d: &Arc<Daemon>) -> Vec<Value> {
                 let mut after_stats = stats_from(d, &rep, Some(&f.project), landed_at, now);
                 // The fix's own landing attempt is written apart from the Landed event, so it
                 // can be stamped after it; it is no evidence about the fix.
+                // Nor are the fix task's own rounds that did not fail, whatever their stamp
+                // (task 3329).
+                let own = |a: &mason_core::introspect::Attempt| {
+                    a.task == f.task && (a.step == "land" || !a.failed())
+                };
                 after_stats
                     .attempts
-                    .retain(|a| a.at > landed_at && !(a.task == f.task && a.step == "land"));
+                    .retain(|a| a.at > landed_at && !own(a));
                 if f.metric == "duration_median_ms" {
                     after_stats.durations =
                         crate::timings::durations(d, &f, landed_at.saturating_add(1), now);
