@@ -508,6 +508,11 @@ fn a_frozen_base_raises_an_alert_naming_the_fix_task_until_the_freeze_clears() {
     );
     assert!(!text.contains("will not lift"), "{text}");
 
+    d.emit(EventKind::Admitted {
+        task: fix,
+        entry: None,
+    })
+    .unwrap();
     d.emit(EventKind::StepFailed {
         task: fix,
         reason: "r".into(),
