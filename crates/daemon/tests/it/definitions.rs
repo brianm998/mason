@@ -242,16 +242,27 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
     // Developing is entered before the host launches: wait until it is really running.
-    let prefix = format!("t{}r1-", u.0);
+    // Step run ids are global, so read the develop run's id rather than assuming it is 1.
+    let run = d2
+        .world()
+        .unwrap()
+        .step_runs
+        .iter()
+        .find(|(_, r)| r.task == u && r.name == "develop")
+        .map(|(id, _)| id.0)
+        .expect("the develop step run is recorded");
+    // The session key goes on with anything but a digit (`t5r1-0`, `t5r1m1-0`, not `t5r12-0`).
+    let prefix = format!("t{}r{}", u.0, run);
+    let ours = |id: &str| {
+        id.strip_prefix(&prefix)
+            .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_ascii_digit()))
+    };
     let host_running = || {
         mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
             .scan()
             .unwrap()
             .iter()
-            .any(|h| {
-                h.info.id.starts_with(&prefix)
-                    && h.state == mason_step_host::registry::HostState::Running
-            })
+            .any(|h| ours(&h.info.id) && h.state == mason_step_host::registry::HostState::Running)
     };
     wait_for("the first develop host to run", 60, host_running);
     d2.emit(EventKind::ExploreAnyway {
