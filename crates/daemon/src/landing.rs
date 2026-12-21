@@ -24,6 +24,7 @@ use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
+use crate::landing_triage;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapter_api::service::{
@@ -7793,6 +7794,77 @@ impl Runner {
             }
             let mut round_fix = None;
             let mut base_excused = false;
+            // Triage before the batch is called red (#3554): a failing test that passes when
+            // rerun alone was flaky, and one in the known-red ledger is red at the base too.
+            // Neither holds the queue in "finding the cause"; only a red that reproduced and is
+            // not known at the base does.
+            if !vr.green
+                && !force
+                && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ci_infra_now()
+                && vr.timed_out.is_empty()
+                && vr.unfinished.is_empty()
+                && !not_run_only(&vr.failing)
+                && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
+            {
+                let n: usize = vr.failing.values().map(Vec::len).sum();
+                self.say(&format!(
+                    "batch #{batch_id} is red: triage reruns the {n} failing test(s) alone"
+                ));
+                let r1 = self.run_alone(
+                    &def,
+                    &vr.failing,
+                    &int_wt,
+                    &log_dir,
+                    &format!("b{batch_id}-r{rounds}tr"),
+                    false,
+                    true,
+                );
+                red_tests::record(&d.store, batch_id, &r1.test_report, TestRun::Rerun);
+                if let Some(e) = self.take_service_error() {
+                    break Err(e);
+                }
+                // A rerun that could not say (a build failure, no names) triages nothing.
+                if r1.green || r1.failing.values().any(|t| !t.is_empty()) {
+                    let t = landing_triage::triage(d, &vr.failing, &r1.failing);
+                    self.say(&format!("batch #{batch_id}: {}", t.note()));
+                    if t.flaky_count() > 0 {
+                        if let Some(first) = active.first() {
+                            for (suite, test, task) in
+                                landing_triage::file_flaky(d, self.pid, first.id, &t.flaky)
+                            {
+                                self.say(&format!(
+                                    "batch #{batch_id}: {suite} {test} is flaky: {}",
+                                    task.map_or("no fix task could be filed".to_string(), |t| {
+                                        format!("fix task #{}", t.0)
+                                    })
+                                ));
+                            }
+                        }
+                    }
+                    if t.batch_red() {
+                        vr.notes.push(t.note());
+                    } else {
+                        let mut n = t.note();
+                        for (suite, tests) in &t.at_base {
+                            for (test, fix) in tests {
+                                n.push_str(&format!(
+                                    "; {suite} {test}: {}",
+                                    fix.as_ref().map_or(
+                                        "red at base (no fix is tracked)".to_string(),
+                                        |f| format!("red at base (fix: {f})")
+                                    )
+                                ));
+                            }
+                        }
+                        vr.notes.push(n.clone());
+                        note = n;
+                        vr.green = true;
+                    }
+                }
+            }
             if !vr.green {
                 self.link
                     .failed

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! #3554: a red verify run is triaged before the batch is called red. A test that passes when
+//! rerun alone is flaky, a test in the known-red ledger is red at the base: neither makes the
+//! batch red. Only a red that reproduced and is not known at the base finds the cause. A flaky
+//! test files one fix task, however many batches see it.
+
+use crate::support;
+use mason_daemon::knownred::Known;
+use mason_daemon::landing_triage::{classify, file_flaky, Named};
+use support::*;
+
+fn named(rows: &[(&str, &[&str])]) -> Named {
+    rows.iter()
+        .map(|(s, t)| (s.to_string(), t.iter().map(|x| x.to_string()).collect()))
+        .collect()
+}
+
+fn no_ledger(_: &str) -> Vec<Known> {
+    vec![]
+}
+
+#[test]
+fn a_test_that_passes_on_rerun_does_not_make_the_batch_red() {
+    let failing = named(&[("unit", &["a::b", "c::d"])]);
+    let t = classify(&failing, &Named::new(), &no_ledger);
+    assert!(!t.batch_red());
+    assert_eq!(t.flaky_count(), 2);
+    assert_eq!(t.note(), "triage: 2 flaky: not this batch's");
+}
+
+#[test]
+fn a_test_red_at_the_base_does_not_make_the_batch_red() {
+    let failing = named(&[("unit", &["a::b", "c::d"])]);
+    let still = named(&[("unit", &["a::b", "c::d"])]);
+    let ledger = |suite: &str| {
+        assert_eq!(suite, "unit");
+        vec![
+            Known {
+                test: "a::b".into(),
+                fix: Some("task #7".into()),
+            },
+            Known {
+                test: "c::d".into(),
+                fix: None,
+            },
+        ]
+    };
+    let t = classify(&failing, &still, &ledger);
+    assert!(!t.batch_red());
+    assert_eq!(t.base_count(), 2);
+    // One flaky and one red at the base, as the batch note says it.
+    let failing = named(&[("unit", &["a::b", "c::d"])]);
+    let still = named(&[("unit", &["a::b"])]);
+    let t = classify(&failing, &still, &ledger);
+    assert!(!t.batch_red());
+    assert_eq!(t.note(), "triage: 1 flaky, 1 red at base: not this batch's");
+}
+
+#[test]
+fn a_reproduced_red_green_at_the_base_finds_the_cause() {
+    let failing = named(&[("unit", &["a::b", "c::d", "e::f"])]);
+    let still = named(&[("unit", &["a::b", "c::d"])]);
+    let ledger = |_: &str| {
+        vec![Known {
+            test: "a::b".into(),
+            fix: None,
+        }]
+    };
+    let t = classify(&failing, &still, &ledger);
+    assert!(t.batch_red());
+    assert_eq!(t.real, named(&[("unit", &["c::d"])]));
+    assert_eq!(t.flaky_count(), 1);
+    assert_eq!(t.base_count(), 1);
+}
+
+#[test]
+fn a_flaky_test_files_one_fix_task_not_one_per_batch() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let flaky = named(&[("unit", &["a::b"])]);
+    let first = file_flaky(&d, pid, 1, &flaky);
+    let second = file_flaky(&d, pid, 2, &flaky);
+    assert_eq!(first.len(), 1);
+    let id = first[0].2.expect("a task is filed");
+    assert_eq!(second[0].2, Some(id));
+    let title = mason_daemon::autoquarantine::title("unit", "a::b");
+    let n = d
+        .world()
+        .unwrap()
+        .tasks
+        .values()
+        .filter(|t| t.title == title)
+        .count();
+    assert_eq!(n, 1);
+}
