@@ -171,9 +171,27 @@ fn a_failure_about_the_code_is_never_retried() {
     let t = file_task(&d, "Red tests");
     wait_state(&d, t, State::Failed, 300);
     assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Code));
+    // The failure's own recovery (a diagnosis, then a retry from develop) must go quiet first, or
+    // its retry lands between the wait and the pass and is counted as an automatic one.
+    settled(&d, t, 1);
+    wait_for("the failed task to stay failed and undiagnosed", 180, || {
+        let quiet = |d: &Arc<mason_daemon::Daemon>| {
+            state_of(d, t) == State::Failed && !mason_daemon::diagcause::held(d, t.0)
+        };
+        for _ in 0..3 {
+            if !quiet(&d) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        true
+    });
+    let before = auto_retries(&d, t);
     mason_daemon::autoretry::pass(&d);
-    assert_eq!(auto_retries(&d, t), 0);
+    assert_eq!(auto_retries(&d, t), before);
+    assert_eq!(before, 0);
     assert_eq!(state_of(&d, t), State::Failed);
+    assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Code));
 }
 
 #[test]
