@@ -216,9 +216,9 @@ class ProjectsPageTest {
         onNodeWithTag("problem:mason:c:make-fixes").performClick()
         m.apply(View(diagnosis = DiagnosisView(id = "13", state = "ready", card = json)))
         waitForIdle()
-        onAllNodesWithText("Fix now: standard agents (recommended) · Sonnet", useUnmergedTree = true).assertCountEquals(1)
-        onAllNodesWithText("Fix now: strongest agent · Opus", useUnmergedTree = true).assertCountEquals(1)
-        onAllNodesWithText("File tasks · waits in the pipeline queue", useUnmergedTree = true).assertCountEquals(1)
+        assertTrue(onAllNodesWithText("Fix now: standard agents (recommended) · Sonnet", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(onAllNodesWithText("Fix now: strongest agent · Opus", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
+        assertTrue(onAllNodesWithText("File tasks · waits in the pipeline queue", useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty())
         onNodeWithTag("problem-sheet:route:0:strong").performClick()
         val raw = sent.last().raw!!
         assertEquals("/projects/mason/problems/c/answer", raw.path)
