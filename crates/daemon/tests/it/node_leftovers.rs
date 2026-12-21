@@ -110,6 +110,11 @@ echo $! > leftover.pid"#;
     std::env::set_var("MASON_TEST_SWAP_USED_MB", "5000");
     let st = mason_daemon::node_serve::status_value(&d, &NodeSettings::default(), None);
     std::env::remove_var("MASON_TEST_SWAP_USED_MB");
-    assert_eq!(st["accepting"], true, "{st}");
+    // `accepting` is not asserted: it also depends on real CPU, heat and disk
+    // readings of the shared machine. Only swap must not be the refusal reason.
+    assert!(
+        !st["why_not"].as_str().unwrap_or("").contains("swap"),
+        "{st}"
+    );
     assert_eq!(st["memory"]["swap_note"], "stale: nothing running", "{st}");
 }
