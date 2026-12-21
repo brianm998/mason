@@ -38,7 +38,12 @@ fn line(w: &W, id: u64) -> Option<mason_protocol::BatchLine> {
 /// Ended batches of another project use up the low ids: this world's batches get ids no other
 /// test reaches.
 fn own_batch_ids(w: &W) {
-    for _ in 0..40 {
+    own_batch_ids_n(w, 40);
+}
+
+/// As `own_batch_ids`, with a count no other test in the binary uses.
+fn own_batch_ids_n(w: &W, n: usize) {
+    for _ in 0..n {
         let id = w.d.store.add_batch("other", "", now()).unwrap();
         w.d.store
             .set_batch(id, "landed", "", "", "", "", true, now())
@@ -111,7 +116,7 @@ fn a_merging_batch_reads_member_k_of_n_and_then_the_resolver() {
 fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let w = world(TOML, &[]);
-    own_batch_ids(&w);
+    own_batch_ids_n(&w, 200);
     let b = live_batch(&w, "suites");
     let names = ["alpha", "beta", "gamma", "delta", "epsilon"];
     let planned: Vec<(String, String)> = names

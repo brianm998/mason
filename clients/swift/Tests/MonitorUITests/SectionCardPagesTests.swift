@@ -76,6 +76,20 @@ final class SectionCardPagesTests: XCTestCase {
         XCTAssertEqual(t.status, "done")
         XCTAssertEqual(t.key, "T-3")
         XCTAssertFalse(t.activity.isEmpty)
-        XCTAssertGreaterThanOrEqual(LandedRules.columnWidth(.xs), 160)
+    }
+
+    func testLandedCardWidthNeverExceedsTheInnerWidth() {
+        for size in TaskCardSize.allCases {
+            for zoom in [1.0, 1.5] {
+                for w in [200.0, 325.0, 600.0] {
+                    XCTAssertEqual(LandedRules.cardWidth(inner: w, size: size, zoom: zoom), CGFloat(w))
+                }
+                let box = size.box(zoom: zoom).width
+                XCTAssertEqual(LandedRules.cardWidth(inner: nil, size: size, zoom: zoom), box)
+                XCTAssertEqual(LandedRules.cardWidth(inner: .infinity, size: size, zoom: zoom), box)
+                XCTAssertEqual(LandedRules.cardWidth(inner: .nan, size: size, zoom: zoom), box)
+                XCTAssertEqual(LandedRules.cardWidth(inner: -5, size: size, zoom: zoom), 0)
+            }
+        }
     }
 }

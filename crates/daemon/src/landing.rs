@@ -418,6 +418,9 @@ struct State {
     /// Per project, the (task, head) pairs the in-base look found not on the base tip it last
     /// saw, so a pass with the same tip does not ask git again.
     in_base_memo: HashMap<ProjectId, InBaseMemo>,
+    /// Per project, what git said about each queued head against the base tip the land-alone
+    /// check last saw, so a pass does not ask again for a pair it already knows.
+    solo_git_memo: HashMap<ProjectId, SoloGitMemo>,
     /// Projects whose last batch stopped for want of the network (#1185): when to look next
     /// whether a fetch of the base works. No batch starts until one does.
     offline: HashMap<ProjectId, Instant>,
@@ -1684,6 +1687,14 @@ fn injected(repo: &Path, at: &str) -> Option<String> {
     g.iter()
         .find(|(r, a, _)| r == repo && a == at)
         .map(|(_, _, t)| t.clone())
+}
+
+/// Like `injected`, but the text is used once: the first look takes it away (the base's build
+/// at `"base"` gives no result once, and the retry then sees the real base).
+fn injected_once(repo: &Path, at: &str) -> Option<String> {
+    let mut g = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    let i = g.iter().position(|(r, a, _)| r == repo && a == at)?;
+    Some(g.remove(i).2)
 }
 
 /// The alert key of a project whose batches wait for the environment.
@@ -4344,6 +4355,7 @@ fn qualifies_alone(
     pid: ProjectId,
     cfg: &LandingConfig,
     w: &Wait,
+    pass_tip: &mut Option<Result<String, String>>,
 ) -> Result<(), String> {
     if cfg.verify != config::Verify::After {
         return Err("verify is \"before\"".into());
@@ -4367,22 +4379,78 @@ fn qualifies_alone(
         ));
     }
     let p = d.project(pid).ok_or("no such project")?;
-    d.fetch_remote(pid)?;
-    let base_ref = match &p.remote {
-        Some(r) => format!("{r}/{}", p.base),
-        None => p.base.clone(),
+    // The fetch (when due) and the read of the base tip happen once per pass, for the first task
+    // that gets this far; the later tasks of the pass reuse the result, a failed fetch included.
+    let tip = pass_tip
+        .get_or_insert_with(|| {
+            // One fetch serves every queued task of a pass, and the passes after it until the base
+            // is `IN_BASE_FETCH_EVERY` old: a fetch per task per pass hit the remote about once a
+            // second. A base up to that old only picks the lane: the solo batch fetches again when
+            // it assembles and before its push, folds in what moved, and the push is a
+            // fast-forward the remote refuses otherwise. A failed fetch is returned and does not
+            // count as fresh.
+            let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+            if fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY) {
+                d.fetch_remote(pid)?;
+                d.landing.lock().in_base_fetched.insert(pid, Instant::now());
+            }
+            let base_ref = match &p.remote {
+                Some(r) => format!("{r}/{}", p.base),
+                None => p.base.clone(),
+            };
+            git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())
+        })
+        .clone()?;
+    // What git says about this head at this tip does not change until the tip does; the checks
+    // that depend on anything else run on it every call. A failed git call is not kept.
+    let mut known = d
+        .landing
+        .lock()
+        .solo_git_memo
+        .entry(pid)
+        .or_default()
+        .get(&tip, &w.head);
+    let before = known.clone();
+    let mut git_said = match known.take() {
+        Some(k) => k,
+        None => SoloGit {
+            mb: git::run(&p.path, &["merge-base", &w.head, &tip])
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string(),
+            moved: None,
+        },
     };
-    let tip = git::rev_parse(&p.path, &base_ref).map_err(|e| e.to_string())?;
-    let mb = git::run(&p.path, &["merge-base", &w.head, &tip])
-        .map_err(|e| e.to_string())?
-        .trim()
-        .to_string();
-    if mb == tip || skipped {
+    if git_said.mb == tip || skipped {
+        if before.is_none() {
+            d.landing
+                .lock()
+                .solo_git_memo
+                .entry(pid)
+                .or_default()
+                .put(&tip, &w.head, git_said);
+        }
         return Ok(());
     }
     // The base moved since the task was tested.
-    let moved = git::run(&p.path, &["diff", "--name-only", &format!("{mb}..{tip}")])
-        .map_err(|e| e.to_string())?;
+    let mb = git_said.mb.clone();
+    let moved = match git_said.moved.clone() {
+        Some(m) => m,
+        None => {
+            let m = git::run(&p.path, &["diff", "--name-only", &format!("{mb}..{tip}")])
+                .map_err(|e| e.to_string());
+            if let Ok(m) = &m {
+                git_said.moved = Some(m.clone());
+            }
+            d.landing
+                .lock()
+                .solo_git_memo
+                .entry(pid)
+                .or_default()
+                .put(&tip, &w.head, git_said);
+            m?
+        }
+    };
     for f in moved.lines() {
         if w.footprint.files.contains(f) {
             return Err(format!("the base moved in {f}, which the task changes"));
@@ -4399,6 +4467,12 @@ fn qualifies_alone(
 /// The 60 s is enough: MASON's own landings move the remote-tracking base when they push, and the
 /// outside-push watcher fetches on its own cadence for a merge made by hand.
 const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the base is due a fetch: never fetched, or the last fetch is `every` old or older.
+/// The in-base look and the land-alone check read the same clock through this.
+fn fetch_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= every)
+}
 
 /// The (task, head) pairs found not to be on the base at one tip. A pass at the same tip skips
 /// them; a new tip empties the set.
@@ -4433,6 +4507,45 @@ impl InBaseMemo {
     }
 }
 
+/// What git said about one head against one base tip for the land-alone check: the merge base,
+/// and the files the base moved since it (`None` until asked, since it is not always needed).
+#[derive(Clone)]
+struct SoloGit {
+    mb: String,
+    moved: Option<String>,
+}
+
+/// The `SoloGit` answers for the queued heads at one base tip. A new tip empties it.
+#[derive(Default)]
+struct SoloGitMemo {
+    tip: String,
+    heads: HashMap<String, SoloGit>,
+}
+
+impl SoloGitMemo {
+    /// The answer held for this head at `tip`. A different tip forgets everything first.
+    fn get(&mut self, tip: &str, head: &str) -> Option<SoloGit> {
+        if self.tip != tip {
+            self.tip = tip.to_string();
+            self.heads.clear();
+        }
+        self.heads.get(head).cloned()
+    }
+
+    /// Keep an answer for `tip`; one for a tip other than the one held is dropped.
+    fn put(&mut self, tip: &str, head: &str, v: SoloGit) {
+        if self.tip == tip {
+            self.heads.insert(head.to_string(), v);
+        }
+    }
+
+    /// Drop heads no longer queued, so the map does not outgrow the queue.
+    fn keep_only(&mut self, waiting: &[Wait]) {
+        self.heads
+            .retain(|h, _| waiting.iter().any(|w| &w.head == h));
+    }
+}
+
 /// Queued tasks (not in a batch: members of a forming or running batch are left to it) whose
 /// recorded head is already an ancestor of the base tip are marked landed with no batch, whether
 /// landing is paused or not. Their open debts stay as they are (#3176). Returns how many.
@@ -4448,12 +4561,8 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
         return 0;
     }
     let Some(p) = d.project(pid) else { return 0 };
-    let due = fetch_now
-        || d.landing
-        .lock()
-        .in_base_fetched
-        .get(&pid)
-        .is_none_or(|t| t.elapsed() >= IN_BASE_FETCH_EVERY);
+    let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+    let due = fetch_now || fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY);
     if due {
         d.landing.lock().in_base_fetched.insert(pid, Instant::now());
         let _ = d.fetch_remote(pid);
@@ -4468,6 +4577,12 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
     d.landing
         .lock()
         .in_base_memo
+        .entry(pid)
+        .or_default()
+        .keep_only(&waiting);
+    d.landing
+        .lock()
+        .solo_git_memo
         .entry(pid)
         .or_default()
         .keep_only(&waiting);
@@ -4721,6 +4836,8 @@ fn form_and_start(
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
+    // The base tip for this pass, read (after the fetch if due) by the first task that needs it.
+    let mut pass_tip: Option<Result<String, String>> = None;
     for w in &waiting {
         match flag_of(d, w).as_deref() {
             Some("force") => singles.push((w.clone(), "force".to_string())),
@@ -4774,7 +4891,7 @@ fn form_and_start(
                 // A task the freeze does not hold (the check above) may land alone under it too
                 // (#3373).
                 if cfg.verify == config::Verify::After {
-                    match qualifies_alone(d, pid, &cfg, w) {
+                    match qualifies_alone(d, pid, &cfg, w, &mut pass_tip) {
                         Ok(()) => {
                             solos.push(w.clone());
                             continue;
@@ -12408,14 +12525,31 @@ impl Runner {
                 format!("could not check out {branch} to see whether it builds: {e}")
             })?;
         }
-        let r = self.build_suites(def, names, wt, log_dir, prefix, "the base", false);
+        // A build that gives no result is the environment's, not the base's verdict: look again
+        // a few times in place (decision 3162) before the batch is held for it.
+        let mut attempt = 0u32;
+        let (r, err) = loop {
+            attempt += 1;
+            let r = if let Some(t) = injected_once(&self.project().path, "base") {
+                self.fail_service(t);
+                crate::suites::OverRun::default()
+            } else {
+                self.build_suites(def, names, wt, log_dir, prefix, "the base", false)
+            };
+            match self.take_service_error() {
+                Some(e) if environment_failure(&e) && attempt < 3 => {
+                    std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
+                }
+                err => break (r, err),
+            }
+        };
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::run(wt, &["checkout", "--force", "--detach", head]).map_err(|e| {
                 format!("could not put the batch's tree back after building {branch}: {e}")
             })?;
         }
-        if let Some(e) = self.take_service_error() {
+        if let Some(e) = err {
             return Err(e);
         }
         if r.green {
@@ -15703,6 +15837,9 @@ impl Runner {
         };
         let runs = std::cell::RefCell::new(runs);
         let tried = std::cell::Cell::new(0usize);
+        // Set while a half is probed again because a sibling landed and moved the base: that is
+        // a new question over a new base, not a rerun of a kept verdict, and its row says so.
+        let moved_base = std::cell::Cell::new(false);
         // "split run k of ~K" (#2658): K is `plan::bisect`'s bound for these candidates; a search that needs more runs raises it. Reporting only.
         let split_k = std::cell::Cell::new(0u64);
         let split_total = std::cell::Cell::new(plan::bisect_bound(ids.len()) as u64);
@@ -15797,7 +15934,15 @@ impl Runner {
                         keep(
                             sub,
                             !r.green,
-                            split_why(!r.green, "run", Some(&r.notes)),
+                            split_why(
+                                !r.green,
+                                if moved_base.get() {
+                                    "rerun on the moved base"
+                                } else {
+                                    "run"
+                                },
+                                Some(&r.notes),
+                            ),
                             Some(&r.test_report),
                         );
                         if !r.green {
@@ -15920,7 +16065,10 @@ impl Runner {
                 let mut t = tried.get();
                 let p = prepare(&k, 0, &mut t, Some(a.clone()));
                 tried.set(t);
-                if run_sets(vec![p], std::slice::from_ref(&k))[0] {
+                moved_base.set(true);
+                let again = run_sets(vec![p], std::slice::from_ref(&k))[0];
+                moved_base.set(false);
+                if again {
                     note("red on the red test(s) with what landed before it".into());
                     return F::RedOnR;
                 }
@@ -19067,7 +19215,58 @@ fn not_run_only(failing: &std::collections::BTreeMap<String, Vec<String>>) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::InBaseMemo;
+    use super::{InBaseMemo, SoloGit, SoloGitMemo};
+
+    fn said(mb: &str) -> SoloGit {
+        SoloGit {
+            mb: mb.into(),
+            moved: None,
+        }
+    }
+
+    #[test]
+    fn solo_git_memo_reuses_a_known_head_at_the_same_tip_and_asks_a_new_one() {
+        let mut m = SoloGitMemo::default();
+        assert!(m.get("t1", "h1").is_none(), "never asked: ask");
+        m.put("t1", "h1", said("mb1"));
+        let k = m.get("t1", "h1").expect("same tip, same head: reuse");
+        assert_eq!(k.mb, "mb1");
+        assert!(k.moved.is_none());
+        assert!(m.get("t1", "h2").is_none(), "a new head is asked");
+        // The moved-files answer filed later is returned with it.
+        m.put(
+            "t1",
+            "h1",
+            SoloGit {
+                mb: "mb1".into(),
+                moved: Some("a.rs\n".into()),
+            },
+        );
+        assert_eq!(m.get("t1", "h1").unwrap().moved.as_deref(), Some("a.rs\n"));
+    }
+
+    #[test]
+    fn solo_git_memo_clears_when_the_tip_moves_and_drops_a_stale_put() {
+        let mut m = SoloGitMemo::default();
+        m.get("t1", "h1");
+        m.put("t1", "h1", said("mb1"));
+        assert!(m.get("t2", "h1").is_none(), "the tip moved: ask again");
+        assert!(m.heads.is_empty());
+        // An answer for the old tip, arriving after the memo moved on, is not kept.
+        m.put("t1", "h1", said("mb1"));
+        assert!(m.get("t2", "h1").is_none(), "an old tip's answer is not kept");
+    }
+
+    #[test]
+    fn solo_git_memo_forgets_heads_that_left_the_queue() {
+        let mut m = SoloGitMemo::default();
+        m.get("t1", "a");
+        m.put("t1", "a", said("x"));
+        m.put("t1", "b", said("y"));
+        m.keep_only(&[]);
+        assert!(m.get("t1", "a").is_none());
+        assert!(m.get("t1", "b").is_none());
+    }
 
     #[test]
     fn in_base_memo_skips_a_known_pair_at_the_same_tip_and_asks_again_after_it_moves() {
@@ -19082,6 +19281,29 @@ mod tests {
         // An answer for the old tip, arriving after another pass moved the memo on, is dropped.
         m.note_not_in("t1", 7, "h1");
         assert!(!m.known_not_in("t2", 7, "h1"), "an old tip's answer is not kept");
+    }
+
+    #[test]
+    fn fetch_due_follows_the_age_of_the_last_fetch() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(60);
+        let now = Instant::now() + Duration::from_secs(1000);
+        assert!(super::fetch_due(None, now, every), "never fetched: due");
+        assert!(!super::fetch_due(Some(now), now, every), "just now: not due");
+        assert!(
+            !super::fetch_due(Some(now - Duration::from_secs(59)), now, every),
+            "younger than the bound: not due"
+        );
+        assert!(
+            super::fetch_due(Some(now - every), now, every),
+            "as old as the bound: due"
+        );
+        assert!(
+            super::fetch_due(Some(now - Duration::from_secs(300)), now, every),
+            "older than the bound: due"
+        );
+        // A clock reading later than `now` is never due (no panic on the subtraction).
+        assert!(!super::fetch_due(Some(now + Duration::from_secs(5)), now, every));
     }
 
     #[test]

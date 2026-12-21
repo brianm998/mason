@@ -1847,6 +1847,12 @@ fn run_suite_credited(
                         // it ran once, in the rerun. Keep it out of the flake log and the
                         // auto-quarantine inputs (#1499).
                         let (not_run, tests) = split_not_run(tests);
+                        // A shard or binary that died and passed on rerun is one event, not N
+                        // flakes: it feeds neither the flake log nor auto-quarantine (#3433).
+                        let (tests, shard_flakes) = crate::massflake::split(tests);
+                        if !shard_flakes.is_empty() {
+                            crate::massflake::record(d, &suite.name, &shard_flakes);
+                        }
                         for t in &tests {
                             let _ = d.store.record_flaky_in(
                                 &suite.name,
@@ -1861,7 +1867,10 @@ fn run_suite_credited(
                         if let Some(pid) = d.project_id_by_name(&who.project) {
                             crate::autoquarantine::consider(d, pid, &suite.name, &tests);
                         }
-                        let mut notes = vec![];
+                        let mut notes: Vec<String> = shard_flakes
+                            .iter()
+                            .map(|s| format!("{}: {}", suite.name, s.note()))
+                            .collect();
                         let (here, later): (Vec<&String>, Vec<&String>) =
                             tests.iter().partition(|t| in_place_passed.contains(t));
                         let join = |v: &[&String]| {
@@ -1889,7 +1898,7 @@ fn run_suite_credited(
                             ));
                         }
                         SuiteRun::Done {
-                            outcome: if tests.is_empty() {
+                            outcome: if tests.is_empty() && shard_flakes.is_empty() {
                                 SuiteOutcome::Proven
                             } else {
                                 SuiteOutcome::Flaky
