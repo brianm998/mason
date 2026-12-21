@@ -13,7 +13,7 @@ use mason_daemon::releases::accounting;
 use mason_daemon::views::Ctx;
 use mason_protocol::{ProjectReleaseCard, SetupState, ViewKind};
 
-const CFG: &str = "mode = \"direct\"\nwindow = \"30s\"\n";
+const CFG: &str = "mode = \"direct\"\nwindow = \"2s\"\n";
 
 fn card(w: &W) -> ProjectReleaseCard {
     let world = w.d.world().unwrap();
