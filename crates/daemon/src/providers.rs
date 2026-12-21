@@ -980,6 +980,38 @@ pub fn add_text(
     Ok(doc.to_string())
 }
 
+/// Set `label` of `[provider.<name>]`; an empty `label` removes the key. Same rule as an add.
+pub fn label_text(text: &str, name: &str, label: &str) -> Result<String, String> {
+    let have = parse_providers(text)?;
+    if !have.iter().any(|a| a.name == name) {
+        let names = have
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!("no account {name:?}; the accounts are: {names}"));
+    }
+    if !label.is_empty() {
+        check_label(label).map_err(|e| err(name, e))?;
+    }
+    let mut doc = doc_of(text)?;
+    let a = doc["provider"]
+        .as_table_like_mut()
+        .and_then(|t| t.get_mut(name))
+        .and_then(|a| a.as_table_like_mut())
+        .ok_or_else(|| err(name, "must be a table"))?;
+    if label.is_empty() {
+        a.remove("label");
+    } else {
+        let mut v = toml_edit::Value::from(label);
+        if let Some(old) = a.get("label").and_then(|o| o.as_value()) {
+            *v.decor_mut() = old.decor().clone();
+        }
+        a.insert("label", toml_edit::Item::Value(v));
+    }
+    Ok(doc.to_string())
+}
+
 /// Take `[provider.<name>]` out.
 pub fn remove_text(text: &str, name: &str) -> Result<String, String> {
     let mut doc = doc_of(text)?;
@@ -1612,6 +1644,28 @@ mod tests {
             "[provider.x]\nadapter = \"claude\"\nbilling = \"free\"\nlabel = \"{long}\"\n"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn label_text_sets_and_clears_label() {
+        let t = label_text(TWO, "a", "Work").unwrap();
+        let v = parse_providers(&t).unwrap();
+        assert_eq!(v.iter().find(|x| x.name == "a").unwrap().shown_label(), "Work");
+        assert_eq!(v.iter().find(|x| x.name == "b").unwrap().shown_label(), "b");
+        let t2 = label_text(&t, "a", "Home").unwrap();
+        assert_eq!(t2.matches("label").count(), 1, "{t2}");
+        let t3 = label_text(&t2, "a", "").unwrap();
+        assert!(!t3.contains("label"), "{t3}");
+        assert_eq!(parse_providers(&t3).unwrap()[0].shown_label(), "a");
+        assert!(label_text(TWO, "zz", "x").unwrap_err().contains("no account"));
+    }
+
+    #[test]
+    fn label_text_refuses_empty_and_multiline() {
+        assert!(label_text(TWO, "a", "one\ntwo").is_err());
+        assert!(label_text(TWO, "a", "   ").is_err());
+        assert!(label_text(TWO, "a", &"x".repeat(61)).is_err());
+        assert!(label_text(TWO, "a", &"x".repeat(60)).is_ok());
     }
 
     #[test]

@@ -242,7 +242,22 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
     // Developing is entered before the host launches: wait until it is really running.
-    let prefix = format!("t{}r1-", u.0);
+    // The develop run's own number, not a guessed `r1`: run numbers are not per task.
+    let develop_run = {
+        let mut run_id = None;
+        wait_for("the develop step run to be recorded", 60, || {
+            run_id = d2
+                .world()
+                .unwrap()
+                .step_runs
+                .values()
+                .find(|r| r.task == u && r.name == "develop")
+                .map(|r| r.id.0);
+            run_id.is_some()
+        });
+        run_id.unwrap()
+    };
+    let prefix = format!("t{}r{}-", u.0, develop_run);
     let host_running = || {
         mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
             .scan()
