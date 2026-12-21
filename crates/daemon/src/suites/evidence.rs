@@ -1182,7 +1182,7 @@ fn ledger_run_tasks(
             .unwrap_or(task.0)
     };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
-    let _running = crate::update_plan::ledger_rerun_started();
+    let _running = crate::update_plan::ledger_rerun_started(d);
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
