@@ -242,7 +242,10 @@ pub fn project_releases(
     open: impl FnOnce() -> Option<Vec<(&'static str, String)>>,
 ) -> pb::ReleasesView {
     let v = releases_view(w, project, snap);
-    if !v.trains.is_empty() || v.setup != pb::SetupState::SetupNone as i32 {
+    if !v.trains.is_empty()
+        || (v.setup != pb::SetupState::SetupNone as i32
+            && v.setup != pb::SetupState::SetupUnspecified as i32)
+    {
         return v;
     }
     match open() {
