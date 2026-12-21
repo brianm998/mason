@@ -4683,6 +4683,11 @@ impl Broker {
         self.cv.notify_all();
     }
 
+    /// The debt share now held, if any (#3301).
+    pub fn debt_share(&self) -> Option<u32> {
+        lock(&self.st).ledger.debt_share_pct()
+    }
+
     /// Units of a resource held right now.
     pub fn used(&self, name: &str) -> u32 {
         lock(&self.st)
