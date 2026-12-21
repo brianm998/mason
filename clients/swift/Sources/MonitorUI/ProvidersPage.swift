@@ -44,6 +44,7 @@ struct ProvidersPage: View {
         .sheet(isPresented: Binding(get: { model.addProvider != nil }, set: { if !$0 { model.closeAddProvider() } })) {
             AddProviderSheet(model: model)
         }
+        .modifier(ProviderSettingsPresentation(model: model, compact: compact))
     }
 }
 
@@ -70,6 +71,13 @@ struct ProvidersHeader: View {
             .disabled(model.isPending(kind: "providers", name: "add"))
             .accessibilityLabel("Add provider").accessibilityIdentifier("providers:add")
             .providersProbe("add")
+    }
+
+    /// The gear in the header's upper right: opens the Provider settings dialog (task #3314).
+    private var gearButton: some View {
+        Button { model.openProviderSettings() } label: { Image(systemName: "gearshape") }
+            .accessibilityLabel("Provider settings").accessibilityIdentifier("providers:gear")
+            .providersProbe("gear")
     }
 
     @ViewBuilder
@@ -104,6 +112,7 @@ struct ProvidersHeader: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if model.canAct { addButton }
+                    if model.canAct { gearButton }
                 }
                 policyViews
                 if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model, compact: true) }
@@ -122,6 +131,7 @@ struct ProvidersHeader: View {
                 policyViews
                 if !model.providerRouting.isEmpty { ProvidersRoutingControl(model: model) }
                 if model.canAct { addButton }
+                if model.canAct { gearButton }
             }
             .providersProbe("header")
         }

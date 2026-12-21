@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import AppKit
+import MasonProtocol
+import MonitorCore
+import SwiftUI
+import XCTest
+
+@testable import MonitorUI
+
+/// The Provider settings dialog drawn offscreen (ImageRenderer; nothing is put on screen).
+@MainActor
+final class ProviderSettingsSnapshotTests: XCTestCase {
+    private func render<V: View>(_ v: V, width: CGFloat) -> [UInt8]? {
+        let r = ImageRenderer(content: v.frame(width: width, height: 900).environment(\.theme, Theme(dark: false, scale: 1)))
+        r.scale = 1
+        guard let cg = r.cgImage, cg.width > 50, cg.height > 50 else { return nil }
+        return NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]).map { [UInt8]($0) }
+    }
+
+    private func model(overrides: Bool) -> MonitorModel {
+        let m = MonitorModel()
+        m.isOwner = true
+        m.connected = true
+        var p = Mason_V1_ProviderStatus()
+        p.name = "claude"; p.adapterName = "claude"; p.billing = "subscription"; p.availability = "accepting"
+        var u = Mason_V1_UsageView()
+        u.providers = [p]
+        var v = Mason_V1_View(); v.body = .usage(u)
+        var vu = Mason_V1_ViewUpdate(); vu.view = v
+        var sm = Mason_V1_ServerMessage(); sm.view = vu
+        m.apply(sm)
+        var view = ProviderSettingsTests.view()
+        if overrides {
+            var o = Mason_V1_ProviderModelOverride()
+            o.project = "star"; o.model = "sonnet"
+            view.rows[2].overrides = [o]
+            view.rows[3].idle = true
+        }
+        m.providerModels["claude"] = view
+        m.providerSettingsAccount = "claude"
+        return m
+    }
+
+    func testDialogSnapshotMacWidth() {
+        let plain = render(ProviderSettingsDialog(model: model(overrides: false), compact: false), width: 760)
+        let marked = render(ProviderSettingsDialog(model: model(overrides: true), compact: false), width: 760)
+        XCTAssertNotNil(plain)
+        XCTAssertNotEqual(plain, marked, "an override and a dimmed row change the picture")
+    }
+
+    func testDialogSnapshotPhoneWidth() {
+        let img = render(ProviderSettingsDialog(model: model(overrides: true), compact: true), width: 390)
+        XCTAssertNotNil(img)
+    }
+}

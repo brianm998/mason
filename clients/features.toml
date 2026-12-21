@@ -1459,6 +1459,15 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.provider-settings]
+description = "A gear in the upper right of the LLM Providers header (owners who can act) opens a Provider settings dialog with one tab per account in priority order: the name (SetProviderLabel), pause or resume and the sessions stepper, and \"Models MASON uses\", the adapter's tier mapping (shared by every account of the adapter) as rows grouped deep, light, strong, then diagnose and repeat diagnose, idle cells dimmed; each row has MASON's name with a ? popover (uses and last 7 days), an arrow, a ? popover of the model (description, context window, tokens, share) and a dropdown of the adapter's models strongest first plus CLI default and Built-in (SetTierModel); effort and a project's own override (linking to that project's settings) are read-only"
+swift = "done"
+ios = "done"
+compose = "todo"
+android = "todo"
+platform_reason = "The Compose monitor's dialog is a later task of this batch; the Swift monitor has it first"
+android_reason = "Not in the first Android phone app (stage 469): the Android module has no providers screen yet"
+
 [feature.provider_move_refusal]
 description = "On a task waiting at a provider limit, Move to another provider is enabled only when the daemon's task row names an account (TaskRow.move_offered) and then says \"Move to <account>\"; otherwise it is disabled and the daemon's reason (TaskRow.move_refusal, or its refusal of a click) sits on that task's row in the attention colour until the next poll"
 swift = "done"
