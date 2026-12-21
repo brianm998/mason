@@ -45,7 +45,10 @@ fn a_stacked_batch_whose_task_conflicts_with_the_tree_ahead_shows_waiting_for_th
             .iter()
             .find(|b| b.finished_at.is_none() && b.tasks == second.to_string())
             .map_or(0, |b| b.id);
-        batch != 0 && waiting(batch)
+        batch != 0
+            && waiting(batch)
+            && bp::note_of(batch)
+                .is_some_and(|n| n.step == "waiting_ahead" && n.detail.starts_with("waiting for batch #"))
     });
     // Its progress line names the batch ahead.
     let note = bp::note_of(batch).expect("landing wrote a note");

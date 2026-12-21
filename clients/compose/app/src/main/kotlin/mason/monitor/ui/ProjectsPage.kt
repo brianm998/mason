@@ -100,7 +100,7 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                 horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             ) {
                 Text(c.project, style = theme.title())
-                if (c.isSelf) Text("MASON", style = theme.small(color = theme.muted))
+                c.selfLabel?.let { Text(it, style = theme.small(color = theme.muted)) }
             }
             if (c.healthLine.isNotEmpty()) {
                 Text(
