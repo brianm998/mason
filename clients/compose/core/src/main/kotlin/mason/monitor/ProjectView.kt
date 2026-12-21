@@ -121,6 +121,9 @@ data class ProjectCardContent(
     /** "train · version · step" while a release build runs; empty otherwise. */
     val releaseProgress: String,
     val releaseLatest: String,
+    /** The daemon has not read the project's release state yet: "Loading…", no setup offer. */
+    val releasesLoading: Boolean = false,
+    /** "Set up releases": only when the state is known and not configured. */
     val setUpReleases: Boolean,
     val showExpress: Boolean,
     val expressLabel: String,
@@ -155,7 +158,8 @@ data class ProjectCardContent(
                 releasesConfigured = r?.configured ?: false,
                 releaseProgress = if (r?.in_progress == true) listOf(r.train, r.version, r.step).filter { it.isNotEmpty() }.joinToString(" · ") else "",
                 releaseLatest = r?.latest.orEmpty(),
-                setUpReleases = !(r?.configured ?: false),
+                releasesLoading = r == null || !r.known,
+                setUpReleases = r != null && r.known && !r.configured,
                 showExpress = canAct,
                 expressLabel = if (pause != null) TestingPauseText.RESUME_BUTTON else "Express",
                 showPause = canAct,

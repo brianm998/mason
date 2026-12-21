@@ -38,7 +38,7 @@ class ProjectsPageTest {
         project = name, active = active,
         health = ProjectHealth(level = level, line = if (level == "ok") "" else "A thing is wrong", open_ = "mason://landing"),
         counts = listOf(StateCount(state = "developing", count = 2, label = "Developing")),
-        release = ProjectReleaseCard(configured = false),
+        release = ProjectReleaseCard(configured = false, known = true),
     )
 
     @androidx.compose.runtime.Composable

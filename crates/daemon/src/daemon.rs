@@ -647,6 +647,9 @@ impl Daemon {
             crate::releases::visibility::spawn(&d);
             crate::releases::alerts::spawn(&d);
             crate::releases::plans::spawn(&d);
+            // Work out the release state now, not at the first event that matters: until a
+            // project has a snapshot its release state is unknown to the monitor.
+            crate::releases::accounting::schedule(&d);
             crate::covmap::spawn(&d);
             crate::exitcov_job::spawn(&d);
             crate::narrowing::spawn(&d);

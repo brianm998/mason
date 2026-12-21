@@ -13,7 +13,7 @@ import kotlin.test.assertTrue
 /** Task #3206: the phone's read-only Projects page, worked out without a device. */
 class PhoneProjectsTest {
     private fun card(name: String, self: Boolean = false, active: Boolean = true, level: String = "ok", configured: Boolean = true, counts: List<StateCount> = emptyList()) =
-        ProjectCard(project = name, is_self = self, active = active, health = ProjectHealth(level = level), counts = counts, release = ProjectReleaseCard(configured = configured))
+        ProjectCard(project = name, is_self = self, active = active, health = ProjectHealth(level = level), counts = counts, release = ProjectReleaseCard(configured = configured, known = true))
 
     private fun model(vararg cards: ProjectCard) = MonitorModel().also {
         it.connected = true; it.isOwner = true
@@ -44,6 +44,11 @@ class PhoneProjectsTest {
         assertTrue(p.controls.isEmpty())
         assertEquals("Not set up", p.releasesNote)
         assertNull(phoneProjects(model(card("a"))).single().releasesNote)
+    }
+
+    @Test fun unknownReleaseStateShowsNoNotSetUpNote() {
+        val c = card("a", configured = false).copy(release = ProjectReleaseCard(known = false))
+        assertNull(phoneProjects(model(c)).single().releasesNote)
     }
 
     @Test fun placementLineShowsWhenKnown() {

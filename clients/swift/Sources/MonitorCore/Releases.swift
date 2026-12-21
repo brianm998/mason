@@ -136,13 +136,18 @@ public enum Releases {
         switch setup {
         case .setupConfigured: return (true, "Release settings")
         case .setupSettingUp: return (false, "Setting up")
+        case .setupUnspecified: return (false, "Loading")
         default: return (true, "Set up releases")
         }
     }
 
     /// The status line of a card that is not configured.
     public static func statusText(_ setup: Mason_V1_SetupState) -> String {
-        setup == .setupSettingUp ? "Setting up" : "Not set up"
+        switch setup {
+        case .setupSettingUp: return "Setting up"
+        case .setupUnspecified: return "Loading…"
+        default: return "Not set up"
+        }
     }
 
     /// What the confirmation asks (#1692).

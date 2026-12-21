@@ -6437,6 +6437,10 @@ public nonisolated struct Mason_V1_ProjectReleaseCard: Sendable {
 
   public var failed: Bool = false
 
+  /// False until the daemon has read the project's release state; `configured` means nothing
+  /// then.
+  public var known: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -20295,7 +20299,7 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProjectReleaseCard"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}configured\0\u{3}in_progress\0\u{1}train\0\u{1}version\0\u{1}step\0\u{1}latest\0\u{1}failed\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}configured\0\u{3}in_progress\0\u{1}train\0\u{1}version\0\u{1}step\0\u{1}latest\0\u{1}failed\0\u{1}known\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -20310,6 +20314,7 @@ nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftP
       case 5: try { try decoder.decodeSingularStringField(value: &self.step) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.latest) }()
       case 7: try { try decoder.decodeSingularBoolField(value: &self.failed) }()
+      case 8: try { try decoder.decodeSingularBoolField(value: &self.known) }()
       default: break
       }
     }
@@ -20337,6 +20342,9 @@ nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftP
     if self.failed != false {
       try visitor.visitSingularBoolField(value: self.failed, fieldNumber: 7)
     }
+    if self.known != false {
+      try visitor.visitSingularBoolField(value: self.known, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -20348,6 +20356,7 @@ nonisolated extension Mason_V1_ProjectReleaseCard: SwiftProtobuf.Message, SwiftP
     if lhs.step != rhs.step {return false}
     if lhs.latest != rhs.latest {return false}
     if lhs.failed != rhs.failed {return false}
+    if lhs.known != rhs.known {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
