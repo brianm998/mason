@@ -224,7 +224,7 @@ jobs:
         run: |
           set -euo pipefail
           # Prefer the version the run asks for (run.json's `xcode`, else 16.4); the runner image
-          # may not have it (macos-26 does not), and then its default Xcode is used.
+          # may not have it (older images do not), and then its default Xcode is used.
           want="$(jq -r '.xcode // empty' .mason/run.json)"
           want="${want:-16.4}"
           xcode="/Applications/Xcode_${want}.app"

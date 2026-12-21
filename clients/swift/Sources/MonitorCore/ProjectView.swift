@@ -115,6 +115,8 @@ public struct ProjectTile: Equatable, Sendable {
 public struct ProjectCardContent: Equatable, Sendable {
     public var project: String
     public var isSelf: Bool
+    /// "MASON" marks the self project, unless it is named mason (then the title says it); nil otherwise.
+    public var selfLabel: String?
     public var tone: ProjectCardTone
     /// Only for `warn` and `error`; empty otherwise.
     public var healthLine: String
@@ -139,6 +141,7 @@ public struct ProjectCardContent: Equatable, Sendable {
         ci = CiCardContent(c.hasCi ? c.ci : Mason_V1_CiStatus.with { $0.state = "none" }, now: now)
         project = c.project
         isSelf = c.isSelf
+        selfLabel = c.isSelf && c.project.lowercased() != "mason" ? "MASON" : nil
         tone = ProjectCardTone.of(c)
         let level = c.hasHealth ? c.health.level : "ok"
         healthLevel = level
