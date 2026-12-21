@@ -1582,7 +1582,32 @@ pub fn follow(
     }
     // A job cut off at its limit that named no failing test and left none running says nothing
     // of the code (#2028): it is made again once somewhere else, and never charged to the task.
-    let cut_off = !bound && is_no_result(finished.timed_out, &finished.output);
+    let node_stop = r["stop"].as_str().filter(|s| !s.is_empty());
+    let killed = !bound
+        && is_killed_no_result(
+            finished.code,
+            finished.signal,
+            finished.timed_out,
+            node_stop,
+            &finished.output,
+        );
+    let cut_off = !bound && (killed || is_no_result(finished.timed_out, &finished.output));
+    // The end of a red run, kept beside the placement note: the node forgets the job once acked.
+    if finished.code != 0 || finished.signal != 0 {
+        let end = format!(
+            "{}; ended with code {}, signal {}, node stop {}",
+            finished.ran_on,
+            finished.code,
+            finished.signal,
+            node_stop.unwrap_or("none")
+        );
+        let tail: Vec<&str> = finished.output.lines().rev().take(20).collect();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        let _ = std::fs::write(
+            dir.join(format!("{}.where", spec.id)),
+            format!("{end}\n{tail}\n"),
+        );
+    }
     if cut_off {
         record_no_result(
             &d.cfg.hosts_dir(),
@@ -1592,11 +1617,21 @@ pub fn follow(
             &spec.id,
         );
         if first_no_result(&spec.id) {
-            let why = format!(
-                "node {name} cut `{}` off at its limit of {} s before any test failed",
-                spec.suite,
-                spec.limit.as_secs()
-            );
+            let why = if killed {
+                format!(
+                    "node {name} ended `{}` early (code {}, signal {}, node stop {}) before any test failed",
+                    spec.suite,
+                    finished.code,
+                    finished.signal,
+                    node_stop.unwrap_or("none")
+                )
+            } else {
+                format!(
+                    "node {name} cut `{}` off at its limit of {} s before any test failed",
+                    spec.suite,
+                    spec.limit.as_secs()
+                )
+            };
             let _ = std::fs::write(dir.join(format!("{}.where", spec.id)), format!("{why}\n"));
             _ended.outcome.set("cancelled");
             let _ = block_on(client.request("POST", &jid.path("/ack"), None));
@@ -1623,6 +1658,25 @@ pub fn is_no_result(timed_out: bool, output: &str) -> bool {
     timed_out
         && crate::rerun::failing_names(output).is_empty()
         && crate::suites::still_running(output).is_empty()
+}
+
+/// Was a finished node job killed before its limit, with no failing test named? It ended by
+/// SIGKILL or SIGTERM, or by a stop the node reports as its own (a crash signal excepted).
+/// Tests still running were cut by the kill, so they do not make it a result. A crash signal
+/// or a plain non-zero exit code stays a result. Pure.
+pub fn is_killed_no_result(
+    code: i32,
+    signal: i32,
+    timed_out: bool,
+    stop: Option<&str>,
+    output: &str,
+) -> bool {
+    if timed_out || (code == 0 && signal == 0) {
+        return false;
+    }
+    let by_kill = signal == 9 || signal == 15;
+    let own_stop = signal == 0 && stop.is_some_and(|s| !s.is_empty());
+    (by_kill || own_stop) && crate::rerun::failing_names(output).is_empty()
 }
 
 /// What the answer says of a second run that was cut off the same way.
@@ -1896,6 +1950,30 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RUNNING: &str = "test a::b has been running for over 60 seconds\n";
+
+    #[test]
+    fn a_node_job_killed_before_its_limit_with_no_failing_test_is_no_result() {
+        assert!(is_killed_no_result(-1, 9, false, None, RUNNING));
+        assert!(is_killed_no_result(-1, 15, false, None, RUNNING));
+        assert!(is_killed_no_result(-1, 0, false, Some("lease expired"), "x\n"));
+    }
+
+    #[test]
+    fn a_node_job_killed_after_naming_a_failing_test_is_a_result() {
+        let out = "test a::b ... FAILED\n";
+        assert!(!is_killed_no_result(-1, 9, false, None, out));
+        assert!(!is_killed_no_result(-1, 15, false, Some("x"), out));
+    }
+
+    #[test]
+    fn a_crash_signal_or_a_plain_exit_code_stays_a_result() {
+        assert!(!is_killed_no_result(-1, 11, false, None, RUNNING));
+        assert!(!is_killed_no_result(-1, 6, false, Some("x"), RUNNING));
+        assert!(!is_killed_no_result(101, 0, false, None, RUNNING));
+        assert!(!is_killed_no_result(-1, 9, true, None, RUNNING));
+    }
 
     #[test]
     fn a_node_that_fails_every_job_ends_the_run_as_no_result() {

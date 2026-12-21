@@ -2044,20 +2044,26 @@ fn pay_inner(
     {
         return Ok("already paid".into());
     }
-    let _lease = hold_for_debt(
-        d,
-        &def,
-        &row.project,
-        repay.map_or(TaskId(row.task), |r| r.task),
-        debt,
-        row.at,
-        suites.first(),
-        debt_units,
-        &format!("debt #{debt}"),
-        false,
-        &|| debt_wait_goes_on(d, debt),
-        repay.map(|r| r.rank),
-    )?;
+    // The runner units are those of the suite that runs: the first suite's are held here, and
+    // each later suite gives them back and asks for its own (#3391).
+    let hold_for = |s: Option<&Suite>| {
+        hold_for_debt(
+            d,
+            &def,
+            &row.project,
+            repay.map_or(TaskId(row.task), |r| r.task),
+            debt,
+            row.at,
+            s,
+            debt_units,
+            &format!("debt #{debt}"),
+            false,
+            &|| debt_wait_goes_on(d, debt),
+            repay.map(|r| r.rank),
+        )
+    };
+    let mut lease = hold_for(suites.first())?;
+    let mut held_for: Option<usize> = Some(0);
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -2094,7 +2100,7 @@ fn pay_inner(
         let (y, f) = Yieldable::new(&format!("debt{debt}"), debt);
         (Some(y), f)
     };
-    let who = Who {
+    let mut who = Who {
         d: d.clone(),
         task: None,
         step: String::new(),
@@ -2116,8 +2122,8 @@ fn pay_inner(
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         cover: Cover {
-            giver: _lease.as_ref().map(|l| l.giver()),
-            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            giver: lease.as_ref().map(|l| l.giver()),
+            runners: lease.as_ref().and_then(|l| l.granted_runners()),
             ..Cover::default()
         },
     };
@@ -2138,7 +2144,7 @@ fn pay_inner(
     let mut network: Option<String> = None;
     // A suite of a repay run that ended only in scripts that never started (out of time).
     let mut unfinished: Option<String> = None;
-    for s in &suites {
+    for (si, s) in suites.iter().enumerate() {
         // A repay keeps what an earlier attempt proved on this very tree: a restart goes on at
         // the first suite not yet green.
         let credit_key = repay_credit_key(s);
@@ -2150,6 +2156,21 @@ fn pay_inner(
                 s.name
             ));
             continue;
+        }
+        if held_for != Some(si) {
+            // Give back the earlier suite's units, then ask for this suite's own.
+            drop(lease.take());
+            lease = match hold_for(Some(s)) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    git::remove_worktree(&p.path, &wt);
+                    return Err(e);
+                }
+            };
+            held_for = Some(si);
+            who.cover.giver = lease.as_ref().map(|l| l.giver());
+            who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
         }
         let r = run_suite(&who, &p.path, &lock, &def, s, &wt, &tree, &mut |_| {});
         match r {
@@ -2231,6 +2252,7 @@ fn pay_inner(
             SuiteRun::Gone => all_green = false,
         }
     }
+    drop(lease);
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
