@@ -4367,7 +4367,16 @@ fn qualifies_alone(
         ));
     }
     let p = d.project(pid).ok_or("no such project")?;
-    d.fetch_remote(pid)?;
+    // One fetch serves every queued task of a pass, and the passes after it until the base is
+    // `IN_BASE_FETCH_EVERY` old: a fetch per task per pass hit the remote about once a second. A
+    // base up to that old only picks the lane: the solo batch fetches again when it assembles and
+    // before its push, folds in what moved, and the push is a fast-forward the remote refuses
+    // otherwise. A failed fetch is returned and does not count as fresh.
+    let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+    if fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY) {
+        d.fetch_remote(pid)?;
+        d.landing.lock().in_base_fetched.insert(pid, Instant::now());
+    }
     let base_ref = match &p.remote {
         Some(r) => format!("{r}/{}", p.base),
         None => p.base.clone(),
@@ -4399,6 +4408,12 @@ fn qualifies_alone(
 /// The 60 s is enough: MASON's own landings move the remote-tracking base when they push, and the
 /// outside-push watcher fetches on its own cadence for a merge made by hand.
 const IN_BASE_FETCH_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the base is due a fetch: never fetched, or the last fetch is `every` old or older.
+/// The in-base look and the land-alone check read the same clock through this.
+fn fetch_due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= every)
+}
 
 /// The (task, head) pairs found not to be on the base at one tip. A pass at the same tip skips
 /// them; a new tip empties the set.
@@ -4448,12 +4463,8 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
         return 0;
     }
     let Some(p) = d.project(pid) else { return 0 };
-    let due = fetch_now
-        || d.landing
-        .lock()
-        .in_base_fetched
-        .get(&pid)
-        .is_none_or(|t| t.elapsed() >= IN_BASE_FETCH_EVERY);
+    let last = d.landing.lock().in_base_fetched.get(&pid).copied();
+    let due = fetch_now || fetch_due(last, Instant::now(), IN_BASE_FETCH_EVERY);
     if due {
         d.landing.lock().in_base_fetched.insert(pid, Instant::now());
         let _ = d.fetch_remote(pid);
@@ -19082,6 +19093,29 @@ mod tests {
         // An answer for the old tip, arriving after another pass moved the memo on, is dropped.
         m.note_not_in("t1", 7, "h1");
         assert!(!m.known_not_in("t2", 7, "h1"), "an old tip's answer is not kept");
+    }
+
+    #[test]
+    fn fetch_due_follows_the_age_of_the_last_fetch() {
+        use std::time::{Duration, Instant};
+        let every = Duration::from_secs(60);
+        let now = Instant::now() + Duration::from_secs(1000);
+        assert!(super::fetch_due(None, now, every), "never fetched: due");
+        assert!(!super::fetch_due(Some(now), now, every), "just now: not due");
+        assert!(
+            !super::fetch_due(Some(now - Duration::from_secs(59)), now, every),
+            "younger than the bound: not due"
+        );
+        assert!(
+            super::fetch_due(Some(now - every), now, every),
+            "as old as the bound: due"
+        );
+        assert!(
+            super::fetch_due(Some(now - Duration::from_secs(300)), now, every),
+            "older than the bound: due"
+        );
+        // A clock reading later than `now` is never due (no panic on the subtraction).
+        assert!(!super::fetch_due(Some(now + Duration::from_secs(5)), now, every));
     }
 
     #[test]

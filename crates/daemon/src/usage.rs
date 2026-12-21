@@ -476,8 +476,8 @@ fn model_of(a: &crate::providers::Account) -> mason_adapter_api::UsageModel {
     (crate::adapter_registry::desc(a.adapter).bare)().usage_model(billing)
 }
 
-/// Does the account's adapter promise no usage windows at all (task 2195)? Then routing has no
-/// pressure figure for it.
+/// Does the account's adapter promise no usage windows at all (task 2195)? Routing can still
+/// derive a window from a configured spending limit.
 pub fn reports_no_usage(a: &crate::providers::Account) -> bool {
     // A credits account with a prepaid amount has a window of its own: the amount spent this
     // cycle (`pressure::credit_window`), so routing can weigh it like any other account.
