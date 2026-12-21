@@ -924,6 +924,7 @@ mod tests {
                 causes: vec![],
                 whole: None,
                 split: None,
+                folded: None,
                 ambient: vec![],
                 tests: vec![
                     ("t_one".into(), vec!["changed functions".into()]),
