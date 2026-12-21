@@ -665,6 +665,20 @@ impl TreeSnapshot {
         }
     }
 
+    /// The processes noted so far.
+    pub fn entries(&self) -> &[ProcEntry] {
+        &self.entries
+    }
+
+    /// A snapshot of processes noted earlier (read back from disk), with no root to refresh from.
+    pub fn from_entries(entries: Vec<ProcEntry>) -> Self {
+        TreeSnapshot {
+            entries,
+            exclude: vec![std::process::id()],
+            root: 0,
+        }
+    }
+
     /// Add whatever has appeared under the root since the last look.
     pub fn refresh(&mut self) {
         let table = read_table();

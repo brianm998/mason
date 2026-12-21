@@ -265,6 +265,24 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
         });
     }
 
+    // Record the step's process tree on disk as it grows, so that if this host dies without
+    // running its stop path, the daemon can still find what the step left running (the
+    // descendants are reparented to init and cannot be found by parent pid then).
+    if child_pid > 0 {
+        let dir = cfg.dir.clone();
+        let every = cfg
+            .heartbeat
+            .clamp(Duration::from_millis(100), Duration::from_secs(2));
+        thread::spawn(move || {
+            let mut tree = process::TreeSnapshot::take(child_pid, &[]);
+            loop {
+                tree.refresh();
+                crate::registry::write_tree(&dir, tree.entries());
+                thread::sleep(every);
+            }
+        });
+    }
+
     // Accept loop; ends when the result has been collected or lingered out.
     let mut exited_at: Option<Instant> = None;
     loop {
