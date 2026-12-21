@@ -56,6 +56,8 @@ pub struct DaemonConfig {
     pub no_update_checker: bool,
     /// Where free disk is read for the disk floor. `None`: the test config's `disk_file`, else the OS.
     pub disk: Option<std::sync::Arc<dyn crate::disk::DiskSource>>,
+    /// Fixed memory readings for an in-process test node. Production samples the OS.
+    pub node_memory: Option<crate::node_mem::Memory>,
     /// How often the volume is read (the test config key `disk_every_ms` sets it for the exit script).
     pub disk_every: Duration,
     pub heartbeat: Duration,
@@ -2038,6 +2040,7 @@ impl DaemonConfig {
             cpu: None,
             no_update_checker: false,
             disk: None,
+            node_memory: None,
             disk_every: crate::disk::DEFAULT_EVERY,
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
