@@ -584,11 +584,11 @@ fn record_ci_red(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
     s: &Suite,
-    run: &ActionsRun,
-    jobs: &[ActionsJob],
+    run: &mason_adapters::github::ActionsRun,
+    jobs: &[mason_adapters::github::ActionsJob],
     src: &dyn crate::ci_watch::Source,
 ) {
-    let mut failed: Vec<&ActionsJob> = vec![];
+    let mut failed: Vec<&mason_adapters::github::ActionsJob> = vec![];
     for pat in &s.ci_jobs {
         let hit: Vec<_> = jobs.iter().filter(|j| glob_match(pat, &j.name)).collect();
         if hit.is_empty() {
