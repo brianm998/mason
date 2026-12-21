@@ -107,7 +107,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     let t0 = now();
     let s = Scratch::new(
         "test -f hello.txt",
-        script(vec![limit_turn(8), develop_turn()]),
+        script(vec![limit_turn(40), develop_turn()]),
     );
     let d = s.start();
     let tasks: Vec<TaskId> = (1..=3)
@@ -119,7 +119,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     let h = holds::hold_of(&d, "claude").unwrap();
     assert_eq!(h.kind, "limit");
     let reset = h.until_ms.expect("a reset") / 1000;
-    assert!((t0 + 8..=now() + 8).contains(&reset), "{reset} vs {t0}");
+    assert!((t0 + 40..=now() + 40).contains(&reset), "{reset} vs {t0}");
     // The daemon runs two tasks at once: two wait on the account, the third is queued.
     wait_for("the running tasks to wait on the account", 12, || {
         let w = d.world().unwrap();
