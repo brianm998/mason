@@ -27,7 +27,7 @@ fn gate_dir() -> (tempfile::TempDir, PathBuf) {
 
 fn held(gate: &Path) -> Value {
     json!([
-        {"sh": crate::support::gate_loop(&gate, "0.05")},
+        {"sh": crate::support::gate_loop(gate, "0.05")},
         {"say": "done"}
     ])
 }

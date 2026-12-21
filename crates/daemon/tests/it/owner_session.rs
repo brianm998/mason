@@ -28,7 +28,7 @@ fn ask_turn() -> Value {
 
 fn gated(gate: &Path) -> Value {
     json!([
-        {"sh": crate::support::gate_loop(&gate, "0.05")},
+        {"sh": crate::support::gate_loop(gate, "0.05")},
         {"say": "back from the gate"}
     ])
 }

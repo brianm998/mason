@@ -22,7 +22,7 @@ fn providers(b_billing: &str) -> String {
 
 fn gated_explore(gate: &Path) -> Value {
     json!([
-        {"sh": crate::support::gate_loop(&gate, "0.2")},
+        {"sh": crate::support::gate_loop(gate, "0.2")},
         {"call": {"tool": "submit_plan", "args": {
             "summary": "add hello.txt", "files": ["hello.txt"], "approach": "write the file",
             "acceptance_criteria": ["hello.txt exists"]}}}
