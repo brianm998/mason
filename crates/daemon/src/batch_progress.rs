@@ -66,8 +66,22 @@ pub struct Promote {
 /// The latest [`Promote`] of each batch that is promoting. Kept short.
 static PROMOTE: std::sync::Mutex<Vec<(u64, Promote)>> = std::sync::Mutex::new(Vec::new());
 
+/// Re-check times survive clear_promote so the stuck judge can identify finished
+/// stays even when the fold incurred no suite debt. Bound this like PROMOTE.
+static FOLD_TIMES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn fold_times() -> Vec<(u64, u64)> {
+    FOLD_TIMES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Write batch `batch`'s promote state.
 pub fn set_promote(batch: u64, p: Promote) {
+    if p.step == "re-checking" && p.fold > 0 {
+        let mut times = FOLD_TIMES.lock().unwrap_or_else(|e| e.into_inner());
+        times.push((batch, p.at_ms));
+        let over = times.len().saturating_sub(128);
+        times.drain(..over);
+    }
     let mut w = PROMOTE.lock().unwrap_or_else(|e| e.into_inner());
     w.retain(|(b, _)| *b != batch);
     w.push((batch, p));
