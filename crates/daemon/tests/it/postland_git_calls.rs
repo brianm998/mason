@@ -112,13 +112,41 @@ fn git_calls_do_not_grow_with_the_number_of_open_debts() {
     wait_for("it to land", 300, || w.landed(t1));
     let in_tip = tip(&w);
     let range = [(1u64, in_tip.clone())];
-    // Other tests spawn git in this process too, which can only add: the least of several runs.
+    // Only the git calls made from `post_land_selection` itself count: the world's own daemon
+    // spawns git too. Other tests may run the function as well, which can only add, so the
+    // least of several runs is taken.
+    let src = include_str!("../../src/landing.rs");
+    let start = src
+        .lines()
+        .position(|l| l.starts_with("pub fn post_land_selection("))
+        .unwrap()
+        + 1;
+    let end = start
+        + src
+            .lines()
+            .skip(start)
+            .position(|l| l == "}")
+            .unwrap();
+    let here = || -> usize {
+        git::spawns_per_minute()
+            .into_iter()
+            .filter(|(site, _)| {
+                site.contains("landing.rs:")
+                    && site
+                        .rsplit(':')
+                        .next()
+                        .and_then(|l| l.parse::<usize>().ok())
+                        .is_some_and(|l| l >= start && l <= end + 1)
+            })
+            .map(|(_, n)| n)
+            .sum()
+    };
     let measure = || {
         (0..5)
             .map(|_| {
-                let a = git::spawn_total();
+                let a = here();
                 let _ = pick(&w, &range);
-                git::spawn_total() - a
+                here().saturating_sub(a)
             })
             .min()
             .unwrap()
@@ -131,5 +159,6 @@ fn git_calls_do_not_grow_with_the_number_of_open_debts() {
         add(&w, 100 + i, if i % 2 == 0 { &in_tip } else { "" });
     }
     let many = measure();
+    assert!(few > 0, "the selection's own git calls were not seen");
     assert_eq!(few, many, "git spawns per selection");
 }
