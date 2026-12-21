@@ -3372,6 +3372,8 @@ message DownloadsSummary {
   uint64 as_of_ms = 5;
   // The first snapshot (0: none yet).
   uint64 tracking_since_ms = 6;
+  // Gains of probable scan sweeps: in the total, not in the 7/30 day counts or `daily_30`.
+  uint64 suspect = 7;
 }
 
 message DownloadAsset {
@@ -3407,6 +3409,8 @@ message DownloadRelease {
   uint64 last_30d = 15;
   uint64 lowered = 16;
   repeated DownloadAsset assets = 17;
+  // Gains of probable scan sweeps: in `since_tracking`, not in the windows or buckets.
+  uint64 suspect = 18;
 }
 
 // Downloads gained in one bucket, by platform.

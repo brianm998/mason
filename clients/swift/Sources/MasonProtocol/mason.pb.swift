@@ -9130,6 +9130,9 @@ public nonisolated struct Mason_V1_DownloadsSummary: Sendable {
   /// The first snapshot (0: none yet).
   public var trackingSinceMs: UInt64 = 0
 
+  /// Gains of probable scan sweeps: in the total, not in the 7/30 day counts or `daily_30`.
+  public var suspect: UInt64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -9253,6 +9256,12 @@ public nonisolated struct Mason_V1_DownloadRelease: @unchecked Sendable {
   public var assets: [Mason_V1_DownloadAsset] {
     get {_storage._assets}
     set {_uniqueStorage()._assets = newValue}
+  }
+
+  /// Gains of probable scan sweeps: in `since_tracking`, not in the windows or buckets.
+  public var suspect: UInt64 {
+    get {_storage._suspect}
+    set {_uniqueStorage()._suspect = newValue}
   }
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
@@ -25219,7 +25228,7 @@ nonisolated extension Mason_V1_ReleaseView: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_DownloadsSummary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DownloadsSummary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}total\0\u{3}last_7d\0\u{3}last_30d\0\u{3}daily_30\0\u{3}as_of_ms\0\u{3}tracking_since_ms\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}total\0\u{3}last_7d\0\u{3}last_30d\0\u{3}daily_30\0\u{3}as_of_ms\0\u{3}tracking_since_ms\0\u{1}suspect\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -25233,6 +25242,7 @@ nonisolated extension Mason_V1_DownloadsSummary: SwiftProtobuf.Message, SwiftPro
       case 4: try { try decoder.decodeRepeatedUInt32Field(value: &self.daily30) }()
       case 5: try { try decoder.decodeSingularUInt64Field(value: &self.asOfMs) }()
       case 6: try { try decoder.decodeSingularUInt64Field(value: &self.trackingSinceMs) }()
+      case 7: try { try decoder.decodeSingularUInt64Field(value: &self.suspect) }()
       default: break
       }
     }
@@ -25257,6 +25267,9 @@ nonisolated extension Mason_V1_DownloadsSummary: SwiftProtobuf.Message, SwiftPro
     if self.trackingSinceMs != 0 {
       try visitor.visitSingularUInt64Field(value: self.trackingSinceMs, fieldNumber: 6)
     }
+    if self.suspect != 0 {
+      try visitor.visitSingularUInt64Field(value: self.suspect, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -25267,6 +25280,7 @@ nonisolated extension Mason_V1_DownloadsSummary: SwiftProtobuf.Message, SwiftPro
     if lhs.daily30 != rhs.daily30 {return false}
     if lhs.asOfMs != rhs.asOfMs {return false}
     if lhs.trackingSinceMs != rhs.trackingSinceMs {return false}
+    if lhs.suspect != rhs.suspect {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -25339,7 +25353,7 @@ nonisolated extension Mason_V1_DownloadAsset: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".DownloadRelease"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}repo\0\u{1}tag\0\u{1}class\0\u{1}train\0\u{1}version\0\u{1}build\0\u{1}legacy\0\u{1}published\0\u{1}total\0\u{3}before_tracking\0\u{3}since_tracking\0\u{1}corrections\0\u{3}last_7d\0\u{3}last_30d\0\u{1}lowered\0\u{1}assets\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{1}repo\0\u{1}tag\0\u{1}class\0\u{1}train\0\u{1}version\0\u{1}build\0\u{1}legacy\0\u{1}published\0\u{1}total\0\u{3}before_tracking\0\u{3}since_tracking\0\u{1}corrections\0\u{3}last_7d\0\u{3}last_30d\0\u{1}lowered\0\u{1}assets\0\u{1}suspect\0")
 
   fileprivate class _StorageClass {
     var _id: UInt64 = 0
@@ -25359,6 +25373,7 @@ nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProt
     var _last30D: UInt64 = 0
     var _lowered: UInt64 = 0
     var _assets: [Mason_V1_DownloadAsset] = []
+    var _suspect: UInt64 = 0
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -25386,6 +25401,7 @@ nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProt
       _last30D = source._last30D
       _lowered = source._lowered
       _assets = source._assets
+      _suspect = source._suspect
     }
   }
 
@@ -25421,6 +25437,7 @@ nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProt
         case 15: try { try decoder.decodeSingularUInt64Field(value: &_storage._last30D) }()
         case 16: try { try decoder.decodeSingularUInt64Field(value: &_storage._lowered) }()
         case 17: try { try decoder.decodeRepeatedMessageField(value: &_storage._assets) }()
+        case 18: try { try decoder.decodeSingularUInt64Field(value: &_storage._suspect) }()
         default: break
         }
       }
@@ -25480,6 +25497,9 @@ nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProt
       if !_storage._assets.isEmpty {
         try visitor.visitRepeatedMessageField(value: _storage._assets, fieldNumber: 17)
       }
+      if _storage._suspect != 0 {
+        try visitor.visitSingularUInt64Field(value: _storage._suspect, fieldNumber: 18)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -25506,6 +25526,7 @@ nonisolated extension Mason_V1_DownloadRelease: SwiftProtobuf.Message, SwiftProt
         if _storage._last30D != rhs_storage._last30D {return false}
         if _storage._lowered != rhs_storage._lowered {return false}
         if _storage._assets != rhs_storage._assets {return false}
+        if _storage._suspect != rhs_storage._suspect {return false}
         return true
       }
       if !storagesAreEqual {return false}
