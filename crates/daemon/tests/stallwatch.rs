@@ -91,10 +91,10 @@ fn a_tree_waiting_on_a_lease_is_never_killed_while_it_waits() {
     let (_s, d) = world(
         work.path(),
         &format!(
-            "echo $$ > {p}.tmp; mv {p}.tmp {p}; while [ ! -e {g} ]; do echo waiting; sleep 0.2; done; sleep 600 & echo $! > {s}; wait",
+            "echo $$ > {p}.tmp; mv {p}.tmp {p}; while [ ! -e {g} ] && kill -0 {owner} 2>/dev/null; do echo waiting; sleep 0.2; done; sleep 600 & echo $! > {s}; wait",
             p = pid_file.display(),
             g = go_file.display(),
-            s = sleep_file.display()
+            s = sleep_file.display(), owner = std::process::id()
         ),
         // Five seconds, not one: until `go` the script prints every 0.2 s, but on a loaded
         // machine its output has reached the step log more than a second late, and the

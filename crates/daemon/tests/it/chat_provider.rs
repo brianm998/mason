@@ -103,7 +103,7 @@ fn settings_are_refused_while_the_agent_replies_and_for_what_does_not_exist() {
         .unwrap();
     let gate: PathBuf = g.path().join("open");
     let (_s, d, id, _p, _t) = world(vec![json!([
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display())},
+        {"sh": crate::support::gate_loop(&gate, "0.05")},
         {"say": "done"}
     ])]);
     us::post(&d, id, "go", "brian").unwrap();

@@ -219,7 +219,7 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     let open = gate.path().join("open");
     let _open_on_exit = crate::support::OpenOnDrop(open.clone());
     let explore = json!([
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", open.display())},
+        {"sh": crate::support::gate_loop(&open, "0.05")},
         explore_turn()[0].clone()
     ]);
     let s = Scratch::new(
