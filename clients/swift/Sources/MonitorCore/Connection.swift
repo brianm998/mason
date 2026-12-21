@@ -242,6 +242,7 @@ public final class MonitorConnection {
         case .releases: views.append(.releases)
         case .release(let id): views.append(.release); releaseId = id
         case .downloads: views.append(.downloads)
+        case .diagnosis: break  // asked for below, with the id
         case .home: views.append(contentsOf: [.landing, .cpuHistory, .diskHistory, .taskGraph])
         case .section("cpu"), .section("disk"): views.append(contentsOf: [.cpuHistory, .diskHistory])
         case .graph: views.append(.taskGraph)
@@ -270,6 +271,11 @@ public final class MonitorConnection {
         if let a = model.testingPauseAsk, model.visible {
             s.views.append(.testingPauseOptions)
             if model.project.isEmpty { s.projects = [a.project] }
+        }
+        // A diagnosis page, or the Make fixes sheet, asks for that one diagnosis (task 3293).
+        if model.visible, let d = model.diagnosisSubscription {
+            s.views.append(.diagnosis)
+            s.diagnosis = d
         }
         s.downloadsBy = model.downloadsBy
         s.downloadsOther = model.downloadsOther
