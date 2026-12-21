@@ -41,7 +41,7 @@ fn big_plan(rec: &Path, n: u32) -> Value {
     let files: Vec<String> = (0..30).map(|i| format!("src/f{i}.rs")).collect();
     json!([
         {"sh": format!("printf '%s' \"$FAKE_PROMPT\" > {}/explore{n}.txt", rec.display())},
-        {"sh": format!("while [ ! -f {}/go ]; do sleep 0.05; done", rec.display())},
+        {"sh": format!("while [ ! -f {}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done", rec.display(), owner = std::process::id())},
         {"call": {"tool": "submit_plan", "args": {
             "summary": "a large change", "files": files, "approach": "1. write it all",
             "acceptance_criteria": [{"criterion": "it works", "check": "test it_works"}]}}}

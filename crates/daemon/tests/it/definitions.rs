@@ -228,11 +228,9 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     let held = flagged(&d, "Held, then explore anyway");
     wait_state(&d, held, State::Landed, 90);
 
-    // After a skip: a long-running develop, interrupted by "Explore anyway". The first turn
-    // outlasts every wait below, so on a slow runner it cannot end, and the task move on, before
-    // the test has seen its host running and stopped it.
+    // After a skip: a long-running develop, interrupted by "Explore anyway".
     let develop = json!([
-        [{"sh": UNIQUE_COMMIT}, {"sleep_ms": 1_800_000}],
+        [{"sh": UNIQUE_COMMIT}, {"sleep_ms": 60000}],
         [{"sh": "echo again > again.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm again"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}]
     ]);
     let s2 = scratch_with(
@@ -244,19 +242,22 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
     // Developing is entered before the host launches: wait until it is really running.
-    // Its host is named for the develop step run, whatever id that run was given.
-    let develop_run = || {
-        d2.world()
-            .unwrap()
-            .step_runs
-            .values()
-            .filter(|r| r.task == u && r.name == "develop")
-            .map(|r| r.id.0)
-            .min()
+    // The develop run's own number, not a guessed `r1`: run numbers are not per task.
+    let develop_run = {
+        let mut run_id = None;
+        wait_for("the develop step run to be recorded", 60, || {
+            run_id = d2
+                .world()
+                .unwrap()
+                .step_runs
+                .values()
+                .find(|r| r.task == u && r.name == "develop")
+                .map(|r| r.id.0);
+            run_id.is_some()
+        });
+        run_id.unwrap()
     };
-    wait_for("the develop step run", 60, || develop_run().is_some());
-    let run = develop_run().unwrap();
-    let prefix = format!("t{}r{run}-", u.0);
+    let prefix = format!("t{}r{}-", u.0, develop_run);
     let host_running = || {
         mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
             .scan()

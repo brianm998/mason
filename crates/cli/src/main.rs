@@ -322,7 +322,7 @@ mason: command-line client for the MASON pipeline
   mason lan doctor [--json]           check why a phone cannot find or reach the daemon (exit 1 on a failure)
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
-  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
+  mason provider list | adapters | order A B C... | map ADAPTER TIER.LEVEL MODEL|builtin | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
                                       the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
@@ -878,6 +878,7 @@ fn main() {
                     | "stats"
                     | "list"
                     | "order"
+                    | "map"
                     | "add"
                     | "remove"
                     | "reload"
@@ -2420,7 +2421,7 @@ fn main() {
         "provider"
             if matches!(
                 a.peek_pos(),
-                Some("list" | "order" | "add" | "remove" | "reload" | "adapters")
+                Some("list" | "order" | "map" | "add" | "remove" | "reload" | "adapters")
             ) =>
         {
             let rest = std::mem::take(&mut a.rest);
