@@ -575,11 +575,6 @@ mod tests {
         assert!(instructions(&[]).contains(want));
         assert!(instructions(&["scripts/exit/s1.sh".into()]).contains(want));
     }
-}
-
-#[cfg(test)]
-mod race_tests {
-    use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
