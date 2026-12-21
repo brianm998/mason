@@ -4418,8 +4418,12 @@ impl InBaseMemo {
         self.not_in.contains(&(task, head.to_string()))
     }
 
-    fn note_not_in(&mut self, task: u64, head: &str) {
-        self.not_in.insert((task, head.to_string()));
+    /// Note that this pair is not on `tip`. An answer for a tip other than the one held (another
+    /// pass moved it meanwhile) is dropped rather than filed under the wrong tip.
+    fn note_not_in(&mut self, tip: &str, task: u64, head: &str) {
+        if self.tip == tip {
+            self.not_in.insert((task, head.to_string()));
+        }
     }
 
     /// Drop pairs no longer queued, so the set does not outgrow the queue.
@@ -4497,7 +4501,7 @@ pub fn mark_queued_in_base(d: &Arc<Daemon>, pid: ProjectId, fetch_now: bool) -> 
                 .in_base_memo
                 .entry(pid)
                 .or_default()
-                .note_not_in(w.task.0, &w.head);
+                .note_not_in(&tip, w.task.0, &w.head);
             continue;
         }
         // Still queued (a batch may have taken it since the list was read)?
@@ -19069,20 +19073,23 @@ mod tests {
     fn in_base_memo_skips_a_known_pair_at_the_same_tip_and_asks_again_after_it_moves() {
         let mut m = InBaseMemo::default();
         assert!(!m.known_not_in("t1", 7, "h1"), "never asked: ask");
-        m.note_not_in(7, "h1");
+        m.note_not_in("t1", 7, "h1");
         assert!(m.known_not_in("t1", 7, "h1"), "same tip, same head: skip");
         assert!(!m.known_not_in("t1", 7, "h2"), "a new head is asked");
         assert!(!m.known_not_in("t1", 8, "h1"), "a new task is asked");
         assert!(!m.known_not_in("t2", 7, "h1"), "the tip moved: ask again");
         assert!(m.not_in.is_empty());
+        // An answer for the old tip, arriving after another pass moved the memo on, is dropped.
+        m.note_not_in("t1", 7, "h1");
+        assert!(!m.known_not_in("t2", 7, "h1"), "an old tip's answer is not kept");
     }
 
     #[test]
     fn in_base_memo_forgets_pairs_that_left_the_queue() {
         let mut m = InBaseMemo::default();
         m.known_not_in("t1", 1, "a");
-        m.note_not_in(1, "a");
-        m.note_not_in(2, "b");
+        m.note_not_in("t1", 1, "a");
+        m.note_not_in("t1", 2, "b");
         m.keep_only(&[]);
         assert!(!m.known_not_in("t1", 1, "a"));
         assert!(!m.known_not_in("t1", 2, "b"));
