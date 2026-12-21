@@ -379,6 +379,10 @@ def main():
             rc = subprocess.call(["cargo", "test"] + flags, env=g["env"])
             doc_rc = doc_rc or rc
     red = conv.red + (1 if doc_rc else 0)
+    # nextest prints no libtest summary; the daemon reads `test result:` lines to tell a run of
+    # nothing from a run (rerun::ran_no_tests), so print one.
+    print(f"test result: {'FAILED' if red else 'ok'}. {conv.passed + conv.flaky} passed; {conv.red} failed; "
+          f"0 ignored; 0 measured; 0 filtered out; finished in 0.00s")
     print(f"test-shard: shard {shard} of {shards}: {len(conv.binaries)} executables, "
           f"{conv.passed + conv.red + conv.flaky} listed tests, 0 unmatched names, {red} failed"
           + (f", {conv.flaky} flaky" if conv.flaky else "") + (f", {conv.timed_out} timed out" if conv.timed_out else ""))
