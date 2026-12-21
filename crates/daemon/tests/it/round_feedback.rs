@@ -191,7 +191,7 @@ fn the_last_reviews_findings_reach_the_history_the_diagnosis_and_the_retried_dev
                 changes_again("FINDING-TWO", 1),
                 [
                     record(r, "review3"),
-                    {"sh": format!("while [ ! -f {} ]; do sleep 0.1; done", gate.display())},
+                    {"sh": crate::support::gate_loop(&gate, "0.1")},
                     approve(2)
                 ],
             ],

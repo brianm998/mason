@@ -376,6 +376,22 @@ impl Drop for GroupChild {
     }
 }
 
+/// A shell loop that blocks until `gate` exists and ends by itself when the test that made it
+/// is gone: a killed test never runs its cleanup, and a loop with no such exit runs for ever
+/// once its step host is dead, spawning a `sleep` every tick. Use it in place of a bare
+/// `while [ ! -f F ]; do sleep T; done`.
+pub fn gate_loop(gate: &Path, tick: &str) -> String {
+    gate_loop_for(&gate.display().to_string(), tick)
+}
+
+/// As [`gate_loop`], for a gate named by a shell word (`$G/go`, `{dir}/go` already filled in).
+pub fn gate_loop_for(gate: &str, tick: &str) -> String {
+    format!(
+        "while [ ! -e '{gate}' ] && kill -0 {} 2>/dev/null; do sleep {tick}; done",
+        std::process::id()
+    )
+}
+
 /// Creates the file a test's `while [ ! -f F ]` gate loop waits for when dropped, so a failing
 /// test lets the loop end.
 pub struct OpenOnDrop(pub PathBuf);
@@ -398,12 +414,15 @@ pub mod orphans {
         pid: i32,
         ppid: i32,
         pgid: i32,
+        uid: u32,
+        /// How long it has run.
+        age: std::time::Duration,
         command: String,
     }
 
     fn process_table() -> Vec<Proc> {
         let Ok(out) = std::process::Command::new("/bin/ps")
-            .args(["-axo", "pid=,ppid=,pgid=,command="])
+            .args(["-axo", "pid=,ppid=,pgid=,uid=,etime=,command="])
             .output()
         else {
             return vec![];
@@ -415,15 +434,95 @@ pub mod orphans {
                 let pid = it.next()?.parse().ok()?;
                 let ppid = it.next()?.parse().ok()?;
                 let pgid = it.next()?.parse().ok()?;
+                let uid = it.next()?.parse().ok()?;
+                let age = parse_etime(it.next()?)?;
                 let command = it.collect::<Vec<_>>().join(" ");
                 Some(Proc {
                     pid,
                     ppid,
                     pgid,
+                    uid,
+                    age,
                     command,
                 })
             })
             .collect()
+    }
+
+    /// `ps`'s `etime`: `[[dd-]hh:]mm:ss`.
+    pub fn parse_etime(s: &str) -> Option<std::time::Duration> {
+        let (days, rest) = match s.split_once('-') {
+            Some((d, r)) => (d.parse::<u64>().ok()?, r),
+            None => (0, s),
+        };
+        let mut secs = 0u64;
+        let mut parts = 0;
+        for p in rest.split(':') {
+            secs = secs * 60 + p.parse::<u64>().ok()?;
+            parts += 1;
+        }
+        if parts > 3 {
+            return None;
+        }
+        Some(std::time::Duration::from_secs(days * 86_400 + secs))
+    }
+
+    /// Whether a command line is one of this suite's own fixtures: a gate loop
+    /// (`while [ ! -f <gate> ]; do sleep 0.05; done`, with or without the `msgate`/`pmr`
+    /// preamble), a scripted `checks.sh` / `wait.sh`, a test binary's `hangs` test, or the
+    /// test repos' hook-less `git`. Only the shape counts; the caller requires the process to
+    /// be an orphan of this user's and old.
+    pub fn is_leaked_fixture(command: &str) -> bool {
+        let gate_loop = command.contains("while [ ")
+            && command.contains("do sleep 0.")
+            && command.contains("; done");
+        let scripted = [
+            "sh checks.sh",
+            "sh ./checks.sh",
+            "sh wait.sh",
+            "sh ./wait.sh",
+        ]
+        .iter()
+        .any(|s| command == *s || command.starts_with(&format!("{s} ")));
+        let hangs = command.contains("/target/covmap/") && command.ends_with(" hangs --exact");
+        let git = command.starts_with("git -c core.hooksPath=/dev/null");
+        gate_loop || scripted || hangs || git
+    }
+
+    /// Orphans (parent 1) of this user, at least `min_age` old, that look like this suite's
+    /// fixtures. A step host that died (a killed test binary, a timeout) leaves its agent's
+    /// gate loops re-parented to launchd, and nothing in their command line names the scratch
+    /// root, so the sweep by root cannot find them. A live fixture always has its step host
+    /// as its parent, so an old orphan is never one that is still wanted.
+    fn leaked_fixtures(table: &[Proc], min_age: std::time::Duration) -> Vec<i32> {
+        // This process's own uid, read from the same table (nix's `getuid` needs a feature).
+        let me = std::process::id() as i32;
+        let Some(uid) = table.iter().find(|p| p.pid == me).map(|p| p.uid) else {
+            return vec![];
+        };
+        table
+            .iter()
+            .filter(|p| p.ppid == 1 && p.pid > 1 && p.uid == uid && p.age >= min_age)
+            .filter(|p| is_leaked_fixture(&p.command))
+            .map(|p| p.pid)
+            .collect()
+    }
+
+    /// How old an orphaned fixture must be before a sweep stops it.
+    const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+    /// Stop this user's orphaned fixtures older than `min_age`. Only the processes
+    /// themselves are signalled, never a group: an orphan's group may still hold a live
+    /// test's process. Returns how many it signalled.
+    pub fn sweep_leftovers(min_age: std::time::Duration) -> usize {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let _one_sweep = SweepGuard::take();
+        let pids = leaked_fixtures(&process_table(), min_age);
+        for pid in &pids {
+            let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
+        }
+        pids.len()
     }
 
     /// The `/tmp/ms*` scratch root a command line's `--dir` or `--data-dir` names, if any.
@@ -662,6 +761,7 @@ pub mod orphans {
     pub fn sweep_orphans() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
+            sweep_leftovers(LEFTOVER_AGE);
             let roots = sweep_processes();
             if !roots.is_empty() {
                 std::thread::spawn(move || roots.iter().for_each(|r| remove_root(r)));

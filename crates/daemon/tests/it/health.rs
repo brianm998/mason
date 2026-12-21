@@ -27,7 +27,7 @@ fn gate_dir() -> (tempfile::TempDir, PathBuf) {
 
 fn held(gate: &Path) -> Value {
     json!([
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.display())},
+        {"sh": crate::support::gate_loop(gate, "0.05")},
         {"say": "done"}
     ])
 }
@@ -722,7 +722,7 @@ fn a_second_session_for_the_same_finding_sees_the_live_proposal_and_is_refused()
     let first = json!({"finding": key, "title": "Let the queue start work after a stall",
         "body": "The queue held work while slots were free.",
         "evidence": "README:1 shows the scratch repository the finding was seen in."});
-    let reworded = json!({"finding": "queue:stalled", "title": "Start batches when the base is red",
+    let reworded = json!({"finding": key, "title": "Start batches when the base is red",
         "body": "A different wording of the same cause.",
         "evidence": "README:1 shows the scratch repository the finding was seen in."});
     let (_s, d, _t, _g) = world(json!([submit(
@@ -759,10 +759,13 @@ fn a_second_session_for_the_same_finding_sees_the_live_proposal_and_is_refused()
         .unwrap()
         .detail;
     // A second session for the same finding sees it in its prompt.
-    let sid2 = second_session(&d, &keys[0]);
+    let sid2 = second_session(&d, key);
     let prompt = health::live_proposals_prompt(&d);
     assert!(prompt.contains(&format!("#{live} ")), "{prompt}");
-    assert!(prompt.contains(&keys[0]), "{prompt}");
+    assert!(
+        prompt.contains(&format!("for `{key}` (family `{key}`)")),
+        "{prompt}"
+    );
     // Its reworded filing is refused with the first number.
     health::apply(
         &d,

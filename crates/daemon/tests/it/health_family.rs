@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! s2102: the health filing guard dedupes by finding family (the key without its task or
-//! host number), so a session for another task of the same judgement cannot file a twin.
+//! host number) when both proposals cite the same file (s3572).
 
 use crate::health::{later, second_session, submit, world};
 use mason_daemon::health;
@@ -14,7 +14,8 @@ fn entry(finding: &str, title: &str) -> serde_json::Value {
 
 #[test]
 fn a_session_for_another_instance_of_the_same_family_needs_differs() {
-    let first = entry("stuck:task:122", "Do not report a landing task as stuck");
+    let key = "stuck:task:122";
+    let first = entry(key, "Do not report a landing task as stuck");
     let (_s, d, _t, _g) = world(json!([submit(
         json!({"summary": "q", "proposed": [first]})
     )]));
@@ -27,15 +28,9 @@ fn a_session_for_another_instance_of_the_same_family_needs_differs() {
             .unwrap()
             .is_some_and(|s| s.state == "ended")
     });
-    let keys: Vec<String> = d
-        .store
-        .health_since(&["handled"], 0)
-        .unwrap()
-        .into_iter()
-        .filter(|r| r.session == Some(sid))
-        .map(|r| r.key)
-        .collect();
-    let fam = mason_core::health::family(&keys[0]).to_string();
+    // The scripted proposal names its own finding, independent of which
+    // finding triggered the tick.
+    let fam = mason_core::health::family(key);
     let n = d.store.proposals_in(&id).unwrap().len();
     assert!(n > 0);
     let live = d
@@ -48,6 +43,7 @@ fn a_session_for_another_instance_of_the_same_family_needs_differs() {
         .detail;
 
     let prompt = health::live_proposals_prompt(&d);
+    assert!(prompt.contains(key), "{prompt}");
     assert!(prompt.contains(&format!("(family `{fam}`)")), "{prompt}");
 
     let twin = entry(&format!("{fam}:126"), "A waiting-to-land task is not stuck");

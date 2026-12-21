@@ -272,7 +272,7 @@ impl Fx {
 fn fixture() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().display().to_string();
-    let cmd = format!("touch {p}/started; while [ ! -f {p}/go ]; do sleep 0.1; done");
+    let cmd = format!("touch {p}/started; while [ ! -f {p}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done", owner = std::process::id());
     let w = world_full(
         "mode = \"direct\"\nwindow = \"0s\"\n",
         &|_| "[self]\nholds = \"owner\"\n".to_string(),
