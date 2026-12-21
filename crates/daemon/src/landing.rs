@@ -1155,7 +1155,13 @@ impl Landing {
         let (window, _) = self.speculation(p, max);
         let g = self.lock();
         let running = g.running.get(&p)?;
-        if running.len() >= window {
+        // Only batches that still hold their lane use a window slot: one in its red ladder
+        // (`searching`) has left the line, as `holding_lane` already says (decision 3278).
+        let holding = running
+            .iter()
+            .filter(|r| !g.searching.contains(&(Arc::as_ptr(&r.link) as usize)))
+            .count();
+        if holding >= window {
             return None;
         }
         running
@@ -2983,17 +2989,30 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             None => format!("held after a red post-land run: {}", h.reason),
         };
     }
-    if let Some(b) = d
+    let open: Vec<(u64, String)> = d
         .store
         .batches(Some(&pname), 50)
         .unwrap_or_default()
         .into_iter()
         .filter(|b| b.finished_at.is_none())
-        .min_by_key(|b| b.id)
-    {
-        return format!("behind batch #{} ({})", b.id, b.phase);
+        .map(|b| (b.id, b.phase))
+        .collect();
+    match blocking_batch(&open) {
+        Some((id, phase)) => format!("behind batch #{id} ({phase})"),
+        None => "waiting for the batch window".into(),
     }
-    "waiting for the batch window".into()
+}
+
+/// The oldest unfinished batch that still holds its lane. A batch in its red ladder, repair or
+/// split has left the line (#3022), so it is not what a queued task waits behind (decision 3278).
+fn blocking_batch(open: &[(u64, String)]) -> Option<(u64, String)> {
+    open.iter()
+        .filter(|(_, ph)| {
+            let ph = ph.to_ascii_lowercase();
+            !(ph.starts_with("red") || ph.contains("repair") || ph.contains("split"))
+        })
+        .min_by_key(|(id, _)| *id)
+        .cloned()
 }
 
 /// Record the project's queued tasks' time in landing as a `landing` wait with its reason: start
@@ -20366,5 +20385,82 @@ mod red_lane_plan_tests {
         assert!(waits_for_red_fix(true, false));
         assert!(!waits_for_red_fix(true, true));
         assert!(!waits_for_red_fix(false, false));
+    }
+
+    fn running_link(tip: super::Tip) -> super::Running {
+        let link = std::sync::Arc::new(super::Link::default());
+        link.set_tip(tip);
+        super::Running {
+            slot: 0,
+            footprint: Default::default(),
+            link,
+            red: false,
+        }
+    }
+
+    fn landing_with(running: Vec<super::Running>, searching: &[usize]) -> super::Landing {
+        let l = super::Landing::default();
+        {
+            let mut g = l.lock();
+            g.running.insert(ProjectId(1), running);
+            for i in searching {
+                let p = std::sync::Arc::as_ptr(&g.running[&ProjectId(1)][*i].link) as usize;
+                g.searching.insert(p);
+            }
+        }
+        l
+    }
+
+    #[test]
+    fn a_red_batch_in_repair_does_not_use_a_window_slot() {
+        let p = ProjectId(1);
+        // One batch in its red ladder and one verifying: a third stacks on the verifying one.
+        let running = vec![
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Verifying("m1".into())),
+        ];
+        let want = running[1].link.clone();
+        let l = landing_with(running, &[0]);
+        assert_eq!(l.seed_speculation(p, 2, &[]), 2);
+        let got = l.stackable(p, 2).expect("stacks beside the searched batch");
+        assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn two_red_batches_in_repair_leave_room_to_stack_on_the_verifying_one() {
+        let p = ProjectId(1);
+        let running = vec![
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Verifying("m3".into())),
+        ];
+        let want = running[2].link.clone();
+        let l = landing_with(running, &[0, 1]);
+        l.seed_speculation(p, 2, &[]);
+        let got = l.stackable(p, 2).expect("window counts lane holders only");
+        assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn a_full_window_of_lane_holders_still_refuses_to_stack() {
+        let p = ProjectId(1);
+        let running = vec![
+            running_link(super::Tip::Verifying("m1".into())),
+            running_link(super::Tip::Verifying("m2".into())),
+        ];
+        let l = landing_with(running, &[]);
+        l.seed_speculation(p, 2, &[]);
+        assert!(l.stackable(p, 2).is_none());
+    }
+
+    #[test]
+    fn the_wait_text_skips_batches_that_left_the_line() {
+        let open = vec![
+            (2020, "red".to_string()),
+            (2021, "repair round 2".to_string()),
+            (2039, "verifying".to_string()),
+        ];
+        assert_eq!(super::blocking_batch(&open), Some((2039, "verifying".into())));
+        assert_eq!(super::blocking_batch(&open[..2]), None);
     }
 }
