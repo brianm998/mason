@@ -26,11 +26,9 @@ full=0
 if [ -e right ] && { [ -e bad ] || [ -e left ]; }; then full=1; fi
 if [ "$full" = 0 ] && [ "$leg" = 0 ] && [ -e "$M/search-hold" ]; then hold search-release; fi
 flake=0
-if [ "$full" = 1 ] && [ ! -e repair ] && [ -e "$M/flaky2" ]; then
-    c=$(cat "$M/full-runs" 2>/dev/null || echo 0)
-    c=$((c+1))
-    echo "$c" > "$M/full-runs"
-    if [ "$c" -gt 2 ]; then flake=1; fi
+if [ "$full" = 0 ] && [ "$leg" = 0 ] && [ -e "$M/flaky2" ]; then touch "$M/search-started"; fi
+if [ "$full" = 1 ] && [ ! -e repair ] && [ -e "$M/flaky2" ] && [ -e "$M/search-started" ]; then
+    flake=1
 fi
 if [ -e repair ] && [ -e "$M/fixer-hold" ]; then touch "$M/fixer-verifying"; hold fixer-release; fi
 if [ -e flaky ] && [ ! -e "$M/flaky-ran" ]; then
@@ -381,7 +379,7 @@ fn no_llm_slot_runs_the_search_alone() {
 
 #[test]
 fn inconclusive_search_waits_for_live_leg() {
-    // The full tree is red twice (the round and its rerun) and green after that, and every
+    // The full tree is red until the search has started (the round and its rerun) and green after that, and every
     // part of it is green: the search cannot reproduce the red, so it settles on nobody. The
     // batch then waits for the live fixer, whose verification is held until the test has seen
     // it start.
