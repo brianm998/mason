@@ -74,7 +74,7 @@ struct ProjectCardView: View {
                 Button { model.showProject(c.project) } label: {
                     HStack(spacing: theme.spacingSmall) {
                         Text(c.project).font(theme.title())
-                        if c.isSelf { Text("MASON").font(theme.small()).foregroundStyle(theme.muted) }
+                        if let label = c.selfLabel { Text(label).font(theme.small()).foregroundStyle(theme.muted) }
                     }
                 }
                 .buttonStyle(.plain).touchTarget()
