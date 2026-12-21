@@ -122,6 +122,9 @@ public struct ProjectCardContent: Equatable, Sendable {
     public var healthLine: String
     public var healthLevel: String
     public var healthOpen: String
+    /// Every red problem as its own row, each with what to do about it (task 3293). Empty for an
+    /// older daemon and for a card that is not red: the single `healthLine` stands then.
+    public var problems: [ProjectProblemRow]
     /// Only states with a count above zero.
     public var tiles: [ProjectTile]
     public var releasesConfigured: Bool
@@ -148,6 +151,7 @@ public struct ProjectCardContent: Equatable, Sendable {
         let shows = level == "warn" || level == "error"
         healthLine = shows && c.hasHealth ? c.health.line : ""
         healthOpen = shows && c.hasHealth ? c.health.open : ""
+        problems = level == "error" && c.hasHealth ? c.health.problems.map { ProjectProblemRow($0, now: now) } : []
         tiles = c.counts.filter { $0.count > 0 }.map {
             ProjectTile(state: $0.state, count: $0.count, label: $0.label.isEmpty ? $0.state : $0.label, wantsYou: $0.wantsYou)
         }
@@ -167,6 +171,9 @@ public struct ProjectCardContent: Equatable, Sendable {
         paused = c.paused
         pauseLabel = c.paused ? "Resume" : "Pause"
     }
+
+    /// Whether the card draws the single health line: when it has one and no problem rows.
+    public var showsHealthLine: Bool { problems.isEmpty && !healthLine.isEmpty }
 
     /// The one-line confirm before Pause / Resume.
     public var pauseConfirm: String {

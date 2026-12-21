@@ -10,7 +10,7 @@
 #     verified, before and after promote) recovers: the clean task lands exactly
 #     once and the culprit never lands.
 #  4. The rest: the red ladder, land-now and force, the freeze and its fix task,
-#     the configuration (a tier that names CI is refused with a pointer), the
+#     the configuration (a tier that names CI holds landing with a pointer), the
 #     integration branch's idempotence, and the monitors' Landing page.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -43,14 +43,16 @@ for name in \
   a_flaky_red_passes_on_the_rerun \
   land_now_skips_the_window_and_force_skips_verification_leaving_debts \
   a_red_post_land_tier_freezes_landing_until_the_fix_lands \
-  a_tier_that_names_ci_is_refused_with_a_pointer_to_the_ci_mode \
-  a_mode_that_needs_a_service_the_project_lacks_is_refused_naming_it \
+  a_tier_that_names_ci_holds_landing_with_a_pointer_to_the_ci_mode \
+  a_mode_that_needs_a_service_the_project_lacks_holds_landing_naming_it \
   landing_with_no_config_is_the_old_direct_landing; do
   t mason-daemon it "landing::$name"
   echo "   ok  $name"
 done
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -q -p mason-daemon --test it crash:: -- --skip landing_crash:: 2>&1 | grep -E 'test result'
+  # The 25 crash::at:: tests are the per-boundary matrix, each a full lifecycle with a
+  # kill and restart; s170 runs them ten times and s783 counts them, so not repeated here.
+  cargo test -q -p mason-daemon --test it crash:: -- --skip landing_crash:: --skip crash::at:: 2>&1 | grep -E 'test result'
 fi
 # The monitors' Landing page: Swift and Compose both show batches, phases, freeze and idle time.
 cargo run -q -p mason-conformance -- features clients/features.toml | tail -1
