@@ -382,10 +382,7 @@ pub fn run(
         Err(why) => return Challenge::failed(&format!("deferred, not run ({why})")),
     };
     let (agent, eff) = crate::jobs::session_agent_for(d, p);
-    let mapped = eff.mapping.entry(
-        mason_definition::tiers::Tier::Light,
-        mason_definition::tiers::Level::default(),
-    );
+    let mapped = crate::tier_uses::entry(&eff, "challenger");
     let contract = crate::statetools::read_only_contract(StepKind::Challenge, d);
     let key = format!("challenge-{tag}-{}", now_ms());
     if contract
@@ -397,6 +394,14 @@ pub fn run(
     let mut spec = SessionSpec::new(StepKind::Challenge, text, wt);
     spec.model = mapped.model.or_else(|| agent.ladder.first().cloned());
     spec.effort = mapped.effort;
+    crate::tier_uses::record(
+        d,
+        "challenger",
+        task.map_or(0, |t| t.0),
+        p.agent().provider.name(),
+        &spec.model,
+        &spec.effort,
+    );
     spec.env = p.agent_env.clone();
     spec.env.retain(|(k, _)| k != "MASON_TASK");
     if let Some(t) = task {
