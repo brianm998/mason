@@ -387,9 +387,15 @@ fn inconclusive_search_waits_for_live_leg() {
     touch(&w, "fixer-hold");
     touch(&w, "base-red");
     let (a, b) = pair(&w, "bad");
-    wait_for("the fixer's verification to start", 240, || {
-        marker(&w, "fixer-verifying").exists()
+    wait_for("the fixer's verification to start or the batch to end", 240, || {
+        marker(&w, "fixer-verifying").exists() || batch(&w).finished_at.is_some()
     });
+    assert!(
+        marker(&w, "fixer-verifying").exists(),
+        "the batch ended before the fixer verified: {} / {:?}",
+        batch(&w).note,
+        outcomes(&w)
+    );
     touch(&w, "fixer-release");
     wait_for("both tasks and their batch to finish", 240, || {
         w.landed(a) && w.landed(b) && batch(&w).finished_at.is_some()
