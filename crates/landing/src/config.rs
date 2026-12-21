@@ -210,6 +210,10 @@ pub struct LandingConfig {
     /// Failed attempts (refused by the gate, no change, timed out, session failed, still red)
     /// a batch may spend before the rung stops trying (1 to 5).
     pub fix_failures: usize,
+    /// Run the fix rung beside the split search instead of before it (decision 3274). Off by default.
+    pub fix_race: bool,
+    /// The longest a race leg waits for an LLM slot before the search runs alone. Zero allowed.
+    pub fix_race_slot_wait: Duration,
     /// A command that resolves a merge conflict in the integration worktree:
     /// exit 0 with the conflict resolved and the tree clean, or the task is
     /// ejected. (The resolving agent plugs in here.)
@@ -326,6 +330,8 @@ impl Default for LandingConfig {
             fix_timeout: Duration::from_secs(25 * 60),
             fix_attempts: 3,
             fix_failures: 3,
+            fix_race: false,
+            fix_race_slot_wait: Duration::from_secs(120),
             resolver: None,
             agent_resolver: false,
             append_only: vec![],
@@ -889,6 +895,16 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                 Some(n @ 1..=5) => c.fix_failures = n as usize,
                                 _ => p.push("on_red.fix_failures: must be 1 to 5".into()),
                             },
+                            "fix_race" => match item.as_bool() {
+                                Some(b) => c.fix_race = b,
+                                None => p.push("on_red.fix_race: must be true or false".into()),
+                            },
+                            "fix_race_slot_wait" => match item.as_str().and_then(parse_duration) {
+                                Some(t) => c.fix_race_slot_wait = t,
+                                None => p.push(
+                                    "on_red.fix_race_slot_wait: must be a duration (0s allowed)".into(),
+                                ),
+                            },
                             "post_land_revert" => match item.as_bool() {
                                 Some(b) => c.post_land_revert = b,
                                 None => p.push("on_red.post_land_revert: must be true or false".into()),
@@ -906,6 +922,16 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                             }
                             Rung::Fix | Rung::BlameByImpact | Rung::Bisect => earlier = true,
                             _ => {}
+                        }
+                    }
+                    if c.fix_race {
+                        let at = |r: Rung| c.ladder.iter().position(|x| *x == r);
+                        let ok = match (at(Rung::RerunFailed), at(Rung::Fix), at(Rung::Bisect)) {
+                            (Some(r), Some(f), Some(b)) => r < f && f < b,
+                            _ => false,
+                        };
+                        if !ok {
+                            p.push("on_red.fix_race: the ladder needs rerun-failed before fix and bisect after it".into());
                         }
                     }
                 }
@@ -1397,6 +1423,54 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
             let err = parse(&format!("[on_red]\nladder = [\"{earlier}\", \"fix\"]")).unwrap_err();
             assert!(err.iter().any(|e| e.contains("must precede")));
         }
+    }
+
+    #[test]
+    fn fix_race_defaults_off_and_parses() {
+        let d = LandingConfig::default();
+        assert!(!d.fix_race);
+        assert_eq!(d.fix_race_slot_wait, Duration::from_secs(120));
+        let c = parse("[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]").unwrap();
+        assert!(!c.fix_race);
+        let c = parse(
+            "[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_race = true\nfix_race_slot_wait = \"30s\"",
+        )
+        .unwrap();
+        assert!(c.fix_race);
+        assert_eq!(c.fix_race_slot_wait, Duration::from_secs(30));
+        let err = parse("[on_red]\nfix_race = \"yes\"").unwrap_err();
+        assert!(err
+            .iter()
+            .any(|e| e.contains("fix_race: must be true or false")));
+    }
+
+    #[test]
+    fn fix_race_requires_rerun_failed_before_fix_and_bisect_after() {
+        for ladder in [
+            "[\"fix\", \"bisect\"]",
+            "[\"rerun-failed\", \"fix\"]",
+            "[\"fix\", \"rerun-failed\", \"bisect\"]",
+            "[\"rerun-failed\", \"bisect\"]",
+        ] {
+            let err = parse(&format!("[on_red]\nladder = {ladder}\nfix_race = true")).unwrap_err();
+            assert!(
+                err.iter().any(|e| e.contains("fix_race: the ladder needs")),
+                "{ladder}: {err:?}"
+            );
+        }
+        // Off, any of those ladders still parses as before.
+        parse("[on_red]\nladder = [\"rerun-failed\", \"bisect\"]").unwrap();
+    }
+
+    #[test]
+    fn fix_race_slot_wait_accepts_zero() {
+        let c = parse(
+            "[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_race = true\nfix_race_slot_wait = \"0s\"",
+        )
+        .unwrap();
+        assert_eq!(c.fix_race_slot_wait, Duration::ZERO);
+        let err = parse("[on_red]\nfix_race_slot_wait = \"soon\"").unwrap_err();
+        assert!(err.iter().any(|e| e.contains("fix_race_slot_wait")));
     }
 
     #[test]
