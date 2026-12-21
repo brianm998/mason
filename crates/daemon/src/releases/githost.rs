@@ -85,8 +85,16 @@ impl GitHost {
         .map(|s| s.trim().to_string())
     }
 
-    fn show_at(&self, rev: &str, path: &str) -> Option<String> {
-        g(self.dir(), &["show", &format!("{rev}:{path}")]).ok()
+    /// The file's exact text at `rev`: `Ok(None)` when git has no such file, an error when it is
+    /// not UTF-8 (it is never rewritten lossily). Nothing is trimmed: a bump keeps every byte
+    /// but the version.
+    fn show_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
+        match git::show_raw(self.dir(), rev, path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| format!("{path} is not valid UTF-8; it is not rewritten")),
+            Err(_) => Ok(None),
+        }
     }
 
     /// A commit on `parent` with `changes` (path to text) written over its tree.
@@ -309,13 +317,13 @@ impl Host for GitHost {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for r in vrules.iter().chain(&brules) {
             let t = self
-                .show_at(base_sha, &r.path)
+                .show_at(base_sha, &r.path)?
                 .ok_or_else(|| format!("{} is not on the base", r.path))?;
             files.insert(r.path.clone(), t);
             // A Cargo.toml's lockfile is written with it.
             if r.path == "Cargo.toml" || r.path.ends_with("/Cargo.toml") {
                 let lock = format!("{}.lock", r.path.trim_end_matches(".toml"));
-                if let Some(t) = self.show_at(base_sha, &lock) {
+                if let Some(t) = self.show_at(base_sha, &lock)? {
                     files.insert(lock, t);
                 }
             }
@@ -327,7 +335,13 @@ impl Host for GitHost {
         let more = apply(&files, &brules, &build.to_string())?;
         changed.extend(more);
         // What did not change is not committed.
-        changed.retain(|k, v| self.show_at(base_sha, k).as_deref() != Some(v.as_str()));
+        let mut unchanged = Vec::new();
+        for (k, v) in &changed {
+            if self.show_at(base_sha, k)?.as_deref() == Some(v.as_str()) {
+                unchanged.push(k.clone());
+            }
+        }
+        changed.retain(|k, _| !unchanged.contains(k));
         if changed.is_empty() {
             // Nothing to commit: the build is tagged on the base itself.
             return Ok(None);
@@ -375,10 +389,10 @@ impl Host for GitHost {
         )?;
         let mut undo: BTreeMap<String, String> = BTreeMap::new();
         for path in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let cur = self.show_at(&head, path);
-            let bumped = self.show_at(commit, path);
+            let cur = self.show_at(&head, path)?;
+            let bumped = self.show_at(commit, path)?;
             let old = self
-                .show_at(&parent, path)
+                .show_at(&parent, path)?
                 .ok_or_else(|| format!("{path} was not there before the bump"))?;
             if cur.as_deref() == Some(old.as_str()) {
                 continue;
