@@ -307,6 +307,15 @@ def doc_command(g, root):
     return flags + ["--doc"] + ["--", "-Z", "unstable-options", "--report-time"]
 
 
+def nextest_installed():
+    """True when `cargo nextest` runs here."""
+    try:
+        return subprocess.call(["cargo", "nextest", "--version"], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL) == 0
+    except OSError:
+        return False
+
+
 def run_converted(cmd, env, conv):
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     convert_stream(p.stdout, sys.stdout, conv)
@@ -330,6 +339,17 @@ def main():
     words = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
     if not words:
         ap.error("give the cargo test command after --")
+    if not args.plan and not args.emit_manifest and not args.prebuilt and not nextest_installed():
+        # A machine without the pinned nextest (a node not yet set up, docs/nodes.md) runs the
+        # libtest engine instead of printing nothing: a run of no tests reads as red, and the
+        # scoped checks of the change that adds nextest could not run at all.
+        print("nextest-run: cargo-nextest is not installed here (scripts/install-nextest.sh); "
+              "running the libtest engine of scripts/test-shard.py", file=sys.stderr)
+        env = dict(os.environ)
+        env.pop("MASON_TEST_ENGINE", None)
+        here = os.path.dirname(os.path.abspath(__file__))
+        rest = sys.argv[1:]
+        os.execve(sys.executable, [sys.executable, "-I", os.path.join(here, "test-shard.py")] + rest, env)
     ts = _load_shard_helpers()
     plan = {}
     try:
