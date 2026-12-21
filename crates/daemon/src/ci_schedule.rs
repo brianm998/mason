@@ -1588,6 +1588,12 @@ fn file_groups(
         keys_of(g).iter().any(|k| named.contains_key(k))
     });
     let range = range_note(d, pid, name, &run.sha);
+    let changes = if sel.file.iter().any(|g| g.kind == Kind::Red) {
+        range_debt_changes(d, pid, name, &run.sha)
+    } else {
+        vec![]
+    };
+    let (cov, exit) = crate::nightly_suspects::load_maps(crate::daemon::now_ms() / 1000);
     let mut filed = vec![];
     let mut failed = vec![];
     for g in &sel.file {
@@ -1599,10 +1605,37 @@ fn file_groups(
             d,
             pid,
             title_of(workflow, g, base, rerun),
-            format!(
-                "{}\n\n{range}",
-                body_of(name, workflow, g, run, base, rerun)
-            ),
+            {
+                let mut red: Vec<String> = vec![];
+                if g.kind == Kind::Red {
+                    for l in &g.legs {
+                        red.extend(mason_core::full_test::red_signatures(&l.first_log));
+                        red.extend(mason_core::full_test::red_signatures(&l.second_log));
+                    }
+                    red.retain(|r| !r.starts_with("shard red:"));
+                    red.sort();
+                    red.dedup();
+                }
+                let top = if g.kind == Kind::Red {
+                    crate::nightly_suspects::render(&crate::nightly_suspects::suspects(
+                        &red,
+                        &changes,
+                        cov.as_ref(),
+                        exit.as_ref(),
+                    ))
+                } else {
+                    String::new()
+                };
+                let top = if top.is_empty() {
+                    top
+                } else {
+                    format!("{top}\n\n")
+                };
+                format!(
+                    "{top}{}\n\n{range}",
+                    body_of(name, workflow, g, run, base, rerun)
+                )
+            },
             priority,
             false,
         ) {
@@ -1666,6 +1699,69 @@ fn file_groups(
         parts.push(format!("could not file: {}", failed.join(", ")));
     }
     parts
+}
+
+/// The open debts of tasks landed since the last green full test, each with the files its task
+/// changed (best effort: empty when the range cannot be read).
+fn range_debt_changes(
+    d: &Daemon,
+    pid: ProjectId,
+    schedule: &str,
+    sha: &str,
+) -> Vec<crate::nightly_suspects::DebtChange> {
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    let project = project_name(d, pid);
+    let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
+    let Some(green) = rows
+        .iter()
+        .find(|r| r.verdict == full::GREEN && r.commit != sha)
+    else {
+        return vec![];
+    };
+    let debts: Vec<_> = d
+        .store
+        .debts(None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.project == project)
+        .collect();
+    if debts.is_empty() {
+        return vec![];
+    }
+    let range = format!("{}..{sha}", green.commit);
+    let git = |args: &[&str]| mason_landing::git::run(&p.path, args).map_err(|e| e.to_string());
+    let Ok(merges) = git(&["log", "--merges", "--format=%H\t%s", &range]) else {
+        return vec![];
+    };
+    let mut pairs: Vec<(u64, Vec<String>)> = vec![];
+    for line in merges.lines() {
+        let Some((hash, subject)) = line.split_once('\t') else {
+            continue;
+        };
+        let tasks = full::tasks_in(&[subject.to_string()]);
+        let Some(t) = tasks.first() else { continue };
+        if !debts.iter().any(|r| r.task == *t) {
+            continue;
+        }
+        let files = git(&["diff", "--name-only", &format!("{hash}^1"), hash])
+            .map(|o| o.lines().map(String::from).collect::<Vec<_>>())
+            .unwrap_or_default();
+        pairs.push((*t, files));
+    }
+    let files = crate::nightly_suspects::by_task(&pairs);
+    debts
+        .into_iter()
+        .filter_map(|r| {
+            Some(crate::nightly_suspects::DebtChange {
+                task: r.task,
+                debt: r.id,
+                scope: r.scope,
+                files: files.get(&r.task)?.clone(),
+            })
+        })
+        .collect()
 }
 
 /// For a red ticket: the commits since the last green full test and the tasks landed in them
