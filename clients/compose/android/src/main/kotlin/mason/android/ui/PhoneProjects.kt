@@ -26,6 +26,8 @@ data class PhoneProjectCard(
     val runsOn: String?,
     val bandLabel: String?,
 ) {
+    /** The row title: the name, with the self label after it when there is one. */
+    val title: String get() = content.selfLabel?.let { "${content.project} · $it" } ?: content.project
     val tag: String get() = "project-card:${content.project}:${content.tone}"
 }
 
@@ -64,7 +66,7 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                 Column(Modifier.fillMaxWidth().testTag(p.tag)) {
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            if (c.isSelf) "${c.project} · MASON" else c.project,
+                            p.title,
                             Modifier.clickable { model.showProject(c.project); onOpen(Page.Home) },
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
