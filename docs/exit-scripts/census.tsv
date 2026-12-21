@@ -7,7 +7,7 @@ s04.sh	e2e	-p mason-step-host	^code=9$ ;; ^code=9$	y	n	-	tests MASON_TESTS_ALREA
 s05.sh	e2e	-p mason-adapter-api -p mason-adapters 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test ${t} \.\.\. ok$	n	n	-	-
 s06-real.sh	e2e	-	"loggedIn": true ;; ^warn	y	n	-	-
 s06.sh	e2e	-	^warn	y	y:900	-	-
-s07.sh	e2e	-p mason-definition ;; -p mason-daemon --test it definitions::	mason.toml|FAIL ;; skipped exploring: filed as already explored ;; explored first ;; Applied|Nothing changed ;; Refused; the current definition keeps running ;; did you mean `start` ;; Nothing changed|Applied	y	n	-	tests MASON_TESTS_ALREADY_RAN
+s07.sh	e2e	-p mason-definition --test properties ;; -p mason-daemon --test it -- --exact definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores ;; -p mason-daemon --test it -- --exact definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running ;; -p mason-daemon --test it -- --exact definitions::two_different_definitions_run_through_the_same_daemon	mason.toml|FAIL ;; skipped exploring: filed as already explored ;; explored first ;; Applied|Nothing changed ;; Refused; the current definition keeps running ;; did you mean `start` ;; Nothing changed|Applied	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s08.sh	e2e	-p mason-scheduler -p mason-resources ;; -p mason-daemon --test scheduling	llm:claude|Waiting ;; held by interactive holder ;; interactive latecomer ;; interactive latecomer ;; ^  compile  ;;  0/1 in use	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s09.sh	e2e	-p mason-testing ;; -p mason-definition --test testing_tables ;; -p mason-daemon --test it testing::	mason.toml|FAIL ;; tests  ;; tests  ;; tests     verified: checks: green, with proof ;; $v/.*first=1 mode=vacuous ;; /$v first=1 mode=vacuous ;; tests     verified ;; tests	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s10.sh	e2e	-p mason-adapter-api card ;; -p mason-daemon --test it attention::	^t${1}r[0-9]*-u-slow$ ;; QUESTION  Why does the build fail?$ ;; this card was fallback because the agent.s did not fit ;; ask: .* characters, the limit is 200 ;; exactly one must be recommended ;; (recommended) ;; ^    |  ;; did not fit the decision-card shape	y	n	-	tests MASON_TESTS_ALREADY_RAN
@@ -355,7 +355,7 @@ s1631.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_macos_runner
 s1632.sh	cargo+text	-p mason-store --test store persistent_reds_since_for 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: store q ;; -p mason-daemon --lib red_rows_are_the_projects_own 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: diagcause	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1633.sh	cargo-manifest	-p mason-daemon --lib availability:: ;; -p mason-daemon --test it availability::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1634.sh	cargo+text	-p mason-daemon --test it credits_account:: ;; -p mason-daemon --lib credit_cycles_start_on_the_cycle_day ;; -p mason-adapters --lib credit	^# Stage 1634	n	n	-	mentions docs/stages
-s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1 | grep 'test result: ok' || { echo "FAILED: selection unit tests" >&2; exit 1; } ;; -p mason-daemon --test it proxy:: 2>&1 | grep 'test result: ok. 3 passed' || { echo "FAILED: held first account / releas	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1 | grep 'test result: ok' || { echo "FAILED: selection unit tests" >&2; exit 1; } ;; -p mason-daemon --test it proxy:: -- --skip expired_hold_proxy:: 2>&1 | grep 'test result: ok. 3 passed' || { echo "FAIL	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1636.sh	e2e	-	not available	y	n	-	-
 s1637.sh	e2e	-p mason-adapters --lib codex::	usage limit is reached ;; 3:00 pm	n	n	-	-
 s1638.sh	cargo-manifest	-p mason-adapters --lib opencode:: ;; -p mason-adapters --test opencode ;; -p mason-daemon --test it opencode_hold::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
@@ -1009,7 +1009,7 @@ s275.sh	e2e	-	windows-cli-zip:windows-e2e ;; 3571d89e-2987-428c-a619-e8d01075c3a
 s2750.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the held action" -p mason-daemon --lib -- the_retry_after_a_wait_is_held ;; run "the migration keeps old rows" -p mason-store --test diagnosis_wait_then ;; run "a real daemon: held, then retried, or ended" -p mason-daemon --test it -- wait_then_retry::	-	n	n	-	cargo via helper function
 s2751.sh	e2e	-	3 report(s), newest first ;; No crash log came ;; ios-dsyms-7	n	n	-	-
 s2752.sh	e2e	-	-	n	n	-	-
-s2754.sh	text-lint	-	Xcode_\*.app ;; show-sdk-version ;; ITMS-90725 ;; ::warning::	n	n	-	-
+s2754.sh	text-lint	-	XCODE_VERSION: "27.2" ;; Xcode_${XCODE_VERSION}.app ;; show-sdk-version ;; ITMS-90725 ;; ::error::built with the iPhoneOS	n	n	-	-
 s2755.sh	e2e	-	"scan":true ;; "allowed":true ;; $root/d.json	y	n	-	-
 s2756.sh	cargo+text	-p mason-core task_graph::	^message GraphGroup ;; string layout =	n	n	-	-
 s2757.sh	cargo+text	-p mason-definition --lib definition_change::tests::definition_change_exit_selection -- --exact --nocapture	command edit selected alpha ;; pipeline edit selected all suites	n	n	-	hand-checked
@@ -1247,7 +1247,7 @@ s45.sh	e2e	-	"lines": 1 ;; 1 lines	y	n	-	-
 s450.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s451.sh	e2e	-	SPDX-License-Identifier ;; android:name="mason.sample.MainActivity" ;; android.intent.action.MAIN ;; android.intent.category.LAUNCHER	n	n	-	-
 s453.sh	wrapper	-	-	n	n	-	-
-s455.sh	e2e	-	clients/swift/\*\* ;; cancel-in-progress: true ;; group: ios- ;; macos-15 ;; make ios	n	n	-	-
+s455.sh	e2e	-	clients/swift/\*\* ;; cancel-in-progress: true ;; group: ios- ;; runs-on: xcode-27 ;; make ios	n	n	-	-
 s456.sh	e2e	-	remote snapshot received	y	n	-	-
 s457.sh	e2e	-	NSCameraUsageDescription ;; <string>mason</string> ;; DataScannerViewController ;; PairingScreenState ;; onOpenURL	n	n	-	-
 s458.sh	e2e	-	iPadTextScale = 0.9 ;; features: .iPad	n	n	-	-
