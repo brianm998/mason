@@ -485,7 +485,11 @@ fn a_frozen_base_raises_an_alert_naming_the_fix_task_until_the_freeze_clears() {
             .find(|(k, _, _)| k == "frozen:scratch")
     };
     assert!(find().is_none());
+    // Hold the claims queue so the daemon cannot admit or move the fix task
+    // while the test drives its state.
+    attention::pause(&d, "", "claims", "brian", 600).unwrap();
     let fix = file_task(&d, "Fix the base");
+    assert_eq!(state_of(&d, fix), State::Queued);
     d.store
         .set_freeze(
             "scratch",
@@ -521,6 +525,7 @@ fn a_frozen_base_raises_an_alert_naming_the_fix_task_until_the_freeze_clears() {
 
     d.store.clear_freeze("scratch").unwrap();
     assert!(find().is_none(), "the alert clears with the freeze");
+    attention::resume(&d, "", "claims").unwrap();
 }
 
 #[test]
