@@ -1247,6 +1247,18 @@ pub fn debt_wait_goes_on(d: &Daemon, debt: u64) -> bool {
     }
 }
 
+/// The names of the suites a debt of `scope` owes under `def` and the landing `tier`.
+pub fn debt_suite_names_in(
+    def: &Definition,
+    tier: &[String],
+    scope: &str,
+) -> Vec<String> {
+    debt_suites(def, tier, scope)
+        .into_iter()
+        .map(|s| s.name)
+        .collect()
+}
+
 /// The names of the suites a debt of `scope` owes, from the definition in force now (empty for a
 /// scope that runs no suite, such as `ci:`).
 pub fn debt_suite_names(d: &Daemon, pid: ProjectId, scope: &str) -> Vec<String> {

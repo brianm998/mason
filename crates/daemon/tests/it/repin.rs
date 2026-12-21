@@ -75,7 +75,7 @@ fn apply(s: &Scratch, d: &Arc<mason_daemon::Daemon>, text: &str) -> String {
 
 fn command_def(g: &str, gated: bool) -> String {
     let wait = if gated {
-        format!("touch {g}/started; while [ ! -f {g}/go ]; do sleep 0.1; done; ")
+        format!("touch {g}/started; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; ", owner = std::process::id())
     } else {
         String::new()
     };
@@ -137,7 +137,7 @@ fn a_task_sent_back_runs_the_definition_on_the_base_now_and_a_running_step_keeps
 
 fn suite_def(g: &str, wait: bool, rounds: u32) -> String {
     let w = if wait {
-        format!("touch {g}/started; while [ ! -f {g}/go ]; do sleep 0.1; done; ")
+        format!("touch {g}/started; while [ ! -f {g}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; ", owner = std::process::id())
     } else {
         String::new()
     };
