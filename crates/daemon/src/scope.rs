@@ -736,7 +736,10 @@ pub struct Wants {
 /// The first of `paths` that no coverage pick can place or that reaches every target: a root
 /// manifest or lock, `build.rs`, a package manifest, `.mason/**`, a migration, or a file outside
 /// `crates/` that is not docs, text or client source.
-pub fn whole_run_why(paths: &[String]) -> Option<String> {
+///
+/// A path that a non-catch-all pattern of the project's `[impact]` map names is placed (it selects
+/// the suites that pattern lists), so "outside every package" does not apply to it (#3535).
+pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::ImpactMap>) -> Option<String> {
     paths.iter().find_map(|p| {
         let file = p.rsplit('/').next().unwrap_or(p);
         let why = if crate::affected::reaches_all(p, "") {
@@ -751,6 +754,7 @@ pub fn whole_run_why(paths: &[String]) -> Option<String> {
         } else if p.contains("migrations") {
             "is a migration"
         } else if !crate::affected::ignorable(p)
+            && !impact.is_some_and(|m| impact_names(m, p))
             && !p.starts_with("crates/")
             && !p.starts_with("clients/")
             && !p.starts_with(".mason/")
@@ -763,11 +767,28 @@ pub fn whole_run_why(paths: &[String]) -> Option<String> {
     })
 }
 
+/// Does a non-catch-all pattern of `map` name `path`? Empty lists count: they place the path with
+/// no suite.
+fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
+    map.entries
+        .iter()
+        .chain(&map.overrides)
+        .any(|(g, _)| !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path))
+}
+
+/// The `[impact]` map of the definition in `wt`, when it has one that parses.
+fn impact_map_of(wt: &Path) -> Option<mason_testing::model::ImpactMap> {
+    let text = std::fs::read_to_string(wt.join(".mason/mason.toml")).ok()?;
+    let def = mason_definition::parse(&text).ok()?;
+    Some(def.testing.impact)
+}
+
 /// [`Wants`] for a change to `paths` in `wt`.
 pub fn wants_for(wt: &Path, paths: &[String]) -> Wants {
+    let map = impact_map_of(wt);
     Wants {
         c0: first_c0_path(wt, paths),
-        whole: whole_run_why(paths),
+        whole: whole_run_why(paths, map.as_ref()),
     }
 }
 
@@ -1129,6 +1150,46 @@ mod tests {
         let w = wants_for(d.path(), &["docs/a.md".to_string(), "README.md".to_string()]);
         assert_eq!(w, Wants::default());
         assert_eq!(effective_level(testing(L::None, false), &w).level, L::None);
+    }
+
+    fn level_of(d: &Path, p: &str) -> mason_core::testing_level::TestingLevel {
+        use mason_core::testing_level::TestingLevel as L;
+        effective_level(testing(L::Medium, false), &wants_for(d, &[p.to_string()])).level
+    }
+
+    fn with_map(map: &str) -> tempfile::TempDir {
+        let d = level_fixture();
+        write(&d.path().join(".mason/mason.toml"), map);
+        d
+    }
+
+    const MAP: &str = "[impact]\n\".github/**\" = [\"a\"]\n\"schemas/**\" = [\"a\"]\n\"DJukeboxClient/**\" = [\"b\"]\n\".gitignore\" = []\n";
+
+    #[test]
+    fn a_path_the_impact_map_names_does_not_widen_to_full() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        for p in [".github/workflows/ci.yml", "schemas/mason.proto", ".gitignore"] {
+            assert_eq!(level_of(d.path(), p), L::Medium, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_a_crates_layout_keeps_the_filed_level_for_mapped_sources() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        assert_eq!(level_of(d.path(), "DJukeboxClient/Sources/App.swift"), L::Medium);
+    }
+
+    #[test]
+    fn an_unmapped_path_outside_every_package_still_widens_to_full() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        assert_eq!(level_of(d.path(), "Makefile"), L::Full);
+        assert_eq!(level_of(d.path(), "tools/x.py"), L::Full);
+        // A catch-all pattern does not place anything.
+        let d = with_map("[impact]\n\"**\" = [\"a\"]\n");
+        assert_eq!(level_of(d.path(), "Makefile"), L::Full);
     }
 
     #[test]
