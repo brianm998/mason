@@ -1499,7 +1499,7 @@ mod panic_guard_tests {
         Item {
             kind: Kind::Task,
             project: "p".into(),
-            project_id: Default::default(),
+            project_id: ProjectId(1),
             task: None,
             state: "developing".into(),
             path: PathBuf::from("/w/x"),
