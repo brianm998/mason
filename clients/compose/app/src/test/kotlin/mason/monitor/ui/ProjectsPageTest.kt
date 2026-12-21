@@ -23,6 +23,11 @@ import mason.monitor.MonitorModel
 import mason.monitor.Page
 import mason.v1.ProjectCard
 import mason.v1.ProjectHealth
+import mason.v1.ProjectProblem
+import mason.v1.Command
+import mason.v1.View
+import mason.v1.DiagnosisView
+import mason.monitor.openProblemSheet
 import mason.v1.ProjectReleaseCard
 import mason.v1.StateCount
 import kotlin.test.Test
@@ -150,5 +155,70 @@ class ProjectsPageTest {
         val tiles = names.map { onNodeWithTag("project-card:tile:mason:$it").getBoundsInRoot() }
         assertTrue(tiles.all { it.right <= cardB.right }, "tiles inside the card")
         assertTrue(tiles.map { it.top }.distinct().size > 1, "more than one tile row")
+    }
+
+    private fun problem(key: String, state: String, diagnosis: Long = 0, task: Long = 0, started: Long = 0) = ProjectProblem(
+        kind = "failed_task", key = key, line = "line $key", open_ = "mason://task/1", fix_state = state,
+        diagnosis_id = diagnosis, fix_task = task, started_ms = started,
+    )
+
+    private fun cardWith(vararg ps: ProjectProblem) = card("mason", true, "error").copy(
+        health = ProjectHealth(level = "error", line = "single line", open_ = "mason://landing", problems = ps.toList()),
+    )
+
+    @Test fun eachFixStateMapsToItsControl() = runComposeUiTest {
+        val m = ownerModel()
+        val c = cardWith(
+            problem("a", "none"), problem("b", "diagnosing", diagnosis = 12, started = 1),
+            problem("c", "ready", diagnosis = 13), problem("d", "fixing", task = 99),
+        )
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(c)) } }
+        onNodeWithTag("problem:mason:a:fix").assertIsDisplayed()
+        onNodeWithTag("problem:mason:b:link").assertIsDisplayed()
+        onNodeWithTag("problem:mason:c:make-fixes").assertIsDisplayed()
+        onNodeWithTag("problem:mason:d:link").assertIsDisplayed()
+        onAllNodesWithText("Fixing: #99", useUnmergedTree = true).assertCountEquals(1)
+        onAllNodesWithText("Make fixes", useUnmergedTree = true).assertCountEquals(1)
+        onAllNodesWithText("Fix", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("project-card:health:mason").assertDoesNotExist()
+        onNodeWithTag("problem:mason:b:link").performClick()
+        assertEquals(Page.Diagnosis("12"), m.page)
+        onNodeWithTag("problem:mason:d:link").performClick()
+        assertEquals(Page.Task(99), m.page)
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        onNodeWithTag("problem:mason:a:fix").performClick()
+        assertEquals("/projects/mason/problems/a/diagnose", sent.single().raw!!.path)
+        // Pressed: it reads as Diagnosing… until a view says otherwise.
+        onNodeWithTag("problem:mason:a:fix").assertDoesNotExist()
+    }
+
+    @Test fun emptyProblemsFallsBackToHealthLine() = runComposeUiTest {
+        val m = ownerModel()
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, listOf(cardWith())) } }
+        onNodeWithTag("project-card:health:mason").assertIsDisplayed()
+        onAllNodesWithText("single line", useUnmergedTree = true).assertCountEquals(1)
+        onAllNodesWithText("Fix", useUnmergedTree = true).assertCountEquals(0)
+    }
+
+    @Test fun fixOptionPostsTheChosenRoute() = runComposeUiTest {
+        val m = ownerModel()
+        val sent = mutableListOf<Command>()
+        m.sender = { sent += it }
+        m.projectCards = mason.v1.ProjectsView(cards = listOf(cardWith(problem("c", "ready", diagnosis = 13))))
+        val json = """{"ask":"Fix it?","why":"because","options":[{"label":"Change the code","recommended":true,
+            "action":{"action":"fix","route_hint":"deep","parts":[{"title":"Part one","plan":"p","files":["a.rs"]}]}}],
+            "route_models":{"deep":"Sonnet","strong":"Opus"}}"""
+        setContent { CompositionLocalProvider(LocalTheme provides Theme(false, 1.0)) { ProjectCardsGrid(m, m.projectCards!!.cards) } }
+        onNodeWithTag("problem:mason:c:make-fixes").performClick()
+        m.apply(View(diagnosis = DiagnosisView(id = "13", state = "ready", card = json)))
+        waitForIdle()
+        onAllNodesWithText("Fix now: standard agents (recommended) · Sonnet", useUnmergedTree = true).assertCountEquals(1)
+        onAllNodesWithText("Fix now: strongest agent · Opus", useUnmergedTree = true).assertCountEquals(1)
+        onAllNodesWithText("File tasks · waits in the pipeline queue", useUnmergedTree = true).assertCountEquals(1)
+        onNodeWithTag("problem-sheet:route:0:strong").performClick()
+        val raw = sent.last().raw!!
+        assertEquals("/projects/mason/problems/c/answer", raw.path)
+        assertEquals("""{"option":1,"route":"strong"}""", raw.json)
     }
 }
