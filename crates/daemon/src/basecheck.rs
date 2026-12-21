@@ -340,6 +340,11 @@ fn lists_test(t: &Task, test: &str) -> bool {
         && t.body.contains(&format!("\n- `{test}`\n"))
 }
 
+/// Does fix task `t` cover `test` (by its title or its list)?
+pub(crate) fn names_test(t: &Task, test: &str) -> bool {
+    is_fix_title(&t.title, test) || lists_test(t, test)
+}
+
 pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(10)]
 }
@@ -728,6 +733,10 @@ fn file_group(
             return Some(f);
         }
     }
+    // Fixed on develop after this base: an old merge base reporting it again files nothing.
+    if crate::fix_moot::known_fixed(d, s.project, s.project_name, s.base, tests).is_some() {
+        return None;
+    }
     if !has_evidence(s.log_tail) {
         no_evidence(d, s.project_name, s.base, tests);
         return None;
@@ -991,7 +1000,14 @@ pub fn record_red_in(
             .unwrap_or_default()
             .into_iter()
             .find(|r| r.suite == ledger_suite && &r.test == t)
-            .and_then(|r| r.fix_task);
+            .and_then(|r| r.fix_task)
+            // A fix task that was cancelled fixes nothing: decide again (task 3430).
+            .filter(|n| {
+                d.world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(*n)).map(|t| t.state != State::Canceled))
+                    .unwrap_or(true)
+            });
         match known {
             Some(n) => out.push((t.clone(), Some(Fix::Task(n)))),
             None => todo.push(t.clone()),
