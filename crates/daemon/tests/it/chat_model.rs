@@ -21,7 +21,7 @@ fn gate_dir() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn wait_for_file(gate: &Path) -> Value {
-    json!({"sh": crate::support::gate_loop(&gate, "0.05")})
+    json!({"sh": crate::support::gate_loop(gate, "0.05")})
 }
 
 /// A world with a task that has run no agent, and an open session about it.

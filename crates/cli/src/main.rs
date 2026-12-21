@@ -68,6 +68,7 @@ mod new;
 mod node;
 mod owner_action;
 mod phases;
+mod placement;
 mod progress;
 mod prompts;
 mod provider_bench;
@@ -264,6 +265,7 @@ mason: command-line client for the MASON pipeline
                                       the suites the test step would select for this worktree's diff, with
                                       the reason; without --explain run them where the test step would
                                       (exit 1 if any is red or did not run)
+  mason placement audit [--project P] [--json]   where each suite goes with a node free, and why the rest stay on GitHub
   mason narrowing replay [--since 7d] [--project P] [--json]
                                       what the test selector picks now for each task that landed in the
                                       window, per reason, and the red tests it missed
@@ -1005,6 +1007,9 @@ fn main() {
     if cmd == "new" {
         act_as_owner();
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
+    }
+    if cmd == "placement" {
+        exit(placement::run(std::mem::take(&mut a.rest), &d, json_out));
     }
     if cmd == "narrowing" {
         exit(narrowing::run(std::mem::take(&mut a.rest), &d, json_out));

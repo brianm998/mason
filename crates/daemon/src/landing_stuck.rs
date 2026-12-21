@@ -74,16 +74,50 @@ pub fn typical(mut stays: Vec<u64>) -> Option<u64> {
     Some(stays[stays.len() / 2])
 }
 
+// b882f0f8b4 shortened promotions by reading the base tip once per pass.
+const PROMOTION_SINCE_MS: u64 = 1_797_827_721_000;
+const FOLD: &str = "promoting:fold";
+
+fn history_key(step: &str, folded: bool) -> &str {
+    if step == "promoting" && folded {
+        FOLD
+    } else {
+        step
+    }
+}
+
+fn is_fold(detail: &str, promote: Option<&crate::batch_progress::Promote>) -> bool {
+    detail.starts_with("re-checking (fold ") || promote.is_some_and(|p| p.fold > 0)
+}
+
 /// Finished stays per step id, from a project's recent step rows: a stay is an entry that was
 /// left, and not skipped or interrupted.
-pub fn stays_by_step(rows: &[mason_store::BatchStepRow]) -> HashMap<String, Vec<u64>> {
+fn stays_by_step(
+    rows: &[mason_store::BatchStepRow],
+    fold_times: &[(u64, u64)],
+    folded_batches: &HashSet<u64>,
+) -> HashMap<String, Vec<u64>> {
     let mut out: HashMap<String, Vec<u64>> = HashMap::new();
-    for r in rows {
+    // Only the last promotion can be the one described by the landed batch note.
+    let mut seen = HashSet::new();
+    for r in rows.iter().rev() {
+        let mut folded = false;
+        if r.step == "promoting" {
+            if r.entered_at < PROMOTION_SINCE_MS {
+                continue;
+            }
+            folded = seen.insert(r.batch) && folded_batches.contains(&r.batch)
+                || fold_times.iter().any(|&(batch, at)| {
+                    batch == r.batch
+                        && at >= r.entered_at
+                        && r.left_at.is_some_and(|left| at <= left)
+                });
+        }
         let Some(left) = r.left_at else { continue };
         if matches!(r.outcome.as_str(), "skipped" | "interrupted") {
             continue;
         }
-        out.entry(r.step.clone())
+        out.entry(history_key(&r.step, folded).to_owned())
             .or_default()
             .push(left.saturating_sub(r.entered_at));
     }
@@ -183,7 +217,16 @@ pub fn judge(f: &Facts) -> Option<Verdict> {
     }
     if let Some((done, total, unit)) = &f.figure {
         let quiet = now.saturating_sub(f.progress_ms);
-        let limit = QUIET_LIMIT_MS.max(f.run_stale_ms);
+        // A fold reports a figure during re-check and drops it for the push.
+        // Give both phases the same grace period while history accumulates.
+        let fallback = if f.step == "promoting" && (unit == "folds" || is_fold(&f.detail, None)) {
+            NO_HISTORY_MS
+        } else {
+            0
+        };
+        let limit = QUIET_LIMIT_MS
+            .max(f.run_stale_ms)
+            .max(f.typical_ms.unwrap_or(fallback));
         return (quiet > limit).then(|| Verdict {
             severity: "stuck",
             reason: format!(
@@ -361,11 +404,34 @@ pub fn assess(
             now,
         )
     };
+    let promoting = step.id == "promoting";
+    let folded = promoting
+        && is_fold(
+            &step.detail,
+            crate::batch_progress::promote_of(b.id).as_ref(),
+        );
     let typical_ms = d
         .store
         .project_batch_steps(&b.project, 30)
         .ok()
-        .and_then(|rows| stays_by_step(&rows).remove(&step.id))
+        .and_then(|rows| {
+            let mut folded_batches = HashSet::new();
+            let mut times = Vec::new();
+            if promoting {
+                times = crate::batch_progress::fold_times();
+                // After restart, recover folds recorded by landing::owe_moved.
+                for batch in d.store.batches(Some(&b.project), 30).ok()? {
+                    if batch.note.contains(&format!(
+                        "{}batch #{} landed",
+                        crate::suites::MOVED_BASE_DEBT,
+                        batch.id
+                    )) {
+                        folded_batches.insert(batch.id);
+                    }
+                }
+            }
+            stays_by_step(&rows, &times, &folded_batches).remove(history_key(&step.id, folded))
+        })
         .and_then(typical);
     let ahead = is_behind(&step.id)
         .then(|| ahead_of(&step.detail))
@@ -552,6 +618,84 @@ mod tests {
     }
 
     #[test]
+    fn a_figure_step_quiet_less_than_its_usual_time_is_not_stuck() {
+        let mut f = figure_step(20 * MIN, 40 * MIN);
+        f.typical_ms = Some(33 * MIN);
+        assert!(judge(&f).is_none());
+        f.now = 53 * MIN;
+        assert!(judge(&f).is_none());
+    }
+
+    #[test]
+    fn a_figure_step_quiet_past_its_usual_time_is_stuck() {
+        let mut f = figure_step(20 * MIN, 54 * MIN);
+        f.typical_ms = Some(33 * MIN);
+        let v = judge(&f).expect("34 quiet minutes");
+        assert_eq!(v.stuck_step, "suites");
+        assert!(v.reason.contains("usually 33 min"));
+    }
+
+    #[test]
+    fn a_fold_recheck_is_judged_by_fold_stays_not_plain_promotions() {
+        let start = PROMOTION_SINCE_MS + MIN;
+        let stay = |batch, minutes: u64| mason_store::BatchStepRow {
+            batch,
+            step: "promoting".into(),
+            round: 1,
+            entered_at: start,
+            left_at: Some(start + minutes * MIN),
+            outcome: "done".into(),
+        };
+        let mut rows = vec![stay(1, 0), stay(2, 0), stay(3, 0), stay(4, 15), stay(5, 20)];
+        let times = [(4, start + MIN), (5, start + MIN)];
+        let notes = HashSet::from([6, 7]);
+        rows.push(mason_store::BatchStepRow {
+            entered_at: start - 2 * MIN,
+            ..stay(7, 90)
+        });
+        let mut history = stays_by_step(&rows, &times, &notes);
+        let mut f = Facts {
+            step: "promoting".into(),
+            detail: "re-checking (fold 1 of 3)".into(),
+            figure: Some((1, 3, "folds".into())),
+            now: 29 * MIN,
+            ..Default::default()
+        };
+        let key = history_key(&f.step, is_fold(&f.detail, None));
+        assert_eq!(history[key].len(), 2);
+        f.typical_ms = typical(history.remove(key).unwrap());
+        assert_eq!(f.typical_ms, None);
+        assert!(judge(&f).is_none());
+        f.now = 31 * MIN;
+        assert!(judge(&f).is_some());
+        f.figure = None;
+        f.detail = "pushing".into();
+        f.now = 29 * MIN;
+        assert!(judge(&f).is_none());
+        rows.push(stay(6, 25));
+        let mut history = stays_by_step(&rows, &times, &notes);
+        let push = crate::batch_progress::Promote {
+            fold: 1,
+            step: "pushing".into(),
+            ..Default::default()
+        };
+        f.typical_ms = typical(
+            history
+                .remove(history_key(&f.step, is_fold(&f.detail, Some(&push))))
+                .unwrap(),
+        );
+        assert_eq!(f.typical_ms, Some(20 * MIN));
+        f.now = 38 * MIN;
+        assert!(judge(&f).is_none());
+        f.now = 61 * MIN;
+        assert_eq!(judge(&f).unwrap().stuck_step, "promoting");
+        f.typical_ms = typical(history.remove("promoting").unwrap());
+        assert_eq!(f.typical_ms, Some(0));
+        f.now = 11 * MIN;
+        assert!(judge(&f).is_some());
+    }
+
+    #[test]
     fn a_runs_own_stale_time_raises_the_limit() {
         let mut f = figure_step(0, 30 * MIN);
         f.run_stale_ms = 45 * MIN;
@@ -577,7 +721,11 @@ mod tests {
                 })
                 .collect()
         };
-        let three = typical(stays_by_step(&rows(&[2, 4, 30])).remove("merging").unwrap());
+        let three = typical(
+            stays_by_step(&rows(&[2, 4, 30]), &[], &HashSet::new())
+                .remove("merging")
+                .unwrap(),
+        );
         assert_eq!(three, Some(4 * MIN));
         assert_eq!(typical(vec![MIN, 2 * MIN]), None);
         // Open and skipped stays are not stays.
@@ -590,7 +738,7 @@ mod tests {
             outcome: "skipped".into(),
             ..r[0].clone()
         });
-        assert_eq!(stays_by_step(&r)["merging"].len(), 1);
+        assert_eq!(stays_by_step(&r, &[], &HashSet::new())["merging"].len(), 1);
         let at = |typical_ms, stay| Facts {
             step: "merging".into(),
             name: "Merging".into(),
