@@ -59,7 +59,7 @@ if E2E_LAND_WAIT_S=120 bash scripts/package/e2e-installed.sh "$E2E_ROOT/broken" 
   cat "$out" >&2; fail "it passed with a step host that cannot start"
 fi
 grep -q '::group::masond.log' "$out" || { cat "$out" >&2; fail "the daemon log was not printed"; }
-grep -qi 'permission denied' "$out" || { cat "$out" >&2; fail "the step host failure is not in the output"; }
+grep -q 'host .* never came up' "$out" || { cat "$out" >&2; fail "the step host failure is not in the output"; }
 grep -q '::group::task #' "$out" || { cat "$out" >&2; fail "the task was not shown"; }
 echo "PASS: a step host that cannot start fails the run, with the log and the task"
 
