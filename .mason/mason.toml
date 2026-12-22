@@ -207,17 +207,16 @@ uses = { test-suite = 1 }
 
 # The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,
 # nothing on a screen) and refuses to run unless CI is set, because the coordinator's Xcode test certificate
-# hangs it; so it runs on GitHub's macOS runner only. It takes the runner and Xcode ios.yml uses
-# (.github/actions/ios-setup): `xcode-27`, with 27.2 named in the command for mason-run.yml to
-# select (#3716). mason-run.yml does not install XcodeGen, so the command does when missing.
+# hangs it; so it runs on GitHub's macOS runner only. mason-run.yml's macOS image has no
+# XcodeGen, so the command installs it when missing.
 [suite.ios-unit]
 github_only = true
 ci_jobs = ["monitor-ios"]
-command = "export DEVELOPER_DIR=/Applications/Xcode_27.2.app/Contents/Developer; command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
+command = "command -v xcodegen >/dev/null 2>&1 || brew install xcodegen; cd clients/swift && make ios-test"
 parser = "xctest"
 min_tests = 1
 level = "unit"
-runs_on = "xcode-27"
+runs_on = "macos-latest"
 uses = { test-suite = 1 }
 
 [suite.swift-clients]
