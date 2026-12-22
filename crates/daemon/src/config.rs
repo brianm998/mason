@@ -30,6 +30,8 @@ pub struct DaemonConfig {
     /// At most this many repay tasks are open at once (default 3; `max_repay_tasks`): the least
     /// of the debt budget's reserved slots, see [`DebtBudget`].
     pub max_repay_tasks: usize,
+    /// How debts are paid (`pay` in `[debts]`): by greens only (default) or also by repay tasks.
+    pub debt_pay: DebtPay,
     /// The share of capacity held for debt work (`[debts]` in `daemon.toml`, #3301).
     pub debt_budget: DebtBudget,
     /// After a suite was red on the base for a debt, the idle pass does not run it again for
@@ -1345,12 +1347,46 @@ pub fn parse_debts(text: &str) -> Result<(Option<u64>, Option<usize>), String> {
                     n.ok_or("daemon.toml: debts.max_repay_tasks must be a whole number")? as usize,
                 )
             }
+            "pay" => {
+                parse_debt_pay(text)?;
+            }
             // The budget's keys are read by `parse_debt_budget`.
             k if DEBT_BUDGET_KEYS.contains(&k) => {}
             other => return Err(format!("daemon.toml: unknown setting debts.{other}")),
         }
     }
     Ok((after, max))
+}
+
+/// How open debts are paid (`pay` in `[debts]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebtPay {
+    /// Greens settle debts; no repay task is filed on a timer and no share is reserved.
+    #[default]
+    Settle,
+    /// Repay tasks are filed for debts a day old, and a share of capacity is reserved for them.
+    Repay,
+}
+
+/// `pay` from `[debts]` in `daemon.toml` (default `"settle"`).
+pub fn parse_debt_pay(text: &str) -> Result<DebtPay, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    match doc.get("debts").and_then(|t| t.get("pay")) {
+        None => Ok(DebtPay::Settle),
+        Some(v) => match v.as_str() {
+            Some("settle") => Ok(DebtPay::Settle),
+            Some("repay") => Ok(DebtPay::Repay),
+            _ => Err("daemon.toml: debts.pay must be \"settle\" or \"repay\"".to_string()),
+        },
+    }
+}
+
+pub fn load_debt_pay(config_dir: &std::path::Path) -> Result<DebtPay, String> {
+    match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_debt_pay(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DebtPay::Settle),
+        Err(e) => Err(format!("daemon.toml: {e}")),
+    }
 }
 
 /// The keys of `[debts]` that make up the debt budget.
@@ -2047,6 +2083,7 @@ impl DaemonConfig {
             debt_red_backoff: Duration::from_secs(24 * 3600),
             repay_after: Duration::from_secs(24 * 3600),
             max_repay_tasks: 3,
+            debt_pay: DebtPay::Settle,
             debt_budget: DebtBudget::default(),
             debt_red_stop: 3,
             force_ttl: Duration::from_secs(24 * 3600),
@@ -4539,6 +4576,26 @@ pub fn load_store_dir(config_dir: &std::path::Path) -> Result<Option<PathBuf>, S
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_debts_reads_pay_settle_and_repay() {
+        assert_eq!(parse_debt_pay("[debts]\npay = \"settle\"\n"), Ok(DebtPay::Settle));
+        assert_eq!(parse_debt_pay("[debts]\npay = \"repay\"\n"), Ok(DebtPay::Repay));
+        assert!(parse_debts("[debts]\npay = \"repay\"\n").is_ok());
+    }
+
+    #[test]
+    fn parse_debts_refuses_an_unknown_pay() {
+        assert!(parse_debt_pay("[debts]\npay = \"both\"\n").is_err());
+        assert!(parse_debt_pay("[debts]\npay = 3\n").is_err());
+        assert!(parse_debts("[debts]\npay = \"both\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_debts_defaults_pay_to_settle() {
+        assert_eq!(parse_debt_pay(""), Ok(DebtPay::Settle));
+        assert_eq!(parse_debt_pay("[debts]\nscale_at = 5\n"), Ok(DebtPay::Settle));
+    }
+
     #[test]
     fn debts_budget_keys_parse_and_reject_bad_values() {
         assert_eq!(parse_debt_budget(""), Ok(DebtBudget::default()));
