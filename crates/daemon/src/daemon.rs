@@ -653,6 +653,8 @@ impl Daemon {
             crate::releases::visibility::spawn(&d);
             crate::releases::alerts::spawn(&d);
             crate::releases::plans::spawn(&d);
+            // Builds a restart cut off are followed to their end (task 3733).
+            crate::releases::commands::spawn_resume(&d);
             // Work out the release state now, not at the first event that matters: until a
             // project has a snapshot its release state is unknown to the monitor.
             crate::releases::accounting::schedule(&d);
