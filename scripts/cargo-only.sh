@@ -71,9 +71,11 @@ covered_by_run() {
   okn=$(sed -n -E 's/^test (.*) \.\.\. ok( <[0-9.]+s>)?$/\1/p' "$log")
   badn=$(sed -n -E 's/^test (.*) \.\.\. (FAILED|ignored).*$/\1/p' "$log")
   set -f
+  # Here-strings, not pipes: under pipefail `grep -q` leaving at an early match kills the writer of
+  # a long list with EPIPE and fails the pipeline that matched.
   for f in $filt; do
-    printf '%s\n' "$okn" | grep -qF -- "$f" || { set +f; return 1; }
-    if [ -n "$badn" ] && printf '%s\n' "$badn" | grep -qF -- "$f"; then set +f; return 1; fi
+    grep -qF -- "$f" <<<"$okn" || { set +f; return 1; }
+    if [ -n "$badn" ] && grep -qF -- "$f" <<<"$badn"; then set +f; return 1; fi
   done
   set +f
   return 0
