@@ -55,7 +55,7 @@ pub fn check_path_command(out: &mut Vec<Finding>) {
         .ok()
         .and_then(|e| e.canonicalize().ok());
     let Some(found) = on_path("mason") else {
-        out.push(warn("`mason` is not on PATH, so typing `mason` finds nothing. Add this program's folder to PATH, or reinstall with the install script or Homebrew"));
+        out.push(warn("`mason` is not on PATH, so typing `mason` finds nothing. Add this program's folder to PATH, or reinstall from a package (see docs/install.md)"));
         return;
     };
     if found.canonicalize().ok() == exe {

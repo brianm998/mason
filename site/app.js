@@ -22,9 +22,11 @@
   }
   function safeUrl(u) { return /^https:\/\/|^\.?\.?\/|^[\w.-]+$/.test(u) ? u : "#"; }
 
-  function card(title, file, release) {
+  function card(spec, release) {
+    var file = spec.file;
     var c = el("div", file ? "card" : "card missing");
-    c.appendChild(el("h3", "", title));
+    c.appendChild(el("h3", "", spec.title));
+    if (spec.note) c.appendChild(el("p", "", spec.note));
     if (!file) { c.appendChild(el("p", "muted", "Not available in this release.")); return c; }
     c.appendChild(el("p", "muted", "Version " + release.version + (release.published ? " · " + fmtDate(release.published) : "") +
       (file.size ? " · " + fmtSize(file.size) : "")));
@@ -48,10 +50,7 @@
       ? "We could not tell your system; pick one below."
       : "Detected: " + names[platform.os] + archNote + ".";
     var box = $("downloads"); box.textContent = "";
-    if (res.status !== "unsupported") {
-      box.appendChild(card("MASON monitor (GUI)", res.gui, res));
-      box.appendChild(card("CLI and daemon", res.cli, res));
-    }
+    res.cards.forEach(function (spec) { box.appendChild(card(spec, res)); });
     var ex = $("extras"); ex.textContent = "";
     res.extras.forEach(function (x) {
       var li = el("li"); var a = el("a", "", x.label + " (" + fmtSize(x.size) + ")"); a.href = safeUrl(x.url);
