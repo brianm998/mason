@@ -69,6 +69,8 @@ echo "== no exit script of its own: the check runs none and says so"
 
 cd - >/dev/null
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
+# A check tells this run which scripts to run; the tests' own daemons must not inherit that list.
+unset MASON_EXIT_ONLY
 for t in \
   a_check_runs_only_the_scripts_its_change_adds_or_edits \
   a_check_adds_the_scripts_that_were_red_for_the_task \
