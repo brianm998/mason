@@ -98,9 +98,10 @@ fn a_flaky_only_round_is_retried_from_test_and_parks_after_the_limit() {
     let t = TaskId(a["repay_task"].as_u64().unwrap());
     wait_state(&d, t, State::Failed, 180);
     assert_eq!(steps_run(&d, t), vec!["test"]);
-    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 3);
-    assert_eq!(d.store.debt(debt).unwrap().unwrap().status, "open");
     let why = task_of(&d, t).failure.unwrap_or_default();
+    let made = std::fs::read_to_string(&runs).unwrap().lines().count();
+    assert_eq!(made, 3, "{why}");
+    assert_eq!(d.store.debt(debt).unwrap().unwrap().status, "open");
     assert!(why.starts_with("parked: 3 repay runs"), "{why}");
     assert!(why.contains("checks: hello"), "{why}");
 }
