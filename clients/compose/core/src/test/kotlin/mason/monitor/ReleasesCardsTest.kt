@@ -50,6 +50,12 @@ class ReleasesCardsTest {
     }
 
     @Test
+    fun gearIsOffWhileStateUnknown() {
+        assertEquals(Releases.Gear(false, "Loading"), Releases.gear(SetupState.SETUP_UNSPECIFIED))
+        assertFalse(MonitorModel().openReleaseSetup(SetupState.SETUP_UNSPECIFIED, "app"))
+    }
+
+    @Test
     fun theGearPerSetupState() {
         assertTrue(Releases.gear(SetupState.SETUP_CONFIGURED).enabled)
         assertEquals(Releases.Gear(true, "Set up releases"), Releases.gear(SetupState.SETUP_NONE))
