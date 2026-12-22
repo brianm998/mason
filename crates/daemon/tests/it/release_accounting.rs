@@ -188,12 +188,19 @@ fn the_numbers_follow_the_builds_and_the_tasks() {
 
     // The route reads the snapshot; what the emits queued is worked out the same way.
     accounting::refresh(&w.d);
-    wait_for("the snapshot shows the tasks", 30, || {
+    wait_for("the snapshot shows the tasks", 120, || {
         accounting::refresh(&w.d);
         let (_, v) = get(&w.d, "/releases/accounting?project=scratch");
         let t = &v["trains"][0];
+        // Every fact asserted below: a recompute the emits queued can land after this refresh and
+        // replace the snapshot, so the wait is for the whole of what the test reads.
         ids(&t["in_flight"]) == vec![a.0, b.0]
             && t["waiting"].as_array().is_some_and(|x| x.len() == 1)
+            && t["since_build"]["since"] == "v1.0.1-2"
+            && t["since_build"]["tasks"].is_array()
+            && ids(&t["since_build"]["tasks"]) == vec![101, 102]
+            && t["since_public"]["tasks"].is_array()
+            && ids(&t["since_public"]["tasks"]) == vec![91, 101, 102]
     });
     let (code, v) = get(&w.d, "/releases/accounting?project=scratch");
     assert_eq!(code, 200, "{v}");
@@ -211,7 +218,7 @@ fn the_numbers_follow_the_builds_and_the_tasks() {
 
     // A new task is counted without anything asking for it: the emit queued the recompute.
     let d = file(&w.d, "later");
-    wait_for("the new task is counted in flight", 30, || {
+    wait_for("the new task is counted in flight", 120, || {
         let (_, v) = get(&w.d, "/releases/accounting?project=scratch");
         ids(&v["trains"][0]["in_flight"]).contains(&d.0)
     });
