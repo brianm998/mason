@@ -42,9 +42,16 @@ HELPER_BINS = ["masond", "mason", "step-host", "mason-mcp", "fake-claude", "fake
                "fake-github", "fake-opencode"]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# A status line: `[TRY n ]STATUS [ 1.234s] BINARY NAME`; `[> 60.000s]` marks a test still running. The
+# status word is not a fixed list: nextest shortens it after `TRY n` (TIMEOUT -> TMT, SIGABRT -> ABRT,
+# LEAK-FAIL -> LKFAIL) and may write `FAIL + LEAK` or `ABORT SIG 10`.
 LINE = re.compile(
-    r"^\s*(?:TRY (\d+) )?(PASS|FAIL|FLAKY \d+/\d+|TIMEOUT|LEAK-FAIL|LEAK|SIG[A-Z]+|ABORT|EXEC-FAIL|SLOW)"
-    r"\s+\[\s*>?\s*([0-9.]+)s\]\s+(\S+)\s+(\S.*?)\s*$")
+    r"^\s*(?:TRY (\d+) )?([A-Z][A-Z-]*(?: \+ [A-Z]+| SIG)?(?: \d+(?:/\d+)?)?)"
+    r"\s+\[\s*(>?)\s*([0-9.]+)s\]\s+(\S+)\s+(\S.*?)\s*$")
+# `RETRY 2/2 [         ] BINARY NAME`: how many attempts the test gets.
+RETRY = re.compile(r"^\s*(?:RETRY|DELAY) \d+/(\d+)\s+\[[^\]]*\]\s+(\S+)\s+(\S.*?)\s*$")
+PASSED = ("PASS", "LEAK", "SLOW", "SLOW + LEAK")
+TIMED_OUT = ("TIMEOUT", "TMT")
 
 
 def _load_shard_helpers():
@@ -60,65 +67,70 @@ def _load_shard_helpers():
 class Converter:
     """nextest's status lines in, libtest's result lines out.
 
-    PASS -> `test N ... ok <t>`; a final FAIL, TIMEOUT, signal or abort -> `test N ... FAILED <t>`
-    (a timeout also gets the line libtest prints for a slow test, and a `test-shard: timed out:`
-    line). A test that failed an attempt and passed a later one prints its failed line and then
-    `test-shard: rerun in place: N: ok`, which the daemon reads as a flaky pass (decision 2754).
-    SLOW prints `test N has been running for over S seconds`. One result per name."""
+    PASS -> `test N ... ok <t>`; any final status that is not a pass -> `test N ... FAILED <t>`, one
+    this script has never seen included, so no red test drops out of the results (a timeout also
+    gets the line libtest prints for a slow test, and a `test-shard: timed out:` line). A failed
+    attempt is reported once no retry is left; a test that failed an attempt and passed a later one
+    prints its failed line and then `test-shard: rerun in place: N: ok`, which the daemon reads as a
+    flaky pass (decision 2754). A test still running prints `test N has been running for over S
+    seconds`. One result per name."""
 
     def __init__(self):
         self.done = {}      # name -> True once its result line is out
         self.failed = {}    # name -> (seconds, kind) of the last failed attempt, not yet reported
+        self.attempts = {}  # (binary, name) -> how many attempts nextest gives it, once it retries
         self.binaries = set()
         self.passed = self.red = self.flaky = self.timed_out = 0
 
     def feed(self, raw):
         line = ANSI.sub("", raw.rstrip("\n"))
-        m = LINE.match(line)
-        if not m:
+        r = RETRY.match(line)
+        if r:
+            self.attempts[(r.group(2), r.group(3))] = int(r.group(1))
             return []
-        attempt, kind, secs, binary, name = m.groups()
+        m = LINE.match(line)
+        if not m or m.group(2).startswith("SETUP"):
+            return []
+        attempt, kind, running, secs, binary, name = m.groups()
         self.binaries.add(binary)
         secs_f = float(secs)
-        stamp = f"<{secs_f:.3f}s>"
-        if kind == "SLOW":
-            return [f"test {name} has been running for over {int(secs_f)} seconds"]
         if self.done.get(name):
             return []
-        ok = kind in ("PASS", "LEAK") or kind.startswith("FLAKY")
-        if not ok and attempt and kind == "FAIL":
-            self.failed[name] = (secs_f, "FAIL")
-            return []
-        if ok:
-            self.done[name] = True
-            prior = self.failed.pop(name, None)
-            if prior is not None or kind.startswith("FLAKY") or (attempt and int(attempt) > 1):
-                self.flaky += 1
-                first = prior[0] if prior else secs_f
-                return [f"test {name} ... FAILED <{first:.3f}s>",
-                        f"test-shard: rerun in place: {name}: ok",
-                        f"test-shard: flaky: {name} passed on a retry"]
-            self.passed += 1
-            return [f"test {name} ... ok {stamp}"]
+        if running:
+            return [f"test {name} has been running for over {int(secs_f)} seconds"]
+        if kind not in PASSED and not kind.startswith("FLAKY"):
+            if attempt and int(attempt) != self.attempts.get((binary, name)):
+                self.failed[name] = (secs_f, kind)
+                return []
+            return self._red(name, secs_f, kind)
+        self.done[name] = True
+        prior = self.failed.pop(name, None)
+        if prior is not None or kind.startswith("FLAKY") or (attempt and int(attempt) > 1):
+            self.flaky += 1
+            first = prior[0] if prior else secs_f
+            return [f"test {name} ... FAILED <{first:.3f}s>",
+                    f"test-shard: rerun in place: {name}: ok",
+                    f"test-shard: flaky: {name} passed on a retry"]
+        self.passed += 1
+        return [f"test {name} ... ok <{secs_f:.3f}s>"]
+
+    def _red(self, name, secs, kind):
         self.done[name] = True
         self.failed.pop(name, None)
         self.red += 1
         out = []
-        if kind == "TIMEOUT":
+        if kind in TIMED_OUT:
             self.timed_out += 1
-            out += [f"test {name} has been running for over {int(secs_f)} seconds",
+            out += [f"test {name} has been running for over {int(secs)} seconds",
                     f"test-shard: timed out: {name}"]
-        out.append(f"test {name} ... FAILED {stamp}")
+        out.append(f"test {name} ... FAILED <{secs:.3f}s>")
         return out
 
     def finish(self):
         """A test whose attempts all failed and whose final line never came is red."""
         out = []
-        for name, (secs, _kind) in list(self.failed.items()):
-            if not self.done.get(name):
-                self.done[name] = True
-                self.red += 1
-                out.append(f"test {name} ... FAILED <{secs:.3f}s>")
+        for name, (secs, kind) in list(self.failed.items()):
+            out += self._red(name, secs, kind)
         self.failed.clear()
         return out
 
@@ -293,8 +305,9 @@ def place_helpers(prebuilt, env):
 
 
 def doc_command(g, root):
-    """`cargo test --doc` for a group that selects no target and no test name, cut down to the
-    packages in .mason/doc-test-packages.txt, or None."""
+    """The whole `cargo test --doc` command for a group that selects no target and no test name, cut
+    down to the packages in .mason/doc-test-packages.txt, or None. The group's flags already start
+    with `cargo test`."""
     if g["selected"] or g["wanted"] or g["filters"]:
         return None
     ts = _load_shard_helpers()
@@ -304,7 +317,7 @@ def doc_command(g, root):
         flags = ts.doc_flags_from_list(flags, listed)
         if not ts.named_packages(flags):
             return None
-    return flags + ["--doc"] + ["--", "-Z", "unstable-options", "--report-time"]
+    return flags + ["--doc", "--"] + list(g["lt_flags"])
 
 
 def nextest_installed():
@@ -396,7 +409,7 @@ def main():
             if flags is None or tuple(flags) in done:
                 continue
             done.add(tuple(flags))
-            rc = subprocess.call(["cargo", "test"] + flags, env=g["env"])
+            rc = subprocess.call(flags, env=g["env"])
             doc_rc = doc_rc or rc
     red = conv.red + (1 if doc_rc else 0)
     # nextest prints no libtest summary; the daemon reads `test result:` lines to tell a run of

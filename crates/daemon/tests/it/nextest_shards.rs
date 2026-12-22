@@ -60,3 +60,42 @@ fn an_archive_shard_runs_its_hash_partition_and_finds_helper_binaries() {
     assert!(text.contains("test a::b ... ok <0.250s>"), "{text}");
     assert!(text.contains("test-shard: shard 2 of 4: 1 executables, 1 listed tests"), "{text}");
 }
+
+#[test]
+fn doc_tests_run_by_one_well_formed_cargo_command() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/nextest-run.py");
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join(".mason")).unwrap();
+    std::fs::write(d.path().join(".mason/doc-test-packages.txt"), "with-docs\n").unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = d.path().join("cargo.log");
+    let stub = bin.join("cargo");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg(&script)
+        .args(["--shard", "1", "--shards", "1", "--", "cargo", "test"])
+        .args(["--workspace", "--config", "x=1", "--"])
+        .args(["-Z", "unstable-options", "--report-time"])
+        .env("PATH", path)
+        .env_remove("MASON_PREBUILT")
+        .env_remove("MASON_EMIT_MANIFEST")
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ran = std::fs::read_to_string(&log).unwrap();
+    let docs: Vec<&str> = ran.lines().filter(|l| l.contains("--doc")).collect();
+    assert_eq!(
+        docs,
+        ["test -p with-docs --doc -- -Z unstable-options --report-time"],
+        "{ran}"
+    );
+}

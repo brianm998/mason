@@ -99,3 +99,73 @@ fn pass_on_retry_is_recorded_flaky() {
     assert!(matches!(status("suites::x::broken"), Status::Fail(_)), "{out}");
     assert_eq!(out.matches("suites::x::broken ... FAILED").count(), 1, "{out}");
 }
+
+/// The lines cargo-nextest 0.9.100 printed for a probe crate on a Mac: after `TRY n` a timeout is
+/// `TMT` and an abort `ABRT`, and the summary repeats the red ones.
+const REAL_RETRIES: &str = "
+  TRY 1 ABRT [   0.006s] nxprobe tests::aborts
+   RETRY 2/2 [         ] nxprobe tests::aborts
+  TRY 2 ABRT [   0.006s] nxprobe tests::aborts
+        LEAK [   0.108s] nxprobe tests::leaks
+  TRY 1 SLOW [>  2.000s] nxprobe tests::hangs
+TRY 1 TRMNTG [>  4.000s] nxprobe tests::hangs
+   TRY 1 TMT [   4.006s] nxprobe tests::hangs
+   RETRY 2/2 [         ] nxprobe tests::hangs
+  TRY 2 SLOW [>  2.000s] nxprobe tests::hangs
+TRY 2 TRMNTG [>  4.000s] nxprobe tests::hangs
+   TRY 2 TMT [   4.007s] nxprobe tests::hangs
+     Summary [   8.015s] 3 tests run: 1 passed (1 leaky), 1 failed, 1 timed out, 0 skipped
+  TRY 2 ABRT [   0.006s] nxprobe tests::aborts
+   TRY 2 TMT [   4.007s] nxprobe tests::hangs
+";
+
+#[test]
+fn a_test_that_hangs_or_aborts_on_every_attempt_is_a_named_red() {
+    let out = convert(REAL_RETRIES);
+    let r = mason_testing::parse::parse(ParserKind::Regex, &out, &suite()).unwrap();
+    let status = |n: &str| r.cases.iter().find(|c| c.name == n).expect(&out).status.clone();
+    assert!(matches!(status("tests::aborts"), Status::Fail(_)), "{out}");
+    assert!(matches!(status("tests::hangs"), Status::Fail(_)), "{out}");
+    assert_eq!(status("tests::leaks"), Status::Pass, "{out}");
+    assert_eq!(out.matches("tests::hangs ... FAILED").count(), 1, "{out}");
+    assert_eq!(out.matches("tests::aborts ... FAILED").count(), 1, "{out}");
+    assert!(out.contains("test-shard: timed out: tests::hangs"), "{out}");
+    assert!(still_running(&out).is_empty(), "{out}");
+    // Reported as soon as the last attempt ends, so a run cut before its summary still names it.
+    assert!(out.find("tests::hangs ... FAILED") < out.find("Summary ["), "{out}");
+}
+
+#[test]
+fn a_hang_that_passes_on_its_retry_is_flaky() {
+    let out = convert(
+        "TRY 1 TMT [   4.006s] nxprobe tests::once\n\
+         RETRY 2/2 [         ] nxprobe tests::once\n\
+         TRY 2 PASS [   0.010s] nxprobe tests::once\n",
+    );
+    let (passed, failed) = in_place_marks(&out);
+    assert_eq!(passed, vec!["tests::once".to_string()], "{out}");
+    assert!(failed.is_empty(), "{out}");
+}
+
+#[test]
+fn every_status_that_is_not_a_pass_is_red() {
+    for kind in [
+        "FAIL",
+        "FAIL + LEAK",
+        "LEAK-FAIL",
+        "XFAIL",
+        "TIMEOUT",
+        "SIGSEGV",
+        "ABORT",
+        "ABORT SIG 10",
+        "NEWWORD",
+        "TRY 2 SEGV",
+        "TRY 2 SIG 10",
+        "TRY 2 LKFAIL",
+        "TRY 2 XFAIL",
+        "TRY 2 NEWWORD",
+    ] {
+        let out = convert(&format!("{kind:>12} [   0.100s] mason-daemon::it a::b\n"));
+        assert!(out.contains("test a::b ... FAILED <0.100s>"), "{kind}: {out}");
+    }
+}
