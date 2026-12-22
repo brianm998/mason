@@ -7657,14 +7657,14 @@ impl Runner {
                 self.suites_for(&def, &batch, &asm)
             };
             // Every batch runs the regression set, a testing pause's too (decisions 2756, 3472),
-            // unless every task is at testing level `none` (lint and build only).
+            // ahead of the long suites so a Land now meanwhile keeps its result, unless every task is at testing level `none` (lint and build only).
             let regression = crate::suites::REGRESSION_SUITE.to_string();
             if !force
                 && def.testing.suite(&regression).is_some()
                 && !suites.contains(&regression)
                 && !self.all_level_none(&int_wt, &asm.base_tip)
             {
-                suites.push(regression);
+                suites.insert(0, regression);
             }
             let definition_impact = self.definition_impact(
                 &int_wt,

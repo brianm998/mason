@@ -163,10 +163,8 @@ fn own_tests_over_the_limit_are_owed_and_not_red() {
 fn land_now_keeps_results_and_runs_only_the_missing_minimum() {
     let p = probe();
     // The regression set runs ahead of `alpha`, which waits until it is stopped.
-    let landing =
-        "window = \"20m\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"regression\", \"alpha\"]\n";
     std::fs::write(&p.hold, "").unwrap();
-    let w = world_minimum(landing, &p.log, &p.hold);
+    let w = world_minimum(ONE, &p.log, &p.hold);
     let t = w.task("running", &[("a/new.rs", "#[test]\nfn added_one() {}\n")]);
     wait_for("alpha to be running", 180, || count(&p.log, "alpha") == 1);
     assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
@@ -185,6 +183,7 @@ fn an_explicit_owner_bypass_is_recorded() {
     let w = world_minimum("window = \"20m\"\nmax_size = 2\n", &p.log, &p.hold);
     let t = w.task("emergency", &[("x/bad.rs", "#[test]\nfn adds_bad() {}\n")]);
     let path = format!("/tasks/{}/land-now", t.0);
+    let owner = w.d.cfg.owner_names[0].clone();
     let call = |who: &str, reason: &str| {
         crate::newproject::call(
             &w.d,
@@ -196,9 +195,9 @@ fn an_explicit_owner_bypass_is_recorded() {
         .0
     };
     assert_eq!(call("stranger", "outage"), 403);
-    assert_eq!(call("brian", " "), 400);
+    assert_eq!(call(&owner, " "), 400);
     assert!(w.d.store.landing_flag(t.0).unwrap().is_none());
-    assert_eq!(call("brian", "outage"), 200);
+    assert_eq!(call(&owner, "outage"), 200);
     wait_for("it to land", 180, || w.landed(t));
     assert!(named(&p.log).is_empty(), "{:?}", lines(&p.log));
     assert_eq!(count(&p.log, "regression"), 0, "{:?}", lines(&p.log));
@@ -208,6 +207,6 @@ fn an_explicit_owner_bypass_is_recorded() {
         .latest_intervention(mason_daemon::suites::MINIMUM_BYPASS, t.0)
         .unwrap()
         .expect("recorded");
-    assert_eq!((rec.who.as_str(), rec.reason.as_str()), ("brian", "outage"));
+    assert_eq!((rec.who.as_str(), rec.reason.as_str()), (owner.as_str(), "outage"));
     wait_for("the tests to be owed", 60, || owes(&w, t, "suite:alpha"));
 }
