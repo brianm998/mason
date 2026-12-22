@@ -168,28 +168,26 @@ fn a_failure_about_the_code_is_never_retried() {
     // Tests that always fail: the task fails after its rounds, about the code.
     let s = Scratch::new("false", happy_script());
     let d = start(&s);
-    let t = file_task(&d, "Red tests");
+    // Fallback retries from develop also emit Retried { auto: true }. Spend only
+    // those retries so every such event would count against the policy under test.
+    let t = file_task_ladder_spent(&d, "Red tests");
     wait_state(&d, t, State::Failed, 300);
-    assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Code));
-    // The failure's own recovery (a diagnosis, then a retry from develop) must go quiet first, or
-    // its retry lands between the wait and the pass and is counted as an automatic one.
-    settled(&d, t, 1);
-    wait_for("the failed task to stay failed and undiagnosed", 180, || {
-        let quiet = |d: &Arc<mason_daemon::Daemon>| {
-            state_of(d, t) == State::Failed && !mason_daemon::diagcause::held(d, t.0)
-        };
-        for _ in 0..3 {
-            if !quiet(&d) {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
-        true
+    // The failure is visible before diagnosis starts. Wait for its handoff so
+    // a diagnosis hold cannot be the reason the retry pass skips this task.
+    wait_for("recovery to hand off the code failure", 180, || {
+        d.store
+            .recoveries(Some(t.0))
+            .unwrap()
+            .iter()
+            .any(|r| r.decision == "handoff")
+            && mason_daemon::diagnose::running(&d, t.0).is_none()
+            && !mason_daemon::diagcause::held(&d, t.0)
     });
-    let before = auto_retries(&d, t);
+    assert_eq!(state_of(&d, t), State::Failed);
+    assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Code));
+    assert_eq!(auto_retries(&d, t), 0);
     mason_daemon::autoretry::pass(&d);
-    assert_eq!(auto_retries(&d, t), before);
-    assert_eq!(before, 0);
+    assert_eq!(auto_retries(&d, t), 0);
     assert_eq!(state_of(&d, t), State::Failed);
     assert_eq!(task_of(&d, t).failure_class, Some(FailClass::Code));
 }
