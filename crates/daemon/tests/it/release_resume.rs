@@ -163,7 +163,7 @@ fn pid(d: &Daemon) -> ProjectId {
 
 fn rig() -> W {
     let w = world_cfg(
-        "mode = \"direct\"\nwindow = \"30s\"\n",
+        "mode = \"direct\"\nwindow = \"5s\"\n",
         &|_| String::new(),
         &|_| {},
     );
