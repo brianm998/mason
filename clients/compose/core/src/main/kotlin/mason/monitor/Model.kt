@@ -1651,7 +1651,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     fun setTierModel(adapter: String, tier: String, level: String, model: String): Boolean {
         if (!canAct) return false
         providerSettingsNote = null
-        return send(Command(id = "prov-tier:$adapter/$tier/$level", set_tier_model = SetTierModel(adapter = adapter, tier = tier, level = level, model = model)))
+        return send(Command(id = "prov-tier:$adapter/$tier/$level", set_tier_model = SetTierModel(adapter_ = adapter, tier = tier, level = level, model = model)))
     }
 
     /** The name an account is shown under; empty clears it. */

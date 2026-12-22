@@ -33,7 +33,7 @@ class ProviderSettingsTest {
         m.sender = { sent += it }
         assertTrue(m.setTierModel("claude", "deep", "medium", "opus"))
         val c = sent.single().set_tier_model!!
-        assertEquals(listOf("claude", "deep", "medium", "opus"), listOf(c.adapter, c.tier, c.level, c.model))
+        assertEquals(listOf("claude", "deep", "medium", "opus"), listOf(c.adapter_, c.tier, c.level, c.model))
         // The control is pending until masond answers.
         assertNotNull(m.pendingNamed("tier-model", "claude/deep/medium"))
         // Built-in is an empty model.
