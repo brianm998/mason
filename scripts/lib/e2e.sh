@@ -124,3 +124,11 @@ e2e_daemon() {
   _e2e_up() { kill -0 "$E2E_DAEMON_PID" 2>/dev/null || { cat "$log" >&2; exit 1; }; [ -s "$data/daemon.json" ]; }
   wait_for 60 _e2e_up
 }
+
+# e2e_approve_gated TASK [DEADLINE_S]: wait for landing to ask the owner about TASK's gated edits,
+# then approve them. Uses the script's own `m` (the mason command line).
+e2e_approve_gated() {
+  _e2e_asks() { case "$(m task show "$1" 2>/dev/null)" in *'waiting for your approval'*) ;; *) return 1 ;; esac; }
+  wait_for "${2:-180}" _e2e_asks "$1"
+  m task approve "$1" >/dev/null
+}

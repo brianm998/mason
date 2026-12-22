@@ -21,10 +21,11 @@ cleanup() {
 }
 trap cleanup EXIT
 echo "== 1. the tests of the rules, the record and the decision"
-cargo test -q -p mason-core --lib -- full_test::
-cargo test -q -p mason-store --test store -- full_test_rows
-cargo test -q -p mason-daemon --test it -- ci_schedule::the_record ci_schedule::a_red_full ci_schedule::a_project_with_only
-cargo build -q --features mason-daemon/test-config --workspace --bins
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-core --lib -- full_test::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-store --test store -- full_test_rows
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --test it -- ci_schedule::the_record ci_schedule::a_red_full ci_schedule::a_project_with_only
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }

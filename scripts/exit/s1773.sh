@@ -98,6 +98,6 @@ grep -q 'todo before: $' "$tmp.files/err3.txt" || fail "something is still owed:
 
 echo "== the daemon's own tests of the same rules"
 cd "$root"
-cargo test -p mason-daemon --lib exitcov -- --quiet
-cargo test -p mason-daemon --test it exitcov_carry:: -- --quiet
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -p mason-daemon --lib exitcov -- --quiet
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -p mason-daemon --test it exitcov_carry:: -- --quiet
 echo "s1773 OK"

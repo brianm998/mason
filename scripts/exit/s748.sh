@@ -19,7 +19,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -161,6 +162,7 @@ until grep -q 'head_sha=' "$root/gh/requests.log" 2>/dev/null; do
   sleep 0.3
 done
 kill -0 "$holder" || fail "the held slots were released"
+e2e_approve_gated 0
 wait_state 0 landed 180
 exec 3>&-; kill "$holder" 2>/dev/null || true; holder=""
 

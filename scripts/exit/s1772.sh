@@ -38,9 +38,11 @@ printf '%s\n' "$out" | grep -q 's2' && fail "s2 ran: $out"
 [ "$(sort "$RAN_LOG" | tr '\n' ' ')" = "ran s1 ran s3 " ] || fail "ran: $(cat "$RAN_LOG")"
 
 cd "$repo"
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 echo "== the daemon's tests"
 out=$(cargo test -q -p mason-daemon --lib -- --exact suites::debts::debt_units_tests::a_test_steps_own_exit_list_replaces_a_list_the_command_has_and_none_is_not_empty 2>&1) || { echo "$out" >&2; fail "command prefix test"; }
 echo "$out" | grep -q '1 passed' || fail "command prefix test did not run"
 out=$(cargo test -q -p mason-daemon --test it test_step_own_exits 2>&1) || { echo "$out" >&2; fail "test_step_own_exits"; }
 echo "$out" | grep -q '3 passed' || fail "test_step_own_exits did not run"
+fi
 echo "s1772 OK"

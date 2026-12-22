@@ -18,7 +18,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 # The command line of a task's step calls itself that task's agent; here it is a person's.
@@ -137,7 +138,7 @@ print(f"   {n} daily rollups of step:test")
 PY
 
 echo "== 4. the tests"
-cargo test -q -p mason-core --lib introspect::tests::
-cargo test -q -p mason-store --test timings
-cargo test -q -p mason-daemon --lib timings::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-core --lib introspect::tests::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-store --test timings
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --lib timings::
 echo "s2295 OK"

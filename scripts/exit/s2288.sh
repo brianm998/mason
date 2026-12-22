@@ -15,7 +15,8 @@ cleanup() {
 }
 trap cleanup EXIT
 fail() { echo "FAILED: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
-cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-pipeline -p mason-adapters --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config -p mason-daemon -p mason-pipeline -p mason-adapters --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 cdir=$root/c; mkdir -p "$cdir/projects"
@@ -72,6 +73,6 @@ echo "== an unknown item is refused"
 if m task help "$oa" --item NOPE --print-prompt >/dev/null 2>&1; then fail "an unknown item was accepted"; fi
 
 kill -9 "$daemon" 2>/dev/null || true; wait "$daemon" 2>/dev/null || true; daemon=""
-cargo test -q -p mason-daemon --lib -- owneraction_help::
-cargo test -q -p mason-daemon --test it -- owner_action_help::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --lib -- owneraction_help::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --test it -- owner_action_help::
 echo "s2288 OK"

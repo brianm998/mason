@@ -12,6 +12,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 
 echo "== merge: three artifacts are one result"
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 cargo test -q -p mason-daemon --lib -- \
     remote::tests::three_shards_are_one_result_in_shard_order \
     remote::tests::one_red_shard_makes_the_merge_red \
@@ -19,6 +20,7 @@ cargo test -q -p mason-daemon --lib -- \
     suites::remote_tests::three_shards_are_judged_as_the_one_combined_output \
     suites::remote_tests::a_red_shard_names_its_failing_tests \
     shards::tests
+fi
 
 echo "== scripts/test-shard.py over a scratch crate"
 tmp=$(mktemp -d)

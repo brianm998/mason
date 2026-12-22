@@ -33,8 +33,17 @@ bash scripts/package/checksums.sh "$rel"
 grep -q "  $name.tar.gz\$" "$rel/SHA256SUMS" || { echo "FAILED: SHA256SUMS has no $name.tar.gz" >&2; exit 1; }
 if grep -q '/' "$rel/SHA256SUMS"; then echo "FAILED: SHA256SUMS holds paths" >&2; exit 1; fi
 
+echo "== install.sh refuses the unsigned release while a key is pinned"
+if bash scripts/install.sh --version "$ver" --base-url "file://$rel" --prefix "$tmp/refused" >/dev/null 2>&1; then
+  echo "FAILED: install.sh installed an unsigned release with a pinned key" >&2; exit 1
+fi
+[ ! -e "$tmp/refused/bin/mason" ] || { echo "FAILED: the refused install copied a binary" >&2; exit 1; }
+
 echo "== install.sh from the fake release"
-bash scripts/install.sh --version "$ver" --base-url "file://$rel" --prefix "$tmp/prefix"
+# The fake release has no signature, so this copy has no key pinned; the checksum path is unchanged.
+sed 's/^PINNED_PUBKEY=.*/PINNED_PUBKEY="$PUBKEY_PLACEHOLDER"/' scripts/install.sh > "$tmp/install.sh"
+grep -qx 'PINNED_PUBKEY="$PUBKEY_PLACEHOLDER"' "$tmp/install.sh" || { echo "FAILED: could not unpin the key" >&2; exit 1; }
+bash "$tmp/install.sh" --version "$ver" --base-url "file://$rel" --prefix "$tmp/prefix"
 got=$("$tmp/prefix/bin/mason" --version)
 case "$got" in "mason $ver "*) echo "$got" ;; *) echo "FAILED: mason --version said '$got', want 'mason $ver ...'" >&2; exit 1 ;; esac
 

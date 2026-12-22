@@ -14,6 +14,7 @@ run() {
     echo "$out" | grep -E '^test result' | tail -1
 }
 
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 run "the words: ages, resets, trends, overage, blocked" -p mason-core usage_text
 run "the store: migration 16, thinned and pruned readings, per-attempt tokens" \
     -p mason-store --test store usage
@@ -21,12 +22,14 @@ run "a real daemon with the fake agent: windows, restart with age, no-percentage
     -p mason-daemon --test it usage::
 run "the demo daemon has accounts in several states and the usage items come out of them" \
     -p mason-daemon --test it demo_usage
+fi
 
 echo "== the usage page of each monitor against the demo daemon"
 root=$(mktemp -d /tmp/mason-s64.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 mkdir -p "$root/d" "$root/c"
 "$bin/masond" --port 0 --demo-manual --data-dir "$root/d" --config-dir "$root/c" 2>>"$root/masond.log" &

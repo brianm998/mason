@@ -10,6 +10,7 @@ out=$(python3 -I scripts/tests/test_shard_retry.py 2>&1) || { echo "$out" >&2; e
 echo "$out"
 echo "$out" | grep -q '^OK' || { echo "FAILED: no OK line from test_shard_retry.py" >&2; exit 1; }
 
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 echo "== daemon reads the marks"
 out=$(cargo test -q -p mason-daemon --lib -- --exact \
     suites::in_place_tests::a_pass_in_place_is_flaky_and_dispatches_nothing \
@@ -21,4 +22,5 @@ out=$(cargo test -q -p mason-daemon --lib -- --exact \
     || { echo "$out" >&2; exit 1; }
 echo "$out"
 echo "$out" | grep -q '6 passed' || { echo "FAILED: not all 6 daemon tests passed" >&2; exit 1; }
+fi
 echo "ok: in-place retry"

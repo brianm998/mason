@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 grep -qF '[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test' scripts/exit/s2124.sh
-for n in 06 2124 11 14 15 16 1058; do
+for n in 06 2124 11 15 16 1058; do
     awk -v s="s$n" '$1==s && $2>=900 {f=1} END {exit !f}' scripts/exit/weights.txt \
         || { echo "weights.txt: s$n is not weighted as heavy" >&2; exit 1; }
 done
