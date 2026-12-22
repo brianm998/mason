@@ -545,7 +545,10 @@ fn mutate_file(row: &Row, path: &Path) {
     match &row.kind {
         Kind::Exists => std::fs::remove_file(path).unwrap(),
         Kind::Contain(n) => {
-            let t = std::fs::read_to_string(path).unwrap();
+            // A file that is not text holds no string for `check`, so there is nothing to remove.
+            let Ok(t) = std::fs::read_to_string(path) else {
+                return;
+            };
             let t = if row.regex {
                 regex::Regex::new(n).unwrap().replace_all(&t, "").into_owned()
             } else {
@@ -554,7 +557,10 @@ fn mutate_file(row: &Row, path: &Path) {
             std::fs::write(path, t).unwrap();
         }
         Kind::NotContain(n) => {
-            let mut t = std::fs::read_to_string(path).unwrap();
+            // A glob can take in images; `check` reads only text, so append to text alone.
+            let Ok(mut t) = std::fs::read_to_string(path) else {
+                return;
+            };
             t.push('\n');
             t.push_str(row.mutate.as_deref().unwrap_or(n));
             t.push('\n');
