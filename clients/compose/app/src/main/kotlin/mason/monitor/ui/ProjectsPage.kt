@@ -143,6 +143,9 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                 } else if (c.releaseLatest.isNotEmpty()) {
                     Text("Latest ${c.releaseLatest}", style = theme.small(color = theme.muted))
                 }
+                if (c.releasesLoading) {
+                    Text("Loading…", style = theme.small(color = theme.muted), modifier = Modifier.testTag("project-card:release-loading:${c.project}"))
+                }
                 if (c.setUpReleases && model.canAct) {
                     OutlinedButton(onClick = { model.openReleaseSetupFor(c.project) }, modifier = Modifier.testTag("project-card:setup-releases:${c.project}")) { Text("Set up releases") }
                 }

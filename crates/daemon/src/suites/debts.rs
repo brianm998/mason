@@ -605,6 +605,83 @@ pub(super) fn suite_settled(
                 .flatten()
         })
         .or_else(|| red_excuse(d, p, row, suite, landed, tip))
+        .or_else(|| red_before_landing(d, p, row, suite, landed, tip))
+}
+
+/// The def key under which a CI run's red tests of `suite` are kept in `test_reds`.
+pub fn ci_red_key(suite: &str) -> String {
+    format!("ci:{suite}")
+}
+
+/// Settle by history: every test the suite's latest red at a base holding the task's commit
+/// names was already red on a tree of the base from before the task landed, and the task's diff
+/// does not touch it. The failing tests come from the suite's red record (when its base holds
+/// the task), the debt's own last red run, and the failing names of CI runs at trees holding
+/// the task. A red that names no test never settles.
+pub(super) fn red_before_landing(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let mut raw: Vec<String> = vec![];
+    if let Ok(Some((base, tests, _))) = d.store.suite_red(&row.project, suite) {
+        if is_anc(&p.path, landed, &base) {
+            raw.extend(tests);
+        }
+    }
+    if row.last_result == "red" {
+        raw.extend(row.red_tests.lines().map(str::to_string));
+    }
+    let holding: std::collections::HashSet<String> =
+        trees_holding(p, landed, tip).into_iter().collect();
+    if let Ok(reds) = d.store.reds_for_key(&row.project, &ci_red_key(suite)) {
+        raw.extend(
+            reds.into_iter()
+                .filter(|(t, _)| holding.contains(t))
+                .map(|(_, n)| n),
+        );
+    }
+    let failing = mason_store::red_run_names(&raw);
+    if failing.is_empty() {
+        return None;
+    }
+    // The trees of the base before the task's entry: a red on one of them is not the task's.
+    let entry = task_entry(p, landed, tip)?;
+    let before: std::collections::HashSet<String> = git::run(
+        &p.path,
+        &["log", "-n", "400", "--format=%T", &format!("{entry}^1")],
+    )
+    .ok()?
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty() && !holding.contains(l))
+    .collect();
+    if task_touched(p, landed, tip, &failing).is_some() {
+        return None;
+    }
+    let mut seen: Vec<String> = vec![];
+    for t in &failing {
+        let at = d
+            .store
+            .red_trees_of(&row.project, t)
+            .ok()?
+            .into_iter()
+            .filter(|(tree, _)| before.contains(tree))
+            .max_by_key(|(_, at)| *at)?;
+        seen.push(format!(
+            "{t} red at tree {} ({})",
+            &at.0[..at.0.len().min(10)],
+            crate::autoquarantine::date_of(at.1)
+        ));
+    }
+    Some(format!(
+        "red before #{} landed: {}",
+        row.task,
+        seen.join(", ")
+    ))
 }
 
 /// Whether `name` is a suite the definition no longer has. A definition with no suites at all
@@ -1730,24 +1807,33 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
 
 /// Pay a debt by running the skipped suite on the base branch's tip. Green
 /// pays it; red leaves it open and says why.
-/// The debts a run is paying now, for the landing view's debt state (#1568).
-pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+/// The debts a run is paying now, for the landing view's debt state (#1568), by daemon and debt
+/// id: debt ids start at 1 in every store, so daemons sharing one process (the `it` tests) must not
+/// see each other's payments.
+pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<(usize, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// Whether a run is paying this debt now.
-pub fn debt_running(id: u64) -> bool {
-    PAYING.lock().is_ok_and(|g| g.contains(&id))
+fn daemon_key(d: &Daemon) -> usize {
+    std::ptr::from_ref(d) as usize
+}
+
+/// Whether a run of this daemon is paying this debt now.
+pub fn debt_running(d: &Daemon, id: u64) -> bool {
+    PAYING
+        .lock()
+        .is_ok_and(|g| g.contains(&(daemon_key(d), id)))
 }
 
 /// Marks a debt as being paid until dropped.
-pub(super) struct Paying(u64);
+pub(super) struct Paying((usize, u64));
 
 impl Paying {
-    fn mark(id: u64) -> Paying {
+    fn mark(d: &Daemon, id: u64) -> Paying {
+        let key = (daemon_key(d), id);
         if let Ok(mut g) = PAYING.lock() {
-            g.insert(id);
+            g.insert(key);
         }
-        Paying(id)
+        Paying(key)
     }
 }
 
@@ -2033,7 +2119,7 @@ fn pay_inner(
     if row.status != "open" {
         return Ok("already paid".into());
     }
-    let _paying = Paying::mark(row.id);
+    let _paying = Paying::mark(d, row.id);
     let pid = d
         .project_id_by_name(&row.project)
         .ok_or("its project is gone")?;

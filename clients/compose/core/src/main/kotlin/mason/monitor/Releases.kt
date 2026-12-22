@@ -133,11 +133,16 @@ object Releases {
     fun gear(setup: SetupState): Gear = when (setup) {
         SetupState.SETUP_CONFIGURED -> Gear(true, "Release settings")
         SetupState.SETUP_SETTING_UP -> Gear(false, "Setting up")
+        SetupState.SETUP_UNSPECIFIED -> Gear(false, "Loading")
         else -> Gear(true, "Set up releases")
     }
 
     /** The status line of a card that is not configured. */
-    fun statusText(setup: SetupState): String = if (setup == SetupState.SETUP_SETTING_UP) "Setting up" else "Not set up"
+    fun statusText(setup: SetupState): String = when (setup) {
+        SetupState.SETUP_SETTING_UP -> "Setting up"
+        SetupState.SETUP_UNSPECIFIED -> "Loading…"
+        else -> "Not set up"
+    }
 
     /** What the confirmation asks (#1692). */
     fun confirmSetupText(project: String): String =
