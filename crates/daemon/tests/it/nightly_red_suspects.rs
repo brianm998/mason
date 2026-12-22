@@ -20,7 +20,11 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output()
         .unwrap();
-    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
@@ -33,7 +37,17 @@ fn land(dir: &std::path::Path, home: &str, t: u64, file: &str) {
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", &format!("task {t}")]);
     git(dir, &["checkout", "-q", home]);
-    git(dir, &["merge", "-q", "--no-ff", "-m", &format!("Merge branch '{branch}'"), &branch]);
+    git(
+        dir,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            &format!("Merge branch '{branch}'"),
+            &branch,
+        ],
+    );
 }
 
 #[test]
@@ -68,8 +82,13 @@ fn a_red_nightly_files_its_fix_task_with_the_covering_debts_on_top() {
             ..Default::default()
         })
         .unwrap();
-    let d77 = d.store.add_debt(77, "scratch", "suite:cargo", "skipped", "o", false, 5).unwrap();
-    d.store.add_debt(78, "scratch", "suite:cargo", "skipped", "o", false, 5).unwrap();
+    let d77 = d
+        .store
+        .add_debt(77, "scratch", "suite:cargo", "skipped", "o", false, 5)
+        .unwrap();
+    d.store
+        .add_debt(78, "scratch", "suite:cargo", "skipped", "o", false, 5)
+        .unwrap();
 
     let mut cov = CoverageMap::new("c", 1);
     cov.bins.insert("p/lib".into(), "src/lib.rs".into());
@@ -88,15 +107,32 @@ fn a_red_nightly_files_its_fix_task_with_the_covering_debts_on_top() {
     mason_daemon::nightly_suspects::set_maps_for_test(Some((cov, ExitMap::default())));
 
     let f = Fake::default();
-    finished(&f, 9, &[("alpha/linux", "failure")], &[("alpha/linux", "failure")]);
+    finished(
+        &f,
+        9,
+        &[("alpha/linux", "failure")],
+        &[("alpha/linux", "failure")],
+    );
     f.run(9, "completed", "failure", &tip, "workflow_dispatch");
     for id in [900, 950] {
-        f.logs.lock().unwrap().insert(id, "test a::red ... FAILED\n".into());
+        f.logs
+            .lock()
+            .unwrap()
+            .insert(id, "test a::red ... FAILED\n".into());
     }
     let mut r = row();
     r.follow = following(9, 500);
     for i in 0..6 {
-        follow(&d, pid, &spec(6), "nightly", &f, &repo_at(&tip, None), &mut r, 1_000 + i);
+        follow(
+            &d,
+            pid,
+            &spec(6),
+            "nightly",
+            &f,
+            &repo_at(&tip, None),
+            &mut r,
+            1_000 + i,
+        );
         if r.follow.is_empty() {
             break;
         }
@@ -107,7 +143,13 @@ fn a_red_nightly_files_its_fix_task_with_the_covering_debts_on_top() {
     let body = &t[0].body;
     let want = format!("- #77 (debt #{d77}, suite:cargo): covers a::red");
     let at = body.find(&want).unwrap_or_else(|| panic!("{body}"));
-    assert!(at < body.find("Since the last green full test").unwrap(), "{body}");
+    assert!(
+        at < body.find("Since the last green full test").unwrap(),
+        "{body}"
+    );
     assert!(body.starts_with("Suspects:"), "{body}");
-    assert!(body.contains("1 other open debts in the range don't reach these tests."), "{body}");
+    assert!(
+        body.contains("1 other open debts in the range don't reach these tests."),
+        "{body}"
+    );
 }

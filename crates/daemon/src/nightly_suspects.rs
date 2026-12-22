@@ -157,8 +157,12 @@ pub fn suspects(
             out.other += 1;
         }
     }
-    out.named
-        .sort_by(|a, b| b.covers.len().cmp(&a.covers.len()).then(a.task.cmp(&b.task)));
+    out.named.sort_by(|a, b| {
+        b.covers
+            .len()
+            .cmp(&a.covers.len())
+            .then(a.task.cmp(&b.task))
+    });
     out.unknown.sort();
     out
 }
@@ -265,19 +269,32 @@ mod tests {
         assert_eq!(s.named[0].task, 2);
         assert_eq!(s.named[0].covers, ["a::red"]);
         let text = render(&s);
-        assert!(text.contains("- #2 (debt #20, suite:cargo): covers a::red"), "{text}");
+        assert!(
+            text.contains("- #2 (debt #20, suite:cargo): covers a::red"),
+            "{text}"
+        );
         assert!(text.find("#2 ").unwrap() < text.find("other open debts").unwrap());
     }
 
     #[test]
     fn a_debt_whose_coverage_is_unknown_is_listed_as_unknown_not_dropped() {
         // The test is not in the map at all.
-        let s = suspects(&["z::new".into()], &[debt(3, &["src/a.rs"])], Some(&cov()), None);
+        let s = suspects(
+            &["z::new".into()],
+            &[debt(3, &["src/a.rs"])],
+            Some(&cov()),
+            None,
+        );
         assert!(s.named.is_empty());
         assert_eq!(s.unknown.len(), 1);
         assert_eq!(s.other, 0);
         // A file the map has never seen.
-        let s = suspects(&["a::red".into()], &[debt(4, &["src/new.rs"])], Some(&cov()), None);
+        let s = suspects(
+            &["a::red".into()],
+            &[debt(4, &["src/new.rs"])],
+            Some(&cov()),
+            None,
+        );
         assert_eq!(s.unknown.len(), 1);
         // No map.
         let s = suspects(&["a::red".into()], &[debt(5, &["src/a.rs"])], None, None);
@@ -314,12 +331,22 @@ mod tests {
             },
         );
         let red = ["scripts/exit/s12.sh".to_string()];
-        let s = suspects(&red, &[debt(1, &["src/a.rs"]), debt(2, &["src/b.rs"])], None, Some(&m));
+        let s = suspects(
+            &red,
+            &[debt(1, &["src/a.rs"]), debt(2, &["src/b.rs"])],
+            None,
+            Some(&m),
+        );
         assert_eq!(s.named.len(), 1);
         assert_eq!(s.named[0].task, 1);
         assert_eq!(s.other, 1);
         // A script the map does not hold is unknown.
-        let s = suspects(&["scripts/exit/s99.sh".into()], &[debt(1, &["src/a.rs"])], None, Some(&m));
+        let s = suspects(
+            &["scripts/exit/s99.sh".into()],
+            &[debt(1, &["src/a.rs"])],
+            None,
+            Some(&m),
+        );
         assert_eq!(s.unknown.len(), 1);
     }
 }
