@@ -128,6 +128,8 @@ data class ProjectCardContent(
     val pauseLabel: String,
     val paused: Boolean,
     val ci: CiCardContent = CiCardContent.of(null),
+    /** One row per red problem, worst first; empty means the card draws the single [healthLine] as before (task 3294). */
+    val problems: List<ProjectProblemRow> = emptyList(),
 ) {
     /** The one-line confirm before Pause / Resume. */
     val pauseConfirm: String
@@ -162,6 +164,7 @@ data class ProjectCardContent(
                 pauseLabel = if (c.paused) "Resume" else "Pause",
                 paused = c.paused,
                 ci = CiCardContent.of(c.ci, nowMs),
+                problems = if (shows) c.health?.problems.orEmpty().map { ProjectProblemRow.of(it, nowMs) } else emptyList(),
             )
         }
     }
