@@ -84,6 +84,17 @@ impl Accounts {
             .insert(project.to_string(), snap);
     }
 
+    /// Hold off refreshes while the guard lives (a test's way to look at the state before the
+    /// first refresh).
+    pub fn pause(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forget every snapshot: the state is "not read yet" again until the next refresh.
+    pub fn forget_all(&self) {
+        self.snap.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     pub fn get(&self, project: &str) -> Option<ProjectSnap> {
         self.snap
             .lock()
@@ -153,17 +164,26 @@ pub fn schedule(d: &Arc<Daemon>) {
 
 /// Recompute every project's snapshot now (what the worker runs).
 pub fn refresh(d: &Daemon) {
-    // No project has a release.toml: nothing to count, and no reason to touch the store.
-    if !d.projects().values().any(|p| config_of(p).is_ok())
-        && crate::release_downloads::release_repos(d).is_empty()
-    {
-        return;
-    }
     let _run = d
         .release_accounts()
         .refresh_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // No project has a release.toml: nothing to count, and no reason to touch the store. Every
+    // project's state is now known all the same: it has no release.toml.
+    if !d.projects().values().any(|p| config_of(p).is_ok())
+        && crate::release_downloads::release_repos(d).is_empty()
+    {
+        let mut m = d
+            .release_accounts()
+            .snap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for p in d.projects().values() {
+            m.entry(p.id.clone()).or_default();
+        }
+        return;
+    }
     let Ok(w) = d.world() else { return };
     for (pid, p) in d.projects() {
         let mut snap = match project_snap(d, &w, pid, p) {

@@ -802,6 +802,9 @@ pub fn full_start_gate(
     }
 }
 
+/// The latest start a full test with an `at` time gets when it sets no `max_defer`: 3 hours.
+pub const DEFAULT_MAX_DEFER_MS: u64 = 3 * 3_600_000;
+
 /// When a timed full-CI schedule fell due: its latest time of day, or its last run plus its
 /// period. `None` for a schedule with only `when_quiet`, which has no clock.
 fn due_since(ci: &CiSpec, row: &ScheduleRow, now: u64) -> Option<u64> {
@@ -815,6 +818,13 @@ fn due_since(ci: &CiSpec, row: &ScheduleRow, now: u64) -> Option<u64> {
         }
         None => None,
     }
+}
+
+/// The local time of day of `ms` since the epoch, "04:00".
+fn clock_text(ms: u64) -> String {
+    let min = (ms / 60_000) as i64 + i64::from(local_offset_min());
+    let m = min.rem_euclid(1440);
+    format!("{:02}:{:02}", m / 60, m % 60)
 }
 
 /// "4 h" or "35 min": a span for a status line.
@@ -921,7 +931,7 @@ pub fn dispatch_as(
         }
         let mut late = None;
         if !asked.force {
-            let (used, limit, share) = d.broker.gha_use();
+            let (used, limit, share) = d.broker.gha_use_for_full();
             let due = (asked.trigger == full::NIGHTLY)
                 .then(|| due_since(ci, row, now))
                 .flatten();
@@ -936,7 +946,16 @@ pub fn dispatch_as(
             ) {
                 Start::Now => {}
                 Start::Late(ms) => late = Some(ms),
-                Start::Defer(why) => return Ok(format!("{DEFERRED}{why}")),
+                Start::Defer(why) => {
+                    let by = match (ci.max_defer_ms, due) {
+                        (Some(m), Some(due)) => format!(
+                            "; starts by {} at the latest",
+                            clock_text(due.saturating_add(m))
+                        ),
+                        _ => String::new(),
+                    };
+                    return Ok(format!("{DEFERRED}{why}{by}"));
+                }
             }
         }
         let (m_used, m_limit, m_ceiling, m_waiting) = d.broker.gha_macos_use();
@@ -2019,6 +2038,31 @@ mod share_tests {
         let g = full_start_gate(0, 16, 50, 3, Some(4 * H), None, 100 * H);
         assert!(matches!(g, Start::Defer(_)), "{g:?}");
         assert_eq!(full_start_gate(0, 16, 50, 0, None, None, 0), Start::Now);
+    }
+
+    #[test]
+    fn an_at_schedule_without_max_defer_starts_three_hours_after_it_fell_due() {
+        let m = Some(super::DEFAULT_MAX_DEFER_MS);
+        let due = Some(H);
+        let g = full_start_gate(14, 20, 50, 0, m, due, 3 * H + H - 1);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
+        let g = full_start_gate(14, 20, 50, 0, m, due, 4 * H);
+        assert_eq!(g, Start::Late(3 * H));
+    }
+
+    #[test]
+    fn an_explicit_max_defer_overrides_the_default() {
+        let due = Some(H);
+        let g = full_start_gate(14, 20, 50, 0, Some(5 * H), due, 4 * H);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
+        let g = full_start_gate(14, 20, 50, 0, Some(5 * H), due, 6 * H);
+        assert_eq!(g, Start::Late(5 * H));
+    }
+
+    #[test]
+    fn a_when_quiet_schedule_without_max_defer_still_waits() {
+        let g = full_start_gate(14, 20, 50, 0, None, None, 1000 * H);
+        assert!(matches!(g, Start::Defer(_)), "{g:?}");
     }
 
     #[test]

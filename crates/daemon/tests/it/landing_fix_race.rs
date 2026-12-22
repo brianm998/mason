@@ -24,9 +24,14 @@ leg=0
 case "$PWD" in *-fix|*-fix[0-9]*) leg=1;; esac
 full=0
 if [ -e right ] && { [ -e bad ] || [ -e left ]; }; then full=1; fi
-if [ "$full" = 0 ] && [ "$leg" = 0 ] && [ -e "$M/search-hold" ]; then hold search-release; fi
+# Only a probe of the search holds: a tree with some of the batch's files in it. The round's own
+# reading of the base alone has none, and the red round waits for it before the ladder (and so
+# the fixer) starts: holding it kept the fixer from starting until the hold ran out.
+part=0
+if [ -e bad ] || [ -e left ] || [ -e right ]; then part=1; fi
+if [ "$full" = 0 ] && [ "$part" = 1 ] && [ "$leg" = 0 ] && [ -e "$M/search-hold" ]; then hold search-release; fi
 flake=0
-if [ "$full" = 1 ] && [ ! -e repair ] && [ -e "$M/flaky2" ] && [ -e "$M/fixer-verifying" ]; then
+if [ ! -e repair ] && [ -e "$M/flaky2" ] && [ -e "$M/fixer-verifying" ]; then
     flake=1
 fi
 if [ -e repair ] && [ -e "$M/fixer-hold" ]; then touch "$M/fixer-verifying"; hold fixer-release; fi
@@ -378,10 +383,15 @@ fn no_llm_slot_runs_the_search_alone() {
 
 #[test]
 fn inconclusive_search_waits_for_live_leg() {
-    // The full tree is red until the fixer's verification has started (the round and its rerun) and green after that, and every
-    // part of it is green: the search cannot reproduce the red, so it settles on nobody. The
-    // batch then waits for the live fixer, whose verification is held until the test has seen
-    // it start.
+    // Every tree without the repair is red until the fixer's verification has started and green
+    // after that, the parts of the batch included: the search cannot reproduce the red. The
+    // search is held until the fixer is verifying and then until the fixer's repair has verified
+    // green, so the late, all-green answer of the search finds a live and then a verified leg:
+    // it does not take the batch from the fixer.
+    //
+    // The search cannot be made to settle on nobody while the leg is still live: with the
+    // parts green, a half lands at once and closes the race (`early_landed_half_stops_the_fixer`
+    // covers that end), so which of the two came first depended on how fast each ran.
     let w = fixture(agent("echo repaired > repair"), "");
     let _r = reviewer(&w, "approve");
     touch(&w, "fixer-hold");
@@ -398,14 +408,17 @@ fn inconclusive_search_waits_for_live_leg() {
         batch(&w).note,
         outcomes(&w)
     );
-    // The search goes on now, over a tree that is green everywhere; the fixer is let go
-    // right after it.
-    touch(&w, "search-release");
+    // The fixer goes on while the search is still held.
     touch(&w, "fixer-release");
+    wait_for("the fixer's win to be recorded", 240, || {
+        outcomes(&w).iter().any(|r| r["won"] == true)
+    });
+    // Only now does the search go on, over a tree that is green everywhere.
+    touch(&w, "search-release");
     wait_for("both tasks and their batch to finish", 240, || {
         w.landed(a) && w.landed(b) && batch(&w).finished_at.is_some()
     });
     let records = outcomes(&w);
-    assert_eq!(records[0]["won"], true, "{records:?}");
+    assert_eq!(records[0]["won"], true, "{records:?} / {}", batch(&w).note);
     assert!(w.on_main("repair"));
 }

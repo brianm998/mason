@@ -605,6 +605,83 @@ pub(super) fn suite_settled(
                 .flatten()
         })
         .or_else(|| red_excuse(d, p, row, suite, landed, tip))
+        .or_else(|| red_before_landing(d, p, row, suite, landed, tip))
+}
+
+/// The def key under which a CI run's red tests of `suite` are kept in `test_reds`.
+pub fn ci_red_key(suite: &str) -> String {
+    format!("ci:{suite}")
+}
+
+/// Settle by history: every test the suite's latest red at a base holding the task's commit
+/// names was already red on a tree of the base from before the task landed, and the task's diff
+/// does not touch it. The failing tests come from the suite's red record (when its base holds
+/// the task), the debt's own last red run, and the failing names of CI runs at trees holding
+/// the task. A red that names no test never settles.
+pub(super) fn red_before_landing(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    suite: &str,
+    landed: &str,
+    tip: &str,
+) -> Option<String> {
+    let mut raw: Vec<String> = vec![];
+    if let Ok(Some((base, tests, _))) = d.store.suite_red(&row.project, suite) {
+        if is_anc(&p.path, landed, &base) {
+            raw.extend(tests);
+        }
+    }
+    if row.last_result == "red" {
+        raw.extend(row.red_tests.lines().map(str::to_string));
+    }
+    let holding: std::collections::HashSet<String> =
+        trees_holding(p, landed, tip).into_iter().collect();
+    if let Ok(reds) = d.store.reds_for_key(&row.project, &ci_red_key(suite)) {
+        raw.extend(
+            reds.into_iter()
+                .filter(|(t, _)| holding.contains(t))
+                .map(|(_, n)| n),
+        );
+    }
+    let failing = mason_store::red_run_names(&raw);
+    if failing.is_empty() {
+        return None;
+    }
+    // The trees of the base before the task's entry: a red on one of them is not the task's.
+    let entry = task_entry(p, landed, tip)?;
+    let before: std::collections::HashSet<String> = git::run(
+        &p.path,
+        &["log", "-n", "400", "--format=%T", &format!("{entry}^1")],
+    )
+    .ok()?
+    .lines()
+    .map(|l| l.trim().to_string())
+    .filter(|l| !l.is_empty() && !holding.contains(l))
+    .collect();
+    if task_touched(p, landed, tip, &failing).is_some() {
+        return None;
+    }
+    let mut seen: Vec<String> = vec![];
+    for t in &failing {
+        let at = d
+            .store
+            .red_trees_of(&row.project, t)
+            .ok()?
+            .into_iter()
+            .filter(|(tree, _)| before.contains(tree))
+            .max_by_key(|(_, at)| *at)?;
+        seen.push(format!(
+            "{t} red at tree {} ({})",
+            &at.0[..at.0.len().min(10)],
+            crate::autoquarantine::date_of(at.1)
+        ));
+    }
+    Some(format!(
+        "red before #{} landed: {}",
+        row.task,
+        seen.join(", ")
+    ))
 }
 
 /// Whether `name` is a suite the definition no longer has. A definition with no suites at all
@@ -1878,6 +1955,50 @@ fn only_unrun_excused(notes: &[String]) -> usize {
     unrun_only(&names)
 }
 
+/// A suite that is not green but owes nothing a code change could pay: every failure passed on a
+/// rerun (`Flaky`), or every failure is quarantined. Base-excused and timeout excusals are not.
+fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool {
+    match outcome {
+        SuiteOutcome::Flaky => true,
+        SuiteOutcome::Excused => {
+            !notes.is_empty()
+                && notes.iter().all(|n| {
+                    n.contains(QUARANTINE_NOTE) && !n.contains(evidence::BASE_EXCUSED_MARK)
+                })
+        }
+        _ => false,
+    }
+}
+
+const QUARANTINE_NOTE: &str = ": excused, quarantined: ";
+
+fn names_after(notes: &[String], marker: &str) -> Vec<String> {
+    let mut v: Vec<String> = notes
+        .iter()
+        .filter_map(|n| n.split_once(marker).map(|(_, l)| l))
+        .flat_map(|l| l.split(", "))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Tests a run saw fail and then pass on a rerun.
+fn flaky_names(notes: &[String]) -> Vec<String> {
+    let mut v = names_after(notes, "flaky, passed on an immediate rerun: ");
+    v.extend(names_after(notes, "flaky, passed on an in-place rerun: "));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Tests a run excused because they are quarantined.
+fn quarantined_names(notes: &[String]) -> Vec<String> {
+    names_after(notes, QUARANTINE_NOTE)
+}
+
 /// Keep of `suites` only those the owed list names (`suite:` lines; a name no longer in the
 /// definition is dropped), and run the exit-scripts suite on the `exit:` scripts alone. An empty
 /// or unreadable list leaves the scope as it is.
@@ -2153,6 +2274,8 @@ fn pay_inner(
     // Tests a run excused as also failing at the merge base (named only in its note).
     let mut excused_tests: Vec<String> = vec![];
     let mut red_suite: Option<String> = None;
+    let mut flaked: Vec<String> = vec![];
+    let mut quarantined: Vec<String> = vec![];
     let mut network: Option<String> = None;
     // A suite of a repay run that ended only in scripts that never started (out of time).
     let mut unfinished: Option<String> = None;
@@ -2206,6 +2329,24 @@ fn pay_inner(
                     );
                 }
                 verdicts.push(notes.join("; "))
+            }
+            SuiteRun::Done { outcome, notes, .. }
+                if paid_on_rerun_or_quarantine(&outcome, &notes) =>
+            {
+                // Flaky (already recorded) or quarantined: nothing a code change could fix.
+                flaked.extend(flaky_names(&notes));
+                quarantined.extend(quarantined_names(&notes));
+                if repay.is_some() {
+                    let _ = d.store.put_command_run(
+                        &tree.tree,
+                        &credit_key,
+                        true,
+                        "repay",
+                        &[],
+                        now_ms(),
+                    );
+                }
+                verdicts.push(notes.join("; "));
             }
             SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
                 // The same scripts never started at the base either: unfinished, not red.
@@ -2345,6 +2486,22 @@ fn pay_inner(
             how.push_str(&format!(
                 ", with known-red tests skipped: {}",
                 skipped_at_tip.join(", ")
+            ));
+        }
+        flaked.sort();
+        flaked.dedup();
+        if !flaked.is_empty() {
+            how.push_str(&format!(
+                ", with flaky tests that passed on a rerun: {}",
+                flaked.join(", ")
+            ));
+        }
+        quarantined.sort();
+        quarantined.dedup();
+        if !quarantined.is_empty() {
+            how.push_str(&format!(
+                ", with quarantined tests excused: {}",
+                quarantined.join(", ")
             ));
         }
         d.store
@@ -2814,5 +2971,55 @@ mod tests {
         let mut closed = debt(3, 1, "suite:unit");
         closed.status = "paid".into();
         assert!(debts_paid_by_run(&[closed], "r", "abc", &results, &owes, &|_| true, &ledger).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod paid_flake_tests {
+    use super::*;
+
+    fn n(s: &str) -> Vec<String> {
+        vec![s.to_string()]
+    }
+
+    #[test]
+    fn a_flaky_suite_pays() {
+        let notes = n("cw: flaky, passed on an immediate rerun: a::b, c::d");
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Flaky, &notes));
+        assert_eq!(flaky_names(&notes), vec!["a::b", "c::d"]);
+    }
+
+    #[test]
+    fn a_quarantine_excused_suite_pays() {
+        let notes = n("cw: excused, quarantined: x::y");
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+    }
+
+    #[test]
+    fn base_excused_does_not_pay() {
+        let notes = n(&format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK));
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    #[test]
+    fn timeout_excused_does_not_pay() {
+        let notes = n("cw: excused, ran out of time: t::u");
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &[]));
+    }
+
+    #[test]
+    fn mixed_excusals_do_not_pay() {
+        let notes = vec![
+            "cw: excused, quarantined: x::y".to_string(),
+            format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
+        ];
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    #[test]
+    fn proven_is_not_this_arms_business() {
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Proven, &[]));
     }
 }
