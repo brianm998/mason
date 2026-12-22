@@ -340,9 +340,6 @@ pub fn collect_to_file_until(
             Ok(rec)
         }
         Err(_) => {
-            // No exit record: the host died without stopping its command. Stop what the step
-            // left running (only when the host is verifiably gone).
-            registry::reap_leftovers(host_dir, registry::LEFTOVER_GRACE);
             let before = have;
             loop {
                 let bytes = registry::read_journal(host_dir, have, protocol::DATA_CHUNK)?;

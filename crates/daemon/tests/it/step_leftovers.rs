@@ -80,10 +80,11 @@ fn a_dead_hosts_descendants_are_stopped() {
         !is_alive(host_a) || mason_step_host::registry::is_zombie(host_a)
     });
 
-    // The daemon collecting the lost step is what finds the host gone.
+    // The daemon collecting the lost step finds the host gone, then reaps it.
     let dir = hosts.join("a");
     let r = collect_to_file(&dir, &dir.join("rx"), &dir.join("ex"));
     assert!(matches!(r, Err(ClientError::HostLost { .. })), "{r:?}");
+    mason_step_host::registry::reap_dir_by(&dir, "test");
     wait_until("a's loop to be gone", || {
         !is_alive(loop_a) || mason_step_host::registry::is_zombie(loop_a)
     });

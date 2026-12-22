@@ -868,7 +868,7 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
     }
     let host = info.host_pid;
     let dir_s = dir.display().to_string();
-    let host_known_dead = !host_running_now(dir, &info);
+    let host_known_dead = !host_may_be_running(dir, &info);
     if host > 1
         && host != own
         && host != own_pg
@@ -883,7 +883,7 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
         if out.host_killed {
             // Give the kill a moment to take effect before looking for leftovers.
             for _ in 0..200 {
-                if !host_running_now(dir, &info) {
+                if !host_may_be_running(dir, &info) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -894,18 +894,18 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
     out
 }
 
-/// [`host_is_running`] without the zombie cache: a host killed a moment ago is dead now.
-fn host_running_now(dir: &Path, info: &HostInfo) -> bool {
-    if !pid_alive(info.host_pid) || is_zombie(info.host_pid) {
+/// Whether the host of `dir` may still be running: its pid is alive, is not a zombie, and is a
+/// step host started for this directory (a pid another process has taken over is not). Unlike
+/// [`host_is_running`] it does not trust a cache, and a start time that does not match the record
+/// is not enough to call a live step host of this directory gone.
+fn host_may_be_running(dir: &Path, info: &HostInfo) -> bool {
+    let pid = info.host_pid;
+    if !pid_alive(pid) || is_zombie(pid) {
         return false;
     }
-    match read_kv(&dir.join("host.kv"))
-        .unwrap_or_default()
-        .get("host_start")
-    {
-        Some(want) if !want.is_empty() => start_is(info.host_pid, want),
-        _ => true,
-    }
+    let dir_s = dir.display().to_string();
+    proc_command(pid)
+        .is_none_or(|c| c.contains("step-host") && (cfg!(windows) || c.contains(&dir_s)))
 }
 
 /// How long a step's leftover processes get after SIGTERM before SIGKILL.
@@ -951,7 +951,7 @@ pub fn reap_leftovers(dir: &Path, grace: std::time::Duration) -> usize {
     let Ok(info) = HostInfo::read(dir) else {
         return 0;
     };
-    if info.host_pid <= 1 || host_running_now(dir, &info) {
+    if info.host_pid <= 1 || host_may_be_running(dir, &info) {
         return 0;
     }
     let recorded = read_tree(dir);
