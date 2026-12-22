@@ -791,6 +791,8 @@ pub fn resume_owed_reruns(d: &Arc<Daemon>) -> Vec<u64> {
 
 /// After a task lands, run what it skipped and asked to have run later.
 pub fn after_landing(d: &Arc<Daemon>, task: TaskId) {
+    // A landing may have deleted exit scripts that are on the known-red list.
+    lift_deleted_scripts(d);
     // The ledger's tests this task was filed for run once at the new base. The re-run is owed
     // until it settles, so a restart that kills it is made up for by `resume_owed_reruns`.
     if d.store.ledger().is_ok_and(|l| {
@@ -1185,6 +1187,8 @@ fn ledger_run_tasks(
     group: &dyn Fn() -> Vec<u64>,
 ) -> Result<String, String> {
     let task = leader;
+    // A script deleted from the base names no failing test when re-run: lift it instead.
+    lift_deleted_scripts(d);
     let rows: Vec<_> = d
         .store
         .ledger()
@@ -1274,6 +1278,16 @@ fn ledger_run_tasks(
         .map_err(|e| e.to_string())?
         .trim()
         .to_string();
+    // Again on the fetched tip, then what is left of the ledger.
+    lift_deleted_scripts(d);
+    let left = d.store.ledger().map_err(|e| e.to_string())?;
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| left.iter().any(|l| l.suite == r.suite && l.test == r.test))
+        .collect();
+    if rows.is_empty() {
+        return Ok("nothing left in the ledger for these tasks".into());
+    }
     let dir = d.cfg.task_dir(task.0).join("ledger");
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
