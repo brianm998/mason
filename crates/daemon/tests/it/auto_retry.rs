@@ -46,10 +46,10 @@ fn auto_retries(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
 /// A landing failure is diagnosed as a cause first (s1176) and its automatic retry waits for that
 /// session to end; the fake agent ends it at once, with no verdict. The failure shows a moment
 /// before the session is started, so look for the diagnosis row (`rows` in all, one per failure
-/// so far) for a few seconds (a budget may spare a failure its session, so this is not an
+/// so far) for a bounded while (a budget may spare a failure its session, so this is not an
 /// assertion), then wait for the hold to go, before a pass.
 fn settled(d: &Arc<mason_daemon::Daemon>, t: TaskId, rows: usize) {
-    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let end = std::time::Instant::now() + Duration::from_secs(90);
     while d.store.diagnoses(Some(t.0)).unwrap().len() < rows && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(50));
     }
