@@ -556,7 +556,7 @@ extension View {
     }
 }
 
-private extension View {
+extension View {
     /// Wrap onto more lines instead of ending in "…" (task 2259).
     func wraps() -> some View { fixedSize(horizontal: false, vertical: true).multilineTextAlignment(.leading) }
 }
