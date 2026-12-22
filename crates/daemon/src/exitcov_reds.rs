@@ -142,7 +142,10 @@ fn ledger_suite(d: &Daemon, pid: ProjectId) -> Option<String> {
 /// Does a ledger entry, or an open fix task, already name the script `id`?
 fn covered(d: &Daemon, pid: ProjectId, project: &str, suite: &str, id: &str) -> bool {
     let entry = d.store.ledger().unwrap_or_default().iter().any(|r| {
-        r.suite == suite && r.test == id && (r.project.is_empty() || r.project == project)
+        // The landing tier's and a `~ledger` re-run's entries name the script too.
+        r.suite.starts_with(suite)
+            && r.test == id
+            && (r.project.is_empty() || r.project == project)
     });
     let title = format!("{id} fails on ");
     let listed = format!("\n- `{id}`\n");
