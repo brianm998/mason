@@ -779,7 +779,8 @@ fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
 /// The `[impact]` map of the definition in `wt`, when it has one that parses.
 fn impact_map_of(wt: &Path) -> Option<mason_testing::model::ImpactMap> {
     let text = std::fs::read_to_string(wt.join(".mason/mason.toml")).ok()?;
-    let def = mason_definition::parse(&text).ok()?;
+    // Any plugin step type: only the map is read here, and the definition was validated elsewhere.
+    let def = mason_definition::parse_with(&text, mason_definition::Plugins::Any).ok()?;
     Some(def.testing.impact)
 }
 
@@ -1159,7 +1160,9 @@ mod tests {
 
     fn with_map(map: &str) -> tempfile::TempDir {
         let d = level_fixture();
-        write(&d.path().join(".mason/mason.toml"), map);
+        // A definition needs a schema and a first step to parse at all.
+        let head = "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
+        write(&d.path().join(".mason/mason.toml"), &format!("{head}{map}"));
         d
     }
 
@@ -1171,6 +1174,12 @@ mod tests {
         let d = with_map(MAP);
         for p in [".github/workflows/ci.yml", "schemas/mason.proto", ".gitignore"] {
             assert_eq!(level_of(d.path(), p), L::Medium, "{p}");
+        }
+        // MASON's own definition is read and places the paths the ticket named.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let map = impact_map_of(&repo).expect("this repository's definition parses");
+        for p in [".github/workflows/ci.yml", "schemas/mason.proto"] {
+            assert_eq!(whole_run_why(&[p.to_string()], Some(&map)), None, "{p}");
         }
     }
 
