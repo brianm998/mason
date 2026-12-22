@@ -148,6 +148,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_modes.rs", BATCHING),
     ("landing_moved_base.rs", BATCHING),
     ("landing_queue_waits.rs", BATCHING),
+    ("landing_minimum.rs", BATCHING),
     ("landing_new_tests.rs", LAND_NOW),
     ("landing_red_leaves_line.rs", BATCHING),
     ("landing_red_tests.rs", BATCHING),

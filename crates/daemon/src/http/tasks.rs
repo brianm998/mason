@@ -2575,7 +2575,7 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
     {
         "lint and the build floor still run; the task's own tests and the regression set are NOT run (your choice); they and the stopped suites run after the merge, as debts"
     } else {
-        "lint, the build floor, the task's own changed tests and the regression set still run (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts"
+        "lint and the build floor still run, and so do the task's own changed tests and the regression set (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts"
     };
     if let Some(f) = d
         .store
