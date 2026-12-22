@@ -5,9 +5,15 @@
 //! from the base, and is told to rethink the approach. Each is tested as a `run_check` would
 //! test it; the first green one becomes the task's branch and the other is removed. The step's
 //! result is then concluded as a single session's would be, and the test step judges it.
+//!
+//! A restarted daemon goes on where this one stopped (task 3795): the second worktree's marker
+//! says the round began as two, each attempt's verdict is kept once it has one, and the choice
+//! is written down before the task's branch changes. A step that is over (cancelled, retried,
+//! failed) stops both attempts and removes the second worktree; what a dead daemon left is the
+//! worktree sweep's.
 
 use super::*;
-use crate::attempts::{self, Candidate, Report};
+use crate::attempts::{self, Candidate, Choice, Did, Verdict};
 
 const NOTE_A: &str = "This round runs two attempts side by side, in separate worktrees, and only \
 one is kept: the first whose tests pass. You are attempt A: make the smallest fix for what keeps \
@@ -37,19 +43,63 @@ pub(super) fn wanted(c: &Ctx, dir: &Path) -> bool {
         && attempts::trigger(&crate::roundbudget::of_task(dir))
 }
 
-/// Make the second attempt's worktree. `None`, and a single session runs, when it cannot be.
-pub(super) fn open(c: &Ctx) -> Option<Ctx> {
+fn marker(c: &Ctx) -> PathBuf {
+    alt_dir(c).join("worktree")
+}
+
+/// Did this run already make its second worktree (before a restart)?
+pub(super) fn started(c: &Ctx) -> bool {
+    marker(c).exists()
+}
+
+/// The second worktree and its branch.
+fn places(c: &Ctx) -> Option<(PathBuf, String)> {
     let mut name = c.wt.file_name()?.to_os_string();
     name.push("-alt");
-    let wt = c.wt.with_file_name(name);
-    let branch = format!("{}-alt", c.branch);
+    Some((c.wt.with_file_name(name), format!("{}-alt", c.branch)))
+}
+
+/// Was a second attempt kept for the owner within the project's keep period?
+fn kept_for_the_owner(c: &Ctx) -> bool {
+    let file = c.task_dir().join(attempts::KEPT_FILE);
+    let since: Option<u64> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| t.trim().parse().ok());
+    let period = c.project.keep.failed_h.saturating_mul(3_600_000);
+    let kept = since.is_some_and(|s| now_ms().saturating_sub(s) < period);
+    if !kept {
+        let _ = std::fs::remove_file(file);
+    }
+    kept
+}
+
+/// Make the second attempt's worktree. `None`, and a single session runs, when it cannot be.
+pub(super) fn open(c: &Ctx) -> Option<Ctx> {
+    let (wt, branch) = places(c)?;
     let dir = alt_dir(c);
     // A worktree of this run (a daemon restarted during the round) is kept; any other under
     // this name is left over from a round that never finished.
-    let marker = dir.join("worktree");
+    let marker = marker(c);
     let fresh = !marker.exists();
-    if fresh {
-        remove(c, &wt, &branch);
+    if fresh && kept_for_the_owner(c) {
+        tracing::warn!(
+            task = c.task.0,
+            "one session runs: an earlier second attempt is still kept in {}",
+            wt.display()
+        );
+        return None;
+    }
+    {
+        let lock = c.d.repo_lock(c.project_id);
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = c.task_dir().join(attempts::OWNER_FILE);
+        if let Err(e) = std::fs::write(owner, c.run.0.to_string()) {
+            tracing::warn!(task = c.task.0, "no second develop attempt: {e}");
+            return None;
+        }
+        if fresh {
+            remove_locked(c, &wt, &branch);
+        }
     }
     let made = wait_out_environment(c, "preparing the second worktree", || {
         let lock = c.d.repo_lock(c.project_id);
@@ -69,7 +119,7 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
             task = c.task.0,
             "no second develop attempt, one session runs: {why}"
         );
-        remove(c, &wt, &branch);
+        discard(c);
         return None;
     }
     Some(Ctx {
@@ -94,13 +144,12 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
         cause: Default::default(),
         alt: true,
         spent: Default::default(),
+        found_again: Default::default(),
     })
 }
 
-/// Remove the second attempt's worktree and branch.
-fn remove(c: &Ctx, wt: &Path, branch: &str) {
-    let lock = c.d.repo_lock(c.project_id);
-    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+/// Remove a worktree and branch; the repository lock is held.
+fn remove_locked(c: &Ctx, wt: &Path, branch: &str) {
     if wt.exists() {
         git::remove_worktree(&c.project.path, wt);
     }
@@ -111,9 +160,31 @@ fn remove(c: &Ctx, wt: &Path, branch: &str) {
     }
 }
 
-/// The second attempt's session slot. It waits only while attempt A's session is going: a
-/// second session is worth starting only beside the first, within the account's limits.
-fn alt_lease(c: &Ctx, wanted: &dyn Fn() -> bool) -> bool {
+/// Remove the second attempt's worktree and branch and what would resume it, unless a later
+/// run of the task has made them its own.
+fn discard(c: &Ctx) {
+    let Some((wt, branch)) = places(c) else {
+        return;
+    };
+    let lock = c.d.repo_lock(c.project_id);
+    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = c.task_dir().join(attempts::OWNER_FILE);
+    let mine = std::fs::read_to_string(&owner).is_ok_and(|t| t.trim() == c.run.0.to_string());
+    if !mine {
+        return;
+    }
+    remove_locked(c, &wt, &branch);
+    let other = alt_dir(c);
+    let _ = std::fs::remove_file(marker(c));
+    let _ = std::fs::remove_file(other.join(format!("accepted-r{}.json", c.run.0)));
+    let _ = std::fs::remove_file(other.join(format!("replies-r{}.jsonl", c.run.0)));
+    attempts::drop_verdict(&c.task_dir(), c.run.0, "b");
+    let _ = std::fs::remove_file(owner);
+}
+
+/// The second attempt's session slot. It waits only while `wanted`: a second session is worth
+/// starting only beside the first, within the account's limits.
+pub(super) fn alt_lease(c: &Ctx, wanted: &dyn Fn() -> bool) -> bool {
     if !matches!(
         crate::holds::gate(&c.d, &c.project.account, c.task.0),
         crate::holds::Gate::Open
@@ -140,15 +211,25 @@ fn submitted(report: &StepReport) -> bool {
     matches!(&report.end, StepEnd::Accepted { tool, .. } if tool == "submit_change")
 }
 
+fn show(c: &Ctx, state: &'static str) {
+    attempts::live_update(&c.d, c.task.0, c.run.0, |l| {
+        l.state = state;
+        l.silent_ms = None;
+    });
+}
+
 /// Test a submitted attempt the way an unscoped `run_check` does: the same suites or command,
 /// the same slots and placement.
 fn test(c: &Ctx, dir: &Path, session: Session) -> Attempt {
     c.release_lease();
-    if session.timeout.is_some() || !submitted(&session.report) {
+    if session.timeout.is_some() || !submitted(&session.report) || !step_open(c) {
         return Attempt {
             session,
             candidate: None,
         };
+    }
+    if c.alt {
+        show(c, "testing");
     }
     let extra =
         mason_adapter_api::DeadlineExtra::kept_in(dir.join(format!("attempt-credit-r{}", c.run.0)));
@@ -176,9 +257,179 @@ fn test(c: &Ctx, dir: &Path, session: Session) -> Attempt {
     }
 }
 
+fn head_of(c: &Ctx) -> String {
+    git::rev_parse(&c.wt, "HEAD")
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn verdict_of(c: &Ctx, a: &Attempt) -> Verdict {
+    let submission = match &a.session.report.end {
+        StepEnd::Accepted { tool, submission } if a.candidate.is_some() => {
+            Some((tool.clone(), submission.clone()))
+        }
+        _ => None,
+    };
+    let k = a.candidate.as_ref();
+    Verdict {
+        submission,
+        head: head_of(c),
+        green: k.is_some_and(|k| k.green),
+        finished_ms: k.map_or(0, |k| k.finished_ms),
+        patch: k.map_or_else(String::new, |k| k.patch.clone()),
+        tokens: c.spent.load(Ordering::SeqCst),
+        proposals: a.session.report.proposals.clone(),
+    }
+}
+
+/// The session of a kept verdict, as far as concluding the step needs it.
+fn session_of(v: &Verdict) -> Session {
+    let end = match &v.submission {
+        Some((tool, submission)) => StepEnd::Accepted {
+            tool: tool.clone(),
+            submission: submission.clone(),
+        },
+        // Never the kept one: the second attempt that submitted nothing.
+        None => StepEnd::Failed(FailReason::NoResult { nudges: 0 }),
+    };
+    Session {
+        report: StepReport::ended(end, v.proposals.clone()),
+        timeout: None,
+        budget: None,
+    }
+}
+
+/// An attempt judged before a restart.
+fn judged(c: &Ctx, v: Verdict) -> Attempt {
+    c.spent.store(v.tokens, Ordering::SeqCst);
+    Attempt {
+        session: session_of(&v),
+        candidate: v.submission.is_some().then(|| Candidate {
+            green: v.green,
+            finished_ms: v.finished_ms,
+            patch: v.patch,
+        }),
+    }
+}
+
+fn state_after(a: &Attempt) -> &'static str {
+    if a.candidate.as_ref().is_some_and(|k| k.green) {
+        "green"
+    } else {
+        "red"
+    }
+}
+
+/// Run attempt B to its verdict. `None` when it never ran.
+fn second(
+    c: &Ctx,
+    alt: &Ctx,
+    input: &SessionInput,
+    resumed: bool,
+    a_done: &AtomicBool,
+) -> Option<Attempt> {
+    let dir = c.task_dir();
+    let other = alt_dir(c);
+    if let Some(v) = attempts::verdict(&dir, c.run.0, "b").filter(|v| v.head == head_of(alt)) {
+        let a = judged(alt, v);
+        attempts::live_update(&c.d, c.task.0, c.run.0, |l| {
+            l.earlier_tokens = alt.spent.load(Ordering::SeqCst)
+        });
+        show(alt, state_after(&a));
+        return Some(a);
+    }
+    if !alt.found_again.load(Ordering::SeqCst) {
+        // After a restart the first attempt takes its slot back before a second is started.
+        while resumed
+            && !a_done.load(Ordering::SeqCst)
+            && step_open(c)
+            && c.lease.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if resumed && a_done.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !alt_lease(alt, &|| !a_done.load(Ordering::SeqCst)) || !step_open(c) {
+            alt.release_lease();
+            return None;
+        }
+    }
+    show(alt, "working");
+    let done = run_session(alt, input, &other).map(|s| test(alt, &other, s));
+    alt.release_lease();
+    if let Some(a) = done.as_ref().filter(|_| step_open(c)) {
+        attempts::save_verdict(&dir, c.run.0, "b", &verdict_of(alt, a));
+        show(alt, state_after(a));
+    }
+    done
+}
+
+/// The entry of the second attempt in the task's view, while the round runs.
+struct Shown<'a>(&'a Ctx);
+
+impl<'a> Shown<'a> {
+    fn begin(c: &'a Ctx) -> Shown<'a> {
+        // Kept, so that how long it has run survives a restart.
+        let file = alt_dir(c).join("started-ms");
+        let since = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or_else(|| {
+                let now = now_ms();
+                let _ = std::fs::write(&file, now.to_string());
+                now
+            });
+        let entry = attempts::Live {
+            run: c.run.0,
+            state: "waiting for a session",
+            since_ms: since,
+            ..Default::default()
+        };
+        let mut m =
+            c.d.second_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        m.insert(c.task.0, entry);
+        Shown(c)
+    }
+
+    fn end(c: &Ctx) {
+        let mut m =
+            c.d.second_attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+        if m.get(&c.task.0).is_some_and(|l| l.run == c.run.0) {
+            m.remove(&c.task.0);
+        }
+    }
+}
+
+impl Drop for Shown<'_> {
+    fn drop(&mut self) {
+        Shown::end(self.0);
+    }
+}
+
+/// While the attempts run: once the step is over (cancelled, retried, failed), stop their
+/// sessions and local checks. Checks elsewhere stop by their own look at the run.
+fn stop_when_over(c: &Ctx, done: &AtomicBool) {
+    let hosts = format!("t{}r{}", c.task.0, c.run.0);
+    let mut n = 0u32;
+    while !done.load(Ordering::SeqCst) && !c.d.is_shutting_down() {
+        std::thread::sleep(Duration::from_millis(50));
+        n += 1;
+        if n.is_multiple_of(5) && !step_open(c) && !c.d.is_shutting_down() {
+            c.d.stop_hosts(&hosts);
+        }
+    }
+}
+
 /// Make the second attempt's commits the task's branch, with what its submission wrote.
-fn promote(c: &Ctx, alt: &Ctx, dir: &Path) -> Result<(), String> {
-    let head = git::rev_parse(&alt.wt, "HEAD").map_err(|e| e.to_string())?;
+fn promote(c: &Ctx, head: &str, dir: &Path) -> Result<(), String> {
+    if head.is_empty() {
+        return Err("its head could not be read".into());
+    }
     // First the accepted submission: a daemon that dies from here on, and runs this step
     // again, finds the submission that goes with the branch.
     let from = alt_dir(c);
@@ -196,23 +447,73 @@ fn promote(c: &Ctx, alt: &Ctx, dir: &Path) -> Result<(), String> {
     }
     let lock = c.d.repo_lock(c.project_id);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    git::run(&c.wt, &["reset", "-q", "--hard", &head]).map_err(|e| e.to_string())?;
+    git::run(&c.wt, &["reset", "-q", "--hard", head]).map_err(|e| e.to_string())?;
     git::run(&c.wt, &["clean", "-q", "-fd"]).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-/// Run both attempts, keep one, and conclude the step with it.
-pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
+/// Carry out a written choice and conclude the step with it. Safe to repeat.
+/// `session` is the kept attempt's when this process ran it.
+pub(super) fn finish(c: &Ctx, kind: StepKind, mut choice: Choice, session: Option<Session>) {
     let dir = c.task_dir();
-    let other = alt_dir(c);
-    let a_done = AtomicBool::new(false);
+    if !step_open(c) {
+        if !c.d.is_shutting_down() {
+            discard(c);
+        }
+        return;
+    }
+    if choice.winner == 1 && !choice.promoted {
+        if let Err(why) = promote(c, &choice.kept.head, &dir) {
+            // Both worktrees stay for the owner to look at.
+            let kept = dir.join(attempts::KEPT_FILE);
+            let _ = std::fs::write(kept, now_ms().to_string());
+            return c.fail(format!(
+                "the second attempt was chosen but cannot become the task's branch: {why}"
+            ));
+        }
+        c.d.crash.point("attempt_promoted");
+        choice.promoted = true;
+        attempts::save_choice(&dir, c.run.0, &choice);
+    }
+    if let Err(e) = attempts::record(&dir, c.run.0, &choice.reports(), choice.winner) {
+        tracing::warn!(task = c.task.0, "cannot record the attempts: {e}");
+    }
+    discard(c);
+    file_lost(c, &choice.lost_proposals, &dir);
+    let session = session.unwrap_or_else(|| session_of(&choice.kept));
+    conclude_session(c, kind, session, &dir);
+}
+
+/// What the discarded attempt noticed outside the task is still worth filing.
+fn file_lost(c: &Ctx, proposals: &[serde_json::Value], dir: &Path) {
+    if !proposals.is_empty() {
+        crate::proposals::file_from_report(&c.d, c.task, c.project_id, proposals, dir);
+    }
+}
+
+/// Run both attempts, keep one, and conclude the step with it. `resumed`: the round began
+/// before a restart.
+pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, resumed: bool) {
+    let dir = c.task_dir();
+    if resumed {
+        let session = mason_adapters::hosted::adoptable_invocation(
+            &c.d.cfg.hosts_dir(),
+            &session_key(&alt),
+        );
+        alt.found_again.store(session.is_some(), Ordering::SeqCst);
+    }
+    let _shown = Shown::begin(c);
+    let restored = attempts::verdict(&dir, c.run.0, "a").map(|v| judged(c, v));
+    // With A already judged, B is only picked up again, never started.
+    let resumed = resumed || restored.is_some();
+    let a_done = AtomicBool::new(restored.is_some());
+    let over = AtomicBool::new(false);
     let prompt_a = format!("{}\n\n{NOTE_A}", input.prompt);
     let prompt_b = format!("{}\n\n{}", input.prompt, note_b(c));
     let (a, b) = std::thread::scope(|s| {
+        s.spawn(|| stop_when_over(c, &over));
+        let _over = super::SetOnDrop(&over);
         let b = s.spawn(|| {
-            if !alt_lease(&alt, &|| !a_done.load(Ordering::SeqCst)) {
-                return None;
-            }
             let input = SessionInput {
                 prompt: &prompt_b,
                 // The one-shot note is attempt A's to keep.
@@ -220,9 +521,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
                 parks: false,
                 ..*input
             };
-            let done = run_session(&alt, &input, &other).map(|s| test(&alt, &other, s));
-            alt.release_lease();
-            done
+            second(c, &alt, &input, resumed, &a_done)
         });
         let input = SessionInput {
             prompt: &prompt_a,
@@ -230,29 +529,39 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
             ..*input
         };
         let guard = super::SetOnDrop(&a_done);
-        let a = run_session(c, &input, &dir);
-        drop(guard);
-        let a = a.map(|s| test(c, &dir, s));
+        let a = match restored {
+            Some(a) => Some(a),
+            None => {
+                let ran = run_session(c, &input, &dir);
+                drop(guard);
+                let a = ran.map(|s| test(c, &dir, s));
+                if let Some(a) = a
+                    .as_ref()
+                    .filter(|a| a.candidate.is_some() && step_open(c))
+                {
+                    attempts::save_verdict(&dir, c.run.0, "a", &verdict_of(c, a));
+                }
+                a
+            }
+        };
         (a, b.join().ok().flatten())
     });
     // A daemon that is stopping judges nothing: the step runs again and finds both sessions.
     if c.d.is_shutting_down() {
         return;
     }
-    let Some(a) = a.filter(|_| still_open(c)) else {
-        remove(c, &alt.wt, &alt.branch);
+    let Some(a) = a.filter(|_| step_open(c)) else {
+        discard(c);
         return;
     };
-    let green = |x: &Attempt| x.candidate.as_ref().is_some_and(|k| k.green);
     let mut all = vec![a];
     all.extend(b);
-    let reports: Vec<Report> = all
+    let did: Vec<Did> = all
         .iter()
-        .zip([("A", c), ("B", &alt)])
-        .map(|(x, (name, ctx))| Report {
-            name,
+        .zip([c, &alt])
+        .map(|(x, ctx)| Did {
             submitted: submitted(&x.session.report),
-            green: green(x),
+            green: x.candidate.as_ref().is_some_and(|k| k.green),
             tokens: ctx.spent.load(Ordering::SeqCst),
         })
         .collect();
@@ -264,37 +573,45 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput) {
         .filter_map(|(i, x)| Some((i, x.candidate.clone()?)))
         .collect();
     let only: Vec<Candidate> = candidates.iter().map(|(_, k)| k.clone()).collect();
-    let mut winner = attempts::pick(&only)
+    let winner = attempts::pick(&only)
         .map(|k| candidates[k].0)
         .or_else(|| candidates.first().map(|(i, _)| *i))
         .unwrap_or(0);
-    if winner == 1 {
-        if let Err(why) = promote(c, &alt, &dir) {
-            // Both worktrees stay for the owner to look at.
-            return c.fail(format!(
-                "the second attempt was chosen but cannot become the task's branch: {why}"
-            ));
-        }
-    }
-    if all.len() < 2 {
-        winner = 0;
+    let two = all.len() == 2;
+    if !two {
         tracing::info!(task = c.task.0, "the second develop attempt did not run");
-    } else if let Err(e) = attempts::record(&dir, c.run.0, &reports, winner) {
-        tracing::warn!(task = c.task.0, "cannot record the attempts: {e}");
     }
-    remove(c, &alt.wt, &alt.branch);
     let kept = all.swap_remove(winner);
-    for lost in all {
-        // What the discarded attempt noticed outside the task is still worth filing.
-        if !lost.session.report.proposals.is_empty() {
-            crate::proposals::file_from_report(
-                &c.d,
-                c.task,
-                c.project_id,
-                &lost.session.report.proposals,
-                &dir,
-            );
+    let lost: Vec<serde_json::Value> = all
+        .into_iter()
+        .flat_map(|x| x.session.report.proposals)
+        .collect();
+    if two && kept.candidate.is_some() {
+        let ctx = if winner == 1 { &alt } else { c };
+        let choice = Choice {
+            winner,
+            promoted: false,
+            kept: verdict_of(ctx, &kept),
+            attempts: did,
+            lost_proposals: lost,
+        };
+        attempts::save_choice(&dir, c.run.0, &choice);
+        return finish(c, input.kind, choice, Some(kept.session));
+    }
+    if two {
+        // Neither submitted: nothing changes a branch, and A's end is the step's.
+        let none = Choice {
+            winner,
+            promoted: false,
+            kept: verdict_of(c, &kept),
+            attempts: did,
+            lost_proposals: vec![],
+        };
+        if let Err(e) = attempts::record(&dir, c.run.0, &none.reports(), winner) {
+            tracing::warn!(task = c.task.0, "cannot record the attempts: {e}");
         }
     }
+    discard(c);
+    file_lost(c, &lost, &dir);
     conclude_session(c, input.kind, kept.session, &dir);
 }

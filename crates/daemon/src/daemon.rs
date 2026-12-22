@@ -150,6 +150,8 @@ pub struct Daemon {
     stalls: AtomicU64,
     /// Agents that are silent past their alert limit: run -> (task, step, silent since, ms).
     pub(crate) silent: Mutex<HashMap<u64, SilentAgent>>,
+    /// The second develop attempt that runs beside a task's first (task 3795), by task.
+    pub(crate) second_attempts: Mutex<HashMap<u64, crate::attempts::Live>>,
     worst_stall_ms: AtomicU64,
     /// The last work marked on the loop, and the worst stall since the last health check with
     /// the label it saw.
@@ -496,6 +498,7 @@ impl Daemon {
             defs_ready: AtomicBool::new(false),
             stalls: AtomicU64::new(0),
             silent: Mutex::default(),
+            second_attempts: Mutex::default(),
             unblock_credit_ms: rcfg.unblock_credit_s.saturating_mul(1000),
             owner_close_grace_ms: rcfg.owner_close_grace_s.saturating_mul(1000),
             owner_tick_at: Mutex::default(),
@@ -1174,6 +1177,14 @@ impl Daemon {
     }
 
     /// Is any step run of `task` being worked on?
+    /// Does this daemon still have a thread for the step run?
+    pub(crate) fn has_job_for_run(&self, run: StepRunId) -> bool {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&run)
+    }
+
     pub fn has_job_for_task(&self, task: TaskId) -> bool {
         self.jobs
             .lock()
