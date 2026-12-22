@@ -1886,6 +1886,140 @@ pub fn landing_picks(
     out
 }
 
+// ---- the landing tier's whole list, and what it leaves for after the landing (#3553) ----------
+
+/// What a landing batch's exit tier runs, and what it leaves to the post-land run.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct LandingFit {
+    /// As paths: the batch's own scripts first, then in the order they should be cut last.
+    pub run: Vec<String>,
+    /// As paths: selected for the change and not run at landing.
+    pub left: Vec<String>,
+}
+
+/// The landing exit list, fitted to `budget_s` by the weights estimate. `own` (the batch's new or
+/// edited scripts) always runs. `red` (scripts that ran and failed for a member) and then the
+/// map's picks fill what is left of the budget, highest failure count first. `sel` is the map's
+/// selection over the changed paths, `None` with no fresh map; `picks` off (a red-fix batch) adds
+/// none of them. `all` is every runnable script: with no map, or a selection of "every script",
+/// it is what is left over, never what runs.
+#[allow(clippy::too_many_arguments)]
+pub fn landing_fit(
+    own: &[String],
+    red: &[String],
+    sel: Option<&Selection>,
+    picks: bool,
+    all: &[String],
+    cargo_only: &dyn Fn(&str) -> bool,
+    weights: &BTreeMap<String, u64>,
+    fails: &BTreeMap<String, u64>,
+    budget_s: u64,
+) -> LandingFit {
+    let w = |p: &str| weights.get(script_id(p)).copied().unwrap_or(60);
+    let f = |p: &str| fails.get(script_id(p)).copied().unwrap_or(0);
+    let priority = |v: &mut Vec<String>| {
+        v.sort_by(|a, b| f(b).cmp(&f(a)).then(w(a).cmp(&w(b))).then(a.cmp(b)));
+        v.dedup();
+    };
+    let mut run = own.to_vec();
+    run.sort();
+    run.dedup();
+    let mut used = estimate_serial_s(run.iter().map(|p| script_id(p)), weights);
+    let mut reds: Vec<String> = red.iter().filter(|p| !run.contains(p)).cloned().collect();
+    priority(&mut reds);
+    for p in reds {
+        if used.saturating_add(w(&p)) <= budget_s {
+            used += w(&p);
+            run.push(p);
+        }
+    }
+    let map = sel.filter(|s| s.all.is_none());
+    if let Some(sel) = map.filter(|_| picks) {
+        let mut more = landing_picks(sel, &run, cargo_only, weights, fails, budget_s).run;
+        priority(&mut more);
+        run.extend(more);
+    }
+    let mut left: Vec<String> = match map {
+        Some(s) => s.picked.keys().cloned().collect(),
+        None => all.to_vec(),
+    };
+    left.extend(red.iter().cloned());
+    left.retain(|p| !run.contains(p));
+    priority(&mut left);
+    LandingFit { run, left }
+}
+
+/// The names of `failing` (as the exit runner prints them) that name a script which never ran
+/// to an end (`not run: out of time`), as script ids.
+pub fn not_run_ids(failing: &[String]) -> BTreeSet<String> {
+    failing
+        .iter()
+        .filter(|n| !crate::exhausted::ran(n))
+        .filter_map(|n| {
+            // `sNN (not run: ...)` or `NOT RUN sNN (...)`.
+            let n = n.strip_prefix("NOT RUN ").unwrap_or(n);
+            n.split_whitespace().next()
+        })
+        .map(|n| script_id(n).to_string())
+        .collect()
+}
+
+/// A landing run's exit suite that is red only because scripts were not run: the paths of
+/// `listed` it left, to run after the landing. `None` when a script ran and failed, when one of
+/// the batch's `own` did not run (it must, at landing), or when the run names nothing.
+pub fn cut_only(failing: &[String], listed: &[String], own: &[String]) -> Option<Vec<String>> {
+    if failing.is_empty() || failing.iter().any(|n| crate::exhausted::ran(n)) {
+        return None;
+    }
+    let ids = not_run_ids(failing);
+    if own.iter().any(|p| ids.contains(script_id(p))) {
+        return None;
+    }
+    Some(
+        listed
+            .iter()
+            .filter(|p| ids.contains(script_id(p)))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// The exit scripts a project owes to its post-land runs, one path a line, oldest first. Kept per
+/// project, not as a debt per task.
+fn owed_file(dir: &Path, project: &str) -> std::path::PathBuf {
+    dir.join(format!("{project}-exit-owed.txt"))
+}
+
+static OWED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn owed_scripts(dir: &Path, project: &str) -> Vec<String> {
+    std::fs::read_to_string(owed_file(dir, project))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Add `add` to the owed scripts and take `done` off them.
+pub fn update_owed_scripts(dir: &Path, project: &str, add: &[String], done: &[String]) {
+    let _g = OWED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut owed = owed_scripts(dir, project);
+    let had: BTreeSet<String> = owed.iter().cloned().collect();
+    owed.extend(add.iter().filter(|p| !had.contains(*p)).cloned());
+    let done: BTreeSet<&String> = done.iter().collect();
+    owed.retain(|p| !done.contains(p));
+    let file = owed_file(dir, project);
+    let text: String = owed.iter().map(|p| format!("{p}\n")).collect();
+    let tmp = file.with_extension("tmp");
+    let wrote = std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, &file));
+    if let Err(e) = wrote {
+        tracing::warn!("cannot keep the owed exit scripts of {project}: {e}");
+    }
+}
+
 // ---- tests ---------------------------------------------------------------------------------
 
 #[cfg(test)]
