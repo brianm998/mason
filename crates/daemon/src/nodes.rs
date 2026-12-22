@@ -1567,6 +1567,40 @@ pub fn count_views(d: &Daemon) -> Vec<Value> {
         .collect()
 }
 
+/// Takes one unit of the node with room for `suite` without waiting (#3739), so two runs are
+/// never told of the same free unit. `None`: no node has room, or its unit was taken first.
+fn reserve_node(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+) -> Option<crate::remote::Reserved> {
+    let room = crate::place::node_room_for(d, project, task, suite)?;
+    let lease = crate::remote::take_node_unit(
+        d,
+        project,
+        task.map(mason_core::TaskId),
+        &crate::remote::node_units_of(&room.nid),
+        &format!("{} (moving from the GitHub line)", suite.name),
+    )
+    .ok()?;
+    Some(crate::remote::Reserved {
+        nid: room.nid,
+        name: room.name,
+        lease,
+        on_move: None,
+    })
+}
+
+/// Where the moves of the step `key` are counted.
+fn move_record(d: &Daemon, key: &str) -> std::path::PathBuf {
+    let name: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    d.cfg.data_dir.join("node-moves").join(name)
+}
+
 /// A queued GitHub run's move to a node (#2523): after `[nodes] queued_move_after` s unpicked, a
 /// node with room for `suite` takes it. `None` when moving is off, nodes are off for the project
 /// or there is no suite to place.
@@ -1581,16 +1615,15 @@ pub fn queued_move(
     if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
         return None;
     }
+    let key = format!("{project} task {task:?} suite {}", suite.name);
+    let record = move_record(d, &key);
     let (d, project) = (d.clone(), project.to_string());
-    Some(crate::remote::NodeMove {
-        key: format!("{project} task {task:?} suite {}", suite.name),
-        after: Duration::from_secs(cfg.queued_move_after_s),
-        room: Arc::new(move || {
-            crate::place::node_room_for(&d, &project, task, &suite)
-                .is_none()
-                .then(|| "no node has room".to_string())
-        }),
-    })
+    Some(crate::remote::NodeMove::new(
+        key,
+        Duration::from_secs(cfg.queued_move_after_s),
+        record,
+        Arc::new(move || reserve_node(&d, &project, task, &suite)),
+    ))
 }
 
 /// The nodes that are up (paired, polled, not lost or incompatible), whatever a suite needs.
@@ -1625,40 +1658,44 @@ pub fn queued_check_move(
     if !cfg.enabled || !cfg.allows(project) || cfg.queued_move_after_s == 0 {
         return None;
     }
+    let key = format!("{project} task {task:?} suite {}", suite.name);
+    let record = move_record(d, &key);
     let (d, project) = (d.clone(), project.to_string());
     let after = Duration::from_secs(cfg.queued_move_after_s);
-    Some(crate::remote::NodeMove {
-        key: format!("{project} task {task:?} suite {}", suite.name),
+    Some(crate::remote::NodeMove::new(
+        key,
         after,
-        room: Arc::new(move || {
+        record,
+        Arc::new(move || {
             let data = d.cfg.data_dir.to_string_lossy().to_string();
-            let Some(room) = crate::place::node_room_for(&d, &project, task, &suite) else {
-                return Some("no node has room".to_string());
-            };
+            let mut unit = reserve_node(&d, &project, task, &suite)?;
             if let Some(t) = task {
                 if let Some(h) = crate::step_home::get(&data, &project, t) {
                     if let crate::step_home::Host::Node { nid, .. } = &h.host {
-                        if *nid != room.nid {
-                            return Some("the step's home node has no room".to_string());
+                        // The step's home node has no room: the unit goes back.
+                        if *nid != unit.nid {
+                            return None;
                         }
                     }
                 }
-                crate::step_home::move_to_node(
-                    &data,
-                    &project,
-                    t,
-                    &room.nid,
-                    &room.name,
-                    &format!(
-                        "a check queued on GitHub for {} s and node {} had room",
-                        after.as_secs(),
-                        room.name
-                    ),
-                );
+                let (project, nid, name) = (project.clone(), unit.nid.clone(), unit.name.clone());
+                unit.on_move = Some(Box::new(move || {
+                    crate::step_home::move_to_node(
+                        &data,
+                        &project,
+                        t,
+                        &nid,
+                        &name,
+                        &format!(
+                            "a check queued on GitHub for {} s and node {name} had room",
+                            after.as_secs()
+                        ),
+                    );
+                }));
             }
-            None
+            Some(unit)
         }),
-    })
+    ))
 }
 
 /// The node with the most room for a run of `project`, if any: where a run that waited too long
