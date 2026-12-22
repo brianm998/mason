@@ -216,6 +216,62 @@ fn front_matter_and_the_flag_reach_the_task_through_the_filing_helpers() {
     assert!(f.explored && f.body == "The plan.");
 }
 
+/// Whether `id` is an agent session host of `task`: the daemon's `session_key`, which is
+/// `t<task>r<run>` plus an optional `m<n>` (moved step) and `-alt` (second attempt), and the
+/// host's own `-<n>` that `hosted::spawn` appends.
+fn is_session_host(id: &str, task: u64) -> bool {
+    let Some(rest) = id.strip_prefix(&format!("t{task}r")) else {
+        return false;
+    };
+    let Some((rest, n)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let rest = rest.strip_suffix("-alt").unwrap_or(rest);
+    let (run, moved) = match rest.split_once('m') {
+        Some((r, m)) => (r, Some(m)),
+        None => (rest, None),
+    };
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    digits(run) && moved.is_none_or(digits)
+}
+
+/// How many session hosts of the task are `Running` now.
+fn running_session_hosts(d: &mason_daemon::Daemon, task: TaskId) -> usize {
+    mason_step_host::registry::Registry::new(d.cfg.hosts_dir())
+        .scan()
+        .unwrap()
+        .iter()
+        .filter(|h| {
+            is_session_host(&h.info.id, task.0)
+                && h.state == mason_step_host::registry::HostState::Running
+        })
+        .count()
+}
+
+#[test]
+fn the_develop_session_host_is_found_by_its_session_key() {
+    assert!(is_session_host("t7r3-1", 7));
+    assert!(is_session_host("t7r12m2-alt-2", 7));
+    assert!(!is_session_host("t7r3-check-1", 7));
+    assert!(!is_session_host("t7r3", 7));
+    assert!(!is_session_host("t17r3-1", 7));
+    let develop = json!([[{"sh": UNIQUE_COMMIT}, {"sleep_ms": 60000}]]);
+    let s = scratch_with(
+        Some(DEF_SKIP),
+        json!({"steps": {"explore": [explore_turn()], "develop": develop}}),
+    );
+    let d = s.start();
+    let t = flagged(&d, "Long develop");
+    wait_state(&d, t, State::Developing, 60);
+    wait_for("the develop host to run", 60, || {
+        running_session_hosts(&d, t) >= 1
+    });
+    assert_eq!(running_session_hosts(&d, t), 1);
+}
+
 #[test]
 fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     // Before it starts: pause it so it cannot be claimed, ask, resume.
@@ -242,28 +298,7 @@ fn explore_anyway_before_a_task_starts_and_after_it_skipped_exploring() {
     wait_state(&d2, u, State::Developing, 60);
     assert_eq!(task_of(&d2, u).route, Some(Route::Flag));
     // Developing is entered before the host launches: wait until it is really running.
-    // Step run ids are global, so read the develop run's id rather than assuming it is 1.
-    let run = d2
-        .world()
-        .unwrap()
-        .step_runs
-        .iter()
-        .find(|(_, r)| r.task == u && r.name == "develop")
-        .map(|(id, _)| id.0)
-        .expect("the develop step run is recorded");
-    // The session key goes on with anything but a digit (`t5r1-0`, `t5r1m1-0`, not `t5r12-0`).
-    let prefix = format!("t{}r{}", u.0, run);
-    let ours = |id: &str| {
-        id.strip_prefix(&prefix)
-            .is_some_and(|rest| !rest.starts_with(|ch: char| ch.is_ascii_digit()))
-    };
-    let host_running = || {
-        mason_step_host::registry::Registry::new(d2.cfg.hosts_dir())
-            .scan()
-            .unwrap()
-            .iter()
-            .any(|h| ours(&h.info.id) && h.state == mason_step_host::registry::HostState::Running)
-    };
+    let host_running = || running_session_hosts(&d2, u) == 1;
     wait_for("the first develop host to run", 60, host_running);
     d2.emit(EventKind::ExploreAnyway {
         task: u,

@@ -102,8 +102,8 @@ fn world(
     std::fs::write(
         &gate,
         format!(
-            "touch {d}/started\nwhile [ ! -f {d}/go ]; do sleep 0.1; done\n",
-            d = gate_dir.display()
+            "touch {d}/started\nwhile [ ! -f {d}/go ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done\n",
+            d = gate_dir.display(), owner = std::process::id()
         ),
     )
     .unwrap();

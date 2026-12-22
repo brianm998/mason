@@ -515,10 +515,12 @@ pub fn post_land_selection(
         def.testing.suite(n).is_some()
     });
     picked.retain(|n| all.contains(n));
-    // The open debts of tasks this range landed.
-    let anc = |a: &str, b: &str| git::run(&p.path, &["merge-base", "--is-ancestor", a, b]).is_ok();
-    let in_range = |c: &str| !c.is_empty() && anc(c, &tip) && !anc(c, &parent);
-    let mut owed = vec![];
+    // The open debts of tasks this range landed. Rows owing no suite are dropped before any git
+    // call, and the rest are answered from one `rev-list` of the range and one `for-each-ref`,
+    // so the number of git calls does not grow with the number of open debts.
+    let mut rows: Vec<(u64, u64, String, Vec<String>)> = vec![];
+    let cur = d.current_def(pid);
+    let tier: Vec<String> = cfg.batch_suites().map(<[String]>::to_vec).unwrap_or_default();
     for row in d
         .store
         .debts(None, true)
@@ -526,30 +528,70 @@ pub fn post_land_selection(
         .into_iter()
         .filter(|r| r.project == p.id)
     {
-        let landed = if row.landed.is_empty() {
-            git::run(&p.path, &["rev-parse", &p.branch(row.task)])
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
-        } else {
-            row.landed.clone()
-        };
-        if !in_range(&landed) {
-            continue;
-        }
-        let mut names = crate::suites::debt_suite_names(d, pid, &row.scope);
+        let mut names = crate::suites::debt_suite_names_in(&cur, &tier, &row.scope);
         for line in row.owed.lines() {
             if let Some(n) = line.strip_prefix("suite:") {
                 names.push(n.to_string());
             }
         }
         names.retain(|n| def.testing.suite(n).is_some());
-        if names.is_empty() {
-            continue;
+        if !names.is_empty() {
+            rows.push((row.id, row.task, row.landed.clone(), names));
         }
-        owed.push(row.id);
-        for n in names {
-            if !picked.contains(&n) {
-                picked.push(n);
+    }
+    let mut owed = vec![];
+    if !rows.is_empty() {
+        let in_set: HashSet<String> = git::run(&p.path, &["rev-list", &format!("{parent}..{tip}")])
+            .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+            .unwrap_or_default();
+        // The tips of the task branches of rows whose `landed` is empty.
+        let mut tips: HashMap<String, String> = HashMap::new();
+        let mut args: Vec<String> = vec![
+            "for-each-ref".into(),
+            "--format=%(refname) %(objectname)".into(),
+        ];
+        let before = args.len();
+        for (_, task, landed, _) in &rows {
+            if landed.is_empty() {
+                args.push(format!("refs/heads/{}", p.branch(*task)));
+            }
+        }
+        if args.len() > before {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            for line in git::run(&p.path, &refs).unwrap_or_default().lines() {
+                if let Some((r, o)) = line.split_once(' ') {
+                    tips.insert(r.to_string(), o.trim().to_string());
+                }
+            }
+        }
+        let is_full = |c: &str| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit());
+        for (id, task, landed, names) in rows {
+            let commit = if landed.is_empty() {
+                tips.get(&format!("refs/heads/{}", p.branch(task)))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                landed
+            };
+            let hit = if commit.is_empty() {
+                false
+            } else if is_full(&commit) {
+                in_set.contains(&commit.to_ascii_lowercase())
+            } else {
+                // A short or symbolic commit: ask git, as before.
+                let anc = |a: &str, b: &str| {
+                    git::run(&p.path, &["merge-base", "--is-ancestor", a, b]).is_ok()
+                };
+                anc(&commit, &tip) && !anc(&commit, &parent)
+            };
+            if !hit {
+                continue;
+            }
+            owed.push(id);
+            for n in names {
+                if !picked.contains(&n) {
+                    picked.push(n);
+                }
             }
         }
     }
@@ -6783,6 +6825,32 @@ impl Runner {
                 return Ok(());
             }
             let hash = crate::protect::diff_hash(diff);
+            if let Some(note) =
+                crate::selfguard::migrations_resolution_approved(&int_wt, &found, &self.cfg)
+            {
+                let head = format!("resolution:{hash}");
+                let reasons = format!(
+                    "{}{}",
+                    crate::selfguard::RESOLUTION_HOLD,
+                    found.short(&format!("mason task show {task}"))
+                );
+                if d.store.put_hold(task, &head, &hash, &reasons, now_ms()).is_ok() {
+                    let _ = d.store.approve_hold(
+                        task,
+                        crate::selfguard::MIGRATIONS_APPROVER,
+                        now_ms(),
+                    );
+                    crate::attention::intervene(
+                        d,
+                        "standing_approval_migrations",
+                        Some(TaskId(task)),
+                        crate::selfguard::MIGRATIONS_APPROVER,
+                        &note,
+                        "",
+                    );
+                    return Ok(());
+                }
+            }
             if d.store
                 .hold(task)
                 .ok()
@@ -7781,10 +7849,7 @@ impl Runner {
                     &format!(
                         "{}{}",
                         vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                        if vr.failing.is_empty()
-                            && !vr.unfinished.is_empty()
-                            && vr.failed.iter().all(|n| vr.unfinished.contains_key(n))
-                        {
+                        if vr.only_unfinished() {
                             format!(" ({TIMED_OUT_ONCE})")
                         } else {
                             String::new()
@@ -7830,10 +7895,7 @@ impl Runner {
                 // A run killed at its time limit, with no failing test named, is not a red to
                 // search (s702): load can slow it past any limit and a subset would only finish
                 // sooner. It is rerun once whole, and held when it times out again.
-                let mut timeout_only = !floor
-                    && vr.failing.is_empty()
-                    && !vr.unfinished.is_empty()
-                    && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                let mut timeout_only = !floor && vr.only_unfinished();
                 // A runner that stopped itself ("not run: out of time") proved nothing about the
                 // tasks: it is not a red to rerun, blame or bisect (#2398).
                 let not_run_only = !floor
@@ -8370,9 +8432,7 @@ impl Runner {
                                 resolved = true;
                                 break;
                             }
-                            let timed_out_again = r2.failing.is_empty()
-                                && !r2.unfinished.is_empty()
-                                && r2.failed.iter().all(|n| r2.unfinished.contains_key(n));
+                            let timed_out_again = r2.only_unfinished();
                             if !timed_out_again {
                                 // A different red: the ladder goes on with that one.
                                 vr.failed = r2.failed;
@@ -17967,6 +18027,7 @@ impl Runner {
             tip: tip.clone(),
             suites: suites.clone(),
             green: true,
+            unfinished: false,
             fixes: vec![],
         };
         if suites.is_empty() {
@@ -17987,7 +18048,9 @@ impl Runner {
             return Some(ran);
         }
         // A run that only ran out of time proves nothing: not red, nothing recorded or filed.
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             tracing::info!(tip = %tip, "outside-push suites only ran out of time: not red");
             return Some(ran);
         }
@@ -18006,7 +18069,9 @@ impl Runner {
             }
             r = again;
         }
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             return Some(ran);
         }
         ran.green = false;

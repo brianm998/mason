@@ -77,9 +77,9 @@ fn a_member_of_a_running_batch_is_retried_by_nobody_and_the_batch_lands() {
     let gate = tempfile::tempdir().unwrap();
     let go = gate.path().join("go");
     let checks = format!(
-        "#!/bin/sh\nif [ \"$1\" = integration ]; then while [ ! -f {} ]; do sleep 0.1; done; fi\n\
+        "#!/bin/sh\nif [ \"$1\" = integration ]; then while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done; fi\n\
          echo \"1..1\"\necho \"ok 1 - $1\"\n",
-        go.display()
+        go.display(), owner = std::process::id()
     );
     let w = world(
         "window = \"600s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
@@ -206,7 +206,7 @@ fn every_automated_ask_retries_a_failed_task() {
 fn developing(silent_ms: Option<u64>) -> (Scratch, Arc<Daemon>, TaskId, tempfile::TempDir) {
     let gate = tempfile::tempdir().unwrap();
     let held = json!([
-        {"sh": format!("while [ ! -f {} ]; do sleep 0.05; done", gate.path().join("go").display())},
+        {"sh": format!("while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done", gate.path().join("go").display(), owner = std::process::id())},
         {"say": "done"}
     ]);
     let s = Scratch::new(

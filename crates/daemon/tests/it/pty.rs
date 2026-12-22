@@ -10,6 +10,7 @@ use std::time::Duration;
 use support::*;
 
 fn def(extra: &str, go: &str) -> String {
+    let owner = std::process::id();
     format!(
         r#"schema = 1
 start = "develop"
@@ -35,7 +36,7 @@ type = "landing"
 category = "landing"
 
 [suite.xc]
-command = "echo \"Test Case 'A.a' started.\"; while [ ! -f {go} ]; do sleep 0.05; done; echo \"Test Case 'A.a' passed (0.1 seconds).\""
+command = "echo \"Test Case 'A.a' started.\"; while [ ! -f {go} ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done; echo \"Test Case 'A.a' passed (0.1 seconds).\""
 parser = "xctest"
 min_tests = 1
 level = "unit"

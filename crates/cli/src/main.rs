@@ -68,6 +68,7 @@ mod new;
 mod node;
 mod owner_action;
 mod phases;
+mod placement;
 mod progress;
 mod prompts;
 mod provider_bench;
@@ -264,6 +265,7 @@ mason: command-line client for the MASON pipeline
                                       the suites the test step would select for this worktree's diff, with
                                       the reason; without --explain run them where the test step would
                                       (exit 1 if any is red or did not run)
+  mason placement audit [--project P] [--json]   where each suite goes with a node free, and why the rest stay on GitHub
   mason narrowing replay [--since 7d] [--project P] [--json]
                                       what the test selector picks now for each task that landed in the
                                       window, per reason, and the red tests it missed
@@ -322,7 +324,7 @@ mason: command-line client for the MASON pipeline
   mason lan doctor [--json]           check why a phone cannot find or reach the daemon (exit 1 on a failure)
   mason pair [--viewer]               a one-time code (and mason://pair URL) for a phone; 120 s
   mason devices list | revoke ID      paired devices; revoking cuts one off at once
-  mason provider list | adapters | order A B C... | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
+  mason provider list | adapters | order A B C... | map ADAPTER TIER.LEVEL MODEL|builtin | add NAME --adapter A --billing B [--KEY V]... | remove NAME | reload
                                       the provider accounts in the owner's order; changes apply without a restart
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
@@ -878,6 +880,7 @@ fn main() {
                     | "stats"
                     | "list"
                     | "order"
+                    | "map"
                     | "add"
                     | "remove"
                     | "reload"
@@ -1004,6 +1007,9 @@ fn main() {
     if cmd == "new" {
         act_as_owner();
         exit(new::run_real(std::mem::take(&mut a.rest), &d));
+    }
+    if cmd == "placement" {
+        exit(placement::run(std::mem::take(&mut a.rest), &d, json_out));
     }
     if cmd == "narrowing" {
         exit(narrowing::run(std::mem::take(&mut a.rest), &d, json_out));
@@ -2420,7 +2426,7 @@ fn main() {
         "provider"
             if matches!(
                 a.peek_pos(),
-                Some("list" | "order" | "add" | "remove" | "reload" | "adapters")
+                Some("list" | "order" | "map" | "add" | "remove" | "reload" | "adapters")
             ) =>
         {
             let rest = std::mem::take(&mut a.rest);

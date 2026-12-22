@@ -705,8 +705,8 @@ fn gated_checks(gate: &std::path::Path) -> String {
     CHECKS.replacen(
         "echo \"1..1\"\n",
         &format!(
-            "[ \"$n\" = integration ] && while [ ! -f {} ]; do sleep 0.2; done\necho \"1..1\"\n",
-            gate.display()
+            "[ \"$n\" = integration ] && touch {blocked} && while [ ! -f {} ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\necho \"1..1\"\n",
+            gate.display(), blocked = gate.with_file_name("blocked").display(), owner = std::process::id()
         ),
         1,
     )
@@ -750,6 +750,14 @@ fn land_now_blocked_batch(extra: &[(&str, &str)]) -> (W, std::path::PathBuf, [Ta
         || describe_batches(&w.d),
     );
     let b = batch.unwrap();
+    // Land now must find the suite already stopped, or no suite debt is owed.
+    let blocked = gate.with_file_name("blocked");
+    wait_for_reporting(
+        "the integration suite to enter its gate",
+        90,
+        || blocked.exists(),
+        || describe_batches(&w.d),
+    );
     // The views offer it while the batch runs.
     let v = mason_daemon::views::Ctx::new(&w.d, &w.d.world().unwrap()).landing("scratch");
     assert!(

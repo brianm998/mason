@@ -12,7 +12,7 @@ fn run_case(held_by: &str) {
     let s = Scratch::new("test -f hello.txt", happy_script());
     let go = s.script.parent().unwrap().join("go");
     let first = json!([
-        {"sh": format!("while [ ! -f '{}' ]; do sleep 0.05; done", go.display())},
+        {"sh": crate::support::gate_loop(&go, "0.05")},
         {"exit": 143}
     ]);
     std::fs::write(
