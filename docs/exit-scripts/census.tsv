@@ -898,7 +898,7 @@ s2563.sh	cargo-manifest	-p mason-daemon --lib gates	-	n	n	cargo suite (cargo-onl
 s2567.sh	cargo-manifest	-p mason-adapters --test github -- a_run_adopted_after_a_restart an_earlier_run_on_a_reused_ref a_cancelled_run_of_the_s	-	n	n	-	-
 s2568.sh	cargo-manifest	-p mason-daemon --test it minimal_protect:: ;; -p mason-daemon --lib protect::tests::the_minimal_set	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2576.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
-s2579.sh	cargo-manifest	-p mason-daemon --lib nightly_hold_tests ;; -p mason-daemon --test it nightly_red_hold	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s2579.sh	cargo-manifest	-p mason-daemon --test it red_full_test_admits	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2580.sh	text-lint	-	^platform_reason ;; fun NeedsYouList ;; fun NeedsYouQuestions ;; "needs_attention" -> NeedsYouList(model)	n	n	-	-
 s2581.sh	cargo-manifest	-p mason-daemon --test it -- owner_steps_pending::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2583.sh	cargo-manifest	-p mason-modlist ;; -p mason-daemon --test it module_list::) ;; -p mason-daemon --test fold_recheck_beats -- --list --format terse)	-	n	n	-	-

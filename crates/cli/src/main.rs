@@ -25,7 +25,6 @@
 //! mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
 //! mason express on [--project P] [--hours H] --reason R | off | status
 //! mason testing-pause start [--project P] [--scope landing|all] [--set waiting|waiting-and-testing|until-empty|list --tasks N,M] [--hours H] --reason R | status | end
-//! mason nightly-lift [--project P] --hours N --reason R | --off | status
 //! mason pause [--project P] [--mode all|claims|landing] --for 2h | mason resume [--project P] [--mode M] | mason pause list
 //! mason ssh-key list | use <path> [--project P]
 //! mason alerts [--all] | mason metrics [--days N]
@@ -147,10 +146,6 @@ mason: command-line client for the MASON pipeline
                               [--tasks N,M] [--hours H] --reason R | status | end
                                       owner only: fast-track a set of the project's tasks through landing
                                       (an open tests:all debt each) for up to 24 h; `end` stops it now
-  mason nightly-lift [--project P] --hours N --reason R | --off | status
-                                      owner only: lift the hold a red full test puts on the project's
-                                      queued non-urgent tasks, for 1 to 24 h; `--off` ends it now;
-                                      the project defaults to mason
   mason approve-protected-always [--project P] --for 4h | --until-off | --off | --status
                                       owner only: standing approval of protected file changes in the
                                       project for 1h to 168h (or until turned off); never covers a
@@ -644,7 +639,6 @@ fn take_globals(a: &mut Args) {
                 | "answer"
                 | "testing-pause"
                 | "express"
-                | "nightly-lift"
                 | "abandon"
         )
     });
@@ -2319,52 +2313,6 @@ fn main() {
                 ),
                 _ => println!("{}", testing_pause_text(&project, &r)),
             }
-        }
-        "nightly-lift" => {
-            // Owner only: let queued tasks start while the full test is red (#2425).
-            let project = a.opt("--project").unwrap_or_else(|| "mason".to_string());
-            let off = a.flag("--off");
-            let hours = a.opt("--hours");
-            let reason = a.opt("--reason");
-            let sub = a.pos();
-            finish(&a);
-            let path = format!("/projects/{project}/nightly-lift");
-            let status = sub.as_deref() == Some("status");
-            if let Some(other) = sub.as_deref().filter(|s| *s != "status") {
-                die(&format!("unknown nightly-lift command {other:?}\n\n{HELP}"));
-            }
-            if [off, status, hours.is_some()]
-                .iter()
-                .filter(|m| **m)
-                .count()
-                != 1
-            {
-                die("nightly-lift takes one of --hours N --reason R, --off or status");
-            }
-            let r = if status {
-                or_die(d.call("GET", &path, None))
-            } else if off {
-                act_as_owner();
-                or_die(d.call("DELETE", &path, None))
-            } else {
-                let hours: u64 = hours
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| die("--hours is a number 1 to 24"));
-                let reason = reason.unwrap_or_default();
-                if reason.trim().is_empty() {
-                    die("say why the hold is lifted: --reason R");
-                }
-                act_as_owner();
-                or_die(d.call(
-                    "POST",
-                    &path,
-                    Some(&json!({"hours": hours, "reason": reason})),
-                ))
-            };
-            if json_out {
-                return println!("{r:#}");
-            }
-            println!("{}", nightly_lift_text(&project, &r, now_ms()));
         }
         "approve-protected-always" => {
             // Owner only: allow protected-file changes in a project for a while (#2496).
@@ -7707,19 +7655,6 @@ fn standing_text(project: &str, r: &Value, now: u64) -> String {
     }
 }
 
-/// One line for a project's nightly-hold lift as the daemon returns it.
-fn nightly_lift_text(project: &str, r: &Value, now: u64) -> String {
-    if r["on"].as_bool() != Some(true) {
-        return format!("{project}: the nightly hold is not lifted");
-    }
-    format!(
-        "{project}: the nightly hold is lifted by {} ({}), ends {}",
-        r["by"].as_str().unwrap_or("?"),
-        r["reason"].as_str().unwrap_or("?"),
-        ago_until(r["expires_at"].as_u64().unwrap_or(0), now)
-    )
-}
-
 /// One line for a project's testing pause as the daemon reports it (#2811).
 fn testing_pause_text(project: &str, r: &Value) -> String {
     match r["state"].as_str() {
@@ -8108,25 +8043,6 @@ mod challenge_tests {
             "{l}"
         );
         assert!(challenge_line(&json!(null)).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod nightly_lift_text_tests {
-    use super::*;
-
-    #[test]
-    fn off_and_on_read_plainly() {
-        let off = json!({"on": false});
-        assert_eq!(
-            nightly_lift_text("mason", &off, 0),
-            "mason: the nightly hold is not lifted"
-        );
-        let on = json!({"on": true, "by": "o", "reason": "fix", "expires_at": 7_200_000});
-        assert_eq!(
-            nightly_lift_text("mason", &on, 0),
-            "mason: the nightly hold is lifted by o (fix), ends in 2h"
-        );
     }
 }
 
