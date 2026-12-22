@@ -7,8 +7,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 bash scripts/check-exit-guards.sh
-test -n "$(grep -lxF '# mason: cargo-only' scripts/exit/s477.sh)"
-bash scripts/cargo-only.sh valid scripts/exit/s477.sh
+test -n "$(grep -lxF '# mason: cargo-only' scripts/exit/s81.sh)"
+bash scripts/cargo-only.sh valid scripts/exit/s81.sh
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   cargo test -q -p mason-daemon --test exit_runner_budget
   cargo test -q -p mason-daemon --lib suites::tests::

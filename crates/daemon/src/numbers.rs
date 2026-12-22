@@ -203,8 +203,13 @@ pub fn review_block(m: &Mine) -> String {
          number. Their presence is required, not scope creep, even when the task or plan lists only other \
          files; do not ask for them to be removed or renumbered. Judge their content only (accurate, states \
          what was not verified). Finding: a new exit script under scripts/exit that passes `bash scripts/cargo-only.sh valid` \
-         (a cargo wrapper), or a body whose Exit test names no cargo test and no reason, is a finding: move the \
-         tests into the crate and name them. A task with no new test for new behaviour is a finding too."
+         (a cargo wrapper), or a body whose Exit test names no cargo test and no reason (`No new test: <reason>` \
+         is one), is a finding: move the tests into the crate and name them. Do not ask for a test on a change \
+         that only alters text or wording, a colour, font, spacing or size, an image or icon, docs or comments. \
+         New logic or a real bug fix (layout bugs such as overlap, clipping or wrong wrapping included) with no \
+         test that fails without the change is a finding, and so is `No new test` on a change that alters logic. \
+         A new test that only repeats a label, colour or size from the diff, or a check another test already \
+         makes, is a minor finding."
     )
 }
 
@@ -748,6 +753,10 @@ mod tests {
             "scripts/exit/s1084.sh",
             "required",
             "not scope creep",
+            "Do not ask for a test on a change that only alters text",
+            "no test that fails without the change is a finding",
+            "`No new test` on a change that alters logic",
+            "is a minor finding",
         ] {
             assert!(b.contains(want), "{want} missing from {b}");
         }
