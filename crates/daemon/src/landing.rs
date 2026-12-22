@@ -12449,6 +12449,18 @@ impl Runner {
         let weights = crate::exitcov_job::weights(&|p| std::fs::read_to_string(wt.join(p)).ok());
         let mut items = vec![];
         let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+        // What the merged tree holds: a task parked in an earlier round is still a member, and
+        // its tests are not in this tree.
+        let merged = match crate::newtests::changed_in_range(wt, base, "HEAD") {
+            Ok(a) => a,
+            Err(e) => {
+                let why = format!("the minimum could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                r.green = false;
+                r.notes.push(why);
+                return;
+            }
+        };
         for t in tasks {
             let Some(w) = self.waits.iter().find(|w| w.task == *t) else {
                 continue;
@@ -12467,8 +12479,8 @@ impl Runner {
                     return;
                 }
             };
-            // A script the merged tree no longer has cannot run.
-            own.exits.retain(|p| wt.join(p).is_file());
+            own.tests.retain(|t| merged.tests.contains(t));
+            own.exits.retain(|p| merged.exits.contains(p));
             if let Some((suite, _)) = &by_name {
                 for name in own.names() {
                     // The filter runs every test of this name: they all count.
