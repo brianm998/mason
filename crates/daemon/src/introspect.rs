@@ -1403,8 +1403,8 @@ pub fn review_body(d: &Daemon, since: u64, now: u64, max_proposals: u32) -> Stri
          ## Each finding is a proposed ticket\n\
          For MASON's own project write `body` in the format of CLAUDE.md \"Filing tasks\": one paragraph on the problem; \
          **Cause** with file:line on `origin/develop` (read it with `git show origin/develop:<path>`, not from the worktree); \
-         **Change**; **Coordinate**; **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`); **Tests** (no timing assertions); \
-         **Exit test** (the cargo tests that prove it, named; a script only for what a cargo test cannot do); then the \"How to work in this repository\" footer, copied from `.mason/task-footer.md`. \
+         **Change**; **Coordinate**; **Trust** (paths in `PROTECTED`, `crates/daemon/src/protect.rs`); **Tests** (no timing assertions; `No new test: <reason>` for a change only to text, colour, font, spacing, size, an image or icon, docs or comments); \
+         **Exit test** (the cargo tests that prove it, named, or with no new test the existing checks that must stay green; a script only for what a cargo test cannot do); then the \"How to work in this repository\" footer, copied from `.mason/task-footer.md`. \
          Pick the testing level from what the task changes and put it in the body's front matter (`testing: none|smoke|medium|full`; see docs/testing-levels.md): a one-label fix is `smoke`, a change to landing's merge rule is `full`, and when you cannot tell, `medium`. \
          For another project use that project's own task format, with no footer. The owner approves each one before anything runs. \
          At most {max_proposals} findings are filed per review, in the order you write them: put the most important first.\n\n\

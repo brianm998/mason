@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)]
 
-//! #2881: s452, s914, s418 and s1348 are gone, s449 no longer runs other exit scripts, and each of
-//! the 18 scripts they used to call still exists and is in the plan of exactly one of ten shards.
+//! #2881: s452, s914, s418 and s1348 are gone, and each script they or s449 used to call either
+//! still exists and is in the plan of exactly one of ten shards, or (with s449, which only ran cargo
+//! tests) was deleted as repeating the cargo-workspace run and is recorded in
+//! docs/exit-scripts/deleted-cargo-only.tsv.
 //! Reads files and prints the plan with `MASON_EXIT_PLAN=1`; runs no exit script.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const CALLED: [&str; 18] = [
-    "s02", "s03", "s09", "s19", "s40", "s50", "s54", "s73", "s130", "s211", "s325", "s337", "s393",
-    "s396", "s422", "s546", "s669", "s777",
+const CALLED: [&str; 13] = [
+    "s02", "s03", "s09", "s19", "s40", "s54", "s73", "s130", "s211", "s422", "s546", "s669", "s777",
 ];
+
+/// Scripts of this set that only repeated cargo tests and are deleted.
+const DELETED: [&str; 6] = ["s50", "s325", "s337", "s393", "s396", "s449"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -25,8 +29,24 @@ fn the_wrapper_and_empty_scripts_are_gone() {
             "{s} still exists"
         );
     }
-    let s449 = std::fs::read_to_string(root().join("scripts/exit/s449.sh")).unwrap();
-    assert!(!s449.contains("scripts/exit/s"), "s449 still runs scripts");
+}
+
+#[test]
+fn the_deleted_cargo_only_scripts_are_gone_and_recorded() {
+    let table =
+        std::fs::read_to_string(root().join("docs/exit-scripts/deleted-cargo-only.tsv")).unwrap();
+    for s in DELETED {
+        assert!(
+            !root().join(format!("scripts/exit/{s}.sh")).exists(),
+            "{s} still exists"
+        );
+        assert!(
+            table
+                .lines()
+                .any(|l| l.starts_with(&format!("{s}.sh\tcargo test "))),
+            "{s} has no row in the deletion table"
+        );
+    }
 }
 
 #[test]
