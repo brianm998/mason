@@ -154,9 +154,14 @@ def classify(name, text, wts):
 HAND = {
     "s01.sh": "e2e", "s1032.sh": "e2e", "s1061.sh": "e2e", "s1413-real.sh": "e2e",
     "s1669.sh": "e2e", "s2239.sh": "e2e", "s26-manual.sh": "e2e", "s720.sh": "e2e",
-    "s1100.sh": "wrapper", "s1208.sh": "wrapper", "s1431.sh": "text-lint",
-    "s2197.sh": "text-lint",
 }
+
+
+# Rows the regexes read as text or wrapper that start real programs, or are manual checklists on
+# real devices (#3751, s3729). They outrank the regexes.
+RECLASSIFIED = dict.fromkeys(
+    ["s160-manual.sh", "s1208.sh", "s720.sh", "s25-manual.sh", "s2719.sh", "s450.sh", "s469-real.sh",
+     "s704.sh", "s79-manual.sh"], "e2e")
 
 
 def census(root):
@@ -170,6 +175,7 @@ def census(root):
             if "undecided" in r["notes"]:
                 r["class"] = HAND.get(n, "cargo+text")
                 r["notes"] = r["notes"].replace("undecided", "hand-checked")
+            r["class"] = RECLASSIFIED.get(n, r["class"])
             rows.append(r)
     return rows
 

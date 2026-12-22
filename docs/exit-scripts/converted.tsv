@@ -1,0 +1,692 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+script	line	outcome	row or reason
+s1001.sh	6	row	s1001_pub_fn_summary_sentence
+s1001.sh	7	row	s1001_fn_fold_for_speech
+s1001.sh	8	row	s1001_summarize_from
+s1015.sh	7	row	s1015_lib_of_modules_by_name_scan
+s1015.sh	8	row	s1015_by_the_coverage_map_of
+s1015.sh	9	dropped	the test a_change_inside_one_function_selects_exactly_the_tests_the_map_says_ran_it in crates/daemon/src/affected.rs runs in its suite
+s1022.sh	7	dropped	a sharded run sets it for s249 and s782
+s1022.sh	8	dropped	only runs s249, which the runner runs anyway
+s1022.sh	9	dropped	only runs s782, which the runner runs anyway
+s1026.sh	7	dropped	wording of a stage note or decision record
+s1026.sh	8	dropped	checks the text of another exit script, not behaviour
+s1026.sh	9	dropped	checks the text of another exit script, not behaviour
+s1026.sh	11	row	s1026_settled_is_a_signal_not_a
+s1026.sh	12	row	s1026_applied_up_to
+s1026.sh	14	row	s1026_val_unmoved_model_demo
+s1026.sh	15	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1039.sh	7	dropped	checks the text of another exit script, not behaviour
+s1039.sh	8	dropped	a sharded run sets it for s249 and s782
+s1039.sh	9	dropped	only runs s249, which the runner runs anyway
+s1039.sh	10	dropped	only runs s782, which the runner runs anyway
+s1053.sh	10	row	s1053_item
+s1053.sh	11	row	s1053_add_project
+s1053.sh	12	row	s1053_testtag_add_project_dialog
+s1053.sh	13	row	s1053_add_project_2
+s1053.sh	14	dropped	the file's tests run in the cargo or client suite
+s1053.sh	15	dropped	the file's tests run in the cargo or client suite
+s1053.sh	16	row	s1053_add_project_addproject_addproject
+s1068.sh	8	row	s1068_val_covered_model_lastviewseq_seq
+s1068.sh	9	row	s1068_val_reached_model_lastseq
+s1068.sh	10	row	s1026_settled_is_a_signal_not_a
+s1068.sh	11	row	s1026_val_unmoved_model_demo
+s1068.sh	12	row	s1068_demo_views_3
+s1068.sh	13	row	s1026_applied_up_to
+s1068.sh	14	row	s1068_60_000
+s1068.sh	15	dropped	wording of a stage note or decision record
+s1068.sh	16	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1081.sh	7	row	s1081_fn_reached
+s1081.sh	8	row	s1068_demo_views_3
+s1081.sh	9	dropped	the test a_demo_wait_leaves_only_once_the_target_is_reached in crates/conformance/src/main.rs runs in its suite
+s1081.sh	10	row	s1081_did_not_reach_the_daemon_s
+s1081.sh	11	dropped	the test settle_target_needs_the_steps_seq_and_three_views in crates/conformance/src/main.rs runs in its suite
+s1086.sh	7	dropped	checks the text of another exit script, not behaviour
+s1086.sh	8	dropped	checks the text of another exit script, not behaviour
+s1100.sh	6	dropped	checks the text of another exit script, not behaviour
+s1100.sh	8	dropped	checks the text of another exit script, not behaviour
+s1100.sh	12	dropped	checks the text of another exit script, not behaviour
+s1100.sh	13	dropped	checks the text of another exit script, not behaviour
+s1100.sh	14	dropped	only runs s1026 and s1068 (converted here), which the runner runs anyway
+s1102.sh	6	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1102.sh	7	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1102.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1102.sh	9	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
+s1102.sh	10	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
+s1104.sh	7	row	s1104_covered_model_lastviewseq_seq
+s1104.sh	8	row	s1104_settle_quiet_exit_views_at
+s1104.sh	9	row	s1104_quiet_ticks
+s1104.sh	12	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
+s1104.sh	13	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
+s1187.sh	6	dropped	only runs s69, which the runner runs anyway
+s1188.sh	6	row	s1188_status_begin_end
+s1188.sh	7	row	s1188_stage_notes
+s1188.sh	8	row	s1188_n_0_2_docs_images_readme
+s1188.sh	9	dropped	replaced by exit_scripts_shrunk::every_readme_link_target_exists
+s1188.sh	12	dropped	only runs s127 (converted here), which the runner runs anyway
+s1208.sh	-	kept	runs the end-to-end s1007 five times in a row (a flake check nothing else makes)
+s1219.sh	7	dropped	wording of a stage note or decision record
+s1225.sh	6	row	s1225_fn_off_machine_until_placed
+s1225.sh	7	row	s1225_stays_off_for
+s1225.sh	8	row	s1225_fn_stays_off_for
+s1249.sh	7	dropped	the windows-check suite compiles the cli tests for Windows
+s1249.sh	8	dropped	the windows-check suite compiles the cli tests for Windows
+s127.sh	6	dropped	the s1188 row checks the banner at the top of README.md
+s127.sh	7	row	s127_docs_images_readme_banner_png
+s127.sh	8	dropped	replaced by exit_scripts_shrunk::the_social_card_is_1280_by_640
+s129.sh	6	row	s129_fn_llm_holders
+s129.sh	7	row	s129_llm_holders
+s129.sh	8	dropped	the test active_models_lists_only_tasks_that_hold_a_session in crates/daemon/tests/scheduling.rs runs in its suite
+s1365.sh	6	dropped	wording of a stage note or decision record
+s1365.sh	7	dropped	the test the_floor_builds_here_while_the_switch_says_github_and_lands in crates/daemon/tests/it/landing_floor.rs runs in its suite
+s1365.sh	8	row	s1365_floor
+s1365.sh	9	row	s1365_fn_recording_github
+s1431.sh	7	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	8	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	9	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	10	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	11	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	12	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	13	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	15	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	16	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	17	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	18	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	19	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	20	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	21	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	22	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	25	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	26	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	27	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	28	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	31	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	32	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	33	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	34	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	35	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	36	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	37	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	38	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1466.sh	8	dropped	the windows-check suite compiles the tests for Windows
+s1466.sh	10	dropped	only runs s759, which the runner runs anyway
+s1466.sh	11	dropped	only runs s299, which the runner runs anyway
+s1482.sh	6	dropped	checks the text of another exit script, not behaviour
+s1482.sh	7	dropped	only runs s759 (sharded in CI), which the runner runs anyway
+s1482.sh	8	dropped	only runs s759 (sharded in CI), which the runner runs anyway
+s1483.sh	7	dropped	checks the text of another exit script, not behaviour
+s1483.sh	8	dropped	only runs s759, which the runner runs anyway
+s1484.sh	7	dropped	only runs s299, which the runner runs anyway
+s1484.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1556.sh	6	row	s1556_fn_split_not_run
+s1556.sh	7	row	s1556_delete_from_flaky_where_test_like
+s1569.sh	5	row	s1569_stuck_host_guidance
+s1569.sh	6	row	s1569_for_a_hung_step_use
+s1576.sh	10	row	s1576_c_network_backoff_vec_duration_from
+s1576.sh	12	row	s1576_network_backoff_10_30_90
+s1576.sh	16	row	s1576_pre_receive
+s1576.sh	17	row	s1576_scratch_new
+s1576.sh	18	row	s1576_network_backoff
+s1576.sh	16	row	s1576_pre_receive_2
+s1576.sh	17	row	s1576_scratch_new_2
+s1576.sh	18	row	s1576_network_backoff_2
+s1576.sh	16	row	s1576_pre_receive_3
+s1576.sh	17	row	s1576_scratch_new_3
+s1576.sh	18	row	s1576_network_backoff_3
+s1576.sh	16	row	s1576_pre_receive_4
+s1576.sh	17	row	s1576_scratch_new_4
+s1576.sh	18	row	s1576_network_backoff_4
+s1576.sh	16	row	s1576_pre_receive_5
+s1576.sh	17	row	s1576_scratch_new_5
+s1576.sh	18	row	s1576_network_backoff_5
+s1576.sh	16	row	s1576_pre_receive_6
+s1576.sh	17	row	s1576_scratch_new_6
+s1576.sh	18	row	s1576_network_backoff_6
+s160-manual.sh	-	kept	the owner's manual checklist; no runner runs it
+s1646.sh	9	row	s1646_check_names
+s1646.sh	10	dropped	the lint suites run check-spdx.sh
+s1654.sh	8	dropped	wording of a stage note or decision record
+s1654.sh	11	row	s1654_docs_releases_md
+s1654.sh	12	row	s1654_train
+s1654.sh	12	row	s1654_build
+s1654.sh	12	row	s1654_build_number
+s1654.sh	12	row	s1654_version
+s1654.sh	12	row	s1654_draft
+s1654.sh	12	row	s1654_public
+s1654.sh	12	row	s1654_superseded
+s1654.sh	12	row	s1654_discarded
+s1654.sh	12	row	s1654_failed
+s1654.sh	12	row	s1654_ready
+s1654.sh	12	row	s1654_failed_before_upload
+s1654.sh	12	row	s1654_failed_after_upload
+s1654.sh	12	row	s1654_unconfirmed
+s1654.sh	12	row	s1654_cancelled
+s1654.sh	12	row	s1654_releasable
+s1654.sh	12	row	s1654_gate
+s1654.sh	12	row	s1654_bump
+s1654.sh	12	row	s1654_push
+s1654.sh	12	row	s1654_destinations
+s1654.sh	17	row	s1654_visibility
+s1654.sh	17	row	s1654_outcome
+s1654.sh	20	row	s1654_c1
+s1654.sh	20	row	s1654_c2
+s1654.sh	20	row	s1654_c3
+s1654.sh	20	row	s1654_c4
+s1654.sh	20	row	s1654_c5
+s1654.sh	20	row	s1654_c6
+s1654.sh	20	row	s1654_c7
+s1654.sh	20	row	s1654_c8
+s1654.sh	20	row	s1654_c9
+s1654.sh	20	row	s1654_c10
+s1654.sh	20	row	s1654_c11
+s1654.sh	20	row	s1654_c12
+s1654.sh	20	row	s1654_c13
+s1654.sh	20	row	s1654_c14
+s1654.sh	20	row	s1654_c15
+s1654.sh	23	row	s1654_c_1_6_9_2_9
+s1654.sh	25	dropped	wording of a stage note or decision record
+s1706.sh	4	dropped	only runs s1015 (converted here) and checks its text
+s1706.sh	5	dropped	only runs s1015 (converted here) and checks its text
+s1706.sh	6	dropped	only runs s1015 (converted here) and checks its text
+s1706.sh	7	dropped	only runs s1015 (converted here) and checks its text
+s1706.sh	8	dropped	only runs s1015 (converted here) and checks its text
+s1706.sh	9	dropped	only runs s1015 (converted here) and checks its text
+s1734.sh	7	row	s1734_suite_selects_by_change_who_task
+s1809.sh	7	row	s1809_crate_statetools_attach_contract_d
+s1809.sh	7	row	s1809_crate_statetools_attach_contract_d_2
+s1809.sh	7	row	s1809_crate_statetools_attach_contract_d_3
+s1822.sh	9	row	s1822_stop_leftovers
+s2046.sh	8	row	s2046_branch_refusals
+s2053.sh	7	dropped	the windows-check suite compiles the tests for Windows
+s2177.sh	7	row	s2177_data_object_landed
+s2177.sh	8	row	s2177_viewkind_landed
+s2177.sh	9	row	s2177_fun_landedpage
+s2177.sh	10	row	s2177_fun_bandlabelrect
+s2189.sh	9	row	s2189_val_scales_listof_0_75_1
+s2189.sh	10	dropped	the test verticalEdgesEndOnTheNeededCardsTopEdge in clients/compose/core/src/test/kotlin/mason/monitor/TaskGraphGeometryTest.kt runs in its suite
+s2189.sh	12	dropped	the test plusAndMinusResizeTheCardsAndStopAtTheEnds in clients/compose/app/src/test/kotlin/mason/monitor/ui/TaskGraphPageTest.kt runs in its suite
+s2189.sh	12	dropped	the test rotateMakesQueuedSitAboveDeveloping in clients/compose/app/src/test/kotlin/mason/monitor/ui/TaskGraphPageTest.kt runs in its suite
+s2189.sh	12	dropped	the test hoveringACardShowsThePanelAndANeedLinkOpensThatTask in clients/compose/app/src/test/kotlin/mason/monitor/ui/TaskGraphPageTest.kt runs in its suite
+s2189.sh	14	row	s2189_graph_rotate
+s2197.sh	8	row	s2197_suite_cargo_workspace_n_n_n
+s2198.sh	7	dropped	the lint suites run check-exit-guards.sh
+s2198.sh	8	row	s2198_ci_jobs_6
+s2202.sh	6	row	s2202_kinds_len_0_9
+s2202.sh	9	row	s2202_variants_without_sample
+s2203.sh	8	row	s2203_pub_fn_only_new_own_files
+s2203.sh	9	row	s2203_only_new_stage_exit_files_changed
+s2203.sh	10	dropped	the file's tests run in the cargo or client suite
+s2203.sh	11	row	s2203_mason_it_modules_it_modules
+s2209.sh	7	dropped	checks the text of another exit script, not behaviour
+s2209.sh	8	dropped	checks the text of another exit script, not behaviour
+s2209.sh	9	dropped	checks the text of another exit script, not behaviour
+s2209.sh	10	dropped	only runs s22, which the runner runs anyway
+s2272.sh	6	dropped	s2719.sh runs the same scripts/tests/ios-testflight-workflow.sh
+s2278.sh	13	row	s2278_mason_it_modules_it_modules
+s2278.sh	14	dropped	the test a_first_outside_landing_failure_is_retried_with_no_diagnosis in crates/daemon/tests/it/auto_retry_outside_landing.rs runs in its suite
+s2278.sh	15	dropped	the test a_second_identical_outside_landing_failure_starts_a_diagnosis in crates/daemon/tests/it/auto_retry_outside_landing.rs runs in its suite
+s2278.sh	16	dropped	the test an_outside_card_that_files_a_ticket_and_retries_does_not_hold_the_retry in crates/daemon/src/diagcause.rs runs in its suite
+s2279.sh	7	row	s2279_fn_a_landed_fix_puts_the
+s2279.sh	8	row	s2279_fn_flakes_before_a_landed_fix
+s231.sh	6	dropped	the lint suites run clippy over all targets
+s231.sh	7	row	s231_fetching_the_remote
+s2312.sh	8	row	s2312_split_delta
+s2312.sh	9	row	s2312_fn_verify_split_delta
+s2312.sh	10	row	s2312_pub_fn_narrow_for_split_delta
+s2315.sh	8	row	s2315_val_kind_string
+s2315.sh	9	row	s2315_dashpatheffect
+s2315.sh	10	row	s2315_dashpatheffect_2
+s2315.sh	11	dropped	the test holdEdgeKeepsItsKind in clients/compose/core/src/test/kotlin/mason/monitor/TaskGraphGeometryTest.kt runs in its suite
+s2340.sh	7	row	s2340_mason_lan_doctor_json
+s2340.sh	8	row	s2340_lan_doctor
+s2340.sh	9	row	s2340_lan_doctor_get_crate_lan_doctor
+s2340.sh	10	row	s2340_pub_async_fn_doctor
+s2340.sh	11	row	s2340_include_concat_env_out_dir_daemon
+s2340.sh	12	row	s2340_daemon_mods
+s2340.sh	13	dropped	the file's tests run in the cargo or client suite
+s2340.sh	14	row	s2203_mason_it_modules_it_modules
+s2340.sh	15	row	s2340_lan_doctor_2
+s2347.sh	7	row	s2347_pinned_pubkey_rw_a_za_z0
+s2347.sh	10	dropped	s2733's replacement, exit_scripts_shrunk::the_pinned_keys_agree
+s2365.sh	9	row	s1053_add_project_2
+s2365.sh	10	row	s2365_navbutton_add_project
+s2365.sh	11	row	s2365_navbutton_newprojectwords_pickerentry_new_projec
+s2365.sh	12	row	s2365_navbutton_newprojectwords_addexistingbutton_add
+s2365.sh	13	row	s2365_navbutton_newprojectwords_newprojectbutton_new_p
+s2365.sh	14	row	s2365_addexistingbutton_add_existing_project
+s2365.sh	15	row	s2365_newprojectbutton_new_project
+s2373.sh	7	row	s2373_feature_phone_tab_layout
+s2373.sh	7	row	s2373_feature_pad_split_layout
+s2373.sh	7	row	s2373_feature_phone_landscape_split
+s2373.sh	7	row	s2373_feature_phone_compact_pages
+s2373.sh	7	row	s2373_feature_phone_chats_screen
+s2373.sh	7	row	s2373_feature_phone_task_page
+s2373.sh	7	row	s2373_feature_pad_keyboard_pointer
+s2373.sh	7	row	s2373_feature_pad_release_actions
+s2373.sh	11	row	s2373_ipad_tab_layout
+s2373.sh	11	row	s2373_ipad_landscape_split
+s2373.sh	11	row	s2373_ipad_compact_pages
+s2373.sh	11	row	s2373_ipad_chats_screen
+s2373.sh	11	row	s2373_ipad_task_page
+s2373.sh	11	row	s2373_phone_split_layout
+s2373.sh	11	row	s2373_phone_keyboard_pointer
+s2373.sh	11	row	s2373_phone_release_actions
+s2376.sh	13	dropped	the test inlineRunsSplitCodeSpans in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test rowsCarryAllFourBlockKinds in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test doneOnlyWhenNotDoneAndUndoOnlyWithCanUntick in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test cardCollapsedOnlyWhenDoneAndNotExpanded in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test untickRequestAndResult in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test closingTextDuringTheGrace in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	13	dropped	the test taskSectionShowsSummaryForOwnerActionTask in clients/compose/core/src/test/kotlin/mason/monitor/OwnerActionTest.kt runs in its suite
+s2376.sh	16	dropped	the test cardsDrawAllFourBlockKindsWithACopyButtonPerBox in clients/compose/app/src/test/kotlin/mason/monitor/ui/OwnerActionCardUiTest.kt runs in its suite
+s2376.sh	16	dropped	the test copyButtonsPassTheBoxTextToTheCopier in clients/compose/app/src/test/kotlin/mason/monitor/ui/OwnerActionCardUiTest.kt runs in its suite
+s2376.sh	19	row	s2376_owner_action_card
+s2376.sh	20	row	s2376_fun_codebox
+s2376.sh	21	row	s2376_codebox
+s2376.sh	22	row	s2376_codebox_2
+s2376.sh	23	row	s2376_owneraction_tasktext
+s2376.sh	24	row	s2376_feature_owner_action_cards
+s2378.sh	11	dropped	the test a_known_name_goes_to_cargo in crates/daemon/src/filtercheck.rs runs in its suite
+s2378.sh	11	dropped	the test an_exit_script_id_is_never_a_cargo_filter in crates/daemon/src/filtercheck.rs runs in its suite
+s2378.sh	11	dropped	the test a_typo_is_unknown_with_the_nearest_name in crates/daemon/src/filtercheck.rs runs in its suite
+s2378.sh	11	dropped	the test mixed_filters_keep_what_matches_and_name_the_rest in crates/daemon/src/filtercheck.rs runs in its suite
+s2378.sh	13	row	s2378_filtercheck_resolve
+s2378.sh	14	dropped	the crate or the module's users do not compile without it
+s2378.sh	15	row	s2340_include_concat_env_out_dir_daemon
+s2378.sh	16	row	s2340_daemon_mods
+s2378.sh	17	row	s2203_mason_it_modules_it_modules
+s2378.sh	18	dropped	the test a_filter_that_names_no_test_never_starts_the_filtered_run in crates/daemon/tests/it/check_filters.rs runs in its suite
+s2394.sh	8	row	s2394_taskgraphstripview
+s2394.sh	8	row	s2394_taskgraphstripview_2
+s2394.sh	9	row	s2394_minitaskgraph_model
+s2394.sh	10	dropped	assigned and never checked
+s2402.sh	7	row	s2402_already_hold_these_values
+s2407.sh	7	row	s2278_mason_it_modules_it_modules
+s2407.sh	8	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
+s2407.sh	13	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
+s2407.sh	16	dropped	checks the text of another exit script, not behaviour
+s2408.sh	4	dropped	wording of a stage note or decision record
+s2408.sh	5	dropped	wording of a stage note or decision record
+s2408.sh	6	dropped	wording of a stage note or decision record
+s2408.sh	7	dropped	wording of a stage note or decision record
+s2408.sh	8	dropped	wording of a stage note or decision record
+s2408.sh	9	dropped	wording of a stage note or decision record
+s2408.sh	10	dropped	wording of a stage note or decision record
+s2411.sh	8	row	s2411_known_red_max
+s2411.sh	9	row	s2411_known_red_max_2
+s2411.sh	10	row	s2411_first_error
+s2411.sh	11	row	s2411_known_red_ceiling
+s2411.sh	12	row	s2411_known_red_14
+s2411.sh	13	dropped	the file's tests run in the cargo or client suite
+s2411.sh	14	row	s2203_mason_it_modules_it_modules
+s2414.sh	6	row	s2414_tokio_test
+s2414.sh	7	row	s2414_removed_exit_check
+s2414.sh	8	row	s2414_no_renames
+s2414.sh	9	row	s2414_weakening_scan_advisory
+s2415.sh	6	row	s2415_pub_fn_pin_early_checked
+s2415.sh	7	row	s2415_pub_fn_pin_single
+s2415.sh	8	row	s2415_plan_pin_single
+s2415.sh	9	dropped	the file's tests run in the cargo or client suite
+s2415.sh	10	row	s2203_mason_it_modules_it_modules
+s2415.sh	11	dropped	wording of a stage note or decision record
+s2416.sh	7	row	s2416_fn_not_run_only
+s2416.sh	8	row	s2416_fn_is_exit_runner
+s2416.sh	9	row	s2416_fn_estimate_serial_s
+s2416.sh	10	row	s2416_suite_exit_scripts_landing_n_n
+s2469.sh	6	row	s2469_stale_ms
+s2469.sh	7	row	s2469_stuck_min_ms
+s2469.sh	8	dropped	the test an_unpolled_github_run_past_the_threshold_is_not_live in crates/daemon/src/remote_runs.rs runs in its suite
+s2470.sh	7	dropped	wording of a stage note or decision record
+s2490.sh	7	row	s2490_id_rustsec_2026_0620
+s2490.sh	8	row	s2490_id_rustsec_id_rustsec
+s25-manual.sh	-	kept	the owner's manual checklist; no runner runs it
+s2513.sh	8	row	s2513_id_id
+s2513.sh	9	row	s2490_id_rustsec_2026_0620
+s2513.sh	10	row	s2513_id_rustsec_2026_0620_reason
+s2513.sh	11	row	s2513_channel
+s2513.sh	13	row	s2513_channel_nightly
+s2535.sh	6	row	s2535_graphstrip
+s2535.sh	9	row	s2535_taskgraphstrip
+s2535.sh	12	row	s2535_minitaskgraph
+s2561.sh	7	row	s2561_feature_standing_approval_n_n_n
+s2561.sh	8	row	s2561_fun_setstandingapproval
+s2561.sh	9	row	s2561_fun_clearstandingapproval
+s2561.sh	10	row	s2561_settings_approvals
+s2561.sh	11	row	s2561_detail_task_always_allow
+s2561.sh	12	row	s2561_settings_approvals_grant_project_off
+s2561.sh	13	row	s2561_section_approvals
+s2576.sh	6	dropped	the lint suites run check-exit-guards.sh
+s2580.sh	8	row	s2580_feature_needs_you_question_list_n
+s2580.sh	10	row	s2580_fun_needsyoulist
+s2580.sh	11	row	s2580_fun_needsyouquestions
+s2580.sh	12	row	s2580_needs_attention_needsyoulist_model
+s2620.sh	6	row	s2620_pub_fn_prune_selection
+s2620.sh	7	row	s2620_quick_check
+s2620.sh	8	row	s2620_prune_backups
+s2620.sh	9	row	s2278_mason_it_modules_it_modules
+s2620.sh	11	row	s2620_fn_quick_check
+s2621.sh	6	row	s2621_storeerror_full
+s2621.sh	7	row	s2621_full_probe_interval_ms
+s2621.sh	8	row	s2621_replay_after_a_failed_append
+s2621.sh	9	dropped	the file's tests run in the cargo or client suite
+s2621.sh	10	row	s2203_mason_it_modules_it_modules
+s2625.sh	8	row	s2625_pub_fn_sweep_remote
+s2625.sh	9	row	s2625_pub_fn_run_ref_records
+s2625.sh	10	row	s2625_data_dir_join_checks
+s2625.sh	11	dropped	the file's tests run in the cargo or client suite
+s2628.sh	6	dropped	replaced by exit_scripts_shrunk::a_root_design_md_stays_a_pointer
+s2628.sh	7	row	s2628_main
+s2628.sh	8	row	s2628_enforced_by
+s2633.sh	7	row	s2633_export_fails
+s2633.sh	8	row	s2633_cloud_signing_permission_error
+s2633.sh	9	row	s2633_no_profiles_for
+s2656.sh	6	row	s2656_t_n_t_7_delete_t
+s2665.sh	6	dropped	the lint suites run clippy over all targets
+s268.sh	6	dropped	actionlint only if installed; s275 does the same for release.yml
+s268.sh	12	dropped	only runs scripts/tests/release-assets.sh, as s271, s2270 and s275 do, which the runner runs anyway
+s268.sh	14	row	s268_windows_e2e
+s2719.sh	-	kept	the only run left of scripts/tests/ios-testflight-workflow.sh
+s2733.sh	6	dropped	replaced by exit_scripts_shrunk::the_pinned_keys_agree
+s2733.sh	10	dropped	the lint suites run check-spdx.sh
+s2754.sh	9	row	s2754_xcode_version_27_2
+s2754.sh	10	row	s2754_xcode_xcode_version_app
+s2754.sh	11	row	s2754_show_sdk_version
+s2754.sh	12	row	s2754_itms_90725
+s2754.sh	13	row	s2754_error_built_with_the_iphoneos
+s2760.sh	7	row	s2760_fn_base_moved_only_by_early
+s2760.sh	8	row	s2760_the_base_moved_only_by
+s2776.sh	6	row	s2776_skipped
+s2776.sh	7	row	s2776_stacked_forced_or_an_older_daemon
+s2780.sh	7	row	s2780_minimal
+s280.sh	5	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	6	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	7	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	8	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	9	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	10	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	11	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	12	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	13	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s280.sh	14	dropped	an assertion inside it::e2e, which runs in cargo-workspace
+s280.sh	15	dropped	trait methods of the GitHub adapter; its cargo tests (mason-adapters --test github) call them
+s2802.sh	7	row	s2802_covers_the_forced_whole_every_run
+s2814.sh	6	row	s2814_set_epoch
+s2814.sh	7	row	s2814_lease_close_external
+s2814.sh	8	row	s2814_stale_epoch
+s2814.sh	9	dropped	wording of a stage note or decision record
+s2814.sh	10	dropped	wording of a stage note or decision record
+s2814.sh	11	dropped	the lint suites run check-spdx.sh
+s2843.sh	8	dropped	the crate or the module's users do not compile without it
+s2843.sh	9	dropped	the crate or the module's users do not compile without it
+s2843.sh	12	dropped	the crate or the module's users do not compile without it
+s2843.sh	15	dropped	the crate or the module's users do not compile without it
+s2843.sh	16	row	s2843_crates_daemon_src_suites
+s2843.sh	17	dropped	it::suites_protected runs in cargo-workspace
+s2843.sh	18	dropped	it::suites_protected runs in cargo-workspace
+s2848.sh	8	row	s2848_fun_needsyouquestions_n_n_n_owner
+s2848.sh	9	row	s2848_needs_you_open_checklist
+s2848.sh	10	row	s2848_feature_owner_action_needs_you_n
+s2881.sh	7	dropped	wording of a stage note or decision record
+s2892.sh	6	row	s2892_no_newer_build_is_known_yet
+s2892.sh	7	dropped	the test a_refused_config_for_self_holds_without_a_newer_build in crates/daemon/src/update_plan.rs runs in its suite
+s2892.sh	8	dropped	wording of a stage note or decision record
+s2903.sh	7	dropped	order inside the refused-config arm of landing.rs: it::landing_config_hold drives it
+s2903.sh	13	row	s2903_check_once
+s2909.sh	6	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	7	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	8	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	9	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	10	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	11	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	12	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	13	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	14	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	15	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2924.sh	7	dropped	stale: the Hosts section moved off Pages.kt (51466c6b7b); the script fails on the base
+s2924.sh	8	row	s2924_taskcard
+s2924.sh	9	row	s2924_hosts_cards
+s2924.sh	10	row	s2924_hosts_card
+s2924.sh	11	row	s2924_fun_cards
+s2924.sh	12	row	s2924_feature_home_hosts_n_n_n
+s298.sh	6	dropped	replaced by exit_scripts_shrunk::no_tracked_file_ends_in_dash_e
+s3029.sh	9	row	s3029_home_needs_you
+s3029.sh	11	row	s3029_active_models
+s3029.sh	12	dropped	stale: each provider card has its own stepper since #2829 (e4d9688013); the script fails on the base
+s3029.sh	13	row	s3029_feature_home_needs_you_button_n
+s3029.sh	13	row	s3029_feature_home_landing_preview_n_n
+s3029.sh	13	row	s3029_feature_home_hosts_n_n_n
+s3068.sh	8	row	s3068_review_found_change_head
+s3068.sh	9	row	s3068_crate_trustreview_judge
+s3068.sh	10	row	s3068_crate_trustreview_judge_2
+s3070.sh	9	row	s3070_graph_groups
+s3070.sh	10	row	s3070_graph_layout
+s3070.sh	11	row	s3070_graph_group
+s3070.sh	12	row	s3070_feature_task_graph_board_n_n
+s313.sh	6	row	s313_return_windows_free_memory_mb
+s313.sh	7	row	s313_drop_first
+s317.sh	6	row	s129_fn_llm_holders
+s317.sh	7	row	s129_llm_holders
+s317.sh	8	dropped	checks the text of another exit script, not behaviour
+s317.sh	9	dropped	checks the text of another exit script, not behaviour
+s317.sh	10	dropped	only runs s129 (converted here), which the runner runs anyway
+s318.sh	6	dropped	s226.sh runs the same scripts/tests/portable-timeout.sh
+s450.sh	-	kept	runs real scripts with the client skips set and checks that s438 says it skipped
+s453.sh	6	dropped	only runs s430, which the runner runs anyway
+s469-real.sh	-	kept	the owner's real-device checklist (docs/real-checks.md)
+s470.sh	7	dropped	actionlint only if installed; s2719.sh runs it on this workflow
+s470.sh	8	row	s470_warning
+s470.sh	9	row	s470_group_testflight
+s470.sh	10	row	s470_ios_provision_profile_base64
+s470.sh	11	row	s470_string_manual_string
+s470.sh	12	row	s470_allowprovisioningupdates
+s470.sh	13	row	s470_make_ios
+s474.sh	6	row	s474_profile_dev
+s474.sh	7	row	s474_profile_dev_n_n_n_n
+s474.sh	8	row	s474_profile_dev_package_n_n_n
+s474.sh	9	dropped	wording of a stage note or decision record
+s474.sh	10	dropped	wording of a stage note or decision record
+s476.sh	6	dropped	wording of a stage note or decision record
+s476.sh	7	row	s476_suite_skip_green
+s476.sh	8	dropped	the test a_debt_is_paid_by_a_green_that_skipped_a_quarantined_test_and_the_test_is_named in crates/daemon/tests/it/testing.rs runs in its suite
+s480.sh	4	dropped	wording of a stage note or decision record
+s480.sh	5	dropped	wording of a stage note or decision record
+s480.sh	6	dropped	wording of a stage note or decision record
+s480.sh	7	dropped	wording of a stage note or decision record
+s480.sh	8	dropped	wording of a stage note or decision record
+s480.sh	9	dropped	wording of a stage note or decision record
+s480.sh	10	dropped	wording of a stage note or decision record
+s480.sh	11	dropped	wording of a stage note or decision record
+s480.sh	12	dropped	wording of a stage note or decision record
+s489.sh	8	dropped	wording of a stage note or decision record
+s489.sh	11	row	s489_prune_task_objects
+s502.sh	6	row	s502_syspolicyd_max_pct
+s525.sh	7	row	s525_self_queued
+s525.sh	8	row	s525_signoff
+s554.sh	6	row	s554_waits_holders
+s556.sh	7	row	s556_mason_project_reload
+s556.sh	7	row	s556_mason_project_reload_2
+s556.sh	10	row	s556_do_not_n_kickstart
+s556.sh	10	row	s556_kickstart_kickstart
+s556.sh	11	row	s556_do_not_n_kickstart
+s556.sh	11	row	s556_kickstart_kickstart
+s559.sh	4	dropped	wording of a stage note or decision record
+s559.sh	5	dropped	wording of a stage note or decision record
+s559.sh	6	dropped	wording of a stage note or decision record
+s559.sh	7	dropped	wording of a stage note or decision record
+s559.sh	8	dropped	wording of a stage note or decision record
+s559.sh	9	dropped	wording of a stage note or decision record
+s592.sh	8	row	s592_failed_scripts
+s592.sh	9	row	s592_exit_fail_n
+s592.sh	10	row	s592_tot_best_wt_i
+s592.sh	11	row	s592_owner_i_si
+s597.sh	4	dropped	checks the text of another exit script, not behaviour
+s597.sh	5	dropped	checks the text of another exit script, not behaviour
+s597.sh	6	dropped	the lint suites run check-stage-notes.sh
+s597.sh	7	dropped	checks the text of another exit script, not behaviour
+s597.sh	8	dropped	checks the text of another exit script, not behaviour
+s597.sh	9	dropped	checks the text of another exit script, not behaviour
+s597.sh	10	dropped	checks the text of another exit script, not behaviour
+s597.sh	11	dropped	the crate or the module's users do not compile without it
+s597.sh	12	dropped	checks the text of another exit script, not behaviour
+s599.sh	4	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	5	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	6	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	7	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	8	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	9	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	10	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	11	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	12	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	13	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	14	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	15	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	16	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	17	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	18	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	19	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	20	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	21	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	22	row	s2278_mason_it_modules_it_modules
+s599.sh	24	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s599.sh	25	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
+s604.sh	6	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s604.sh	7	row	s592_failed_scripts
+s604.sh	8	row	s604_exit_fail
+s611.sh	6	dropped	the lint suites run check-spdx.sh
+s629.sh	6	dropped	the lint suites run check-exit-guards.sh
+s629.sh	7	row	s629_s469_real_sh
+s630.sh	4	dropped	only runs s602 (sharded in CI), which the runner runs anyway
+s630.sh	5	dropped	only runs s602 (sharded in CI), which the runner runs anyway
+s630.sh	7	dropped	checks the text of another exit script, not behaviour
+s630.sh	8	dropped	only runs s602 (sharded in CI), which the runner runs anyway
+s630.sh	9	dropped	only runs s602 (sharded in CI), which the runner runs anyway
+s630.sh	10	dropped	only runs s602 (sharded in CI), which the runner runs anyway
+s637.sh	9	dropped	wording of a stage note or decision record
+s637.sh	10	dropped	wording of a stage note or decision record
+s637.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s640.sh	5	dropped	checks the text of another exit script, not behaviour
+s640.sh	6	dropped	checks the text of another exit script, not behaviour
+s640.sh	7	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s640.sh	8	dropped	checks the text of another exit script, not behaviour
+s640.sh	11	dropped	checks the text of another exit script, not behaviour
+s640.sh	12	dropped	checks the text of another exit script, not behaviour
+s640.sh	13	dropped	checks the text of another exit script, not behaviour
+s641.sh	4	dropped	a script naming a test target that does not exist fails when it runs
+s641.sh	5	dropped	a script naming a test target that does not exist fails when it runs
+s641.sh	6	dropped	a script naming a test target that does not exist fails when it runs
+s641.sh	7	dropped	a script naming a test target that does not exist fails when it runs
+s641.sh	8	dropped	a script naming a test target that does not exist fails when it runs
+s641.sh	9	dropped	a script naming a test target that does not exist fails when it runs
+s655.sh	6	dropped	the lint suites run check-spdx.sh
+s656.sh	9	dropped	wording of a stage note or decision record
+s656.sh	10	dropped	wording of a stage note or decision record
+s656.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s671.sh	5	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	6	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	7	row	s671_pass_regex_test_ok_0_9
+s671.sh	8	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	9	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	13	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	14	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	15	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	16	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	17	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	18	dropped	checks the text of another exit script, not behaviour
+s671.sh	19	dropped	checks the text of another exit script, not behaviour
+s671.sh	20	dropped	checks the text of another exit script, not behaviour
+s671.sh	21	dropped	samples run against the pass_regex pinned by the row above
+s671.sh	22	dropped	samples run against the pass_regex pinned by the row above
+s679.sh	9	dropped	wording of a stage note or decision record
+s679.sh	10	dropped	wording of a stage note or decision record
+s679.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s696.sh	6	dropped	the lint suites run check-spdx.sh
+s697.sh	9	dropped	wording of a stage note or decision record
+s697.sh	10	dropped	wording of a stage note or decision record
+s697.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s704.sh	-	kept	runs real scripts with the client skips set and checks that each says it skipped
+s714.sh	9	dropped	wording of a stage note or decision record
+s714.sh	10	dropped	wording of a stage note or decision record
+s714.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s714.sh	13	row	s714_timeout_minutes_30
+s718.sh	4	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	5	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	6	dropped	checks the text of another exit script, not behaviour
+s718.sh	7	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	8	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	10	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	11	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s718.sh	12	dropped	only runs s668 (sharded in CI), which the runner runs anyway
+s735.sh	6	row	s735_table_remote_runs
+s735.sh	7	row	s735_would_clash_with_the_git_remote
+s745.sh	7	dropped	wording of a stage note or decision record
+s745.sh	8	row	s745_b
+s745.sh	8	row	s745_b_2
+s745.sh	9	dropped	the test a_build_goes_in_its_own_field in remote.rs runs in its suite
+s747.sh	7	dropped	wording of a stage note or decision record
+s747.sh	8	row	s747_moving_usize
+s747.sh	9	dropped	the test with_nobody_moving_the_window_is_not_waited_out in crates/landing/src/plan.rs runs in its suite
+s747.sh	10	dropped	the file's tests run in the cargo or client suite
+s752.sh	6	dropped	the file's tests run in the cargo or client suite
+s753.sh	6	dropped	the test duration_edge_cases in crates/landing/src/config.rs runs in its suite
+s753.sh	7	dropped	the test duration_overflow_is_none_not_a_panic in crates/landing/src/config.rs runs in its suite
+s753.sh	8	row	s753_checked_mul
+s762.sh	6	dropped	the lint suites run check-exit-guards.sh
+s762.sh	7	dropped	wording of a stage note or decision record
+s763.sh	4	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	5	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	6	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	7	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	8	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	9	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	10	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	11	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	12	dropped	checks s592's text and reruns it; s592 is converted here
+s774.sh	10	row	s774_logs_named_w_s_data_dir
+s774.sh	11	row	s774_try_wait_for_exact_what_900
+s775.sh	7	row	s775_fn_two_changes_that_merge_cleanly
+s775.sh	7	row	s775_fn_two_changes_that_merge_cleanly_2
+s79-manual.sh	-	kept	the owner's manual checklist; no runner runs it
+s796.sh	9	dropped	the test the_lint_tier_runs_here_while_the_switch_says_github in crates/daemon/tests/it/landing.rs runs in its suite
+s796.sh	9	dropped	the test a_lint_tier_set_to_github_goes_there_and_holds_no_local_compile_slot_while_queued in crates/daemon/tests/it/landing.rs runs in its suite
+s796.sh	9	dropped	the test a_red_lint_run_here_parks_the_task_with_file_and_line in crates/daemon/tests/it/landing.rs runs in its suite
+s796.sh	11	row	s796_tier_place
+s802.sh	8	dropped	the test the_floor_builds_here_while_the_switch_says_github_and_lands in crates/daemon/tests/it/landing_floor.rs runs in its suite
+s802.sh	8	dropped	the test a_floor_set_to_github_goes_there in crates/daemon/tests/it/landing_floor.rs runs in its suite
+s802.sh	8	dropped	the test a_floor_red_built_here_parks_the_task in crates/daemon/tests/it/landing_floor.rs runs in its suite
+s802.sh	10	dropped	wording of a source comment
+s802.sh	11	row	s802_floor_where
+s849.sh	8	row	s849_exit_scripts_n_n_s_timeout
+s849.sh	10	dropped	wording of a stage note or decision record
+s849.sh	11	row	s849_mason_exit_script_limit_s_workflow
+s849.sh	13	row	s849_s636_9_6_9_0_9
+s849.sh	14	row	s849_s_0_9_0_9_n
+s883.sh	7	dropped	the test active_models_lists_only_tasks_that_hold_a_session in crates/daemon/tests/scheduling.rs runs in its suite
+s883.sh	8	row	s883_take_when_granted_d_id_other
+s885.sh	6	row	s885_github_workflows_mason_run_yml
+s885.sh	7	dropped	the test a_floor_set_to_github_goes_there in crates/daemon/tests/it/landing_floor.rs runs in its suite
+s899.sh	8	dropped	it is the unit test a_304_changes_nothing_and_asks_for_nothing_more's own setup
+s899.sh	9	row	s899_fn_source_n_n_0_12
+s901.sh	4	dropped	checks the text of another exit script, not behaviour
+s901.sh	5	dropped	checks the text of another exit script, not behaviour
+s901.sh	6	dropped	checks the text of another exit script, not behaviour
+s901.sh	7	dropped	checks the text of another exit script, not behaviour
+s901.sh	8	dropped	checks the text of another exit script, not behaviour
+s901.sh	9	dropped	checks the text of another exit script, not behaviour
+s901.sh	10	dropped	checks the text of another exit script, not behaviour
+s901.sh	11	dropped	checks the text of another exit script, not behaviour
+s901.sh	12	dropped	checks the text of another exit script, not behaviour
+s901.sh	13	row	s592_tot_best_wt_i
+s901.sh	14	dropped	checks the text of another exit script, not behaviour
+s901.sh	15	dropped	checks the text of another exit script, not behaviour
+s912.sh	9	dropped	wording of a stage note or decision record
+s912.sh	10	dropped	wording of a stage note or decision record
+s912.sh	11	row	s637_mason_no_gui_1_bash_scripts
+s912.sh	13	row	s714_timeout_minutes_30
+s930.sh	6	dropped	only runs s799, which the runner runs anyway
+s934.sh	5	row	s934_forget_whole_total
+s946.sh	6	row	s946_does_not_build_first_cause
+s948.sh	6	dropped	the lint suites run clippy over all targets
+s950.sh	6	dropped	wording of a stage note or decision record
+s989.sh	11	row	s989_spawn_red_watch
+s989.sh	12	row	s989_redwatch_alerts
+s989.sh	13	row	s989_take_red_notes

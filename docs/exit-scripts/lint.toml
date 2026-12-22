@@ -90,3 +90,1990 @@ id = "test_shard_script_exists"
 glob = "scripts/test-shard.py"
 file_exists = true
 reason = "the sharder the suite command names exists"
+
+# --- rows converted from exit scripts by shrink.py (#3751) ---
+
+[[row]]
+id = "s1001_pub_fn_summary_sentence"
+glob = 'crates/core/src/notify.rs'
+must_contain = 'pub fn summary_sentence'
+reason = 'from s1001.sh: crates/core/src/notify.rs has what that stage required'
+
+[[row]]
+id = "s1001_fn_fold_for_speech"
+glob = 'crates/daemon/src/notify.rs'
+must_contain = 'fn fold_for_speech'
+reason = 'from s1001.sh: crates/daemon/src/notify.rs has what that stage required'
+
+[[row]]
+id = "s1001_summarize_from"
+glob = 'clients/features.toml'
+must_contain = 'summarize_from'
+reason = 'from s1001.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s1015_lib_of_modules_by_name_scan"
+glob = 'crates/daemon/src/affected.rs'
+must_not_contain = 'lib: {} of {} modules, by name scan'
+reason = 'from s1015.sh: crates/daemon/src/affected.rs lacks what that stage required'
+
+[[row]]
+id = "s1015_by_the_coverage_map_of"
+glob = 'crates/daemon/src/affected.rs'
+must_contain = 'by the coverage map of'
+reason = 'from s1015.sh: crates/daemon/src/affected.rs has what that stage required'
+
+[[row]]
+id = "s1026_settled_is_a_signal_not_a"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'Settled is a signal, not a quiet window'
+reason = 'from s1026.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1026_applied_up_to"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'applied up to '
+reason = 'from s1026.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1026_val_unmoved_model_demo"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'val unmoved = !model.demo &&'
+regex = true
+reason = 'from s1026.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1053_item"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Main.kt'
+must_contain = 'Item('
+reason = 'from s1053.sh: clients/compose/app/src/main/kotlin/mason/monitor/Main.kt has what that stage required'
+
+[[row]]
+id = "s1053_add_project"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Main.kt'
+must_contain = '"Add Project…"'
+reason = 'from s1053.sh: clients/compose/app/src/main/kotlin/mason/monitor/Main.kt has what that stage required'
+
+[[row]]
+id = "s1053_testtag_add_project_dialog"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/AddProject.kt'
+must_contain = 'testTag("add-project-dialog")'
+reason = 'from s1053.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/AddProject.kt has what that stage required'
+
+[[row]]
+id = "s1053_add_project_2"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt'
+must_contain = '"add-project"'
+reason = 'from s1053.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt has what that stage required'
+
+[[row]]
+id = "s1053_add_project_addproject_addproject"
+glob = 'clients/compose/android/src/**'
+must_not_contain = 'add-project|AddProject|addProject'
+regex = true
+mutate = 'addProject'
+reason = 'from s1053.sh: clients/compose/android/src/** lacks what that stage required'
+
+[[row]]
+id = "s1068_val_covered_model_lastviewseq_seq"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'val covered = model.lastViewSeq >= seq'
+reason = 'from s1068.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1068_val_reached_model_lastseq"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_not_contain = 'val reached = model.lastSeq'
+regex = true
+mutate = 'val reached = model.lastSeq'
+reason = 'from s1068.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt lacks what that stage required'
+
+[[row]]
+id = "s1068_demo_views_3"
+glob = 'crates/conformance/src/main.rs'
+must_contain = '!demo && views >= 3'
+reason = 'from s1068.sh: crates/conformance/src/main.rs has what that stage required'
+
+[[row]]
+id = "s1068_60_000"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = '60_000'
+reason = 'from s1068.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1081_fn_reached"
+glob = 'crates/conformance/src/main.rs'
+must_contain = 'fn reached'
+reason = 'from s1081.sh: crates/conformance/src/main.rs has what that stage required'
+
+[[row]]
+id = "s1081_did_not_reach_the_daemon_s"
+glob = 'crates/conformance/src/main.rs'
+must_contain = 'did not reach the daemon.s seq \{target\} within 60 s'
+regex = true
+reason = 'from s1081.sh: crates/conformance/src/main.rs has what that stage required'
+
+[[row]]
+id = "s1104_covered_model_lastviewseq_seq"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'covered = model.lastViewSeq >= seq'
+reason = 'from s1104.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1104_settle_quiet_exit_views_at"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_contain = 'settle: quiet exit, views at'
+reason = 'from s1104.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1104_quiet_ticks"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
+must_not_contain = 'QUIET_TICKS'
+reason = 'from s1104.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt lacks what that stage required'
+
+[[row]]
+id = "s1188_status_begin_end"
+glob = 'README.md'
+must_not_contain = 'status:(begin|end)'
+regex = true
+mutate = 'status:begin'
+reason = 'from s1188.sh: README.md lacks what that stage required'
+
+[[row]]
+id = "s1188_stage_notes"
+glob = 'README.md'
+must_not_contain = '(?m)^## Stage notes'
+regex = true
+mutate = '## Stage notes'
+reason = 'from s1188.sh: README.md lacks what that stage required'
+
+[[row]]
+id = "s1188_n_0_2_docs_images_readme"
+glob = 'README.md'
+must_contain = '\A(?:.*\n){0,2}!\[.+\]\(docs/images/readme_banner\.png\)'
+regex = true
+reason = 'from s1188.sh: README.md has what that stage required'
+
+[[row]]
+id = "s1225_fn_off_machine_until_placed"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'fn off_machine_until_placed'
+reason = 'from s1225.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s1225_stays_off_for"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'stays_off_for'
+reason = 'from s1225.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s1225_fn_stays_off_for"
+glob = 'crates/daemon/src/hostedcheck.rs'
+must_contain = 'fn stays_off_for'
+reason = 'from s1225.sh: crates/daemon/src/hostedcheck.rs has what that stage required'
+
+[[row]]
+id = "s127_docs_images_readme_banner_png"
+glob = 'docs/images/readme_banner.png'
+file_exists = true
+reason = 'from s127.sh: docs/images/readme_banner.png exists what that stage required'
+
+[[row]]
+id = "s129_fn_llm_holders"
+glob = 'crates/daemon/src/sched.rs'
+must_contain = 'fn llm_holders'
+reason = 'from s129.sh: crates/daemon/src/sched.rs has what that stage required'
+
+[[row]]
+id = "s129_llm_holders"
+glob = 'crates/daemon/src/views.rs'
+must_contain = 'llm_holders'
+reason = 'from s129.sh: crates/daemon/src/views.rs has what that stage required'
+
+[[row]]
+id = "s1365_floor"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_contain = '-floor-'
+reason = 'from s1365.sh: crates/daemon/tests/it/landing_floor.rs has what that stage required'
+
+[[row]]
+id = "s1365_fn_recording_github"
+glob = 'crates/daemon/tests/it/landing.rs'
+must_contain = 'fn recording_github'
+reason = 'from s1365.sh: crates/daemon/tests/it/landing.rs has what that stage required'
+
+[[row]]
+id = "s1556_fn_split_not_run"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'fn split_not_run'
+reason = 'from s1556.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s1556_delete_from_flaky_where_test_like"
+glob = 'crates/store/src/migrations.rs'
+must_contain = "DELETE FROM flaky WHERE test LIKE '%(not run:%'"
+reason = 'from s1556.sh: crates/store/src/migrations.rs has what that stage required'
+
+[[row]]
+id = "s1569_stuck_host_guidance"
+glob = 'crates/daemon/src/health.rs'
+must_contain = 'STUCK_HOST_GUIDANCE'
+reason = 'from s1569.sh: crates/daemon/src/health.rs has what that stage required'
+
+[[row]]
+id = "s1569_for_a_hung_step_use"
+glob = 'crates/daemon/src/health.rs'
+must_contain = 'For a hung step use'
+reason = 'from s1569.sh: crates/daemon/src/health.rs has what that stage required'
+
+[[row]]
+id = "s1576_c_network_backoff_vec_duration_from"
+glob = 'crates/daemon/tests/support/mod.rs'
+must_contain = 'c.network_backoff = vec!\[Duration::from_millis\(TEST_NETWORK_BACKOFF_MS\); 3\];'
+regex = true
+reason = 'from s1576.sh: crates/daemon/tests/support/mod.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_10_30_90"
+glob = 'crates/daemon/src/config.rs'
+must_contain = 'network_backoff: \[10, 30, 90\]'
+regex = true
+reason = 'from s1576.sh: crates/daemon/src/config.rs has what that stage required'
+
+[[row]]
+id = "s1576_pre_receive"
+glob = 'crates/daemon/tests/it/diagnose_cause.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_cause.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new"
+glob = 'crates/daemon/tests/it/diagnose_cause.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_cause.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff"
+glob = 'crates/daemon/tests/it/diagnose_cause.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_cause.rs lacks what that stage required'
+
+[[row]]
+id = "s1576_pre_receive_2"
+glob = 'crates/daemon/tests/it/diagnose_retry.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_retry.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new_2"
+glob = 'crates/daemon/tests/it/diagnose_retry.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_retry.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_2"
+glob = 'crates/daemon/tests/it/diagnose_retry.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/diagnose_retry.rs lacks what that stage required'
+
+[[row]]
+id = "s1576_pre_receive_3"
+glob = 'crates/daemon/tests/it/auto_retry.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/auto_retry.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new_3"
+glob = 'crates/daemon/tests/it/auto_retry.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/auto_retry.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_3"
+glob = 'crates/daemon/tests/it/auto_retry.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/auto_retry.rs lacks what that stage required'
+
+[[row]]
+id = "s1576_pre_receive_4"
+glob = 'crates/daemon/tests/it/retry_outside.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/retry_outside.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new_4"
+glob = 'crates/daemon/tests/it/retry_outside.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/retry_outside.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_4"
+glob = 'crates/daemon/tests/it/retry_outside.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/retry_outside.rs lacks what that stage required'
+
+[[row]]
+id = "s1576_pre_receive_5"
+glob = 'crates/daemon/tests/it/recovery.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/recovery.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new_5"
+glob = 'crates/daemon/tests/it/recovery.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/recovery.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_5"
+glob = 'crates/daemon/tests/it/recovery.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/recovery.rs lacks what that stage required'
+
+[[row]]
+id = "s1576_pre_receive_6"
+glob = 'crates/daemon/tests/it/agent_bin.rs'
+must_contain = 'pre-receive'
+reason = 'from s1576.sh: crates/daemon/tests/it/agent_bin.rs has what that stage required'
+
+[[row]]
+id = "s1576_scratch_new_6"
+glob = 'crates/daemon/tests/it/agent_bin.rs'
+must_contain = 'Scratch::new'
+reason = 'from s1576.sh: crates/daemon/tests/it/agent_bin.rs has what that stage required'
+
+[[row]]
+id = "s1576_network_backoff_6"
+glob = 'crates/daemon/tests/it/agent_bin.rs'
+must_not_contain = 'network_backoff'
+reason = 'from s1576.sh: crates/daemon/tests/it/agent_bin.rs lacks what that stage required'
+
+[[row]]
+id = "s1646_check_names"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'CHECK_NAMES'
+reason = 'from s1646.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s1654_docs_releases_md"
+glob = 'docs/releases.md'
+file_exists = true
+reason = 'from s1654.sh: docs/releases.md exists what that stage required'
+
+[[row]]
+id = "s1654_train"
+glob = 'docs/releases.md'
+must_contain = '`train`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_build"
+glob = 'docs/releases.md'
+must_contain = '`build`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_build_number"
+glob = 'docs/releases.md'
+must_contain = '`build number`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_version"
+glob = 'docs/releases.md'
+must_contain = '`version`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_draft"
+glob = 'docs/releases.md'
+must_contain = '`draft`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_public"
+glob = 'docs/releases.md'
+must_contain = '`public`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_superseded"
+glob = 'docs/releases.md'
+must_contain = '`superseded`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_discarded"
+glob = 'docs/releases.md'
+must_contain = '`discarded`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_failed"
+glob = 'docs/releases.md'
+must_contain = '`failed`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_ready"
+glob = 'docs/releases.md'
+must_contain = '`ready`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_failed_before_upload"
+glob = 'docs/releases.md'
+must_contain = '`failed-before-upload`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_failed_after_upload"
+glob = 'docs/releases.md'
+must_contain = '`failed-after-upload`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_unconfirmed"
+glob = 'docs/releases.md'
+must_contain = '`unconfirmed`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_cancelled"
+glob = 'docs/releases.md'
+must_contain = '`cancelled`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_releasable"
+glob = 'docs/releases.md'
+must_contain = '`releasable`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_gate"
+glob = 'docs/releases.md'
+must_contain = '`gate`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_bump"
+glob = 'docs/releases.md'
+must_contain = '`bump`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_push"
+glob = 'docs/releases.md'
+must_contain = '`push`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_destinations"
+glob = 'docs/releases.md'
+must_contain = '`destinations`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_visibility"
+glob = 'docs/releases.md'
+must_contain = '`visibility`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_outcome"
+glob = 'docs/releases.md'
+must_contain = '`outcome`'
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c1"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C1\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c2"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C2\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c3"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C3\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c4"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C4\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c5"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C5\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c6"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C6\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c7"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C7\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c8"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C8\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c9"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C9\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c10"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C10\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c11"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C11\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c12"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C12\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c13"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C13\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c14"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C14\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c15"
+glob = 'docs/releases.md'
+must_contain = '(?m)^- \*\*C15\*\* '
+regex = true
+reason = 'from s1654.sh: docs/releases.md has what that stage required'
+
+[[row]]
+id = "s1654_c_1_6_9_2_9"
+glob = 'docs/releases.md'
+must_not_contain = '(?m)^- \*\*C(1[6-9]|[2-9][0-9])\*\* '
+regex = true
+mutate = '- **C16** x'
+reason = 'from s1654.sh: docs/releases.md lacks what that stage required'
+
+[[row]]
+id = "s1734_suite_selects_by_change_who_task"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'suite.selects_by_change && who.task.is_some\(\)'
+regex = true
+reason = 'from s1734.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s1809_crate_statetools_attach_contract_d"
+glob = 'crates/daemon/src/diagnose.rs'
+must_contain = 'crate::statetools::attach(&contract, d)'
+reason = 'from s1809.sh: crates/daemon/src/diagnose.rs has what that stage required'
+
+[[row]]
+id = "s1809_crate_statetools_attach_contract_d_2"
+glob = 'crates/daemon/src/diagcause.rs'
+must_contain = 'crate::statetools::attach(&contract, d)'
+reason = 'from s1809.sh: crates/daemon/src/diagcause.rs has what that stage required'
+
+[[row]]
+id = "s1809_crate_statetools_attach_contract_d_3"
+glob = 'crates/daemon/src/repeatred.rs'
+must_contain = 'crate::statetools::attach(&contract, d)'
+reason = 'from s1809.sh: crates/daemon/src/repeatred.rs has what that stage required'
+
+[[row]]
+id = "s1822_stop_leftovers"
+glob = 'crates/daemon/src/node_run.rs'
+must_contain = 'stop_leftovers'
+reason = 'from s1822.sh: crates/daemon/src/node_run.rs has what that stage required'
+
+[[row]]
+id = "s2046_branch_refusals"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'branch_refusals'
+reason = 'from s2046.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s2177_data_object_landed"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Navigation.kt'
+must_contain = 'data object Landed'
+reason = 'from s2177.sh: clients/compose/core/src/main/kotlin/mason/monitor/Navigation.kt has what that stage required'
+
+[[row]]
+id = "s2177_viewkind_landed"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Connection.kt'
+must_contain = 'ViewKind.LANDED'
+regex = true
+reason = 'from s2177.sh: clients/compose/core/src/main/kotlin/mason/monitor/Connection.kt has what that stage required'
+
+[[row]]
+id = "s2177_fun_landedpage"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/LandedPage.kt'
+must_contain = 'fun LandedPage'
+reason = 'from s2177.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/LandedPage.kt has what that stage required'
+
+[[row]]
+id = "s2177_fun_bandlabelrect"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt'
+must_contain = 'fun bandLabelRect'
+reason = 'from s2177.sh: clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt has what that stage required'
+
+[[row]]
+id = "s2189_val_scales_listof_0_75_1"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt'
+must_contain = 'val SCALES = listOf\(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0\)'
+regex = true
+reason = 'from s2189.sh: clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt has what that stage required'
+
+[[row]]
+id = "s2189_graph_rotate"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneGraph.kt'
+must_contain = 'graph:rotate'
+reason = 'from s2189.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneGraph.kt has what that stage required'
+
+[[row]]
+id = "s2197_suite_cargo_workspace_n_n_n"
+glob = '.mason/mason.toml'
+must_contain = '(?m)^\[suite\.cargo\-workspace\]\n(?:[^\[\n].*\n|\n)*?fast_command[ \t]*=.*(--lib.*\{project_test\}|\{project_test\}.*--lib)'
+regex = true
+reason = 'from s2197.sh: .mason/mason.toml has what that stage required'
+
+[[row]]
+id = "s2198_ci_jobs_6"
+glob = '.mason/mason.toml'
+must_contain = '(?sm)\A(?:.*?^ci_jobs = ){6}'
+regex = true
+reason = 'from s2198.sh: .mason/mason.toml has what that stage required'
+
+[[row]]
+id = "s2202_kinds_len_0_9"
+glob = 'crates/store/src/codec.rs'
+must_not_contain = 'kinds\.len\(\), [0-9]'
+regex = true
+mutate = 'kinds.len(), 9'
+reason = 'from s2202.sh: crates/store/src/codec.rs lacks what that stage required'
+
+[[row]]
+id = "s2202_variants_without_sample"
+glob = 'crates/store/src/codec.rs'
+must_contain = 'variants_without_sample'
+reason = 'from s2202.sh: crates/store/src/codec.rs has what that stage required'
+
+[[row]]
+id = "s2203_pub_fn_only_new_own_files"
+glob = 'crates/daemon/src/scope.rs'
+must_contain = 'pub fn only_new_own_files'
+reason = 'from s2203.sh: crates/daemon/src/scope.rs has what that stage required'
+
+[[row]]
+id = "s2203_only_new_stage_exit_files_changed"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'only new stage/exit files changed; smoke set not added'
+reason = 'from s2203.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s2203_mason_it_modules_it_modules"
+glob = 'crates/daemon/tests/it/main.rs'
+must_contain = '(?m)^mason_it_modules::it_modules!\(\);$'
+regex = true
+reason = 'from s2203.sh: crates/daemon/tests/it/main.rs has what that stage required'
+
+[[row]]
+id = "s2278_mason_it_modules_it_modules"
+glob = 'crates/daemon/tests/it/main.rs'
+must_contain = 'mason_it_modules::it_modules!();'
+reason = 'from s2278.sh: crates/daemon/tests/it/main.rs has what that stage required'
+
+[[row]]
+id = "s2279_fn_a_landed_fix_puts_the"
+glob = 'crates/daemon/tests/it/flaky_probation.rs'
+must_contain = 'fn a_landed_fix_puts_the_quarantine_on_probation'
+reason = 'from s2279.sh: crates/daemon/tests/it/flaky_probation.rs has what that stage required'
+
+[[row]]
+id = "s2279_fn_flakes_before_a_landed_fix"
+glob = 'crates/daemon/src/autoquarantine.rs'
+must_contain = 'fn flakes_before_a_landed_fix_do_not_count'
+reason = 'from s2279.sh: crates/daemon/src/autoquarantine.rs has what that stage required'
+
+[[row]]
+id = "s231_fetching_the_remote"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'fetching the remote'
+reason = 'from s231.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s2312_split_delta"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = '"split-delta|'
+reason = 'from s2312.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2312_fn_verify_split_delta"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'fn verify_split_delta'
+reason = 'from s2312.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2312_pub_fn_narrow_for_split_delta"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'pub fn narrow_for_split_delta'
+reason = 'from s2312.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s2315_val_kind_string"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt'
+must_contain = 'val kind: String'
+reason = 'from s2315.sh: clients/compose/core/src/main/kotlin/mason/monitor/TaskGraphGeometry.kt has what that stage required'
+
+[[row]]
+id = "s2315_dashpatheffect"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = 'dashPathEffect'
+reason = 'from s2315.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
+id = "s2315_dashpatheffect_2"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneGraph.kt'
+must_contain = 'dashPathEffect'
+reason = 'from s2315.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneGraph.kt has what that stage required'
+
+[[row]]
+id = "s2340_mason_lan_doctor_json"
+glob = 'crates/cli/src/main.rs'
+must_contain = 'mason lan doctor \[--json\]'
+regex = true
+reason = 'from s2340.sh: crates/cli/src/main.rs has what that stage required'
+
+[[row]]
+id = "s2340_lan_doctor"
+glob = 'crates/cli/src/main.rs'
+must_contain = '"/lan/doctor"'
+reason = 'from s2340.sh: crates/cli/src/main.rs has what that stage required'
+
+[[row]]
+id = "s2340_lan_doctor_get_crate_lan_doctor"
+glob = 'crates/daemon/src/http/pairing.rs'
+must_contain = '"/lan/doctor", get(crate::lan_doctor::doctor)'
+reason = 'from s2340.sh: crates/daemon/src/http/pairing.rs has what that stage required'
+
+[[row]]
+id = "s2340_pub_async_fn_doctor"
+glob = 'crates/daemon/src/lan_doctor.rs'
+must_contain = 'pub async fn doctor'
+reason = 'from s2340.sh: crates/daemon/src/lan_doctor.rs has what that stage required'
+
+[[row]]
+id = "s2340_include_concat_env_out_dir_daemon"
+glob = 'crates/daemon/src/lib.rs'
+must_contain = '(?m)^include!\(concat!\(env!\("OUT_DIR"\),\ "/daemon_mods\.rs"\)\);$'
+regex = true
+reason = 'from s2340.sh: crates/daemon/src/lib.rs has what that stage required'
+
+[[row]]
+id = "s2340_daemon_mods"
+glob = 'crates/daemon/src/lib.rs'
+must_contain = '(?m)^daemon_mods!\(\);$'
+regex = true
+reason = 'from s2340.sh: crates/daemon/src/lib.rs has what that stage required'
+
+[[row]]
+id = "s2340_lan_doctor_2"
+glob = 'docs/install.md'
+must_contain = 'lan doctor'
+reason = 'from s2340.sh: docs/install.md has what that stage required'
+
+[[row]]
+id = "s2347_pinned_pubkey_rw_a_za_z0"
+glob = 'scripts/install.sh'
+must_contain = '(?m)^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$'
+regex = true
+reason = 'from s2347.sh: scripts/install.sh has what that stage required'
+
+[[row]]
+id = "s2365_navbutton_add_project"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt'
+must_not_contain = 'NavButton("+", "add-project"'
+reason = 'from s2365.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt lacks what that stage required'
+
+[[row]]
+id = "s2365_navbutton_newprojectwords_pickerentry_new_projec"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt'
+must_not_contain = 'NavButton\(NewProjectWords.pickerEntry, "new-project"'
+regex = true
+mutate = 'NavButton(NewProjectWords.pickerEntry, "new-project"'
+reason = 'from s2365.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt lacks what that stage required'
+
+[[row]]
+id = "s2365_navbutton_newprojectwords_addexistingbutton_add"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt'
+must_contain = 'NavButton\(NewProjectWords.addExistingButton, "add-project"'
+regex = true
+reason = 'from s2365.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt has what that stage required'
+
+[[row]]
+id = "s2365_navbutton_newprojectwords_newprojectbutton_new_p"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt'
+must_contain = 'NavButton\(NewProjectWords.newProjectButton, "new-project"'
+regex = true
+reason = 'from s2365.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt has what that stage required'
+
+[[row]]
+id = "s2365_addexistingbutton_add_existing_project"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/NewProject.kt'
+must_contain = 'addExistingButton = "Add Existing Project"'
+reason = 'from s2365.sh: clients/compose/core/src/main/kotlin/mason/monitor/NewProject.kt has what that stage required'
+
+[[row]]
+id = "s2365_newprojectbutton_new_project"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/NewProject.kt'
+must_contain = 'newProjectButton = "New Project"'
+reason = 'from s2365.sh: clients/compose/core/src/main/kotlin/mason/monitor/NewProject.kt has what that stage required'
+
+[[row]]
+id = "s2373_feature_phone_tab_layout"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.phone-tab-layout\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_pad_split_layout"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.pad-split-layout\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_phone_landscape_split"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.phone-landscape-split\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_phone_compact_pages"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.phone-compact-pages\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_phone_chats_screen"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.phone-chats-screen\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_phone_task_page"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.phone-task-page\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_pad_keyboard_pointer"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.pad-keyboard-pointer\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_feature_pad_release_actions"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.pad-release-actions\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_ipad_tab_layout"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[ipad\.tab\-layout\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_ipad_landscape_split"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[ipad\.landscape\-split\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_ipad_compact_pages"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[ipad\.compact\-pages\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_ipad_chats_screen"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[ipad\.chats\-screen\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_ipad_task_page"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[ipad\.task\-page\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_phone_split_layout"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[phone\.split\-layout\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_phone_keyboard_pointer"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[phone\.keyboard\-pointer\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2373_phone_release_actions"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[phone\.release\-actions\]'
+regex = true
+reason = 'from s2373.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2376_owner_action_card"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/OwnerActionChecklist.kt'
+must_contain = 'owner-action:card:'
+reason = 'from s2376.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/OwnerActionChecklist.kt has what that stage required'
+
+[[row]]
+id = "s2376_fun_codebox"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt'
+must_contain = 'fun CodeBox'
+reason = 'from s2376.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt has what that stage required'
+
+[[row]]
+id = "s2376_codebox"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/ChatView.kt'
+must_contain = 'CodeBox('
+reason = 'from s2376.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/ChatView.kt has what that stage required'
+
+[[row]]
+id = "s2376_codebox_2"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/InstructionsDialog.kt'
+must_contain = 'CodeBox('
+reason = 'from s2376.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/InstructionsDialog.kt has what that stage required'
+
+[[row]]
+id = "s2376_owneraction_tasktext"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'OwnerAction.taskText'
+regex = true
+reason = 'from s2376.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2376_feature_owner_action_cards"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature.owner-action-cards\]'
+regex = true
+reason = 'from s2376.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2378_filtercheck_resolve"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'filtercheck::resolve'
+reason = 'from s2378.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s2394_taskgraphstripview"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_not_contain = 'TaskGraphStripView'
+reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt lacks what that stage required'
+
+[[row]]
+id = "s2394_taskgraphstripview_2"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_not_contain = 'TaskGraphStripView'
+reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt lacks what that stage required'
+
+[[row]]
+id = "s2394_minitaskgraph_model"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'MiniTaskGraph(model)'
+reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2402_already_hold_these_values"
+glob = 'crates/daemon/src/releases/githost.rs'
+must_not_contain = 'already hold these values'
+reason = 'from s2402.sh: crates/daemon/src/releases/githost.rs lacks what that stage required'
+
+[[row]]
+id = "s2411_known_red_max"
+glob = '.mason/landing.toml'
+must_contain = 'known_red_max'
+reason = 'from s2411.sh: .mason/landing.toml has what that stage required'
+
+[[row]]
+id = "s2411_known_red_max_2"
+glob = 'crates/landing/src/config.rs'
+must_contain = 'known_red_max'
+reason = 'from s2411.sh: crates/landing/src/config.rs has what that stage required'
+
+[[row]]
+id = "s2411_first_error"
+glob = 'crates/store/src/migrations.rs'
+must_contain = 'first_error'
+reason = 'from s2411.sh: crates/store/src/migrations.rs has what that stage required'
+
+[[row]]
+id = "s2411_known_red_ceiling"
+glob = 'crates/daemon/src/views.rs'
+must_contain = 'known_red_ceiling'
+reason = 'from s2411.sh: crates/daemon/src/views.rs has what that stage required'
+
+[[row]]
+id = "s2411_known_red_14"
+glob = 'schemas/mason.proto'
+must_contain = 'known_red = 14'
+reason = 'from s2411.sh: schemas/mason.proto has what that stage required'
+
+[[row]]
+id = "s2414_tokio_test"
+glob = 'crates/daemon/src/protect.rs'
+must_contain = '#\[tokio::test'
+regex = true
+reason = 'from s2414.sh: crates/daemon/src/protect.rs has what that stage required'
+
+[[row]]
+id = "s2414_removed_exit_check"
+glob = 'crates/daemon/src/protect.rs'
+must_contain = 'removed-exit-check'
+reason = 'from s2414.sh: crates/daemon/src/protect.rs has what that stage required'
+
+[[row]]
+id = "s2414_no_renames"
+glob = 'crates/daemon/src/selfguard.rs'
+must_contain = '--no-renames'
+reason = 'from s2414.sh: crates/daemon/src/selfguard.rs has what that stage required'
+
+[[row]]
+id = "s2414_weakening_scan_advisory"
+glob = 'docs/self-hosting.md'
+must_contain = 'weakening scan (advisory)'
+reason = 'from s2414.sh: docs/self-hosting.md has what that stage required'
+
+[[row]]
+id = "s2415_pub_fn_pin_early_checked"
+glob = 'crates/landing/src/plan.rs'
+must_contain = 'pub fn pin_early_checked'
+reason = 'from s2415.sh: crates/landing/src/plan.rs has what that stage required'
+
+[[row]]
+id = "s2415_pub_fn_pin_single"
+glob = 'crates/landing/src/plan.rs'
+must_contain = 'pub fn pin_single'
+reason = 'from s2415.sh: crates/landing/src/plan.rs has what that stage required'
+
+[[row]]
+id = "s2415_plan_pin_single"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'plan::pin_single'
+reason = 'from s2415.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2416_fn_not_run_only"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'fn not_run_only'
+reason = 'from s2416.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2416_fn_is_exit_runner"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'fn is_exit_runner'
+reason = 'from s2416.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s2416_fn_estimate_serial_s"
+glob = 'crates/daemon/src/exitcov.rs'
+must_contain = 'fn estimate_serial_s'
+reason = 'from s2416.sh: crates/daemon/src/exitcov.rs has what that stage required'
+
+[[row]]
+id = "s2416_suite_exit_scripts_landing_n_n"
+glob = '.mason/mason.toml'
+must_contain = '(?m)^\[suite\.exit\-scripts\-landing\]\n(?:[^\[\n].*\n|\n)*?timeout'
+regex = true
+reason = 'from s2416.sh: .mason/mason.toml has what that stage required'
+
+[[row]]
+id = "s2469_stale_ms"
+glob = 'crates/daemon/src/remote_runs.rs'
+must_contain = 'stale_ms'
+reason = 'from s2469.sh: crates/daemon/src/remote_runs.rs has what that stage required'
+
+[[row]]
+id = "s2469_stuck_min_ms"
+glob = 'crates/daemon/src/restartguard.rs'
+must_contain = 'stuck_min_ms'
+reason = 'from s2469.sh: crates/daemon/src/restartguard.rs has what that stage required'
+
+[[row]]
+id = "s2490_id_rustsec_2026_0620"
+glob = 'deny.toml'
+must_contain = 'id = "RUSTSEC-2026-0620"'
+reason = 'from s2490.sh: deny.toml has what that stage required'
+
+[[row]]
+id = "s2490_id_rustsec_id_rustsec"
+glob = 'deny.toml'
+must_not_contain = '(?s)id = "RUSTSEC-.*id = "RUSTSEC-'
+regex = true
+mutate = 'id = "RUSTSEC-1" id = "RUSTSEC-2"'
+reason = 'from s2490.sh: deny.toml lacks what that stage required'
+
+[[row]]
+id = "s2513_id_id"
+glob = 'deny.toml'
+must_not_contain = '(?s)id = ".*id = "'
+regex = true
+mutate = 'id = "a" id = "b"'
+reason = 'from s2513.sh: deny.toml lacks what that stage required'
+
+[[row]]
+id = "s2513_id_rustsec_2026_0620_reason"
+glob = 'deny.toml'
+must_contain = 'id = "RUSTSEC-2026-0620", *reason = "[^"]+"'
+regex = true
+reason = 'from s2513.sh: deny.toml has what that stage required'
+
+[[row]]
+id = "s2513_channel"
+glob = 'rust-toolchain.toml'
+must_contain = '(?m)^channel *= *"[^"]+"'
+regex = true
+reason = 'from s2513.sh: rust-toolchain.toml has what that stage required'
+
+[[row]]
+id = "s2513_channel_nightly"
+glob = 'rust-toolchain.toml'
+must_not_contain = '(?m)^channel *= *"nightly'
+regex = true
+mutate = 'channel = "nightly"'
+reason = 'from s2513.sh: rust-toolchain.toml lacks what that stage required'
+
+[[row]]
+id = "s2535_graphstrip"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_not_contain = 'GraphStrip('
+reason = 'from s2535.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt lacks what that stage required'
+
+[[row]]
+id = "s2535_taskgraphstrip"
+glob = 'clients/compose/core/src/main/**'
+must_not_contain = 'TaskGraphStrip'
+reason = 'from s2535.sh: clients/compose/core/src/main/** lacks what that stage required'
+
+[[row]]
+id = "s2535_minitaskgraph"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_contain = 'MiniTaskGraph('
+reason = 'from s2535.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
+
+[[row]]
+id = "s2561_feature_standing_approval_n_n_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.standing\-approval\]\n(?:[^\[\n].*\n|\n)*?compose = "done"'
+regex = true
+reason = 'from s2561.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2561_fun_setstandingapproval"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Model.kt'
+must_contain = 'fun setStandingApproval'
+reason = 'from s2561.sh: clients/compose/core/src/main/kotlin/mason/monitor/Model.kt has what that stage required'
+
+[[row]]
+id = "s2561_fun_clearstandingapproval"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Model.kt'
+must_contain = 'fun clearStandingApproval'
+reason = 'from s2561.sh: clients/compose/core/src/main/kotlin/mason/monitor/Model.kt has what that stage required'
+
+[[row]]
+id = "s2561_settings_approvals"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/StandingApproval.kt'
+must_contain = 'Settings > Approvals'
+reason = 'from s2561.sh: clients/compose/core/src/main/kotlin/mason/monitor/StandingApproval.kt has what that stage required'
+
+[[row]]
+id = "s2561_detail_task_always_allow"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt'
+must_contain = 'detail:\$task:always-allow'
+regex = true
+reason = 'from s2561.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt has what that stage required'
+
+[[row]]
+id = "s2561_settings_approvals_grant_project_off"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt'
+must_contain = 'settings:approvals:\$\{grant.project\}:off'
+regex = true
+reason = 'from s2561.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Components.kt has what that stage required'
+
+[[row]]
+id = "s2561_section_approvals"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'Section("Approvals")'
+reason = 'from s2561.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2580_feature_needs_you_question_list_n"
+glob = 'clients/features.toml'
+must_not_contain = '(?m)^\[feature\.needs\-you\-question\-list\]\n(?:[^\[\n].*\n|\n)*?platform_reason'
+regex = true
+mutate = "[feature.needs-you-question-list]\nplatform_reason = 1"
+reason = 'from s2580.sh: clients/features.toml lacks what that stage required'
+
+[[row]]
+id = "s2580_fun_needsyoulist"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'fun NeedsYouList'
+reason = 'from s2580.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2580_fun_needsyouquestions"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'fun NeedsYouQuestions'
+reason = 'from s2580.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2580_needs_attention_needsyoulist_model"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = '"needs_attention" -> NeedsYouList(model)'
+reason = 'from s2580.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2620_pub_fn_prune_selection"
+glob = 'crates/daemon/src/update.rs'
+must_contain = 'pub fn prune_selection'
+reason = 'from s2620.sh: crates/daemon/src/update.rs has what that stage required'
+
+[[row]]
+id = "s2620_quick_check"
+glob = 'crates/daemon/src/update.rs'
+must_contain = 'quick_check'
+reason = 'from s2620.sh: crates/daemon/src/update.rs has what that stage required'
+
+[[row]]
+id = "s2620_prune_backups"
+glob = 'crates/daemon/src/update.rs'
+must_contain = 'prune_backups'
+reason = 'from s2620.sh: crates/daemon/src/update.rs has what that stage required'
+
+[[row]]
+id = "s2620_fn_quick_check"
+glob = 'crates/store/src/lib.rs'
+must_contain = 'fn quick_check'
+reason = 'from s2620.sh: crates/store/src/lib.rs has what that stage required'
+
+[[row]]
+id = "s2621_storeerror_full"
+glob = 'crates/store/src/lib.rs'
+must_contain = 'StoreError::Full'
+reason = 'from s2621.sh: crates/store/src/lib.rs has what that stage required'
+
+[[row]]
+id = "s2621_full_probe_interval_ms"
+glob = 'crates/store/src/lib.rs'
+must_contain = 'FULL_PROBE_INTERVAL_MS'
+reason = 'from s2621.sh: crates/store/src/lib.rs has what that stage required'
+
+[[row]]
+id = "s2621_replay_after_a_failed_append"
+glob = 'crates/store/src/lib.rs'
+must_not_contain = 'replay after a failed append'
+reason = 'from s2621.sh: crates/store/src/lib.rs lacks what that stage required'
+
+[[row]]
+id = "s2625_pub_fn_sweep_remote"
+glob = 'crates/daemon/src/remote.rs'
+must_contain = 'pub fn sweep_remote'
+reason = 'from s2625.sh: crates/daemon/src/remote.rs has what that stage required'
+
+[[row]]
+id = "s2625_pub_fn_run_ref_records"
+glob = 'crates/daemon/src/remote.rs'
+must_contain = 'pub fn run_ref_records'
+reason = 'from s2625.sh: crates/daemon/src/remote.rs has what that stage required'
+
+[[row]]
+id = "s2625_data_dir_join_checks"
+glob = 'crates/daemon/src/remote.rs'
+must_contain = 'data_dir.join\("checks"\)'
+regex = true
+reason = 'from s2625.sh: crates/daemon/src/remote.rs has what that stage required'
+
+[[row]]
+id = "s2628_main"
+glob = 'SECURITY.md'
+must_not_contain = '`main`'
+reason = 'from s2628.sh: SECURITY.md lacks what that stage required'
+
+[[row]]
+id = "s2628_enforced_by"
+glob = 'docs/DESIGN.md'
+must_contain = 'Enforced by'
+reason = 'from s2628.sh: docs/DESIGN.md has what that stage required'
+
+[[row]]
+id = "s2633_export_fails"
+glob = 'docs/ios-testflight.md'
+must_contain = '(?m)^## Export fails'
+regex = true
+reason = 'from s2633.sh: docs/ios-testflight.md has what that stage required'
+
+[[row]]
+id = "s2633_cloud_signing_permission_error"
+glob = 'docs/ios-testflight.md'
+must_contain = 'Cloud signing permission error'
+reason = 'from s2633.sh: docs/ios-testflight.md has what that stage required'
+
+[[row]]
+id = "s2633_no_profiles_for"
+glob = 'docs/ios-testflight.md'
+must_contain = 'No profiles for'
+reason = 'from s2633.sh: docs/ios-testflight.md has what that stage required'
+
+[[row]]
+id = "s2656_t_n_t_7_delete_t"
+glob = 'docs/config/census.tsv'
+must_not_contain = '(?m)^(?:[^\t\n]*\t){7}delete(?:\t|$)'
+regex = true
+mutate = "a\tb\tc\td\te\tf\tg\tdelete"
+reason = 'from s2656.sh: docs/config/census.tsv lacks what that stage required'
+
+[[row]]
+id = "s268_windows_e2e"
+glob = '.github/workflows/release.yml'
+must_contain = '(?m)^  windows-e2e:'
+regex = true
+reason = 'from s268.sh: .github/workflows/release.yml has what that stage required'
+
+[[row]]
+id = "s2754_xcode_version_27_2"
+glob = '.github/actions/ios-setup/action.yml'
+must_contain = 'XCODE_VERSION: "27.2"'
+reason = 'from s2754.sh: .github/actions/ios-setup/action.yml has what that stage required'
+
+[[row]]
+id = "s2754_xcode_xcode_version_app"
+glob = '.github/actions/ios-setup/action.yml'
+must_contain = 'Xcode_${XCODE_VERSION}.app'
+reason = 'from s2754.sh: .github/actions/ios-setup/action.yml has what that stage required'
+
+[[row]]
+id = "s2754_show_sdk_version"
+glob = '.github/actions/ios-setup/action.yml'
+must_contain = 'show-sdk-version'
+reason = 'from s2754.sh: .github/actions/ios-setup/action.yml has what that stage required'
+
+[[row]]
+id = "s2754_itms_90725"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = 'ITMS-90725'
+reason = 'from s2754.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s2754_error_built_with_the_iphoneos"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = '::error::built with the iPhoneOS'
+reason = 'from s2754.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s2760_fn_base_moved_only_by_early"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'fn base_moved_only_by_early'
+reason = 'from s2760.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2760_the_base_moved_only_by"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'the base moved only by'
+reason = 'from s2760.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s2776_skipped"
+glob = 'crates/daemon/src/reopen.rs'
+must_contain = 'SKIPPED'
+reason = 'from s2776.sh: crates/daemon/src/reopen.rs has what that stage required'
+
+[[row]]
+id = "s2776_stacked_forced_or_an_older_daemon"
+glob = 'crates/daemon/src/reopen.rs'
+must_not_contain = 'stacked, forced, or an older daemon'
+reason = 'from s2776.sh: crates/daemon/src/reopen.rs lacks what that stage required'
+
+[[row]]
+id = "s2780_minimal"
+glob = 'crates/definition/src/tiers.rs'
+must_not_contain = '"minimal"'
+reason = 'from s2780.sh: crates/definition/src/tiers.rs lacks what that stage required'
+
+[[row]]
+id = "s2802_covers_the_forced_whole_every_run"
+glob = 'crates/daemon/src/whole_every.rs'
+must_contain = 'covers the forced whole_every run for this batch'
+reason = 'from s2802.sh: crates/daemon/src/whole_every.rs has what that stage required'
+
+[[row]]
+id = "s2814_set_epoch"
+glob = 'crates/scheduler/src/ledger.rs'
+must_contain = 'set_epoch'
+reason = 'from s2814.sh: crates/scheduler/src/ledger.rs has what that stage required'
+
+[[row]]
+id = "s2814_lease_close_external"
+glob = 'crates/daemon/src/http/resources.rs'
+must_contain = 'lease_close_external'
+reason = 'from s2814.sh: crates/daemon/src/http/resources.rs has what that stage required'
+
+[[row]]
+id = "s2814_stale_epoch"
+glob = 'crates/cli/src/resources.rs'
+must_contain = 'stale_epoch'
+reason = 'from s2814.sh: crates/cli/src/resources.rs has what that stage required'
+
+[[row]]
+id = "s2843_crates_daemon_src_suites"
+glob = 'crates/daemon/src/protect.rs'
+must_contain = '"crates/daemon/src/suites/**"'
+reason = 'from s2843.sh: crates/daemon/src/protect.rs has what that stage required'
+
+[[row]]
+id = "s2848_fun_needsyouquestions_n_n_n_owner"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = '(?m)^fun NeedsYouQuestions.*\n(?:(?:[^}\n].*)?\n)*?.*owner_action'
+regex = true
+reason = 'from s2848.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2848_needs_you_open_checklist"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'needs-you:open-checklist:'
+reason = 'from s2848.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2848_feature_owner_action_needs_you_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.owner\-action\-needs\-you\]\n(?:[^\[\n].*\n|\n)*?compose = "done"'
+regex = true
+reason = 'from s2848.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2892_no_newer_build_is_known_yet"
+glob = 'crates/daemon/src/update_plan.rs'
+must_contain = 'no newer build is known yet'
+reason = 'from s2892.sh: crates/daemon/src/update_plan.rs has what that stage required'
+
+[[row]]
+id = "s2903_check_once"
+glob = 'crates/daemon/src/update_plan.rs'
+must_contain = 'check_once'
+reason = 'from s2903.sh: crates/daemon/src/update_plan.rs has what that stage required'
+
+[[row]]
+id = "s2924_taskcard"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt'
+must_contain = 'TaskCard('
+reason = 'from s2924.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt has what that stage required'
+
+[[row]]
+id = "s2924_hosts_cards"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt'
+must_contain = 'Hosts.cards\('
+regex = true
+reason = 'from s2924.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt has what that stage required'
+
+[[row]]
+id = "s2924_hosts_card"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt'
+must_contain = 'hosts:card:'
+reason = 'from s2924.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt has what that stage required'
+
+[[row]]
+id = "s2924_fun_cards"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Hosts.kt'
+must_contain = 'fun cards('
+reason = 'from s2924.sh: clients/compose/core/src/main/kotlin/mason/monitor/Hosts.kt has what that stage required'
+
+[[row]]
+id = "s2924_feature_home_hosts_n_n_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.home\-hosts\]\n(?:[^\[\n].*\n|\n)*?compose = "done"'
+regex = true
+reason = 'from s2924.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s3029_home_needs_you"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_contain = 'home:needs-you'
+reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
+
+[[row]]
+id = "s3029_active_models"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_not_contain = 'Active models'
+reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt lacks what that stage required'
+
+[[row]]
+id = "s3029_feature_home_needs_you_button_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.home\-needs\-you\-button\]\n(?:[^\[\n].*\n|\n)*?android = "done"'
+regex = true
+reason = 'from s3029.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s3029_feature_home_landing_preview_n_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.home\-landing\-preview\]\n(?:[^\[\n].*\n|\n)*?android = "done"'
+regex = true
+reason = 'from s3029.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s3029_feature_home_hosts_n_n_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.home\-hosts\]\n(?:[^\[\n].*\n|\n)*?android = "done"'
+regex = true
+reason = 'from s3029.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s3068_review_found_change_head"
+glob = 'crates/daemon/src/fixagent.rs'
+must_contain = 'review(&found, &change, &head)'
+reason = 'from s3068.sh: crates/daemon/src/fixagent.rs has what that stage required'
+
+[[row]]
+id = "s3068_crate_trustreview_judge"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'crate::trustreview::judge'
+reason = 'from s3068.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s3068_crate_trustreview_judge_2"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'crate::trustreview::judge'
+reason = 'from s3068.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s3070_graph_groups"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = 'graph.groups'
+regex = true
+reason = 'from s3070.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
+id = "s3070_graph_layout"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = 'graph:layout'
+reason = 'from s3070.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
+id = "s3070_graph_group"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = 'graph:group:'
+reason = 'from s3070.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
+id = "s3070_feature_task_graph_board_n_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.task\-graph\-board\]\n(?:[^\[\n].*\n|\n)*?compose = "done"'
+regex = true
+reason = 'from s3070.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s313_return_windows_free_memory_mb"
+glob = 'crates/daemon/src/sched.rs'
+must_not_contain = 'return windows_free_memory_mb'
+reason = 'from s313.sh: crates/daemon/src/sched.rs lacks what that stage required'
+
+[[row]]
+id = "s313_drop_first"
+glob = 'crates/step-host/tests/portable.rs'
+must_not_contain = 'drop(first)'
+reason = 'from s313.sh: crates/step-host/tests/portable.rs lacks what that stage required'
+
+[[row]]
+id = "s470_warning"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = '::warning::'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s470_group_testflight"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = 'group: testflight'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s470_ios_provision_profile_base64"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = 'IOS_PROVISION_PROFILE_BASE64'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s470_string_manual_string"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = '<string>manual</string>'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s470_allowprovisioningupdates"
+glob = '.github/workflows/ios-testflight.yml'
+must_not_contain = 'allowProvisioningUpdates'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml lacks what that stage required'
+
+[[row]]
+id = "s470_make_ios"
+glob = '.github/workflows/ios-testflight.yml'
+must_contain = 'make ios'
+reason = 'from s470.sh: .github/workflows/ios-testflight.yml has what that stage required'
+
+[[row]]
+id = "s474_profile_dev"
+glob = 'Cargo.toml'
+must_contain = '(?m)^\[profile\.dev\]'
+regex = true
+reason = 'from s474.sh: Cargo.toml has what that stage required'
+
+[[row]]
+id = "s474_profile_dev_n_n_n_n"
+glob = 'Cargo.toml'
+must_contain = '(?m)^\[profile\.dev\]\n(?:[^\[\n].*\n|\n)*?debug = "line-tables-only"'
+regex = true
+reason = 'from s474.sh: Cargo.toml has what that stage required'
+
+[[row]]
+id = "s474_profile_dev_package_n_n_n"
+glob = 'Cargo.toml'
+must_contain = '(?m)^\[profile\.dev\.package\."\*"\]\n(?:[^\[\n].*\n|\n)*?debug = false'
+regex = true
+reason = 'from s474.sh: Cargo.toml has what that stage required'
+
+[[row]]
+id = "s476_suite_skip_green"
+glob = 'crates/store/src/migrations.rs'
+must_contain = 'suite_skip_green'
+reason = 'from s476.sh: crates/store/src/migrations.rs has what that stage required'
+
+[[row]]
+id = "s489_prune_task_objects"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'prune_task_objects'
+reason = 'from s489.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s502_syspolicyd_max_pct"
+glob = 'crates/daemon/src/sched.rs'
+must_contain = 'syspolicyd_max_pct'
+reason = 'from s502.sh: crates/daemon/src/sched.rs has what that stage required'
+
+[[row]]
+id = "s525_self_queued"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'self.queued\('
+regex = true
+reason = 'from s525.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s525_signoff"
+glob = 'crates/daemon/src/fixsync.rs'
+must_contain = '--signoff'
+reason = 'from s525.sh: crates/daemon/src/fixsync.rs has what that stage required'
+
+[[row]]
+id = "s554_waits_holders"
+glob = 'crates/daemon/src/sched.rs'
+must_contain = 'waits_holders'
+reason = 'from s554.sh: crates/daemon/src/sched.rs has what that stage required'
+
+[[row]]
+id = "s556_mason_project_reload"
+glob = 'CLAUDE.md'
+must_contain = 'mason project reload'
+reason = 'from s556.sh: CLAUDE.md has what that stage required'
+
+[[row]]
+id = "s556_mason_project_reload_2"
+glob = 'docs/self-hosting.md'
+must_contain = 'mason project reload'
+reason = 'from s556.sh: docs/self-hosting.md has what that stage required'
+
+[[row]]
+id = "s556_do_not_n_kickstart"
+glob = 'CLAUDE.md'
+must_contain = '(?i)do not[^\n]*kickstart'
+regex = true
+reason = 'from s556.sh: CLAUDE.md has what that stage required'
+
+[[row]]
+id = "s556_kickstart_kickstart"
+glob = 'CLAUDE.md'
+must_not_contain = '(?is)kickstart.*kickstart'
+regex = true
+mutate = 'kickstart it'
+reason = 'from s556.sh: CLAUDE.md lacks what that stage required'
+
+[[row]]
+id = "s592_failed_scripts"
+glob = 'scripts/run-exit-scripts.sh'
+must_contain = 'FAILED scripts:'
+reason = 'from s592.sh: scripts/run-exit-scripts.sh has what that stage required'
+
+[[row]]
+id = "s592_exit_fail_n"
+glob = 'scripts/run-exit-scripts.sh'
+must_contain = '(?m)^exit \$fail\n*\z'
+regex = true
+reason = 'from s592.sh: scripts/run-exit-scripts.sh has what that stage required'
+
+[[row]]
+id = "s592_tot_best_wt_i"
+glob = 'scripts/run-exit-scripts.sh'
+must_contain = 'tot[best] += wt[i]'
+reason = 'from s592.sh: scripts/run-exit-scripts.sh has what that stage required'
+
+[[row]]
+id = "s592_owner_i_si"
+glob = 'scripts/run-exit-scripts.sh'
+must_contain = 'owner[i] == si'
+reason = 'from s592.sh: scripts/run-exit-scripts.sh has what that stage required'
+
+[[row]]
+id = "s604_exit_fail"
+glob = 'scripts/run-exit-scripts.sh'
+must_contain = '(?m)^exit \$fail$'
+regex = true
+reason = 'from s604.sh: scripts/run-exit-scripts.sh has what that stage required'
+
+[[row]]
+id = "s629_s469_real_sh"
+glob = 'docs/real-checks.md'
+must_contain = 's469-real.sh'
+reason = 'from s629.sh: docs/real-checks.md has what that stage required'
+
+[[row]]
+id = "s637_mason_no_gui_1_bash_scripts"
+glob = '.github/workflows/ci.yml'
+must_contain = 'MASON_NO_GUI=1 bash scripts/exit/s13.sh'
+reason = 'from s637.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s671_pass_regex_test_ok_0_9"
+glob = '.mason/mason.toml'
+must_contain = "pass_regex = '^test (.+) \\.\\.\\. ok(?: <[0-9.]+s>)?$'"
+reason = 'from s671.sh: .mason/mason.toml has what that stage required'
+
+[[row]]
+id = "s714_timeout_minutes_30"
+glob = '.github/workflows/ci.yml'
+must_contain = 'timeout-minutes: 30'
+reason = 'from s714.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s735_table_remote_runs"
+glob = 'crates/daemon/src/config.rs'
+must_contain = 'table("remote_runs")'
+reason = 'from s735.sh: crates/daemon/src/config.rs has what that stage required'
+
+[[row]]
+id = "s735_would_clash_with_the_git_remote"
+glob = 'crates/daemon/src/config.rs'
+must_contain = 'would clash with the git remote key'
+reason = 'from s735.sh: crates/daemon/src/config.rs has what that stage required'
+
+[[row]]
+id = "s745_b"
+glob = 'crates/daemon/src/suites/**'
+must_not_contain = '{b} && {'
+reason = 'from s745.sh: crates/daemon/src/suites/** lacks what that stage required'
+
+[[row]]
+id = "s745_b_2"
+glob = 'crates/daemon/src/hostedcheck.rs'
+must_not_contain = '{b} && {'
+reason = 'from s745.sh: crates/daemon/src/hostedcheck.rs lacks what that stage required'
+
+[[row]]
+id = "s747_moving_usize"
+glob = 'crates/landing/src/plan.rs'
+must_contain = 'moving: usize'
+reason = 'from s747.sh: crates/landing/src/plan.rs has what that stage required'
+
+[[row]]
+id = "s753_checked_mul"
+glob = 'crates/landing/src/config.rs'
+must_contain = 'checked_mul'
+reason = 'from s753.sh: crates/landing/src/config.rs has what that stage required'
+
+[[row]]
+id = "s774_logs_named_w_s_data_dir"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_contain = 'logs_named\(&w.s.data_dir, "-floor-"\)'
+regex = true
+reason = 'from s774.sh: crates/daemon/tests/it/landing_floor.rs has what that stage required'
+
+[[row]]
+id = "s774_try_wait_for_exact_what_900"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_contain = 'try_wait_for_exact(what, 900, 50, f)'
+reason = 'from s774.sh: crates/daemon/tests/it/landing_floor.rs has what that stage required'
+
+[[row]]
+id = "s775_fn_two_changes_that_merge_cleanly"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_contain = '(?m)^fn two_changes_that_merge_cleanly.*\n(?:(?:[^}\n].*)?\n)*?.*max_size = 2'
+regex = true
+reason = 'from s775.sh: crates/daemon/tests/it/landing_floor.rs has what that stage required'
+
+[[row]]
+id = "s775_fn_two_changes_that_merge_cleanly_2"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_not_contain = '(?m)^fn two_changes_that_merge_cleanly.*\n(?:(?:[^}\n].*)?\n)*?.*window = \\"2s\\"'
+regex = true
+mutate = "fn two_changes_that_merge_cleanly_x() {\n    window = \\\"2s\\\""
+reason = 'from s775.sh: crates/daemon/tests/it/landing_floor.rs lacks what that stage required'
+
+[[row]]
+id = "s796_tier_place"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'tier.place'
+regex = true
+reason = 'from s796.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s802_floor_where"
+glob = 'crates/landing/src/config.rs'
+must_contain = 'floor_where'
+reason = 'from s802.sh: crates/landing/src/config.rs has what that stage required'
+
+[[row]]
+id = "s849_exit_scripts_n_n_s_timeout"
+glob = '.github/workflows/ci.yml'
+must_contain = '(?m)^  exit-scripts:\n(?:(?:    .*)?\n)*?\s*timeout-minutes:'
+regex = true
+reason = 'from s849.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s849_mason_exit_script_limit_s_workflow"
+glob = '.github/workflows/ci.yml'
+must_contain = 'MASON_EXIT_SCRIPT_LIMIT_S.*workflow_dispatch.*3600'
+regex = true
+reason = 'from s849.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s849_s636_9_6_9_0_9"
+glob = 'scripts/exit/weights.txt'
+must_contain = '(?m)^s636 (9[6-9][0-9]|[1-9][0-9]{3,})$'
+regex = true
+reason = 'from s849.sh: scripts/exit/weights.txt has what that stage required'
+
+[[row]]
+id = "s849_s_0_9_0_9_n"
+glob = 'scripts/exit/weights.txt'
+must_contain = '\A(?:s[0-9]+ [0-9]+\n)+\z'
+regex = true
+reason = 'from s849.sh: scripts/exit/weights.txt has what that stage required'
+
+[[row]]
+id = "s883_take_when_granted_d_id_other"
+glob = 'crates/daemon/tests/scheduling.rs'
+must_contain = 'take_when_granted(&d, id, "other session")'
+reason = 'from s883.sh: crates/daemon/tests/scheduling.rs has what that stage required'
+
+[[row]]
+id = "s885_github_workflows_mason_run_yml"
+glob = 'crates/daemon/tests/it/landing_floor.rs'
+must_contain = '.github/workflows/mason-run.yml'
+regex = true
+reason = 'from s885.sh: crates/daemon/tests/it/landing_floor.rs has what that stage required'
+
+[[row]]
+id = "s899_fn_source_n_n_0_12"
+glob = 'crates/daemon/src/remote.rs'
+must_contain = '(?m)fn source\(.*\n(?:.*\n){0,12}?.*token\(\);'
+regex = true
+reason = 'from s899.sh: crates/daemon/src/remote.rs has what that stage required'
+
+[[row]]
+id = "s934_forget_whole_total"
+glob = 'crates/daemon/src/suites/**'
+must_contain = 'forget_whole_total'
+reason = 'from s934.sh: crates/daemon/src/suites/** has what that stage required'
+
+[[row]]
+id = "s946_does_not_build_first_cause"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = 'does not build ({first}{cause})'
+reason = 'from s946.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s989_spawn_red_watch"
+glob = 'crates/daemon/src/daemon.rs'
+must_contain = 'spawn_red_watch'
+reason = 'from s989.sh: crates/daemon/src/daemon.rs has what that stage required'
+
+[[row]]
+id = "s989_redwatch_alerts"
+glob = 'crates/daemon/src/attention.rs'
+must_contain = 'redwatch::alerts'
+reason = 'from s989.sh: crates/daemon/src/attention.rs has what that stage required'
+
+[[row]]
+id = "s989_take_red_notes"
+glob = 'crates/daemon/src/jobs.rs'
+must_contain = 'take_red_notes'
+reason = 'from s989.sh: crates/daemon/src/jobs.rs has what that stage required'
