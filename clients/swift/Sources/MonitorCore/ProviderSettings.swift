@@ -2,6 +2,7 @@
 
 import Foundation
 import MasonProtocol
+import SwiftProtobuf
 
 /// The rules of the Provider settings dialog (task #3314), kept here so the Compose monitor can
 /// mirror them: the row order, names, dropdown entries, read-only effort and override text, and
