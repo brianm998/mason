@@ -109,9 +109,7 @@ fn cargo_reach(m: Option<&CoverageMap>, name: &str, files: &[String]) -> Reach {
     }
     for f in files {
         // A file the map has never seen: nothing measured it.
-        if !m.knows(f) && !m.reads_measured {
-            unknown = true;
-        } else if !m.knows(f) && f.ends_with(".rs") {
+        if !m.knows(f) {
             unknown = true;
         }
     }
