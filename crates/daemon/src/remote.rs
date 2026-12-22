@@ -591,10 +591,12 @@ pub fn build_running(jobs: &[mason_adapters::github::ActionJob]) -> bool {
         .any(|j| is_build_job(&j.name) && j.status == "in_progress")
 }
 
-/// A runner has one of the run's jobs, or had it. Pure.
-fn jobs_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
-    jobs.iter()
-        .any(|j| matches!(j.status.as_str(), "in_progress" | "completed"))
+/// A runner has, or had, the run's `build` job or one of its `run` jobs. Pure.
+fn work_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
+    build_started(jobs)
+        || jobs.iter().any(|j| {
+            is_run_job(&j.name) && matches!(j.status.as_str(), "in_progress" | "completed")
+        })
 }
 
 /// The `build` job has run or is running: its work is not thrown away by a move. Pure.
@@ -3762,14 +3764,14 @@ pub fn execute(
             if let Some(m) = live_move(site, &st.tree_key) {
                 if waited >= m.after.as_millis() as u64
                     && !timed_out
-                    && !build_started(&live.jobs)
+                    && !work_started(&live.jobs)
                 {
                     if let Some(unit) = room_node.reserve(m, now) {
                         // The jobs may be old: read them as they are now, so a run that has
                         // started is not cancelled. Dropping `unit` gives it back.
                         let fresh = match st.run_id {
                             Some(id) => {
-                                live.refresh(site, id, now).is_ok() && !jobs_started(&live.jobs)
+                                live.refresh(site, id, now).is_ok() && !work_started(&live.jobs)
                             }
                             None => true,
                         };
