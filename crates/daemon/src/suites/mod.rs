@@ -740,6 +740,27 @@ pub(crate) fn immune(d: &Daemon, task: TaskId) -> Option<u64> {
         .map(|x| x.0)
 }
 
+/// Starts the line of a result that names no failure of the task's: only flaky or quarantined
+/// tests were set aside. A repay run reads it to keep the debt open instead of sending the task
+/// to develop (#3534).
+const SET_ASIDE_ONLY: &str = "Only flaky or quarantined tests were set aside: ";
+
+/// The [`SET_ASIDE_ONLY`] line, when no test is the task's and every one excused is quarantined
+/// (not merely red at the base). Only a cut-off run gets here: a finished one is classed flaky or
+/// quarantined outright.
+fn set_aside_note(
+    tests: &[String],
+    excused: &[String],
+    flaky: &[String],
+    quarantined: &[String],
+) -> Option<String> {
+    if !tests.is_empty() || excused.iter().any(|t| !quarantined.contains(t)) {
+        return None;
+    }
+    let names: Vec<&str> = flaky.iter().chain(excused).map(String::as_str).collect();
+    (!names.is_empty()).then(|| format!("{SET_ASIDE_ONLY}{}", names.join(", ")))
+}
+
 enum SuiteRun {
     Done {
         outcome: SuiteOutcome,
@@ -2023,14 +2044,16 @@ fn run_suite_credited(
                         if why == RAN_OUT_OF_TIME
                             && timeout_excused(&j.output, &tests, &excused)
                         {
+                            let mut notes = vec![format!(
+                                "{}: excused, ran out of time with only excused tests running or failing: {}",
+                                suite.name,
+                                excused.join(", ")
+                            )];
+                            notes.extend(set_aside_note(&tests, &excused, &flaky, &quarantined));
                             return SuiteRun::Done {
                                 outcome: SuiteOutcome::Excused,
                                 results: excused_results(&suite.name, &j.results),
-                                notes: vec![format!(
-                                    "{}: excused, ran out of time with only excused tests running or failing: {}",
-                                    suite.name,
-                                    excused.join(", ")
-                                )],
+                                notes,
                             };
                         }
                         let mut extra = format!("`{}` is red ({why}).", suite.name);
@@ -2072,6 +2095,10 @@ fn run_suite_credited(
                             extra.push_str(&format!(" {n}."));
                         }
                         extra.push('\n');
+                        if let Some(n) = set_aside_note(&tests, &excused, &flaky, &quarantined) {
+                            extra.push_str(&n);
+                            extra.push('\n');
+                        }
                         // A red that names no test is compared with the base by its first error.
                         let red = failures.is_empty().then(|| {
                             let e = basered::first_error(&j.output);
