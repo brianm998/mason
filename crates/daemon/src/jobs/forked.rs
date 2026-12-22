@@ -304,7 +304,7 @@ fn judged(c: &Ctx, v: Verdict) -> Attempt {
     c.spent.store(v.tokens, Ordering::SeqCst);
     Attempt {
         session: session_of(&v),
-        candidate: v.submission.is_some().then(|| Candidate {
+        candidate: v.submission.is_some().then_some(Candidate {
             green: v.green,
             finished_ms: v.finished_ms,
             patch: v.patch,
