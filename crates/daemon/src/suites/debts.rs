@@ -2840,6 +2840,7 @@ mod tests {
             vec![Known {
                 test: "a::flaky".into(),
                 fix: Some("task #9".into()),
+                ..Default::default()
             }]
         } else {
             vec![]
