@@ -137,15 +137,15 @@ fn a_red_post_land_run_still_holds_admission() {
 fn an_update_still_needs_a_green_commit() {
     let (s, d, _pid) = started("");
     s.push_files(&[("a.txt", "1\n")], "older");
-    let older = sh(&s.repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let older = sh(&s.origin, &["rev-parse", "main"]).trim().to_string();
     s.push_files(&[("a.txt", "2\n")], "newer");
     record(&d, 1_000, "red");
-    let none = update::resolve_green(&d, &s.repo, "main", false);
+    let none = update::resolve_green(&d, &s.origin, "main", false);
     assert!(none.is_err(), "{none:?}");
     d.store
         .put_suite_green("scratch", "cargo-workspace", &older, 1, 1)
         .unwrap();
-    let (commit, passed) = update::resolve_green(&d, &s.repo, "main", false).unwrap();
+    let (commit, passed) = update::resolve_green(&d, &s.origin, "main", false).unwrap();
     assert_eq!(commit, older, "{passed:?}");
     assert!(passed.iter().any(|p| p.contains("is newer but")), "{passed:?}");
 }
