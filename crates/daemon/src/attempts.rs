@@ -6,7 +6,6 @@
 
 use crate::daemon::Daemon;
 use crate::roundbudget::{signature, Round, SAME};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -179,7 +178,7 @@ pub(crate) const KEPT_FILE: &str = "alt-kept";
 
 /// What one attempt came to once its session ended and, for a submission, its tests did.
 /// Kept in the task's folder, so a restarted daemon neither runs nor judges it again.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Verdict {
     /// The submit call it ended with; `None` when it submitted nothing.
     pub submission: Option<(String, Value)>,
@@ -193,7 +192,7 @@ pub struct Verdict {
 }
 
 /// What one attempt did, as the choice keeps it for the record.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct Did {
     pub submitted: bool,
     pub green: bool,
@@ -202,7 +201,7 @@ pub struct Did {
 
 /// The attempt that was kept, written before the task's branch is changed: a daemon that stops
 /// anywhere after this finishes the same choice.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Choice {
     /// 0 is attempt A, 1 is attempt B.
     pub winner: usize,
@@ -214,7 +213,72 @@ pub struct Choice {
     pub lost_proposals: Vec<Value>,
 }
 
+impl Verdict {
+    fn to_json(&self) -> Value {
+        json!({
+            "tool": self.submission.as_ref().map(|s| &s.0),
+            "args": self.submission.as_ref().map(|s| &s.1),
+            "head": self.head,
+            "green": self.green,
+            "finished_ms": self.finished_ms,
+            "patch": self.patch,
+            "tokens": self.tokens,
+            "proposals": self.proposals,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Verdict> {
+        Some(Verdict {
+            submission: v["tool"]
+                .as_str()
+                .map(|t| (t.to_string(), v["args"].clone())),
+            head: v["head"].as_str()?.to_string(),
+            green: v["green"].as_bool()?,
+            finished_ms: v["finished_ms"].as_u64()?,
+            patch: v["patch"].as_str()?.to_string(),
+            tokens: v["tokens"].as_u64()?,
+            proposals: v["proposals"].as_array()?.clone(),
+        })
+    }
+}
+
 impl Choice {
+    fn to_json(&self) -> Value {
+        let attempts: Vec<Value> = self
+            .attempts
+            .iter()
+            .map(|a| json!({"submitted": a.submitted, "green": a.green, "tokens": a.tokens}))
+            .collect();
+        json!({
+            "winner": self.winner,
+            "promoted": self.promoted,
+            "kept": self.kept.to_json(),
+            "attempts": attempts,
+            "lost_proposals": self.lost_proposals,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Choice> {
+        let attempts = v["attempts"]
+            .as_array()?
+            .iter()
+            .map(|a| {
+                Some(Did {
+                    submitted: a["submitted"].as_bool()?,
+                    green: a["green"].as_bool()?,
+                    tokens: a["tokens"].as_u64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Choice {
+            winner: usize::try_from(v["winner"].as_u64()?).ok()?,
+            promoted: v["promoted"].as_bool()?,
+            kept: Verdict::from_json(&v["kept"])?,
+            attempts,
+            lost_proposals: v["lost_proposals"].as_array()?.clone(),
+        })
+    }
+
     pub fn reports(&self) -> Vec<Report> {
         self.attempts
             .iter()
@@ -237,28 +301,25 @@ fn choice_file(dir: &Path, run: u64) -> PathBuf {
     dir.join(format!("attempt-choice-r{run}.json"))
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) {
+fn write_json(path: &Path, value: &Value) {
     let tmp = path.with_extension("tmp");
-    let done = serde_json::to_vec(value)
-        .map_err(std::io::Error::other)
-        .and_then(|b| std::fs::write(&tmp, b))
-        .and_then(|()| std::fs::rename(&tmp, path));
+    let done = std::fs::write(&tmp, value.to_string()).and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = done {
         tracing::warn!("cannot write {}: {e}", path.display());
     }
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 /// `name` is `a` or `b`.
 pub fn verdict(dir: &Path, run: u64, name: &str) -> Option<Verdict> {
-    read_json(&verdict_file(dir, run, name))
+    Verdict::from_json(&read_json(&verdict_file(dir, run, name))?)
 }
 
 pub fn save_verdict(dir: &Path, run: u64, name: &str, v: &Verdict) {
-    write_json(&verdict_file(dir, run, name), v);
+    write_json(&verdict_file(dir, run, name), &v.to_json());
 }
 
 pub fn drop_verdict(dir: &Path, run: u64, name: &str) {
@@ -266,11 +327,11 @@ pub fn drop_verdict(dir: &Path, run: u64, name: &str) {
 }
 
 pub fn choice(dir: &Path, run: u64) -> Option<Choice> {
-    read_json(&choice_file(dir, run))
+    Choice::from_json(&read_json(&choice_file(dir, run))?)
 }
 
 pub fn save_choice(dir: &Path, run: u64, c: &Choice) {
-    write_json(&choice_file(dir, run), c);
+    write_json(&choice_file(dir, run), &c.to_json());
 }
 
 /// The second attempt while its round runs, for `mason task show`.
