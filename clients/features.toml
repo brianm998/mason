@@ -652,11 +652,10 @@ platform_reason = "The iPhone and iPad get the Project view in a follow-up; the 
 [feature.project-problem-fix]
 description = "Beside every red problem line of a project card a button that follows the problem's diagnosis: Fix (nobody is on it; starts a strongest-tier diagnosis), Diagnosing… with the elapsed time (opens the diagnosis session page: subject, model, state, live transcript, the card when ready, Talk to it), Make fixes (a sheet with the agent's plan, evidence and options; a code change offers File tasks, Fix now with standard agents and Fix now with the strongest agent, each with its model and the recommended route marked) and the fix task's number while a fix is under way"
 swift = "done"
-compose = "todo"
+compose = "done"
 ios = "todo"
-android = "todo"
-android_reason = "The Android phone gets the problem buttons in the Compose and Android follow-up"
-platform_reason = "The Mac monitor has them first; the Compose desktop, iPhone, iPad and Android phone follow"
+android = "done"
+platform_reason = "The iPhone and iPad follow the Mac, Compose desktop and Android phone"
 
 [feature.tracker-state]
 description = "The landing page shows one tracker line per project: off (with the config path to add [tracker] to), polling with imported, ignored, unchanged and waiting-for-a-slot counts, or stopped with the reason"
@@ -1458,6 +1457,14 @@ compose = "done"
 ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
+
+[feature.provider-settings]
+description = "A gear in the upper right of the LLM Providers page opens a Provider settings dialog (full screen on the phone), one tab per account in priority order: the name (SetProviderLabel), Pause or Resume and the sessions stepper, and Models MASON uses (\"shared by every <adapter> account\"): the nine tier-level cells grouped under deep, light and strong plus diagnose and repeat diagnose, MASON's name with a ? popover of the tier's uses and last-7-days counts, an arrow, and a ? popover of the model's description, context window and tokens beside a dropdown of the adapter's models (SetTierModel), the effort read-only, a project's own override read-only and linking to that project's settings, cells unused for 30 days dimmed"
+swift = "todo"
+compose = "done"
+ios = "todo"
+android = "done"
+platform_reason = "The Swift monitor and the iOS apps get the same dialog in a separate task"
 
 [feature.provider_move_refusal]
 description = "On a task waiting at a provider limit, Move to another provider is enabled only when the daemon's task row names an account (TaskRow.move_offered) and then says \"Move to <account>\"; otherwise it is disabled and the daemon's reason (TaskRow.move_refusal, or its refusal of a click) sits on that task's row in the attention colour until the next poll"

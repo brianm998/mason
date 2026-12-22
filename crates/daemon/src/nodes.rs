@@ -1170,10 +1170,11 @@ pub fn wanted_needs(d: &Daemon, cfg: &NodesCfg) -> Vec<String> {
 }
 
 /// The operating system a runner kind (`runs_on = "windows-2022"`) stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Os {
     Windows,
     Linux,
+    #[default]
     Macos,
 }
 
@@ -1207,18 +1208,22 @@ pub fn os_matches(status: &Value, runs_on: Option<&str>) -> bool {
     let Some(want) = runs_on.and_then(os_of) else {
         return true;
     };
+    os_of_status(status) == want
+}
+
+/// The OS a node's status reports; a node that reports none is a Mac.
+pub fn os_of_status(status: &Value) -> Os {
     let has = status["os"]
         .as_str()
         .unwrap_or("macOS")
         .to_ascii_lowercase();
-    let node = if has.contains("windows") {
+    if has.contains("windows") {
         Os::Windows
     } else if has.contains("linux") || has.contains("ubuntu") {
         Os::Linux
     } else {
         Os::Macos
-    };
-    node == want
+    }
 }
 
 /// Does a node with this status have what a run of `suite` needs? The toolchain names the suite
@@ -1935,6 +1940,7 @@ fn rooms_inner(
                 free,
                 warm: s["mirrors"][project].is_object(),
                 die_c: s["thermal"]["die_c"].as_f64().map(|c| c as f32),
+                os: os_of_status(s),
             })
         })
         .collect();

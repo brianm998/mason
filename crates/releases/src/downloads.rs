@@ -206,6 +206,8 @@ pub struct AssetRow {
     /// `(total - before_tracking) - since_tracking`: what falling counts took off.
     pub corrections: i64,
     pub lowered: u64,
+    /// Gains taken in a probable scan sweep: in `since_tracking`, not in the windows.
+    pub suspect: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +225,9 @@ pub struct ReleaseRow {
     pub last_7d: u64,
     pub last_30d: u64,
     pub lowered: u64,
+    /// Gains of a probable scan sweep: in `since_tracking`, not in `last_7d`, `last_30d` or the
+    /// buckets. `sum(buckets) + suspect == since_tracking`.
+    pub suspect: u64,
     pub assets: Vec<AssetRow>,
 }
 
@@ -247,6 +252,8 @@ pub struct Report {
     /// Current totals of the shown releases, by platform.
     pub platforms: [u64; 4],
     pub before_tracking: u64,
+    /// The suspect gains of all shown releases.
+    pub suspect: u64,
     /// The earliest repo tracking start (ms), when there is a snapshot.
     pub tracking_since: Option<u64>,
     pub notes: Vec<String>,
@@ -303,6 +310,60 @@ pub fn date_of(ms: u64, tz_min: i32) -> String {
     ymd(local_day(ms, tz_min))
 }
 
+/// The fewest assets (first seen before the step) a repo needs for a step to be a sweep.
+pub const SWEEP_MIN_ASSETS: usize = 6;
+/// The share (percent) of those assets that must rise at the same poll.
+pub const SWEEP_SHARE_PCT: u64 = 90;
+/// The share (percent) of the risers that must have risen by exactly 1.
+pub const SWEEP_ONE_PCT: u64 = 90;
+
+/// A poll where nearly every asset of a repo rose by one: `(risers, pool)`.
+type Sweep = (usize, usize);
+
+/// The sweep instants of each repo, over all its assets.
+fn find_sweeps(by_asset: &BTreeMap<(&str, u64), Vec<&Snap>>) -> HashMap<(String, u64), Sweep> {
+    let mut at: HashMap<(&str, u64), Vec<(u64, u64)>> = HashMap::new(); // (first_seen, gain)
+    let mut firsts: HashMap<&str, Vec<u64>> = HashMap::new();
+    for ((repo, _), rows) in by_asset {
+        let mut rows = rows.clone();
+        rows.sort_by_key(|s| s.seen_at);
+        let first = rows[0].seen_at;
+        firsts.entry(repo).or_default().push(first);
+        for w in rows.windows(2) {
+            if w[1].count > w[0].count {
+                at.entry((repo, w[1].seen_at))
+                    .or_default()
+                    .push((first, w[1].count - w[0].count));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for ((repo, t), gains) in at {
+        let pool = firsts[repo].iter().filter(|f| **f < t).count();
+        let risers = gains.iter().filter(|(f, _)| *f < t).count();
+        let ones = gains.iter().filter(|(f, g)| *f < t && *g == 1).count();
+        if pool >= SWEEP_MIN_ASSETS
+            && risers as u64 * 100 >= SWEEP_SHARE_PCT * pool as u64
+            && ones as u64 * 100 >= SWEEP_ONE_PCT * risers as u64
+        {
+            out.insert((repo.to_string(), t), (risers, pool));
+        }
+    }
+    out
+}
+
+/// `YYYY-MM-DD HH:MM` of `ms` at offset `tz_min`.
+fn local_stamp(ms: u64, tz_min: i32) -> String {
+    let local = ms as i64 + i64::from(tz_min) * 60_000;
+    let mins = local.div_euclid(60_000).rem_euclid(1440);
+    format!(
+        "{} {:02}:{:02}",
+        ymd(local_day(ms, tz_min)),
+        mins / 60,
+        mins % 60
+    )
+}
+
 /// Totals, tracked gains and buckets from the snapshot rows of one project. `starts` is each
 /// repo's tracking start (its first poll, ms). An asset first seen then keeps its first count
 /// as `before_tracking`; one first seen later is new, so all its downloads are tracked. A step
@@ -321,6 +382,8 @@ pub fn report(
     let mut classes: HashMap<(String, u64), Classified> = HashMap::new();
     let mut buckets: BTreeMap<String, [u64; 4]> = BTreeMap::new();
     let mut notes = vec![];
+    let sweeps = find_sweeps(&by_asset);
+    let mut swept: BTreeMap<(String, u64), u64> = BTreeMap::new();
     for ((repo, _), mut rows) in by_asset {
         rows.sort_by_key(|s| s.seen_at);
         let (first, last) = (rows[0], rows[rows.len() - 1]);
@@ -346,8 +409,12 @@ pub fn report(
         };
         let platform = platform_of(&last.asset_name, &cl.overrides);
         let (mut since, mut lowered, mut d7, mut d30) = (0u64, 0u64, 0u64, 0u64);
-        let steps = rows.iter().skip(usize::from(first.seen_at <= start));
-        for s in steps {
+        let mut suspect = 0u64;
+        let steps = rows
+            .iter()
+            .enumerate()
+            .skip(usize::from(first.seen_at <= start));
+        for (i, s) in steps {
             let step = if s.count >= prev {
                 s.count - prev
             } else {
@@ -356,6 +423,11 @@ pub fn report(
             };
             prev = s.count;
             since += step;
+            if step > 0 && i > 0 && sweeps.contains_key(&(repo.to_string(), s.seen_at)) {
+                suspect += step;
+                *swept.entry((repo.to_string(), s.seen_at)).or_default() += step;
+                continue;
+            }
             if s.seen_at + 7 * DAY_MS > o.as_of {
                 d7 += step;
             }
@@ -393,6 +465,7 @@ pub fn report(
             last_7d: 0,
             last_30d: 0,
             lowered: 0,
+            suspect: 0,
             assets: vec![],
         });
         r.total += total;
@@ -402,6 +475,7 @@ pub fn report(
         r.last_7d += d7;
         r.last_30d += d30;
         r.lowered += lowered;
+        r.suspect += suspect;
         r.assets.push(AssetRow {
             asset_id: last.asset_id,
             name: last.asset_name.clone(),
@@ -411,7 +485,15 @@ pub fn report(
             since_tracking: since,
             corrections,
             lowered,
+            suspect,
         });
+    }
+    for ((repo, t), gained) in swept {
+        let (risers, pool) = sweeps[&(repo, t)];
+        notes.push(format!(
+            "{}: {gained} downloads looked like a scan ({risers} of {pool} assets each rose by 1 in one poll); not counted in last 7/30 days or the buckets",
+            local_stamp(t, o.tz_min)
+        ));
     }
     let mut releases: Vec<ReleaseRow> = rels.into_values().collect();
     releases.sort_by(|a, b| {
@@ -421,8 +503,10 @@ pub fn report(
     });
     let mut platforms = [0u64; 4];
     let mut before_tracking = 0;
+    let mut suspect = 0;
     for r in &releases {
         before_tracking += r.before_tracking;
+        suspect += r.suspect;
         for a in &r.assets {
             platforms[platform_index(a.platform)] += a.total;
         }
@@ -435,6 +519,7 @@ pub fn report(
             .collect(),
         platforms,
         before_tracking,
+        suspect,
         tracking_since: starts.values().copied().min(),
         notes,
     }
@@ -813,5 +898,122 @@ mod tests {
             overrides: vec![],
         };
         assert_eq!(hidden_other(&s, &cl), 1);
+    }
+
+    // ---- probable scan sweeps ----
+
+    /// `n` assets over three releases, each first seen at 12-07 with count 5; then at 12-20
+    /// 02:00 the first `risers` of them go up by `by`.
+    fn sweep_world(n: u64, risers: u64, by: u64) -> Vec<Snap> {
+        let mut v = vec![];
+        for i in 0..n {
+            let (rel, tag) = match i % 3 {
+                0 => (1, "v0.3.13"),
+                1 => (2, "v0.3.8"),
+                _ => (3, "v0.1.0"),
+            };
+            let name = format!("a{i}.pkg");
+            v.push(snap(i + 1, &name, rel, tag, 5, at(2026, 12, 7, 0)));
+            if i < risers {
+                v.push(snap(i + 1, &name, rel, tag, 5 + by, at(2026, 12, 20, 2)));
+            }
+        }
+        v
+    }
+
+    fn run_train(snaps: &[Snap], train: Option<&str>) -> Report {
+        let starts = HashMap::from([("o/r".to_string(), at(2026, 12, 7, 0))]);
+        let cl = |t: &str| Classified {
+            class: ReleaseClass::Train {
+                train: "t".into(),
+                version: t.into(),
+                build: None,
+                legacy: false,
+            },
+            overrides: vec![],
+        };
+        report(
+            snaps,
+            &starts,
+            &cl,
+            &Opts {
+                grain: Grain::Day,
+                other: false,
+                train,
+                release: None,
+                since: 0,
+                as_of: at(2026, 12, 20, 3),
+                tz_min: 0,
+            },
+        )
+    }
+
+    fn sweep_run(snaps: &[Snap]) -> Report {
+        run(
+            snaps,
+            at(2026, 12, 7, 0),
+            Grain::Day,
+            false,
+            at(2026, 12, 20, 3),
+        )
+    }
+
+    #[test]
+    fn a_sweep_step_is_suspect_and_leaves_the_windows() {
+        let r = sweep_run(&sweep_world(24, 24, 1));
+        assert_eq!(r.suspect, 24);
+        assert!(r.buckets.is_empty());
+        let mut total = 0;
+        for x in &r.releases {
+            assert_eq!((x.last_7d, x.last_30d), (0, 0));
+            assert_eq!(x.suspect, x.since_tracking);
+            assert_eq!(x.total, x.before_tracking + x.since_tracking);
+            total += x.total;
+        }
+        assert_eq!(total, 24 * 6);
+        assert_eq!(r.releases.iter().map(|x| x.since_tracking).sum::<u64>(), 24);
+        assert_eq!(
+            r.notes,
+            vec!["2026-12-20 02:00: 24 downloads looked like a scan (24 of 24 assets each rose by 1 in one poll); not counted in last 7/30 days or the buckets"]
+        );
+    }
+
+    #[test]
+    fn a_step_below_the_sweep_share_is_counted() {
+        let r = sweep_run(&sweep_world(24, 8, 1));
+        assert_eq!(r.suspect, 0);
+        assert!(r.notes.is_empty());
+        assert_eq!(r.releases.iter().map(|x| x.last_7d).sum::<u64>(), 8);
+        assert_eq!(r.buckets.iter().map(Bucket::total).sum::<u64>(), 8);
+    }
+
+    #[test]
+    fn a_small_repo_is_never_a_sweep() {
+        let r = sweep_run(&sweep_world(5, 5, 1));
+        assert_eq!(r.suspect, 0);
+        assert_eq!(r.releases.iter().map(|x| x.last_30d).sum::<u64>(), 5);
+    }
+
+    #[test]
+    fn a_sweep_is_found_in_a_train_filtered_view() {
+        let r = run_train(&sweep_world(24, 24, 1), Some("t"));
+        assert_eq!(r.suspect, 24);
+        assert!(r.buckets.is_empty());
+        // A step of more than 1 apiece is demand, not a sweep.
+        let r = run_train(&sweep_world(24, 24, 3), Some("t"));
+        assert_eq!(r.suspect, 0);
+    }
+
+    #[test]
+    fn suspect_plus_buckets_equal_the_tracked_gain() {
+        let mut snaps = sweep_world(12, 12, 1);
+        // A genuine step on one asset a day later.
+        snaps.push(snap(1, "a0.pkg", 1, "v0.3.13", 9, at(2026, 12, 20, 3)));
+        let r = sweep_run(&snaps);
+        let buckets: u64 = r.buckets.iter().map(Bucket::total).sum();
+        let since: u64 = r.releases.iter().map(|x| x.since_tracking).sum();
+        assert_eq!(r.suspect, 12);
+        assert_eq!(buckets, 3);
+        assert_eq!(buckets + r.suspect, since);
     }
 }

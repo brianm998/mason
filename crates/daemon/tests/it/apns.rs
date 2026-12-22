@@ -129,6 +129,21 @@ fn a_push_reaches_owner_devices_with_a_jwt_that_verifies_and_skips_viewers() {
     let phone = register(&d, "phone", "owner", "aabbcc01", "sandbox");
     let _watcher = register(&d, "tv", "viewer", "ddeeff02", "production");
     pause(&d);
+    // The daemon's own notifier ticks too and a tick that finds another one running returns at
+    // once, so the test's ticks may all be skipped while that one is still posting: wait for the
+    // POST and for its delivery row (written after it) instead of reading them straight away.
+    wait_for("the push to be delivered and recorded", 120, || {
+        notify::tick(&d);
+        let sent = !seen.lock().unwrap().is_empty();
+        sent && d.store.alerts(true).unwrap().iter().any(|a| {
+            a.key == "paused::all"
+                && d.store
+                    .deliveries_for(&a.key, a.since)
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.channel == "apns" && r.ok)
+        })
+    });
     for _ in 0..3 {
         notify::tick(&d);
     }
