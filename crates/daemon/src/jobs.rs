@@ -10332,6 +10332,11 @@ fn started(c: &Ctx, suffix: &str, k: u32) -> bool {
     c.d.cfg.hosts_dir().join(id).join("host.kv").exists()
 }
 
+/// Stop what a step whose host died left running (only what that host recorded).
+pub(crate) fn reap_lost(dir: &Path) {
+    mason_step_host::registry::reap_leftovers(dir, mason_step_host::registry::LEFTOVER_GRACE);
+}
+
 /// One run of a step's command, `what` in what it says (`` `test` ``, or
 /// `` `test`'s build ``), told that it holds `held`.
 fn run_command_once(
@@ -10586,10 +10591,13 @@ fn run_command_on(
     let rec = match result {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => Unfinished::Lost(Box::new(rep)),
                 Err(_) => Unfinished::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => return Err(format!("cannot collect the command's result: {e}").into()),
     };

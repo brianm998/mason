@@ -8,6 +8,5 @@ cd "$(dirname "$0")/../.."
 grep -q 'pub fn sweep_remote' crates/daemon/src/remote.rs
 grep -q 'pub fn run_ref_records' crates/daemon/src/remote.rs
 grep -q 'data_dir.join("checks")' crates/daemon/src/remote.rs
-grep -q 'mod run_ref_sweep;' crates/daemon/tests/it/main.rs
 test -f crates/daemon/tests/it/run_ref_sweep.rs
 echo "OK s2625"

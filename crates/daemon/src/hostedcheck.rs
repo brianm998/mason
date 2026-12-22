@@ -2530,6 +2530,7 @@ fn collect_placed(
     let rec = match rec {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
+            crate::jobs::reap_lost(&dir);
             return Err("the check was lost (its host died); run it again".into());
         }
         Err(e) => return Err(format!("cannot collect the check's result: {e}")),

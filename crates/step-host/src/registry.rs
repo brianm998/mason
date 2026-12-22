@@ -868,6 +868,7 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
     }
     let host = info.host_pid;
     let dir_s = dir.display().to_string();
+    let host_known_dead = !host_may_be_running(dir, &info);
     if host > 1
         && host != own
         && host != own_pg
@@ -878,7 +879,112 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
         note_kill(dir, who, 9);
         out.host_killed = signal_process(host, Signal::Kill).is_ok();
     }
+    if out.host_killed || host_known_dead {
+        if out.host_killed {
+            // Give the kill a moment to take effect before looking for leftovers.
+            for _ in 0..200 {
+                if !host_may_be_running(dir, &info) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        reap_leftovers(dir, LEFTOVER_GRACE);
+    }
     out
+}
+
+/// Whether the host of `dir` may still be running: its pid is alive, is not a zombie, and is a
+/// step host started for this directory (a pid another process has taken over is not). Unlike
+/// [`host_is_running`] it does not trust a cache, and a start time that does not match the record
+/// is not enough to call a live step host of this directory gone.
+fn host_may_be_running(dir: &Path, info: &HostInfo) -> bool {
+    let pid = info.host_pid;
+    if !pid_alive(pid) || is_zombie(pid) {
+        return false;
+    }
+    let dir_s = dir.display().to_string();
+    proc_command(pid)
+        .is_none_or(|c| c.contains("step-host") && (cfg!(windows) || c.contains(&dir_s)))
+}
+
+/// How long a step's leftover processes get after SIGTERM before SIGKILL.
+pub const LEFTOVER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Record the processes of a step's tree (pid, group, start time) in `dir/tree.kv`.
+pub fn write_tree(dir: &Path, entries: &[mason_platform::process::ProcEntry]) {
+    let mut text = String::new();
+    for e in entries {
+        text.push_str(&format!("{}\t{}\t{}\n", e.pid, e.pgid, e.start));
+    }
+    let tmp = dir.join("tree.tmp");
+    if fs::write(&tmp, text).is_ok() {
+        let _ = fs::rename(&tmp, dir.join("tree.kv"));
+    }
+}
+
+/// The tree recorded by [`write_tree`].
+pub fn read_tree(dir: &Path) -> Vec<mason_platform::process::ProcEntry> {
+    let Ok(text) = fs::read_to_string(dir.join("tree.kv")) else {
+        return vec![];
+    };
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.splitn(3, '\t');
+            Some(mason_platform::process::ProcEntry {
+                pid: w.next()?.parse().ok()?,
+                ppid: 0,
+                pgid: w.next()?.parse().ok()?,
+                start: w.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Stop what a step left running after its host died: every process the host recorded for the
+/// step that is still the same process (same start time, so a reused pid is spared) gets SIGTERM,
+/// and SIGKILL after `grace`. Does nothing while the host is still running (its own stop path
+/// owns the tree), and never touches another step's processes: only `dir`'s record is read.
+/// Returns how many processes were still running.
+pub fn reap_leftovers(dir: &Path, grace: std::time::Duration) -> usize {
+    use mason_platform::process::{read_table, still_running, Signal, TreeSnapshot};
+    let Ok(info) = HostInfo::read(dir) else {
+        return 0;
+    };
+    if info.host_pid <= 1 || host_may_be_running(dir, &info) {
+        return 0;
+    }
+    let recorded = read_tree(dir);
+    if recorded.is_empty() {
+        return 0;
+    }
+    let own = std::process::id();
+    let recorded: Vec<_> = recorded.into_iter().filter(|e| e.pid != own).collect();
+    let live = still_running(&recorded, &read_table());
+    if live.is_empty() {
+        let _ = fs::remove_file(dir.join("tree.kv"));
+        return 0;
+    }
+    let n = live.len();
+    let snap = TreeSnapshot::from_entries(recorded);
+    snap.signal(Signal::Term);
+    let step = std::time::Duration::from_millis(20);
+    let mut waited = std::time::Duration::ZERO;
+    while waited < grace {
+        if still_running(snap.entries(), &read_table()).is_empty() {
+            break;
+        }
+        std::thread::sleep(step);
+        waited += step;
+    }
+    snap.signal(Signal::Kill);
+    let _ = fs::remove_file(dir.join("tree.kv"));
+    eprintln!(
+        "step-host: reaped {n} leftover process(es) of step {} after its host died",
+        dir.file_name()
+            .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
+    );
+    n
 }
 
 /// `reap_dir` for every host under `root`.
