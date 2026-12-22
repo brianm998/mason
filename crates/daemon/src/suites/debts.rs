@@ -1964,12 +1964,18 @@ fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
 }
 
-/// How many scripts a red suite's notes excuse as failing at the base, when every note is such an
-/// excusal and every name excused is a script that never started (`not run: out of time`); 0
+/// The notes that excuse a failure (`<suite>: excused, <why>: <tests>`). The others beside them
+/// only say where the suite ran or what it took from an earlier run, and decide nothing.
+fn excusals(notes: &[String]) -> impl Iterator<Item = &String> {
+    notes.iter().filter(|n| n.contains(": excused, "))
+}
+
+/// How many scripts a red suite's notes excuse as failing at the base, when every excusal is of
+/// that kind and every name excused is a script that never started (`not run: out of time`); 0
 /// otherwise.
 fn only_unrun_excused(notes: &[String]) -> usize {
     let mut names: Vec<String> = vec![];
-    for n in notes {
+    for n in excusals(notes) {
         let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) else {
             return 0;
         };
@@ -3155,6 +3161,50 @@ mod paid_flake_tests {
             format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
         ];
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    /// `notes` with what a run on GitHub that resumed an earlier one adds around them (#3512).
+    fn hosted(notes: &[String]) -> Vec<String> {
+        let mut v = n("cw: 8151 test(s) already green on this tree, not run again");
+        v.extend_from_slice(notes);
+        v.extend(n("cw: ran on GitHub (ubuntu-latest), run http://x/1, picked up after 6 s"));
+        v
+    }
+
+    #[test]
+    fn where_a_suite_ran_does_not_change_what_its_excusals_pay() {
+        let quarantined = hosted(&n("cw: excused, quarantined: x::y"));
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &quarantined));
+        assert_eq!(quarantined_names(&quarantined), vec!["x::y"]);
+
+        let base = format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK);
+        for owed in [
+            vec![],
+            n(&base),
+            n("cw: excused, ran out of time with only excused tests running or failing: t::u"),
+            vec!["cw: excused, quarantined: x::y".to_string(), base.clone()],
+        ] {
+            let notes = hosted(&owed);
+            assert!(
+                !paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scripts_that_never_started_are_counted_wherever_the_suite_ran() {
+        let unrun = format!(
+            "cw: {}abc): s1 (not run: out of time; 3 left)",
+            evidence::BASE_EXCUSED_MARK
+        );
+        assert_eq!(only_unrun_excused(&n(&unrun)), 1);
+        assert_eq!(only_unrun_excused(&hosted(&n(&unrun))), 1);
+        // A script that ran and failed, a quarantine, or no excusal at all is not that.
+        let failed = format!("cw: {}abc): s2", evidence::BASE_EXCUSED_MARK);
+        assert_eq!(only_unrun_excused(&hosted(&n(&failed))), 0);
+        assert_eq!(only_unrun_excused(&hosted(&[unrun, "cw: excused, quarantined: x::y".into()])), 0);
+        assert_eq!(only_unrun_excused(&hosted(&[])), 0);
     }
 
     #[test]
