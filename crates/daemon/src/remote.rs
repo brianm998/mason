@@ -4848,7 +4848,7 @@ pub fn jobs_of(suite: Option<&mason_testing::Suite>, cmd: &str) -> u32 {
 /// executor, not for a slot here).
 pub fn node_units_of(nid: &str) -> std::collections::BTreeMap<String, u32> {
     let real = crate::place::wait_for(nid).unwrap_or(nid);
-    if real.is_empty() {
+    if real.is_empty() || real == crate::place::AWAITS_APPROVAL {
         Default::default()
     } else {
         std::collections::BTreeMap::from([(crate::nodes::resource(real), 1)])

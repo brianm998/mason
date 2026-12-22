@@ -868,6 +868,11 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
+        rm::Executor::Node { nid, .. }
+            if crate::place::wait_for(&nid) == Some(crate::place::AWAITS_APPROVAL) =>
+        {
+            crate::place::WAITS_FOR_WORKFLOW_APPROVAL.to_string()
+        }
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
         rm::Executor::Node { nid, name } => {
             // A `build` or `unit` check says whether its node already held the project (#1677).
@@ -1499,6 +1504,10 @@ pub(crate) fn execute_on_node(
 ) -> (Result<crate::remote::Outcome, crate::remote::Fail>, u32) {
     use crate::remote as rm;
     let id = rs.id.as_str();
+    // Before the split: its shards must reach neither a node nor GitHub (#3737).
+    if let Err(e) = crate::node_exec::allowed_on_a_node(d, Some(nid), rs) {
+        return (Err(e), 1);
+    }
     let split = node_split_plan(d, spec, project, rs, nid);
     // The check holds one unit of the node, and every shard it runs there is a job of the node:
     // it holds a unit for each shard that runs at once, as many as the broker has free (the

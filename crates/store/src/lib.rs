@@ -4313,6 +4313,19 @@ impl Store {
         })
     }
 
+    /// Forget every base profile of `suite` that is not green, and give how many went. Green
+    /// rows and the partial rows of ordinary runs stay.
+    pub fn drop_red_baseline_profiles(&self, suite: &str) -> Result<usize, StoreError> {
+        let s = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM baselines WHERE suite = ?1 AND complete = 1
+                 AND (red != 0 OR vacuous != 0 OR build_error != '')",
+                params![s],
+            )
+        })
+    }
+
     /// The profile of a suite at a base commit, if one was recorded with every field.
     pub fn baseline_profile(
         &self,
