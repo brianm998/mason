@@ -8,6 +8,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 cd "$t"; git init -q .; mkdir -p scripts/exit
 cp "$here/scripts/run-exit-scripts.sh" scripts/
+cp "$here/scripts/cargo-only.sh" scripts/  # the runner asks it for each passing script's manifest rows
 printf 'exit 0\n' > scripts/exit/s01.sh
 printf 'exit 1\n' > scripts/exit/s02.sh
 printf 'exit 1\n' > scripts/exit/s03.sh

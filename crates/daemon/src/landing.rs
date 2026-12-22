@@ -606,6 +606,28 @@ pub fn post_land_selection(
     (picked, owed)
 }
 
+/// The suites of a post-land run that are red on the base: those that name a test or script
+/// that ran and failed, and those that did not compile, which names none. Scripts that never
+/// started, and a red with no failing test named, are no result (#3552).
+fn post_land_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<String> {
+    r.failed
+        .iter()
+        .filter(|s| {
+            r.failing.get(*s).is_some_and(|t| !t.is_empty())
+                || (!r.unfinished_without_failure(s) && did_not_compile(&r.notes, s))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Do the run's notes for `suite` say its build failed?
+fn did_not_compile(notes: &[String], suite: &str) -> bool {
+    let head = format!("{suite}: ");
+    notes.iter().filter(|n| n.starts_with(&head)).any(|n| {
+        n.contains("could not compile") || n.contains(&format!("Building `{suite}` failed"))
+    })
+}
+
 /// A green post-land run: the tests it passed are no longer red on the base.
 fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
     for (suite, passed) in &r.passed {
@@ -18203,8 +18225,9 @@ impl Runner {
             return;
         }
         let ladder = &self.cfg.ladder;
-        // Rung 1: a red that does not come back is not the landing's.
-        if ladder.contains(&Rung::RerunFailed) {
+        // Rung 1: a red that does not come back is not the landing's. A red in which nothing
+        // ran and failed is run once again whatever the ladder says (#3552).
+        if ladder.contains(&Rung::RerunFailed) || post_land_red(&r).is_empty() {
             match self.run_at(def, &suites, &tip, log_dir, &label("-rerun")) {
                 Some(again) if again.network.is_some() => return,
                 Some(again) if again.green => {
@@ -18242,14 +18265,31 @@ impl Runner {
                 &results,
             );
         }
-        // A suite that only ran out of time is "not run", not red: no hold, no task, no bisect.
-        // Its scripts continue on the next post-land run, or stay owed as debts (#3388).
-        let real_red = crate::outside_push::real_red(&r);
+        // Only what ran and failed is red (#3388, #3552): otherwise the run is unfinished, with
+        // no hold, no task and no bisect. Its scripts continue on the next post-land run, or
+        // stay owed as debts.
+        let real_red = post_land_red(&r);
         if real_red.is_empty() {
+            let left = r.failed.iter().cloned().collect::<Vec<_>>().join(", ");
             tracing::info!(
                 batch = last_batch,
-                "post-land suites only ran out of time: not red, no hold"
+                "post-land run unfinished ({left}): no test ran and failed, no hold"
             );
+            if let Ok(rows) = d.store.batches(Some(&p.id), 500) {
+                if let Some(row) = rows.iter().find(|b| b.id == last_batch) {
+                    let note = format!("{}; post-land unfinished: {left}", row.note);
+                    let _ = d.store.set_batch(
+                        last_batch,
+                        &row.phase,
+                        &row.landed,
+                        &row.parked,
+                        &note,
+                        &row.head,
+                        true,
+                        now_ms(),
+                    );
+                }
+            }
             return;
         }
         // Rung 3: several landings were folded into the run; find the first red one.
