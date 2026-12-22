@@ -282,6 +282,7 @@ mod tests {
             free: 1,
             warm: true,
             die_c: None,
+            ..Default::default()
         }
     }
 

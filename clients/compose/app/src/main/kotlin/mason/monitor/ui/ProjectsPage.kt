@@ -66,6 +66,8 @@ internal fun ProjectCardsGrid(model: MonitorModel, cards: List<ProjectCard>) {
             dismissButton = { TextButton(onClick = { model.confirmReleaseSetup(false) }, modifier = Modifier.testTag("releases-setup-no")) { Text("No") } },
         )
     }
+    ProblemSheetHost(model)
+    ProblemSheetHost(model)
     val width = LandingCards.defaultWidth(MasonTokens.sizeSidebarWidth.toDouble()).dp
     FlowRow(
         Modifier.fillMaxWidth().testTag("projects:cards"),
@@ -102,7 +104,9 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                 Text(c.project, style = theme.title())
                 c.selfLabel?.let { Text(it, style = theme.small(color = theme.muted)) }
             }
-            if (c.healthLine.isNotEmpty()) {
+            if (c.problems.isNotEmpty()) {
+                ProblemRows(model, c)
+            } else if (c.healthLine.isNotEmpty()) {
                 Text(
                     c.healthLine,
                     style = theme.body(color = if (c.healthLevel == "error") theme.attention else theme.slow).copy(fontWeight = FontWeight.SemiBold),
@@ -138,6 +142,9 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
                     Text("Building ${c.releaseProgress}", style = theme.small(color = theme.muted), modifier = Modifier.testTag("project-card:release-progress:${c.project}"))
                 } else if (c.releaseLatest.isNotEmpty()) {
                     Text("Latest ${c.releaseLatest}", style = theme.small(color = theme.muted))
+                }
+                if (c.releasesLoading) {
+                    Text("Loading…", style = theme.small(color = theme.muted), modifier = Modifier.testTag("project-card:release-loading:${c.project}"))
                 }
                 if (c.setUpReleases && model.canAct) {
                     OutlinedButton(onClick = { model.openReleaseSetupFor(c.project) }, modifier = Modifier.testTag("project-card:setup-releases:${c.project}")) { Text("Set up releases") }

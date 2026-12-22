@@ -109,6 +109,7 @@ fn node_placement_snapshots_busy_pool_and_history_before_the_run() {
         free: 1,
         warm: false,
         die_c: None,
+        ..Default::default()
     });
     let decision = place::decide(&facts);
     batch_suite::placed(d, "scratch", "b77-r", "cargo", &decision);

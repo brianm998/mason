@@ -91,6 +91,16 @@ pub fn is_idle_note(message: &str) -> bool {
     message.starts_with(IDLE_NOTE)
 }
 
+/// Latest step activity, excluding the daemon's own observations. Health counts answered
+/// polls while a job runs. The restart guard always requires a change.
+pub(crate) fn life_ms(progress: &[mason_core::progress::Progress], count_polls: bool) -> Option<u64> {
+    progress
+        .iter()
+        .filter(|p| !is_idle_note(&p.message))
+        .map(|p| if count_polls { p.alive_ms() } else { p.last_change_ms() })
+        .max()
+}
+
 /// The reason a silent test step's automatic restart is recorded with.
 pub const SILENT_REASON: &str = "silent test step: no run open and no wait, restarted";
 
@@ -143,30 +153,6 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         if !is_silent(&facts.live, &facts.waiting) {
             continue;
         }
-        // Say what the step was waiting for, before it starts again.
-        let suite = d
-            .progress_of_task(t.id)
-            .into_iter()
-            .map(|p| p.step)
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| "test".into());
-        let quiet_min = now.saturating_sub(run.started_at.0) / 60_000;
-        // The last progress line, so a wrong restart can be told from a hung host (#3189).
-        let last = d
-            .progress_of_task(t.id)
-            .into_iter()
-            .map(|p| p.message)
-            .find(|m| !m.is_empty())
-            .map(|m| format!("; last progress: {m}"))
-            .unwrap_or_default();
-        if let Some(id) = w.open_run(t.id) {
-            d.progress_report(id, |p, at| {
-                p.set_message(
-                    &format!("{IDLE_NOTE}{suite}; step open {quiet_min} min{last}"),
-                    at,
-                )
-            });
-        }
         let ask = crate::http::RetryAsk {
             to: Some("test".into()),
             seen: Some(crate::http::latest_run(w, TaskId(t.id.0))),
@@ -182,6 +168,27 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
                 done.push(t.id.0);
             }
             Err((_, e)) => {
+                let reason = e.0["error"].as_str().unwrap_or("unknown restart error");
+                crate::attention::intervene(
+                    d, "silent_restart_refused", Some(t.id), "daemon", &run.name, reason,
+                );
+                // Only annotate the original run. A change that raced the guard must stay visible.
+                d.progress_report(run.id, |p, at| {
+                    if !is_idle_note(&p.message)
+                        && now.saturating_sub(p.last_change_ms()) < d.cfg.health.limits.host_silent_ms
+                    {
+                        return mason_core::progress::Change::None;
+                    }
+                    let suite = if p.step.is_empty() { "test" } else { &p.step };
+                    let quiet_min = now.saturating_sub(run.started_at.0) / 60_000;
+                    let last = if p.message.is_empty() || is_idle_note(&p.message) {
+                        String::new()
+                    } else {
+                        format!("; last progress: {}", p.message)
+                    };
+                    let note = format!("{IDLE_NOTE}{suite}; step open {quiet_min} min{last}");
+                    p.set_message(&format!("{note}; restart refused: {reason}"), at)
+                });
                 tracing::warn!(task = t.id.0, error = %e.0["error"], "silent test restart refused");
             }
         }

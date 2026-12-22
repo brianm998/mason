@@ -40,6 +40,7 @@ pub fn facts_for_suite(
             free: u32::MAX,
             warm: false,
             die_c: None,
+            ..Default::default()
         }],
         coordinator_only,
         host_os: Os::Macos,

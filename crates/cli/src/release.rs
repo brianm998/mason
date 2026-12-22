@@ -659,13 +659,20 @@ fn n(v: &Value) -> u64 {
 
 /// The closing line of every downloads view.
 fn tracking_line(r: &Value) -> String {
-    match r["tracking_since"].as_str() {
+    let mut o = match r["tracking_since"].as_str() {
         Some(d) => format!(
             "tracking since {d}; {} downloads before tracking\n",
             n(&r["before_tracking"])
         ),
         None => "no downloads recorded yet\n".into(),
+    };
+    if n(&r["suspect"]) > 0 {
+        o.push_str(&format!(
+            "{} probable scan downloads not counted above\n",
+            n(&r["suspect"])
+        ));
     }
+    o
 }
 
 fn platform_line(r: &Value) -> String {
@@ -1150,6 +1157,18 @@ mod tests {
             "buckets": [{"start": "2026-11-30", "macos": 2, "windows": 0, "linux": 0,
                 "other": 0, "total": 2}],
             "notes": []})
+    }
+
+    #[test]
+    fn the_downloads_table_names_the_suspect_count() {
+        let mut r = canned();
+        assert!(!format_downloads(&r).contains("probable scan"));
+        r["suspect"] = json!(24);
+        r["notes"] = json!(["2026-12-20 02:07: 24 downloads looked like a scan"]);
+        let t = format_downloads(&r);
+        let line = "24 probable scan downloads not counted above\n";
+        let (at, note) = (t.find(line), t.find("note: "));
+        assert!(at.is_some() && at < note, "{t}");
     }
 
     #[test]

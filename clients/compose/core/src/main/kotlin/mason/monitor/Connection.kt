@@ -169,6 +169,7 @@ class MonitorConnection(
             Page.Home, Page.Section("cpu"), Page.Section("disk") -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY; views += ViewKind.TASK_GRAPH }
             Page.Graph -> views += ViewKind.TASK_GRAPH
             Page.Timeline -> views += ViewKind.TIMELINE
+            is Page.Diagnosis -> {}
             Page.Hosts -> { views += ViewKind.CPU_HISTORY; views += ViewKind.DISK_HISTORY }
             Page.Projects -> { views += ViewKind.PROJECTS; views += ViewKind.LANDING }
             Page.Pipeline -> views += ViewKind.EDITOR
@@ -185,8 +186,11 @@ class MonitorConnection(
         if (ViewKind.RELEASES !in views) views += ViewKind.RELEASES
         // The pause dialog asks for what it would cover, for its one project, only while it is open.
         val pause = model.testingPauseAsk
+        // A diagnosis page, or the Make fixes sheet once its diagnosis is stored, asks for that diagnosis.
+        val diagnosis = model.diagnosisSubscription
+        if (diagnosis != null) views += ViewKind.DIAGNOSIS
         if (pause != null) views += ViewKind.TESTING_PAUSE_OPTIONS
-        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, projects = if (pause != null && model.project.isEmpty()) listOf(pause.project) else emptyList(), task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L, graph_layout = if (model.page == Page.Graph) model.graphLayout.wire else ""))
+        return ClientMessage(subscribe = Subscribe(views = views, project = model.project, projects = if (pause != null && model.project.isEmpty()) listOf(pause.project) else emptyList(), task = task, release = release, editor_step = model.editorStep, cpu_span_ms = model.cpuSpan.ms, disk_span_ms = model.diskSpan.ms, row_bodies = model.search.wantsRowBodies, session = model.ownerSessionDialog ?: 0L, downloads_by = model.downloadsBy, downloads_other = model.downloadsOther, timeline_span_ms = if (model.page == Page.Timeline) model.timelineSpanMs else 0L, graph_layout = if (model.page == Page.Graph) model.graphLayout.wire else "", diagnosis = diagnosis.orEmpty()))
     }
     }
 

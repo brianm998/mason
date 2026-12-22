@@ -134,11 +134,7 @@ fn mask_hashes(line: &str) -> String {
 /// answered poll counts (`alive_ms`); with none, only a real change does, so a host that answers
 /// but runs nothing is not kept looking alive.
 pub(crate) fn silence_ms(progress: &[mason_core::progress::Progress], running: bool, in_state_ms: u64, now: u64) -> u64 {
-    progress
-        .iter()
-        .filter(|p| !crate::never_polled::is_idle_note(&p.message))
-        .map(|p| if running { p.alive_ms() } else { p.last_change_ms() })
-        .max()
+    crate::never_polled::life_ms(progress, running)
         .map_or(in_state_ms, |at| now.saturating_sub(at))
 }
 

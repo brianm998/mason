@@ -982,7 +982,7 @@ impl AccountJobs {
 }
 
 fn job_is_macos(j: &mason_adapters::github::ActionJob) -> bool {
-    j.labels.iter().any(|l| l.starts_with("macos"))
+    j.labels.iter().any(|l| is_macos(l))
 }
 
 impl AccountJobs {
@@ -4790,13 +4790,12 @@ const SHARD_RERUNS: u32 = 2;
 
 // ---- runner pools (#700) ----------------------------------------------------------------------
 
-/// Is this a macOS runner? (`macos-14`, `macos-latest`, a `macos-*-xlarge`.) GitHub counts macOS
-/// jobs separately: at most 5 at once on the free plan.
+/// Is this a macOS runner? (`macos-14`, `macos-latest`, a `macos-*-xlarge`, and the macOS images
+/// named after their Xcode: `xcode-27`, `xcode-27-xlarge`.) GitHub counts macOS jobs separately:
+/// at most 5 at once on the free plan.
 pub fn is_macos(runs_on: &str) -> bool {
-    runs_on
-        .trim()
-        .trim_matches(['[', ']', '"'])
-        .starts_with("macos")
+    let label = runs_on.trim().trim_matches(['[', ']', '"']);
+    label.starts_with("macos") || label.starts_with("xcode-")
 }
 
 /// What a remote run holds while it is out: one `gha` unit per job, and with a macOS runner one
@@ -12758,6 +12757,8 @@ mod tests {
         assert!(!u.contains_key("gha-macos"));
         assert_eq!(units_for("macos-latest", 3)["gha-macos"], 3);
         assert!(is_macos("[\"macos-14\"]") && !is_macos("ubuntu-latest"));
+        assert_eq!(units_for("xcode-27", 1)["gha-macos"], 1);
+        assert!(is_macos("[\"xcode-27-xlarge\"]"));
     }
 
     #[test]
@@ -13850,6 +13851,22 @@ mod tests {
                 "CLI Build",
                 ".github/workflows/cli.yml",
                 jobs(2, "in_progress", "macos-14"),
+            )],
+        )]);
+        let mut seen = AccountJobs::default();
+        let other = seen.poll(&[source(&api, "o/star", &[])], 1);
+        assert_eq!((other.gha(), other.macos()), (2, 2));
+    }
+
+    #[test]
+    fn a_job_on_an_xcode_image_counts_as_macos() {
+        let api = fake(vec![(
+            "o/star",
+            vec![(
+                1,
+                "CLI Build",
+                ".github/workflows/cli.yml",
+                jobs(2, "in_progress", "xcode-27"),
             )],
         )]);
         let mut seen = AccountJobs::default();

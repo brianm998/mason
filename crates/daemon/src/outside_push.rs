@@ -49,6 +49,8 @@ pub struct Ran {
     pub tip: String,
     pub suites: Vec<String>,
     pub green: bool,
+    /// Only time ran out. The watch still owes this range a verdict.
+    pub unfinished: bool,
     /// The fix tasks of a red run, one per error signature, each once.
     pub fixes: Vec<u64>,
 }
@@ -84,7 +86,7 @@ fn error_of(test: &str, lines: &[&str]) -> String {
 }
 
 /// `tests` grouped by how they failed: `(error, tests)` in order of first appearance. A test whose
-/// output has no block of its own takes `fallback` (the run's first error). Errors count as the
+/// output has no block of its own takes `fallback` (the suite's first error). Errors count as the
 /// same when [`basered::normalise`] reads them alike (numbers and paths do not tell them apart).
 pub fn signatures(tests: &[String], output: &str, fallback: &str) -> Vec<(String, Vec<String>)> {
     let lines: Vec<&str> = output.lines().collect();
@@ -161,10 +163,7 @@ fn suite_notes(notes: &[String], suite: &str) -> Vec<String> {
 pub fn real_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<String> {
     r.failed
         .iter()
-        .filter(|s| {
-            let not_run = r.timed_out.contains(*s) || r.unfinished.contains_key(*s);
-            !not_run || r.failing.get(*s).is_some_and(|f| !f.is_empty())
-        })
+        .filter(|s| !r.unfinished_without_failure(s))
         .cloned()
         .collect()
 }
@@ -179,7 +178,6 @@ pub fn record_red(
     r: &crate::suites::OverRun,
 ) -> Vec<u64> {
     let now = now_ms();
-    let output = r.notes.join("\n");
     let mut fixes: Vec<u64> = vec![];
     for suite in &real_red(r) {
         if r.timed_out.contains(suite) {
@@ -197,7 +195,9 @@ pub fn record_red(
             .unwrap_or_default();
         // The run's notes are one entry per suite, led by its name: a suite takes its own first
         // error, never another suite's.
-        let fallback = crate::base_fix_once::first_error(&suite_notes(&r.notes, suite));
+        let notes = suite_notes(&r.notes, suite);
+        let output = notes.join("\n");
+        let fallback = crate::base_fix_once::first_error(&notes);
         let tests = if tests.is_empty() {
             vec!["build".to_string()]
         } else {
@@ -398,9 +398,14 @@ fn watch(
         save(&w);
         return None;
     };
+    w.tries = 0;
+    if ran.unfinished {
+        // Keep the old tip and the elapsed grace so the next pass continues this range.
+        save(&w);
+        return Some(ran);
+    }
     w.last = tip.clone();
     w.noticed = None;
-    w.tries = 0;
     if ran.green {
         d.landing.clear(pid, ALERT_KEY);
         w.alert = None;

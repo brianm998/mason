@@ -57,6 +57,7 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         Text("Loading projects…", Modifier.padding(16.dp))
         return
     }
+    PhoneProblemSheet(model)
     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         for (p in cards) {
             val c = p.content
@@ -70,7 +71,8 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             Modifier.clickable { model.showProject(c.project); onOpen(Page.Home) },
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
-                        if (c.healthLine.isNotEmpty()) Text(c.healthLine, style = MaterialTheme.typography.bodyMedium)
+                        if (c.problems.isNotEmpty()) PhoneProblemRows(model, c, onOpen)
+                        else if (c.healthLine.isNotEmpty()) Text(c.healthLine, style = MaterialTheme.typography.bodyMedium)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             for (t in c.tiles) {
                                 Surface(

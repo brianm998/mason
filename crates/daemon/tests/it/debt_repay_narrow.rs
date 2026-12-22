@@ -113,7 +113,7 @@ fn world(
     let refs: Vec<(&str, &str)> = all.iter().map(|(a, b)| (*a, b.as_str())).collect();
     s.push_files(&refs, "project setup");
     before_start(&s);
-    let d = s.start();
+    let d = s.start_with(|c| c.debt_pay = mason_daemon::config::DebtPay::Repay);
     World {
         _s: s,
         d,

@@ -67,6 +67,7 @@ fun MainPane(model: MonitorModel, modifier: Modifier = Modifier) {
             Page.Projects -> ProjectsPage(model)
             Page.Hosts -> HostsPage(model)
             is Page.Section -> SectionPage(model, p.name)
+            is Page.Diagnosis -> DiagnosisPage(model, p.id)
         }
       }
         // While the panel is hidden the toggle floats where the panel's edge would be.

@@ -149,6 +149,7 @@ fn summary(t: Option<&TrainNumbers>) -> pb::DownloadsSummary {
         total: t.total,
         last_7d: t.last_7d,
         last_30d: t.last_30d,
+        suspect: t.suspect,
         daily_30: daily,
         as_of_ms: t.as_of,
         tracking_since_ms: t.tracking_since,
@@ -193,7 +194,16 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         .find(|p| p.name == project)
         .map(|p| p.id);
     let downloads = snap.as_ref().and_then(|s| s.downloads.clone());
-    let Some(snap) = snap.filter(|s| !s.trains.is_empty() || s.error.is_some()) else {
+    // No snapshot yet: the state is not read, which is not the same as "no release.toml".
+    let Some(snap) = snap else {
+        return pb::ReleasesView {
+            project: project.into(),
+            setup: pb::SetupState::SetupUnspecified as i32,
+            problem: "release state not read yet".into(),
+            ..Default::default()
+        };
+    };
+    let Some(snap) = Some(snap).filter(|s| !s.trains.is_empty() || s.error.is_some()) else {
         return pb::ReleasesView {
             project: project.into(),
             setup: pb::SetupState::SetupNone as i32,
@@ -233,7 +243,10 @@ pub fn project_releases(
     open: impl FnOnce() -> Option<Vec<(&'static str, String)>>,
 ) -> pb::ReleasesView {
     let v = releases_view(w, project, snap);
-    if !v.trains.is_empty() || v.setup != pb::SetupState::SetupNone as i32 {
+    if !v.trains.is_empty()
+        || (v.setup != pb::SetupState::SetupNone as i32
+            && v.setup != pb::SetupState::SetupUnspecified as i32)
+    {
         return v;
     }
     match open() {

@@ -183,6 +183,7 @@ fn release_card(
     let configured = v.setup == mason_protocol::SetupState::SetupConfigured as i32;
     let mut out = ProjectReleaseCard {
         configured,
+        known: v.setup != mason_protocol::SetupState::SetupUnspecified as i32,
         ..Default::default()
     };
     let mut latest_id = 0;

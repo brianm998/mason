@@ -597,6 +597,9 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             }
             spec.ci = Some(ci);
         } else if spec.kind == "ci" {
+            if ci.at.is_some() && ci.max_defer_ms.is_none() {
+                ci.max_defer_ms = Some(crate::ci_schedule::DEFAULT_MAX_DEFER_MS);
+            }
             if !ci.suites.is_empty() {
                 return Err(format!("{at} `suites` belongs to `kind = \"suites\"`"));
             }
@@ -1308,6 +1311,19 @@ env = { CORPUS = "/mnt/nas" }
     }
 
     #[test]
+    fn an_at_schedule_reads_the_default_max_defer() {
+        let get = |body: &str| {
+            let doc: DocumentMut = format!("[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\n{body}")
+                .parse()
+                .unwrap();
+            parse("p", &doc).unwrap()[0].ci.clone().unwrap().max_defer_ms
+        };
+        assert_eq!(get("at = \"01:00\"\n"), Some(3 * 3_600_000));
+        assert_eq!(get("at = \"01:00\"\nmax_defer = \"5h\"\n"), Some(5 * 3_600_000));
+        assert_eq!(get("when_quiet = \"30m\"\n"), None);
+    }
+
+    #[test]
     fn max_defer_is_read_on_a_ci_schedule_only() {
         let head = "[schedule.a]\nkind = \"ci\"\nworkflow = \"a.yml\"\nat = \"01:00\"\n";
         let get = |extra: &str| {
@@ -1316,7 +1332,10 @@ env = { CORPUS = "/mnt/nas" }
         };
         let ok = get("max_defer = \"4h\"\n").unwrap();
         assert_eq!(ok[0].ci.clone().unwrap().max_defer_ms, Some(4 * 3_600_000));
-        assert_eq!(get("").unwrap()[0].ci.clone().unwrap().max_defer_ms, None);
+        assert_eq!(
+            get("").unwrap()[0].ci.clone().unwrap().max_defer_ms,
+            Some(crate::ci_schedule::DEFAULT_MAX_DEFER_MS)
+        );
         assert!(get("max_defer = \"10s\"\n").is_err());
         assert!(get("max_defer = \"never\"\n").is_err());
         let suites: DocumentMut =

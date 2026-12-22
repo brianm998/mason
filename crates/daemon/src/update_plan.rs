@@ -15,7 +15,7 @@
 //!   the off-peak window or a quiet machine; a later normal or urgent update carries it.
 //! - **none**: nothing the daemon or the CLI runs changed. No takeover.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -646,7 +646,6 @@ pub fn decide(cfg: &AutoCfg, i: &DecideInput) -> Verdict {
 pub struct InFlight {
     checks_no_replay: AtomicUsize,
     test_steps: AtomicUsize,
-    ledger_reruns: AtomicUsize,
 }
 
 impl InFlight {
@@ -654,18 +653,12 @@ impl InFlight {
         InFlight {
             checks_no_replay: AtomicUsize::new(0),
             test_steps: AtomicUsize::new(0),
-            ledger_reruns: AtomicUsize::new(0),
         }
     }
 
     /// Held while a `run_check` call runs; only one without a call id counts (#1051).
     pub fn check(&'static self, has_call_id: bool) -> Option<Guard> {
         (!has_call_id).then(|| Guard::new(&self.checks_no_replay))
-    }
-
-    /// Held while a dispatched ledger re-run runs.
-    pub fn ledger_rerun(&'static self) -> Guard {
-        Guard::new(&self.ledger_reruns)
     }
 
     /// Held while a test step runs its suites.
@@ -681,6 +674,25 @@ impl Default for InFlight {
 }
 
 static IN_FLIGHT: InFlight = InFlight::new();
+
+/// Dispatched ledger re-runs per daemon (by address), so daemons sharing a process (tests) do not
+/// count each other's.
+static LEDGER_RERUNS: Mutex<BTreeMap<usize, u32>> = Mutex::new(BTreeMap::new());
+
+/// One ledger re-run count for one daemon, given back when dropped.
+pub struct LedgerRerunGuard(usize);
+
+impl Drop for LedgerRerunGuard {
+    fn drop(&mut self) {
+        let mut m = lock(&LEDGER_RERUNS);
+        if let Some(n) = m.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
 
 /// One count, given back when dropped.
 pub struct Guard(&'static AtomicUsize);
@@ -703,8 +715,10 @@ pub fn check_started(has_call_id: bool) -> Option<Guard> {
 }
 
 /// A dispatched ledger re-run, counted until the guard drops.
-pub fn ledger_rerun_started() -> Guard {
-    IN_FLIGHT.ledger_rerun()
+pub fn ledger_rerun_started(d: &Daemon) -> LedgerRerunGuard {
+    let key = d as *const Daemon as usize;
+    *lock(&LEDGER_RERUNS).entry(key).or_insert(0) += 1;
+    LedgerRerunGuard(key)
 }
 
 pub fn test_step_started() -> Guard {
@@ -717,7 +731,10 @@ pub fn cost_now(d: &Daemon) -> Cost {
         checks_no_replay: IN_FLIGHT.checks_no_replay.load(Ordering::SeqCst) as u32,
         test_steps: IN_FLIGHT.test_steps.load(Ordering::SeqCst) as u32,
         batches: d.landing.busy_projects().len() as u32,
-        ledger_reruns: IN_FLIGHT.ledger_reruns.load(Ordering::SeqCst) as u32,
+        ledger_reruns: lock(&LEDGER_RERUNS)
+            .get(&(d as *const Daemon as usize))
+            .copied()
+            .unwrap_or(0),
         exclusive: d.broker.exclusive_running(),
     }
 }

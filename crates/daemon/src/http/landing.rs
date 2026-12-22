@@ -372,7 +372,7 @@ async fn debts_list(
     let d2 = d.clone();
     let budget = d
         .pool
-        .run(move || crate::repay::current_share(&d2).line())
+        .run(move || crate::repay::budget_line(&d2))
         .await
         .map_err(pool_err)?;
     let d2 = d.clone();

@@ -2,7 +2,8 @@
 
 //! A branch's file list is kept by the branch's and the base's head commits (#2600): building
 //! the same view again starts no `git diff`, and a push to one branch reads only that branch.
-//! Spawns are counted per call site (`mason_landing::git::spawns_per_minute`), never timed.
+//! Spawns are counted per call site on the test's own thread
+//! (`mason_landing::git::spawns_on_this_thread`), never timed.
 
 use crate::support;
 use mason_core::*;
@@ -12,11 +13,7 @@ use std::sync::Arc;
 use support::*;
 
 fn hold_spawns() -> usize {
-    mason_landing::git::spawns_per_minute()
-        .into_iter()
-        .filter(|(at, _)| at.contains("file_hold.rs"))
-        .map(|(_, n)| n)
-        .sum()
+    mason_landing::git::spawns_on_this_thread("file_hold.rs")
 }
 
 fn file(d: &Arc<Daemon>, title: &str, body: &str, explored: bool) -> TaskId {

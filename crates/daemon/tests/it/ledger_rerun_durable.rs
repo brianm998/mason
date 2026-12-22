@@ -85,13 +85,24 @@ fn a_rerun_lost_before_it_ran_is_started_again_once_and_lifts_the_entry() {
 fn a_running_ledger_rerun_is_counted_in_the_takeover_cost() {
     let w = world_rerun(TOML, &[]);
     assert_eq!(update_plan::cost_now(&w.d).ledger_reruns, 0);
-    let g = update_plan::ledger_rerun_started();
+    let g = update_plan::ledger_rerun_started(&w.d);
     let c = update_plan::cost_now(&w.d);
     assert_eq!(c.ledger_reruns, 1);
     assert!(c.total() >= 1, "a takeover waits for it: {c:?}");
     assert!(c.describe().contains("ledger re-run"), "{}", c.describe());
     drop(g);
     assert_eq!(update_plan::cost_now(&w.d).ledger_reruns, 0);
+}
+
+#[test]
+fn a_ledger_rerun_of_one_daemon_is_not_counted_in_another_daemons_cost() {
+    let w = world_rerun(TOML, &[]);
+    let other = world_rerun(TOML, &[]);
+    let g = update_plan::ledger_rerun_started(&other.d);
+    assert_eq!(update_plan::cost_now(&w.d).ledger_reruns, 0);
+    assert_eq!(update_plan::cost_now(&other.d).ledger_reruns, 1);
+    drop(g);
+    assert_eq!(update_plan::cost_now(&other.d).ledger_reruns, 0);
 }
 
 #[test]

@@ -60,7 +60,7 @@ pub fn report_json(project: &str, as_of: Option<u64>, by: Grain, r: &Report) -> 
                 "published": x.published, "total": x.total,
                 "before_tracking": x.before_tracking, "since_tracking": x.since_tracking,
                 "corrections": x.corrections, "last_7d": x.last_7d, "last_30d": x.last_30d,
-                "lowered": x.lowered,
+                "lowered": x.lowered, "suspect": x.suspect,
                 "assets": x.assets.iter().map(|a| json!({
                     "id": a.asset_id, "name": a.name, "platform": platform_name(
                         mason_releases::downloads::platform_index(a.platform)),
@@ -87,7 +87,7 @@ pub fn report_json(project: &str, as_of: Option<u64>, by: Grain, r: &Report) -> 
         "project": project, "as_of": as_of, "by": by.name(),
         "tracking_since": r.tracking_since.map(local_date),
         "releases": releases, "buckets": buckets, "platforms": platforms,
-        "before_tracking": r.before_tracking, "notes": r.notes,
+        "before_tracking": r.before_tracking, "suspect": r.suspect, "notes": r.notes,
     })
 }
 
@@ -271,6 +271,7 @@ pub fn downloads_view(d: &Daemon, project: &str, by: &str, other: bool) -> pb::D
                     last_7d: x.last_7d,
                     last_30d: x.last_30d,
                     lowered: x.lowered,
+                    suspect: x.suspect,
                     assets: x.assets.iter().map(pb_asset).collect(),
                 }
             })
@@ -317,6 +318,7 @@ pub struct TrainNumbers {
     pub total: u64,
     pub last_7d: u64,
     pub last_30d: u64,
+    pub suspect: u64,
     pub daily_30: Vec<u32>,
     pub as_of: u64,
     pub tracking_since: u64,
@@ -360,6 +362,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
             total: one.report.releases.iter().map(|r| r.total).sum(),
             last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
             last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
+            suspect: one.report.suspect,
             daily_30: daily_30(&one.report.buckets, as_of, tz),
             as_of,
             tracking_since: tracking,
@@ -414,6 +417,7 @@ pub fn numbers(d: &Daemon, project: &str) -> Option<Numbers> {
                 total: one.report.releases.iter().map(|r| r.total).sum(),
                 last_7d: one.report.releases.iter().map(|r| r.last_7d).sum(),
                 last_30d: one.report.releases.iter().map(|r| r.last_30d).sum(),
+            suspect: one.report.suspect,
                 daily_30: daily_30(&one.report.buckets, as_of, tz),
                 as_of,
                 tracking_since: tracking,

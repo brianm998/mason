@@ -1388,9 +1388,7 @@ pub(super) fn red_excuse(
     }
     let mut outside: Vec<String> = vec![];
     if !new.is_empty() {
-        let mut sorted = tests.clone();
-        sorted.sort();
-        sorted.dedup();
+        let sorted = mason_store::red_run_names(&tests);
         if row.red_streak < 2 || row.red_tests != sorted.join("\n") {
             return None;
         }

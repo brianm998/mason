@@ -28,6 +28,8 @@ sealed class Page {
     data object Projects : Page()
     /** Nodes, machines, CPU and disk, the same views Home shows (#3056). */
     data object Hosts : Page()
+    /** One diagnosis session (`mason://diagnosis/<id>`, task 3291): live transcript, card, Talk to it. [id] is a number or a `live-..` key. */
+    data class Diagnosis(val id: String) : Page()
     /** A detail page for one section of home: see [sectionNames]. */
     data class Section(val name: String) : Page()
 
@@ -50,6 +52,7 @@ sealed class Page {
             Projects -> "mason://projects"
             Hosts -> "mason://hosts"
             is Section -> "mason://section/$name"
+            is Diagnosis -> "mason://diagnosis/$id"
         }
 
     companion object {
@@ -87,6 +90,7 @@ sealed class Page {
                 "timeline" -> if (rest.isEmpty()) Timeline else null
                 "projects" -> if (rest.isEmpty()) Projects else null
                 "hosts" -> if (rest.isEmpty()) Hosts else null
+                "diagnosis" -> rest.singleOrNull()?.let(::Diagnosis)
                 "section" -> rest.singleOrNull()?.let(::sectionPage)
                 else -> null
             }

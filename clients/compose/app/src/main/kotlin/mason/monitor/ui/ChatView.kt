@@ -135,7 +135,7 @@ internal fun ChoiceMenu(
  * the owner scrolling up stops it; Jump to latest and sending go back down.
  */
 @Composable
-private fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript, modifier: Modifier) {
+internal fun ChatTranscript(model: MonitorModel, session: OwnerSessionTranscript, modifier: Modifier) {
     val theme = LocalTheme.current
     val rows = remember(session.messages) { ChatRows.rows(session.messages) }
     val partial = ChatControls.showsPartial(session)

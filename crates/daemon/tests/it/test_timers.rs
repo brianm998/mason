@@ -107,6 +107,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("daemon_teardown.rs", NOT_LANDING),
     ("deadlock_break.rs", NOT_LANDING),
     ("diagnose_cause.rs", BATCHING),
+    ("downloads_suspect.rs", NOT_LANDING),
     ("downloads_view.rs", NOT_LANDING),
     ("early_land_immune.rs", BATCHING),
     ("editor.rs", LAND_NOW),

@@ -640,8 +640,26 @@ fn shows_diffs(sub: Option<&str>) -> bool {
 type SpawnLog = std::collections::HashMap<(&'static str, u32), Vec<std::time::Instant>>;
 static SPAWNS: std::sync::Mutex<Option<SpawnLog>> = std::sync::Mutex::new(None);
 
+thread_local! {
+    static THREAD_SPAWNS: std::cell::RefCell<std::collections::HashMap<(&'static str, u32), usize>> =
+        std::cell::RefCell::new(Default::default());
+}
+
+/// Git processes started by the calling thread whose call site (`file:line`) contains
+/// `site_contains`. Monotonic, no clock: parallel tests cannot move it.
+pub fn spawns_on_this_thread(site_contains: &str) -> usize {
+    THREAD_SPAWNS.with(|m| {
+        m.borrow()
+            .iter()
+            .filter(|((f, l), _)| format!("{f}:{l}").contains(site_contains))
+            .map(|(_, n)| *n)
+            .sum()
+    })
+}
+
 fn count_spawn(at: &'static std::panic::Location<'static>) {
     SPAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
+    THREAD_SPAWNS.with(|m| *m.borrow_mut().entry((at.file(), at.line())).or_default() += 1);
     let now = std::time::Instant::now();
     let mut g = SPAWNS.lock().unwrap_or_else(|e| e.into_inner());
     let v = g

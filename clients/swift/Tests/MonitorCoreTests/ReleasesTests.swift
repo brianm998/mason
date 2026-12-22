@@ -51,6 +51,12 @@ final class ReleasesTests: XCTestCase {
         XCTAssertEqual(r.reason, "A build of this train is already running.")
     }
 
+    func testGearIsOffWhileStateUnknown() {
+        XCTAssertFalse(Releases.gear(.setupUnspecified).enabled)
+        XCTAssertEqual(Releases.gear(.setupUnspecified).label, "Loading")
+        XCTAssertFalse(MonitorModel().openReleaseSetup(.setupUnspecified, project: "app"))
+    }
+
     func testGearPerSetupState() throws {
         XCTAssertTrue(Releases.gear(.setupConfigured).enabled)
         XCTAssertEqual(Releases.gear(.setupNone).label, "Set up releases")
