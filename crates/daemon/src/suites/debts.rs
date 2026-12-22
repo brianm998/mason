@@ -1961,10 +1961,18 @@ fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool
     match outcome {
         SuiteOutcome::Flaky => true,
         SuiteOutcome::Excused => {
-            !notes.is_empty()
-                && notes.iter().all(|n| {
-                    n.contains(QUARANTINE_NOTE) && !n.contains(evidence::BASE_EXCUSED_MARK)
-                })
+            // Prior passes and runner location are separate notes. Require a
+            // quarantine and reject any other excusal, including base and timeout.
+            let mut quarantined = false;
+            for note in notes {
+                if let Some((_, reason)) = note.split_once(": excused, ") {
+                    match reason.strip_prefix("quarantined: ") {
+                        Some(names) if !names.trim().is_empty() => quarantined = true,
+                        _ => return false,
+                    }
+                }
+            }
+            quarantined
         }
         _ => false,
     }
@@ -2994,6 +3002,22 @@ mod paid_flake_tests {
         let notes = n("cw: excused, quarantined: x::y");
         assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
         assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+    }
+
+    #[test]
+    fn quarantine_with_reused_passes_and_restart_notes_pays() {
+        let mut notes = vec![
+            "cw: 8240 test(s) already green on this tree, not run again".to_string(),
+            "cw: result kept from before the restart (ran on GitHub (ubuntu-latest))".to_string(),
+        ];
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        notes.insert(1, "cw: excused, quarantined: x::y".to_string());
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        notes.push(
+            "cw: excused, ran out of time with only excused tests running or failing: z".into(),
+        );
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
     }
 
     #[test]
