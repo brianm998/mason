@@ -100,7 +100,7 @@ fn a_github_only_suite_has_no_node_room() {
     let (_s, d) = world(ON);
     d.broker.set_pool_units(&nodes::resource(NID), 2);
     d.nodes.seed(NID, "marmot", status(0, false));
-    let mut s = crate::gha_hop::suite(None);
+    let mut s = (*crate::gha_hop::suite(None)).clone();
     // The same suite without the key has room, so the empty answer below is the key's.
     assert!(nodes::best_room(&d, "scratch", Some(&s)).is_some());
     s.github_only = true;
