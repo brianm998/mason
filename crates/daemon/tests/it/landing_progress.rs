@@ -123,18 +123,36 @@ fn five_planned_suites_two_held_for_a_node_read_suite_k_of_5_and_why_they_wait()
         .iter()
         .map(|n| (n.to_string(), "batch".to_string()))
         .collect();
-    bp::plan_suites(b, "suites", &planned);
     let ids: Vec<String> = ["gamma", "delta"]
         .iter()
         .map(|n| format!("b{b}-r1-0-u-{n}"))
         .collect();
-    for id in &ids {
-        mason_daemon::nodewait::set_waiting(id, Some((mason_daemon::nodewait::Why::Full, now())));
-    }
-    let c = line(&w, b).unwrap().current_step.unwrap();
-    for id in &ids {
-        mason_daemon::nodewait::set_waiting(id, None);
-    }
+    // The notes are a process-wide list capped at 64 batches, and tests beside this one in the
+    // binary write batches of their own: a note can be evicted between writing it and reading
+    // it. Write it again and read again until one read finds it; each read is of what was just
+    // written, so this waits for an effect and asserts nothing about speed.
+    let mut found = None;
+    wait_for("the batch's note to be read back", 120, || {
+        bp::plan_suites(b, "suites", &planned);
+        for id in &ids {
+            mason_daemon::nodewait::set_waiting(
+                id,
+                Some((mason_daemon::nodewait::Why::Full, now())),
+            );
+        }
+        let c = line(&w, b).and_then(|l| l.current_step);
+        for id in &ids {
+            mason_daemon::nodewait::set_waiting(id, None);
+        }
+        match c {
+            Some(c) if c.progress.is_some() && !c.waiting.is_empty() => {
+                found = Some(c);
+                true
+            }
+            _ => false,
+        }
+    });
+    let c = found.unwrap();
     let p = c.progress.clone().expect("a figure for the planned suites");
     assert_eq!((p.total, p.unit.as_str()), (5, "suites"), "{c:?}");
     assert!(c.detail.starts_with("suite 1 of 5"), "{c:?}");

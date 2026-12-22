@@ -131,7 +131,9 @@ public struct ProjectCardContent: Equatable, Sendable {
     /// "train version, step" while a release build runs; empty otherwise.
     public var releaseProgress: String
     public var releaseLatest: String
-    /// "Set up releases" when releases are not configured.
+    /// The daemon has not read the project's release state yet: "Loading…", no setup offer.
+    public var releasesLoading: Bool
+    /// "Set up releases" when releases are known not to be configured.
     public var setUpReleases: Bool
     public var showExpress: Bool
     public var expressLabel: String
@@ -160,7 +162,9 @@ public struct ProjectCardContent: Equatable, Sendable {
         releaseProgress = r.inProgress
             ? [r.train, r.version, r.step].filter { !$0.isEmpty }.joined(separator: " · ") : ""
         releaseLatest = r.latest
-        setUpReleases = !r.configured
+        // A card with no release part, or one the daemon marks unknown, is not "unconfigured".
+        releasesLoading = !c.hasRelease || !r.known
+        setUpReleases = !releasesLoading && !r.configured
         showExpress = canAct
         if c.hasTestingPause && c.testingPause.active {
             expressLabel = TestingPauseText.resumeButtonLabel
