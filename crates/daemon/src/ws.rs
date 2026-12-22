@@ -44,7 +44,11 @@ pub async fn handler(
     let principal = principal
         .map(|p| p.0)
         .unwrap_or(mason_core::access::Principal::OwnerLocal);
-    ws.on_upgrade(move |sock| session(d, sock, peer, principal))
+    ws.on_upgrade(move |sock| {
+        let labelled_d = d.clone();
+        let fut = session(d, sock, peer, principal);
+        crate::loop_label::labelled(labelled_d, "ws-session", fut)
+    })
 }
 
 #[derive(Clone)]
@@ -453,11 +457,13 @@ async fn session(
             async move { run_command_as(&d3, c, &principal, &client).await }
         };
         let out = out_tx.clone();
-        tokio::spawn(dispatch_commands(
-            cmd_rx,
-            CONN_COMMANDS_IN_FLIGHT,
-            run,
-            move |r| out.send(Out::Result(r)).is_ok(),
+        let commands = dispatch_commands(cmd_rx, CONN_COMMANDS_IN_FLIGHT, run, move |r| {
+            out.send(Out::Result(r)).is_ok()
+        });
+        tokio::spawn(crate::loop_label::labelled(
+            d.clone(),
+            "ws-commands",
+            commands,
         ));
     }
     // At most one rebuild queued or running; a tick meanwhile only marks it dirty.
@@ -830,7 +836,8 @@ fn spawn_rebuild(
     gen: u64,
 ) {
     let (d, out) = (d.clone(), out.clone());
-    tokio::spawn(async move {
+    let labelled_d = d.clone();
+    let task = async move {
         let d2 = d.clone();
         let res = d
             .view_pool
@@ -842,12 +849,14 @@ fn spawn_rebuild(
             .await
             .map_err(|_| ());
         let _ = out.send(Out::Rebuilt { gen, res });
-    });
+    };
+    tokio::spawn(crate::loop_label::labelled(labelled_d, "ws-rebuild", task));
 }
 
 fn spawn_first(d: &Arc<Daemon>, out: &tokio::sync::mpsc::UnboundedSender<Out>, sub: Sub, gen: u64) {
     let (d, out) = (d.clone(), out.clone());
-    tokio::spawn(async move {
+    let labelled_d = d.clone();
+    let task = async move {
         let d2 = d.clone();
         let res = d
             .view_pool
@@ -858,7 +867,8 @@ fn spawn_first(d: &Arc<Daemon>, out: &tokio::sync::mpsc::UnboundedSender<Out>, s
             .await
             .map_err(|_| ());
         let _ = out.send(Out::First { gen, res });
-    });
+    };
+    tokio::spawn(crate::loop_label::labelled(labelled_d, "ws-first-view", task));
 }
 
 type Kind = std::mem::Discriminant<mason_protocol::view::Body>;
