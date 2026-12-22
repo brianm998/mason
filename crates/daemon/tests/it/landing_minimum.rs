@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Decision 3472: no change lands completely untested. A batch whose tests are skipped, immune
+//! or stopped by Land now still runs the tests its tasks added or edited and the regression set.
+//! Real git, real suites, the real coordinator; nothing here asserts a duration.
+
+use crate::support;
+use mason_core::*;
+use mason_daemon::suites::{ALL_TESTS, LAND_NOW_RUNNING};
+use std::path::{Path, PathBuf};
+use support::lw::*;
+use support::*;
+
+const ONE: &str =
+    "window = \"20m\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const TWO: &str =
+    "window = \"20m\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+
+struct Probe {
+    _dir: tempfile::TempDir,
+    log: PathBuf,
+    hold: PathBuf,
+}
+
+fn probe() -> Probe {
+    let dir = tempfile::tempdir().unwrap();
+    Probe {
+        log: dir.path().join("calls"),
+        hold: dir.path().join("hold"),
+        _dir: dir,
+    }
+}
+
+fn lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// The test names the own-test runs were given.
+fn named(log: &Path) -> Vec<String> {
+    lines(log)
+        .iter()
+        .filter_map(|l| l.strip_prefix("newtests "))
+        .flat_map(|l| l.split_whitespace().map(String::from))
+        .collect()
+}
+
+fn count(log: &Path, what: &str) -> usize {
+    lines(log).iter().filter(|l| *l == what).count()
+}
+
+fn skip(w: &W, t: TaskId, scope: &str) {
+    w.d.store
+        .add_debt(t.0, "scratch", scope, "owner skipped", "brian", false, 0)
+        .unwrap();
+}
+
+fn mark_land_now(w: &W, t: TaskId) {
+    w.d.store
+        .set_landing_flag(t.0, LAND_NOW_RUNNING, "brian", 0, None, None)
+        .unwrap();
+}
+
+fn owes(w: &W, t: TaskId, scope: &str) -> bool {
+    w.d.store
+        .debts(Some(t.0), false)
+        .unwrap()
+        .iter()
+        .any(|x| x.scope == scope)
+}
+
+const EDIT: &str = "#[test]\nfn edited_one() { assert!(true); }\n#[test]\nfn untouched() {}\n";
+
+#[test]
+fn a_skipped_batch_runs_the_tests_its_tasks_changed() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    let t = w.task_with(
+        "skipped",
+        &[
+            ("lib/old.rs", EDIT),
+            ("x/new.rs", "#[test]\nfn added_one() {}\n"),
+        ],
+        |w, t| skip(w, t, "step:test"),
+    );
+    wait_for("it to land", 180, || w.landed(t));
+    let ran = named(&p.log);
+    assert!(ran.contains(&"edited_one".to_string()), "{ran:?}");
+    assert!(ran.contains(&"added_one".to_string()), "{ran:?}");
+    assert!(!ran.contains(&"untouched".to_string()), "{ran:?}");
+    assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
+    // What the owner skipped stays skipped.
+    assert_eq!(count(&p.log, "alpha"), 0, "{:?}", lines(&p.log));
+}
+
+#[test]
+fn an_immune_batch_runs_its_own_tests_and_the_regression_set() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    let t = w.task_with(
+        "immune",
+        &[("x/new.rs", "#[test]\nfn added_one() {}\n")],
+        |w, t| skip(w, t, ALL_TESTS),
+    );
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(named(&p.log), vec!["added_one"]);
+    assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
+    assert_eq!(count(&p.log, "alpha"), 0, "{:?}", lines(&p.log));
+    assert!(owes(&w, t, ALL_TESTS));
+}
+
+#[test]
+fn a_red_own_test_sends_back_only_its_task() {
+    let p = probe();
+    let w = world_minimum(TWO, &p.log, &p.hold);
+    let mk = |title: &str, file: &str, body: &str| {
+        w.task_with(title, &[(file, body)], |w, t| skip(w, t, ALL_TESTS))
+    };
+    let good = mk("good", "x/good.rs", "#[test]\nfn adds_fine() {}\n");
+    let bad = mk("bad", "x/bad.rs", "#[test]\nfn adds_bad() {}\n");
+    wait_for("the failing one to go back", 180, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the other to land", 180, || w.landed(good));
+    let why = w.sent_back(bad).unwrap();
+    assert!(why.contains("adds_bad"), "{why}");
+    assert!(w.sent_back(good).is_none(), "{:?}", w.sent_back(good));
+    assert!(!w.on_main("x/bad.rs"));
+}
+
+#[test]
+fn own_tests_over_the_limit_are_owed_and_not_red() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    // Measured at 700 s: more than the 600 s the own tests of a batch may take.
+    w.d.store
+        .record_test_times(
+            "scratch",
+            "alpha",
+            "",
+            &[("m::adds_bad_slow".to_string(), 700_000)],
+            1,
+        )
+        .unwrap();
+    let t = w.task_with(
+        "slow",
+        &[(
+            "x/slow.rs",
+            "#[test]\nfn adds_bad_slow() {}\n#[test]\nfn adds_fine() {}\n",
+        )],
+        |w, t| skip(w, t, "step:test"),
+    );
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(named(&p.log), vec!["adds_fine"]);
+    assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
+    wait_for("the slow test to be owed", 60, || owes(&w, t, "suite:alpha"));
+}
+
+#[test]
+fn land_now_keeps_results_and_runs_only_the_missing_minimum() {
+    let p = probe();
+    // The regression set runs ahead of `alpha`, which waits until it is stopped.
+    let landing =
+        "window = \"20m\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"regression\", \"alpha\"]\n";
+    std::fs::write(&p.hold, "").unwrap();
+    let w = world_minimum(landing, &p.log, &p.hold);
+    let t = w.task("running", &[("a/new.rs", "#[test]\nfn added_one() {}\n")]);
+    wait_for("alpha to be running", 180, || count(&p.log, "alpha") == 1);
+    assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
+    assert!(named(&p.log).is_empty(), "{:?}", lines(&p.log));
+    mark_land_now(&w, t);
+    wait_for("it to land", 180, || w.landed(t));
+    // The green regression run is kept; only the own test was missing.
+    assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
+    assert_eq!(named(&p.log), vec!["added_one"]);
+    assert_eq!(count(&p.log, "alpha"), 1, "{:?}", lines(&p.log));
+}
+
+#[test]
+fn an_explicit_owner_bypass_is_recorded() {
+    let p = probe();
+    let w = world_minimum("window = \"20m\"\nmax_size = 2\n", &p.log, &p.hold);
+    let t = w.task("emergency", &[("x/bad.rs", "#[test]\nfn adds_bad() {}\n")]);
+    let path = format!("/tasks/{}/land-now", t.0);
+    let call = |who: &str, reason: &str| {
+        crate::newproject::call(
+            &w.d,
+            "POST",
+            who,
+            &path,
+            serde_json::json!({"skip_minimum": true, "reason": reason}),
+        )
+        .0
+    };
+    assert_eq!(call("stranger", "outage"), 403);
+    assert_eq!(call("brian", " "), 400);
+    assert!(w.d.store.landing_flag(t.0).unwrap().is_none());
+    assert_eq!(call("brian", "outage"), 200);
+    wait_for("it to land", 180, || w.landed(t));
+    assert!(named(&p.log).is_empty(), "{:?}", lines(&p.log));
+    assert_eq!(count(&p.log, "regression"), 0, "{:?}", lines(&p.log));
+    let rec = w
+        .d
+        .store
+        .latest_intervention(mason_daemon::suites::MINIMUM_BYPASS, t.0)
+        .unwrap()
+        .expect("recorded");
+    assert_eq!((rec.who.as_str(), rec.reason.as_str()), ("brian", "outage"));
+    wait_for("the tests to be owed", 60, || owes(&w, t, "suite:alpha"));
+}
