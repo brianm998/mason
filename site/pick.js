@@ -86,7 +86,7 @@
   // A missing file is null; the function never substitutes a file for another system.
   function pickAssets(platform, release) {
     var p = platform || { os: "unknown", arch: "unknown" };
-    var out = { status: "none", version: "", build: "", published: "", platform: p, gui: null, cli: null, extras: [] };
+    var out = { status: "none", version: "", build: "", published: "", platform: p, gui: null, cli: null, cards: [], extras: [] };
     if (!release || !release.tag_name) return out;
     var v = versionOf(release);
     out.version = v;
@@ -115,8 +115,8 @@
       if (p.arch !== "arm64") pushAll([find(n.tarMacX64, "Intel .tar.gz")]);
     } else if (p.os === "windows") {
       out.gui = find(n.monWinMsi, "MASON monitor (Windows .msi)");
-      out.cli = find(n.winCliMsi, "CLI and daemon (Windows .msi)");
-      pushAll([find(n.winZip, "CLI and daemon (.zip)")]);
+      out.cli = find(n.winCliMsi, "CLI and daemon preview (Windows .msi)");
+      pushAll([find(n.winZip, "CLI and daemon preview (.zip)")]);
     } else if (p.os === "linux") {
       // The Compose monitor is published for amd64 only; on arm64 there is no GUI file.
       if (p.arch === "x64") {
@@ -136,6 +136,13 @@
       }
     }
     pushAll([find(n.sums, "SHA256SUMS")]);
+    // The cards to show, in order: the monitor first. The Windows daemon cannot run a step yet.
+    var preview = p.os === "windows";
+    out.cards = [
+      { title: "MASON monitor (GUI)", file: out.gui, note: "" },
+      { title: preview ? "CLI and daemon (preview)" : "CLI and daemon", file: out.cli,
+        note: preview ? "Preview: the Windows daemon cannot run pipeline steps yet. The monitor works." : "" }
+    ];
     var found = (out.gui ? 1 : 0) + (out.cli ? 1 : 0);
     var mainExtras = out.extras.filter(function (x) { return x.name !== n.sums; }).length;
     if (found === 2) out.status = "ok";
