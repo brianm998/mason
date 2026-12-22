@@ -594,9 +594,16 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
 }
 
 /// The CI card's reading of the newest push commit, from one request for that commit's runs
-/// (and the jobs of its red runs). `None` when the host could not say: the old reading stays and
-/// goes stale on its own.
-fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) -> Option<crate::ci_card::Reading> {
+/// (and the jobs of its red and cancelled runs). `None` when the host could not say: the old
+/// reading stays and goes stale on its own. `release` are the release trains' workflow files,
+/// whose runs are not the branch's CI.
+fn read_card(
+    src: &dyn Source,
+    r: &rules::Rules,
+    release: &[String],
+    runs: &[ActionsRun],
+    now: u64,
+) -> Option<crate::ci_card::Reading> {
     let Some(newest) = runs
         .iter()
         .filter(|a| a.event == "push")
@@ -614,12 +621,13 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
     };
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
-        never: vec![],
+        never: release.to_vec(),
     };
     let set = src.commit_runs(&newest.sha).ok()?;
     let (mut sha, mut since, mut set) = (newest.sha.clone(), newest.created_ms, set);
     let mut superseded = None;
-    if card_superseded(src, &set, &which) {
+    let mut excused = excused_runs(src, &set, &which)?;
+    if all_excused(&set, &excused, &which) {
         // Only cancelled by a newer push: nothing failed. Read the newest commit whose runs
         // finished any other way; when there is none, the newest stays as read.
         let mut seen = vec![newest.sha.clone()];
@@ -633,13 +641,40 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
             let Ok(prev) = src.commit_runs(&a.sha) else {
                 continue;
             };
-            if card_superseded(src, &prev, &which) {
+            let prev_excused = excused_runs(src, &prev, &which)?;
+            if all_excused(&prev, &prev_excused, &which) {
                 continue;
             }
             superseded = Some(newest.sha.clone());
+            excused = prev_excused;
             (sha, since, set) = (a.sha.clone(), a.created_ms, prev);
             break;
         }
+    }
+    // A cancelled run that did not fail says nothing about the commit: judge the rest. When
+    // nothing would be left the runs stay as read.
+    let mut left_out = vec![];
+    let cancelled = if all_excused(&set, &excused, &which) {
+        vec![]
+    } else {
+        set.retain(|r| !excused.contains(r));
+        workflow_names(excused.iter())
+    };
+    if !cancelled.is_empty() {
+        left_out.push(format!(
+            "cancelled with no failed or timed-out job: {}",
+            cancelled.join(", ")
+        ));
+    }
+    let any_file = crate::releases::ci_read::Which {
+        only: which.only.clone(),
+        never: vec![],
+    };
+    let releases = workflow_names(set.iter().filter(|r| {
+        crate::releases::ci_read::counts(r, &any_file) && !crate::releases::ci_read::counts(r, &which)
+    }));
+    if !releases.is_empty() {
+        left_out.push(format!("release workflows: {}", releases.join(", ")));
     }
     let mut infra = BTreeMap::new();
     for run in crate::releases::ci_read::red_runs(&set, &which) {
@@ -650,6 +685,9 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
     let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
+    }
+    if !left_out.is_empty() {
+        card.line = format!("{} (left out, {})", card.line, left_out.join("; "));
     }
     Some(crate::ci_card::with_full(card, read_card_full(src, runs)))
 }
@@ -681,35 +719,60 @@ fn read_card_full(src: &dyn Source, runs: &[ActionsRun]) -> Option<crate::ci_car
     })
 }
 
-/// Whether the runs that count for a commit were all cancelled and none of them was cut off at
-/// its time limit: a newer push superseded them and nothing failed. The judge for releases
-/// (`judge_runs`) is unchanged; only the card reads this.
-fn card_superseded(
+/// The counted runs of a commit that were cancelled with no failed job and none cut off at its
+/// time limit: a newer push or their own concurrency group stopped them and nothing failed. The
+/// judge for releases (`judge_runs`) still counts them as red; only the card reads this. `None`
+/// when a run's jobs could not be read.
+fn excused_runs(
     src: &dyn Source,
     set: &[CommitRun],
     which: &crate::releases::ci_read::Which,
+) -> Option<Vec<CommitRun>> {
+    let mut out = vec![];
+    for r in set.iter().filter(|r| {
+        crate::releases::ci_read::counts(r, which)
+            && r.status == "completed"
+            && r.conclusion.as_deref() == Some("cancelled")
+    }) {
+        let jobs = match r.id.parse::<u64>() {
+            Ok(id) => src.jobs(id).ok()?,
+            Err(_) => vec![],
+        };
+        // A run that says "cancelled" with a job at its time limit is a timeout.
+        let failed = jobs.iter().any(|j| match j.conclusion.as_deref() {
+            Some("failure" | "timed_out") => true,
+            Some("cancelled") => src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE)),
+            _ => false,
+        });
+        if !failed {
+            out.push(r.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Whether there are counted runs and every one of them is excused: the commit was superseded.
+fn all_excused(
+    set: &[CommitRun],
+    excused: &[CommitRun],
+    which: &crate::releases::ci_read::Which,
 ) -> bool {
-    let mine: Vec<&CommitRun> = set
+    let counted = set
         .iter()
         .filter(|r| crate::releases::ci_read::counts(r, which))
-        .collect();
-    if mine.is_empty()
-        || !mine
-            .iter()
-            .all(|r| r.status == "completed" && r.conclusion.as_deref() == Some("cancelled"))
-    {
-        return false;
+        .count();
+    counted > 0 && counted == excused.len()
+}
+
+/// The workflow names of `runs`, each once.
+fn workflow_names<'a>(runs: impl Iterator<Item = &'a CommitRun>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = vec![];
+    for r in runs {
+        if !out.contains(&r.workflow.as_str()) {
+            out.push(&r.workflow);
+        }
     }
-    // A run that says "cancelled" with a job at its time limit is a timeout, not a supersede.
-    !mine.iter().any(|r| {
-        let Ok(id) = r.id.parse::<u64>() else {
-            return false;
-        };
-        src.jobs(id).unwrap_or_default().iter().any(|j| {
-            j.conclusion.as_deref() == Some("cancelled")
-                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
-        })
-    })
+    out
 }
 
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
@@ -736,7 +799,8 @@ pub fn pass(
         created_ms: a.created_ms,
         conclusion: a.conclusion.clone(),
     });
-    if let Some(card) = read_card(src, r, &runs, now) {
+    let release = crate::releases::commands::release_workflows(p);
+    if let Some(card) = read_card(src, r, &release, &runs, now) {
         saved.card = Some(card);
     }
     let mut recs: Vec<RunRec> = runs
@@ -1976,7 +2040,7 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &runs, 500).unwrap()
+        read_card(&src, &r, &[], &runs, 500).unwrap()
     }
 
     #[test]
