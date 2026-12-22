@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Exit scripts #3790 kept, the census class each has, and why. exit-census.py takes the class from here.
+script	class	reason
+s69.sh	cargo-manifest	s1187 (class wrapper, left to #3751) runs it
+s422.sh	cargo+text	also runs clippy, which no cargo test does
+s435.sh	text-lint	greps the client sources; runs no cargo test (`need` was read as a cargo helper)
+s464.sh	cargo+text	greps health.rs for the removed text match
+s576.sh	cargo+text	greps scripts/exit for stale test targets
+s580.sh	wrapper	a --no-run build, clippy and a Windows cross-check; runs no test
+s594.sh	cargo+text	greps the daemon for a removed call
+s628.sh	cargo+text	greps the adapter tests for a removed call
+s666.sh	cargo+text	greps for removed sentences
+s742.sh	cargo+text	also runs clippy, which no cargo test does
+s778.sh	cargo+text	runs scripts/clippy-suite.sh and checks its line
+s781.sh	cargo+text	runs scripts/check-exit-guards.sh on the whole tree
+s803.sh	cargo+text	greps landing.rs for the removed call
+s863.sh	cargo+text	greps the CLI for a removed module
+s1417.sh	cargo+text	runs scripts/check-pure.sh on crates/telemetry/src
+s1731.sh	cargo+text	greps for `update_replace`; that grep is red on the base
+s2041.sh	cargo+text	runs scripts/check-spdx.sh on the whole tree
+s2047.sh	cargo+text	greps the release code for a publishing call
+s2207.sh	cargo+text	runs scripts/check-exit-guards.sh on the whole tree
+s2211.sh	cargo+text	runs scripts/check-exit-guards.sh on the whole tree
+s2583.sh	cargo+text	greps lib.rs and it/main.rs for hand-written mod lines
+s2918.sh	cargo+text	runs scripts/tests/ios-release-paths.sh

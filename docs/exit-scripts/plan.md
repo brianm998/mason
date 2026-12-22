@@ -111,3 +111,8 @@ is still one file (T4 has not landed), so paths here use it.
 
 The classifier was not run against a second tree; the other 1,313 rows
 were not read by hand; no equivalence proof above has been run.
+
+## Loops and wrappers deleted (#3790)
+
+149 more `cargo-manifest` scripts are deleted and 22 kept with a class read by hand
+(`kept-cargo-manifest.tsv`, decision 3480).

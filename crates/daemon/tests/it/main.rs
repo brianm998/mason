@@ -15,7 +15,7 @@
 //! - `daemon_threads`: counts the threads of its own process.
 //! - `fold_recheck_beats`: batch promote/beat state is process-wide, keyed by batch id.
 //! - `world_slots`: tests the slot lock `it` holds; sets `MASON_*_CHILD_DIR` for children.
-//! - `early_exit_demo`: a failing scenario for s545, enabled by `MASON_EARLY_EXIT_DEMO`.
+//! - `early_exit_demo`: its own target since s545; folding it into `it` would rename the test.
 //! - `exit_runner_budget`, `git_spawn`: std only; they do not link the daemon.
 
 #[path = "../support/mod.rs"]
