@@ -383,3 +383,143 @@ fn an_untagged_draft_is_found_by_its_name_and_repaired() {
         Visibility::Missing
     );
 }
+
+/// Every `POST .../cancel` sent, by run id.
+fn cancelled_runs(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .iter()
+        .filter_map(|r| r.url.strip_suffix("/cancel"))
+        .map(|u| u.rsplit('/').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_dispatch_train_follows_its_dispatched_run_whichever_id_is_higher() {
+    for script in [
+        "both_triggers_push_newer.json",
+        "both_triggers_dispatch_newer.json",
+    ] {
+        let t = provider(script, true);
+        let e = t.p.outcome(&run_at(0)).unwrap();
+        assert_eq!(e.run, RunEnd::Running, "{script}");
+        assert_eq!(classify(&e), None, "{script}");
+        assert_eq!(dest(&e, "testflight"), DestinationState::Unconfirmed);
+        assert_eq!(
+            t.p.poll(&run_at(0)).unwrap().state,
+            RunState::Running,
+            "{script}"
+        );
+        let e =
+            t.p.delete_draft("v1.0-1", DeleteBy::RunnerFailedBeforeUpload)
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{script}");
+        assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+    }
+}
+
+#[test]
+fn a_dispatch_train_with_only_the_push_run_listed_is_pending_and_not_located() {
+    let t = provider("push_run_only.json", true);
+    let s = t.p.poll(&run_at(0)).unwrap();
+    assert_eq!(s.state, RunState::Pending);
+    assert!(s.jobs.is_empty() && s.steps.is_empty(), "{:?}", s.jobs);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Running);
+    // A restart between the tag push and the dispatch must dispatch, not adopt the push run.
+    assert_eq!(t.p.locate("v1.0-1", SHA).unwrap(), None);
+    assert_eq!(t.p.resume("v1.0-1").unwrap(), None);
+    // A run of the tag exists all the same: the draft is not deleted as never started.
+    for by in [
+        DeleteBy::RunnerNeverStarted,
+        DeleteBy::RunnerFailedBeforeUpload,
+    ] {
+        let e = t.p.delete_draft("v1.0-1", by).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{by:?}");
+    }
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn a_tag_push_train_follows_the_push_run() {
+    // The same listing, read by a tag-fired train: the dispatched run is not its build.
+    let t = provider("both_triggers_push_newer.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.locate("v1.0-1", SHA).unwrap().is_some());
+    let t = provider("push_run_only.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.resume("v1.0-1").unwrap().is_some());
+}
+
+#[test]
+fn build_5_ends_by_the_dispatched_runs_result() {
+    let t = provider("build_5.json", true);
+    // Only the stand-down push run is listed.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    // The dispatched run shows up, still going.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    assert!(e.upload_started && e.draft_complete);
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn cancel_stops_the_push_run_of_the_tag_too() {
+    let t = provider("cancel_both.json", true);
+    assert!(t.p.cancel(&run_at(0)).unwrap());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+    // One run that ended meanwhile does not leave the other going.
+    let t = provider("cancel_one_gone.json", true);
+    assert!(t.p.cancel(&run_at(0)).is_err());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+}
+
+/// The djukebox run (task 3734): one job uploaded, three were never taken by a runner, and the
+/// job that needed them was skipped.
+#[test]
+fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
+    let t = provider("runnerless.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Failed);
+    assert!(e.upload_started);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs.len(), 1);
+    assert_eq!((f.runs[0].id.as_str(), f.runs[0].attempt), ("101", 1));
+    let got: Vec<(&str, Option<&str>)> = f.runs[0]
+        .failed
+        .iter()
+        .map(|j| (j.name.as_str(), j.infra.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("iOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("macOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("Server", Some(NEVER_GOT_A_RUNNER)),
+        ]
+    );
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    let posts: Vec<_> = t
+        .http
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].url.ends_with("/runs/101/rerun-failed-jobs"));
+}
+
+/// A job cancelled while still queued has no steps either: without GitHub saying no runner took
+/// it, the run stays cancelled and nothing is rerun.
+#[test]
+fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
+    let t = provider("cancelled_queued.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Cancelled);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs[0].failed[0].infra.as_deref(), Some("cancelled"));
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    assert!(t.http.requests().iter().all(|q| q.method == "GET"));
+}

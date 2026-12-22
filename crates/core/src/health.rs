@@ -180,8 +180,9 @@ pub struct TaskFact {
     /// The step is parked on a provider its owner paused: the full wait text
     /// (`waiting for <account>: paused by …`). Nothing is stuck; the owner lifts the pause.
     pub provider_pause: Option<String>,
-    /// A test step parked for the owner's approval of a gated diff: `<short sha> before its
-    /// tests: <why>`. It cannot progress until the owner acts, so it is no stuck:task.
+    /// A step parked for the owner's approval of a gated diff: `<short sha>: <why>`, with
+    /// `before its tests` after the sha for a test step. It cannot progress until the owner
+    /// acts, so it is no stuck:task or stuck:landing-queue.
     pub hold_on: Option<String>,
     /// The step waits for a slot that can never be granted (`can never start here: ...`): an
     /// operator config change ends it, so it is no stuck:task.
@@ -819,6 +820,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             };
             if t.queued_to_land
                 && !t.queue_held
+                && t.hold_on.is_none()
                 && t.state == "landing"
                 && t.in_state_ms > limit
                 && t.silent_ms >= l.stuck_min_ms
@@ -1908,6 +1910,12 @@ mod tests {
         let k = run(&t);
         assert!(k.contains(&"stuck:task:9".to_string()));
         assert!(k.contains(&"stuck:long:9".to_string()));
+        assert!(!k.contains(&"stuck:landing-queue:9".to_string()));
+        // Held for the owner's approval: an owner wait, not a queue with no batch forming.
+        t.queued_to_land = true;
+        t.hold_on = Some("303921c98a: touches .mason".into());
+        let k = run(&t);
+        assert!(k.contains(&"wait-owner:9".to_string()));
         assert!(!k.contains(&"stuck:landing-queue:9".to_string()));
     }
 
