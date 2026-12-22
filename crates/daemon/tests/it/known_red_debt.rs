@@ -106,13 +106,7 @@ fn more_entries_than_the_ceiling_freeze_landing_and_show_in_the_header() {
     assert_eq!(freezes[0].source, "known-red-ceiling");
     let world = w.d.world().unwrap();
     let header = Ctx::new(&w.d, &world).header("");
-    // The header's ceiling comes from a process-wide cache that parallel worlds overwrite, so
-    // the ceiling is read from the freeze reason, which the pass builds from its own config.
-    assert_eq!(header.known_red, 2);
-    assert!(
-        freezes[0].reason.contains("exceed known_red_max = 1"),
-        "{freezes:?}"
-    );
+    assert_eq!((header.known_red, header.known_red_max), (2, 1));
     assert!(
         header.banners.iter().any(|b| b.kind == "known_red_ceiling"),
         "{:?}",
