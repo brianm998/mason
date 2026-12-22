@@ -1263,12 +1263,6 @@ fn ledger_run_tasks(
     if rows.is_empty() {
         return Ok("nothing in the ledger for these tasks".into());
     }
-    let fix_of = |test: &str| {
-        rows.iter()
-            .find(|r| r.test == test)
-            .and_then(|r| r.fix_task)
-            .unwrap_or(task.0)
-    };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
     let _running = crate::update_plan::ledger_rerun_started(d);
     if p.remote.is_some() {
@@ -1288,6 +1282,12 @@ fn ledger_run_tasks(
     if rows.is_empty() {
         return Ok("nothing left in the ledger for these tasks".into());
     }
+    let fix_of = |test: &str| {
+        rows.iter()
+            .find(|r| r.test == test)
+            .and_then(|r| r.fix_task)
+            .unwrap_or(task.0)
+    };
     let dir = d.cfg.task_dir(task.0).join("ledger");
     let wt = dir.join("wt");
     let lock = d.repo_lock(pid);
