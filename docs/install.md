@@ -1,18 +1,44 @@
 # Installing MASON
 
-Three routes, one result: the `mason`, `masond`, `step-host` and `mason-mcp` binaries, and then
-`mason init` in your project. None of them runs as root. The install script edits your shell profile only if you say yes (below).
+Three routes: a package from the download page, the install script, or building from source.
+The CLI and daemon are `mason`, `masond`, `step-host` and `mason-mcp`; after installing, run
+`mason init` in your project. The install script runs as you, never as root, and edits your shell
+profile only if you say yes (below).
 
-| Route | Command | State |
+## Packages (start here)
+
+Get them from the [download page](https://brianm998.github.io/mason/) or the
+[releases page](https://github.com/brianm998/mason/releases).
+
+| System | CLI and daemon | Monitor |
 | --- | --- | --- |
-| Homebrew | `brew install mason` | A formula template is in `packaging/homebrew/mason.rb`; no tap or release exists yet |
-| Install script | `curl -fsSL <release host>/install.sh \| bash` | `scripts/install.sh`, tested against a local fake release; no real release exists yet |
-| Cargo | `cargo install mason-pipeline` | The crate is `publish = false` until Stage 31, so this does not work yet |
+| macOS | `mason-<version>-macos.pkg` | `MASON-<version>-macos.dmg` |
+| Linux x86_64 | `mason_<version>_amd64.deb` | `mason-monitor_<version>_amd64.deb` |
+| Linux arm64 | `mason_<version>_arm64.deb` | none published |
+| Windows (x86_64) | `mason-<version>-x86_64-windows-setup.msi` (preview) | `MASON-Monitor-<version>-windows.msi` |
 
-Until a release exists, build from source: `cargo build --release --workspace --bins` and put
-`target/release` on your PATH.
+Each release also has a `.tar.gz` of the CLI and daemon per macOS and Linux target, a Windows
+`.zip`, and `SHA256SUMS` with its signature `SHA256SUMS.minisig`.
 
-## The install script
+**Windows:** the monitor works. The daemon is a preview and cannot run pipeline steps yet.
+
+## Install script
+
+```text
+curl -fsSL https://raw.githubusercontent.com/brianm998/mason/develop/scripts/install.sh | bash
+```
+
+macOS and Linux only. **Known problem:** by default the script asks for
+`mason-<target>.tar.gz`, and with `--version X.Y.Z` it looks under the tag `vX.Y.Z`, but releases
+hold versioned file names under tags with a build number (`vX.Y.Z-B`). So it cannot install from
+the published releases yet; use a package above until it is fixed.
+
+## Build from source
+
+`cargo build --release --workspace --bins`, then put `target/release` on your PATH.
+(`cargo install mason-pipeline` does not work: the crate is `publish = false`.)
+
+## What the install script does
 
 ```text
 bash install.sh [--version X.Y.Z] [--prefix DIR] [--base-url URL] [--profile|--no-profile]
@@ -33,11 +59,12 @@ between `# >>> mason >>>` and `# <<< mason <<<`; a block already there is replac
 nothing outside the markers is touched. `--profile` says yes without asking, `--no-profile` says
 no, and a non-interactive run (or `--yes` alone) edits nothing.
 
-**What the checksum does and does not prove.** It shows the download matches the release's own
-checksum file. It does not show the release is the owner's: that is the signature. The script
-verifies `SHA256SUMS.minisig` only when `minisign` is installed and `MASON_MINISIGN_PUBKEY` is
-set; otherwise it prints `signature NOT verified`. No release is signed yet (Stage 31), so
-today it always prints that.
+**Signature and checksum.** The script has the owner's minisign public key pinned. Before it
+believes `SHA256SUMS` it checks `SHA256SUMS.minisig` against that key, and it refuses to install
+(nothing is copied) if `minisign` is not installed, the release has no signature file, or the
+signature does not verify. Install [minisign](https://jedisct1.github.io/minisign/) first. Then it
+checks the archive's SHA-256 against `SHA256SUMS`. `MASON_MINISIGN_PUBKEY` replaces the pinned key
+only with a `file://` base URL; with any other it is ignored.
 
 ## A `mason` that is not MASON
 
@@ -57,7 +84,7 @@ guessing from the name) and, if it is not this program, says so with the ways ou
 cd my-project
 mason init            # the eight questions; or: mason init --workflow solo --yes
 git diff main...mason/setup && git checkout main && git merge --ff-only mason/setup
-masond &              # restart it if it was already running: it reads projects at start
+mason service install # start the daemon at login; restart one already running: it reads projects at start
 mason init --prove-only
 ```
 

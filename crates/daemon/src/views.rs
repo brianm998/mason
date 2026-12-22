@@ -3072,7 +3072,7 @@ impl<'a> Ctx<'a> {
                 .is_some_and(|t| t.state == State::Landed);
         let (state, state_why) = debt_state_at(
             x,
-            crate::suites::debt_running(x.id),
+            crate::suites::debt_running(self.d, x.id),
             landed,
             self.d.debt_pay_queue.position(x.id),
         );

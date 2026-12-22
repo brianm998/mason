@@ -1880,7 +1880,9 @@ fn rooms_inner(
         crate::placetimes::effective_prefer(remote.as_ref().and_then(|r| r.prefer), cfg.prefer)
             == crate::config::Prefer::Github;
     let mut notes = Vec::new();
-    if !cfg.enabled || !cfg.allows(project) {
+    // A `github_only` suite has no node, so no fallback or queued move can take it there: its
+    // command refuses a machine without CI (#3716).
+    if !cfg.enabled || !cfg.allows(project) || suite.is_some_and(|s| s.github_only) {
         return Rooms {
             rooms: vec![],
             prefer_github,

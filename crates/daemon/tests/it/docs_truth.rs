@@ -66,6 +66,20 @@ fn every_threat_row_names_existing_paths_or_is_not_yet_true() {
 }
 
 #[test]
+fn the_readme_and_install_guide_do_not_say_nothing_is_released() {
+    for f in ["README.md", "docs/install.md"] {
+        let text = read(f).split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "no published release yet",
+            "no real release exists yet",
+            "No release is signed yet",
+        ] {
+            assert!(!text.contains(phrase), "{f} still says {phrase:?}");
+        }
+    }
+}
+
+#[test]
 fn no_comment_says_the_landing_batch_runs_the_whole_workspace() {
     for f in ["crates/daemon/src/affected.rs", ".mason/mason.toml"] {
         let text = read(f);

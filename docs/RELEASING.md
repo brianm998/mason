@@ -115,7 +115,7 @@ Actions, Release, Run workflow (`workflow_dispatch`) with `version` (the workspa
 nothing; it may build unsigned when secrets are missing. A real run (`dry_run` off) is dispatched
 on the tag `vX.Y.Z-B` whose draft exists, and uploads onto that draft.
 Do this once after landing changes to the workflow, before the first real tag.
-The workflow has not been run yet.
+The workflow has run: v0.1.0 (build 7), public since 2026-12-14, was built with it.
 
 ## Windows CLI and daemon
 

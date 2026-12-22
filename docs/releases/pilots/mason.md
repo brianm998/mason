@@ -1,7 +1,7 @@
 # MASON releases itself: the owner's checklist
 
-MASON's `.github/workflows/release.yml` has never run and the repository has no tags. This
-is the owner's part of making MASON its own first train. An agent task cannot run a live
+MASON's `.github/workflows/release.yml` has run, and v0.1.0 (build 7) has been public since
+2026-12-14. This was the owner's part of making MASON its own first train. An agent task cannot run a live
 setup session, add secrets or start a build, so these steps are yours.
 
 Tags are `v{version}-{build}` (for example `v0.4.2-17`); the legacy `vX.Y.Z` still works.
