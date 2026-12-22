@@ -464,6 +464,8 @@ pub fn weights(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
 /// is due another try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Why {
+    /// A full test never ran it (task 3746).
+    CutOff,
     Unmapped,
     Edited,
     Affected,
@@ -474,6 +476,7 @@ pub enum Why {
 impl Why {
     pub fn word(self) -> &'static str {
         match self {
+            Why::CutOff => "never ran in a full test",
             Why::Unmapped => "not in the map",
             Why::Edited => "text changed",
             Why::Affected => "code it ran changed",
@@ -1273,7 +1276,8 @@ fn plan_and_run(
     };
     // What the old map no longer answers for, by the rules a selection uses, from the commit each
     // entry stands at to the tip; and what it has no entry for.
-    let asm = assess(&run, old, tip, now_secs())?;
+    let mut asm = assess(&run, old, tip, now_secs())?;
+    crate::exitcov_reds::never_run_first(d, project, &asm.hashes, &mut asm.todo);
     if asm.todo.is_empty() {
         let map = merge(tip, now_secs(), old, &asm, &[]);
         write_status(dir, &map, asm.hashes.len());
