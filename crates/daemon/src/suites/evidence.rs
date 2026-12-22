@@ -1024,7 +1024,13 @@ pub(super) const BASE_EXCUSED_MARK: &str = "excused, also failing at the merge b
 /// a suite called `build-x` contains `build`.
 pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
     let named: Vec<&str> = match run {
-        SuiteRun::Product { failing, .. } => failing.iter().map(String::as_str).collect(),
+        // A script the runner never started (`sN (not run: out of time; ...)`) failed nothing:
+        // an unfinished run proves nothing either way, so it leaves the entry owed.
+        SuiteRun::Product { failing, .. } => failing
+            .iter()
+            .map(String::as_str)
+            .filter(|n| crate::exhausted::ran(n))
+            .collect(),
         SuiteRun::Done {
             results: Some(res), ..
         } => res
@@ -1032,6 +1038,7 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             .iter()
             .filter(|c| matches!(c.status, mason_testing::Status::Fail(_)))
             .map(|c| c.name.as_str())
+            .filter(|n| crate::exhausted::ran(n))
             .collect(),
         // A re-run is on the base itself, so its failing tests come back as "also failing at
         // the merge base" and are named only in that note.
@@ -1047,12 +1054,13 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
             .collect(),
         _ => vec![],
     };
+    // A nameless red whose only reason is the clock says nothing about the test either.
     let whole_failure = matches!(
         run,
         SuiteRun::Product {
-            red: Some((RedKind::Build | RedKind::Nameless, _)),
+            red: Some((RedKind::Build | RedKind::Nameless, why)),
             ..
-        }
+        } if why.as_str() != RAN_OUT_OF_TIME
     ) || (matches!(run, SuiteRun::Product { .. }) && !named.is_empty());
     tests
         .iter()
@@ -1126,7 +1134,7 @@ fn ledger_run_tasks(
     let def = d.current_def(pid);
     // The re-run is owed work, like a debt payment: its runner units come out of the `gha-debt`
     // cap and are asked for in the debts band, behind every task's checks and test steps. Held
-    // for the whole re-run, under the first suite's needs.
+    // under each suite's own needs: the first suite's here, a later suite's when it comes to run.
     let debt_units =
         crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
     let first = rows
@@ -1148,23 +1156,27 @@ fn ledger_run_tasks(
     } else {
         now_ms()
     };
-    let _lease = hold_for_debt(
-        d,
-        &def,
-        &p.id,
-        task,
-        task.0,
-        at,
-        first.as_ref(),
-        debt_units,
-        &format!("debt ledger re-run for #{}", task.0),
-        frozen,
-        &|| !d.is_shutting_down(),
-        None,
-    );
+    let hold_for = |s: Option<&Suite>| {
+        hold_for_debt(
+            d,
+            &def,
+            &p.id,
+            task,
+            task.0,
+            at,
+            s,
+            debt_units,
+            &format!("debt ledger re-run for #{}", task.0),
+            frozen,
+            &|| !d.is_shutting_down(),
+            None,
+        )
+    };
+    let mut held_for = rows.first().map(|r| r.suite.clone());
+    let lease = hold_for(first.as_ref());
     // Whoever waited with this re-run is in the run; the ones after it start another.
     let tasks = group();
-    let _lease = _lease?;
+    let mut lease = lease?;
     let rows: Vec<_> = d
         .store
         .ledger()
@@ -1182,7 +1194,7 @@ fn ledger_run_tasks(
             .unwrap_or(task.0)
     };
     // Dispatched now: a takeover waits for it (queued ones are resumed after the restart).
-    let _running = crate::update_plan::ledger_rerun_started();
+    let _running = crate::update_plan::ledger_rerun_started(d);
     if p.remote.is_some() {
         let _ = d.fetch_remote(pid);
     }
@@ -1209,7 +1221,7 @@ fn ledger_run_tasks(
     }
     let floor_s = ledger_floor(std::env::var("MASON_LEDGER_MIN_WAIT_S").ok().as_deref());
     let (_yieldable, yield_flag) = Yieldable::new(&format!("ledger{}", task.0), 0);
-    let who = Who {
+    let mut who = Who {
         d: d.clone(),
         task: None,
         step: String::new(),
@@ -1227,8 +1239,8 @@ fn ledger_run_tasks(
         stop: Some(yield_flag.clone()),
         own_files: vec![],
         cover: Cover {
-            giver: _lease.as_ref().map(|l| l.giver()),
-            runners: _lease.as_ref().and_then(|l| l.granted_runners()),
+            giver: lease.as_ref().map(|l| l.giver()),
+            runners: lease.as_ref().and_then(|l| l.granted_runners()),
             ..Cover::default()
         },
     };
@@ -1260,6 +1272,21 @@ fn ledger_run_tasks(
         s.name = format!("{name}~ledger");
         s.min_tests = 1;
         s.shards = shared_units(s.shards, debt_units);
+        if held_for.as_deref() != Some(name.as_str()) {
+            // Give back the earlier suite's units, then ask for this suite's own.
+            drop(lease.take());
+            lease = match hold_for(Some(&s)) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    git::remove_worktree(&p.path, &wt);
+                    return Err(e);
+                }
+            };
+            who.cover.giver = lease.as_ref().map(|l| l.giver());
+            who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
+            held_for = Some(name.clone());
+        }
         // What this suite still has to answer; an exit-scripts run that stops `out of time`
         // continues with the scripts it never ran (#2655).
         let mut remaining = tests.clone();
@@ -2679,6 +2706,36 @@ mod ledger_reopen_tests {
         };
         assert!(reopened(&t(&["build"]), &net).is_empty());
         assert!(reopened(&t(&["build"]), &SuiteRun::Gone).is_empty());
+    }
+
+    #[test]
+    fn a_run_that_only_ran_out_of_time_reopens_nothing() {
+        // The real output of exit-scripts-landing at b882f0f8b4: 8 passed, 0 failed, 378 not run.
+        let unrun: Vec<&str> = vec![
+            "s100 (not run: out of time; cut at the run's time budget (1200 s))",
+            "s101 (not run: out of time; cut at the run's time budget (1200 s))",
+        ];
+        let r = product(&unrun, None);
+        assert!(reopened(&t(&["build"]), &r).is_empty());
+        assert!(reopened(&t(&["s100"]), &r).is_empty());
+        let clock = SuiteRun::Product {
+            feedback: "`exit-scripts` is red (it ran out of time).".into(),
+            failing: vec![],
+            red: Some((RedKind::Nameless, RAN_OUT_OF_TIME.into())),
+        };
+        assert!(reopened(&t(&["build"]), &clock).is_empty());
+    }
+
+    #[test]
+    fn a_real_fail_among_unrun_scripts_still_reopens() {
+        let r = product(
+            &[
+                "s7",
+                "s100 (not run: out of time; cut at the run's time budget (1200 s))",
+            ],
+            None,
+        );
+        assert_eq!(reopened(&t(&["build", "s7", "s100"]), &r), t(&["build", "s7"]));
     }
 
     #[test]

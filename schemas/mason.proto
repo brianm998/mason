@@ -191,6 +191,10 @@ message Command {
     // Stop waiting for the batch window: the next planned group forms now and lands the normal
     // way (suites, split on red; no override, no debt). `project` is the project's name.
     ProjectRef close_window = 33;
+    // Change which provider model a tier uses (#3310). Owner only.
+    SetTierModel set_tier_model = 34;
+    // Rename an LLM account's shown label (empty clears it). Owner only.
+    SetProviderLabel set_provider_label = 35;
   }
   // Who is acting and, optionally, why (recorded with overrides).
   string actor = 40;
@@ -277,6 +281,23 @@ message ApproveTask {
   uint64 task = 1;
   // urgent, high, normal or low; empty keeps the task's own priority.
   string priority = 2;
+}
+
+// One cell of an adapter's tier mapping. `tier` is deep, light, strong or diagnose (`level` is
+// then empty); `model` empty puts the cell back to the built-in table. Shared by every account of
+// the adapter. The answer's JSON names the effort kept or dropped, with a `note`.
+message SetTierModel {
+  string adapter = 1;
+  string tier = 2;
+  string level = 3;
+  string model = 4;
+}
+
+// The name an LLM account is shown under; the account's key `name` does not change.
+message SetProviderLabel {
+  string name = 1;
+  // Empty clears the label.
+  string label = 2;
 }
 
 message SetTaskPriority {
@@ -3372,6 +3393,8 @@ message DownloadsSummary {
   uint64 as_of_ms = 5;
   // The first snapshot (0: none yet).
   uint64 tracking_since_ms = 6;
+  // Gains of probable scan sweeps: in the total, not in the 7/30 day counts or `daily_30`.
+  uint64 suspect = 7;
 }
 
 message DownloadAsset {
@@ -3407,6 +3430,8 @@ message DownloadRelease {
   uint64 last_30d = 15;
   uint64 lowered = 16;
   repeated DownloadAsset assets = 17;
+  // Gains of probable scan sweeps: in `since_tracking`, not in the windows or buckets.
+  uint64 suspect = 18;
 }
 
 // Downloads gained in one bucket, by platform.

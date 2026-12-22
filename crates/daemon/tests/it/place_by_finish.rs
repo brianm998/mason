@@ -24,6 +24,7 @@ fn room(free: u32) -> NodeRoom {
         free,
         warm: true,
         die_c: None,
+        ..Default::default()
     }
 }
 

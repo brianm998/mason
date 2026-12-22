@@ -484,6 +484,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     _ => None,
                 },
                 hold_on: hold_on.clone(),
+                base_red: match &t.activity {
+                    Activity::Waiting(WaitReason::On(on)) => health::base_red_wait(on),
+                    _ => None,
+                },
                 never_starts: wait
                     .as_deref()
                     .filter(|w| w.contains("can never start here"))
@@ -511,6 +515,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     ci_progress_ms: 0,
                     provider_pause: None,
                     hold_on: None,
+                    base_red: None,
                     never_starts: None,
                 });
             }
@@ -1633,20 +1638,22 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
 /// Most live proposals the prompt lists.
 const LIVE_LISTED: usize = 20;
 
-/// The finding keys a health session was started for (its `handled` rows).
-fn session_keys(rows: &[mason_store::health_log::HealthRow], sid: u64) -> Vec<String> {
-    rows.iter()
-        .filter(|r| r.kind == "handled" && r.session == Some(sid))
-        .map(|r| r.key.clone())
-        .collect()
+struct LiveProposal {
+    task: u64,
+    title: String,
+    state: State,
+    key: String,
+    dedupe: String,
+    body: String,
 }
 
-/// Proposals a health session filed that are still live: (task, title, state, finding keys).
-fn live_proposals(d: &Arc<Daemon>) -> Vec<(u64, String, State, Vec<String>)> {
-    let rows = d.store.health_since(&[], 0).unwrap_or_default();
+/// Each proposal row records its own finding as `key|title`. Other findings
+/// handled by the same session need not concern this proposal.
+fn live_proposals(d: &Arc<Daemon>) -> Vec<LiveProposal> {
+    let rows = d.store.health_since(&["proposal"], 0).unwrap_or_default();
     let Ok(w) = d.world() else { return vec![] };
-    let mut out: Vec<(u64, String, State, Vec<String>)> = vec![];
-    for r in rows.iter().filter(|r| r.kind == "proposal") {
+    let mut out: Vec<LiveProposal> = vec![];
+    for r in rows {
         let Ok(task) = r.detail.parse::<u64>() else {
             continue;
         };
@@ -1654,15 +1661,19 @@ fn live_proposals(d: &Arc<Daemon>) -> Vec<(u64, String, State, Vec<String>)> {
             continue;
         };
         if matches!(t.state, State::Landed | State::Canceled | State::Failed)
-            || out.iter().any(|o| o.0 == task)
+            || out.iter().any(|o| o.task == task)
         {
             continue;
         }
-        let keys = r
-            .session
-            .map(|s| session_keys(&rows, s))
-            .unwrap_or_default();
-        out.push((task, t.title.clone(), t.state, keys));
+        let key = r.key.split_once('|').map_or(r.key.as_str(), |(k, _)| k);
+        out.push(LiveProposal {
+            task,
+            title: t.title.clone(),
+            state: t.state,
+            key: key.to_string(),
+            dedupe: r.key,
+            body: t.body.clone(),
+        });
     }
     out
 }
@@ -1676,26 +1687,21 @@ pub fn live_proposals_prompt(d: &Arc<Daemon>) -> String {
     }
     let mut s = String::from(
         "\n# Live proposals (already filed, not landed or canceled)\nDo not propose these again: \
-         cite the number in your summary. The rule is per family (the finding key without its \
-         task or host number): a filing for a finding in the same family as one of them is \
-         refused unless the entry has a `differs` field saying why it is a different problem. \
-         Add evidence to the live one (cite it in the summary) instead of filing a second.\n",
+         cite the number in your summary. A proposal in the same finding family is refused \
+         if it shares a task number or cites the same source path in evidence. For a different \
+         problem with that overlap, explain why in `differs`.\n",
     );
-    for (task, title, state, keys) in live.iter().rev().take(LIVE_LISTED) {
-        let found = if keys.is_empty() {
+    for p in live.iter().rev().take(LIVE_LISTED) {
+        let found = if p.key.is_empty() {
             String::new()
         } else {
-            format!(
-                " for {}",
-                keys.iter()
-                    .map(|k| format!("`{k}` (family `{}`)", mason_core::health::family(k)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
+            format!(" for `{}` (family `{}`)", p.key, health::family(&p.key))
         };
         s.push_str(&format!(
-            "- #{task} {title:?} ({}){found}\n",
-            mason_store::state_name(*state)
+            "- #{} {:?} ({}){found}\n",
+            p.task,
+            p.title,
+            mason_store::state_name(p.state)
         ));
     }
     if live.len() > LIVE_LISTED {
@@ -1704,72 +1710,112 @@ pub fn live_proposals_prompt(d: &Arc<Daemon>) -> String {
     s
 }
 
-/// File one proposal to MASON's own project. The finding key is the dedupe key: a proposal
-/// already filed for it and its title, and still live, is not filed again.
+/// Compare authored citations only. Session numbers and links added by
+/// the daemon are not evidence about the affected task.
+struct Citations {
+    tasks: Vec<u64>,
+    paths: Vec<String>,
+}
+
+impl Citations {
+    fn new(key: &str, body: &str, evidence: &str) -> Self {
+        static TASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?i)(?:#|\btask +)([0-9]+)\b").unwrap()
+        });
+        let mut tasks: Vec<u64> = [body, evidence]
+            .into_iter()
+            .flat_map(|text| TASK.captures_iter(text))
+            .filter_map(|c| c[1].parse().ok())
+            .collect();
+        // Numeric instances of task findings identify the affected task,
+        // including the task whose step host is silent.
+        if let Some((family, number)) = key.rsplit_once(':') {
+            if family.starts_with("stuck:")
+                || matches!(
+                    family,
+                    "provider-paused"
+                        | "wait-base-red"
+                        | "wait-owner"
+                        | "wait-never"
+                        | "remote-run-poll-stale"
+                )
+            {
+                tasks.extend(number.parse::<u64>());
+            }
+        }
+        let paths = mason_core::proposal::locators(evidence)
+            .into_iter()
+            .filter(|p| !p.contains(':'))
+            .collect();
+        Self { tasks, paths }
+    }
+
+    fn shared(&self, live: &LiveProposal) -> Option<String> {
+        let (body, evidence) = live
+            .body
+            .split_once("\n\n## Evidence\n")
+            .unwrap_or((&live.body, ""));
+        let body = body
+            .split("\n\n_Filed by the health session #")
+            .next()
+            .unwrap();
+        let body = body.split("\n\nRelated: #").next().unwrap();
+        let body = body.split("\n\nDiffers from #").next().unwrap();
+        let other = Self::new(&live.key, body, evidence);
+        if let Some(task) = self.tasks.iter().find(|t| other.tasks.contains(t)) {
+            return Some(format!("task #{task}"));
+        }
+        self.paths
+            .iter()
+            .find(|p| other.paths.contains(p))
+            .map(|p| format!("path `{p}`"))
+    }
+}
+
+/// File one proposal to MASON's own project.
 fn file(d: &Arc<Daemon>, sid: u64, pid: ProjectId, key: &str, x: &Value) -> String {
     let title = x["title"].as_str().unwrap_or("").trim().to_string();
     let dedupe = format!("{key}|{title}");
-    let live = d
-        .store
-        .health_since(&["proposal"], 0)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.key == dedupe)
-        .filter_map(|r| r.detail.parse::<u64>().ok())
-        .any(|task| {
-            d.world().ok().is_some_and(|w| {
-                w.tasks.get(&TaskId(task)).is_some_and(|t| {
-                    !matches!(t.state, State::Landed | State::Canceled | State::Failed)
-                })
-            })
-        });
-    if live {
+    let live = live_proposals(d);
+    if live.iter().any(|p| p.dedupe == dedupe) {
         return format!("proposal for {key} already filed: {title:?}");
     }
+    let body = x["body"].as_str().unwrap_or("");
+    let evidence = x["evidence"].as_str().unwrap_or("");
     let differs = x["differs"].as_str().unwrap_or("").trim();
-    if differs.is_empty() {
-        let rows = d.store.health_since(&[], 0).unwrap_or_default();
-        let mut mine = session_keys(&rows, sid);
-        if !key.is_empty() {
-            mine.push(key.to_string());
-        }
-        let fams: Vec<&str> = mine.iter().map(|k| mason_core::health::family(k)).collect();
-        if let Some((task, t, fam)) = live_proposals(d).into_iter().find_map(|l| {
-            let f =
-                l.3.iter()
-                    .map(|k| mason_core::health::family(k))
-                    .find(|f| fams.contains(f))
-                    .map(str::to_string)?;
-            Some((l.0, l.1, f))
-        }) {
-            return format!(
-                "proposal {title:?} not filed: #{task} {t:?} is live for the same family \
-                 `{fam}`; cite it, or resubmit with `differs` saying why this is a different problem"
-            );
+    let family = health::family(key);
+    let mine = Citations::new(key, body, evidence);
+    let mut related = None;
+    for p in live
+        .iter()
+        .filter(|p| !key.is_empty() && health::family(&p.key) == family)
+    {
+        related.get_or_insert(p.task);
+        if let Some(shared) = mine.shared(p) {
+            if differs.is_empty() {
+                return format!(
+                    "proposal {title:?} not filed: #{} {:?} is live for the same family \
+                     `{family}` (matched key `{}`, shared {shared}); cite it, or resubmit with \
+                     `differs` saying why this is a different problem",
+                    p.task, p.title, p.key
+                );
+            }
+            related = Some(p.task);
+            break;
         }
     }
-    let differs_note = if differs.is_empty() {
-        String::new()
-    } else {
-        let other = live_proposals(d)
-            .into_iter()
-            .find(|l| {
-                l.3.iter()
-                    .any(|k| mason_core::health::family(k) == mason_core::health::family(key))
-            })
-            .map(|l| format!("#{}", l.0))
-            .unwrap_or_else(|| "the live proposal".to_string());
-        format!("\n\nDiffers from {other}: {differs}")
+    let note = match (related, differs.is_empty()) {
+        (Some(task), true) => format!("\n\nRelated: #{task}"),
+        (Some(task), false) => format!("\n\nDiffers from #{task}: {differs}"),
+        (None, false) => format!("\n\nDiffers from the live proposal: {differs}"),
+        (None, true) => String::new(),
     };
     let f = crate::proposals::Filing {
         from_task: None,
         project: pid,
         title: title.clone(),
-        body: format!(
-            "{}{differs_note}\n\n_Filed by the health session #{sid} for finding `{key}`._",
-            x["body"].as_str().unwrap_or("")
-        ),
-        evidence: x["evidence"].as_str().unwrap_or("").to_string(),
+        body: format!("{body}{note}\n\n_Filed by the health session #{sid} for finding `{key}`._"),
+        evidence: evidence.to_string(),
         blocks_task: false,
         explored: false,
         estimate: None,

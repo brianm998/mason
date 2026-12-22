@@ -94,9 +94,9 @@ fn attr<'a>(span: &'a Value, key: &str) -> Option<&'a str> {
 fn script(dir: &std::path::Path) -> Value {
     let (env, go) = (dir.join("agent-env"), dir.join("go"));
     let hold = format!(
-        "env > '{0}.tmp' && mv '{0}.tmp' '{0}'; while [ ! -e '{1}' ]; do sleep 0.05; done",
+        "env > '{0}.tmp' && mv '{0}.tmp' '{0}'; while [ ! -e '{1}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.05; done",
         env.display(),
-        go.display()
+        go.display(), owner = std::process::id()
     );
     let mut develop = develop_turn().as_array().unwrap().clone();
     develop.insert(0, json!({"sh": hold}));

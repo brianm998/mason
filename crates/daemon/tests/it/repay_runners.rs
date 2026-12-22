@@ -117,7 +117,10 @@ fn no_repay_task_is_filed_during_a_testing_pause_of_scope_all() {
         ],
         "setup",
     );
-    let d = s.start_with(|c| c.repay_after = std::time::Duration::ZERO);
+    let d = s.start_with(|c| {
+        c.debt_pay = mason_daemon::config::DebtPay::Repay;
+        c.repay_after = std::time::Duration::ZERO;
+    });
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let pid = d.project_id_by_name("scratch").unwrap();
     let p = d.project(pid).unwrap();

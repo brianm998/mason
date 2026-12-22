@@ -44,8 +44,9 @@ when = ["development", "test_step"]
 "#;
 
 fn suites(cargo: &str, fmt: &str, g: &str) -> String {
-    let cargo = cargo.replace("GATE", g);
-    let fmt = fmt.replace("GATE", g);
+    let owner = std::process::id().to_string();
+    let cargo = cargo.replace("GATE", g).replace("OWNER", &owner);
+    let fmt = fmt.replace("GATE", g).replace("OWNER", &owner);
     format!(
         r#"{HEAD}
 [suite.cargo-workspace]
@@ -66,7 +67,7 @@ uses = {{}}
     )
 }
 
-const WAITS_FOR_FMT: &str = "while [ ! -e GATE/fmt.started ] && [ -d GATE ]; do sleep 0.1; done; \
+const WAITS_FOR_FMT: &str = "while [ ! -e GATE/fmt.started ] && [ -d GATE ] && kill -0 OWNER 2>/dev/null; do sleep 0.1; done; \
      if [ -e GATE/fmt.started ]; then touch GATE/cargo.ended; echo 1..1; echo 'ok 1 - cargo'; \
      else echo 1..1; echo 'not ok 1 - cargo'; exit 1; fi";
 const FMT_GREEN: &str = "touch GATE/fmt.started; echo 1..1; echo 'ok 1 - fmt'";
@@ -118,7 +119,7 @@ fn a_red_fmt_beside_cargo_workspace_makes_the_step_red_and_cargo_workspace_is_st
 fn a_cargo_workspace_that_ends_red_stops_a_gated_fmt_and_the_step_ends() {
     let g = tempfile::tempdir().unwrap();
     let gate = g.path().display().to_string();
-    let fmt = "touch GATE/fmt.started; while [ ! -e GATE/never ] && [ -d GATE ]; do sleep 0.1; done; \
+    let fmt = "touch GATE/fmt.started; while [ ! -e GATE/never ] && [ -d GATE ] && kill -0 OWNER 2>/dev/null; do sleep 0.1; done; \
                echo 1..1; echo 'ok 1 - fmt'";
     let cargo = "echo 1..1; \
                  if [ -e hello.txt ]; then echo 'not ok 1 - cargo'; exit 1; else echo 'ok 1 - cargo'; fi";

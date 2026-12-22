@@ -1293,8 +1293,8 @@ fn flag_script(p: &Pair, name: &str, flag: &Path) -> String {
     std::fs::write(
         p.sa.repo.join(name),
         format!(
-            "while [ ! -f '{}' ]; do sleep 0.1; done\necho finished\n",
-            flag.display()
+            "while [ ! -f '{}' ] && kill -0 {owner} 2>/dev/null; do sleep 0.1; done\necho finished\n",
+            flag.display(), owner = std::process::id()
         ),
     )
     .unwrap();
@@ -2097,10 +2097,7 @@ fn a_check_in_flight_is_listed_under_its_host_until_it_ends() {
         id_prefix: format!("t{t}r1-check"),
         log_dir: logs.path().to_path_buf(),
         // On the node this hangs; here it waits for the flag.
-        cmd: hangs_on_the_node(
-            &p,
-            &format!("while [ ! -f '{}' ]; do sleep 0.1; done", flag.display()),
-        ),
+        cmd: hangs_on_the_node(&p, &crate::support::gate_loop(&flag, "0.1")),
         build: None,
         cwd: p.sa.repo.clone(),
         env: vec![],

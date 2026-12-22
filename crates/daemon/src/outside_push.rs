@@ -49,6 +49,8 @@ pub struct Ran {
     pub tip: String,
     pub suites: Vec<String>,
     pub green: bool,
+    /// Only time ran out. The watch still owes this range a verdict.
+    pub unfinished: bool,
     /// The fix tasks of a red run, one per error signature, each once.
     pub fixes: Vec<u64>,
 }
@@ -84,7 +86,7 @@ fn error_of(test: &str, lines: &[&str]) -> String {
 }
 
 /// `tests` grouped by how they failed: `(error, tests)` in order of first appearance. A test whose
-/// output has no block of its own takes `fallback` (the run's first error). Errors count as the
+/// output has no block of its own takes `fallback` (the suite's first error). Errors count as the
 /// same when [`basered::normalise`] reads them alike (numbers and paths do not tell them apart).
 pub fn signatures(tests: &[String], output: &str, fallback: &str) -> Vec<(String, Vec<String>)> {
     let lines: Vec<&str> = output.lines().collect();
@@ -155,6 +157,17 @@ fn suite_notes(notes: &[String], suite: &str) -> Vec<String> {
         .collect()
 }
 
+/// The suites of `r` that are really red: one that only ran out of time (stopped at its limit,
+/// or scripts that never started and no script that ran failed) is not run, not red. Nothing is
+/// recorded and no task filed for it; its scripts continue on a later run (#3388).
+pub fn real_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<String> {
+    r.failed
+        .iter()
+        .filter(|s| !r.unfinished_without_failure(s))
+        .cloned()
+        .collect()
+}
+
 /// The reds of a post-land run at `tip` go into the ledger, with one fix task per (suite, error
 /// signature). Returns the tasks, each once.
 pub fn record_red(
@@ -165,9 +178,8 @@ pub fn record_red(
     r: &crate::suites::OverRun,
 ) -> Vec<u64> {
     let now = now_ms();
-    let output = r.notes.join("\n");
     let mut fixes: Vec<u64> = vec![];
-    for suite in &r.failed {
+    for suite in &real_red(r) {
         if r.timed_out.contains(suite) {
             continue;
         }
@@ -183,7 +195,9 @@ pub fn record_red(
             .unwrap_or_default();
         // The run's notes are one entry per suite, led by its name: a suite takes its own first
         // error, never another suite's.
-        let fallback = crate::base_fix_once::first_error(&suite_notes(&r.notes, suite));
+        let notes = suite_notes(&r.notes, suite);
+        let output = notes.join("\n");
+        let fallback = crate::base_fix_once::first_error(&notes);
         let tests = if tests.is_empty() {
             vec!["build".to_string()]
         } else {
@@ -206,6 +220,9 @@ pub fn record_red(
                     project,
                     now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
                 );
+            }
+            if crate::fix_moot::known_fixed(d, pid, project, tip, &group).is_some() {
+                continue;
             }
             let names = group
                 .iter()
@@ -381,9 +398,14 @@ fn watch(
         save(&w);
         return None;
     };
+    w.tries = 0;
+    if ran.unfinished {
+        // Keep the old tip and the elapsed grace so the next pass continues this range.
+        save(&w);
+        return Some(ran);
+    }
     w.last = tip.clone();
     w.noticed = None;
-    w.tries = 0;
     if ran.green {
         d.landing.clear(pid, ALERT_KEY);
         w.alert = None;
@@ -401,6 +423,48 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn over(failed: &[&str]) -> crate::suites::OverRun {
+        crate::suites::OverRun {
+            failed: failed.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_run_that_only_ran_out_of_time_is_not_red() {
+        // exit-scripts-landing at eb6d9cc16c: 10 passed, 0 failed, 309 not run (time budget 1200 s).
+        let mut r = over(&["exit-scripts-landing"]);
+        r.unfinished.insert(
+            "exit-scripts-landing".into(),
+            vec!["s100 (not run: out of time; cut at the run's time budget (1200 s))".into()],
+        );
+        r.notes.push(
+            "exit-scripts-landing: unfinished, 303 script(s) left to continue: they did not run (out of time), no script that ran failed"
+                .into(),
+        );
+        assert!(real_red(&r).is_empty());
+        let mut t = over(&["exit-scripts-landing"]);
+        t.timed_out.insert("exit-scripts-landing".into());
+        assert!(real_red(&t).is_empty());
+    }
+
+    #[test]
+    fn a_script_that_ran_and_failed_is_still_red() {
+        let mut r = over(&["exit-scripts-landing", "other"]);
+        r.unfinished.insert(
+            "exit-scripts-landing".into(),
+            vec!["s100 (not run: out of time)".into()],
+        );
+        r.failing
+            .insert("exit-scripts-landing".into(), vec!["s7".into()]);
+        let red = real_red(&r);
+        assert!(red.contains("exit-scripts-landing"));
+        assert!(
+            red.contains("other"),
+            "a red that named nothing and is not unfinished stays red"
+        );
+    }
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
