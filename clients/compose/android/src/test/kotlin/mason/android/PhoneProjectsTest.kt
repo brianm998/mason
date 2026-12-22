@@ -4,6 +4,8 @@ package mason.android
 import mason.android.ui.phoneProjects
 import mason.monitor.MonitorModel
 import mason.monitor.ProjectCardTone
+import mason.monitor.ProblemControl
+import mason.monitor.problemControl
 import mason.v1.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -13,7 +15,7 @@ import kotlin.test.assertTrue
 /** Task #3206: the phone's read-only Projects page, worked out without a device. */
 class PhoneProjectsTest {
     private fun card(name: String, self: Boolean = false, active: Boolean = true, level: String = "ok", configured: Boolean = true, counts: List<StateCount> = emptyList()) =
-        ProjectCard(project = name, is_self = self, active = active, health = ProjectHealth(level = level), counts = counts, release = ProjectReleaseCard(configured = configured))
+        ProjectCard(project = name, is_self = self, active = active, health = ProjectHealth(level = level), counts = counts, release = ProjectReleaseCard(configured = configured, known = true))
 
     private fun model(vararg cards: ProjectCard) = MonitorModel().also {
         it.connected = true; it.isOwner = true
@@ -46,11 +48,33 @@ class PhoneProjectsTest {
         assertNull(phoneProjects(model(card("a"))).single().releasesNote)
     }
 
+    @Test fun unknownReleaseStateShowsNoNotSetUpNote() {
+        val c = card("a", configured = false).copy(release = ProjectReleaseCard(known = false))
+        assertNull(phoneProjects(model(c)).single().releasesNote)
+    }
+
     @Test fun placementLineShowsWhenKnown() {
         val m = model(card("a"), card("b"))
         m.header = HeaderView(project_placements = listOf(ProjectPlacement(project = "a", placement = Placement(mode = "favor-remote", source = "project"))))
         val got = phoneProjects(m)
         assertEquals("favor-remote, from the project", got[0].runsOn)
         assertNull(got[1].runsOn)
+    }
+
+    @Test fun problemRowsShowFixAndMakeFixes() {
+        val health = ProjectHealth(level = "error", line = "two things", problems = listOf(
+            ProjectProblem(key = "a", line = "A is red", fix_state = "none"),
+            ProjectProblem(key = "b", line = "B is red", fix_state = "ready", diagnosis_id = 5),
+            ProjectProblem(key = "c", line = "C is red", fix_state = "diagnosing", diagnosis_id = 6),
+            ProjectProblem(key = "d", line = "D is red", fix_state = "fixing", fix_task = 40),
+        ))
+        val m = model(card("mason", level = "error").copy(health = health))
+        val c = phoneProjects(m).single().content
+        assertEquals(listOf("Fix", "Make fixes", "Diagnosing…", "Fixing: #40"), c.problems.map { m.problemControl("mason", it).label })
+        assertTrue(m.problemControl("mason", c.problems[1]) == ProblemControl.MakeFixes(5))
+        // With no problems the single health line stays.
+        val plain = phoneProjects(model(card("x", level = "error").copy(health = ProjectHealth(level = "error", line = "one line")))).single().content
+        assertTrue(plain.problems.isEmpty())
+        assertEquals("one line", plain.healthLine)
     }
 }

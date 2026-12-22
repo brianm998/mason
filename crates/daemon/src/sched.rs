@@ -2041,7 +2041,7 @@ impl Broker {
             })
             .count() as u32;
         let limit = st.ledger.capacity(GHA).map_or(0, |c| c.units);
-        let total = snap.used.get(GHA).copied().unwrap_or(0);
+        let total = gha_used_without_debt(&snap.holders, snap.used.get(GHA).copied().unwrap_or(0));
         let deferred =
             crate::ci_schedule::full_start_deferred(total, limit, st.gha_full_share, task_waiting);
         serde_json::json!({
@@ -2257,6 +2257,18 @@ impl Broker {
         let snap = st.ledger.snapshot();
         (
             snap.used.get(GHA).copied().unwrap_or(0),
+            st.ledger.capacity(GHA).map_or(0, |c| c.units),
+            st.gha_full_share,
+        )
+    }
+
+    /// [`Self::gha_use`] for the full test's start check: units held by debt work (the debt
+    /// share, which yields to task work and runs no job of its own) are not counted as in use.
+    pub fn gha_use_for_full(&self) -> (u32, u32, u32) {
+        let st = lock(&self.st);
+        let snap = st.ledger.snapshot();
+        (
+            gha_used_without_debt(&snap.holders, snap.used.get(GHA).copied().unwrap_or(0)),
             st.ledger.capacity(GHA).map_or(0, |c| c.units),
             st.gha_full_share,
         )
@@ -6263,6 +6275,16 @@ pub(crate) fn broker_with_waiting(dir: &Path, n: u64) -> Arc<Broker> {
     b
 }
 
+/// `used` gha units less those held by debt work (`owed` holders).
+fn gha_used_without_debt(holders: &[mason_scheduler::Holder], used: u32) -> u32 {
+    let debt: u32 = holders
+        .iter()
+        .filter(|h| h.owed)
+        .map(|h| h.needs.amounts.get(GHA).copied().unwrap_or(0))
+        .sum();
+    used.saturating_sub(debt)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -8366,6 +8388,22 @@ pub(crate) mod tests {
             .unwrap();
         let used = lock(&b.st).ledger.snapshot().used;
         assert_eq!(used.get(mason_scheduler::GHA_DEBT), None);
+        drop(lease);
+    }
+
+    #[test]
+    fn units_held_only_for_the_debt_share_do_not_defer_the_full_test() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 20, 1, 0);
+        b.set_pool_units(mason_scheduler::GHA_DEBT, 20);
+        let debt = Rank::new(false, 0, 0, 1, 1, false).debt();
+        let lease = b
+            .try_acquire_beside(TaskId(1), "debt", debt, Needs::of(&[("gha", 14)]))
+            .unwrap();
+        assert_eq!(b.gha_use().0, 14);
+        let (used, limit, share) = b.gha_use_for_full();
+        assert_eq!(used, 0);
+        assert!(crate::ci_schedule::full_start_deferred(used, limit, share, 0).is_none());
         drop(lease);
     }
 

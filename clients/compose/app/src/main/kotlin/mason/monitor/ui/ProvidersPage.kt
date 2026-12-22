@@ -88,6 +88,7 @@ fun ProvidersPage(model: MonitorModel) {
         SessionTotalLine(model)
     }
     model.addProvider?.let { AddProviderDialog(model, it) }
+    if (model.providerSettingsOpen) ProviderSettingsDialog(model)
 }
 
 /** The title, the drag hint and the page's controls; they wrap onto more lines when narrow. */
@@ -131,6 +132,9 @@ private fun ProvidersHeader(model: MonitorModel, cardCount: Int) {
         if (model.canAct) {
             Box(Modifier.align(Alignment.CenterVertically)) {
                 Pill("+", modifier = Modifier.testTag("providers:add")) { model.openAddProvider() }
+            }
+            Box(Modifier.align(Alignment.CenterVertically)) {
+                Pill("⚙", modifier = Modifier.testTag("providers:settings")) { model.openProviderSettings() }
             }
         }
     }

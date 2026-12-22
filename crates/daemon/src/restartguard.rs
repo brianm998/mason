@@ -161,7 +161,7 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
         .open_run(task)
         .and_then(|r| w.step_runs.get(&r))
         .map(|r| r.started_at.0);
-    let progress = d.progress_of_task(task).iter().map(|p| p.last_change_ms()).max();
+    let progress = crate::never_polled::life_ms(&d.progress_of_task(task), false);
     let output = hosts
         .iter()
         .filter_map(|h| {
@@ -191,6 +191,20 @@ fn live(d: &Daemon, w: &World, task: TaskId, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_idle_note_is_not_life() {
+        use crate::never_polled::{life_ms, IDLE_NOTE};
+        use mason_core::progress::Progress;
+
+        let mut idle = Progress::default();
+        idle.set_message(&format!("{IDLE_NOTE}cargo; step open 343 min"), 100);
+        assert_eq!(life_ms(std::slice::from_ref(&idle), false), None);
+        let mut real = Progress::default();
+        real.report_done("tests", 3, 40);
+        real.heartbeat(90, 30);
+        assert_eq!(life_ms(&[real, idle], false), Some(40));
+    }
+
     #[test]
     fn a_suite_given_back_on_a_coordinator_is_a_wait() {
         let dir = tempfile::tempdir().unwrap();
