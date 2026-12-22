@@ -18,7 +18,7 @@
 //! in a snapshot, `MASON_EXIT_SELECTION_FILE` for a local run): a remote run cannot read the map.
 
 use crate::affected::fn_spans;
-use crate::covmap::{bare_fn_name, fn_key, hash_text};
+use crate::covmap::{bare_fn_name, fn_key, hash_text, key_file, key_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -869,6 +869,480 @@ fn touching_files<'a>(map: &'a ExitMap, path: &'a str) -> impl Iterator<Item = &
         .map(|(p, _)| p.as_str())
 }
 
+// ---- entries older than the change's base ----------------------------------------------------
+//
+// An entry lists what its script ran at the commit it stands at. After a change to a function it
+// lists, the script may run functions the entry does not list, so [`select`] alone would miss a
+// later change to one of those (decision 3471).
+
+/// How a pick made for such an entry starts its reason. The landing tier takes these last.
+pub const NEWLY: &str = "may newly call changed code";
+
+/// One change of a Rust file between two commits, as far as calls go: the functions it touches
+/// and the added lines outside any function.
+struct Touched {
+    path: String,
+    keys: BTreeSet<String>,
+    outside: String,
+}
+
+fn touched(d: &FileDiff, new_text: &str, old_text: &str) -> Touched {
+    let new = fn_spans(new_text);
+    let old = fn_spans(old_text);
+    let lines: Vec<&str> = new_text.lines().collect();
+    let mut t = Touched {
+        path: d.path.clone(),
+        keys: BTreeSet::new(),
+        outside: String::new(),
+    };
+    for h in d.hunks.iter().filter(|h| !trivial_hunk(h)) {
+        for (spans, start, len) in [
+            (&new, h.new_start, h.new_len),
+            (&old, h.old_start, h.old_len),
+        ] {
+            for (n, a, z) in spans.iter() {
+                if len > 0 && *a < start + len && start <= *z {
+                    t.keys.insert(fn_key(&d.path, n));
+                }
+            }
+        }
+        for l in h.new_start..h.new_start + h.new_len {
+            if !new.iter().any(|(_, a, z)| *a <= l && l <= *z) {
+                if let Some(text) = lines.get((l as usize).saturating_sub(1)) {
+                    t.outside.push_str(text);
+                    t.outside.push('\n');
+                }
+            }
+        }
+    }
+    t
+}
+
+/// The identifiers and punctuation of Rust source with their lines; comments, strings and char
+/// literals are left out. `::` is one token.
+fn tokens(text: &str) -> Vec<(String, u32)> {
+    let b: Vec<char> = text.chars().collect();
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = vec![];
+    let (mut i, mut line) = (0usize, 1u32);
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        if c == '\n' {
+            line += 1;
+            i += 1;
+        } else if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && next == Some('/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            i += 2;
+            while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                line += u32::from(b[i] == '\n');
+                i += 1;
+            }
+            i += 2;
+        } else if c == 'r' && matches!(next, Some('"' | '#')) {
+            let mut j = i + 1;
+            while b.get(j) == Some(&'#') {
+                j += 1;
+            }
+            let hashes = j - i - 1;
+            if b.get(j) != Some(&'"') {
+                // A raw identifier.
+                i = j;
+                continue;
+            }
+            j += 1;
+            while j < b.len() && !(b[j] == '"' && (1..=hashes).all(|k| b.get(j + k) == Some(&'#'))) {
+                line += u32::from(b[j] == '\n');
+                j += 1;
+            }
+            i = j + 1 + hashes;
+        } else if c == '"' {
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' {
+                    i += 1;
+                }
+                line += u32::from(b.get(i) == Some(&'\n'));
+                i += 1;
+            }
+            i += 1;
+        } else if c == '\'' && next == Some('\\') {
+            i += 3;
+            while i < b.len() && b[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+        } else if c == '\'' && b.get(i + 2) == Some(&'\'') {
+            i += 3;
+        } else if ident(c) {
+            let a = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            out.push((b[a..i].iter().collect(), line));
+        } else if c == ':' && next == Some(':') {
+            out.push(("::".to_string(), line));
+            i += 2;
+        } else {
+            out.push((c.to_string(), line));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The `impl` blocks of a file's tokens: (first line, last line, type, is a trait's).
+fn impl_blocks(toks: &[(String, u32)]) -> Vec<(u32, u32, String, bool)> {
+    let mut out = vec![];
+    for (i, (t, line)) in toks.iter().enumerate() {
+        let starts = i == 0
+            || matches!(
+                toks[i - 1].0.as_str(),
+                "}" | ";" | "{" | "]" | "unsafe" | "pub"
+            );
+        if t != "impl" || !starts {
+            continue;
+        }
+        let (mut j, mut angle, mut name, mut of_trait, mut naming) =
+            (i + 1, 0i32, String::new(), false, true);
+        while j < toks.len() && !(angle <= 0 && toks[j].0 == "{") {
+            match toks[j].0.as_str() {
+                "<" => angle += 1,
+                ">" if toks[j - 1].0 != "-" => angle -= 1,
+                "for" if angle <= 0 => {
+                    of_trait = true;
+                    name.clear();
+                }
+                "where" if angle <= 0 => naming = false,
+                w if angle <= 0 && naming && w.starts_with(|c: char| c.is_alphabetic()) => {
+                    name = w.to_string();
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let mut depth = 0i32;
+        let mut end = *line;
+        for (w, l) in toks.iter().skip(j) {
+            end = *l;
+            match w.as_str() {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+        out.push((*line, end, name, of_trait));
+    }
+    out
+}
+
+/// Every function of the tree's crates, by name and by the `impl` it is in.
+#[derive(Default)]
+struct Calls {
+    by_name: BTreeMap<String, BTreeSet<String>>,
+    /// (type, function name) -> keys.
+    by_type: BTreeMap<(String, String), BTreeSet<String>>,
+    /// Type -> the functions of its trait impls: called through the trait, not by name.
+    trait_fns: BTreeMap<String, BTreeSet<String>>,
+    types: BTreeSet<String>,
+    /// Callee key -> caller keys.
+    callers: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Calls {
+    fn build(files: &BTreeMap<String, String>) -> Calls {
+        let mut c = Calls::default();
+        // (key, the file's index, first line, last line, the impl's type).
+        let mut defs: Vec<(String, usize, u32, u32, Option<String>)> = vec![];
+        let mut all = vec![];
+        for (n, (path, text)) in files.iter().enumerate() {
+            let toks = tokens(text);
+            for w in toks.windows(2) {
+                if matches!(w[0].0.as_str(), "struct" | "enum" | "trait" | "union") {
+                    c.types.insert(w[1].0.clone());
+                }
+            }
+            let impls = impl_blocks(&toks);
+            for (name, a, z) in fn_spans(text) {
+                let key = fn_key(path, &name);
+                let of = impls
+                    .iter()
+                    .filter(|(x, y, _, _)| *x <= a && a <= *y)
+                    .max_by_key(|(x, _, _, _)| *x);
+                c.by_name.entry(name.clone()).or_default().insert(key.clone());
+                if let Some((_, _, ty, of_trait)) = of {
+                    c.by_type
+                        .entry((ty.clone(), name.clone()))
+                        .or_default()
+                        .insert(key.clone());
+                    if *of_trait {
+                        c.trait_fns.entry(ty.clone()).or_default().insert(key.clone());
+                    }
+                }
+                defs.push((key, n, a, z, of.map(|(_, _, t, _)| t.clone())));
+            }
+            all.push(toks);
+        }
+        for (key, n, a, z, me) in &defs {
+            let toks = &all[*n];
+            let from = toks.partition_point(|t| t.1 < *a);
+            let to = toks.partition_point(|t| t.1 <= *z);
+            for callee in c.refs(&toks[from..to], me.as_deref()) {
+                c.callers.entry(callee).or_default().insert(key.clone());
+            }
+        }
+        c
+    }
+
+    /// The functions the code of `toks` may call. Errs on the side of more: names are matched
+    /// without types.
+    fn refs(&self, toks: &[(String, u32)], me: Option<&str>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let word = |i: usize| toks.get(i).map_or("", |t| t.0.as_str());
+        for i in 0..toks.len() {
+            let w = word(i);
+            let prev = if i > 0 { word(i - 1) } else { "" };
+            if prev == "fn" || !w.starts_with(|c: char| c.is_alphabetic() || c == '_') {
+                continue;
+            }
+            let ty = if w == "Self" { me.unwrap_or(w) } else { w };
+            out.extend(self.trait_fns.get(ty).into_iter().flatten().cloned());
+            let Some(named) = self.by_name.get(w) else {
+                continue;
+            };
+            let next = word(i + 1);
+            let called = next == "(" || (next == "::" && word(i + 2) == "<");
+            // A function passed or stored by name.
+            let passed = matches!(prev, "(" | "," | ":" | "=" | "[" | "{" | "&")
+                && matches!(next, ")" | "{" | "," | ";" | "]" | "}");
+            if prev == "." {
+                if called {
+                    out.extend(named.iter().cloned());
+                }
+                continue;
+            }
+            if !(called || passed || prev == "::") {
+                continue;
+            }
+            let q = if prev == "::" && i >= 2 {
+                word(i - 2)
+            } else {
+                ""
+            };
+            let q = if q == "Self" { me.unwrap_or("") } else { q };
+            if q.len() > 1 && q.starts_with(|c: char| c.is_uppercase()) {
+                match self.by_type.get(&(q.to_string(), w.to_string())) {
+                    Some(k) => out.extend(k.iter().cloned()),
+                    // A trait's default method; a type of another crate has none here.
+                    None if self.types.contains(q) => out.extend(named.iter().cloned()),
+                    None => {}
+                }
+            } else {
+                out.extend(named.iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// The targets and everything that may call one, however indirectly.
+    fn reaching(&self, targets: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut seen = targets.clone();
+        let mut todo: Vec<String> = targets.iter().cloned().collect();
+        while let Some(k) = todo.pop() {
+            for c in self.callers.get(&k).into_iter().flatten() {
+                if seen.insert(c.clone()) {
+                    todo.push(c.clone());
+                }
+            }
+        }
+        seen
+    }
+}
+
+fn rust_texts(git: Git, rev: &str, tracked: &[String]) -> Option<BTreeMap<String, String>> {
+    let paths: Vec<&String> = tracked
+        .iter()
+        .filter(|p| p.starts_with("crates/") && p.ends_with(".rs"))
+        .collect();
+    blobs(git, rev, &paths)
+}
+
+/// Add the scripts whose entry, made before `base`, may by now run a function this change
+/// touches: a function the entry lists has changed since and can call it, directly or not. What
+/// cannot be told (the entry's commit is gone, the tree cannot be read) picks the script.
+fn pick_newly_called(
+    git: Git,
+    map: &ExitMap,
+    base: &str,
+    head: &str,
+    tracked: &[String],
+    diffs: &[FileDiff],
+    sel: &mut Selection,
+) {
+    if sel.all.is_some() {
+        return;
+    }
+    let present: BTreeSet<&str> = tracked.iter().map(String::as_str).collect();
+    let show = |rev: &str, p: &str| git(&["show", &format!("{rev}:{p}")], None).unwrap_or_default();
+    let mut targets = BTreeSet::new();
+    for d in diffs {
+        if d.path.ends_with(".rs") && d.status == Status::Modified {
+            let t = touched(d, &show(head, &d.path), &show(base, &d.path));
+            // A hunk outside every function: any function of the file may be what it changed.
+            if !t.outside.is_empty() {
+                let text = show(head, &d.path);
+                targets.extend(
+                    fn_spans(&text)
+                        .into_iter()
+                        .map(|(n, _, _)| fn_key(&d.path, &n)),
+                );
+            }
+            targets.extend(t.keys);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let mut groups: BTreeMap<&str, Vec<(&String, &Entry)>> = BTreeMap::new();
+    for (p, e) in &map.scripts {
+        let at = if e.commit.is_empty() {
+            &map.commit
+        } else {
+            &e.commit
+        };
+        if at != base && present.contains(p.as_str()) && !sel.picked.contains_key(p) {
+            groups.entry(at.as_str()).or_default().push((p, e));
+        }
+    }
+    let mut index: Option<Option<(Calls, BTreeSet<String>)>> = None;
+    for (commit, entries) in groups {
+        let unknown = |sel: &mut Selection| {
+            for (p, _) in &entries {
+                sel.picked.insert(
+                    (*p).clone(),
+                    format!("{NEWLY}: what changed since its entry cannot be read"),
+                );
+            }
+        };
+        let Ok(since) = diff_files(git, commit, base) else {
+            unknown(sel);
+            continue;
+        };
+        // Files a listed function may have moved out of.
+        let left: BTreeSet<&str> = since
+            .iter()
+            .filter(|d| d.path.ends_with(".rs") && d.status != Status::Added)
+            .map(|d| d.path.as_str())
+            .collect();
+        let changed: Vec<Touched> = since
+            .iter()
+            .filter(|d| d.path.ends_with(".rs") && d.status == Status::Modified)
+            .map(|d| touched(d, &show(base, &d.path), &show(commit, &d.path)))
+            .collect();
+        for (p, e) in &entries {
+            let seeds: Vec<&String> = changed
+                .iter()
+                .flat_map(|t| t.keys.iter())
+                .filter(|k| e.fns.contains(*k))
+                .collect();
+            let outside: Vec<&Touched> = changed
+                .iter()
+                .filter(|t| !t.outside.is_empty() && e.files.contains(&t.path))
+                .collect();
+            let listed: Vec<&String> = e
+                .fns
+                .iter()
+                .filter(|k| left.contains(key_file(k)))
+                .collect();
+            if seeds.is_empty() && outside.is_empty() && listed.is_empty() {
+                continue;
+            }
+            let Some((calls, reach)) = index.get_or_insert_with(|| {
+                rust_texts(git, head, tracked).map(|t| {
+                    let calls = Calls::build(&t);
+                    let reach = calls.reaching(&targets);
+                    (calls, reach)
+                })
+            }) else {
+                unknown(sel);
+                break;
+            };
+            let why = seeds
+                .iter()
+                .find(|k| reach.contains(**k))
+                .map(|k| (*k).clone())
+                .or_else(|| {
+                    outside
+                        .iter()
+                        .find(|t| {
+                            calls
+                                .refs(&tokens(&t.outside), None)
+                                .iter()
+                                .any(|k| reach.contains(k))
+                        })
+                        .map(|t| t.path.clone())
+                })
+                .or_else(|| {
+                    // Moved since: the function of that name elsewhere is what runs now.
+                    listed
+                        .iter()
+                        .find(|k| {
+                            calls.by_name.get(key_name(k)).is_some_and(|all| {
+                                !all.contains(**k) && all.iter().any(|x| reach.contains(x))
+                            })
+                        })
+                        .map(|k| (*k).clone())
+                });
+            if let Some(why) = why {
+                sel.picked.insert(
+                    (*p).clone(),
+                    format!("{NEWLY}: `{why}` changed since its entry"),
+                );
+            }
+        }
+    }
+}
+
+/// What of `diffs` each script of `map` ran or opened: the functions it lists that a hunk touches,
+/// the files it ran a line outside every function of, and the files it opened.
+pub fn changed_items(
+    map: &ExitMap,
+    diffs: &[FileDiff],
+    read: &dyn Fn(&str, bool) -> String,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for d in diffs.iter().filter(|d| !is_runnable(&d.path)) {
+        let t = (d.path.ends_with(".rs") && d.status == Status::Modified)
+            .then(|| touched(d, &read(&d.path, true), &read(&d.path, false)));
+        for (s, e) in &map.scripts {
+            let mut items = vec![];
+            if let Some(t) = &t {
+                items.extend(t.keys.iter().filter(|k| e.fns.contains(*k)).cloned());
+                if !t.outside.is_empty() && e.files.contains(&d.path) {
+                    items.push(d.path.clone());
+                }
+            } else if d.status == Status::Deleted && e.files.contains(&d.path) {
+                items.push(d.path.clone());
+            }
+            if e.reads.contains(&d.path) && !d.path.ends_with(".rs") {
+                items.push(d.path.clone());
+            }
+            if !items.is_empty() {
+                out.entry(s.clone()).or_default().extend(items);
+            }
+        }
+    }
+    out
+}
+
 // ---- what a coverage run says ----------------------------------------------------------------
 
 /// The functions an `llvm-cov export` (JSON) says were executed, as `path::fn` keys, and the files
@@ -1049,22 +1523,7 @@ pub fn decide(
         .map(|(p, t)| (p.clone(), script_hash(t)))
         .collect();
     let every: BTreeSet<String> = scripts.keys().cloned().collect();
-    let diff = git(
-        &[
-            "-c",
-            "core.quotepath=false",
-            "diff",
-            "-U0",
-            "--no-renames",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            base,
-            head,
-        ],
-        None,
-    )?;
-    let mut diffs = parse_diff(&diff);
+    let mut diffs = diff_files(git, base, head)?;
     // MASON's own snapshot files in a remote run are not part of the change.
     diffs.retain(|d| {
         !matches!(
@@ -1087,7 +1546,7 @@ pub fn decide(
         )
         .ok()
     };
-    let sel = select(&Ctx {
+    let mut sel = select(&Ctx {
         map,
         scripts: &scripts,
         diffs: &diffs,
@@ -1095,7 +1554,30 @@ pub fn decide(
         tracked: &tracked,
         read: &read,
     });
+    if let Some(m) = map {
+        pick_newly_called(git, m, base, head, &tracked, &diffs, &mut sel);
+    }
     Ok((sel, every))
+}
+
+/// The files that differ from `a` to `b`, with their hunks.
+pub fn diff_files(git: Git, a: &str, b: &str) -> Result<Vec<FileDiff>, String> {
+    let out = git(
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff",
+            "-U0",
+            "--no-renames",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            a,
+            b,
+        ],
+        None,
+    )?;
+    Ok(parse_diff(&out))
 }
 
 /// What a develop-step check (an agent's `run_check`) runs of the exit scripts (decision 1709):
@@ -1375,8 +1857,12 @@ pub fn landing_picks(
         .collect();
     let w = |p: &str| weights.get(script_id(p)).copied().unwrap_or(60);
     let f = |p: &str| fails.get(script_id(p)).copied().unwrap_or(0);
+    // Scripts that ran the changed code before those that only may by now.
+    let guess = |p: &str| sel.picked.get(p).is_some_and(|w| w.starts_with(NEWLY));
     cands.sort_by(|a, b| {
-        f(b).cmp(&f(a))
+        guess(a)
+            .cmp(&guess(b))
+            .then(f(b).cmp(&f(a)))
             .then(w(a).cmp(&w(b)))
             .then(a.cmp(b))
     });
