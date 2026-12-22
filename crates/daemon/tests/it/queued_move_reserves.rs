@@ -169,7 +169,8 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
         command: "cargo test".into(),
         rerun: None,
         results_file: None,
-        limit: Duration::from_secs(600),
+        // Longer than the run is followed: a runner that takes the job is not cut off.
+        limit: Duration::from_secs(36_000),
         env: vec![],
         runs_on: "ubuntu-latest".into(),
         tree_key: "tree".into(),

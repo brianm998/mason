@@ -11454,6 +11454,9 @@ mod tests {
         assert!(!foreign_os("self-hosted", Os::Macos));
     }
 
+    /// The tree key of [`spec`]: moves are counted per run of a tree.
+    const TREE: &str = "treekey+abc";
+
     /// A node move that takes a real unit of a node with plenty when `room`, and none otherwise;
     /// its record is in the directory returned, which keeps it.
     fn test_move(after_s: u64, room: bool) -> (NodeMove, tempfile::TempDir) {
@@ -11614,7 +11617,7 @@ mod tests {
         if let Err(e) = &out {
             assert!(!e.contains(MOVED_TO_NODE), "{e}");
         }
-        assert_eq!(moves_of(&mv, ""), 0);
+        assert_eq!(moves_of(&mv, TREE), 0);
     }
 
     /// With no job started (the build still queued) the run is moved after the bound as before.
@@ -11624,7 +11627,7 @@ mod tests {
         let (out, cancels) = run_unpicked_with_build("x31", &mv, Some("queued"));
         assert!(matches!(out, Ok(None)), "handed back for a node");
         assert_eq!(cancels, 1);
-        assert_eq!(moves_of(&mv, ""), 1);
+        assert_eq!(moves_of(&mv, TREE), 1);
         assert!(mv.take().is_some(), "the unit is held for the caller");
     }
 
@@ -11632,20 +11635,20 @@ mod tests {
     #[test]
     fn a_step_moved_twice_runs_where_it_is() {
         let (mv, _kept) = test_move(1, true);
-        note_move(&mv, "");
-        note_move(&mv, "");
-        assert_eq!(moves_of(&mv, ""), 2);
+        note_move(&mv, TREE);
+        note_move(&mv, TREE);
+        assert_eq!(moves_of(&mv, TREE), 2);
         let r = repo();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
         let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
         let mut s = site(&r, gh, clock(), false);
         s.node_move = Some(mv.clone());
-        assert!(live_move(&s, "").is_none());
+        assert!(live_move(&s, TREE).is_none());
         let (once, _kept_once) = test_move(1, true);
-        note_move(&once, "");
+        note_move(&once, TREE);
         s.node_move = Some(once);
-        assert!(live_move(&s, "").is_some());
+        assert!(live_move(&s, TREE).is_some());
         let (out, _) = run_unpicked_with_build("x32", &mv, None);
         assert!(!matches!(out, Ok(None)), "stays on GitHub");
     }
