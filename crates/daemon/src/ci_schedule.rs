@@ -1110,8 +1110,8 @@ fn is_cut(c: &str) -> bool {
 }
 
 /// The priority of a task filed for a red the schedule found. MASON's own project files them
-/// urgent: a red full test holds nothing, but MASON updates itself only to a green commit, so
-/// the fix goes first. Tasks of other projects keep `Normal`.
+/// urgent: a red full test holds nothing, so priority is what gets the fix done first (and a
+/// `green:` update channel waits for it). Tasks of other projects keep `Normal`.
 fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     if d.project(pid).is_some_and(crate::selfguard::is_self) {
         Priority::Urgent
