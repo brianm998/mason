@@ -27,6 +27,9 @@ fn a_test_that_passes_on_rerun_does_not_make_the_batch_red() {
     assert!(!t.batch_red());
     assert_eq!(t.flaky_count(), 2);
     assert_eq!(t.note(), "triage: 2 flaky: not this batch's");
+    // Decision 2625: the pass alone lands nothing until its confirming run is green.
+    assert!(!t.clears(false, false));
+    assert!(t.clears(true, false));
 }
 
 #[test]
@@ -49,6 +52,9 @@ fn a_test_red_at_the_base_does_not_make_the_batch_red() {
     let t = classify(&failing, &still, &ledger);
     assert!(!t.batch_red());
     assert_eq!(t.base_count(), 2);
+    assert!(t.clears(false, false));
+    // The suite stopped at its first failing binary: the tests after it never ran.
+    assert!(!t.clears(false, true));
     // One flaky and one red at the base, as the batch note says it.
     let failing = named(&[("unit", &["a::b", "c::d"])]);
     let still = named(&[("unit", &["a::b"])]);

@@ -42,6 +42,13 @@ impl Triage {
         !self.real.is_empty()
     }
 
+    /// The batch is green after the triage. Flaky tests need their confirming run green
+    /// (`confirmed`, decision 2625). Tests red at the base need none, unless the suite stopped at
+    /// its first failing binary (`stopped_early`): then the tests after it never ran.
+    pub fn clears(&self, confirmed: bool, stopped_early: bool) -> bool {
+        !self.batch_red() && (confirmed || (self.flaky_count() == 0 && !stopped_early))
+    }
+
     pub fn flaky_count(&self) -> usize {
         self.flaky.values().map(Vec::len).sum()
     }

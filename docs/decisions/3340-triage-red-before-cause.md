@@ -17,3 +17,6 @@ change landed on the pass alone, and the test of that rule caught it.
 
 **Alternatives not taken.** A second base run per test: the verify run already makes one.
 Clearing on the pass alone: quicker, but a test that fails only beside its neighbours would land.
+
+Rule #2262 too: a suite that stops at its first failing binary vouches for none of the rest, so a
+red known at the base does not clear its batch.

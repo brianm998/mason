@@ -7945,8 +7945,21 @@ impl Runner {
                             ));
                         }
                     }
+                    // A suite that stops at its first failing binary did not run the rest, so
+                    // its red vouches for nothing else (#2262).
+                    let project_test = self.legacy_cmd(&def).map(|c| c.test);
+                    let stopped_early = vr.failed.iter().any(|n| {
+                        def.testing.suite(n).is_some_and(|s| {
+                            crate::suites::stops_at_first_failure(s, project_test.as_deref())
+                        })
+                    });
                     if t.batch_red() {
                         vr.notes.push(t.note());
+                    } else if !t.clears(confirmed.is_some(), stopped_early) {
+                        vr.notes.push(format!(
+                            "{}; the suite stopped at its first failing binary, so the rest is unproven and the batch stays red",
+                            t.note()
+                        ));
                     } else {
                         let mut n = t.note();
                         if let Some(line) = &confirmed {
