@@ -679,9 +679,15 @@ impl TreeSnapshot {
         }
     }
 
-    /// Add whatever has appeared under the root since the last look.
+    /// Add whatever has appeared under the root since the last look, and forget what has ended
+    /// (it would never be signalled), so a long-watched tree that forks often stays small.
     pub fn refresh(&mut self) {
         let table = read_table();
+        // An unreadable table says nothing about who has ended.
+        if table.is_empty() {
+            return;
+        }
+        self.entries = still_running(&self.entries, &table);
         for e in descendants(&table, self.root, &self.exclude) {
             if !self
                 .entries
