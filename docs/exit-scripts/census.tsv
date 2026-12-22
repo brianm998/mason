@@ -967,7 +967,7 @@ s2668.sh	cargo-manifest	-p mason-daemon --test it -- landing_fix_rung::union_lan
 s267.sh	cargo-manifest	-p mason-pipeline task_ ;; -p mason-daemon windows_	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s268.sh	text-lint	-	^  windows-e2e:	n	n	-	calls repo gate: actionlint .github/workflows/release.yml
 s2686.sh	cargo+text	-p mason-daemon --lib net:: ;; -p mason-daemon --test it known_red_network::	^# s2686	n	n	-	mentions docs/stages
-s2688.sh	cargo+text	-p mason-daemon --lib cutrerun:: ;; -p mason-daemon --lib remote:: ;; -p mason-daemon --lib suites::narrowed_shard_tests::the_rerun_of_a_cut_off_pick ;; -p mason-daemon --test it landing_cutoff_rerun:: ;; -p mason-daemon --test it landing_cutoff_not_green:: ;; -p mason-daemon --test it landing_timeout::	^# s2688	n	n	-	mentions docs/stages
+s2688.sh	cargo+text	-p mason-daemon --lib cutrerun:: ;; -p mason-daemon --lib remote:: ;; -p mason-daemon --lib suites::narrow::narrowed_shard_tests::the_rerun_of_a_cut_off_pick ;; -p mason-daemon --test it landing_cutoff_rerun:: ;; -p mason-daemon --test it landing_cutoff_not_green:: ;; -p mason-daemon --test it landing_timeout::	^# s2688	n	n	-	mentions docs/stages
 s269.sh	cargo-manifest	run cargo test -q -p mason-daemon --test scheduling -- home_compile_holders	-	n	n	-	cargo via helper function
 s2698.sh	e2e	-	python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv ;; ^s99998.sh	n	n	-	-
 s2699.sh	cargo+text	-p mason-core --lib canceled_ticket ;; -p mason-daemon --test it ci_freeze_dead_fix::	^# s2699	n	n	-	mentions docs/stages
