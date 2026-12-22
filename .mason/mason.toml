@@ -439,9 +439,10 @@ ci_jobs = ["windows"]
 # the scripts the exit-coverage map picks for the batch's changed files (decision 2809): not the
 # ones carrying `# mason: cargo-only`, not the ones the map does not hold, highest failure count
 # first, while the estimate by scripts/exit/weights.txt fits this limit minus the runner's 120 s
-# margin. The rest are named in the batch's notes ("left to the nightly") and run in the nightly
-# `[schedule.full-ci]` run. The daemon gives the list as MASON_EXIT_ONLY and runs nothing when it
-# is empty; with no map, or one older than 7 days, the list is the own scripts only.
+# margin (decision 3456: at every testing level and after a definition change too). The rest, and
+# any cut at the limit, are owed to the post-land run on the new base; the batch's notes count
+# them. The daemon gives the list as MASON_EXIT_ONLY and runs nothing when it is empty; with no
+# map, or one older than 7 days, the list is the own and red scripts only.
 [suite.exit-scripts-landing]
 # The limit (20m) is a guess (decision 2200): a handful of scripts at up to 900 s each; revisit with `suite_times`.
 # Explicit, so a selection that cannot finish stops at a known limit; the runner's `not run` lines
