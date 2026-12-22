@@ -19,7 +19,7 @@ final class ProjectViewTests: XCTestCase {
         var a = Mason_V1_StateCount(); a.state = "developing"; a.count = 3; a.label = "Developing"
         var b = Mason_V1_StateCount(); b.state = "failed"; b.count = zero ? 0 : 2; b.label = "Failed"
         c.counts = [a, b]
-        c.release = .with { $0.configured = configured }
+        c.release = .with { $0.configured = configured; $0.known = true }
         return c
     }
 
@@ -60,6 +60,16 @@ final class ProjectViewTests: XCTestCase {
     func testSetUpReleasesWhenNotConfigured() {
         XCTAssertTrue(ProjectCardContent(card(configured: false), canAct: true).setUpReleases)
         XCTAssertFalse(ProjectCardContent(card(configured: true), canAct: true).setUpReleases)
+    }
+
+    func testUnknownReleaseStateOffersNoSetup() {
+        var c = card(configured: false)
+        c.release = .with { $0.known = false }
+        let v = ProjectCardContent(c, canAct: true)
+        XCTAssertTrue(v.releasesLoading)
+        XCTAssertFalse(v.setUpReleases)
+        c.clearRelease()
+        XCTAssertFalse(ProjectCardContent(c, canAct: true).setUpReleases)
     }
 
     func testControlsAreHiddenOnAViewerDevice() {

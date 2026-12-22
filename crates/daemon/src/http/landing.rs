@@ -40,7 +40,7 @@ pub(super) fn debt_json(d: &Daemon, x: &mason_store::DebtRow) -> Value {
     let landed = !x.landed.is_empty();
     let (state, state_why) = crate::views::debt_state_at(
         x,
-        crate::suites::debt_running(x.id),
+        crate::suites::debt_running(d, x.id),
         landed,
         d.debt_pay_queue.position(x.id),
     );

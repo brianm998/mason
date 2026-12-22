@@ -21,10 +21,15 @@ fn entries_are_configured_setting_up_or_none() {
         &w,
         &names(&["a", "b", "c"]),
         |n| {
-            (n == "a").then(|| ProjectSnap {
-                error: Some("broken".into()),
-                ..Default::default()
-            })
+            match n {
+                "a" => Some(ProjectSnap {
+                    error: Some("broken".into()),
+                    ..Default::default()
+                }),
+                // Read, and found no release.toml.
+                "c" => Some(ProjectSnap::default()),
+                _ => None,
+            }
         },
         |n| (n == "b").then(|| vec![("repo", "doing".to_string())]),
     );
@@ -61,6 +66,8 @@ fn releases(ctx: &Ctx, project: &str) -> mason_protocol::ReleasesView {
 fn the_view_fills_projects_for_no_project_and_honours_the_filter() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();
+    // The daemon reads release state at start; wait for it so the state is settled.
+    mason_daemon::releases::accounting::refresh(&d);
     let w = d.world().unwrap();
     let mut ctx = Ctx::new(&d, &w);
     let all = releases(&ctx, "");

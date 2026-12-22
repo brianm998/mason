@@ -562,6 +562,8 @@ pub fn record_ci_greens(
                 {
                     recorded += 1;
                 }
+            } else {
+                record_ci_red(d, &p, s, run, jobs, src);
             }
         }
     }
@@ -570,6 +572,76 @@ pub fn record_ci_greens(
         request_settle(d);
     }
     recorded
+}
+
+/// Keep what a CI run's red jobs of a mapped suite failed on, where the debt rule "red before it
+/// landed" ([`red_before_landing`]) can read it: the failing script and test names of every
+/// failed mapped job, in `test_reds` under [`ci_red_key`], on the run commit's tree. A failed
+/// job whose log names nothing is kept as an unnamed entry no earlier red can match, so a
+/// partly read run never excuses anything. Never records a green. Only when every mapped
+/// pattern has a job and at least one mapped job failed; a run already kept is not read again.
+fn record_ci_red(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    s: &Suite,
+    run: &mason_adapters::github::ActionsRun,
+    jobs: &[mason_adapters::github::ActionsJob],
+    src: &dyn crate::ci_watch::Source,
+) {
+    let mut failed: Vec<&mason_adapters::github::ActionsJob> = vec![];
+    for pat in &s.ci_jobs {
+        let hit: Vec<_> = jobs.iter().filter(|j| glob_match(pat, &j.name)).collect();
+        if hit.is_empty() {
+            return;
+        }
+        failed.extend(
+            hit.into_iter()
+                .filter(|j| j.conclusion.as_deref() == Some("failure")),
+        );
+    }
+    if failed.is_empty() {
+        return;
+    }
+    let Ok(tree) = git::run(&p.path, &["rev-parse", &format!("{}^{{tree}}", run.sha)]) else {
+        return;
+    };
+    let (tree, key) = (tree.trim().to_string(), ci_red_key(&s.name));
+    if d.store
+        .red_names(&p.id, &key, &tree)
+        .is_ok_and(|n| !n.is_empty())
+    {
+        return;
+    }
+    let mut names: Vec<String> = vec![];
+    for j in failed {
+        let log = src.log_long(j.id).unwrap_or_default();
+        let mut got = crate::greenreuse::failed_exit_names(&log);
+        // `FAIL <name> (...)` lines that are not exit scripts name a test as well.
+        got.extend(
+            log.lines()
+                .filter_map(|l| l.trim().strip_prefix("FAIL "))
+                .filter(|r| !r.contains("(not run"))
+                .filter_map(|r| r.split_whitespace().next().map(str::to_string)),
+        );
+        got.extend(
+            log.lines()
+                .filter_map(|l| l.trim().strip_prefix("test "))
+                .filter_map(|r| r.strip_suffix(" ... FAILED"))
+                .map(str::to_string),
+        );
+        let ran: Vec<String> = got
+            .into_iter()
+            .filter(|n| !log.contains(&format!("FAIL {n} (not run")))
+            .collect();
+        if ran.is_empty() {
+            names.push(format!("<unnamed red of {}>", j.name));
+        } else {
+            names.extend(ran);
+        }
+    }
+    let _ = d
+        .store
+        .put_test_reds(&p.id, &key, &tree, &names, now_ms());
 }
 
 /// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
