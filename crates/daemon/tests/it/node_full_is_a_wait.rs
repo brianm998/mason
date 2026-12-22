@@ -14,7 +14,7 @@ use axum::routing::any;
 use axum::{Json, Router};
 use mason_daemon::remote::{self, Fail, Outcome, StopWhy};
 use mason_daemon::{lan, node_serve, Daemon};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
