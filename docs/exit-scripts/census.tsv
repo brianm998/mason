@@ -445,7 +445,7 @@ s1764.sh	cargo-manifest	-p mason-releases	-	n	n	cargo suite (cargo-only.sh)	mark
 s1769.sh	cargo-manifest	-p mason-daemon --lib release_downloads:: ;; -p mason-store --test releases download_snapshots ;; -p mason-store --test migration_lock ;; -p mason-adapters --test github releases_if	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s177.sh	e2e	-	excused .*a: also fails at the merge base	y	n	-	-
 s1770.sh	cargo-manifest	-p mason-daemon --lib health_repeat:: ;; -p mason-daemon --test it -- health::a_timed_out_question_is_not_asked_again_and_the_prompt_names_it health::a_needs_own	-	n	n	-	-
-s1772.sh	e2e	-p mason-daemon --lib -- --exact suites::debt_units_tests::a_test_steps_own_exit_list_replaces_a_list_the_command_has_an ;; -p mason-daemon --test it test_step_own_exits 2>&1) || { echo "$out" >&2; fail "test_step_own_exits"; }	^NONE$	n	n	-	-
+s1772.sh	e2e	-p mason-daemon --lib -- --exact suites::debts::debt_units_tests::a_test_steps_own_exit_list_replaces_a_list_the_command ;; -p mason-daemon --test it test_step_own_exits 2>&1) || { echo "$out" >&2; fail "test_step_own_exits"; }	^NONE$	n	n	-	-
 s1773.sh	e2e	-p mason-daemon --lib exitcov -- --quiet ;; -p mason-daemon --test it exitcov_carry:: -- --quiet	scripts/exit/s1.sh=code it ran changed ;; scripts/exit/s2.sh=text changed ;; scripts/exit/s3.sh=not in the map ;; s4 ;; ^script scripts/exit/s1.sh [0-9]* $base $((now - 100)) 0$ ;; ^script scripts/exit/s1.sh ;; ^script scripts/exit/s3.sh [0-9]* $tip $now 12$ ;; ^script scripts/exit/s3.sh	n	n	-	-
 s1778.sh	e2e	-	^keyed node$ ;; suite keyed: .*not on GitHub: the suite rules it out ;; ^keyed here$ ;; suite keyed: on this Mac: not on GitHub: the suite rules it out	y	n	-	sources scripts/lib
 s1779.sh	cargo-manifest	-p mason-daemon --test it live_tokens::a_running_steps_cell_gains_tokens_before_it_ends	-	n	n	-	-
@@ -701,7 +701,7 @@ s2286.sh	cargo-manifest	-p mason-daemon --lib "$t" -- --exact 2>&1) || {	-	n	n	-
 s2287.sh	e2e	-p mason-daemon --lib s2287_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test suites::narrow_batch_tests::${t} \.\.\. ok$	n	n	-	-
 s2288.sh	e2e	-p mason-daemon --lib -- owneraction_help:: ;; -p mason-daemon --test it -- owner_action_help::	owner-action ;; not an owner-action task	y	n	-	-
 s2289.sh	e2e	-	^    | ;; $want ;; mason task tick 0 SIGNING_KEY ;; services.secrets ;; 1 of 2 done ;; is closed	y	n	-	-
-s229.sh	e2e	-	gradle cleanTest test ;; parser = "junit"	n	n	-	-
+s229.sh	e2e	-	gradle :core:cleanTest :core:test ;; parser = "junit"	n	n	-	-
 s2290.sh	cargo+text	-p mason-core --lib task_graph:: ;; -p mason-daemon --test it task_graph_hold::	string kind = 4;	n	n	-	-
 s2291.sh	cargo+text	-p mason-releases --test repo_release_toml	-	n	n	-	-
 s2292.sh	e2e	-	static func dropIndex(frames: \[CGRect\] ;; static func stripState(index: Int, from: Int, to: Int) ;; providers:handle: ;; providers:placeholder ;; providers:drag-hint ;; onDrag	n	n	-	-
@@ -771,7 +771,7 @@ s2363.sh	e2e	-	TabView ;; PhoneTabNav ;; static func owning ;; PhoneTabRoot	n	n	
 s2364.sh	e2e	-	$root/clients/swift/Sources/MonitorUI/PadRoot.swift ;; 1024, height: 1366 ;; 820, height: 1180	n	n	-	-
 s2365.sh	text-lint	-	"add-project" ;; NavButton(NewProjectWords.addExistingButton, "add-project" ;; NavButton(NewProjectWords.newProjectButton, "new-project" ;; addExistingButton = "Add Existing Project" ;; newProjectButton = "New Project"	n	n	-	-
 s2366.sh	e2e	-	keyboardShortcut("f", modifiers: .command) ;; releaseActions ;; releasesReadOnly ;; contextMenu ;; contextMenu	n	n	-	-
-s2367.sh	e2e	-	$p ;; LandingPage(model: model, compact: true) ;; LandedPage(model: model, compact: true) ;; ScrollView(.horizontal) ;; TaskGraphPinch	n	n	-	-
+s2367.sh	e2e	-	$p ;; LandingPage(model: model, compact: true, scrolls: false) ;; LandedPage(model: model, compact: true, scrolls: false) ;; ScrollView(.horizontal) ;; TaskGraphPinch	n	n	-	-
 s2368.sh	e2e	-	enum PhoneTaskPage ;; struct PhoneDecisionEntry ;; struct PhoneCollapsibleSection ;; struct LogTailView ;; presentationDetents ;; asBottomBar ;; PhoneActions.isDestructive ;; \.swipeActions	n	n	-	-
 s2369.sh	e2e	-	more:chats ;; phone-chats ;; PhoneChatsScreen ;; OwnerSessionSheet ;; sessionSheets ;; OwnerSessionSheet ;; ChatSheetFit	n	n	-	-
 s237.sh	e2e	-	@ObservedObject var model ;; TimelineView ;; id: \\.offset ;; sidebarEntries ;; s237:	n	n	-	-
@@ -1428,7 +1428,7 @@ s702.sh	cargo-manifest	-p mason-daemon --test it landing_timeout:: 2>&1 | tail -
 s703.sh	e2e	-p mason-daemon --lib scope::tests::narrow_probe -- --exact --nocapture 2>&1 | grep '^NARROW:' | head -1) ;; --offline -p a --test it --no-run 2>&1) # guard-ok: fixture package ;; --offline -p a --test it -- m1:: 2>&1) # guard-ok: fixture package	-	n	n	-	-
 s704.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s705.sh	cargo+text	-p mason-store a_batch_run_is_found_again_only_for_the_same_base_and_task_heads || exit 1 ;; -p mason-daemon --test it a_draining_update_stops_a_red_batch_between_runs_and_the_next_batch_reuses_its_results	reused 1 run result(s) from an earlier batch ;; reused {reused} run result(s) from an earlier batch	n	n	-	-
-s706.sh	e2e	-	tests  ;; tests     verified: checks: green ;; head_sha= ;; /artifacts	y	y:60	-	-
+s706.sh	e2e	-	waiting for your approval ;; tests  ;; tests     verified: checks: green ;; head_sha= ;; /artifacts	y	y:60	-	-
 s707.sh	cargo+text	-p mason-daemon --lib reuse:: 2>&1 | tail -20	-	n	n	-	-
 s709.sh	cargo-manifest	-p mason-adapters --test github	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s71.sh	e2e	API_TOKEN=hunter2"}'), $(sleep_ms 2000), $commit, $submit"	-	y	n	-	-
@@ -1489,7 +1489,7 @@ s775.sh	dead	-	-	n	n	-	-
 s776.sh	cargo-manifest	-p mason-step-host --lib -- status_tests ;; -p mason-daemon --lib -- an_orphan_host_is_reported_once an_exited_child_nobody_waits_for_is_reaped	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s777.sh	e2e	-p mason-daemon --lib -- remote::tests::a_runs_build_is_sent remote::tests::a_failed_run_says	build already passed for this tree; reused.*task=1 ;; head_sha=	y	y:90	-	-
 s778.sh	cargo-manifest	-p mason-definition --test testing_tables masons_own_impact_map_selects_suites_by_path ;; -p mason-testing --test parsers the_clippy_suite_output	-	n	n	-	-
-s779.sh	cargo-manifest	-p mason-daemon --test holds wait_tests ;; -p mason-daemon --test holds wait_tests ;; -p mason-daemon --lib remote_runs_sit	-	n	n	-	-
+s779.sh	cargo-manifest	-p mason-daemon --test it support_selftests::the_floor ;; -p mason-daemon --test it support_selftests::the_floor ;; -p mason-daemon --lib remote_runs_sit	-	n	n	-	-
 s78.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "a landed task's directory is gone" -p mason-daemon --test it the_directory_is_gone_after_landing ;; run "a canceled task's directory remains" -p mason-daemon --test it a_landed_tasks_directory_is_removed_and_a_canceled_t ;; run "the sweep removes a landed task's leftover" -p mason-daemon --test it the_sweep_removes_a_landed_tasks_leftover ;; run "the sweep leaves a live task's directory" -p mason-daemon --test it the_sweep_leaves_a_live_tasks_directory ;; run "each path rule" -p mason-daemon --lib taskcache	-	n	n	-	cargo via helper function
 s780.sh	cargo+text	-p mason-daemon --lib remote::tests::run_json_names_the_toolchains ;; -p mason-daemon --lib remote::tests::a_green_run_gives_its_output ;; -p mason-pipeline --bin mason the_cache_usage_warns	shared-key: mason-run ;; save-if: \${{ github.ref == 'refs/heads/develop' }} ;; shared-key: mason-run ;; --no-run	n	n	-	-
 s781.sh	cargo-manifest	-p mason-daemon --test it -- three_debts_of_different_scopes_on_one_tip after_a_red_a_new_tip_runs_the_suite_only_when_i	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh

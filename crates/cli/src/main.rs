@@ -628,6 +628,102 @@ fn triage_did(action: &str) -> String {
     }
 }
 
+/// Who is acting and why, for the record of interventions. Optional: a required reason adds
+/// friction exactly when someone is in a hurry. `--as` and `--reason` are global, read into the
+/// environment here, except for the commands that take their own.
+fn take_globals(a: &mut Args) {
+    // (`reject`, `skip`, `land-now`, `force`, `answer` and `testing-pause` read their own
+    // `--reason` and `--as`; for the rest they are global.)
+    let reads_own = a.rest.iter().any(|x| {
+        matches!(
+            x.as_str(),
+            "reject"
+                | "skip"
+                | "land-now"
+                | "force"
+                | "answer"
+                | "testing-pause"
+                | "express"
+                | "nightly-lift"
+                | "abandon"
+        )
+    });
+    // More commands read their own, told by their first two words: a lone word such as `add`
+    // or `edit` is too common to match anywhere. `intake take --as` says how to file it.
+    let (first, second) = command_words(&a.rest);
+    let own_as = reads_own || (first == "intake" && second == "take");
+    let own_reason = reads_own
+        || matches!(
+            (first.as_str(), second.as_str()),
+            ("landing", "lift-post-land")
+                | ("intake", "dismiss")
+                | ("quarantine", "add")
+                | ("task", "cancel")
+                | ("task", "edit")
+        );
+    // Written before the command (`mason --reason R task skip ...`), they are still global.
+    while matches!(
+        a.rest.first().map(String::as_str),
+        Some("--as" | "--reason")
+    ) && a.rest.len() >= 2
+    {
+        let name = a.rest.remove(0);
+        let value = a.rest.remove(0);
+        std::env::set_var(
+            if name == "--as" {
+                "MASON_AS"
+            } else {
+                "MASON_REASON"
+            },
+            value,
+        );
+    }
+    if !own_as {
+        if let Some(who) = a.opt("--as") {
+            std::env::set_var("MASON_AS", who);
+        }
+    }
+    if !own_reason {
+        if let Some(why) = a.opt("--reason") {
+            std::env::set_var("MASON_REASON", why);
+        }
+    }
+}
+
+/// The first two words of the command line that are neither a flag nor the value of `--as`
+/// or `--reason`.
+fn command_words(rest: &[String]) -> (String, String) {
+    let mut words = vec![];
+    let mut it = rest.iter();
+    while let Some(x) = it.next() {
+        if x == "--as" || x == "--reason" {
+            it.next();
+        } else if !x.starts_with("--") {
+            words.push(x.clone());
+        }
+        if words.len() == 2 {
+            break;
+        }
+    }
+    let mut words = words.into_iter();
+    (
+        words.next().unwrap_or_default(),
+        words.next().unwrap_or_default(),
+    )
+}
+
+/// What `mason landing lift-post-land` sends.
+fn lift_post_land_body(reason: &str) -> Value {
+    json!({"reason": reason})
+}
+
+/// A command's own `--reason`; one written before the command is in the environment.
+fn own_reason(a: &mut Args) -> String {
+    a.opt("--reason")
+        .or_else(|| std::env::var("MASON_REASON").ok())
+        .unwrap_or_default()
+}
+
 fn main() {
     // `mason ... | head` closes our stdout: leave quietly, as a command-line tool should,
     // instead of panicking on the failed print.
@@ -685,51 +781,7 @@ fn main() {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("MASON_CONFIG_DIR").map(PathBuf::from))
         .unwrap_or_else(|| home().join(".config/mason"));
-    // Who is acting and why, for the record of interventions. Optional: a
-    // required reason adds friction exactly when someone is in a hurry.
-    // (`reject`, `skip`, `land-now`, `force`, `answer` and `testing-pause` read their own
-    // `--reason` and `--as`; for the rest they are global.)
-    let reads_own = a.rest.iter().any(|x| {
-        matches!(
-            x.as_str(),
-            "reject"
-                | "skip"
-                | "land-now"
-                | "force"
-                | "answer"
-                | "testing-pause"
-                | "express"
-                | "nightly-lift"
-                | "abandon"
-        )
-    });
-    if !reads_own {
-        if let Some(who) = a.opt("--as") {
-            std::env::set_var("MASON_AS", who);
-        }
-        if let Some(why) = a.opt("--reason") {
-            std::env::set_var("MASON_REASON", why);
-        }
-    } else {
-        // Written before the command (`mason --reason R task skip ...`), they
-        // are still global; after it, the command takes them itself.
-        while matches!(
-            a.rest.first().map(String::as_str),
-            Some("--as" | "--reason")
-        ) && a.rest.len() >= 2
-        {
-            let name = a.rest.remove(0);
-            let value = a.rest.remove(0);
-            std::env::set_var(
-                if name == "--as" {
-                    "MASON_AS"
-                } else {
-                    "MASON_REASON"
-                },
-                value,
-            );
-        }
-    }
+    take_globals(&mut a);
     let json_out = a.flag("--json");
     let cmd = a.pos().unwrap_or_default();
 
@@ -1573,7 +1625,9 @@ fn main() {
                         }
                     }
                     if act == "dismiss" {
-                        if let Some(v) = a.opt("--reason") {
+                        let v = own_reason(&mut a);
+                        if !v.is_empty() {
+                            std::env::set_var("MASON_REASON", &v);
                             body["reason"] = json!(v);
                         }
                         body["comment"] = json!(a.flag("--comment"));
@@ -4119,7 +4173,7 @@ fn main() {
         "landing" if a.rest.first().map(String::as_str) == Some("lift-post-land") => {
             a.rest.remove(0);
             let project = project_of(&mut a);
-            let reason = a.opt("--reason").unwrap_or_default();
+            let reason = own_reason(&mut a);
             if reason.trim().is_empty() {
                 die("usage: mason landing lift-post-land --project P --reason R (a reason is required)");
             }
@@ -4128,7 +4182,7 @@ fn main() {
             let r = or_die(d.call(
                 "POST",
                 &format!("/projects/{project}/landing/lift-post-land"),
-                Some(&json!({"reason": reason})),
+                Some(&lift_post_land_body(&reason)),
             ));
             if json_out {
                 return println!("{r:#}");
@@ -4512,7 +4566,10 @@ fn main() {
                     .opt("--days")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| die("a quarantine needs an expiry: --days N"));
-                let reason = a.opt("--reason").unwrap_or_default();
+                let reason = own_reason(&mut a);
+                if !reason.is_empty() {
+                    std::env::set_var("MASON_REASON", &reason);
+                }
                 let suite = a.pos().unwrap_or_else(|| die("which suite?"));
                 let test = a.pos().unwrap_or_else(|| die("which test?"));
                 finish(&a);
@@ -5486,7 +5543,7 @@ fn main() {
                 "cancel" => {
                     let id = task_id(&mut a);
                     let del = a.flag("--delete-branch");
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
                     if !reason.is_empty() {
                         std::env::set_var("MASON_REASON", &reason);
                     }
@@ -6154,7 +6211,10 @@ fn main() {
                                 .unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))
                         })
                     };
-                    let reason = a.opt("--reason").unwrap_or_default();
+                    let reason = own_reason(&mut a);
+                    if !reason.is_empty() {
+                        std::env::set_var("MASON_REASON", &reason);
+                    }
                     finish(&a);
                     act_as_owner();
                     let r = or_die(d.call(
@@ -7707,6 +7767,31 @@ fn owner_identity() -> String {
 #[cfg(test)]
 mod answer_tests {
     use super::answer_text;
+
+    #[test]
+    fn lift_post_land_keeps_a_multi_word_reason() {
+        let line = [
+            "landing",
+            "lift-post-land",
+            "--project",
+            "P",
+            "--reason",
+            "two words",
+        ];
+        let mut a = super::Args {
+            rest: line.iter().map(|s| s.to_string()).collect(),
+        };
+        super::take_globals(&mut a);
+        assert_eq!(a.pos().as_deref(), Some("landing"));
+        assert_eq!(a.pos().as_deref(), Some("lift-post-land"));
+        assert_eq!(a.opt("--project").as_deref(), Some("P"));
+        let reason = super::own_reason(&mut a);
+        assert!(a.rest.is_empty(), "{:?}", a.rest);
+        assert_eq!(
+            super::lift_post_land_body(&reason),
+            serde_json::json!({"reason": "two words"})
+        );
+    }
 
     #[test]
     fn a_list_of_options_is_one_answer() {
