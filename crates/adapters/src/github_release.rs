@@ -164,6 +164,8 @@ pub struct GitHubRelease {
     /// Per finished job: its `::release-step` lines and the end of its log.
     logs: Mutex<HashMap<u64, (Vec<String>, String)>>,
     hash_warnings: Mutex<Vec<String>>,
+    /// Per cancelled job: whether GitHub says no runner took it.
+    unacquired: Mutex<HashMap<u64, bool>>,
 }
 
 fn now_ms() -> u64 {
@@ -266,6 +268,7 @@ impl GitHubRelease {
             base,
             logs: Mutex::new(HashMap::new()),
             hash_warnings: Mutex::new(vec![]),
+            unacquired: Mutex::new(HashMap::new()),
         }
     }
 
@@ -350,6 +353,59 @@ impl GitHubRelease {
         })
     }
 
+    /// GitHub's own word that no runner took the job. A job an owner cancelled while it was
+    /// still queued has no steps either, so the missing steps alone do not say it. An answer
+    /// that cannot be read says no.
+    fn not_acquired(&self, job: u64) -> bool {
+        if let Some(known) = self
+            .unacquired
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&job).copied())
+        {
+            return known;
+        }
+        let Some(text) = self.gh.job_annotations(job) else {
+            return false;
+        };
+        let is = text.to_lowercase().contains("not acquired by runner");
+        if let Ok(mut c) = self.unacquired.lock() {
+            c.insert(job, is);
+        }
+        is
+    }
+
+    /// [`crate::ci_infra::judge`]'s reason for a job that did not succeed or skip; `None` for a
+    /// real failure.
+    fn reason_of(&self, j: &ActionJob) -> Option<String> {
+        let c = j.conclusion.as_deref().unwrap_or_default();
+        let reason = crate::ci_infra::judge(c, !j.steps.is_empty(), None, &[])?;
+        if reason == NEVER_GOT_A_RUNNER && !self.not_acquired(j.id) {
+            return Some("cancelled".into());
+        }
+        Some(reason)
+    }
+
+    fn unsuccessful(j: &ActionJob) -> bool {
+        !matches!(
+            j.conclusion.as_deref(),
+            Some("success" | "skipped" | "neutral") | None
+        )
+    }
+
+    /// How a workflow's run ended. One GitHub calls `cancelled` only because no runner took its
+    /// jobs did not end by anyone's cancel: it failed.
+    fn end_of_seen(&self, s: &Seen) -> Option<RunEnd> {
+        let end = Self::end_of(s.run.as_ref()?)?;
+        if end != RunEnd::Cancelled {
+            return Some(end);
+        }
+        let mut failed = s.jobs.iter().filter(|j| Self::unsuccessful(j)).peekable();
+        let runnerless = failed.peek().is_some()
+            && failed.all(|j| self.reason_of(j).as_deref() == Some(NEVER_GOT_A_RUNNER));
+        Some(if runnerless { RunEnd::Failed } else { end })
+    }
+
     fn evidence_of(&self, seen: &[Seen]) -> RunEvidence {
         let mut ends = vec![];
         let mut running = false;
@@ -385,9 +441,9 @@ impl GitHubRelease {
             if !s.wf.required {
                 continue;
             }
-            match s.run.as_ref().map(Self::end_of) {
-                Some(Some(e)) => ends.push(e),
-                _ => running = true,
+            match self.end_of_seen(s) {
+                Some(e) => ends.push(e),
+                None => running = true,
             }
         }
         let run = if running {
@@ -751,11 +807,41 @@ impl ReleaseProvider for GitHubRelease {
         Ok(self.evidence_of(&self.seen(&r)?))
     }
 
+    fn failures(&self, run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
+        let r = Run::parse(run)?;
+        let mut runs = vec![];
+        for s in self.seen(&r)? {
+            let Some(x) = &s.run else { continue };
+            let mut failed = vec![];
+            if Self::end_of(x).is_some_and(|e| e != RunEnd::Succeeded) {
+                for j in s.jobs.iter().filter(|j| Self::unsuccessful(j)) {
+                    failed.push(FailedJob {
+                        name: j.name.clone(),
+                        infra: self.reason_of(j),
+                    });
+                }
+                // A run that failed with no failed job is not one to rerun.
+                if failed.is_empty() {
+                    failed.push(FailedJob {
+                        name: s.wf.file.clone(),
+                        infra: None,
+                    });
+                }
+            }
+            runs.push(AttemptedRun {
+                id: x.id.to_string(),
+                attempt: x.attempt,
+                failed,
+            });
+        }
+        Ok(Some(RunFailures { runs }))
+    }
+
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
         let r = Run::parse(run)?;
         for s in self.seen(&r)? {
-            if let Some(x) = s.run {
-                if Self::end_of(&x) == Some(RunEnd::Failed) {
+            if self.end_of_seen(&s) == Some(RunEnd::Failed) {
+                if let Some(x) = &s.run {
                     self.gh.rerun_failed(x.id)?;
                 }
             }

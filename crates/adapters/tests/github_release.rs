@@ -475,3 +475,51 @@ fn cancel_stops_the_push_run_of_the_tag_too() {
     assert!(t.p.cancel(&run_at(0)).is_err());
     assert_eq!(cancelled_runs(&t), ["202", "201"]);
 }
+
+/// The djukebox run (task 3734): one job uploaded, three were never taken by a runner, and the
+/// job that needed them was skipped.
+#[test]
+fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
+    let t = provider("runnerless.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Failed);
+    assert!(e.upload_started);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs.len(), 1);
+    assert_eq!((f.runs[0].id.as_str(), f.runs[0].attempt), ("101", 1));
+    let got: Vec<(&str, Option<&str>)> = f.runs[0]
+        .failed
+        .iter()
+        .map(|j| (j.name.as_str(), j.infra.as_deref()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("iOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("macOS App", Some(NEVER_GOT_A_RUNNER)),
+            ("Server", Some(NEVER_GOT_A_RUNNER)),
+        ]
+    );
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    let posts: Vec<_> = t
+        .http
+        .requests()
+        .into_iter()
+        .filter(|q| q.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert!(posts[0].url.ends_with("/runs/101/rerun-failed-jobs"));
+}
+
+/// A job cancelled while still queued has no steps either: without GitHub saying no runner took
+/// it, the run stays cancelled and nothing is rerun.
+#[test]
+fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
+    let t = provider("cancelled_queued.json", false);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(e.run, RunEnd::Cancelled);
+    let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+    assert_eq!(f.runs[0].failed[0].infra.as_deref(), Some("cancelled"));
+    t.p.rerun_failed(&run_at(0)).unwrap();
+    assert!(t.http.requests().iter().all(|q| q.method == "GET"));
+}
