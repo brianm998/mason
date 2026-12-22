@@ -8,11 +8,14 @@ Why: no real full test had been green since at least 2026-11-22, so the hold nev
 itself (the owner lifted it 11 times from 2026-12-13 to 2026-12-22). Landing was never gated by
 it, so it kept no bad code out, and it delayed fixes.
 
-Where a red develop is stopped from reaching the owner: MASON updates itself only to a commit
-with a green post-land run or full test (the `green:<branch>` channel, `update.rs`), and the
-release checks are unchanged. A red full test is shown on the project's status with its open fix
-tasks, and those tasks stay urgent. The red lane, the post-land admission hold and the check hold
-are unchanged.
+Where a red develop is stopped from reaching the owner: a MASON that follows a `green:<branch>`
+update channel (`update.rs`) takes over only to a commit with a green post-land run or full test,
+and the release checks are unchanged. A `branch:<name>` channel has no such rule: it takes the
+branch head after the new build's self-test. The channel is set in `update.toml`, outside this
+repository; the owner's installation read `branch:develop` on 2026-12-22, so there a red develop
+is not stopped by this until the channel is changed. A red full test is shown on the project's
+status with its open fix tasks, and those tasks stay urgent. The red lane, the post-land
+admission hold and the check hold are unchanged.
 
 The lift route answers 410. The `nightly_lifts` table and its migration stay (append-only);
 nothing reads or writes it. Owner approval: the owner chose this removal on 2026-12-22

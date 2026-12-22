@@ -8047,6 +8047,18 @@ mod challenge_tests {
 }
 
 #[cfg(test)]
+mod nightly_lift_gone_tests {
+    use super::*;
+
+    /// #3744: there is no nightly hold, so there is no command to lift it.
+    #[test]
+    fn the_help_offers_no_nightly_lift() {
+        assert!(!HELP.contains("nightly-lift"));
+        assert!(!HELP.contains("nightly hold"));
+    }
+}
+
+#[cfg(test)]
 mod landing_progress_tests {
     use super::*;
 
