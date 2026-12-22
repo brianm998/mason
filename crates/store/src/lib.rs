@@ -9004,6 +9004,18 @@ impl Store {
         self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
     }
 
+    /// Set who an entry MASON added is from (never an owner's quarantine).
+    pub fn ledger_set_owner(&self, suite: &str, test: &str, owner: &str) -> Result<(), StoreError> {
+        let (s, t, o) = (suite.to_string(), test.to_string(), owner.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET owner = ?3 WHERE suite = ?1 AND test = ?2 AND source NOT IN ('owner', 'flaky')",
+                params![s, t, o],
+            )
+            .map(|_| ())
+        })
+    }
+
     /// Set the fix task of a ledger entry (and clear the note).
     pub fn ledger_set_fix(&self, suite: &str, test: &str, fix: u64) -> Result<(), StoreError> {
         let (s, t) = (suite.to_string(), test.to_string());
