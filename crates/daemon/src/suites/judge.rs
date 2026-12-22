@@ -516,16 +516,9 @@ pub(super) fn known_red_names(
     let mut names: Vec<String> = vec![];
     for s in &def.testing.suites {
         names.extend(
-            crate::knownred::known_for(&d.store, &s.name)
+            crate::knownred::known_at(&d.store, &s.name, "")
                 .into_iter()
                 .map(|k| k.test),
-        );
-        names.extend(
-            d.store
-                .ledger_base_reds(&s.name, now_ms())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(t, _)| t),
         );
     }
     if let Some(r) = report {
@@ -749,6 +742,13 @@ pub(super) fn failure_errors(
             (t.clone(), err)
         })
         .collect()
+}
+
+/// The first error libtest's output gives for `test`, empty when it has none.
+pub fn libtest_error(output: &str, test: &str) -> String {
+    failure_errors(&Results::default(), output, &[test.to_string()])
+        .pop()
+        .map_or(String::new(), |(_, e)| e)
 }
 
 pub(super) fn reported_name(suite: &Suite, name: &str) -> String {
@@ -1381,7 +1381,7 @@ pub(super) fn red_excuse(
     if tests.is_empty() || !is_anc(&p.path, landed, &base) {
         return None;
     }
-    let known = crate::knownred::known_for(&d.store, suite);
+    let known = crate::knownred::known_at(&d.store, suite, &base);
     let (new, excused) = crate::knownred::split(&tests, &known);
     if task_touched(p, landed, tip, &tests).is_some() {
         return None;
