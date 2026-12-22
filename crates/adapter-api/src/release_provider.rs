@@ -180,6 +180,34 @@ pub fn classify(e: &RunEvidence) -> Option<Outcome> {
     })
 }
 
+/// The reason of a job no runner ever took: the only kind the runner reruns by itself.
+pub const NEVER_GOT_A_RUNNER: &str = "never got a runner";
+
+/// A job that did not succeed or skip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedJob {
+    pub name: String,
+    /// Why it is not the build's own failure (`None`: it is).
+    pub infra: Option<String>,
+}
+
+/// One of a build's runs, at its latest attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttemptedRun {
+    /// The provider's id of the run, the same for every attempt of it.
+    pub id: String,
+    /// 1 for the first attempt; each rerun adds one.
+    pub attempt: u32,
+    /// Empty for a run that is still going or that succeeded.
+    pub failed: Vec<FailedJob>,
+}
+
+/// Why an ended build failed, job by job.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunFailures {
+    pub runs: Vec<AttemptedRun>,
+}
+
 /// A way of building a release. Every method takes `&self`; errors are [`ApiError`].
 pub trait ReleaseProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -197,6 +225,11 @@ pub trait ReleaseProvider: Send + Sync {
     /// `None`: the provider has no safe way to run without releasing, and the normal build is
     /// never run in its place. It makes no tag, no draft and no bump.
     fn start_dry_run(&self, _r: &ReleaseRef) -> Result<Option<RunRef>, ApiError> {
+        Ok(None)
+    }
+    /// Why the run failed, job by job. `None`: the provider cannot say, and nothing is rerun
+    /// by itself.
+    fn failures(&self, _run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
         Ok(None)
     }
     /// Run the failed jobs again; the run to follow afterwards.
