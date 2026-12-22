@@ -25,6 +25,7 @@ test runs to the end anyway.
 """
 
 import argparse
+import filecmp
 import importlib.util
 import json
 import os
@@ -32,14 +33,16 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 # Equal to the version in scripts/install-nextest.sh.
 NEXTEST_VERSION = "0.9.100"
 ARCHIVE = "tests.tar.zst"
 HELPERS = "helpers"
-# The helper executables the daemon's and the adapters' tests start (scripts/build-test-helpers.sh).
-HELPER_BINS = ["masond", "mason", "step-host", "mason-mcp", "fake-claude", "fake-codex",
-               "fake-github", "fake-opencode"]
+# What the libtest engine's build leaves in a pack (scripts/test-shard.py --emit-manifest).
+LIBTEST_PACK = "manifest.json"
+# The longest filterset given as one argument: Linux refuses a single argument over 128 KiB.
+MAX_EXPR = 100_000
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # A status line: `[TRY n ]STATUS [ 1.234s] BINARY NAME`; `[> 60.000s]` marks a test still running. The
@@ -73,11 +76,11 @@ class Converter:
     attempt is reported once no retry is left; a test that failed an attempt and passed a later one
     prints its failed line and then `test-shard: rerun in place: N: ok`, which the daemon reads as a
     flaky pass (decision 2754). A test still running prints `test N has been running for over S
-    seconds`. One result per name."""
+    seconds`. One result per test of a binary."""
 
     def __init__(self):
-        self.done = {}      # name -> True once its result line is out
-        self.failed = {}    # name -> (seconds, kind) of the last failed attempt, not yet reported
+        self.done = set()   # (binary, name) whose result line is out
+        self.failed = {}    # (binary, name) -> (seconds, kind) of the last failed attempt, not yet reported
         self.attempts = {}  # (binary, name) -> how many attempts nextest gives it, once it retries
         self.binaries = set()
         self.passed = self.red = self.flaky = self.timed_out = 0
@@ -94,17 +97,18 @@ class Converter:
         attempt, kind, running, secs, binary, name = m.groups()
         self.binaries.add(binary)
         secs_f = float(secs)
-        if self.done.get(name):
+        key = (binary, name)
+        if key in self.done:
             return []
         if running:
             return [f"test {name} has been running for over {int(secs_f)} seconds"]
         if kind not in PASSED and not kind.startswith("FLAKY"):
-            if attempt and int(attempt) != self.attempts.get((binary, name)):
-                self.failed[name] = (secs_f, kind)
+            if attempt and int(attempt) != self.attempts.get(key):
+                self.failed[key] = (secs_f, kind)
                 return []
-            return self._red(name, secs_f, kind)
-        self.done[name] = True
-        prior = self.failed.pop(name, None)
+            return self._red(key, secs_f, kind)
+        self.done.add(key)
+        prior = self.failed.pop(key, None)
         if prior is not None or kind.startswith("FLAKY") or (attempt and int(attempt) > 1):
             self.flaky += 1
             first = prior[0] if prior else secs_f
@@ -114,9 +118,10 @@ class Converter:
         self.passed += 1
         return [f"test {name} ... ok <{secs_f:.3f}s>"]
 
-    def _red(self, name, secs, kind):
-        self.done[name] = True
-        self.failed.pop(name, None)
+    def _red(self, key, secs, kind):
+        name = key[1]
+        self.done.add(key)
+        self.failed.pop(key, None)
         self.red += 1
         out = []
         if kind in TIMED_OUT:
@@ -127,11 +132,13 @@ class Converter:
         return out
 
     def finish(self):
-        """A test whose attempts all failed and whose final line never came is red."""
+        """The end of one nextest run. A test whose attempts all failed and whose final line never
+        came is red. The next group's run may run the same test again and reports it itself."""
         out = []
-        for name, (secs, kind) in list(self.failed.items()):
-            out += self._red(name, secs, kind)
-        self.failed.clear()
+        for key, (secs, kind) in list(self.failed.items()):
+            out += self._red(key, secs, kind)
+        self.done.clear()
+        self.attempts.clear()
         return out
 
 
@@ -154,17 +161,28 @@ def convert_stream(src, dst, conv=None):
 
 def nextest_filters(group, archive):
     """`cargo nextest run` words for one group. `group` comes from test-shard's parse_group. In
-    archive mode cargo's own selection flags are not accepted by nextest, so they become a filterset."""
+    archive mode nextest accepts none of cargo's flags (the archive is already built), so what they
+    select becomes a filterset and the rest, such as `--target-dir DIR`, is dropped."""
     flags = list(group["flags"])
     flags = flags[flags.index("test") + 1:] if "test" in flags else flags
     words, i = [], 0
-    pkgs, bins, kinds = [], [], []
+    pkgs, excluded, bins, kinds = [], [], [], []
     while i < len(flags):
         f = flags[i]
         nxt = flags[i + 1] if i + 1 < len(flags) else None
         if f == "--config" and nxt is not None:
             i += 2
             continue
+        if f == "--no-fail-fast":  # build_commands gives it, and nextest takes it once
+            i += 1
+            continue
+        if f == "--exclude" and nxt is not None:
+            excluded.append(nxt)
+            words += [f, nxt]
+            i += 2
+            continue
+        if f.startswith("--exclude="):
+            excluded.append(f.split("=", 1)[1])
         if f in ("-p", "--package") and nxt is not None:
             pkgs.append(nxt)
             words += [f, nxt]
@@ -193,11 +211,8 @@ def nextest_filters(group, archive):
     sel = [f"binary(={b})" for b in bins] + [f"kind({k})" for k in kinds]
     if sel:
         parts.append("(" + " | ".join(sel) + ")")
-    keep = [w for w in words if w not in ("--workspace", "--all", "--lib", "--bins", "--tests", "--all-targets")
-            and not (w.startswith("-") and w.split("=")[0] in ("-p", "--package", "--test", "--bin", "--exclude"))]
-    # Only flags with no value are kept (the values of -p/--test/--bin went into the filterset).
-    keep = [w for w in keep if w.startswith("-")]
-    return keep, " & ".join(parts) or None
+    parts += [f"not package(={p})" for p in excluded]
+    return [], " & ".join(parts) or None
 
 
 def strip_config(words):
@@ -217,36 +232,60 @@ def strip_config(words):
     return out
 
 
-def exact_filter(names):
-    """A filterset for names given with `--exact`: a test whose name is the given one, or ends in
-    `::` and it. `run_check` scopes by a bare fn name, a rerun gives the module path; libtest's
-    `--exact` would match only the full path, so a bare name would select nothing."""
-    alts = [f"test(/(^|::){re.escape(n).replace('/', chr(92) + '/')}$/)" for n in names]
-    return " | ".join(alts)
+def exact_filters(names):
+    """Filtersets, each short enough for one argument, for names given with `--exact`: a test whose
+    name is the given one, or ends in `::` and it. `run_check` scopes by a bare fn name, a rerun
+    gives the module path; libtest's `--exact` would match only the full path, so a bare name would
+    select nothing. nextest runs what any of its `-E` arguments matches."""
+    out, cur, size = [], [], 0
+    for n in names:
+        alt = f"test(/(^|::){re.escape(n).replace('/', chr(92) + '/')}$/)"
+        if cur and size + len(alt) > MAX_EXPR:
+            out.append(" | ".join(cur))
+            cur, size = [], 0
+        cur.append(alt)
+        size += len(alt) + 3
+    if cur:
+        out.append(" | ".join(cur))
+    return out
 
 
 def skip_filter(skip):
+    """The filterset that leaves out the tests already green. A list too long for one argument
+    gives none: those tests run again, which costs time and proves the same."""
     if not skip:
         return None
-    return "not (" + " | ".join(f"test(={n})" for n in sorted(skip)) + ")"
+    expr = "not (" + " | ".join(f"test(={n})" for n in sorted(skip)) + ")"
+    return expr if len(expr) <= MAX_EXPR else None
 
 
 def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=()):
     """The `cargo nextest run` commands, one per group, as argument lists."""
     cmds = []
+    skip = skip or set()
     archive = os.path.join(archive_dir, ARCHIVE) if archive_dir else None
     for g in groups:
         if g["doc_only"]:
             continue
         words, selector = nextest_filters(g, archive is not None)
-        cmd = ["cargo", "nextest", "run", "--no-fail-fast", "--color", "never"] + list(extra)
+        # A shard may draw no test, and a narrowed group may match none: libtest calls that green,
+        # and the daemon judges a run of no tests by its summary line.
+        cmd = ["cargo", "nextest", "run", "--no-fail-fast", "--no-tests=pass", "--color", "never"] + list(extra)
         if archive:
             cmd += ["--archive-file", archive, "--workspace-remap", os.getcwd()]
         cmd += words
         exact_names = g["exact"] and g["wanted"]
-        exprs = [e for e in (selector, skip_filter(skip), exact_filter(g["wanted"]) if exact_names else None) if e]
-        if exprs:
-            cmd += ["-E", " & ".join(f"({e})" for e in exprs)]
+        if exact_names:
+            wanted = [n for n in g["wanted"] if n not in skip]
+            if not wanted:
+                continue
+            picks, left_out = exact_filters(wanted), None
+        else:
+            picks, left_out = [None], skip_filter(skip)
+        for pick in picks:
+            exprs = [e for e in (selector, left_out, pick) if e]
+            if exprs:
+                cmd += ["-E", " & ".join(f"({e})" for e in exprs)]
         if shards > 1:
             cmd += ["--partition", f"hash:{shard}/{shards}"]
         cmd += list(g["filters"])
@@ -256,52 +295,79 @@ def build_commands(groups, shard, shards, archive_dir=None, skip=None, extra=())
     return cmds
 
 
-def archive_command(archive_dir):
-    return ["cargo", "nextest", "archive", "--workspace", "--all-targets",
+def archive_command(archive_dir, target):
+    return ["cargo", "nextest", "archive", "--workspace", "--all-targets", "--target-dir", target,
             "--archive-file", os.path.join(archive_dir, ARCHIVE)]
 
 
-def helper_dir(env):
-    t = env.get("CARGO_TARGET_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "mason-target",
-                                                   os.path.basename(os.getcwd()))
-    return os.path.join(t, "debug")
+def target_dir(groups):
+    """The suite's target directory: the command's `--target-dir`, else CARGO_TARGET_DIR, else the
+    suite's own (scripts/lib-target-dir.sh)."""
+    for g in groups:
+        for k, f in enumerate(g["flags"]):
+            if f == "--target-dir" and k + 1 < len(g["flags"]):
+                return g["flags"][k + 1]
+            if f.startswith("--target-dir="):
+                return f.split("=", 1)[1]
+    return groups[0]["env"].get("CARGO_TARGET_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "mason-target", os.path.basename(os.getcwd()))
 
 
-def emit_archive(out, env):
-    """Build once: the helper binaries, then the archive of every test binary. The helpers are
-    shipped in `out/helpers/` beside the archive (masond carries the `test-config` feature, which
-    the archive's own build does not)."""
+def forget(path):
+    if os.path.lexists(path):
+        os.remove(path)
+
+
+def emit_archive(out, env, target, ts):
+    """Build once: the archive of every test binary, then the helper binaries, shipped in
+    `out/helpers/` beside it. The helpers come second and from the same target directory: `masond`
+    carries the `test-config` feature, which the archive's build of it does not. A helper that is
+    missing fails the build, naming it, instead of every test that starts it (#3327)."""
     os.makedirs(out, exist_ok=True)
-    gates = env.get("MASON_GATES", ".")
-    rc = subprocess.call(["bash", os.path.join(gates, "scripts", "build-test-helpers.sh"), "--workspace"], env=env)
+    forget(os.path.join(out, LIBTEST_PACK))
+    env = dict(env, CARGO_TARGET_DIR=target)
+    rc = subprocess.call(archive_command(out, target), env=env)
     if rc != 0:
         return rc
-    rc = subprocess.call(archive_command(out), env=env)
+    here = os.path.dirname(os.path.abspath(__file__))
+    rc = subprocess.call(["bash", os.path.join(here, "build-test-helpers.sh"), "--workspace"], env=env)
     if rc != 0:
         return rc
-    hd = os.path.join(out, HELPERS)
-    os.makedirs(hd, exist_ok=True)
-    src = helper_dir(env)
-    for n in HELPER_BINS:
-        p = os.path.join(src, n)
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(hd, n))
-    print(f"nextest-run: archived the tests and {len(os.listdir(hd))} helpers to {out}")
+    src, hd = os.path.join(target, "debug"), os.path.join(out, HELPERS)
+    names = ts.helper_names()
+    missing = [n for n in names if not os.path.isfile(os.path.join(src, n))]
+    if missing:
+        print("nextest-run: the archive lacks the helper binaries " + ", ".join(missing)
+              + f" (looked in {src}); the tests that start them would all fail", file=sys.stderr)
+        return 1
+    # Every other stand-in the archive's build made (`env!("CARGO_BIN_EXE_fake-copilot")`).
+    names += [n for n in sorted(os.listdir(src))
+              if n.startswith("fake-") and "." not in n and n not in names]
+    shutil.rmtree(hd, ignore_errors=True)
+    os.makedirs(hd)
+    for n in names:
+        shutil.copy2(os.path.join(src, n), os.path.join(hd, n))
+    print(f"nextest-run: archived the tests and {len(names)} helpers to {out}")
     return 0
 
 
-def place_helpers(prebuilt, env):
-    """Put the shipped helper binaries where the tests look for them (the suite's target dir)."""
+def place_helpers(prebuilt, target):
+    """Put the shipped helper binaries where `env!("CARGO_BIN_EXE_...")` says they are, the suite's
+    target directory, and return their directory. A file already there is left alone, and a new one
+    is renamed into place: macOS kills a process whose signed executable is written over."""
     src = os.path.join(prebuilt, HELPERS)
     if not os.path.isdir(src):
-        return 0
-    dst = helper_dir(env)
+        return None
+    dst = os.path.join(target, "debug")
     os.makedirs(dst, exist_ok=True)
-    n = 0
     for name in os.listdir(src):
-        shutil.copy2(os.path.join(src, name), os.path.join(dst, name))
-        n += 1
-    return n
+        a, b = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.isfile(b) and filecmp.cmp(a, b):
+            continue
+        tmp = f"{b}.{os.getpid()}.tmp"
+        shutil.copy2(a, tmp)
+        os.replace(tmp, b)
+    return os.path.abspath(src)
 
 
 def doc_command(g, root):
@@ -329,6 +395,27 @@ def nextest_installed():
         return False
 
 
+def run_libtest_engine(args):
+    """Hand this very command to the libtest engine of scripts/test-shard.py. Does not return."""
+    env = dict(os.environ)
+    env.pop("MASON_TEST_ENGINE", None)
+    here = os.path.dirname(os.path.abspath(__file__))
+    rest = sys.argv[1:]
+    if args.emit_manifest:
+        # A slot's pack directory may hold the archive of an earlier run.
+        forget(os.path.join(args.emit_manifest, ARCHIVE))
+    if not args.shards and env.get("MASON_SHARDS"):
+        # That engine reads the number of shards from run.json only.
+        rest = ["--shards", env["MASON_SHARDS"]] + rest
+    if not os.path.exists(args.run_json) and "--run-json" not in rest:
+        fd, empty = tempfile.mkstemp(prefix="mason-run-", suffix=".json")
+        with os.fdopen(fd, "w") as f:
+            f.write("{}")
+        rest = ["--run-json", empty] + rest
+    sys.stdout.flush()
+    os.execve(sys.executable, [sys.executable, "-I", os.path.join(here, "test-shard.py")] + rest, env)
+
+
 def run_converted(cmd, env, conv):
     p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     convert_stream(p.stdout, sys.stdout, conv)
@@ -352,17 +439,21 @@ def main():
     words = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
     if not words:
         ap.error("give the cargo test command after --")
-    if not args.plan and not args.emit_manifest and not args.prebuilt and not nextest_installed():
+    has = lambda name: bool(args.prebuilt) and os.path.exists(os.path.join(args.prebuilt, name))
+    if not args.plan and has(LIBTEST_PACK) and not has(ARCHIVE):
+        # The build of this run had no nextest: its pack is the libtest engine's.
+        run_libtest_engine(args)
+    if not args.plan and not nextest_installed():
+        if has(ARCHIVE):
+            print("nextest-run: the tests were built as a nextest archive and cargo-nextest is not "
+                  "installed here (scripts/install-nextest.sh)", file=sys.stderr)
+            return 1
         # A machine without the pinned nextest (a node not yet set up, docs/nodes.md) runs the
-        # libtest engine instead of printing nothing: a run of no tests reads as red, and the
-        # scoped checks of the change that adds nextest could not run at all.
-        print("nextest-run: cargo-nextest is not installed here (scripts/install-nextest.sh); "
-              "running the libtest engine of scripts/test-shard.py", file=sys.stderr)
-        env = dict(os.environ)
-        env.pop("MASON_TEST_ENGINE", None)
-        here = os.path.dirname(os.path.abspath(__file__))
-        rest = sys.argv[1:]
-        os.execve(sys.executable, [sys.executable, "-I", os.path.join(here, "test-shard.py")] + rest, env)
+        # libtest engine, its build (`--emit-manifest`) included, instead of printing nothing.
+        if not args.prebuilt:
+            print("nextest-run: cargo-nextest is not installed here (scripts/install-nextest.sh); "
+                  "running the libtest engine of scripts/test-shard.py", file=sys.stderr)
+            run_libtest_engine(args)
     ts = _load_shard_helpers()
     plan = {}
     try:
@@ -373,7 +464,7 @@ def main():
     groups = [ts.parse_group(strip_config(w)) for w in ts.split_groups(words)]
     env = groups[0]["env"]
     if args.emit_manifest:
-        return emit_archive(args.emit_manifest, env)
+        return emit_archive(args.emit_manifest, env, target_dir(groups), ts)
     shards = args.shards or int(os.environ.get("MASON_SHARDS") or 0) or int(plan.get("shards") or 0) or 1
     shard = args.shard
     if not 1 <= shard <= shards:
@@ -390,8 +481,12 @@ def main():
             print(" ".join(c))
         return 0
     if prebuilt:
-        env["MASON_TEST_HELPERS_BUILT"] = "1"
-        place_helpers(prebuilt, env)
+        bins = place_helpers(prebuilt, target_dir(groups))
+        for g in groups:
+            g["env"]["MASON_TEST_HELPERS_BUILT"] = "1"
+            if bins:
+                # Before the copies in the archive, whose `masond` lacks the test hooks.
+                g["env"]["MASON_PREBUILT_BINS"] = bins
     conv, failed = Converter(), []
     for cmd, genv in cmds:
         e = dict(genv)

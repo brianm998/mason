@@ -169,3 +169,13 @@ fn every_status_that_is_not_a_pass_is_red() {
         assert!(out.contains("test a::b ... FAILED <0.100s>"), "{kind}: {out}");
     }
 }
+
+#[test]
+fn a_red_keeps_its_name_when_another_binary_passed_a_test_of_that_name() {
+    let out = convert(
+        "        PASS [   0.010s] mason-core tests::round_trip\n\
+         \x20       FAIL [   0.020s] mason-store tests::round_trip\n",
+    );
+    assert!(out.contains("test tests::round_trip ... ok <0.010s>"), "{out}");
+    assert!(out.contains("test tests::round_trip ... FAILED <0.020s>"), "{out}");
+}

@@ -1,6 +1,6 @@
 # 3137: the cargo-workspace suite runs under cargo-nextest
 
-Decision: the suite's four test commands run through `scripts/test-shard.py` with
+Decision: the suite's test commands run through `scripts/test-shard.py` with
 `MASON_TEST_ENGINE=nextest`, which hands over to `scripts/nextest-run.py` (cargo-nextest, pinned in
 `scripts/install-nextest.sh`). A test that hangs is killed after `terminate-after` of its own
 `slow-timeout` instead of holding a slot for the suite's 60 minutes; a failed test is retried
@@ -17,4 +17,4 @@ naming `test-shard.py`. The libtest engine stays behind `MASON_TEST_ENGINE` as t
 
 Not decided here: reading nextest's JUnit or libtest-json instead of its human lines (needs the real
 format checked on a machine with nextest); per-test timeout overrides from measured times; moving
-`rerun`, `fast_command` and the build steps to nextest; dropping the libtest engine.
+`fast_command` and the build steps to nextest; dropping the libtest engine.
