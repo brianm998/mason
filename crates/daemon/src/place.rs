@@ -178,6 +178,7 @@ pub fn warm_place(f: &Facts) -> Option<Place> {
         || mode == Mode::Local
         || (f.project_runs_on.is_none() && f.project.is_some())
         || shared_stay(f).is_some()
+        || f.suite_github_only
     {
         return None;
     }
