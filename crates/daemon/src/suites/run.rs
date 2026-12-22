@@ -536,6 +536,26 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
     }
 }
 
+/// Forget the runs on record for `suite`, under both its first attempt's ids and any later
+/// ones: their answer is used up, and the next run is made anew instead of reattaching.
+pub(super) fn forget_attempts(who: &Who, suite: &str) {
+    for tag in ["u", "r"] {
+        let path = attempts_file(who, tag, suite);
+        let mut ids: Vec<String> = read_attempts(&path).into_iter().map(|a| a.id).collect();
+        ids.push(format!("{}-{tag}-{suite}", who.id_prefix));
+        for id in ids {
+            crate::remote::cancel_record(
+                &who.d,
+                &who.log_dir.join(format!("{id}.remote")),
+                "superseded",
+            );
+            discard_host(&who.d.cfg.hosts_dir(), &id, &who.log_dir);
+            let _ = std::fs::remove_file(info_path(who, &id));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// One run as the restart decision sees it (see [`restart_decision`]).
 pub struct RestartRun<'a> {
     pub id: &'a str,
@@ -1839,10 +1859,13 @@ pub(super) fn run_hosted_once(
     let rec = match rec {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            crate::jobs::reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => HostedErr::Lost(Box::new(rep)),
                 Err(_) => HostedErr::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => {
             return Err(HostedErr::Other(format!(

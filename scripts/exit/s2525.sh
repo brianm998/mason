@@ -10,6 +10,7 @@ grep -q 'ios-setup' $w/ios.yml
 grep -q 'ios-setup' $w/ios-testflight.yml
 a=$(grep -m1 'runs-on:' $w/ios.yml); b=$(grep -m1 'runs-on:' $w/ios-testflight.yml)
 test "$a" = "$b" || { echo "runner differs: $a / $b" >&2; exit 1; }
-grep -q 'Xcode_26' .github/actions/ios-setup/action.yml
-! grep -rq 'xcode-select' $w
+grep -q 'XCODE_VERSION: "27.2"' .github/actions/ios-setup/action.yml
+# `!` alone is ignored by `set -e` except on the last command, so say so.
+if grep -q 'xcode-select' $w/ios.yml $w/ios-testflight.yml; then echo "an iOS workflow selects Xcode itself" >&2; exit 1; fi
 echo ok

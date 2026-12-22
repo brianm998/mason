@@ -951,3 +951,40 @@ fn no_env_value_is_a_host_argument_and_host_kv_holds_none() {
     let kv = std::fs::read_to_string(r.join("a").join("host.kv")).unwrap_or_default();
     assert!(!kv.contains("sentinel"), "{kv}");
 }
+
+#[test]
+fn a_dead_hosts_recorded_descendants_are_reaped_and_a_live_hosts_are_not() {
+    use mason_step_host::registry::{read_tree, reap_leftovers};
+    let (_d, r) = root();
+    let script = "perl -e '$|=1; setpgrp(0,0); print qq($$\\n); sleep 600' & wait";
+    let info = spawn_host(&opts(&r, "a", script)).unwrap();
+    let dir = r.join("a");
+    let mut c = connect(&info.sock);
+    c.attach(0).unwrap();
+    let mut out = vec![];
+    while !out.contains(&b'\n') {
+        if let Event::Data { bytes, .. } = c.next_event().unwrap() {
+            out.extend(bytes);
+        }
+    }
+    let escaped: u32 = String::from_utf8(out).unwrap().trim().parse().unwrap();
+    wait_until("the host to record it", || {
+        read_tree(&dir).iter().any(|e| e.pid == escaped)
+    });
+    // While the host runs, its tree is its own business.
+    assert_eq!(reap_leftovers(&dir, Duration::from_millis(100)), 0);
+    assert!(pid_alive(escaped));
+    // Kill the host without its stop path: the escaped process is reparented to init.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(info.host_pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_until("the host to die", || {
+        !pid_alive(info.host_pid) || mason_step_host::registry::is_zombie(info.host_pid)
+    });
+    assert!(reap_leftovers(&dir, Duration::from_millis(500)) >= 1);
+    wait_until("the descendant to go", || {
+        !pid_alive(escaped) || mason_step_host::registry::is_zombie(escaped)
+    });
+}
