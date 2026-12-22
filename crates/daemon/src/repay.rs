@@ -506,10 +506,11 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     let Some(rank) = rank else {
         return c.fail("the task is gone".to_string());
     };
-    let run = crate::suites::RepayRun {
+    let mut run = crate::suites::RepayRun {
         task: c.task,
         rank: rank.repaying(),
         rev: fixed.then(|| head.clone()),
+        again: false,
     };
     // Only flaky or quarantined tests kept a run red: it is made again here, from test, with no
     // develop round and no charged failure (#3534). What was green is kept.
@@ -522,6 +523,7 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
         match crate::suites::pay_repay(d, debt, &run) {
             Err(e) if e.starts_with(crate::suites::PAY_FLAKY) && retried < limit => {
                 retried += 1;
+                run.again = true;
                 let note = format!("{e} (retry {retried} of {limit})");
                 d.progress_report(c.run, |p, now| p.set_message(&note, now));
             }

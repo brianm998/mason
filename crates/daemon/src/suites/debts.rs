@@ -2119,6 +2119,8 @@ pub struct RepayRun {
     /// The commit to run on: the task's branch once an agent fixed something; the base tip when
     /// `None`.
     pub rev: Option<String>,
+    /// Run the suites anew instead of reattaching to the last run's answer.
+    pub again: bool,
 }
 
 /// Pay `debt` for the repay task of `run`. A red run is an `Err` that names the failing tests.
@@ -2341,6 +2343,10 @@ fn pay_inner(
             held_for = Some(si);
             who.cover.giver = lease.as_ref().map(|l| l.giver());
             who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
+        }
+        // A run made again after a flaky-only one must not reattach to it (#3534).
+        if repay.is_some_and(|r| r.again) {
+            super::run::forget_attempts(&who, &s.name);
         }
         let r = run_suite(&who, &p.path, &lock, &def, s, &wt, &tree, &mut |_| {});
         match r {
