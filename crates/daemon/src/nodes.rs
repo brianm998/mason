@@ -601,14 +601,20 @@ impl Nodes {
     /// it. Tests stand in for the poll with it (and for what it does to the broker's pool of the
     /// node: [`crate::sched::Broker::set_pool_units`]).
     pub fn seed(&self, nid: &str, name: &str, status: Value) {
+        self.seed_at(nid, name, 1, "fp", status);
+    }
+
+    /// [`Nodes::seed`] for a node a test serves itself on `127.0.0.1:port`, with the
+    /// certificate fingerprint it answers with.
+    pub fn seed_at(&self, nid: &str, name: &str, port: u16, fingerprint: &str, status: Value) {
         let mut g = self.lock();
         g.paired.retain(|r| r.nid != nid);
         g.paired.push(mason_store::NodeRow {
             nid: nid.to_string(),
             name: name.to_string(),
             host: "127.0.0.1".into(),
-            port: 1,
-            fingerprint: "fp".into(),
+            port,
+            fingerprint: fingerprint.into(),
             paired_at: 0,
         });
         g.views.insert(
