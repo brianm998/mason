@@ -149,6 +149,7 @@ fn summary(t: Option<&TrainNumbers>) -> pb::DownloadsSummary {
         total: t.total,
         last_7d: t.last_7d,
         last_30d: t.last_30d,
+        suspect: t.suspect,
         daily_30: daily,
         as_of_ms: t.as_of,
         tracking_since_ms: t.tracking_since,
