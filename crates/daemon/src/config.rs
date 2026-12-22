@@ -3939,6 +3939,28 @@ impl ProjectCfg {
         ))
     }
 
+    /// What the owner is told while the project's agents run with no OS sandbox (s3643), with
+    /// the line that turns it on; `None` when it is on. For `mason init`, New Project, Add
+    /// Project, `mason doctor` and `mason project show`.
+    pub fn sandbox_off_notice(&self) -> Option<String> {
+        if self.agent().sandbox != mason_adapters::sandbox::SandboxKind::None {
+            return None;
+        }
+        let native = if cfg!(target_os = "macos") {
+            "sandbox-exec"
+        } else {
+            "bubblewrap"
+        };
+        Some(format!(
+            "sandbox: off. An agent can read and change whatever you can (SSH keys, tokens, \
+             other projects) with the network open, while it reads issue text. To turn it on, \
+             add the line `sandbox = \"{native}\"` near the top of projects/{id}.toml (before any \
+             [table]) and run `mason project reload --project {id}`. It is not yet tried with \
+             the agent CLIs, and `swift test` and `uv run` fail under it (docs/stages/s3643.md)",
+            id = self.id
+        ))
+    }
+
     /// The state of the project's OS sandbox in plain words (s3643), and whether it needs
     /// attention (on, with its binary missing from `path_var`, a `PATH` value). For
     /// `mason doctor` and `mason project show`.
@@ -3946,23 +3968,7 @@ impl ProjectCfg {
         use mason_adapters::sandbox::{require_in, SandboxKind};
         let a = self.agent();
         let name = match a.sandbox {
-            SandboxKind::None => {
-                let native = if cfg!(target_os = "macos") {
-                    "sandbox-exec"
-                } else {
-                    "bubblewrap"
-                };
-                return (
-                    false,
-                    format!(
-                        "sandbox: off. An agent can read and change whatever you can (SSH keys, \
-                         tokens, other projects) with the network open, while it reads issue text. \
-                         To turn it on, set `sandbox = \"{native}\"` in {}.toml and run `mason \
-                         project reload --project {}`",
-                        self.id, self.id
-                    ),
-                );
-            }
+            SandboxKind::None => return (false, self.sandbox_off_notice().unwrap_or_default()),
             SandboxKind::SandboxExec => "sandbox-exec",
             SandboxKind::Bubblewrap => "bubblewrap",
         };

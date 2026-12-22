@@ -152,6 +152,13 @@ pub fn run(mut args: Vec<String>, data_dir: &Path, config_dir: &Path) -> i32 {
         open_monitor(data_dir);
     }
     print!("{}", summary(&a, config_dir));
+    // Said last, so it is what the owner reads: agents run unsandboxed unless turned on.
+    if let Some(n) = mason_daemon::config::load_project(config_dir, &a.id)
+        .ok()
+        .and_then(|p| p.sandbox_off_notice())
+    {
+        println!("\n{n}");
+    }
     code
 }
 

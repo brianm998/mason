@@ -329,7 +329,7 @@ fn the_overlay_holds_the_absolute_agent_path_and_plan_and_apply_return_warnings(
         json!({"path": r, "answers": answers()}),
     );
     assert_eq!(code, 200, "{v}");
-    assert!(v["warnings"].is_array(), "{v}");
+    assert!(v["warnings"].to_string().contains("sandbox: off"), "{v}");
     let overlay = std::fs::read_to_string(t.s.config_dir.join("projects/withbin.toml")).unwrap();
     // Taken from the project that was already registered, as an absolute path.
     let line = overlay

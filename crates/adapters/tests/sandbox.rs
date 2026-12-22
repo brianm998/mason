@@ -87,6 +87,25 @@ fn a_missing_sandbox_binary_is_an_error_not_an_unsandboxed_run() {
     assert!(apply(cmd(), None).is_ok());
 }
 
+#[test]
+fn a_missing_sandbox_binary_is_an_error_naming_the_binary() {
+    // An empty PATH: neither binary is there, whatever this machine has.
+    let empty = tempfile::tempdir().unwrap();
+    let path = Some(empty.path().as_os_str());
+    for (kind, bin) in [
+        (SandboxKind::SandboxExec, "sandbox-exec"),
+        (SandboxKind::Bubblewrap, "bwrap"),
+    ] {
+        assert!(!available_in(kind, path));
+        let e = require_in(kind, path).unwrap_err();
+        assert!(e.contains(&format!("`{bin}`")), "{e}");
+        std::fs::write(empty.path().join(bin), "").unwrap();
+        assert!(require_in(kind, path).is_ok());
+        std::fs::remove_file(empty.path().join(bin)).unwrap();
+    }
+    assert!(require_in(SandboxKind::None, None).is_ok());
+}
+
 fn allowlist(kind: SandboxKind) -> SandboxPolicy {
     SandboxPolicy {
         network: NetworkPolicy::Proxy {
@@ -263,6 +282,11 @@ fn the_sandbox_exec_profile_denies_reads_then_allows_carve_outs() {
         p.contains("(allow file-read* (subpath \"/data/w/t1\"))"),
         "a worktree under the denied data directory is readable: {p}"
     );
+    // The denied directories above a carve-out give their metadata, not their contents.
+    for above in ["/data", "/data/w"] {
+        let rule = format!("(allow file-read-metadata (literal \"{above}\"))");
+        assert!(p.contains(&rule), "{p}");
+    }
     // No denial, no read rule at all.
     let open = sandbox_exec_profile(&policy(SandboxKind::SandboxExec)).unwrap();
     assert!(!open.contains("file-read"), "{open}");
