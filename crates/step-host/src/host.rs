@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 /// Longest socket path we accept (macOS limits `sun_path` to 104 bytes).
 pub const MAX_SOCK_PATH: usize = 100;
 
+/// How often a host looks at its step's process tree and records it.
+const TREE_EVERY: Duration = Duration::from_secs(2);
+
 /// Refuse a host socket path that is over [`MAX_SOCK_PATH`], naming it and its length.
 pub fn check_sock_path(sock: &Path) -> io::Result<()> {
     let len = sock.as_os_str().len();
@@ -262,6 +265,25 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
         thread::spawn(move || loop {
             thread::sleep(cfg.heartbeat);
             write_heartbeat(&cfg);
+        });
+    }
+
+    // Record the step's process tree on disk as it grows, so that if this host dies without
+    // running its stop path, the daemon can still find what the step left running (the
+    // descendants are reparented to init and cannot be found by parent pid then).
+    if child_pid > 0 {
+        let dir = cfg.dir.clone();
+        thread::spawn(move || {
+            let mut tree = process::TreeSnapshot::take(child_pid, &[]);
+            let mut written = Vec::new();
+            loop {
+                if tree.entries() != written {
+                    written = tree.entries().to_vec();
+                    crate::registry::write_tree(&dir, &written);
+                }
+                thread::sleep(TREE_EVERY);
+                tree.refresh();
+            }
         });
     }
 
