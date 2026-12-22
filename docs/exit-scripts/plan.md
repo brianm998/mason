@@ -86,6 +86,14 @@ gate) are reworded to name the three places. `CLAUDE.md` is PROTECTED: the edit 
 `scripts/run-changed-exit-scripts.sh`, `select-exit-scripts.sh` and `cargo-only.sh` are already
 in `PROTECTED` (`protect.rs`), contrary to the task brief.
 
+## Step 2: partly done
+
+The `cargo-manifest` scripts that carried a valid `# mason: cargo-only` mark (522) were deleted
+without manifest rows: each of their cargo lines names tests the cargo-workspace run executes
+anyway. They are listed, with their cargo lines, in `deleted-cargo-only.tsv`. Their ids are not in
+`cargo-manifest-retired.txt`, whose rows are still checked. The other `cargo-manifest` rows (loops
+and wrappers) are left for a later task.
+
 ## Follow-ups
 
 One proposal per step; the order and `--after` links are in the table. `crates/daemon/src/suites.rs`

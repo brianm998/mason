@@ -6,7 +6,10 @@
 //! scripts/exit/s1801.sh) each injected failure point including `kill -9` mid-build.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
-use mason_adapter_api::release_provider::{ReleaseProvider, ReleaseRef, Visibility};
+use mason_adapter_api::release_provider::{
+    AttemptedRun, FailedJob, ReleaseProvider, ReleaseRef, RunFailures, Visibility,
+    NEVER_GOT_A_RUNNER,
+};
 use mason_core::*;
 use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
@@ -125,6 +128,9 @@ impl Host for Spy {
         self.inner.ci_reading(sha)
     }
     fn ci_pause(&self) {}
+    fn rerun_pause(&self) -> Duration {
+        Duration::ZERO
+    }
     fn secret_missing(&self, t: &Train) -> Result<Option<String>, String> {
         self.inner.secret_missing(t)
     }
@@ -1190,4 +1196,224 @@ fn a_rule_file_that_is_not_utf8_fails_the_bump_naming_it() {
         step.reason
     );
     assert_eq!(rig.raw_on_origin("VERSION"), bad, "left untouched");
+}
+
+// ---- task 3734: jobs that never got a GitHub runner are rerun ----
+
+/// The djukebox run's shape at `attempt`: these jobs failed, each with its reason.
+fn failed_jobs(attempt: u32, jobs: &[(&str, Option<&str>)]) -> RunFailures {
+    RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt,
+            failed: jobs
+                .iter()
+                .map(|(name, infra)| FailedJob {
+                    name: (*name).into(),
+                    infra: infra.map(String::from),
+                })
+                .collect(),
+        }],
+    }
+}
+
+const RUNNERLESS: [(&str, Option<&str>); 2] = [
+    ("iOS App", Some(NEVER_GOT_A_RUNNER)),
+    ("Server", Some(NEVER_GOT_A_RUNNER)),
+];
+
+fn rerun_marks(r: &BuildRecord) -> Vec<&str> {
+    r.runs
+        .iter()
+        .filter(|x| x.step == "auto-rerun")
+        .map(|x| x.run_id.as_str())
+        .collect()
+}
+
+#[test]
+fn runnerless_jobs_are_rerun_and_the_build_goes_on_to_ready() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    // The old attempt is still shown for a few looks: its end is not taken for the new one.
+    rig.fake.lag_reruns(3);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(rerun_marks(&r), ["900 attempt 2"]);
+    let t = texts.lock().unwrap().clone();
+    assert!(
+        t.iter()
+            .any(|l| l == "iOS App, Server never got a runner; rerunning, attempt 2"),
+        "{t:?}"
+    );
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
+    for other in [None, Some("cancelled")] {
+        let rig = Rig::new();
+        rig.fake.script(Scenario::FailedAfterUpload);
+        rig.fake.set_failures(failed_jobs(
+            1,
+            &[("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", other)],
+        ));
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+        assert_eq!(rig.fake.reruns(), 0, "{other:?}");
+    }
+}
+
+#[test]
+fn runnerless_on_every_attempt_is_rerun_twice_then_names_the_jobs() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    for attempt in [2, 3] {
+        rig.fake
+            .script_attempt(Scenario::FailedBeforeUpload, failed_jobs(attempt, &RUNNERLESS));
+    }
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 2);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(rerun_marks(&r), ["900 attempt 2", "900 attempt 3"]);
+    let step = r.steps.iter().find(|s| s.name == "build").unwrap();
+    assert!(
+        step.reason.contains("iOS App, Server never got a runner"),
+        "{}",
+        step.reason
+    );
+}
+
+/// A build a daemon left after asking for the rerun of attempt 1.
+fn left_after_rerun(rig: &Rig) {
+    left_after_push(rig);
+    let emit = |k| rig.runner.ledger.emit(k).unwrap();
+    let step = |name: &str| (PROJECT, "scratch".to_string(), 1, name.to_string());
+    let (project, train, build, s) = step("push");
+    emit(EventKind::ReleaseStepDone {
+        project,
+        train,
+        build,
+        step: s,
+    });
+    let (project, train, build, s) = step("build");
+    emit(EventKind::ReleaseStepStarted {
+        project,
+        train,
+        build,
+        step: s,
+    });
+    let r = rig.records().pop().unwrap();
+    let sha = r.runs.iter().find(|x| x.step == "bump").unwrap();
+    let run = rig
+        .fake
+        .start(&ReleaseRef {
+            version: r.version.clone(),
+            build: 1,
+            sha: sha.run_id.clone(),
+            tag: r.tag.clone(),
+        })
+        .unwrap();
+    emit(EventKind::ReleaseProviderRunAttached {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: "build".into(),
+        provider: "fake".into(),
+        run_id: run.0,
+        url: String::new(),
+    });
+    emit(marker("auto-rerun", "900 attempt 2"));
+}
+
+fn marker(step: &str, run_id: &str) -> EventKind {
+    EventKind::ReleaseProviderRunAttached {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: step.into(),
+        provider: "fake".into(),
+        run_id: run_id.into(),
+        url: String::new(),
+    }
+}
+
+#[test]
+fn a_restart_after_a_rerun_request_does_not_ask_again() {
+    let rig = Rig::new();
+    left_after_rerun(&rig);
+    // The forge has not shown attempt 2 yet: the first looks still give attempt 1's end.
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let looks = Arc::new(Mutex::new(0));
+    let (seen, fake) = (looks.clone(), rig.fake.clone());
+    let (runner, _) = build_runner(
+        &rig.root,
+        &rig.store,
+        &rig.stub,
+        &rig.fake,
+        Arc::new(move |p: &str| {
+            if p == "polling" {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                if *n == 4 {
+                    fake.script(Scenario::Ready);
+                    fake.set_failures(failed_jobs(2, &[]));
+                }
+            }
+        }),
+        Duration::from_secs(5),
+    );
+    let t = rig.train.clone();
+    let out = runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+}
+
+#[test]
+fn an_owner_cancel_is_never_followed_by_a_rerun() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::Running);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let (locks, fake) = (rig.runner.locks.clone(), rig.fake.clone());
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == "polling" && fake.cancels() == 0 {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    let fin = runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+
+    // The cancel is on record, so a restart that lost the flag does not rerun either.
+    let rig = Rig::new();
+    left_after_push(&rig);
+    rig.runner
+        .ledger
+        .emit(marker("cancel-asked", "owner"))
+        .unwrap();
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let r = rig.records().pop().unwrap();
+    rig.fake
+        .start(&ReleaseRef {
+            version: r.version.clone(),
+            build: 1,
+            sha: r.runs.iter().find(|x| x.step == "bump").unwrap().run_id.clone(),
+            tag: r.tag.clone(),
+        })
+        .unwrap();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
 }
