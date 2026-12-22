@@ -2472,6 +2472,9 @@ message ProjectReleaseCard {
   // The latest result in words ("1.2.0 build 4", "failed"); empty: none.
   string latest = 6;
   bool failed = 7;
+  // False until the daemon has read the project's release state; `configured` means nothing
+  // then.
+  bool known = 8;
 }
 
 message ProjectHealth {
