@@ -7,7 +7,7 @@
 
 use crate::support;
 use mason_daemon::knownred::Known;
-use mason_daemon::landing_triage::{classify, file_flaky, Named};
+use mason_daemon::landing_triage::{classify, file_flaky, still_red, Named};
 use support::*;
 
 fn named(rows: &[(&str, &[&str])]) -> Named {
@@ -94,4 +94,34 @@ fn a_flaky_test_files_one_fix_task_not_one_per_batch() {
         .filter(|t| t.title == title)
         .count();
     assert_eq!(n, 1);
+}
+
+#[test]
+fn a_suite_whose_rerun_could_not_tell_stays_red() {
+    let failing = named(&[("unit", &["a::b"]), ("web", &["w::x", "w::y"])]);
+    let failed = ["unit".to_string(), "web".to_string()].into();
+    let still = still_red(&failing, &failed, &named(&[("unit", &["a::b"])]));
+    assert_eq!(still, failing);
+    let t = classify(&failing, &still, &no_ledger);
+    assert_eq!(t.flaky_count(), 0);
+    assert_eq!(t.real, failing);
+}
+
+#[test]
+fn a_pass_alone_that_is_red_with_its_binary_makes_the_batch_red() {
+    let failing = named(&[("unit", &["a::b"])]);
+    let mut t = classify(&failing, &Named::new(), &no_ledger);
+    assert!(!t.batch_red());
+    t.unconfirmed();
+    assert!(t.batch_red());
+    assert_eq!(t.flaky_count(), 0);
+    assert_eq!(t.real, failing);
+}
+
+#[test]
+fn only_a_test_the_rerun_saw_pass_is_filed_as_flaky() {
+    let failing = named(&[("unit", &["a::b", "c::d"]), ("web", &["w::x"])]);
+    let t = classify(&failing, &Named::new(), &no_ledger);
+    let seen = t.flaky_seen(&named(&[("unit", &["a::b", "z::z"])]));
+    assert_eq!(seen, named(&[("unit", &["a::b"])]));
 }

@@ -8,13 +8,15 @@
 //! that still failed when rerun alone, into flaky, red at the base and real; only a real one
 //! sends the batch to the cause hunt.
 //!
-//! The base verdict is the known-red ledger. A base run is not made here: a test that is neither
-//! in the ledger nor flaky stays real and the ladder's own rungs go on from it.
+//! The base verdict here is the known-red ledger. The base run is the verify run's own: it
+//! excuses a test that also fails at the merge base before the batch's red gets here.
+//! A pass alone clears nothing by itself: landing confirms it with a rerun of the test's binary
+//! (decision 2625), and [`Triage::unconfirmed`] makes it real when that is red.
 
 use crate::daemon::{now_ms, Daemon};
 use crate::knownred::{self, Known};
 use mason_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 /// Tests by suite (or test step) name.
@@ -48,6 +50,26 @@ impl Triage {
         self.at_base.values().map(Vec::len).sum()
     }
 
+    /// The tests that passed alone were red again with their binary: they are real.
+    pub fn unconfirmed(&mut self) {
+        for (suite, tests) in std::mem::take(&mut self.flaky) {
+            self.real.entry(suite).or_default().extend(tests);
+        }
+    }
+
+    /// The flaky tests the rerun saw pass (`passes`, by suite).
+    pub fn flaky_seen(&self, passes: &Named) -> Named {
+        self.flaky
+            .iter()
+            .filter_map(|(suite, tests)| {
+                let passed = passes.get(suite)?;
+                let seen: Vec<String> =
+                    tests.iter().filter(|t| passed.contains(t)).cloned().collect();
+                (!seen.is_empty()).then(|| (suite.clone(), seen))
+            })
+            .collect()
+    }
+
     /// The line for the batch note: "2 flaky, 1 red at base: not this batch's".
     pub fn note(&self) -> String {
         let mut parts = vec![];
@@ -68,6 +90,20 @@ impl Triage {
         };
         format!("triage: {}: {tail}", parts.join(", "))
     }
+}
+
+/// What the rerun left red: the tests it names, and every test of a suite it is red for without
+/// naming any (its build failed, or it could not tell).
+pub fn still_red(failing: &Named, failed: &BTreeSet<String>, named: &Named) -> Named {
+    let mut out = named.clone();
+    for suite in failed {
+        if named.get(suite).is_none_or(Vec::is_empty) {
+            if let Some(tests) = failing.get(suite) {
+                out.insert(suite.clone(), tests.clone());
+            }
+        }
+    }
+    out
 }
 
 /// Sort `failing` (the failing tests of the verify run) given `still_red` (those that failed
