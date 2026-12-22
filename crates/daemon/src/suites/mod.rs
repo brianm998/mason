@@ -2178,6 +2178,18 @@ pub struct OverRun {
     pub(crate) test_report: crate::batch_red_tests::Report,
 }
 
+impl OverRun {
+    /// A suite that ran out of time without reporting a real failure.
+    pub(crate) fn unfinished_without_failure(&self, suite: &str) -> bool {
+        (self.unfinished.contains_key(suite) || self.timed_out.contains(suite))
+            && self.failing.get(suite).is_none_or(Vec::is_empty)
+    }
+
+    pub(crate) fn only_unfinished(&self) -> bool {
+        !self.failed.is_empty() && self.failed.iter().all(|n| self.unfinished_without_failure(n))
+    }
+}
+
 /// The change's own failing tests that passed the first rerun (in place or dispatched): each is
 /// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390).
 fn own_passed_rerun(own_failing: &[String], rerun: Option<&[String]>) -> Vec<String> {

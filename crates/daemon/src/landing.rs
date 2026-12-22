@@ -7849,10 +7849,7 @@ impl Runner {
                     &format!(
                         "{}{}",
                         vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                        if vr.failing.is_empty()
-                            && !vr.unfinished.is_empty()
-                            && vr.failed.iter().all(|n| vr.unfinished.contains_key(n))
-                        {
+                        if vr.only_unfinished() {
                             format!(" ({TIMED_OUT_ONCE})")
                         } else {
                             String::new()
@@ -7898,10 +7895,7 @@ impl Runner {
                 // A run killed at its time limit, with no failing test named, is not a red to
                 // search (s702): load can slow it past any limit and a subset would only finish
                 // sooner. It is rerun once whole, and held when it times out again.
-                let mut timeout_only = !floor
-                    && vr.failing.is_empty()
-                    && !vr.unfinished.is_empty()
-                    && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                let mut timeout_only = !floor && vr.only_unfinished();
                 // A runner that stopped itself ("not run: out of time") proved nothing about the
                 // tasks: it is not a red to rerun, blame or bisect (#2398).
                 let not_run_only = !floor
@@ -8438,9 +8432,7 @@ impl Runner {
                                 resolved = true;
                                 break;
                             }
-                            let timed_out_again = r2.failing.is_empty()
-                                && !r2.unfinished.is_empty()
-                                && r2.failed.iter().all(|n| r2.unfinished.contains_key(n));
+                            let timed_out_again = r2.only_unfinished();
                             if !timed_out_again {
                                 // A different red: the ladder goes on with that one.
                                 vr.failed = r2.failed;
@@ -18035,6 +18027,7 @@ impl Runner {
             tip: tip.clone(),
             suites: suites.clone(),
             green: true,
+            unfinished: false,
             fixes: vec![],
         };
         if suites.is_empty() {
@@ -18055,7 +18048,9 @@ impl Runner {
             return Some(ran);
         }
         // A run that only ran out of time proves nothing: not red, nothing recorded or filed.
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             tracing::info!(tip = %tip, "outside-push suites only ran out of time: not red");
             return Some(ran);
         }
@@ -18074,7 +18069,9 @@ impl Runner {
             }
             r = again;
         }
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             return Some(ran);
         }
         ran.green = false;

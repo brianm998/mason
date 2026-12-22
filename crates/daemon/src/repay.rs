@@ -206,6 +206,14 @@ pub fn share_at(
     }
 }
 
+/// The line `mason debt list` and `mason status` show for the debt budget.
+pub fn budget_line(d: &Daemon) -> String {
+    match d.cfg.debt_pay {
+        crate::config::DebtPay::Settle => "paid by greens only (pay = settle)".to_string(),
+        crate::config::DebtPay::Repay => current_share(d).line(),
+    }
+}
+
 /// The share now, measured from the open debts and the local queue.
 pub fn current_share(d: &Daemon) -> Share {
     let now = crate::daemon::now_ms();
@@ -230,7 +238,9 @@ pub fn task_limit(configured: usize, share: f64, slots: u32) -> usize {
 /// Hand the scheduler the current share (`None` while there is no debt) and return it.
 pub fn apply_share(d: &Daemon) -> Share {
     let sh = current_share(d);
-    d.broker.set_debt_share((sh.open > 0).then(|| sh.pct()));
+    // Debts paid by greens only reserve nothing.
+    let hold = sh.open > 0 && d.cfg.debt_pay == crate::config::DebtPay::Repay;
+    d.broker.set_debt_share(hold.then(|| sh.pct()));
     sh
 }
 
@@ -239,6 +249,10 @@ pub fn apply_share(d: &Daemon) -> Share {
 /// reserved share can run: #3141, #3301). A debt whose repay task failed is filed again after a
 /// backoff; one the owner canceled is left to the owner's Pay button. Returns the tasks filed.
 pub fn file_due(d: &Arc<Daemon>) -> Vec<u64> {
+    if d.cfg.debt_pay != crate::config::DebtPay::Repay {
+        apply_share(d);
+        return vec![];
+    }
     let Ok(rows) = d.store.debts(None, true) else {
         return vec![];
     };
