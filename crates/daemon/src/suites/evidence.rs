@@ -919,9 +919,9 @@ pub(super) fn ledger_red_tests(
     quarantined: &[String],
     now_ms: u64,
 ) -> Vec<String> {
-    let Ok(held) = d.store.ledger_base_reds(suite, now_ms) else {
-        return vec![];
-    };
+    let held = crate::knownred::base_entries(&crate::knownred::known_at_time(
+        &d.store, suite, now_ms,
+    ));
     ledger_matches(&held, persistent, errors, quarantined)
 }
 
@@ -961,13 +961,15 @@ pub(super) fn ledger_excused_note(d: &Daemon, suite: &str, tests: &[String]) -> 
     if tests.is_empty() {
         return String::new();
     }
+    let rerun = format!("{suite}~ledger");
     let rows = d.store.ledger().unwrap_or_default();
     ledger_note_text(
         tests,
         &|t| {
             rows.iter()
-                .find(|r| r.suite == suite && r.test == t && r.source == "base")
-                .and_then(|r| r.fix_task)
+                .filter(|r| r.suite == suite || r.suite == rerun)
+                .filter(|r| r.test == t && r.source == "base")
+                .find_map(|r| r.fix_task)
         },
     )
 }
