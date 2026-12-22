@@ -2734,7 +2734,10 @@ pub(crate) fn window_label(
     late: Duration,
     now: Instant,
 ) -> &'static str {
-    if mark.thread == me && now.saturating_duration_since(mark.at) <= late + Duration::from_millis(50)
+    // `none` is the mark a daemon starts with: it names no work.
+    if mark.label != "none"
+        && mark.thread == me
+        && now.saturating_duration_since(mark.at) <= late + Duration::from_millis(50)
     {
         mark.label
     } else {
