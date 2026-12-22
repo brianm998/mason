@@ -196,7 +196,7 @@ extension MonitorModel {
     }
 
     /// The pending key of one cell's dropdown.
-    public static func tierCellName(adapter: String, tier: String, level: String) -> String { "\(adapter)/\(tier)/\(level)" }
+    nonisolated public static func tierCellName(adapter: String, tier: String, level: String) -> String { "\(adapter)/\(tier)/\(level)" }
 
     /// The link of a project override: close the dialog and open that project's settings.
     public func openProjectSettings(_ p: String) {
