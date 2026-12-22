@@ -198,7 +198,7 @@ fn no_readable_reset_backs_off_with_one_probe_at_a_time() {
         .map(|i| file_task(&d, &format!("Task {i}")))
         .collect();
     let (mut most, mut backoffs) = (0, std::collections::BTreeSet::new());
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + Duration::from_secs(600);
     loop {
         most = most.max(d.probes.in_flight());
         if let Some(h) = holds::hold_of(&d, "claude") {

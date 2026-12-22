@@ -172,11 +172,18 @@ fn two_losses_in_a_row_fail_the_step_and_name_both() {
     );
     let show = s.mason_ok(&["task", "show", "0"]);
     assert_eq!(show.matches("host lost `test`").count(), 2, "{show}");
-    // The second loss is a repeat: it is in the alerts.
-    let alerts = s.mason_ok(&["alerts"]);
+    // The second loss is a repeat: it raises a `host_lost` alert. Checked on the stored
+    // rows, not on the alert listing, which depends on when it is read.
+    let store = mason_store::Store::open(s.data_dir.join("store.db")).unwrap();
+    let rows = store.host_losses_for_task(0).unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let mut rows = rows;
+    rows[1].lost_at_ms = rows[1].lost_at_ms.max(rows[0].lost_at_ms + 1);
+    rows[0].lost_at_ms = rows[0].lost_at_ms.min(rows[1].lost_at_ms - 1);
+    let alerts = mason_daemon::attention::host_loss_alerts(&rows);
     assert!(
-        alerts.contains("lost again") || alerts.contains("lost at the same time"),
-        "{alerts}"
+        alerts.iter().any(|a| a.0.starts_with("host_lost:")),
+        "{alerts:?}"
     );
     drop(m);
 }

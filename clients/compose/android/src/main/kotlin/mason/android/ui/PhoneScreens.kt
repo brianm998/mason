@@ -128,6 +128,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Projects -> ProjectsPage(model, onOpen)
+            is Page.Diagnosis -> PhoneDiagnosisPage(model, page.id)
             Page.Pipeline, Page.Health -> Text("Not on a phone. Use the Mac or desktop monitor.", Modifier.padding(16.dp))
         }
     }
@@ -341,6 +342,14 @@ private fun ReleasesPage(model: MonitorModel) {
 @Composable
 private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
     model.home?.let { SessionTotalLine(it) }
+    if (model.canAct) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+            OutlinedButton(onClick = { model.openProviderSettings() }, Modifier.testTag("providers:settings")) { Text("⚙") }
+        }
+    }
+    if (model.providerSettingsOpen) {
+        ProviderSettingsScreen(model) { p -> model.project = p; model.closeProviderSettings(); open(Page.Settings) }
+    }
     val u = model.usage
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)

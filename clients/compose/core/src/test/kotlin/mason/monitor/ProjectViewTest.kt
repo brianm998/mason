@@ -18,7 +18,7 @@ class ProjectViewTest {
         project = "mason", active = active,
         health = ProjectHealth(level = level, line = if (level == "ok") "" else "2 tasks failed", open_ = if (level == "ok") "" else "mason://section/failed"),
         counts = listOf(StateCount(state = "developing", count = 3, label = "Developing"), StateCount(state = "failed", count = if (zero) 0 else 2, label = "Failed")),
-        release = ProjectReleaseCard(configured = configured),
+        release = ProjectReleaseCard(configured = configured, known = true),
     )
 
     private fun owner() = MonitorModel().also { it.connected = true; it.isOwner = true }
@@ -48,6 +48,14 @@ class ProjectViewTest {
         assertEquals("2 tasks failed", e.healthLine)
         assertEquals("mason://section/failed", e.healthOpen)
         assertEquals("2 tasks failed", ProjectCardContent.of(card(active = false, level = "warn"), true).healthLine)
+    }
+
+    @Test fun unknownReleaseStateOffersNoSetup() {
+        val c = card(configured = false).copy(release = ProjectReleaseCard(known = false))
+        val v = ProjectCardContent.of(c, true)
+        assertTrue(v.releasesLoading)
+        assertFalse(v.setUpReleases)
+        assertFalse(ProjectCardContent.of(c.copy(release = null), true).setUpReleases)
     }
 
     @Test fun setUpReleasesWhenNotConfigured() {

@@ -247,6 +247,10 @@ struct ProjectCardView: View {
             } else if !content.releaseLatest.isEmpty {
                 Text("Latest " + content.releaseLatest).font(theme.small()).foregroundStyle(theme.muted)
             }
+            if content.releasesLoading {
+                Text("Loading…").font(theme.small()).foregroundStyle(theme.muted)
+                    .accessibilityIdentifier("project-card:release-loading:\(content.project)")
+            }
             if content.setUpReleases && model.canAct {
                 Button("Set up releases") { model.openReleaseSetup(project: content.project) }
                     .buttonStyle(.bordered)

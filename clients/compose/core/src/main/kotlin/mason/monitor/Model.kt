@@ -84,6 +84,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The Provider settings dialog: open or not, and each account's model view as last read. */
+    var providerSettingsOpen by mutableStateOf(false)
+    val providerModels = androidx.compose.runtime.mutableStateMapOf<String, ProviderModels>()
+    /** What the last mapping edit said (the effort it dropped), shown in the dialog. */
+    var providerSettingsNote by mutableStateOf<String?>(null)
     /** The daemon's refusal of a click on "Move to another provider", by task: shown on that task's row until the next sidebar replaces it. */
     val moveRefusals = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     var editor by mutableStateOf<EditorView?>(null)
@@ -516,6 +521,16 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releaseSetupAsk by mutableStateOf<String?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)
     var ownerSessionError by mutableStateOf<String?>(null)
+
+    /** Fixes just pressed, by "project/key", with the time (ms): they read Diagnosing… until a view says so (task 3294). */
+    var problemsStarting by mutableStateOf<Map<String, Long>>(emptyMap())
+    /** The Make fixes sheet (null: closed), and the last refusal or notice of a Fix or answer. */
+    var problemSheet by mutableStateOf<ProblemSheet?>(null)
+    var problemNotice by mutableStateOf<String?>(null)
+    /** The diagnosis the page or the sheet shows, and its transcript merged by line id. */
+    var diagnosisView by mutableStateOf<mason.v1.DiagnosisView?>(null)
+    var diagnosisMessages by mutableStateOf<List<ChatMessage>>(emptyList())
+    var diagnosisChatError by mutableStateOf<String?>(null)
     /** The chat's composer (s1661), the picker's choices, the ended sessions and the task whose Chat button found its step running (it needs the owner's confirm). */
     var chatComposer by mutableStateOf(ChatComposer())
     var chatChoices by mutableStateOf<ChatChoices?>(null)
@@ -1630,6 +1645,31 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (canAct && ProviderRouting.isKnown(m)) raw("POST", "/llm/routing", id = "prov-routing-set", json = ProviderRouting.body(m))
     }
 
+    /** Open the Provider settings dialog and read every account's models view. */
+    fun openProviderSettings() {
+        if (!canAct) return
+        providerSettingsNote = null
+        providerSettingsOpen = true
+        usage?.providers.orEmpty().map { it.name }.distinct().forEach { refreshProviderModels(it) }
+    }
+
+    fun closeProviderSettings() { providerSettingsOpen = false }
+
+    fun refreshProviderModels(account: String) { raw("GET", "/providers/$account/models", id = "prov-models:$account") }
+
+    /** Choose [model] ("" = the built-in table) for one cell of [adapter]'s mapping, shared by every account of it. */
+    fun setTierModel(adapter: String, tier: String, level: String, model: String): Boolean {
+        if (!canAct) return false
+        providerSettingsNote = null
+        return send(Command(id = "prov-tier:$adapter/$tier/$level", set_tier_model = SetTierModel(adapter_ = adapter, tier = tier, level = level, model = model)))
+    }
+
+    /** The name an account is shown under; empty clears it. */
+    fun setProviderLabel(name: String, label: String): Boolean {
+        if (!canAct) return false
+        return send(Command(id = "prov-label:$name", set_provider_label = SetProviderLabel(name = name, label = label.trim())))
+    }
+
     fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
     fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
 
@@ -1698,7 +1738,19 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             } catch (e: org.json.JSONException) { }
             "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
-            else -> {
+            else -> if (r.id.startsWith("prov-models:")) {
+                val account = r.id.removePrefix("prov-models:")
+                if (r.ok) ProviderModels.parse(r.json)?.let { providerModels[account] = it } else providerSettingsNote = r.error
+            } else if (r.id.startsWith("prov-tier:")) {
+                if (!r.ok) providerSettingsNote = r.error else {
+                    val o = try { org.json.JSONObject(r.json) } catch (e: org.json.JSONException) { null }
+                    providerSettingsNote = o?.optString("note")?.takeIf { it.isNotEmpty() }
+                    val adapter = r.id.removePrefix("prov-tier:").substringBefore('/')
+                    providerModels.values.filter { it.adapter == adapter }.map { it.account }.forEach { refreshProviderModels(it) }
+                }
+            } else if (r.id.startsWith("prov-label:")) {
+                if (!r.ok) providerSettingsNote = r.error
+            } else {
                 val task = if (r.id.startsWith("prov-move:")) r.id.removePrefix("prov-move:").toLongOrNull() else null
                 if (task != null) {
                     if (r.ok) moveRefusals.remove(task) else moveRefusals[task] = r.error
@@ -1951,6 +2003,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 }
             }
             handleChat(r)
+            handleProblems(r)
             handleOwnerAction(r)
             handleInstructions(r)
             if (r.id.startsWith("release-")) handleReleases(r)
@@ -2085,7 +2138,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
-        v.projects?.let { if (projectCards != it) projectCards = it }
+        v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
+        v.diagnosis?.let(::noteDiagnosis)
         v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
