@@ -36,7 +36,7 @@ const LANDING: &str = "window = \"2s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"
 const FAKE_CARGO: &str = r#"
 echo "$*" >> "$(cat calls.path)"
 flaky="$(cat flaky.path)"
-# `beta::flaky` fails its first two runs (the batch's and the suite's own immediate rerun).
+# `beta::flaky` fails its first three runs (the batch's, the suite's own immediate rerun and the triage rerun, #3554).
 runs() { if [ -e "$flaky" ]; then cat "$flaky"; else echo 0; fi; }
 bump() { echo $(($(runs) + 1)) > "$flaky"; }
 only=""; prev=""; exact=0
@@ -50,7 +50,7 @@ if [ "$exact" = 1 ]; then
   after=0
   for a in "$@"; do
     if [ "$after" = 1 ]; then
-      if [ "$a" = beta::flaky ] && [ "$(runs)" -lt 2 ]; then
+      if [ "$a" = beta::flaky ] && [ "$(runs)" -lt 3 ]; then
         bump; echo "test $a ... FAILED"; rc=101
       else
         echo "test $a ... ok"
@@ -67,7 +67,7 @@ if [ -z "$only" ] || [ "$only" = alpha_bin ]; then
 fi
 if [ -z "$only" ] || [ "$only" = beta_bin ]; then
   echo "     Running tests/beta_bin.rs (target/debug/deps/beta_bin-2)"
-  if [ "$(runs)" -ge 2 ]; then
+  if [ "$(runs)" -ge 3 ]; then
     echo "test beta::flaky ... ok"
     echo "test result: ok. 1 passed; 0 failed"
   else
