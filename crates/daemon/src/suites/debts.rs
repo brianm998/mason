@@ -1966,6 +1966,7 @@ fn only_unrun_excused(notes: &[String]) -> usize {
 
 /// A suite that is not green but owes nothing a code change could pay: every failure passed on a
 /// rerun (`Flaky`), or every failure is quarantined. Base-excused and timeout excusals are not.
+/// An excused run says why in one note; the others (tests reused, where it ran) excuse nothing.
 fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool {
     match outcome {
         SuiteOutcome::Flaky => true,
@@ -3027,6 +3028,19 @@ mod paid_flake_tests {
             "cw: excused, ran out of time with only excused tests running or failing: z".into(),
         );
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    #[test]
+    fn informational_notes_do_not_block_a_quarantine_payment() {
+        let notes: Vec<String> = [
+            "cw: 8240 test(s) already green on this tree, not run again",
+            "cw: excused, quarantined: x::y",
+            "cw: result kept from before the restart (ran on GitHub, run u)",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
     }
 
     #[test]
