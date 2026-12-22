@@ -1203,7 +1203,13 @@ impl Landing {
         let (window, _) = self.speculation(p, max);
         let g = self.lock();
         let running = g.running.get(&p)?;
-        if running.len() >= window {
+        // Only batches that still hold their lane use a window slot: one in its red ladder
+        // (`searching`) has left the line, as `holding_lane` already says (decision 3278).
+        let holding = running
+            .iter()
+            .filter(|r| !g.searching.contains(&(Arc::as_ptr(&r.link) as usize)))
+            .count();
+        if holding >= window {
             return None;
         }
         running
@@ -3255,17 +3261,30 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             None => format!("held after a red post-land run: {}", h.reason),
         };
     }
-    if let Some(b) = d
+    let open: Vec<(u64, String)> = d
         .store
         .batches(Some(&pname), 50)
         .unwrap_or_default()
         .into_iter()
         .filter(|b| b.finished_at.is_none())
-        .min_by_key(|b| b.id)
-    {
-        return format!("behind batch #{} ({})", b.id, b.phase);
+        .map(|b| (b.id, b.phase))
+        .collect();
+    match blocking_batch(&open) {
+        Some((id, phase)) => format!("behind batch #{id} ({phase})"),
+        None => "waiting for the batch window".into(),
     }
-    "waiting for the batch window".into()
+}
+
+/// The oldest unfinished batch that still holds its lane. A batch in its red ladder, repair or
+/// split has left the line (#3022), so it is not what a queued task waits behind (decision 3278).
+fn blocking_batch(open: &[(u64, String)]) -> Option<(u64, String)> {
+    open.iter()
+        .filter(|(_, ph)| {
+            let ph = ph.to_ascii_lowercase();
+            !(ph.starts_with("red") || ph.contains("repair") || ph.contains("split"))
+        })
+        .min_by_key(|(id, _)| *id)
+        .cloned()
 }
 
 /// Record the project's queued tasks' time in landing as a `landing` wait with its reason: start
@@ -4037,22 +4056,19 @@ fn held_by_freeze(
     if f.source != "base-red" || w.footprint.suites.is_empty() {
         return true;
     }
-    let red_of = |s: &str| {
-        d.store
-            .latest_baseline(s)
-            .ok()
-            .flatten()
-            .is_some_and(|(_, red)| !red.is_empty())
-    };
-    if w.footprint.suites.iter().any(|s| red_of(s)) {
+    let latest = |s: &str| d.store.latest_baseline(s).ok().flatten();
+    if w.footprint.suites.iter().any(|s| {
+        latest(s).is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
+    }) {
         return true;
     }
-    // No suite names a red test at all: nothing says this task is clear of it.
+    // Keep the conservative fallback only for an unexplained freeze. A raw list
+    // of skipped scripts explains the apparent red without holding any task.
     !d.current_def(pid)
         .testing
         .suites
         .iter()
-        .any(|s| red_of(&s.name))
+        .any(|s| latest(&s.name).is_some_and(|(_, entries)| !entries.is_empty()))
 }
 
 /// The batches the project's queued tasks would form if nothing changed, in landing order, by
@@ -7792,6 +7808,17 @@ impl Runner {
                 break Err(e);
             }
             let mut round_fix = None;
+            let raise_base = |why: &str, vr: &crate::suites::OverRun, members: &[BatchTask]| {
+                BaseReading {
+                    tested: &asm.base_tip,
+                    why,
+                    vr,
+                    batch_id,
+                    log_dir: &log_dir,
+                    members,
+                }
+                .record(d, self.pid)
+            };
             let mut base_excused = false;
             if !vr.green {
                 self.link
@@ -7849,10 +7876,7 @@ impl Runner {
                     &format!(
                         "{}{}",
                         vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
-                        if vr.failing.is_empty()
-                            && !vr.unfinished.is_empty()
-                            && vr.failed.iter().all(|n| vr.unfinished.contains_key(n))
-                        {
+                        if vr.only_unfinished() {
                             format!(" ({TIMED_OUT_ONCE})")
                         } else {
                             String::new()
@@ -7898,10 +7922,7 @@ impl Runner {
                 // A run killed at its time limit, with no failing test named, is not a red to
                 // search (s702): load can slow it past any limit and a subset would only finish
                 // sooner. It is rerun once whole, and held when it times out again.
-                let mut timeout_only = !floor
-                    && vr.failing.is_empty()
-                    && !vr.unfinished.is_empty()
-                    && vr.failed.iter().all(|n| vr.unfinished.contains_key(n));
+                let mut timeout_only = !floor && vr.only_unfinished();
                 // A runner that stopped itself ("not run: out of time") proved nothing about the
                 // tasks: it is not a red to rerun, blame or bisect (#2398).
                 let not_run_only = !floor
@@ -8143,10 +8164,7 @@ impl Runner {
                                             fix_notes.push(base_fix_not_blamed(&why));
                                             continue;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        // The red is the base's own: the base fix is filed, and the batch goes on
-                                        // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr, &why);
+                                        note = raise_base(&why, &vr, &active);
                                         base_excused = true;
                                         vr.green = true;
                                         resolved = true;
@@ -8438,9 +8456,7 @@ impl Runner {
                                 resolved = true;
                                 break;
                             }
-                            let timed_out_again = r2.failing.is_empty()
-                                && !r2.unfinished.is_empty()
-                                && r2.failed.iter().all(|n| r2.unfinished.contains_key(n));
+                            let timed_out_again = r2.only_unfinished();
                             if !timed_out_again {
                                 // A different red: the ladder goes on with that one.
                                 vr.failed = r2.failed;
@@ -8557,10 +8573,7 @@ impl Runner {
                                         fix_notes.push(base_fix_not_blamed(&why));
                                         continue;
                                     }
-                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    // The red is the base's own: the base fix is filed, and the batch goes on
-                                    // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr, &why);
+                                    note = raise_base(&why, &vr, &active);
                                     base_excused = true;
                                     vr.green = true;
                                     resolved = true;
@@ -9013,10 +9026,7 @@ impl Runner {
                                             );
                                             continue 'outer;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        // The red is the base's own: the base fix is filed, and the batch goes on
-                                        // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr, &why);
+                                        note = raise_base(&why, &vr, &active);
                                         base_excused = true;
                                         vr.green = true;
                                         resolved = true;
@@ -9421,10 +9431,7 @@ impl Runner {
                                         fix_notes.push(base_fix_not_blamed(&why));
                                         continue;
                                     }
-                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    // The red is the base's own: the base fix is filed, and the batch goes on
-                                    // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr, &why);
+                                    note = raise_base(&why, &vr, &active);
                                     base_excused = true;
                                     vr.green = true;
                                     resolved = true;
@@ -16184,32 +16191,39 @@ impl Runner {
             Err(_) => false,
         }
     }
+}
 
-    fn raise_base(
-        &self,
-        why: &str,
-        vr: &crate::suites::OverRun,
-        batch_id: u64,
-        log_dir: &Path,
-        members: &[BatchTask],
-    ) {
-        self.d.landing.raise(
-            self.pid,
-            "redbase",
-            "landing",
-            &format!("{}: {why}", self.project().id),
-        );
-        let p = self.project();
-        let commit = git::run(&p.path, &["rev-parse", &p.base])
-            .map(|c| c.trim().to_string())
-            .unwrap_or_default();
-        let open: Vec<(u64, String, mason_core::State)> = self
-            .d
+/// A batch red reproduced on the assembled base. Only that commit was tested.
+pub struct BaseReading<'a> {
+    pub tested: &'a str,
+    pub why: &'a str,
+    pub vr: &'a crate::suites::OverRun,
+    pub batch_id: u64,
+    pub log_dir: &'a Path,
+    pub members: &'a [BatchTask],
+}
+
+impl BaseReading<'_> {
+    /// Return the batch note, leaving a moved or unreadable tip open for landing.
+    pub fn record(&self, d: &Arc<Daemon>, pid: ProjectId) -> String {
+        let Self { tested: commit, why, vr, batch_id, log_dir, members } = *self;
+        let p = d.project(pid).expect("project exists");
+        let tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_else(|_| "unknown".into());
+        if tip != commit {
+            let note = format!(
+                "batch #{batch_id}: stale reading, {} red at {commit}, unverified at tip {tip}, leaving landing open",
+                red_check_names(vr)
+            );
+            tracing::warn!("{note}");
+            return note;
+        }
+        d.landing.raise(pid, "redbase", "landing", &format!("{}: {why}", p.id));
+        let open: Vec<(u64, String, mason_core::State)> = d
             .world()
             .map(|w| {
                 w.tasks
                     .iter()
-                    .filter(|(_, t)| t.project == self.pid)
+                    .filter(|(_, t)| t.project == pid)
                     .map(|(id, t)| (id.0, t.title.clone(), t.state))
                     .collect()
             })
@@ -16219,24 +16233,22 @@ impl Runner {
         let body = base_fix_body(
             why,
             batch_id,
-            &commit,
+            commit,
             &vr.failing,
             &vr.notes,
             log_dir,
             &open,
         );
-        let globs: Vec<String> = self
-            .d
-            .current_def(self.pid)
+        let globs: Vec<String> = d
+            .current_def(pid)
             .testing
             .suites
             .iter()
             .filter(|s| vr.failed.contains(&s.name))
             .flat_map(|s| s.ci_jobs.iter().cloned())
             .collect();
-        let ci_less: Vec<String> = self
-            .d
-            .current_def(self.pid)
+        let ci_less: Vec<String> = d
+            .current_def(pid)
             .testing
             .suites
             .iter()
@@ -16245,18 +16257,18 @@ impl Runner {
             .collect();
         let reason = crate::base_red_lift::with_trailer_suites(
             &format!("after batch #{batch_id} found the base red: {why}"),
-            &commit,
+            commit,
             &globs,
             &ci_less,
         );
         let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
         if !crate::base_red_once::record_confirmed(
-            &self.d,
-            self.pid,
+            d,
+            pid,
             &crate::base_red_once::Confirmed {
                 failing: &vr.failing,
                 members: &ids,
-                tip: &commit,
+                tip: commit,
                 reason: &reason,
                 body: &body,
                 covering,
@@ -16266,9 +16278,10 @@ impl Runner {
                 crate::base_fix_once::check_name(&vr.failed),
                 crate::base_fix_once::first_error(&vr.notes),
             );
-            self.freeze_base(&reason, &body, covering, &sig, batch_id, &commit);
+            self.freeze_base(d, pid, &reason, &body, covering, &sig);
         }
-        self.d.poke();
+        d.poke();
+        base_excused_note(batch_id, vr, why)
     }
 
     /// A red base freezes landing (only a fix passes) and files one urgent fix task, so the
@@ -16277,15 +16290,16 @@ impl Runner {
     /// union later lifts it.
     fn freeze_base(
         &self,
+        d: &Arc<Daemon>,
+        pid: ProjectId,
         why: &str,
         body: &str,
         covering: Option<u64>,
         sig: &(String, String),
-        batch_id: u64,
-        tip: &str,
     ) {
-        let d = &self.d;
-        let p = self.project();
+        let batch_id = self.batch_id;
+        let tip = self.tested;
+        let p = d.project(pid).expect("project exists");
         let held = d
             .store
             .freezes()
@@ -16298,7 +16312,7 @@ impl Runner {
                 .map(|w| {
                     w.tasks
                         .values()
-                        .filter(|t| t.project == self.pid)
+                        .filter(|t| t.project == pid)
                         .map(|t| (t.id.0, t.title.clone(), t.state))
                         .collect()
                 })
@@ -16314,12 +16328,15 @@ impl Runner {
         }
         let fix = covering.or_else(|| {
             crate::base_fix_once::file_or_join(
-                d, self.pid, &sig.0, &sig.1, tip, batch_id, why, body,
+                d, pid, &sig.0, &sig.1, tip, batch_id, why, body,
             )
         });
         let _ = d.store.set_freeze(&p.id, why, fix, now_ms());
     }
 
+}
+
+impl Runner {
     /// Split a red batch (decision 0387): run the suites over subsets of it (the integration
     /// branch rebuilt from each) until the task or tasks that reproduce the red are known.
     /// `mapped`: the local suites a CI red maps to; none: the batch's own suites. Returns
@@ -18035,6 +18052,7 @@ impl Runner {
             tip: tip.clone(),
             suites: suites.clone(),
             green: true,
+            unfinished: false,
             fixes: vec![],
         };
         if suites.is_empty() {
@@ -18055,7 +18073,9 @@ impl Runner {
             return Some(ran);
         }
         // A run that only ran out of time proves nothing: not red, nothing recorded or filed.
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             tracing::info!(tip = %tip, "outside-push suites only ran out of time: not red");
             return Some(ran);
         }
@@ -18074,7 +18094,9 @@ impl Runner {
             }
             r = again;
         }
-        if crate::outside_push::real_red(&r).is_empty() {
+        if r.only_unfinished() {
+            ran.green = false;
+            ran.unfinished = true;
             return Some(ran);
         }
         ran.green = false;
@@ -21643,5 +21665,82 @@ mod red_lane_plan_tests {
         assert!(waits_for_red_fix(true, false));
         assert!(!waits_for_red_fix(true, true));
         assert!(!waits_for_red_fix(false, false));
+    }
+
+    fn running_link(tip: super::Tip) -> super::Running {
+        let link = std::sync::Arc::new(super::Link::default());
+        link.set_tip(tip);
+        super::Running {
+            slot: 0,
+            footprint: Default::default(),
+            link,
+            red: false,
+        }
+    }
+
+    fn landing_with(running: Vec<super::Running>, searching: &[usize]) -> super::Landing {
+        let l = super::Landing::default();
+        {
+            let mut g = l.lock();
+            g.running.insert(ProjectId(1), running);
+            for i in searching {
+                let p = std::sync::Arc::as_ptr(&g.running[&ProjectId(1)][*i].link) as usize;
+                g.searching.insert(p);
+            }
+        }
+        l
+    }
+
+    #[test]
+    fn a_red_batch_in_repair_does_not_use_a_window_slot() {
+        let p = ProjectId(1);
+        // One batch in its red ladder and one verifying: a third stacks on the verifying one.
+        let running = vec![
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Verifying("m1".into())),
+        ];
+        let want = running[1].link.clone();
+        let l = landing_with(running, &[0]);
+        assert_eq!(l.seed_speculation(p, 2, &[]), 2);
+        let got = l.stackable(p, 2).expect("stacks beside the searched batch");
+        assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn two_red_batches_in_repair_leave_room_to_stack_on_the_verifying_one() {
+        let p = ProjectId(1);
+        let running = vec![
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Assembling),
+            running_link(super::Tip::Verifying("m3".into())),
+        ];
+        let want = running[2].link.clone();
+        let l = landing_with(running, &[0, 1]);
+        l.seed_speculation(p, 2, &[]);
+        let got = l.stackable(p, 2).expect("window counts lane holders only");
+        assert!(std::sync::Arc::ptr_eq(&got, &want));
+    }
+
+    #[test]
+    fn a_full_window_of_lane_holders_still_refuses_to_stack() {
+        let p = ProjectId(1);
+        let running = vec![
+            running_link(super::Tip::Verifying("m1".into())),
+            running_link(super::Tip::Verifying("m2".into())),
+        ];
+        let l = landing_with(running, &[]);
+        l.seed_speculation(p, 2, &[]);
+        assert!(l.stackable(p, 2).is_none());
+    }
+
+    #[test]
+    fn the_wait_text_skips_batches_that_left_the_line() {
+        let open = vec![
+            (2020, "red".to_string()),
+            (2021, "repair round 2".to_string()),
+            (2039, "verifying".to_string()),
+        ];
+        assert_eq!(super::blocking_batch(&open), Some((2039, "verifying".into())));
+        assert_eq!(super::blocking_batch(&open[..2]), None);
     }
 }

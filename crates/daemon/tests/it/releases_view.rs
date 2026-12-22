@@ -216,7 +216,7 @@ fn cases() -> Vec<(&'static str, Vec<View>)> {
 
     // 1. A project with no release.toml.
     let w = world();
-    out.push(("unconfigured", wrap(releases_view(&w, "app", None), None)));
+    out.push(("unconfigured", wrap(releases_view(&w, "app", Some(ProjectSnap::default())), None)));
 
     // 2. An idle train: one public build and two drafts.
     let mut w = world();
