@@ -114,11 +114,16 @@ pub fn record_confirmed(d: &Arc<Daemon>, pid: ProjectId, c: &Confirmed) -> bool 
     true
 }
 
+/// Exit runners also list scripts they never started among the failures.
+pub(crate) fn has_failure(red: &[String]) -> bool {
+    red.iter().any(|name| crate::exhausted::ran(name))
+}
+
 /// Lift the base-red freeze when the tests it was set for pass at a moved tip. `latest` is each
 /// development suite's latest baseline, `(base, red tests)`: the watch's probe wrote one at `tip`
-/// for the suites it re-ran, and every suite's red list is empty once the tests pass.
+/// for the suites it re-ran, and no suite still names a failure.
 pub fn lift_ready(latest: &[(String, Vec<String>)], tip: &str) -> bool {
-    latest.iter().any(|(b, _)| b == tip) && latest.iter().all(|(_, red)| red.is_empty())
+    latest.iter().any(|(b, _)| b == tip) && latest.iter().all(|(_, red)| !has_failure(red))
 }
 
 /// [`lift_ready`] then the lift. True when the freeze was lifted.
@@ -135,4 +140,29 @@ pub fn lifted(store: &Store, project: &str, tip: &str, suites: &[String]) -> boo
         .filter_map(|s| store.latest_baseline(s).ok().flatten())
         .collect();
     lift_ready(&latest, tip) && store.clear_base_red_freeze(project).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lift_ready;
+
+    #[test]
+    fn not_run_out_of_time_entries_do_not_keep_a_freeze() {
+        let latest = [("tip".into(), vec![
+            "s08 (not run: out of time; run the check again to continue)".into(),
+            "s09 (not run: interrupted)".into(),
+            "NOT RUN s10".into(),
+        ])];
+        assert!(lift_ready(&latest, "tip"));
+        assert!(!lift_ready(&latest, "another-tip"));
+    }
+
+    #[test]
+    fn a_named_failure_still_keeps_the_freeze() {
+        let latest = [("tip".into(), vec![
+            "s08 (not run: out of time)".into(),
+            "FAIL s07 (over 900 s)".into(),
+        ])];
+        assert!(!lift_ready(&latest, "tip"));
+    }
 }

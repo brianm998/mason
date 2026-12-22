@@ -4037,22 +4037,19 @@ fn held_by_freeze(
     if f.source != "base-red" || w.footprint.suites.is_empty() {
         return true;
     }
-    let red_of = |s: &str| {
-        d.store
-            .latest_baseline(s)
-            .ok()
-            .flatten()
-            .is_some_and(|(_, red)| !red.is_empty())
-    };
-    if w.footprint.suites.iter().any(|s| red_of(s)) {
+    let latest = |s: &str| d.store.latest_baseline(s).ok().flatten();
+    if w.footprint.suites.iter().any(|s| {
+        latest(s).is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
+    }) {
         return true;
     }
-    // No suite names a red test at all: nothing says this task is clear of it.
+    // Keep the conservative fallback only for an unexplained freeze. A raw list
+    // of skipped scripts explains the apparent red without holding any task.
     !d.current_def(pid)
         .testing
         .suites
         .iter()
-        .any(|s| red_of(&s.name))
+        .any(|s| latest(&s.name).is_some_and(|(_, entries)| !entries.is_empty()))
 }
 
 /// The batches the project's queued tasks would form if nothing changed, in landing order, by
@@ -7792,6 +7789,17 @@ impl Runner {
                 break Err(e);
             }
             let mut round_fix = None;
+            let raise_base = |why: &str, vr: &crate::suites::OverRun, members: &[BatchTask]| {
+                BaseReading {
+                    tested: &asm.base_tip,
+                    why,
+                    vr,
+                    batch_id,
+                    log_dir: &log_dir,
+                    members,
+                }
+                .record(d, self.pid)
+            };
             let mut base_excused = false;
             if !vr.green {
                 self.link
@@ -8137,10 +8145,7 @@ impl Runner {
                                             fix_notes.push(base_fix_not_blamed(&why));
                                             continue;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        // The red is the base's own: the base fix is filed, and the batch goes on
-                                        // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr, &why);
+                                        note = raise_base(&why, &vr, &active);
                                         base_excused = true;
                                         vr.green = true;
                                         resolved = true;
@@ -8549,10 +8554,7 @@ impl Runner {
                                         fix_notes.push(base_fix_not_blamed(&why));
                                         continue;
                                     }
-                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    // The red is the base's own: the base fix is filed, and the batch goes on
-                                    // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr, &why);
+                                    note = raise_base(&why, &vr, &active);
                                     base_excused = true;
                                     vr.green = true;
                                     resolved = true;
@@ -9005,10 +9007,7 @@ impl Runner {
                                             );
                                             continue 'outer;
                                         }
-                                        self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                        // The red is the base's own: the base fix is filed, and the batch goes on
-                                        // without those checks (the freeze, if raised, still holds promotion).
-                                        note = base_excused_note(batch_id, &vr, &why);
+                                        note = raise_base(&why, &vr, &active);
                                         base_excused = true;
                                         vr.green = true;
                                         resolved = true;
@@ -9413,10 +9412,7 @@ impl Runner {
                                         fix_notes.push(base_fix_not_blamed(&why));
                                         continue;
                                     }
-                                    self.raise_base(&why, &vr, batch_id, &log_dir, &active);
-                                    // The red is the base's own: the base fix is filed, and the batch goes on
-                                    // without those checks (the freeze, if raised, still holds promotion).
-                                    note = base_excused_note(batch_id, &vr, &why);
+                                    note = raise_base(&why, &vr, &active);
                                     base_excused = true;
                                     vr.green = true;
                                     resolved = true;
@@ -16176,32 +16172,39 @@ impl Runner {
             Err(_) => false,
         }
     }
+}
 
-    fn raise_base(
-        &self,
-        why: &str,
-        vr: &crate::suites::OverRun,
-        batch_id: u64,
-        log_dir: &Path,
-        members: &[BatchTask],
-    ) {
-        self.d.landing.raise(
-            self.pid,
-            "redbase",
-            "landing",
-            &format!("{}: {why}", self.project().id),
-        );
-        let p = self.project();
-        let commit = git::run(&p.path, &["rev-parse", &p.base])
-            .map(|c| c.trim().to_string())
-            .unwrap_or_default();
-        let open: Vec<(u64, String, mason_core::State)> = self
-            .d
+/// A batch red reproduced on the assembled base. Only that commit was tested.
+pub struct BaseReading<'a> {
+    pub tested: &'a str,
+    pub why: &'a str,
+    pub vr: &'a crate::suites::OverRun,
+    pub batch_id: u64,
+    pub log_dir: &'a Path,
+    pub members: &'a [BatchTask],
+}
+
+impl BaseReading<'_> {
+    /// Return the batch note, leaving a moved or unreadable tip open for landing.
+    pub fn record(&self, d: &Arc<Daemon>, pid: ProjectId) -> String {
+        let Self { tested: commit, why, vr, batch_id, log_dir, members } = *self;
+        let p = d.project(pid).expect("project exists");
+        let tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_else(|_| "unknown".into());
+        if tip != commit {
+            let note = format!(
+                "batch #{batch_id}: stale reading, {} red at {commit}, unverified at tip {tip}, leaving landing open",
+                red_check_names(vr)
+            );
+            tracing::warn!("{note}");
+            return note;
+        }
+        d.landing.raise(pid, "redbase", "landing", &format!("{}: {why}", p.id));
+        let open: Vec<(u64, String, mason_core::State)> = d
             .world()
             .map(|w| {
                 w.tasks
                     .iter()
-                    .filter(|(_, t)| t.project == self.pid)
+                    .filter(|(_, t)| t.project == pid)
                     .map(|(id, t)| (id.0, t.title.clone(), t.state))
                     .collect()
             })
@@ -16211,24 +16214,22 @@ impl Runner {
         let body = base_fix_body(
             why,
             batch_id,
-            &commit,
+            commit,
             &vr.failing,
             &vr.notes,
             log_dir,
             &open,
         );
-        let globs: Vec<String> = self
-            .d
-            .current_def(self.pid)
+        let globs: Vec<String> = d
+            .current_def(pid)
             .testing
             .suites
             .iter()
             .filter(|s| vr.failed.contains(&s.name))
             .flat_map(|s| s.ci_jobs.iter().cloned())
             .collect();
-        let ci_less: Vec<String> = self
-            .d
-            .current_def(self.pid)
+        let ci_less: Vec<String> = d
+            .current_def(pid)
             .testing
             .suites
             .iter()
@@ -16237,18 +16238,18 @@ impl Runner {
             .collect();
         let reason = crate::base_red_lift::with_trailer_suites(
             &format!("after batch #{batch_id} found the base red: {why}"),
-            &commit,
+            commit,
             &globs,
             &ci_less,
         );
         let ids: Vec<u64> = members.iter().map(|m| m.id).collect();
         if !crate::base_red_once::record_confirmed(
-            &self.d,
-            self.pid,
+            d,
+            pid,
             &crate::base_red_once::Confirmed {
                 failing: &vr.failing,
                 members: &ids,
-                tip: &commit,
+                tip: commit,
                 reason: &reason,
                 body: &body,
                 covering,
@@ -16258,9 +16259,10 @@ impl Runner {
                 crate::base_fix_once::check_name(&vr.failed),
                 crate::base_fix_once::first_error(&vr.notes),
             );
-            self.freeze_base(&reason, &body, covering, &sig, batch_id, &commit);
+            self.freeze_base(d, pid, &reason, &body, covering, &sig);
         }
-        self.d.poke();
+        d.poke();
+        base_excused_note(batch_id, vr, why)
     }
 
     /// A red base freezes landing (only a fix passes) and files one urgent fix task, so the
@@ -16269,15 +16271,16 @@ impl Runner {
     /// union later lifts it.
     fn freeze_base(
         &self,
+        d: &Arc<Daemon>,
+        pid: ProjectId,
         why: &str,
         body: &str,
         covering: Option<u64>,
         sig: &(String, String),
-        batch_id: u64,
-        tip: &str,
     ) {
-        let d = &self.d;
-        let p = self.project();
+        let batch_id = self.batch_id;
+        let tip = self.tested;
+        let p = d.project(pid).expect("project exists");
         let held = d
             .store
             .freezes()
@@ -16290,7 +16293,7 @@ impl Runner {
                 .map(|w| {
                     w.tasks
                         .values()
-                        .filter(|t| t.project == self.pid)
+                        .filter(|t| t.project == pid)
                         .map(|t| (t.id.0, t.title.clone(), t.state))
                         .collect()
                 })
@@ -16306,12 +16309,15 @@ impl Runner {
         }
         let fix = covering.or_else(|| {
             crate::base_fix_once::file_or_join(
-                d, self.pid, &sig.0, &sig.1, tip, batch_id, why, body,
+                d, pid, &sig.0, &sig.1, tip, batch_id, why, body,
             )
         });
         let _ = d.store.set_freeze(&p.id, why, fix, now_ms());
     }
 
+}
+
+impl Runner {
     /// Split a red batch (decision 0387): run the suites over subsets of it (the integration
     /// branch rebuilt from each) until the task or tasks that reproduce the red are known.
     /// `mapped`: the local suites a CI red maps to; none: the batch's own suites. Returns
