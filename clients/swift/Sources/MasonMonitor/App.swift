@@ -361,11 +361,13 @@ struct MasonMonitorApp: App {
         // own model, page, project filter, sidebar state and subscription.
         WindowGroup("MASON") {
             WindowRoot(app: session)
+                .motionEnabled()
         }
         .defaultSize(width: 1360, height: 860)
         .commands { WindowCommands() }
         Window(NewProjectWords.title, id: NewProjectWindowID) {
             NewProjectHost(pin: session.newProjectPin)
+                .motionEnabled()
         }
         .defaultSize(width: 1180, height: 760)
     }

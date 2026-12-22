@@ -119,4 +119,5 @@ public enum MasonTokens {
     public static let sizeMascotIllustration = 96
     public static let motionFast = 120
     public static let motionNormal = 220
+    public static let motionMove = 350
 }
