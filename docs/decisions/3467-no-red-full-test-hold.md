@@ -13,7 +13,8 @@ update channel (`update.rs`) takes over only to a commit with a green post-land 
 and the release checks are unchanged. A `branch:<name>` channel has no such rule: it takes the
 branch head after the new build's self-test. The channel is set in `update.toml`, outside this
 repository; the owner's installation read `branch:develop` on 2026-12-22, so there a red develop
-is not stopped by this until the channel is changed. A red full test is shown on the project's
+is not stopped by this until the channel is changed. The owner chose on 2026-12-22 to keep that
+channel, so that fixes keep reaching them. A red full test is shown on the project's
 status with its open fix tasks, and those tasks stay urgent. The red lane, the post-land
 admission hold and the check hold are unchanged.
 
