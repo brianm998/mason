@@ -968,6 +968,8 @@ pub fn spawn(d: &std::sync::Arc<crate::daemon::Daemon>) {
         let Some(d) = weak.upgrade() else {
             return false;
         };
+        // Confirmations left waiting by a restart or a run that could not be made.
+        crate::exitcov_reds::kick(&d);
         let asked = request_file(&dir).exists();
         let due_check = if first {
             // The first look after a start waits a few minutes, as the test map's does.
@@ -1372,6 +1374,9 @@ fn plan_and_run(
             let mut st = load_state(dir);
             wave_stored(&mut st);
             save_state(dir, &st);
+            // What failed under coverage is confirmed by an ordinary run (task 3745).
+            crate::exitcov_reds::note_wave(d, project, tip, old, &maps);
+            crate::exitcov_reds::kick(d);
         }
     }
     if maps.is_empty() {
