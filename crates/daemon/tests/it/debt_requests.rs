@@ -148,7 +148,8 @@ fn owner_requests_are_queued_and_answered_at_once_then_paid_in_order() {
             .iter()
             .all(|id| d.store.debt(*id).unwrap().unwrap().status == "paid")
     });
-    assert!(d.debt_pay_queue.is_empty());
+    // A debt is marked paid before the thread takes it off its queue: wait for the queue to empty.
+    wait_for("the payment queue to empty", 120, || d.debt_pay_queue.is_empty());
     let again = http(&d, "POST", &format!("/debts/{}/run", ids[1]));
     assert_eq!(again["paid"], json!(true), "{again}");
     let gone = http(&d, "POST", "/debts/99999/run");
