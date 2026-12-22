@@ -21236,6 +21236,22 @@ mod tests {
     }
 
     #[test]
+    fn own_tests_are_fitted_quickest_first_up_to_the_budget() {
+        let item = |name: &str, ms: u64| super::OwnItem {
+            task: 1,
+            suite: "alpha".into(),
+            name: name.into(),
+            exit: false,
+            ms,
+        };
+        let names = |v: &[super::OwnItem]| v.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let (run, wait) =
+            super::fit_own(vec![item("slow", 500), item("quick", 100), item("mid", 400)], 500);
+        assert_eq!(names(&run), ["quick", "mid"]);
+        assert_eq!(names(&wait), ["slow"]);
+    }
+
+    #[test]
     fn a_batch_is_all_immune_only_when_every_task_is() {
         assert!(super::batch_all_immune(&[true, true]));
         assert!(!super::batch_all_immune(&[true, false]));
