@@ -62,10 +62,15 @@ final class ProviderSettingsSnapshotTests: XCTestCase {
     }
 
     func testDialogSnapshotMacWidth() {
-        let plain = render(ProviderSettingsDialog(model: model(overrides: false), compact: false), width: 760)
-        let marked = render(ProviderSettingsDialog(model: model(overrides: true), compact: false), width: 760)
+        XCTAssertNotNil(render(ProviderSettingsDialog(model: model(overrides: false), compact: false), width: 760))
+        // The list itself (a ScrollView draws nothing offscreen) shows the override and the dimmed row.
+        func list(_ o: Bool) -> [UInt8]? {
+            let m = model(overrides: o)
+            return render(ProviderModelsList(model: m, view: m.providerModels["claude"]!, compact: false), width: 760)
+        }
+        let plain = list(false)
         XCTAssertNotNil(plain)
-        XCTAssertNotEqual(plain, marked, "an override and a dimmed row change the picture")
+        XCTAssertNotEqual(plain, list(true), "an override and a dimmed row change the picture")
     }
 
     func testDialogSnapshotPhoneWidth() {
