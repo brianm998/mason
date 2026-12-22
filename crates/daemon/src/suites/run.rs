@@ -1839,10 +1839,13 @@ pub(super) fn run_hosted_once(
     let rec = match rec {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            crate::jobs::reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => HostedErr::Lost(Box::new(rep)),
                 Err(_) => HostedErr::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => {
             return Err(HostedErr::Other(format!(
