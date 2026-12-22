@@ -191,7 +191,7 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
     let handed_back = match out {
         Ok(None) => true,
         Ok(Some(Outcome::Stopped(StopWhy::Detached))) => false,
-        _ => panic!("the run ended in another way"),
+        other => panic!("the run ended in another way: {other:?}"),
     };
     (handed_back, gh.cancels.load(Ordering::SeqCst))
 }
