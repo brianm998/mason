@@ -519,24 +519,6 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
             c.release_lease();
             c.fail(e);
         }
-        // Only flaky or quarantined tests kept it red: retried from test, no develop round,
-        // and parked after the limit instead of looping.
-        Err(e) if e.starts_with(crate::suites::PAY_FLAKY) => {
-            let limit: u32 = std::env::var("MASON_REPAY_FLAKY_RETRIES")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2);
-            let n = flaky_retries(c.task.0);
-            c.release_lease();
-            if n >= limit {
-                c.fail(format!(
-                    "parked: {n} repay runs in a row were red only on flaky or quarantined tests; \
-                     the flaky tests need their own fix tasks.\n\n{e}"
-                ));
-            } else {
-                c.fail(format!("{e} (retry {} of {limit})", n + 1));
-            }
-        }
         Err(e) if e.starts_with("still owed") => {
             // Red only on tests the known-red ledger holds with an open fix task: the task
             // waits for that fix instead of going to develop (#3126).
@@ -564,17 +546,6 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
         }
         Err(e) => c.fail(e),
     }
-}
-
-/// Counts a flaky-only repay run of `task` and returns how many came before it.
-fn flaky_retries(task: u64) -> u32 {
-    static N: std::sync::Mutex<std::collections::BTreeMap<u64, u32>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let mut m = N.lock().unwrap_or_else(|e| e.into_inner());
-    let e = m.entry(task).or_insert(0);
-    let before = *e;
-    *e += 1;
-    before
 }
 
 /// The failing tests a red repay run names (its `failing tests:` and `excused tests:` lines).

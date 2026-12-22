@@ -1935,25 +1935,6 @@ pub fn debt_yielded(debt: u64) -> Option<String> {
 /// Starts the error of a repay run whose suites ended only in scripts that never started.
 pub const PAY_UNFINISHED: &str = "unfinished:";
 
-/// Starts the error of a repay run whose only non-green suites passed on a rerun (flaky) or were
-/// excused only as quarantined: no code change can satisfy it, so the debt stays open, unpaid.
-pub const PAY_FLAKY: &str = "flaky-only:";
-
-/// True when a suite's result is no red of the code: every failure passed on its rerun, or every
-/// note is a quarantine excusal. Base excusals and real reds are not.
-pub(crate) fn flaky_or_quarantined_only(outcome: &SuiteOutcome, notes: &[String]) -> bool {
-    if notes.iter().any(|n| n.contains(evidence::BASE_EXCUSED_MARK)) {
-        return false;
-    }
-    match outcome {
-        SuiteOutcome::Flaky => true,
-        SuiteOutcome::Excused => {
-            !notes.is_empty() && notes.iter().all(|n| n.contains(": excused, quarantined:"))
-        }
-        _ => false,
-    }
-}
-
 /// What a repay run records, per tree, for a suite that passed (kept across a restart).
 fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
@@ -2307,8 +2288,6 @@ fn pay_inner(
     let mut network: Option<String> = None;
     // A suite of a repay run that ended only in scripts that never started (out of time).
     let mut unfinished: Option<String> = None;
-    // Suites red only on flaky or quarantined tests (the note names them).
-    let mut flaky_only: Option<String> = None;
     for (si, s) in suites.iter().enumerate() {
         // A repay keeps what an earlier attempt proved on this very tree: a restart goes on at
         // the first suite not yet green.
@@ -2388,15 +2367,6 @@ fn pay_inner(
                 ));
                 verdicts.push(notes.join("; "));
             }
-            SuiteRun::Done { outcome, notes, .. }
-                if repay.is_some() && flaky_or_quarantined_only(&outcome, &notes) =>
-            {
-                // Not paid, but no red of the code either: nothing for develop to fix.
-                all_green = false;
-                flaky_only
-                    .get_or_insert_with(|| format!("{}: {}", s.name, notes.join("; ")));
-                verdicts.push(notes.join("; "));
-            }
             SuiteRun::Done { notes, .. } => {
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
@@ -2461,10 +2431,6 @@ fn pay_inner(
     } else if let Some(why) = network {
         // Neither paid nor red: it is tried again, as a run that could not start is.
         return Err(why);
-    } else if let Some(why) = flaky_only.filter(|_| unfinished.is_none()) {
-        return Err(format!(
-            "{PAY_FLAKY} {why}; the debt stays open and the suites already green are kept"
-        ));
     } else if let Some(why) = unfinished {
         // Out of time is no red: the debt stays open, and what passed is kept for the next run.
         return Err(format!(
@@ -2964,30 +2930,6 @@ mod tests {
         } else {
             vec![]
         }
-    }
-
-    fn notes(n: &[&str]) -> Vec<String> {
-        n.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn a_repay_run_red_only_on_flakes_keeps_the_debt_open_and_sends_nothing_to_develop() {
-        let n = notes(&["cw: flaky, passed on an immediate rerun: a::b"]);
-        assert!(flaky_or_quarantined_only(&SuiteOutcome::Flaky, &n));
-    }
-
-    #[test]
-    fn a_repay_run_red_only_on_quarantined_tests_keeps_the_debt_open() {
-        let n = notes(&["cw: excused, quarantined: a::b"]);
-        assert!(flaky_or_quarantined_only(&SuiteOutcome::Excused, &n));
-    }
-
-    #[test]
-    fn a_repay_run_with_a_real_red_still_sends_the_task_to_develop() {
-        let base = notes(&[&format!("cw: {}abc): a::b", evidence::BASE_EXCUSED_MARK)]);
-        assert!(!flaky_or_quarantined_only(&SuiteOutcome::Excused, &base));
-        assert!(!flaky_or_quarantined_only(&SuiteOutcome::Excused, &[]));
-        assert!(!flaky_or_quarantined_only(&SuiteOutcome::Proven, &notes(&["x"])));
     }
 
     #[test]
