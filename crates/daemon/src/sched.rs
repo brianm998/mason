@@ -1296,7 +1296,7 @@ impl Giver {
             Needs {
                 exclusive: false,
                 amounts: self.with_debt_cap(&units),
-                flex: false,
+                ..Default::default()
             },
             alive,
             on_wait,
@@ -2099,8 +2099,13 @@ impl Broker {
             .filter(|r| gha_kind(&r.label) != "debt")
             .map(|r| crate::debtyield::Waiter {
                 label: mason_scheduler::label_parts(&r.label).0.to_string(),
-                needs: r.needs.amounts.clone(),
-                flex: r.needs.flex,
+                // A floored request takes its floor, not one unit.
+                needs: if r.needs.floor > 1 {
+                    r.needs.least().amounts
+                } else {
+                    r.needs.amounts.clone()
+                },
+                flex: r.needs.flex && r.needs.floor <= 1,
             })
             .collect();
         (waiters, free)
@@ -2153,17 +2158,22 @@ impl Broker {
             .snapshot()
             .waiting
             .iter()
-            .filter(|r| {
-                r.needs
-                    .amounts
-                    .keys()
-                    .any(|k| mason_scheduler::is_gha_pool(k))
-            })
-            .filter(|r| {
-                let (label, _) = mason_scheduler::label_parts(&r.label);
-                !label.starts_with("debt") && !label.contains("scheduled full test")
-            })
+            .filter(|r| is_gha_task_request(r))
             .count()
+    }
+
+    /// How long the oldest of the requests [`Self::gha_task_waiting`] counts has waited, in ms
+    /// at `now_ms`; 0 when none waits.
+    pub fn gha_task_oldest_wait_ms(&self, now_ms: u64) -> u64 {
+        let st = lock(&self.st);
+        st.ledger
+            .snapshot()
+            .waiting
+            .iter()
+            .filter(|r| is_gha_task_request(r))
+            .map(|r| now_ms.saturating_sub(r.since))
+            .max()
+            .unwrap_or(0)
     }
 
     /// The `gha-macos` pool for a full-CI dispatch (#1655): units in use (MASON's and other
@@ -3164,7 +3174,7 @@ impl Broker {
                 let needs = Needs {
                     exclusive: false,
                     amounts: BTreeMap::from([(class.clone(), 1)]),
-                    flex: false,
+                    ..Default::default()
                 };
                 let id = st
                     .ledger
@@ -3230,7 +3240,7 @@ impl Broker {
             let needs = Needs {
                 exclusive: false,
                 amounts,
-                flex: false,
+                ..Default::default()
             };
             let id = st.ledger.adopt(
                 needs,
@@ -3378,7 +3388,7 @@ impl Broker {
             Needs {
                 exclusive: false,
                 amounts,
-                flex: false,
+                ..Default::default()
             },
             &format!("{} ({why})", h.label),
             now,
@@ -3456,7 +3466,7 @@ impl Broker {
             Needs {
                 exclusive: false,
                 amounts,
-                flex: false,
+                ..Default::default()
             },
             &h.label,
             crate::daemon::now_ms(),
@@ -6021,6 +6031,18 @@ pub fn gha_kind(label: &str) -> &'static str {
     }
 }
 
+/// A waiting request for GitHub runner units that is task work: not a debt payment and not the
+/// scheduled full test.
+fn is_gha_task_request(r: &mason_scheduler::Request) -> bool {
+    let (label, _) = mason_scheduler::label_parts(&r.label);
+    r.needs
+        .amounts
+        .keys()
+        .any(|k| mason_scheduler::is_gha_pool(k))
+        && !label.starts_with("debt")
+        && !label.contains("scheduled full test")
+}
+
 /// The waiting requests nobody is reading any more (s688), with why: the process that asked has
 /// lost its parent (it is now a child of pid 1), or the task's agent step has ended.
 fn abandoned_collect(
@@ -7148,7 +7170,7 @@ pub(crate) mod tests {
         let one = |k: &str| Needs {
             exclusive: false,
             amounts: BTreeMap::from([(k.to_string(), 1)]),
-            flex: false,
+            ..Default::default()
         };
         // Another run's host, a class the host does not hold, and the whole machine: no.
         assert!(b
@@ -8840,7 +8862,7 @@ pub(crate) mod tests {
                 Needs {
                     exclusive: true,
                     amounts: BTreeMap::new(),
-                    flex: false,
+                    ..Default::default()
                 },
                 &|| true,
                 &mut |_| {
