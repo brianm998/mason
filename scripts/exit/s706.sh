@@ -139,6 +139,15 @@ until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log"
 
 echo "== a task runs its test step"
 m task add "Remote suite" --project alpha --body "x" > /dev/null
+wait_state 0 landing 180
+# The agent's edits touch gated paths (the workflows and .mason/run.json), so landing holds the
+# task until the owner approves them.
+end=$((SECONDS + 180))
+until m task show 0 | grep -q 'waiting for your approval'; do
+  [ $SECONDS -lt $end ] || fail "landing never asked for approval of the gated edits"
+  sleep 0.2
+done
+m task approve 0 >/dev/null || fail "could not approve the gated edits"
 wait_state 0 landed 180
 
 echo "== 1. the push, and what the runner was given"

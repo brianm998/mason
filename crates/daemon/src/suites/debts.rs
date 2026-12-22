@@ -1807,24 +1807,33 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
 
 /// Pay a debt by running the skipped suite on the base branch's tip. Green
 /// pays it; red leaves it open and says why.
-/// The debts a run is paying now, for the landing view's debt state (#1568).
-pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+/// The debts a run is paying now, for the landing view's debt state (#1568), by daemon and debt
+/// id: debt ids start at 1 in every store, so daemons sharing one process (the `it` tests) must not
+/// see each other's payments.
+pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<(usize, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// Whether a run is paying this debt now.
-pub fn debt_running(id: u64) -> bool {
-    PAYING.lock().is_ok_and(|g| g.contains(&id))
+fn daemon_key(d: &Daemon) -> usize {
+    std::ptr::from_ref(d) as usize
+}
+
+/// Whether a run of this daemon is paying this debt now.
+pub fn debt_running(d: &Daemon, id: u64) -> bool {
+    PAYING
+        .lock()
+        .is_ok_and(|g| g.contains(&(daemon_key(d), id)))
 }
 
 /// Marks a debt as being paid until dropped.
-pub(super) struct Paying(u64);
+pub(super) struct Paying((usize, u64));
 
 impl Paying {
-    fn mark(id: u64) -> Paying {
+    fn mark(d: &Daemon, id: u64) -> Paying {
+        let key = (daemon_key(d), id);
         if let Ok(mut g) = PAYING.lock() {
-            g.insert(id);
+            g.insert(key);
         }
-        Paying(id)
+        Paying(key)
     }
 }
 
@@ -1957,14 +1966,23 @@ fn only_unrun_excused(notes: &[String]) -> usize {
 
 /// A suite that is not green but owes nothing a code change could pay: every failure passed on a
 /// rerun (`Flaky`), or every failure is quarantined. Base-excused and timeout excusals are not.
+/// An excused run says why in one note; the others (tests reused, where it ran) excuse nothing.
 fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool {
     match outcome {
         SuiteOutcome::Flaky => true,
         SuiteOutcome::Excused => {
-            !notes.is_empty()
-                && notes.iter().all(|n| {
-                    n.contains(QUARANTINE_NOTE) && !n.contains(evidence::BASE_EXCUSED_MARK)
-                })
+            // Prior passes and runner location are separate notes. Require a
+            // quarantine and reject any other excusal, including base and timeout.
+            let mut quarantined = false;
+            for note in notes {
+                if let Some((_, reason)) = note.split_once(": excused, ") {
+                    match reason.strip_prefix("quarantined: ") {
+                        Some(names) if !names.trim().is_empty() => quarantined = true,
+                        _ => return false,
+                    }
+                }
+            }
+            quarantined
         }
         _ => false,
     }
@@ -2110,7 +2128,7 @@ fn pay_inner(
     if row.status != "open" {
         return Ok("already paid".into());
     }
-    let _paying = Paying::mark(row.id);
+    let _paying = Paying::mark(d, row.id);
     let pid = d
         .project_id_by_name(&row.project)
         .ok_or("its project is gone")?;
@@ -2992,6 +3010,35 @@ mod paid_flake_tests {
     #[test]
     fn a_quarantine_excused_suite_pays() {
         let notes = n("cw: excused, quarantined: x::y");
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+    }
+
+    #[test]
+    fn quarantine_with_reused_passes_and_restart_notes_pays() {
+        let mut notes = vec![
+            "cw: 8240 test(s) already green on this tree, not run again".to_string(),
+            "cw: result kept from before the restart (ran on GitHub (ubuntu-latest))".to_string(),
+        ];
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        notes.insert(1, "cw: excused, quarantined: x::y".to_string());
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        notes.push(
+            "cw: excused, ran out of time with only excused tests running or failing: z".into(),
+        );
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    #[test]
+    fn informational_notes_do_not_block_a_quarantine_payment() {
+        let notes: Vec<String> = [
+            "cw: 8240 test(s) already green on this tree, not run again",
+            "cw: excused, quarantined: x::y",
+            "cw: result kept from before the restart (ran on GitHub, run u)",
+        ]
+        .map(String::from)
+        .to_vec();
         assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
         assert_eq!(quarantined_names(&notes), vec!["x::y"]);
     }

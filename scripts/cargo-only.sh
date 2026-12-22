@@ -64,6 +64,8 @@ other_re='^(set -[euo]+( pipefail)?|cd "\$\(dirname "\$0"\)/\.\./\.\."|cd "\$\(g
 # Does the main run's log answer this line? Needs filters, each matching a passing test name (a filter
 # that matches no `ok` name is never covered) and no test that did not pass. The log is `$2`, else
 # MASON_CARGO_ONLY_RUN_LOG. Prints nothing and returns 1 when it does not.
+# The names are matched with `case`, never piped to `grep -q` (decision 3433): grep exits at its first
+# match, and under pipefail the SIGPIPEd writer of a log larger than the pipe buffer read as "no match".
 covered_by_run() {
   local filt=$1 f log=${2:-${MASON_CARGO_ONLY_RUN_LOG:-}}
   [ -n "$filt" ] && [ -n "$log" ] && [ -s "$log" ] || return 1
@@ -72,8 +74,8 @@ covered_by_run() {
   badn=$(sed -n -E 's/^test (.*) \.\.\. (FAILED|ignored).*$/\1/p' "$log")
   set -f
   for f in $filt; do
-    printf '%s\n' "$okn" | grep -qF -- "$f" || { set +f; return 1; }
-    if [ -n "$badn" ] && printf '%s\n' "$badn" | grep -qF -- "$f"; then set +f; return 1; fi
+    case "$okn" in *"$f"*) ;; *) set +f; return 1 ;; esac
+    case "$badn" in *"$f"*) set +f; return 1 ;; esac
   done
   set +f
   return 0
