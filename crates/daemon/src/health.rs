@@ -373,6 +373,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
+                let restarts = crate::never_polled::silent_restarts(d, t.id.0, now);
+                if restarts > 0 {
+                    x.silent_restarts.push((t.id.0, restarts as u64));
+                }
             }
             // Held for the owner's approval: the same test as views.rs `pending_hold`.
             let pending = d
