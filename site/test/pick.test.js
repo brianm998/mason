@@ -101,6 +101,23 @@ function a_network_failure_says_could_not_reach() {
   eq(/^Could not reach GitHub/.test(MasonPick.statusFor({ kind: "network" })), true, "network text");
   eq(MasonPick.statusFor({ kind: "release", version: "0.1.0", build: "7" }), "Latest release: 0.1.0 (build 7)", "release line");
 }
+function on_windows_the_monitor_is_first_and_the_daemon_is_a_preview() {
+  var r = P(d(UA.winEdge), FIXTURE);
+  eq(r.cards.length, 2, "win cards");
+  eq(r.cards[0].file.name, "MASON-Monitor-" + v + "-windows.msi", "win monitor first");
+  eq(r.cards[0].note, "", "win monitor has no preview note");
+  eq(r.cards[1].title, "CLI and daemon (preview)", "win daemon title");
+  eq(/cannot run pipeline steps yet/.test(r.cards[1].note), true, "win daemon note");
+  eq(/preview/.test(r.cli.label), true, "win msi label");
+  eq(/preview/.test(r.extras[0].label), true, "win zip label");
+  [UA.macSafari, UA.linuxX64].forEach(function (ua) {
+    var o = P(d(ua), FIXTURE);
+    eq(o.cards[1].title, "CLI and daemon", "no preview title elsewhere");
+    eq(o.cards[1].note, "", "no preview note elsewhere");
+  });
+  eq(P(d(UA.iphone), FIXTURE).cards.length, 0, "phones get no cards");
+}
+on_windows_the_monitor_is_first_and_the_daemon_is_a_preview();
 a_build_tag_finds_the_assets_named_without_the_build();
 an_rc_tag_keeps_its_suffix();
 a_plain_tag_still_works();
