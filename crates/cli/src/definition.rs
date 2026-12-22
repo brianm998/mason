@@ -336,7 +336,6 @@ mod tests {
             ".mason/rules/xcuitest-run.toml",
             ".mason/rules/scratch-forget.toml",
             ".mason/rules/foreign-process-kill.toml",
-            "packaging/homebrew/mason.rb",
             ".gitignore",
             "clients/mascot.toml",
             "scripts/rustdoc-bootstrap.sh",
