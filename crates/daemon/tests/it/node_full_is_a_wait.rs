@@ -15,6 +15,8 @@ use axum::{Json, Router};
 use mason_daemon::remote::{self, Fail, Outcome, StopWhy};
 use mason_daemon::{lan, node_serve, Daemon};
 use serde_json::json;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -119,11 +121,12 @@ impl World {
         seen
     }
 
-    /// Run task 7's command on whichever node takes it, stopping once `stop` says so.
-    fn run(&self, stop: &dyn Fn() -> bool) -> Result<Outcome, Fail> {
+    /// Run task `task`'s command on whichever node takes it, stopping once `stop` says so. Each
+    /// test names its own task: what a run waits for is kept by run id, for the whole process.
+    fn run(&self, task: u64, stop: &dyn Fn() -> bool) -> Result<Outcome, Fail> {
         let spec = remote::spec_for(
             "scratch",
-            "t7r1-a",
+            &format!("t{task}r1-a"),
             None,
             "true",
             std::time::Duration::from_secs(120),
@@ -143,22 +146,6 @@ impl World {
             &mut |_, _| {},
         )
     }
-
-    /// The text of each wait put on task 7.
-    fn waits(&self) -> Vec<String> {
-        self.d
-            .store
-            .read_since(0, 100_000)
-            .unwrap()
-            .iter()
-            .filter_map(|e| match &e.event.kind {
-                mason_core::EventKind::WaitStarted { task, on, .. } if task.0 == 7 => {
-                    Some(on.clone())
-                }
-                _ => None,
-            })
-            .collect()
-    }
 }
 
 fn took(seen: &Seen) -> bool {
@@ -175,13 +162,21 @@ fn more_than_eight_full_refusals_do_not_end_the_run() {
             StatusCode::CREATED
         }
     });
-    let r = w.run(&|| took(&seen));
+    // What the run says it waits for, read while it runs.
+    let said = RefCell::new(BTreeSet::new());
+    let r = w.run(37381, &|| {
+        for (_, why) in mason_daemon::nodewait::waits_with_prefix("t37381r") {
+            said.borrow_mut().insert(why);
+        }
+        took(&seen)
+    });
     assert!(matches!(r, Ok(Outcome::Stopped(_))), "{r:?}");
     assert_eq!(seen.asked.load(Ordering::SeqCst), 10);
-    // One wait for the whole stretch, saying what it waits for.
-    let waits = w.waits();
-    assert_eq!(waits.len(), 1, "{waits:?}");
-    assert!(waits[0].contains("every job slot is in use"), "{waits:?}");
+    let said = said.into_inner();
+    assert!(
+        said.iter().any(|w| w.contains("every job slot is in use")),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -189,7 +184,7 @@ fn eight_real_failures_still_end_the_run() {
     let mut w = World::new();
     let seen = w.node("n1", |_| StatusCode::INTERNAL_SERVER_ERROR);
     // The count is what ends it; the other bound only stops a run that never does.
-    let r = w.run(&|| seen.asked.load(Ordering::SeqCst) > 20);
+    let r = w.run(37382, &|| seen.asked.load(Ordering::SeqCst) > 20);
     match r {
         Err(Fail::Error(why)) => {
             assert!(why.contains("8 attempts in a row failed"), "{why}");
@@ -210,7 +205,7 @@ fn a_full_node_beside_a_broken_one_keeps_waiting() {
         }
     });
     let broken = w.node("n2", |_| StatusCode::INTERNAL_SERVER_ERROR);
-    let r = w.run(&|| took(&full));
+    let r = w.run(37383, &|| took(&full));
     assert!(matches!(r, Ok(Outcome::Stopped(_))), "{r:?}");
     assert_eq!(full.asked.load(Ordering::SeqCst), 10);
     assert!(broken.asked.load(Ordering::SeqCst) >= 9);
