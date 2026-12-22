@@ -4571,6 +4571,8 @@ pub const LANDED_ALONE: &str = "landed alone, verified after landing";
 pub const POST_LAND_RED: &str = "post-land red";
 /// The note of a post-land revert's batch (#3027); a landing whose note has it is never reverted.
 pub const POST_LAND_REVERT: &str = "revert of";
+/// The note of a verified batch whose owed exit scripts run after it (#3553).
+pub const EXIT_OWED: &str = "exit scripts owed to the post-land run";
 
 /// Files whose change on the base means a task tested before it cannot be trusted without a
 /// full run, whatever else it touches: they change what everything builds against.
@@ -6042,6 +6044,7 @@ impl Runner {
                     whole_cover: Default::default(),
                     interacts: Default::default(),
                     sub_notes: Default::default(),
+                    exit_left: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
@@ -6064,6 +6067,14 @@ impl Runner {
                     stack: Mutex::new(None),
                 }
     }
+}
+
+/// The exit suites of a landing run that were fitted (#3553): the list they ran and the batch's
+/// own scripts in it.
+struct FittedExit {
+    suites: Vec<String>,
+    list: Vec<String>,
+    own: Vec<String>,
 }
 
 /// What a verification writes about the red it found (decision 3274). The ladder and the
@@ -6162,6 +6173,9 @@ struct Runner {
     /// What each sub-batch of a split ran and decided (probe of the red test(s), finish of what
     /// the red round had not proven, landed early), for the batch's note.
     sub_notes: Mutex<Vec<String>>,
+    /// Exit scripts the landing tier left out or cut (#3553): owed to the post-land run once the
+    /// batch has landed.
+    exit_left: Mutex<BTreeSet<String>>,
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
@@ -10354,6 +10368,20 @@ impl Runner {
         } else {
             final_note
         };
+        let owed_after = self.kind != "solo"
+            && (outcome.is_ok() || !early_ids.is_empty())
+            && !commit.is_empty()
+            && (!self
+                .exit_left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+                || !crate::exitcov::owed_scripts(&d.cfg.landing_dir(), &p.id).is_empty());
+        let final_note = if owed_after {
+            format!("{final_note}; {EXIT_OWED}")
+        } else {
+            final_note
+        };
         // A finding of the pre-check that the build did not confirm: the members landed, so what
         // verified the batch built them, and the finding was false.
         let final_note = {
@@ -10553,6 +10581,12 @@ impl Runner {
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             // One call: a landing may leave the coverage map stale; it asks for a refresh then.
             crate::covmap::after_landing(&self.d, self.pid);
+            let left: Vec<String> = std::mem::take(
+                &mut *self.exit_left.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+            .into_iter()
+            .collect();
+            crate::exitcov::update_owed_scripts(&d.cfg.landing_dir(), &p.id, &left, &[]);
             if self.kind == "solo" && !landed.is_empty() {
                 // The slot is given back first: the next landing must not wait for a run that
                 // takes as long as a batch's suites.
@@ -10571,6 +10605,10 @@ impl Runner {
                     d.poke();
                 }
                 self.post_land(batch_id, &commit, &def, &log_dir);
+                if owed_after {
+                    self.release_slot();
+                    self.post_land_after(batch_id, &commit, &def, &log_dir);
+                }
             }
         }
     }
@@ -10792,10 +10830,15 @@ impl Runner {
         };
         self.red_light
             .store(light.is_some(), std::sync::atomic::Ordering::SeqCst);
+        let mut fitted = None;
         let (narrowed, forced, narrowed_exit) = match level.as_ref().map(|e| e.level) {
             Some(mason_core::testing_level::TestingLevel::Full) => {
                 notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
-                (None, false, None)
+                // Level `full` runs the batch tier whole; the exit tier is still fitted (#3553).
+                let narrowed_exit = self.narrow_exit_tier(
+                    def, &local, wt, base, &impact, true, &mut notes, &mut not_run, &mut fitted,
+                );
+                (None, false, narrowed_exit)
             }
             Some(lv) if lv < mason_core::testing_level::TestingLevel::Medium => {
                 notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
@@ -10821,8 +10864,10 @@ impl Runner {
                     wt,
                     base,
                     &impact,
+                    false,
                     &mut notes,
                     &mut not_run,
+                    &mut fitted,
                 );
                 (narrowed, forced, narrowed_exit)
             }
@@ -10975,6 +11020,9 @@ impl Runner {
             });
             self.point("suites_finished");
             r.notes.splice(0..0, notes);
+            if let Some(fit) = &fitted {
+                self.owe_cut_at_landing(&mut r, fit);
+            }
             self.heed_network(&r);
             if forced {
                 // What passed whole over this tree; written only once the batch has landed.
@@ -11002,10 +11050,14 @@ impl Runner {
     }
 
     /// The definition with the `exit` tier's suites narrowed to the scripts of `wt` against `base`
-    /// (decision 2200): the ones the diff adds or edits and the ones red for a member in its last
-    /// round, never the coverage map. A suite with no script is left out (`not_run`) with a
-    /// note. `None` when no exit suite is in `local` or the diff cannot be read (they then run as
-    /// before). A bisect or split step reaches this with its own part's tree.
+    /// (decisions 2200, 2809 and 3456): the ones the diff adds or edits, then the ones red for a
+    /// member in its last round and the coverage map's picks, as far as the tier's budget goes.
+    /// What the map selects and does not fit, or with no fresh map every other script, is kept in
+    /// `exit_left` for the post-land run. Never "every script", whatever the testing level or the
+    /// definition change. A suite with no script is left out (`not_run`) with a note. `None` when
+    /// no exit suite is in `local` or the diff cannot be read (they then run as before). A bisect
+    /// or split step reaches this with its own part's tree. An exit suite that is not the exit
+    /// runner cannot be fitted: with `full`, or a change to its definition, it runs whole.
     #[allow(clippy::too_many_arguments)]
     fn narrow_exit_tier(
         &self,
@@ -11014,13 +11066,20 @@ impl Runner {
         wt: &Path,
         base: &str,
         impact: &Impact,
+        full: bool,
         notes: &mut Vec<String>,
         not_run: &mut Vec<String>,
+        fitted: &mut Option<FittedExit>,
     ) -> Option<mason_definition::Definition> {
         let exit = self.cfg.exit_suites()?;
+        let runner = |s: &str| {
+            def.testing
+                .suite(s)
+                .is_some_and(crate::suites::is_exit_runner)
+        };
         let names: Vec<&String> = local
             .iter()
-            .filter(|s| exit.contains(s) && !impact.whole(s))
+            .filter(|s| exit.contains(s) && (runner(s) || (!full && !impact.whole(s))))
             .collect();
         if names.is_empty() {
             return None;
@@ -11044,30 +11103,31 @@ impl Runner {
         for t in &self.member_tasks {
             red_names.extend(crate::greenreuse::check_exit_red(&self.d.task_dir(*t)));
         }
+        // A script that only ran out of time was not red.
+        red_names.retain(|n| crate::exhausted::ran(n));
         let red = crate::greenreuse::exit_paths_of(wt, &red_names);
-        let mut list = crate::suites::landing_exit_scripts(&own, &red);
-        // Decision 2809: add what the exit-coverage map picks for the batch's changed files, while
-        // the tier's budget allows. No fresh map, or no way to read the diff: the list stays as it
-        // is, never "every script".
-        if self.red_light.load(std::sync::atomic::Ordering::SeqCst) {
+        let picks = !self.red_light.load(std::sync::atomic::Ordering::SeqCst);
+        if !picks {
             notes.push(
                 "exit scripts: red-fix batch: the batch's own and red scripts only, \
                  no coverage-map picks"
                     .to_string(),
             );
-        } else if !list.is_empty() || !paths.is_empty() {
-            match Self::map_picks(wt, base, &paths, &list) {
-                Ok(p) => {
-                    list.extend(p.run.iter().cloned());
-                    list.sort();
-                    list.dedup();
-                    notes.push(format!("exit scripts: {}", p.note()));
-                }
-                Err(why) => notes.push(format!("exit scripts: own scripts only ({why})")),
-            }
         }
+        let fit = Self::fit_exit(wt, base, &paths, &own, &red, picks, notes);
+        notes.push(format!(
+            "exit scripts: {} to run at landing, {} owed to the post-land run",
+            fit.run.len(),
+            fit.left.len()
+        ));
+        self.exit_left
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(fit.left.iter().cloned());
+        let list = fit.run;
         let mut out = def.clone();
         let mut any = false;
+        let mut runners = vec![];
         for name in names {
             let Some(suite) = def.testing.suite(name) else {
                 continue;
@@ -11078,6 +11138,9 @@ impl Runner {
                         *slot = s;
                         any = true;
                         notes.push(note);
+                        if runner(name) {
+                            runners.push(name.clone());
+                        }
                     }
                 }
                 Err(note) => {
@@ -11087,36 +11150,91 @@ impl Runner {
                 }
             }
         }
+        *fitted = Some(FittedExit {
+            suites: runners,
+            list,
+            own,
+        });
         // A suite left out counts as a change too, so the run does not reuse a whole-suite green.
         any.then_some(out)
     }
 
-    /// The exit-coverage map's extra picks for a batch (decision 2809): `have` is the list of own
-    /// and red scripts. `Err` says why the tier stays own-only.
-    fn map_picks(
+    /// [`crate::exitcov::landing_fit`] for the tree in `wt`. With no fresh map, or one that
+    /// cannot be applied to the change, only the batch's own and red scripts run.
+    fn fit_exit(
         wt: &Path,
         base: &str,
         paths: &[String],
-        have: &[String],
-    ) -> Result<crate::exitcov::LandingPicks, String> {
-        let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())
-            .ok_or("no exit-coverage map newer than 7 days")?;
-        let git = |args: &[&str], stdin: Option<&[u8]>| {
-            crate::exitcov::git_in_dir(wt, args, stdin)
+        own: &[String],
+        red: &[String],
+        picks: bool,
+        notes: &mut Vec<String>,
+    ) -> crate::exitcov::LandingFit {
+        let selection = || -> Result<crate::exitcov::Selection, String> {
+            let map = crate::exitcov::load_fresh(crate::exitcov::now_secs())
+                .ok_or("no exit-coverage map newer than 7 days")?;
+            let git = |args: &[&str], stdin: Option<&[u8]>| {
+                crate::exitcov::git_in_dir(wt, args, stdin)
+            };
+            Ok(crate::exitcov::decide(&git, Some(&map), base, "HEAD", Some(paths))?.0)
         };
-        let (sel, _) = crate::exitcov::decide(&git, Some(&map), base, "HEAD", Some(paths))?;
+        let sel = match selection() {
+            Ok(s) => Some(s),
+            Err(why) => {
+                notes.push(format!("exit scripts: own scripts only ({why})"));
+                None
+            }
+        };
         let read = |p: &str| std::fs::read_to_string(wt.join(p)).ok();
-        let weights = crate::exitcov_job::weights(&|p| read(p));
-        let fails = crate::exitcov::failure_counts(&|p| read(p));
-        let cargo_only = |p: &str| read(p).is_some_and(|t| crate::exitcov::is_cargo_only(&t));
-        Ok(crate::exitcov::landing_picks(
-            &sel,
-            have,
-            &cargo_only,
-            &weights,
-            &fails,
+        crate::exitcov::landing_fit(
+            own,
+            red,
+            sel.as_ref(),
+            picks,
+            &crate::greenreuse::runnable_exit_scripts(wt),
+            &|p| read(p).is_some_and(|t| crate::exitcov::is_cargo_only(&t)),
+            &crate::exitcov_job::weights(&|p| read(p)),
+            &crate::exitcov::failure_counts(&|p| read(p)),
             crate::exitcov::LANDING_BUDGET_S,
-        ))
+        )
+    }
+
+    /// A landing exit run that is red only because scripts were cut (not one of them ran and
+    /// failed, and each of the batch's own ran) does not hold the batch: they are owed to the
+    /// post-land run. Scripts cut beside a real red are owed too.
+    fn owe_cut_at_landing(&self, r: &mut crate::suites::OverRun, fit: &FittedExit) {
+        let mut waived = false;
+        for name in &fit.suites {
+            if !r.failed.contains(name) {
+                continue;
+            }
+            let failing = r.failing.get(name).cloned().unwrap_or_default();
+            let ids = crate::exitcov::not_run_ids(&failing);
+            let cut = fit
+                .list
+                .iter()
+                .filter(|p| ids.contains(crate::exitcov::script_id(p)))
+                .cloned();
+            self.exit_left
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(cut);
+            if let Some(cut) = crate::exitcov::cut_only(&failing, &fit.list, &fit.own) {
+                r.failed.remove(name);
+                r.failing.remove(name);
+                r.unfinished.remove(name);
+                r.timed_out.remove(name);
+                r.notes.push(format!(
+                    "{name}: {} script(s) were not run (out of time), none that ran failed: \
+                     owed to the post-land run",
+                    cut.len()
+                ));
+                waived = true;
+            }
+        }
+        if waived && r.failed.is_empty() && r.network.is_none() {
+            r.green = true;
+        }
     }
 
     /// The batch landed at `commit`: if its tier ran whole because `whole_every` was due, record
@@ -18466,7 +18584,11 @@ impl Runner {
     fn post_land_loop(&self, def: &mason_definition::Definition, log_dir: &Path) {
         let name = self.project().id.clone();
         while let Some(range) = self.d.landing.postland_take(self.pid) {
-            self.post_land_range(&range, def, log_dir);
+            // A batch that was verified before it landed has only owed exit scripts to run.
+            if range.iter().any(|(b, _)| !self.verified_before_landing(*b)) {
+                self.post_land_range(&range, def, log_dir);
+            }
+            self.post_land_owed(&range, def, log_dir);
             for (b, _) in &range {
                 let _ = self.d.store.done_postland_pending(&name, *b);
             }
@@ -18504,6 +18626,7 @@ impl Runner {
             tracing::warn!(batch = last_batch, "post-land suites gave no result: {why}");
             return;
         }
+        self.owe_cut_after_landing(&r);
         if r.green {
             lift_red_entries(d, &r);
             lift();
@@ -18596,6 +18719,198 @@ impl Runner {
             }
             return;
         }
+        self.post_land_hold_red(range, def, &suites, log_dir, &r, &real_red, false);
+    }
+
+    /// Did batch `batch` land with its tiers run (so only its owed exit scripts are left)?
+    fn verified_before_landing(&self, batch: u64) -> bool {
+        let name = &self.project().id;
+        self.d
+            .store
+            .batches(Some(name), 500)
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|b| b.id == batch))
+            .is_some_and(|b| !b.note.starts_with(LANDED_ALONE) && b.note.contains(EXIT_OWED))
+    }
+
+    /// Owe the exit scripts a post-land run of `r` was cut before running.
+    fn owe_cut_after_landing(&self, r: &crate::suites::OverRun) {
+        let Some(exit) = self.cfg.exit_suites() else {
+            return;
+        };
+        let cut: Vec<String> = exit
+            .iter()
+            .filter_map(|s| r.failing.get(s))
+            .flat_map(|f| crate::exitcov::not_run_ids(f))
+            .map(|id| format!("scripts/exit/{id}.sh"))
+            .collect();
+        crate::exitcov::update_owed_scripts(
+            &self.d.cfg.landing_dir(),
+            &self.project().id,
+            &cut,
+            &[],
+        );
+    }
+
+    /// Run the owed exit scripts (#3553) on the newest landing of `range`, oldest first. What runs
+    /// to an end is owed no more; what is cut stays for the next post-land run. Only a script that
+    /// ran and failed, again when run alone, is a red. A green here lifts no hold and pays no
+    /// debt: it covers these scripts only.
+    fn post_land_owed(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        log_dir: &Path,
+    ) {
+        let d = &self.d;
+        let p = self.project().clone();
+        let dir = d.cfg.landing_dir();
+        let Some((last_batch, tip)) = range.last().cloned() else {
+            return;
+        };
+        let suites: Vec<String> = self
+            .cfg
+            .exit_suites()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| {
+                def.testing
+                    .suite(s)
+                    .is_some_and(crate::suites::is_exit_runner)
+            })
+            .cloned()
+            .collect();
+        let owed = crate::exitcov::owed_scripts(&dir, &p.id);
+        if suites.is_empty() || owed.is_empty() {
+            return;
+        }
+        // A script that is gone from the base is owed no more.
+        let Ok(there) = git::run(
+            &p.path,
+            &["ls-tree", "-r", "--name-only", &tip, "--", "scripts/exit"],
+        ) else {
+            return;
+        };
+        let there: HashSet<&str> = there.lines().collect();
+        let (owed, gone): (Vec<String>, Vec<String>) =
+            owed.into_iter().partition(|s| there.contains(s.as_str()));
+        crate::exitcov::update_owed_scripts(&dir, &p.id, &[], &gone);
+        if owed.is_empty() {
+            return;
+        }
+        let narrowed = |list: &[String]| {
+            let mut out = def.clone();
+            for s in out.testing.suites.iter_mut() {
+                if suites.contains(&s.name) {
+                    if let Ok((n, _)) = crate::suites::narrow_exit_for_landing(s, list) {
+                        *s = n;
+                    }
+                }
+            }
+            out
+        };
+        let all = narrowed(&owed);
+        self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
+        let label = |what: &str| format!("b{last_batch}-post-exit{what}");
+        let Some(r) = self.run_at(&all, &suites, &tip, log_dir, &label("")) else {
+            return;
+        };
+        if let Some(why) = &r.network {
+            tracing::warn!(batch = last_batch, "owed exit scripts gave no result: {why}");
+            return;
+        }
+        // A suite red naming nothing (killed, or not built) says nothing about any script.
+        if r.failed
+            .iter()
+            .all(|s| r.failing.get(s).is_some_and(|f| !f.is_empty()))
+        {
+            let cut: BTreeSet<String> = r
+                .failing
+                .values()
+                .flat_map(|f| crate::exitcov::not_run_ids(f))
+                .collect();
+            let done: Vec<String> = owed
+                .iter()
+                .filter(|s| !cut.contains(crate::exitcov::script_id(s)))
+                .cloned()
+                .collect();
+            crate::exitcov::update_owed_scripts(&dir, &p.id, &[], &done);
+        }
+        if r.green {
+            lift_red_entries(d, &r);
+            return;
+        }
+        if post_land_red(&r).is_empty() {
+            return;
+        }
+        let failed: BTreeSet<&str> = r
+            .failing
+            .values()
+            .flatten()
+            .filter(|n| crate::exhausted::ran(n))
+            .filter_map(|n| n.split_whitespace().next())
+            .collect();
+        let red: Vec<String> = owed
+            .iter()
+            .filter(|s| failed.contains(crate::exitcov::script_id(s)))
+            .cloned()
+            .collect();
+        let only = if red.is_empty() {
+            all
+        } else {
+            narrowed(&red)
+        };
+        let r = if self.cfg.ladder.contains(&Rung::RerunFailed) {
+            match self.run_at(&only, &suites, &tip, log_dir, &label("-rerun")) {
+                Some(again) if again.network.is_none() => again,
+                _ => {
+                    crate::exitcov::update_owed_scripts(&dir, &p.id, &red, &[]);
+                    return;
+                }
+            }
+        } else {
+            r
+        };
+        let real_red = post_land_red(&r);
+        if r.green {
+            lift_red_entries(d, &r);
+        } else if real_red.is_empty() {
+            crate::exitcov::update_owed_scripts(&dir, &p.id, &red, &[]);
+        } else {
+            self.post_land_hold_red(range, &only, &suites, log_dir, &r, &real_red, true);
+        }
+    }
+
+    /// A post-land run of `range` is red (`real_red`) and stayed so: find the landing, back it
+    /// out or file the fix task, and hold admissions. `owed`: the run was of the owed exit
+    /// scripts of landings that were verified before they landed.
+    #[allow(clippy::too_many_arguments)]
+    fn post_land_hold_red(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        suites: &[String],
+        log_dir: &Path,
+        r: &crate::suites::OverRun,
+        real_red: &std::collections::BTreeSet<String>,
+        owed: bool,
+    ) {
+        let d = &self.d;
+        let p = self.project().clone();
+        let ladder = &self.cfg.ladder;
+        let (last_batch, tip) = range.last().cloned().expect("a range has a landing");
+        let label = |what: &str| {
+            let part = if owed { "post-exit" } else { "post" };
+            format!("b{last_batch}-{part}{what}")
+        };
+        let lift = || {
+            if d.landing.lift_post_land_hold(self.pid) {
+                tracing::info!(project = %p.id, "post-land run green: admissions resume");
+            }
+            let _ = d.store.clear_postland_hold(&p.id);
+            d.landing.wake();
+            d.poke();
+        };
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
         let mut pinned = range.len() == 1;
@@ -18606,7 +18921,7 @@ impl Runner {
                 let mid = (lo + hi) / 2;
                 let Some(at) = self.run_at(
                     def,
-                    &suites,
+                    suites,
                     &range[mid].1,
                     log_dir,
                     &label(&format!("-bisect{mid}")),
@@ -18646,7 +18961,11 @@ impl Runner {
             .map(|s| s.name.clone())
             .collect();
         let reason = crate::base_red_lift::with_trailer_suites(
-            &format!("after batch #{cb} landed alone, {names} went red on the base"),
+            &if owed {
+                format!("after batch #{cb} landed, {names} went red on the base in the owed exit scripts")
+            } else {
+                format!("after batch #{cb} landed alone, {names} went red on the base")
+            },
             &tip,
             &globs,
             &ci_less,
@@ -18670,7 +18989,7 @@ impl Runner {
         // The evidence is strong: back the landing out instead of filing a task (#3027).
         if pinned
             && self.cfg.post_land_revert
-            && self.post_land_revert(def, &suites, log_dir, (cb, &cc), &names, &r)
+            && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, r)
         {
             lift();
             return;
@@ -18699,10 +19018,15 @@ impl Runner {
                 .and_then(|rows| rows.into_iter().find(|b| b.id == cb))
                 .map(|b| b.landed)
                 .unwrap_or_default();
+            let verified = if owed {
+                "The landing left these exit scripts to run after it."
+            } else {
+                "The landing was verified only by lint and a build before the push \
+                 (`verify = \"after\"`)."
+            };
             let body =
                 format!(
-                "{reason}.\n\nThe landing was verified only by lint and a build before the push \
-                 (`verify = \"after\"`). Fix the base, or revert the landing:\n\
+                "{reason}.\n\n{verified} Fix the base, or revert the landing:\n\
                  `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
                 r.notes.join("\n"),
@@ -18731,11 +19055,13 @@ impl Runner {
         // The red is on the base at this tip: later batches and checks see it as red on develop
         // (the known-red record) instead of blaming their own members (#3012).
         let now = now_ms();
-        for s in &real_red {
+        for s in real_red {
             if r.timed_out.contains(s) {
                 continue;
             }
-            let tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
+            let mut tests: Vec<String> = r.failing.get(s).cloned().unwrap_or_default();
+            // A script that was cut is no red test.
+            tests.retain(|t| crate::exhausted::ran(t));
             let tests = if tests.is_empty() {
                 vec!["build".to_string()]
             } else {
