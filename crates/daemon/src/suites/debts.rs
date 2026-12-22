@@ -1854,12 +1854,46 @@ fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
 }
 
+/// Whether a note's text (after its `<suite>: `) only says where or how the suite ran, and gives no
+/// verdict: the notes `run_suite` adds for a remote or resumed run, and a reused baseline. Anything
+/// else is judged, so an excusal of an unknown kind stays one.
+fn informational(text: &str) -> bool {
+    [
+        "ran on GitHub (",
+        "ran on node ",
+        "split ",
+        "result kept from before the restart (",
+        "lost host after ",
+        "baseline reused from ",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
+        || text.contains(" test executables had finished green in the cut-off run")
+}
+
+/// The notes that give a verdict.
+fn verdict_notes(notes: &[String]) -> impl Iterator<Item = &String> {
+    notes
+        .iter()
+        .filter(|n| !n.split_once(": ").is_some_and(|(_, t)| informational(t)))
+}
+
+/// A red run's first feedback line, past the `(<suite>: ran on ...)` line of a remote run.
+fn verdict_line(feedback: &str) -> Option<&str> {
+    feedback.lines().find(|l| {
+        !l.strip_prefix('(')
+            .and_then(|l| l.strip_suffix(')'))
+            .and_then(|l| l.split_once(": "))
+            .is_some_and(|(_, t)| informational(t))
+    })
+}
+
 /// How many scripts a red suite's notes excuse as failing at the base, when every note is such an
 /// excusal and every name excused is a script that never started (`not run: out of time`); 0
 /// otherwise.
 fn only_unrun_excused(notes: &[String]) -> usize {
     let mut names: Vec<String> = vec![];
-    for n in notes {
+    for n in verdict_notes(notes) {
         let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) else {
             return 0;
         };
@@ -1884,8 +1918,9 @@ fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool
     match outcome {
         SuiteOutcome::Flaky => true,
         SuiteOutcome::Excused => {
-            !notes.is_empty()
-                && notes.iter().all(|n| {
+            let mut verdicts = verdict_notes(notes).peekable();
+            verdicts.peek().is_some()
+                && verdicts.all(|n| {
                     n.contains(QUARANTINE_NOTE) && !n.contains(evidence::BASE_EXCUSED_MARK)
                 })
         }
@@ -2310,7 +2345,7 @@ fn pay_inner(
                     "{}: {n} script(s) never started (out of time), none that ran failed",
                     s.name
                 ));
-                verdicts.push(feedback.lines().next().unwrap_or("unfinished").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("unfinished").to_string());
             }
             SuiteRun::Product {
                 feedback, failing, ..
@@ -2318,7 +2353,7 @@ fn pay_inner(
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
                 red_tests.extend(failing);
-                verdicts.push(feedback.lines().next().unwrap_or("red").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("red").to_string());
             }
             SuiteRun::Network { line, .. } => {
                 all_green = false;
@@ -2939,6 +2974,81 @@ mod paid_flake_tests {
             format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
         ];
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    /// Where a remote run's note says it ran, as `run_suite` appends it.
+    fn places() -> Vec<String> {
+        let node = crate::node_exec::ran_on("marmot", "arm64", 180);
+        let github = "ran on GitHub (ubuntu-latest), run https://x/1, picked up after 757 s";
+        [
+            github.to_string(),
+            format!("{node}, base: set main@abc"),
+            format!("{node}; split 4 ways, 2 at a time"),
+            "split 2 ways: shard 1 on node marmot, 3 s; shard 2 on GitHub, 4 s".to_string(),
+            format!("result kept from before the restart ({github})"),
+            format!("lost host after 2 of 5 executables; reran 3; {node}"),
+        ]
+        .iter()
+        .map(|p| format!("cw: {p}"))
+        .collect()
+    }
+
+    const QUARANTINED: &str = "cw: excused, quarantined: x::y";
+
+    #[test]
+    fn a_quarantine_pays_on_github_and_node_runs() {
+        for place in places() {
+            let notes = vec![QUARANTINED.to_string(), place];
+            assert!(
+                paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                "{notes:?}"
+            );
+            assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        }
+    }
+
+    #[test]
+    fn a_location_note_does_not_hide_or_make_a_verdict() {
+        let others = [
+            format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
+            "cw: excused, ran out of time with only excused tests running or failing: t::u".into(),
+            "cw: excused, for a new reason: t::u".into(),
+        ];
+        for place in places() {
+            let alone = vec![place.clone()];
+            assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &alone));
+            for other in &others {
+                let notes = vec![QUARANTINED.to_string(), other.clone(), place.clone()];
+                assert!(
+                    !paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                    "{notes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_unrun_counts_with_location_note() {
+        let unrun = format!(
+            "cw: {}abc): s1 (not run: out of time), s2 (not run: out of time)",
+            evidence::BASE_EXCUSED_MARK
+        );
+        let reused = "cw: baseline reused from abc, nothing between it and def touches the suite";
+        for place in places() {
+            let notes = vec![unrun.clone(), reused.to_string(), place.clone()];
+            assert_eq!(only_unrun_excused(&notes), 2, "{notes:?}");
+            assert_eq!(only_unrun_excused(&[QUARANTINED.to_string(), place.clone()]), 0);
+            assert_eq!(only_unrun_excused(&[place]), 0);
+        }
+    }
+
+    #[test]
+    fn a_remote_red_reports_the_line_after_where_it_ran() {
+        for place in places() {
+            let feedback = format!("({place})\n`cw` is red (exit 101).\nLast output");
+            assert_eq!(verdict_line(&feedback), Some("`cw` is red (exit 101)."));
+        }
+        assert_eq!(verdict_line("`cw` is red.\nmore"), Some("`cw` is red."));
     }
 
     #[test]
