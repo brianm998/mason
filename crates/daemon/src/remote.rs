@@ -2966,6 +2966,7 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
     } else {
         &st.shards
     };
+    let mut kept = 0;
     for &k in shards {
         let name = artifact_name(!st.shards.is_empty(), k);
         match site.gh.download_artifact(run, &name, &zip) {
@@ -2991,15 +2992,18 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
             });
         let _ = std::fs::remove_file(&zip);
         match part {
-            Ok(part) => match &mut map {
-                Some(m) => m.absorb(&part),
-                None => map = Some(part),
-            },
+            Ok(part) => {
+                kept += 1;
+                match &mut map {
+                    Some(m) => m.absorb(&part),
+                    None => map = Some(part),
+                }
+            }
             Err(e) => error = Some(e),
         }
     }
     if let Some(m) = map {
-        if let Err(e) = covmap::save_adopted(dir, &m) {
+        if let Err(e) = covmap::save_adopted(dir, &site.cwd, m, kept < shards.len()) {
             tracing::warn!("coverage map: cannot save adopted map: {e}");
             return true;
         }
