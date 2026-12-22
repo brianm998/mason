@@ -15,7 +15,14 @@ use tower::ServiceExt;
 #[test]
 fn a_ledger_run_starts_on_a_real_node_and_its_status_and_ack_find_it() {
     let s = Scratch::new("true", happy_script());
-    let d = s.start();
+    // Scratch supplies idle CPU and ample disk. Keep the host's memory pressure
+    // out of this node's admission decision too, without changing process-wide env.
+    let d = s.start_with(|c| {
+        c.node_memory = Some(mason_daemon::node_mem::Memory {
+            pressure: Some(mason_daemon::node_mem::NORMAL_PRESSURE),
+            swap_used_mb: Some(0),
+        });
+    });
     let fp = "f".repeat(64);
     d.node
         .add_coordinator(&fp, "coord", 1, None)
@@ -65,17 +72,12 @@ fn a_ledger_run_starts_on_a_real_node_and_its_status_and_ack_find_it() {
             "run": {"command": "true"}, "limit_s": 60, "lease_s": 300,
         })),
     );
-    assert!(
-        st.is_success() || st.as_u16() == 412,
-        "the node refused the id: {st} {v}"
-    );
-    assert_ne!(st, StatusCode::BAD_REQUEST, "{v}");
-    if st.as_u16() == 412 {
-        return;
-    }
+    assert_eq!(st, StatusCode::CREATED, "the node refused the id: {v}");
+    assert_eq!(v["job"]["id"], id.as_str());
     let r = try_wait_for_exact("the job to finish", 120, 100, || {
         let (st, v) = call("GET", &id.path(""), None);
         assert_eq!(st, StatusCode::OK, "status did not find the job: {v}");
+        assert_eq!(v["job"]["id"], id.as_str());
         v["job"]["state"] == "done"
     });
     assert!(r.is_ok(), "{r:?}");

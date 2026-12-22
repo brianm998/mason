@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.."
 grep -q '^# s2688' docs/stages/s2688.md
 cargo test -q -p mason-daemon --lib cutrerun::
 cargo test -q -p mason-daemon --lib remote::
-cargo test -q -p mason-daemon --lib suites::narrowed_shard_tests::the_rerun_of_a_cut_off_pick
+cargo test -q -p mason-daemon --lib suites::narrow::narrowed_shard_tests::the_rerun_of_a_cut_off_pick
 cargo test -q -p mason-daemon --test it landing_cutoff_rerun::
 cargo test -q -p mason-daemon --test it landing_cutoff_not_green::
 cargo test -q -p mason-daemon --test it landing_timeout::

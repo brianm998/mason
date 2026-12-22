@@ -811,17 +811,25 @@ fn crate_steps() -> usize {
 
 #[test]
 fn when_a_step_ends_the_next_task_is_the_next_one_admitted() {
-    // One LLM session and two tasks: when the first lands the second is claimed.
-    // Every periodic path that also admits (the sweep, the definition watcher) is
-    // an hour away, so B can only be admitted by the step's end itself.
-    let s = Scratch::new("test -f hello.txt", unique_script());
+    // Hold A in development until B is queued. With the periodic admission
+    // paths an hour away, ending A's step must hand its one session to B.
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("finish-development");
+    let mut script = unique_script();
+    script["steps"]["develop"][0][0]["sh"] =
+        serde_json::json!(format!("{} && {UNIQUE_COMMIT}", gate_loop(&gate, "0.05")));
+    let s = Scratch::new("test -f hello.txt", script);
     let d = s.start_with(|c| {
         c.max_concurrent = 1;
         c.reload_interval = Duration::from_secs(3600);
         c.fetch_interval = Duration::from_secs(3600);
     });
+    let release = OpenOnDrop(gate);
     let a = file_task(&d, "first");
+    wait_state(&d, a, State::Developing, 90);
     let b = file_task(&d, "second");
+    assert_eq!(state_of(&d, b), State::Queued);
+    drop(release);
     wait_state(&d, a, State::Landed, 90);
     wait_state(&d, b, State::Landed, 90);
     let events = d.store.read_since(0, 1000).unwrap();
@@ -831,8 +839,6 @@ fn when_a_step_ends_the_next_task_is_the_next_one_admitted() {
             eprintln!("+{:>5} ms  {:?}", e.event.at.0 - t0, e.event.kind);
         }
     }
-    // One session: A holds it through development, and the moment A's agent
-    // step ends it is B's.
     // One session: A holds it through development, and the moment A's agent
     // step ends it is B's. How long that takes depends on the machine, so the test
     // asserts the order of the log, which does not: B's admission is the next

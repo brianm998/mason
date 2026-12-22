@@ -478,7 +478,7 @@ pub fn spawn(d: &Arc<Daemon>) {
                     crate::suites::record_ci_greens(&d, *pid, &gh);
                     // A landing base-red freeze whose cause CI shows fixed lifts here.
                     if let Ok(base) = base_sha(&p.path, &p.base) {
-                        crate::base_red_lift::lift_base_red(&d, *pid, &gh, base.trim());
+                        crate::base_red_lift::spawn_lift(&d, *pid, base.trim());
                     }
                 }
             }

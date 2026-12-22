@@ -906,7 +906,7 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
     // the jobs' process trees.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
     let other = other_cpu(cpu_pct, d.node.jobs.cpu_pct(cores));
-    let memory = memory_now();
+    let memory = d.cfg.node_memory.unwrap_or_else(memory_now);
     Gathered {
         readings: Readings {
             switch_on: switch.on,
