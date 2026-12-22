@@ -740,13 +740,15 @@ pub mod orphans {
             if !dead.contains(&root) || p.pid <= 1 || p.pid == me {
                 continue;
             }
+            // Only a group the process leads is killed whole. A test daemon runs in its job's
+            // group, led by the `sh` of another job's whole test run on the same machine.
             for c in table.iter().filter(|c| c.ppid == p.pid) {
-                if c.pgid > 1 && c.pgid != my_group {
+                if c.pgid == c.pid && c.pgid != my_group {
                     let _ = killpg(Pid::from_raw(c.pgid), Signal::SIGKILL);
                 }
                 let _ = kill(Pid::from_raw(c.pid), Signal::SIGKILL);
             }
-            if p.pgid > 1 && p.pgid != my_group {
+            if p.pgid == p.pid && p.pgid != my_group {
                 let _ = killpg(Pid::from_raw(p.pgid), Signal::SIGKILL);
             }
             let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
