@@ -30,7 +30,7 @@ final class ProviderSettingsSnapshotTests: XCTestCase {
         var vu = Mason_V1_ViewUpdate(); vu.view = v
         var sm = Mason_V1_ServerMessage(); sm.view = vu
         m.apply(sm)
-        var view = ProviderSettingsTests.view()
+        var view = sampleView()
         if overrides {
             var o = Mason_V1_ProviderModelOverride()
             o.project = "star"; o.model = "sonnet"
@@ -40,6 +40,25 @@ final class ProviderSettingsSnapshotTests: XCTestCase {
         m.providerModels["claude"] = view
         m.providerSettingsAccount = "claude"
         return m
+    }
+
+    private func sampleView() -> Mason_V1_ProviderModelsView {
+        var v = Mason_V1_ProviderModelsView()
+        v.account = "claude"; v.adapter = "claude"; v.shared = true; v.sharedText = "shared by every claude account"
+        func opt(_ m: String, _ n: String) -> Mason_V1_ProviderModelOption {
+            var o = Mason_V1_ProviderModelOption()
+            o.model = m; o.name = n
+            return o
+        }
+        v.models = [opt("opus", "Opus"), opt("sonnet", "Sonnet"), opt("haiku", "Haiku")]
+        func row(_ t: String, _ l: String, _ m: String) -> Mason_V1_ProviderModelRow {
+            var r = Mason_V1_ProviderModelRow()
+            r.tier = t; r.level = l; r.model = m; r.source = "built-in"
+            return r
+        }
+        v.rows = [row("repeat_diagnose", "", "opus"), row("strong", "high", "opus"), row("deep", "high", "opus"),
+                  row("deep", "low", "sonnet"), row("light", "low", "haiku"), row("diagnose", "", "opus")]
+        return v
     }
 
     func testDialogSnapshotMacWidth() {
