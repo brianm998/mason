@@ -11,8 +11,8 @@ for p in 'LandingPage(model: model, compact: true)' 'LandedPage(model: model, co
     'SettingsPage(model: model, compact: true)'; do
   grep -qF "$p" $S/PhoneScreens.swift
 done
-grep -qF 'LandingPage(model: model, compact: true)' $S/PhoneTabs.swift
-grep -qF 'LandedPage(model: model, compact: true)' $S/PhoneTabs.swift
+grep -qF 'LandingPage(model: model, compact: true, scrolls: false)' $S/PhoneTabs.swift
+grep -qF 'LandedPage(model: model, compact: true, scrolls: false)' $S/PhoneTabs.swift
 # The compact branch of the Landing and Landed pages is a plain VStack; the one sideways scroll is the Mac branch.
 [ "$(grep -c 'ScrollView(.horizontal)' $S/LandedPage.swift)" -eq 1 ]
 awk '/if compact \{/{f=1} /\} else \{/{f=0} f && /ScrollView\(.horizontal\)/{bad=1} END{exit bad}' $S/Pages.swift
