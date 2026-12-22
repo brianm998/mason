@@ -11,6 +11,13 @@ final class RecordingTransport: PushTransport, @unchecked Sendable {
     func send(_ r: PushRequest) async throws { lock.lock(); log.append(r); lock.unlock() }
 }
 
+private struct Refused: LocalizedError { var errorDescription: String? { "no valid aps-environment" } }
+
+/// Refuses every call.
+private struct RefusingTransport: PushTransport {
+    func send(_ r: PushRequest) async throws { throw Refused() }
+}
+
 @MainActor
 final class PushTests: XCTestCase {
     let fp = String(repeating: "ab", count: 32)
@@ -84,6 +91,29 @@ final class PushTests: XCTestCase {
         XCTAssertFalse(prefs.enabled)
         r.launched()
         XCTAssertEqual(asked.n, 0)
+    }
+
+    func testAFailedRegistrationIsShownUntilATokenArrives() async {
+        let (r, t, _, _) = make()
+        XCTAssertNil(r.registrationError)
+        r.didFailToRegister(Refused())
+        XCTAssertTrue(r.registrationError?.contains("no valid aps-environment") == true)
+        XCTAssertTrue(t.requests.isEmpty)
+        await r.didRegister(deviceToken: Data([1]))
+        XCTAssertNil(r.registrationError)
+        r.permissionDenied()
+        XCTAssertTrue(r.registrationError?.contains("iOS Settings") == true)
+        await r.setEnabled(false)
+        XCTAssertNil(r.registrationError, "off: there is nothing to report")
+    }
+
+    func testATokenTheDaemonRefusesIsShownAndNotMarkedSent() async {
+        let prefs = MemoryPushPrefs()
+        let fp = self.fp
+        let r = PushRegistrar(prefs: prefs, transport: { RefusingTransport() }, fingerprint: { fp }, requestRegistration: {})
+        await r.didRegister(deviceToken: Data([1]))
+        XCTAssertTrue(r.registrationError?.contains("The daemon did not take the push token") == true)
+        XCTAssertNil(prefs.lastSent)
     }
 
     func testTestButtonCallsTheDaemon() async {

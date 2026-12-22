@@ -109,6 +109,8 @@ public final class PushRegistrar: ObservableObject {
     /// The explanation screen should show (before the system permission prompt).
     @Published public private(set) var needsExplanation = false
     @Published public private(set) var testResult: String?
+    /// Why this device has no working push registration, for Settings; nil when nothing failed.
+    @Published public private(set) var registrationError: String?
 
     private let prefs: PushPrefs
     private let env: PushEnv
@@ -145,9 +147,20 @@ public final class PushRegistrar: ObservableObject {
         if allow { prefs.enabled = true; requestRegistration() } else { prefs.enabled = false }
     }
 
+    /// The system refused a device token (no push entitlement, no network).
+    public func didFailToRegister(_ error: Error) {
+        registrationError = "iOS gave no push token: \(error.localizedDescription)"
+    }
+
+    /// The user has notifications for this app turned off in iOS.
+    public func permissionDenied() {
+        registrationError = "Notifications are off for MASON in the iOS Settings app."
+    }
+
     /// The system gave a device token.
     public func didRegister(deviceToken: Data) async {
         token = Self.hex(deviceToken)
+        registrationError = nil
         await sendIfChanged()
     }
 
@@ -159,7 +172,10 @@ public final class PushRegistrar: ObservableObject {
         do {
             try await t.send(PushRequest(method: "POST", path: "/devices/self/push", body: ["token": token, "env": env.rawValue]))
             prefs.lastSent = sent
-        } catch {}
+            registrationError = nil
+        } catch {
+            registrationError = "The daemon did not take the push token: \(error.localizedDescription)"
+        }
     }
 
     /// Settings: notifications on or off for this device.
@@ -176,6 +192,7 @@ public final class PushRegistrar: ObservableObject {
     /// DELETE the registration; best effort, and the next send starts clean either way.
     public func clear() async {
         prefs.lastSent = nil
+        registrationError = nil
         guard let t = transport() else { return }
         try? await t.send(PushRequest(method: "DELETE", path: "/devices/self/push", body: nil))
     }
