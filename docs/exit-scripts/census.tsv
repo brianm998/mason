@@ -912,7 +912,7 @@ s2598.sh	cargo-manifest	-p mason-daemon --test it -- landing_owner_stop	-	n	n	ca
 s2599.sh	e2e	-	-	y	n	-	-
 s26-manual.sh	e2e	-	-	n	n	-	hand-checked
 s26-real.sh	e2e	-	-	n	n	-	-
-s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	-
+s26.sh	e2e	-	# SPDX-License-Identifier: MIT ;; checksum ok ;; signature ok (minisign) ;; different `mason` is first on your PATH ;; Bricks, templates for Dart ;; dart pub global deactivate mason_cli ;; the one just installed ;; CHECKSUM MISMATCH	y	n	-	sources scripts/lib
 s260.sh	cargo-manifest	-p mason-daemon --lib -- a_waiters_pass_is_due_only_when_none_ran_lately waiting_jobs_share_one_pass_and_all_get_their_t	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2600.sh	cargo-manifest	-p mason-landing auth_tests ;; -p mason-daemon --test ssh_keys an_https_project_without_a_helper	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s2603.sh	cargo-manifest	-p mason-adapters --lib codex::tests:: 2>&1) || { echo "$out"; exit 1; } ;; -p mason-adapters --lib codex::tests::"$t" -- --exact 2>&1) || { echo "$list"; echo "FAIL $t"; exit 1; } ;; -p mason-daemon --lib a_subscription_codex_account_reports_usage_windows 2>&1) || { echo "$d"; exit 1; }	-	n	n	-	-
@@ -1199,6 +1199,7 @@ s357.sh	e2e	-p mason-conformance --lib tokens::	buttonStyle(.link)	n	n	-	-
 s359.sh	cargo-manifest	-p mason-daemon --lib -- a_diagnosis_needs_you_only_while_its_task_is_still_in_the_failure_it_diagnosed	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s361.sh	e2e	-	feature.back-restores-scroll ;; restore ;; restore	n	n	-	-
 s363.sh	cargo-manifest	-p mason-daemon --lib -- an_agents_mason_run_wait_is_added_to_its_deadline_when_granted	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
+s3644.sh	e2e	-	^e2e-installed: LAND passed ;; ^e2e-installed: UPDATE passed ;; the update phase is skipped ;; ::group::masond.log ;; permission denied ;; ::group::task #	n	n	-	sources scripts/lib
 s379.sh	e2e	-	daemon.toml: lan\.\(hosts\|bind\) ;; mac.example.ts.net, 100.64.0.9 ;; 127.0.0.1, $second	y	n	-	-
 s380.sh	cargo-manifest	-p mason-daemon --test scheduling -- a_suite_already_green_for_the_tree_takes_no_lease_when_its_step_runs_again	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s385.sh	cargo-manifest	-p mason-scheduler --test properties -- short_work_runs_while_the_machine_drains nothing_passes_a_waiting_exclusive ever ;; -p mason-store --test suite_times ;; -p mason-daemon --test scheduling -- a_suites_run_time_is_recorded_and_gives_an_estimate_after_two_runs	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
