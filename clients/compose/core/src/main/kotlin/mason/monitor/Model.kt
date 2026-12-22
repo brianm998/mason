@@ -521,6 +521,16 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releaseSetupAsk by mutableStateOf<String?>(null)
     var ownerSession by mutableStateOf<OwnerSessionTranscript?>(null)
     var ownerSessionError by mutableStateOf<String?>(null)
+
+    /** Fixes just pressed, by "project/key", with the time (ms): they read Diagnosing… until a view says so (task 3294). */
+    var problemsStarting by mutableStateOf<Map<String, Long>>(emptyMap())
+    /** The Make fixes sheet (null: closed), and the last refusal or notice of a Fix or answer. */
+    var problemSheet by mutableStateOf<ProblemSheet?>(null)
+    var problemNotice by mutableStateOf<String?>(null)
+    /** The diagnosis the page or the sheet shows, and its transcript merged by line id. */
+    var diagnosisView by mutableStateOf<mason.v1.DiagnosisView?>(null)
+    var diagnosisMessages by mutableStateOf<List<ChatMessage>>(emptyList())
+    var diagnosisChatError by mutableStateOf<String?>(null)
     /** The chat's composer (s1661), the picker's choices, the ended sessions and the task whose Chat button found its step running (it needs the owner's confirm). */
     var chatComposer by mutableStateOf(ChatComposer())
     var chatChoices by mutableStateOf<ChatChoices?>(null)
@@ -1993,6 +2003,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 }
             }
             handleChat(r)
+            handleProblems(r)
             handleOwnerAction(r)
             handleInstructions(r)
             if (r.id.startsWith("release-")) handleReleases(r)
@@ -2127,7 +2138,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
         v.task_graph?.let { if (taskGraph != it) taskGraph = it }
         v.landed?.let { if (landed != it) landed = it }
-        v.projects?.let { if (projectCards != it) projectCards = it }
+        v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
+        v.diagnosis?.let(::noteDiagnosis)
         v.timeline?.let { if (timeline != it) timeline = it }
         v.releases?.let { if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.

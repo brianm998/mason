@@ -4,6 +4,8 @@ package mason.android
 import mason.android.ui.phoneProjects
 import mason.monitor.MonitorModel
 import mason.monitor.ProjectCardTone
+import mason.monitor.ProblemControl
+import mason.monitor.problemControl
 import mason.v1.*
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -52,5 +54,22 @@ class PhoneProjectsTest {
         val got = phoneProjects(m)
         assertEquals("favor-remote, from the project", got[0].runsOn)
         assertNull(got[1].runsOn)
+    }
+
+    @Test fun problemRowsShowFixAndMakeFixes() {
+        val health = ProjectHealth(level = "error", line = "two things", problems = listOf(
+            ProjectProblem(key = "a", line = "A is red", fix_state = "none"),
+            ProjectProblem(key = "b", line = "B is red", fix_state = "ready", diagnosis_id = 5),
+            ProjectProblem(key = "c", line = "C is red", fix_state = "diagnosing", diagnosis_id = 6),
+            ProjectProblem(key = "d", line = "D is red", fix_state = "fixing", fix_task = 40),
+        ))
+        val m = model(card("mason", level = "error").copy(health = health))
+        val c = phoneProjects(m).single().content
+        assertEquals(listOf("Fix", "Make fixes", "Diagnosing…", "Fixing: #40"), c.problems.map { m.problemControl("mason", it).label })
+        assertTrue(m.problemControl("mason", c.problems[1]) == ProblemControl.MakeFixes(5))
+        // With no problems the single health line stays.
+        val plain = phoneProjects(model(card("x", level = "error").copy(health = ProjectHealth(level = "error", line = "one line")))).single().content
+        assertTrue(plain.problems.isEmpty())
+        assertEquals("one line", plain.healthLine)
     }
 }

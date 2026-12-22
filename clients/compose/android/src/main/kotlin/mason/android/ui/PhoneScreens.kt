@@ -128,6 +128,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Projects -> ProjectsPage(model, onOpen)
+            is Page.Diagnosis -> PhoneDiagnosisPage(model, page.id)
             Page.Pipeline, Page.Health -> Text("Not on a phone. Use the Mac or desktop monitor.", Modifier.padding(16.dp))
         }
     }
