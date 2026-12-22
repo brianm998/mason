@@ -10251,7 +10251,7 @@ impl Runner {
             final_note
         };
         let owed_after = self.kind != "solo"
-            && (was_ok || !early_ids.is_empty())
+            && (outcome.is_ok() || !early_ids.is_empty())
             && !commit.is_empty()
             && (!self
                 .exit_left
@@ -18740,7 +18740,7 @@ impl Runner {
         // The red is on the base at this tip: later batches and checks see it as red on develop
         // (the known-red record) instead of blaming their own members (#3012).
         let now = now_ms();
-        for s in &real_red {
+        for s in real_red {
             if r.timed_out.contains(s) {
                 continue;
             }
