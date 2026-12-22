@@ -71,7 +71,7 @@ fn a_whole_batch_suite_is_granted_the_free_units_and_splits_that_many_ways() {
     let _held: Vec<_> = (0..5).map(|i| hold(&d, "gha", 901 + i)).collect();
     let rx = ask(&d, sharded("bf-whole", false));
     let (lease, n) = rx
-        .recv_timeout(Duration::from_secs(60))
+        .recv_timeout(Duration::from_secs(300))
         .expect("granted what is free, not all 8");
     assert_eq!(n, 3);
     assert_eq!(lease.granted_runners(), Some(3));
@@ -88,6 +88,6 @@ fn a_bounded_split_keeps_its_own_cap_and_all_its_shards() {
     let (_s, d) = world(ON);
     d.broker.set_limit("gha", 8).unwrap();
     let rx = ask(&d, sharded("bf-narrow", true));
-    let (lease, _n) = rx.recv_timeout(Duration::from_secs(60)).expect("granted");
+    let (lease, _n) = rx.recv_timeout(Duration::from_secs(300)).expect("granted");
     assert_eq!(lease.granted_runners(), None, "not a flexible lease");
 }

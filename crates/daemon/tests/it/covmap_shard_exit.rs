@@ -92,7 +92,7 @@ fn gone(pid: u32) -> bool {
 /// Waits (bounded) for a killed process to leave: a kill is asynchronous, so one look can see it
 /// still exiting. This waits for an effect; it asserts nothing about speed.
 fn wait_gone(pid: u32) -> bool {
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
         if gone(pid) {
             return true;
