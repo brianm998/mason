@@ -219,11 +219,7 @@ awk '$2=="start"{ if (open) { print "overlap at " $0; bad=1 } open=1 } $2=="end"
 m resources | grep -E '^  compile ' | grep -q ' 0/1 in use' || { m resources >&2; echo "compile was not released" >&2; exit 1; }
 echo "everything landed, nothing is still held"
 
-# The rest: the scheduler's property tests (ordering, no deadlock, no lost lease),
-# the kernel-lock tests, and the daemon's scheduling tests.
+# The scheduler's, the resources' and the daemon's scheduling tests run in the
+# cargo-workspace suite (#3798, docs/exit-scripts/removed-cargo-lines.tsv).
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-scheduler -p mason-resources
-  cargo test -p mason-daemon --test scheduling
-fi
 echo "s08 OK"

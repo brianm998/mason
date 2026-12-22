@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# e2e scripts whose census row still names cargo tests, each with the reason (#3798). The 40 scripts
+# of #3786 are not listed. crates/daemon/tests/it/exit_census.rs reads this file.
+script	reason
+s02	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s03	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s04	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s05	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1061	the census row is text or a helper call, not a cargo test run of this workspace
+s1093	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1106	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1107	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1115	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1117	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1144	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1177	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s123	the census row is text or a helper call, not a cargo test run of this workspace
+s1237	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1308	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1315	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1336	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1413-real	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1427	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s15	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s153	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s154	the census row is text or a helper call, not a cargo test run of this workspace
+s1575	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s16	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1601	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1637	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1639	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1659	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s166	the census row is text or a helper call, not a cargo test run of this workspace
+s1667	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1668	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s17	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s1823	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s183	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s192	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s193	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s203	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s204	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2083	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2090	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2126	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2129	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2134	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2168	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2172	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s22-real	its cargo line is a fixture project command for the ignored real_claude tests, which the workspace suite does not run
+s2219	the census row is text or a helper call, not a cargo test run of this workspace
+s2222	the census row is text or a helper call, not a cargo test run of this workspace
+s2239	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2287	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2311	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2359	the census row is text or a helper call, not a cargo test run of this workspace
+s2377	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2425	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2428	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2436	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s248	drives a runner script or a scratch crate that the workspace suite does not; a line of it that does run this workspace is not reviewed
+s2502	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2545	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2546	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2594	drives a runner script or a scratch crate that the workspace suite does not; a line of it that does run this workspace is not reviewed
+s2626	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2631	the census row is text or a helper call, not a cargo test run of this workspace
+s2638	the census row is text or a helper call, not a cargo test run of this workspace
+s270	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2712	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2714	drives a runner script or a scratch crate that the workspace suite does not; a line of it that does run this workspace is not reviewed
+s2741	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2742	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2770	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2850	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2875	drives a runner script or a scratch crate that the workspace suite does not; a line of it that does run this workspace is not reviewed
+s2880	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2944	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s2966	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s3000	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s3065	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s357	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s41	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s484	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s53	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s584	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s634	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s638	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s668	kept by #3790, not reviewed by #3798
+s669	the census row is text or a helper call, not a cargo test run of this workspace
+s675	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s687	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s703	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s71	the census row is text or a helper call, not a cargo test run of this workspace
+s720	the census row is text or a helper call, not a cargo test run of this workspace
+s73	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s737	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s788	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s819	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s841	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s903	the census row is text or a helper call, not a cargo test run of this workspace
