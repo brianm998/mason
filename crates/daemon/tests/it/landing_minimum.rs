@@ -210,3 +210,59 @@ fn an_explicit_owner_bypass_is_recorded() {
     assert_eq!((rec.who.as_str(), rec.reason.as_str()), (owner.as_str(), "outage"));
     wait_for("the tests to be owed", 60, || owes(&w, t, "suite:alpha"));
 }
+
+#[test]
+fn two_tasks_editing_one_test_file_answer_only_for_their_own_tests() {
+    let p = probe();
+    let w = world_minimum(TWO, &p.log, &p.hold);
+    // Apart enough to merge: one edits the first test, the other adds one after the last.
+    let good = w.task_with(
+        "good",
+        &[(
+            "lib/old.rs",
+            "#[test]\nfn edited_one() { assert!(true); }\n#[test]\nfn untouched() {}\n",
+        )],
+        |w, t| skip(w, t, ALL_TESTS),
+    );
+    let bad = w.task_with(
+        "bad",
+        &[(
+            "lib/old.rs",
+            "#[test]\nfn edited_one() {}\n#[test]\nfn untouched() {}\n#[test]\nfn adds_bad() {}\n",
+        )],
+        |w, t| skip(w, t, ALL_TESTS),
+    );
+    wait_for("the failing one to go back", 180, || {
+        w.sent_back(bad).is_some()
+    });
+    wait_for("the other to land", 180, || w.landed(good));
+    assert!(w.sent_back(good).is_none(), "{:?}", w.sent_back(good));
+}
+
+#[test]
+fn land_now_with_no_free_slot_waits_and_runs_the_own_tests() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    // Someone else holds the only compile slot.
+    let compile = [("compile".to_string(), 1)].into();
+    w.d.broker.declare("compile", 1);
+    let holder = w.d.broker.lease_open("holder", &compile);
+    wait_for("the slot to be held", 60, || {
+        matches!(
+            w.d.broker.lease_poll(holder),
+            mason_daemon::sched::LeaseState::Granted { .. }
+        )
+    });
+    let t = w.task_with(
+        "busy",
+        &[("x/new.rs", "#[test]\nfn added_one() {}\n")],
+        mark_land_now,
+    );
+    wait_for("the batch to wait for the slot", 180, || {
+        w.d.broker.snapshot().to_string().contains("batch #")
+    });
+    assert!(!w.landed(t));
+    w.d.broker.lease_close(holder);
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(named(&p.log), vec!["added_one"]);
+}

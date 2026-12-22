@@ -101,6 +101,23 @@ const OWN_TESTS_BUDGET_MS: u64 = 10 * 60 * 1000;
 /// What a test nothing has timed yet counts: the bound a regression test is kept under.
 const UNTIMED_TEST_MS: u64 = 10_000;
 
+/// Marks the runner's waits as the minimum's until dropped, then restores the earlier mark.
+struct KeptGuard<'a>(&'a Mutex<crate::remote::Kept>, crate::remote::Kept);
+
+impl<'a> KeptGuard<'a> {
+    fn new(cell: &'a Mutex<crate::remote::Kept>, kept: crate::remote::Kept) -> Self {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::mem::replace(&mut *g, kept);
+        KeptGuard(cell, before)
+    }
+}
+
+impl Drop for KeptGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = self.1;
+    }
+}
+
 /// A member whose own test failed in the minimum.
 struct OwnRed {
     task: u64,
@@ -6040,6 +6057,7 @@ impl Runner {
                     offline: Mutex::new(None),
                     stopped: Default::default(),
                     own_green: Default::default(),
+                    kept: Default::default(),
                     own_red: Default::default(),
                     own_owed: Default::default(),
                     link,
@@ -6152,6 +6170,8 @@ struct Runner {
     fast_tier: std::sync::atomic::AtomicBool,
     /// Own-test commands already green over a tree (tree, command): Land now keeps them.
     own_green: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Set while a part of the landing minimum waits or runs: see [`crate::remote::Kept`].
+    kept: Mutex<crate::remote::Kept>,
     /// The members whose own test failed in the last minimum run (decision 3472).
     own_red: Mutex<Vec<OwnRed>>,
     /// Own tests the last minimum run did not run, per task and suite: owed after the merge.
@@ -11639,8 +11659,7 @@ impl Runner {
     fn stopped_over(&self, names: &[String], mut notes: Vec<String>) -> crate::suites::OverRun {
         let land_now = self.land_now();
         for n in names {
-            // The minimum runs the regression set itself, so Land now owes nothing for it.
-            if land_now && n != crate::suites::REGRESSION_SUITE {
+            if land_now {
                 self.stopped
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -11956,7 +11975,7 @@ impl Runner {
         let mut r = if focused {
             green()
         } else {
-            self.run_local(def, &rest, wt, base, log_dir, prefix)
+            self.run_batch_suites(def, rest, wt, base, log_dir, prefix)
         };
         // Land now stopped the tests (kept: the freeze, the merge and the build floor); what it
         // stopped is owed after the merge. What lands must still build.
@@ -12282,6 +12301,42 @@ impl Runner {
             .collect()
     }
 
+    /// The batch's suites, the regression set first and on its own: its waits are the
+    /// minimum's, so a Land now meanwhile neither drops it nor runs it twice.
+    fn run_batch_suites(
+        &self,
+        def: &mason_definition::Definition,
+        mut suites: Vec<String>,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> crate::suites::OverRun {
+        let name = crate::suites::REGRESSION_SUITE;
+        if !suites.iter().any(|s| s == name) || def.testing.suite(name).is_none() {
+            return self.run_local(def, &suites, wt, base, log_dir, prefix);
+        }
+        suites.retain(|s| s != name);
+        let first = {
+            let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+            self.run_local(
+                def,
+                &[name.to_string()],
+                wt,
+                base,
+                log_dir,
+                &format!("{prefix}-min"),
+            )
+        };
+        if !first.green || self.forced() {
+            return first;
+        }
+        let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
+        r.passed.extend(first.passed);
+        r.notes.splice(0..0, first.notes);
+        r
+    }
+
     /// Run the regression suite if this verification has not (decision 3472): what was green
     /// over this tree already is reused.
     fn run_regression(
@@ -12297,7 +12352,23 @@ impl Runner {
         if def.testing.suite(&name).is_none() || r.passed.contains_key(&name) {
             return;
         }
-        let g = self.run_local(def, &[name], wt, base, log_dir, &format!("{prefix}-min"));
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+        let g = self.run_local(
+            def,
+            std::slice::from_ref(&name),
+            wt,
+            base,
+            log_dir,
+            &format!("{prefix}-min"),
+        );
+        // Run after all: a Land now that ended an earlier wait owes nothing for it.
+        if g.passed.contains_key(&name) {
+            self.stopped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&format!("suite:{name}"));
+        }
+        r.passed.extend(g.passed);
         r.green = g.green;
         r.failed.extend(g.failed);
         r.failing.extend(g.failing);
@@ -12357,16 +12428,6 @@ impl Runner {
         else {
             return;
         };
-        let changed = match crate::newtests::changed_in_range(wt, base, "HEAD") {
-            Ok(a) => a,
-            Err(e) => {
-                let why = format!("the minimum could not read the batch's diff: {e}");
-                self.fail_service(why.clone());
-                r.green = false;
-                r.notes.push(why);
-                return;
-            }
-        };
         let project_test = self.legacy_cmd(def).map(|c| c.test);
         // The suite that can run tests by name, and its command.
         let by_name = step.suites.iter().find_map(|n| {
@@ -12387,12 +12448,27 @@ impl Runner {
             .unwrap_or_default();
         let weights = crate::exitcov_job::weights(&|p| std::fs::read_to_string(wt.join(p)).ok());
         let mut items = vec![];
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
         for t in tasks {
-            let Some(fp) = self.fps.get(&t.0) else {
+            let Some(w) = self.waits.iter().find(|w| w.task == *t) else {
                 continue;
             };
-            let files: Vec<String> = fp.files.iter().cloned().collect();
-            let own = changed.restricted(&files);
+            // The task's own diff, not the batch's: two tasks editing one file each answer for
+            // the tests they changed.
+            let read = git::run(wt, &["merge-base", base, &w.head])
+                .and_then(|mb| crate::newtests::changed_in_range(wt, mb.trim(), &w.head));
+            let mut own = match read {
+                Ok(a) => a,
+                Err(e) => {
+                    let why = format!("the minimum could not read task #{}'s diff: {e}", t.0);
+                    self.fail_service(why.clone());
+                    r.green = false;
+                    r.notes.push(why);
+                    return;
+                }
+            };
+            // A script the merged tree no longer has cannot run.
+            own.exits.retain(|p| wt.join(p).is_file());
             if let Some((suite, _)) = &by_name {
                 for name in own.names() {
                     // The filter runs every test of this name: they all count.
@@ -12514,10 +12590,13 @@ impl Runner {
                     .push((task, suite.clone(), what.clone()));
             };
             match self.landing_check(def, d, &spec, self.test_step_needs(def, false)) {
-                Ok(o) if o.stopped.is_some() => r.notes.push(format!(
-                    "{suite}: own tests of task #{task} were not run to the end: {}",
-                    o.stopped.unwrap_or_default()
-                )),
+                Ok(o) if o.stopped.is_some() => {
+                    r.notes.push(format!(
+                        "{suite}: own tests of task #{task} were not run to the end, owed after the merge: {}",
+                        o.stopped.unwrap_or_default()
+                    ));
+                    owe();
+                }
                 Ok(o) if o.passed => {
                     self.own_green
                         .lock()
@@ -12664,6 +12743,7 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) -> crate::suites::OverRun {
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::Always);
         let d = &self.d;
         let mut out = crate::suites::OverRun {
             green: true,
@@ -12948,6 +13028,7 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) -> crate::suites::OverRun {
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::Always);
         let green = || crate::suites::OverRun {
             green: true,
             failed: BTreeSet::new(),
@@ -13600,6 +13681,7 @@ impl Runner {
             runs: self.member_runs.clone(),
             watch,
             project: self.project().id.clone(),
+            kept: *self.kept.lock().unwrap_or_else(|e| e.into_inner()),
         }))
     }
 

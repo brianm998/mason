@@ -14,7 +14,11 @@ test selection reads them.
   members' own tests through selection, and gets the regression suite beside them.
 - The regression suite runs first in a batch, so a later Land now keeps its green. Land now does
   not stop it.
-- Own tests run one command per task (one per exit script), so a red names its task. That task
+- Land now does not end the minimum's waits for a slot or runner: lint, the floor, the regression
+  set and the own tests. Force, a split or a dropped batch do, and the owner's bypass ends those of
+  the regression set and own tests. What is stopped without a result is owed.
+- Each task's changed tests are read from its own diff (its head against the merge base), and run
+  one command per task (one per exit script), so a red names its task. That task
   goes back at once, before any ladder rung. Known-red names are excused.
 - The own tests of one batch fit 10 minutes by recorded medians (`test_times`, the exit weights),
   quickest first. An untimed cargo test counts 10 s, an untimed script 60 s. The rest, and a run
