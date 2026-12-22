@@ -383,3 +383,95 @@ fn an_untagged_draft_is_found_by_its_name_and_repaired() {
         Visibility::Missing
     );
 }
+
+/// Every `POST .../cancel` sent, by run id.
+fn cancelled_runs(t: &P) -> Vec<String> {
+    t.http
+        .requests()
+        .iter()
+        .filter_map(|r| r.url.strip_suffix("/cancel"))
+        .map(|u| u.rsplit('/').next().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_dispatch_train_follows_its_dispatched_run_whichever_id_is_higher() {
+    for script in [
+        "both_triggers_push_newer.json",
+        "both_triggers_dispatch_newer.json",
+    ] {
+        let t = provider(script, true);
+        let e = t.p.outcome(&run_at(0)).unwrap();
+        assert_eq!(e.run, RunEnd::Running, "{script}");
+        assert_eq!(classify(&e), None, "{script}");
+        assert_eq!(dest(&e, "testflight"), DestinationState::Unconfirmed);
+        assert_eq!(
+            t.p.poll(&run_at(0)).unwrap().state,
+            RunState::Running,
+            "{script}"
+        );
+        let e =
+            t.p.delete_draft("v1.0-1", DeleteBy::RunnerFailedBeforeUpload)
+                .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{script}");
+        assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+    }
+}
+
+#[test]
+fn a_dispatch_train_with_only_the_push_run_listed_is_pending_and_not_located() {
+    let t = provider("push_run_only.json", true);
+    let s = t.p.poll(&run_at(0)).unwrap();
+    assert_eq!(s.state, RunState::Pending);
+    assert!(s.jobs.is_empty() && s.steps.is_empty(), "{:?}", s.jobs);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Running);
+    // A restart between the tag push and the dispatch must dispatch, not adopt the push run.
+    assert_eq!(t.p.locate("v1.0-1", SHA).unwrap(), None);
+    assert_eq!(t.p.resume("v1.0-1").unwrap(), None);
+    // A run of the tag exists all the same: the draft is not deleted as never started.
+    for by in [
+        DeleteBy::RunnerNeverStarted,
+        DeleteBy::RunnerFailedBeforeUpload,
+    ] {
+        let e = t.p.delete_draft("v1.0-1", by).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{by:?}");
+    }
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn a_tag_push_train_follows_the_push_run() {
+    // The same listing, read by a tag-fired train: the dispatched run is not its build.
+    let t = provider("both_triggers_push_newer.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.locate("v1.0-1", SHA).unwrap().is_some());
+    let t = provider("push_run_only.json", false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Succeeded);
+    assert!(t.p.resume("v1.0-1").unwrap().is_some());
+}
+
+#[test]
+fn build_5_ends_by_the_dispatched_runs_result() {
+    let t = provider("build_5.json", true);
+    // Only the stand-down push run is listed.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    // The dispatched run shows up, still going.
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), None);
+    let e = t.p.outcome(&run_at(0)).unwrap();
+    assert_eq!(classify(&e), Some(Outcome::Ready));
+    assert!(e.upload_started && e.draft_complete);
+    assert!(t.http.requests().iter().all(|r| r.method == "GET"));
+}
+
+#[test]
+fn cancel_stops_the_push_run_of_the_tag_too() {
+    let t = provider("cancel_both.json", true);
+    assert!(t.p.cancel(&run_at(0)).unwrap());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+    // One run that ended meanwhile does not leave the other going.
+    let t = provider("cancel_one_gone.json", true);
+    assert!(t.p.cancel(&run_at(0)).is_err());
+    assert_eq!(cancelled_runs(&t), ["202", "201"]);
+}
