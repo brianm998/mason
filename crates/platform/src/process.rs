@@ -665,9 +665,29 @@ impl TreeSnapshot {
         }
     }
 
-    /// Add whatever has appeared under the root since the last look.
+    /// The processes noted so far.
+    pub fn entries(&self) -> &[ProcEntry] {
+        &self.entries
+    }
+
+    /// A snapshot of processes noted earlier (read back from disk), with no root to refresh from.
+    pub fn from_entries(entries: Vec<ProcEntry>) -> Self {
+        TreeSnapshot {
+            entries,
+            exclude: vec![std::process::id()],
+            root: 0,
+        }
+    }
+
+    /// Add whatever has appeared under the root since the last look, and forget what has ended
+    /// (it would never be signalled), so a long-watched tree that forks often stays small.
     pub fn refresh(&mut self) {
         let table = read_table();
+        // An unreadable table says nothing about who has ended.
+        if table.is_empty() {
+            return;
+        }
+        self.entries = still_running(&self.entries, &table);
         for e in descendants(&table, self.root, &self.exclude) {
             if !self
                 .entries
