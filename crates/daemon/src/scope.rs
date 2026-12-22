@@ -567,8 +567,9 @@ fn narrow_with_old(
         let mut line = crate::affected::summary(&bins);
         if let Some(c) = &cov {
             line.push_str(&format!(
-                "; {}",
-                crate::covmap::age_note(c, now, crate::covmap::stale_count(c, &read))
+                "; {}; {}",
+                crate::covmap::age_note(c, now, crate::covmap::stale_count(c, &read)),
+                crate::covmap::counts_note(c)
             ));
         }
         notes.insert(0, line);
