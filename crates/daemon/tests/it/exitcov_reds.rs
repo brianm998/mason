@@ -89,8 +89,8 @@ fn now() -> u64 {
 
 impl X {
     fn tip(&self) -> String {
-        let repo = &self.w.s.repo;
-        sh(repo, &["rev-parse", "origin/develop"]).trim().to_string()
+        let base = self.w.d.projects().values().next().unwrap().base_ref();
+        sh(&self.w.s.repo, &["rev-parse", &base]).trim().to_string()
     }
 
     /// The coverage run of `scripts` failed with `why`.
