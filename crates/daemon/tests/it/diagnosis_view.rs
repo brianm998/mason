@@ -197,7 +197,20 @@ fn view_streams_a_running_diagnosis() {
 }
 
 fn chat(w: &World, id: &str) -> (mason_store::owner_sessions::OwnerSessionRow, bool) {
-    diagview::chat(&w.d, id, "brian", &json!({})).unwrap_or_else(|e| panic!("chat: {e:?}"))
+    // 409: the task's step is still running (a retry or the landing that failed is winding
+    // down); wait for it to end, then ask again.
+    let mut r = None;
+    wait_for("the chat to open", 180, || {
+        match diagview::chat(&w.d, id, "brian", &json!({})) {
+            Ok(x) => {
+                r = Some(x);
+                true
+            }
+            Err((409, _)) => false,
+            Err(e) => panic!("chat: {e:?}"),
+        }
+    });
+    r.unwrap()
 }
 
 #[test]
