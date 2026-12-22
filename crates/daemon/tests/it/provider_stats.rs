@@ -166,6 +166,7 @@ fn two_accounts_show_their_own_measured_figures() {
         .find(|p| p["account"] == "other")
         .unwrap();
     assert_eq!(other["landed"], 1, "{other}");
-    assert_eq!(other["firstTry"], 0, "{other}");
+    // the JSON leaves a zero count out
+    assert_eq!(other["firstTry"].as_u64().unwrap_or(0), 0, "{other}");
     assert_eq!(other["redChecks"], 1, "{other}");
 }
