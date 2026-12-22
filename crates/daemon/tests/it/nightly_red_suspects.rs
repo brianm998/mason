@@ -5,7 +5,6 @@
 //! files on disk.
 
 use crate::ci_schedule::{finished, following, repo_at, row, spec, start, tasks, Fake};
-use mason_core::*;
 use mason_daemon::ci_schedule::follow;
 use mason_daemon::covmap::CoverageMap;
 use mason_daemon::exitcov::ExitMap;

@@ -111,7 +111,7 @@ impl Host for Fake {
     }
 }
 
-struct FakeRepo {
+pub(crate) struct FakeRepo {
     tip: String,
     changed: Option<Vec<String>>,
     paths_file: Option<String>,
