@@ -366,4 +366,6 @@ fn the_client_unit_suites_are_selected_by_their_paths() {
     let ios = text.split("[suite.ios-unit]").nth(1).unwrap();
     let ios = ios.split("\n[").next().unwrap();
     assert!(ios.contains("make ios-test") && ios.contains("parser = \"xctest\""));
+    // The runner and Xcode ios.yml is green with (#3716).
+    assert!(ios.contains("runs_on = \"xcode-27\"") && ios.contains("Xcode_27.2.app"));
 }
