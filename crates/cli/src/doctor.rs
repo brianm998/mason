@@ -903,6 +903,9 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
     }
+    let (bad, line) = p.sandbox_report(std::env::var_os("PATH").as_deref());
+    let line = format!("project {}: {line}", p.id);
+    out.push(if bad { warn(line) } else { note(line) });
     if !p.skipped_adapters.is_empty() {
         let names: Vec<&str> = p.skipped_adapters.iter().map(|a| a.name()).collect();
         out.push(ok(format!(

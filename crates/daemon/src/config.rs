@@ -3936,6 +3936,55 @@ impl ProjectCfg {
         ))
     }
 
+    /// The state of the project's OS sandbox in plain words (s3643), and whether it needs
+    /// attention (on, with its binary missing from `path_var`, a `PATH` value). For
+    /// `mason doctor` and `mason project show`.
+    pub fn sandbox_report(&self, path_var: Option<&std::ffi::OsStr>) -> (bool, String) {
+        use mason_adapters::sandbox::{require_in, SandboxKind};
+        let a = self.agent();
+        let name = match a.sandbox {
+            SandboxKind::None => {
+                let native = if cfg!(target_os = "macos") {
+                    "sandbox-exec"
+                } else {
+                    "bubblewrap"
+                };
+                return (
+                    false,
+                    format!(
+                        "sandbox: off. An agent can read and change whatever you can (SSH keys, \
+                         tokens, other projects) with the network open, while it reads issue text. \
+                         To turn it on, set `sandbox = \"{native}\"` in {}.toml and run `mason \
+                         project reload --project {}`",
+                        self.id, self.id
+                    ),
+                );
+            }
+            SandboxKind::SandboxExec => "sandbox-exec",
+            SandboxKind::Bubblewrap => "bubblewrap",
+        };
+        if let Err(why) = require_in(a.sandbox, path_var) {
+            return (
+                true,
+                format!("sandbox: {name}, but {why}. Agent steps are refused"),
+            );
+        }
+        let network = if a.network_allow.is_some() {
+            "network limited to the allowlist"
+        } else {
+            "network open"
+        };
+        (
+            false,
+            format!(
+                "sandbox: {name}. Agent sessions write only to their worktree, the repository's \
+                 .git and agent state, and cannot read credential stores, MASON's data and \
+                 configuration or other projects' checkouts; {network}. MASON's own checks and \
+                 suites are not sandboxed"
+            ),
+        )
+    }
+
     /// One line per adapter the project's steps may run on, preferred first, saying which
     /// protections its steps run under (task 2195). For `mason doctor` and `mason project show`.
     pub fn agents_report(&self) -> Vec<String> {
