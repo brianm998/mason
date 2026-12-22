@@ -536,6 +536,26 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
     }
 }
 
+/// Forget the runs on record for `suite`, under both its first attempt's ids and any later
+/// ones: their answer is used up, and the next run is made anew instead of reattaching.
+pub(super) fn forget_attempts(who: &Who, suite: &str) {
+    for tag in ["u", "r"] {
+        let path = attempts_file(who, tag, suite);
+        let mut ids: Vec<String> = read_attempts(&path).into_iter().map(|a| a.id).collect();
+        ids.push(format!("{}-{tag}-{suite}", who.id_prefix));
+        for id in ids {
+            crate::remote::cancel_record(
+                &who.d,
+                &who.log_dir.join(format!("{id}.remote")),
+                "superseded",
+            );
+            discard_host(&who.d.cfg.hosts_dir(), &id, &who.log_dir);
+            let _ = std::fs::remove_file(info_path(who, &id));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// One run as the restart decision sees it (see [`restart_decision`]).
 pub struct RestartRun<'a> {
     pub id: &'a str,
