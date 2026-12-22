@@ -1,0 +1,19 @@
+[daemon]
+port = 0
+retention_days = 30
+
+[sessions]
+idle_end_h = 12
+
+[lan]
+enabled = false
+
+[llm]
+policy = "fiscal-restraint"
+move_after = "10m"
+
+[recovery]
+second_stage = false
+
+[onboarding]
+roots = []

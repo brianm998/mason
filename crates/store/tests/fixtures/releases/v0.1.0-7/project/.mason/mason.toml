@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema = 1
+start = "explore"
+explored_entry = "develop"
+
+[resource.test-suite]
+count = 1
+
+[step.explore]
+type = "agent"
+category = "exploring"
+agent = "light"
+next = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+agent = "deep"
+budget = "4h"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["unit"]
+max_rounds = 1
+on_red = "develop"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+max_rounds = 3
+on_red = "develop"
+
+[suite.unit]
+command = "sh run-tests.sh"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
+uses = { test-suite = 1 }

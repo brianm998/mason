@@ -1,0 +1,17 @@
+[routing.decision]
+monitor = "0s"
+
+[quiet]
+sound = "22:00-07:00"
+
+[reminder]
+after = "4h"
+repeat = "24h"
+attempts = 3
+
+[speech]
+daemon = false
+
+[stall]
+after = "30m"
+long_wait = "2h"

@@ -1,0 +1,6 @@
+[cpu]
+compile_cpu_max = 70
+compile_jobs = 2
+
+[order]
+max_wait_s = 900
