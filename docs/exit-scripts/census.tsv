@@ -138,7 +138,6 @@ s131.sh	cargo+text	"$@" 2>&1) ;; run -p mason-landing audit ;; run -p mason-land
 s1315.sh	e2e	-p mason-daemon --test it suite_builds::exit_scripts_ 2>&1) || ! grep 'test result: ok. 2 passed' <<<"$out"; then	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s132.sh	e2e	-	app_icon_macos.png	n	n	-	-
 s1321.sh	cargo-manifest	-p mason-core -- stuck_long_does_not_count_capacity_waits a_pool_wait_past_the_limit_is_stuck_wait_only the_seventh_chec	-	n	n	-	-
-s1323.sh	cargo-manifest	-p mason-daemon --test it -- ci_schedule::a_batch_past_a_ticketed_red ci_schedule::a_red_job_is_ticketed	-	n	n	-	-
 s1325.sh	cargo-manifest	-p mason-daemon --test nodes -- a_cancelled_job_is_run_again_here_and_the_node_cleans_up a_check_in_flight_is_listed_und	-	n	n	-	-
 s133.sh	e2e	-	compile .* 1/2 in use ;; source loadavg ;; no gate now ;; ^  cpu ;; compile waiting: CPU 100% > 50% ;; "source": "loadavg" ;; "failed_reads" ;; cpu reading failed	y	n	-	-
 s1334.sh	cargo+text	-p mason-daemon --test it suite_builds -- --quiet	folded = Some(b.clone()) ;; s.build = folded.clone()	n	n	-	-
