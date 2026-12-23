@@ -151,6 +151,7 @@ fn at_tip<T>(
             reuse: None,
             stop: None,
             own_files: vec![],
+            rerun_on: Default::default(),
             cover: Cover {
                 giver: lease.as_ref().map(|l| l.giver()),
                 runners: lease.as_ref().and_then(|l| l.granted_runners()),
