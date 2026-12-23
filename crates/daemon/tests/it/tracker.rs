@@ -279,10 +279,9 @@ fn state_is_mirrored_out_best_effort_and_never_blocks_work() {
 #[test]
 fn polling_is_conditional_a_permanent_error_stops_it_and_a_refresh_tries_once_more() {
     let (_s, d, pid) = world_with("");
-    let owner = LOGIN.to_string();
     let fake = Fake::default();
     fake.script.lock().unwrap().push(Ok(Listing::Items {
-        items: vec![item(1, "One", &owner, &[])],
+        items: vec![item(1, "One", LOGIN, &["mason"])],
         etag: Some("\"e1\"".into()),
     }));
     let sum = poll_once(&d, pid, &fake, &cfg()).unwrap();
