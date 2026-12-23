@@ -16,7 +16,7 @@ fn world() -> (Scratch, Arc<Daemon>, ProjectId) {
     s.write_project(
         "scratch",
         "true",
-        "[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"proposed\"\n",
+        "[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"proposed\"\nowner_logins = [\"octo-owner\"]\n",
     );
     let d = s.start();
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
@@ -108,7 +108,7 @@ fn an_outside_edit_after_approval_keeps_the_text_and_alerts_the_owner() {
 #[test]
 fn an_owner_issue_edit_still_applies() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = "octo-owner".to_string();
     sync_items(&d, pid, "mason", &[issue(&owner, "one")]);
     d.emit(EventKind::Approved { task: task(&d).id }).unwrap();
     sync_items(&d, pid, "mason", &[issue(&owner, "two")]);
@@ -135,7 +135,7 @@ fn an_outside_close_after_approval_is_an_alert_not_a_cancel() {
 #[test]
 fn an_owner_close_cancels_and_keeps_the_branch() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = "octo-owner".to_string();
     sync_items(&d, pid, "mason", &[issue(&owner, "x")]);
     let mut closed = issue(&owner, "x");
     closed.open = false;

@@ -19,7 +19,7 @@ It is a waiting reason on the current step, so "suites, waiting for a node" read
 | 4 | `lint` | lint | The lint tier (`lint_checks`). |
 | 5 | `build` | build floor | The build floor (`build_floor`). |
 | 6 | `suites` | suites | The local batch, clients and exit tiers (`run_local`). |
-| 7 | `fast` | fast tier | The fast tier, the new-tests tier and the Land-now owed tiers (`fast_tests`, `new_tests`). |
+| 7 | `fast` | fast tier | The fast tier and the own tests of the landing minimum (`fast_tests`, `own_tests`). |
 | 8 | `ci` | CI | CI on a candidate ref (`ci_verify`) or the pull request's checks (`pr_verify`). |
 | 9 | `finding_cause` | finding the cause | The batch is red: the base-builds check, pinning a CI red, the red ladder (`cfg.ladder`) and the split search (`pin_red`) until `settle_pin`. A new verification round re-enters steps 3 to 8 with the round plus one. Entered where the red is recorded. |
 | 10 | `fixing` | fixing (fix-forward) | The fix-forward attempt (`fix_round`), entered where `record("fixing")` is written and left when the attempt ends; the batch goes back to `finding_cause` or into a new round. |

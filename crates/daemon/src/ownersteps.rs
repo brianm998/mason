@@ -254,6 +254,34 @@ pub fn env_problems(
     card::step_env_gaps(steps, &env, at)
 }
 
+/// Why `run` does not parse as bash; `None` when it does, or when bash cannot be started. `-n`
+/// reads the text and runs none of it, and the empty environment keeps `BASH_ENV` out.
+pub fn not_bash(run: &str) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("/bin/bash")
+        .args(["--norc", "--noprofile", "-n"])
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Bash may stop reading at the first syntax error.
+        let _ = stdin.write_all(run.as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    if out.status.success() {
+        return None;
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err.lines().next().unwrap_or("it does not parse");
+    let line = line.trim_start_matches("/bin/bash: ");
+    Some(card::truncate(line, 120))
+}
+
 /// Have `contract` check each `owner_steps` host against the registered nodes.
 pub fn attach_hosts(contract: &mason_adapter_api::ContractHandle, d: &Arc<Daemon>) {
     attach_hosts_for(contract, d, None)
@@ -265,6 +293,7 @@ pub fn attach_hosts_for(
     d: &Arc<Daemon>,
     task: Option<TaskId>,
 ) {
+    contract.set_shell_check(Arc::new(not_bash));
     let weak = Arc::downgrade(d);
     contract.set_steps_hook(Arc::new(move |steps| {
         // A `gh` command that names no repository only works inside the project's checkout.
@@ -371,7 +400,11 @@ pub fn step_text(i: usize, s: &OwnerStep) -> String {
     if !s.dir.is_empty() {
         t.push_str(&format!(" in {}", s.dir));
     }
-    t.push_str(&format!(": {}\n   why: {}", s.run, s.why));
+    if s.run.is_empty() {
+        t.push_str(&format!(", by hand: {}", s.why));
+    } else {
+        t.push_str(&format!(": {}\n   why: {}", s.run, s.why));
+    }
     if !s.expect.is_empty() {
         t.push_str(&format!("\n   expect: {}", s.expect));
     }
@@ -566,6 +599,14 @@ pub fn revise(d: &Arc<Daemon>, session: u64, args: &Value) -> Result<String, Str
     }
     let mut problems = vec![];
     let steps = card::parse_steps(args.get("steps"), "steps", &mut problems);
+    for (i, s) in steps.iter().enumerate() {
+        if s.run.is_empty() || card::prose_run(&s.run).is_some() {
+            continue;
+        }
+        if let Some(why) = not_bash(&s.run) {
+            problems.push(card::not_bash_problem(&format!("steps[{i}]"), &why));
+        }
+    }
     let nodes = node_names(d);
     problems.extend(card::unknown_hosts(&steps, &nodes, "steps"));
     problems.extend(card::node_step_gaps(&steps, &nodes, "steps"));
@@ -709,7 +750,11 @@ pub fn steps_run_note(
             "{}. on {}{dir}: {} - {status}.{note}",
             i + 1,
             step.host,
-            step.run
+            if step.run.is_empty() {
+                &step.why
+            } else {
+                &step.run
+            }
         ));
     }
     if let Some(text) = help_changes(d, task, hash, option) {
@@ -790,6 +835,14 @@ mod tests {
             why: "w".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_shell_check_parses_and_does_not_run() {
+        assert_eq!(not_bash("cd /x && ls\ncat <<'EOF'\n(\nEOF"), None);
+        assert!(not_bash("Install a JDK (e.g. Temurin)").is_some());
+        let t = step_text(0, &step(""));
+        assert_eq!(t, "1. on any, by hand: w");
     }
 
     #[test]

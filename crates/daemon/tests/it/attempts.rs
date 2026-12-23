@@ -146,6 +146,7 @@ impl Gates {
 
     /// A test command that is red without `fixed.txt`, and with it says it ran and waits for
     /// `go-test`.
+    #[cfg(unix)]
     fn test_cmd(&self) -> String {
         let script = self.path("test.sh");
         std::fs::write(
@@ -214,6 +215,7 @@ fn assert_no_second(s: &Scratch) {
 }
 
 /// The develop sessions launched and the lines of the record, once every daemon is gone.
+#[cfg(unix)]
 fn launched_and_recorded(s: &Scratch) -> (usize, Vec<String>) {
     let store = mason_store::Store::open(s.data_dir.join("store.db")).unwrap();
     let launches = store

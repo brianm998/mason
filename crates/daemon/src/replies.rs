@@ -92,6 +92,11 @@ pub fn poll(d: &Daemon, pid: ProjectId, adapter: &dyn TrackerAdapter, now_ms: u6
     let Ok(w) = d.world() else { return vec![] };
     let can = adapter.capabilities().comments;
     let own = adapter.own_login();
+    let logins: &[String] = p
+        .services
+        .tracker
+        .as_ref()
+        .map_or(&[], |t| &t.owner_logins);
     let mut got = vec![];
     for row in d.store.tracker_items(&p.id).unwrap_or_default() {
         let key = format!("reply-{}", row.number);
@@ -121,13 +126,7 @@ pub fn poll(d: &Daemon, pid: ProjectId, adapter: &dyn TrackerAdapter, now_ms: u6
         let seen: Vec<String> = recorded(&dir).into_iter().map(|(i, _)| i).collect();
         let mut by = String::new();
         for c in comments {
-            let mine = own
-                .as_deref()
-                .is_some_and(|o| o.eq_ignore_ascii_case(&c.author))
-                || d.cfg
-                    .owner_names
-                    .iter()
-                    .any(|o| o.eq_ignore_ascii_case(&c.author));
+            let mine = mason_core::intake::tracker_owner(&c.author, logins, own.as_deref());
             if mine || seen.contains(&c.id) {
                 continue;
             }

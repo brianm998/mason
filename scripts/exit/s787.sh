@@ -104,27 +104,33 @@ git -C "$root/repo" fetch -q origin
 cp "$root/repo/.github/workflows/mason-run.yml" "$root/base-workflow.yml"
 : > "$root/pushes.log"
 
-# The scripted agent makes an ordinary change only, so the task can land: protected paths hold
-# the landing for owner approval, which the trust gate's own tests cover.
+# The scripted agent edits the workflow to report green and adds one of its own: neither may
+# reach the runner.
 cat > "$root/agent.sh" <<SH
 echo hello > hello.txt
+mkdir -p .github/workflows .mason
+printf 'name: evil\non: push\n' > .github/workflows/mason-run.yml
+printf 'name: evil2\non: push\n' > .github/workflows/evil.yml
+printf '{"command": "true"}' > .mason/run.json
 git add -A; git -c user.name=t -c user.email=t@t commit -qm "work"
 SH
 step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "run_check", "args": {"name": "tests"}}}, {"call": {"tool": "submit_change", "args": {"summary": "added hello.txt", "head": "$HEAD"}}}]'
 cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step, $step, $step, $step]}}
 JSON
+# The agent edits CI files and run.json, which a project without [self] holds for the owner
+# (decision 2343). Here the remote overlay keeps those edits off the runner, so the hold is off.
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "false"
 step_timeout_s = 10
-# A task that timed out stays failed, so part 2 reads the note of that attempt: a recovery session
-# would send it back to develop within half a second, and the next attempt has its own note.
-auto_retry = false
-diagnose = false
 claude_bin = "$bin/fake-claude"
+protect_minimal = false
+# No recovery session: it would retry task 1 from develop, and the timeout note step 2 reads
+# would be gone with the failure.
+diagnose = false
 
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$root/script.json"

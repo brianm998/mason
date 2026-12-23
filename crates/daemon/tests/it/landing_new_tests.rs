@@ -73,26 +73,18 @@ fn land_now_running(w: &W, t: TaskId) {
         .unwrap();
 }
 
-/// s943: Land now stops the testing, the new tests of the skipped tasks included. Before, the
-/// new-tests check still ran after the floor (and on 2026-11-22 went to GitHub, was not picked up,
-/// and failed the whole batch). The task whose new test is red lands, and the suite the check
-/// would have run is owed after the merge, as a suite Land now stopped is.
+/// s943, amended by decision 3472: Land now stops the testing, but the new tests of the tasks
+/// are part of the minimum every batch runs, so a task whose new test is red goes back.
 #[test]
-fn land_now_does_not_run_the_new_tests_check_and_owes_it_after_the_merge() {
+fn land_now_still_runs_the_new_tests_and_a_red_one_goes_back() {
     let w = world_new_tests("window = \"20m\"\nmax_size = 1\n");
     let t = w.task_with(
         "bad but land now",
         &[("x/bad.rs", "#[test]\nfn adds_bad() {}\n")],
         land_now_running,
     );
-    wait_for("it to land past its red new test", 180, || w.landed(t));
-    assert!(w.on_main("x/bad.rs"));
-    assert!(w.sent_back(t).is_none(), "{:?}", w.sent_back(t));
-    wait_for("the new tests to be owed", 60, || {
-        w.d.store
-            .debts(Some(t.0), true)
-            .unwrap()
-            .iter()
-            .any(|x| x.scope == "suite:alpha" && x.deferred)
-    });
+    wait_for("it to go back", 180, || w.sent_back(t).is_some());
+    assert!(!w.on_main("x/bad.rs"));
+    let why = w.sent_back(t).unwrap();
+    assert!(why.contains("adds_bad"), "{why}");
 }

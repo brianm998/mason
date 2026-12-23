@@ -2534,6 +2534,34 @@ pub fn mark_land_override(
     })
 }
 
+/// Record that the owner passed the landing minimum for the Land now mark just made.
+fn record_minimum_bypass(
+    d: &Daemon,
+    id: u64,
+    who: &str,
+    reason: &str,
+) -> Result<(), (StatusCode, String)> {
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
+        .and_then(|p| d.project(p).map(|p| p.id.clone()))
+        .unwrap_or_default();
+    d.store
+        .record_intervention(
+            crate::suites::MINIMUM_BYPASS,
+            Some(id),
+            &project,
+            who,
+            "land now without the task's own tests and the regression set",
+            reason,
+            now_ms(),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    d.landing.wake();
+    Ok(())
+}
+
 /// What Land now will do for a task, said plainly: the freeze, a red batch, the batch it waits
 /// for or runs beside, and what still runs (#2819).
 pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
@@ -2543,7 +2571,13 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
         .and_then(|w| w.tasks.get(&TaskId(id)).map(|t| t.project))
         .and_then(|p| d.project(p).map(|p| p.id.clone()))
         .unwrap_or_default();
-    let tail = "lint and the build floor still run (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts";
+    let tail = if d.store.latest_intervention(crate::suites::MINIMUM_BYPASS, id).ok().flatten().is_some()
+        && crate::suites::minimum_bypassed(d, TaskId(id))
+    {
+        "lint and the build floor still run; the task's own tests and the regression set are NOT run (your choice); they and the stopped suites run after the merge, as debts"
+    } else {
+        "lint and the build floor still run, and so do the task's own changed tests and the regression set (on GitHub, waiting for a runner, when no node is free); the stopped suites run after the merge, as debts"
+    };
     if let Some(f) = d
         .store
         .freezes()
@@ -2656,10 +2690,24 @@ async fn land_override(
         }}))
         .into_response());
     }
+    // `land-now --skip-minimum`: the owner's emergency choice to land without the minimum
+    // (decision 3472). Never the default, needs a reason, and is recorded as an intervention.
+    let skip_minimum =
+        kind == "land-now" && body.as_ref().is_some_and(|b| b["skip_minimum"] == true);
+    if skip_minimum {
+        owner_only(&d, &who, "land without the minimum tests")?;
+        if reason.trim().is_empty() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "landing without the minimum tests needs a reason",
+            ));
+        }
+    }
     // `land-now --batch`: the whole running batch of the task skips its remaining suites.
     if kind == "land-now" && body.as_ref().is_some_and(|b| b["batch"] == true) {
         let d2 = d.clone();
         let who2 = who.clone();
+        let reason2 = reason.clone();
         let tasks = d
             .pool
             .run(move || {
@@ -2680,7 +2728,14 @@ async fn land_override(
                             format!("task #{id} is in no running batch"),
                         )
                     })?;
-                super::landing::land_now_whole_batch(&d2, batch.id, &who2)
+                let tasks = super::landing::land_now_whole_batch(&d2, batch.id, &who2)?;
+                if skip_minimum {
+                    for t in &tasks {
+                        record_minimum_bypass(&d2, *t, &who2, &reason2)
+                            .map_err(|(code, msg)| fail(code, msg))?;
+                    }
+                }
+                Ok::<_, (StatusCode, Json<Value>)>(tasks)
             })
             .await
             .map_err(pool_err)??;
@@ -2697,8 +2752,13 @@ async fn land_override(
     let debt = d
         .pool
         .run(move || {
-            mark_land_override(&d2, id, &kind2, &who2, &reason2)
-                .map_err(|(code, msg)| fail(code, msg))
+            let marked = mark_land_override(&d2, id, &kind2, &who2, &reason2)
+                .map_err(|(code, msg)| fail(code, msg))?;
+            if skip_minimum {
+                record_minimum_bypass(&d2, id, &who2, &reason2)
+                    .map_err(|(code, msg)| fail(code, msg))?;
+            }
+            Ok::<_, (StatusCode, Json<Value>)>(marked)
         })
         .await
         .map_err(pool_err)??;

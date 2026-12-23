@@ -180,7 +180,7 @@ s157.sh	e2e	-	masond stopping: SIGTERM	y	n	-	-
 s1574.sh	cargo+text	-p mason-daemon --lib a_step_pick_with_a_lib_filter 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1575.sh	e2e	-p mason-daemon --lib a_task_with_no_own_reds_has_no_first_list 2>&1 | tail -3 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1578.sh	e2e	-	^mason-workspace-hack =  ;; ^ *Compiling ;; mason-	n	n	-	-
-s1591.sh	cargo+text	-p mason-daemon --test it base_probe_placement	who.place(suite)	n	n	-	-
+s1591.sh	cargo+text	-p mason-daemon --test it base_probe_placement	who.place(&at_base)	n	n	-	-
 s1598.sh	cargo+text	-p mason-daemon --lib downtime 2>&1 | tail -5 | grep 'test result: ok' ;; -p mason-daemon --test it downtime 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1599.sh	e2e	-	testFixtureOrderAndWaiting ;; testIdleProjectsGoToWaitingByNameAndGetNoCard	n	n	-	-
 s16.sh	e2e	-p "$1" --test "$2" -- --exact "$3" 2>&1 | tail -3 | grep 'test result: ok. 1 passed' || { echo "FAILED: $2::$3" >&2; ca ;; t mason-daemon it update::an_update_while_an_agent_session_runs_does_not_interrupt_it ;; t mason-daemon it update::a_build_that_crashes_is_rolled_back_by_itself_with_an_alert ;; t mason-daemon it update::a_build_that_fails_its_self_test_never_takes_over ;; t mason-daemon it update::the_updater_refuses_to_go_backwards_unless_told_to_roll_back ;; t mason-daemon it update::the_self_test_runs_on_a_copy_and_a_bad_database_fails_it ;; t mason-daemon it protocol::the_welcome_names_the_daemons_build_and_the_oldest_client_it_serves ;; t mason-daemon it protocol::a_client_too_old_gets_a_welcome_it_can_read_then_an_explanation_and_no_views ;; -p mason-daemon --lib update 2>&1 | grep 'test result' ;; -p mason-protocol 2>&1 | grep 'test result' | head -1	Executed [0-9]+ tests ;; ^$	n	y:900	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
@@ -348,7 +348,7 @@ s2176.sh	e2e	-	case landed ;; mason://landed ;; struct LandedPage ;; feature.lan
 s2179.sh	e2e	-	-	y	n	-	-
 s2180.sh	cargo+text	-p mason-daemon --test it newproject_steps::	include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs")); ;; daemon_mods!();	n	n	-	-
 s2181.sh	e2e	-	landedRect ;; graph:landed ;; landedCount	n	n	-	-
-s2188.sh	e2e	-	graphHoverPanel ;; needsNothing	n	n	-	-
+s2188.sh	e2e	-	func graphHoverPanel ;; graphHoverPanel(node: ;; needsNothing	n	n	-	-
 s219.sh	cargo+text	-p mason-platform -p mason-step-host -p mason-adapters' .github/workflows/ci.yml || { ;; -p mason-step-host --test portable ;; -p mason-platform	-	n	n	-	hand-checked
 s2190.sh	cargo+text	-p mason-daemon --test it newproject_steps	^#!\[cfg(unix)\]	n	n	-	-
 s2191.sh	cargo+text	-p mason-pipeline --bin mason new::tests	new-project.md ;; new-project.md	n	n	-	-
@@ -388,7 +388,7 @@ s2233.sh	e2e	-	CFBundleURLSchemes</key><array><string>mason</string></array> ;; 
 s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
 s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
-s2237.sh	cargo+text	-p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
+s2237.sh	cargo+text	-p mason-daemon --lib shard_count:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it -- --exact "${beside[@]}" >"$log" 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	-
 s224.sh	e2e	-	-	n	n	-	-
 s2240.sh	e2e	-	dragLabel ;; LLM Providers	n	n	-	-
@@ -488,7 +488,7 @@ s2370.sh	e2e	-	enum PhoneLandscape ;; selectInSplit ;; PhoneLandscape.shape	n	n	
 s2371.sh	e2e	-	Cannot untick Second on task #$oa	y	n	-	-
 s2374.sh	e2e	-	mason lan doctor ;; --appstore ;; production ;; development	n	n	-	-
 s2375.sh	e2e	-	func $t() ;; func $t() ;; owner-action:card: ;; struct CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
-s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok. 6 passed	n	n	-	-
+s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	-
 s2379.sh	cargo+text	-p mason-daemon --test it filer_storm	storm_task ;; filer_storm_limit	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s238.sh	e2e	-	compile .* 1/2 in use	y	n	-	sources scripts/lib
 s2380.sh	cargo-manifest	-p "$pkg" --test "$bin" "$name" -- --exact 2>&1) || { echo "$out" >&2; echo "FAILED: $name" >&2; exit 1; } ;; run mason-daemon it "debt_settle::$t"	-	n	n	-	cargo via helper function

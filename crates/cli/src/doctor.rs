@@ -346,6 +346,11 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
         }
         return;
     };
+    if t.owner_logins.is_empty() {
+        out.push(note(format!(
+            "project {name}: no `owner_logins` under [tracker], so only issues by the tracker token's own account count as yours and every other author is an outsider; if you file issues under another login, add `owner_logins = [\"your-login\"]` to the project file and run `mason project reload --project {name}`"
+        )));
+    }
     let Some(s) = status else {
         out.push(ok(format!(
             "project {name}: tracker {} configured, {}; the poll state is unknown while masond is not running",
