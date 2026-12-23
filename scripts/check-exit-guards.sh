@@ -10,6 +10,13 @@ cd "$(git rev-parse --show-toplevel)"
 fail=0
 members=$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^name *=/{gsub(/.*= *"|"$/,""); print}' crates/*/Cargo.toml)
 lead='(^|[(&;|`]|\$\()[[:space:]]*'
+# The runners read `# mason:` marks as whole lines (#1281, #3879): a misspelled one would be ignored.
+bad=$(grep -HnE '^[[:space:]]*#[[:space:]]*mason[[:space:]]*:' scripts/exit/*.sh \
+  | grep -vE '^[^:]+:[0-9]+:# mason: (cargo-only|alone)$' || true)
+if [ -n "$bad" ]; then
+  printf '%s\n' "$bad" | sed 's/$/  <- unknown mark: write exactly `# mason: cargo-only` or `# mason: alone`/' >&2
+  fail=1
+fi
 for f in scripts/exit/*.sh; do
   case "$f" in *-real.sh|*-manual.sh) continue ;; esac # run-exit-scripts.sh skips these
   # #1281: a script marked `# mason: cargo-only` is answered from the cargo suite's run, so the mark

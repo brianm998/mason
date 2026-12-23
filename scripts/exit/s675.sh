@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s675 exit test: a daemon test killed with SIGKILL while its blocking world runs leaves no
 # step host, no test masond and no /tmp/ms* root once another test of the binary has started.
 set -uo pipefail

@@ -844,6 +844,14 @@ impl Jobs {
                 StartError::Busy(format!("all {} job slots are in use", settings.max_jobs))
             })?;
         let now = now_ms();
+        let mut env = req.env;
+        if !env.iter().any(|(k, _)| k == "MASON_EXIT_JOBS") {
+            let own = std::env::var("MASON_EXIT_JOBS").ok();
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            if let Some(n) = node_exit_jobs(own.as_deref(), cores, settings.max_jobs) {
+                env.push(("MASON_EXIT_JOBS".into(), n.to_string()));
+            }
+        }
         let job = Job {
             id: req.id,
             project: req.project,
@@ -852,7 +860,7 @@ impl Jobs {
             build: req.build,
             command: req.command,
             results_file: req.results_file,
-            env: req.env,
+            env,
             limit_s: req.limit_s,
             lease_s: req.lease_s.min(settings.lease_s).max(10),
             base: req.base,
@@ -1715,6 +1723,16 @@ exec "$real" "$@"
 /// more daemons than the disk and the pipeline's other work want.
 pub fn node_test_worlds(cores: usize) -> usize {
     (cores * 2 / 3).clamp(2, 16)
+}
+
+/// How many exit scripts a job runs side by side on this node (`MASON_EXIT_JOBS`, #3879), from the
+/// node daemon's own setting: a number is taken as written; `auto` is this node's cores shared by
+/// its job limit, from 1 to 4. `None` leaves the runner at one at a time.
+pub fn node_exit_jobs(setting: Option<&str>, cores: usize, max_jobs: u32) -> Option<usize> {
+    match setting?.trim() {
+        "auto" => Some((cores / max_jobs.max(1) as usize).clamp(1, 4)),
+        n => n.parse().ok().filter(|n| *n > 0),
+    }
 }
 
 /// The environment a job's commands run in: built here, from nothing. The node's own base (its
@@ -2809,6 +2827,17 @@ mod tests {
         assert!(env.iter().all(|(n, _)| !n.starts_with("ANDROID_")));
         let env = job_env(&job, Path::new("/n/s"), Path::new("/n/shims"), &base);
         assert!(env.iter().all(|(n, _)| !n.starts_with("ANDROID_")));
+    }
+
+    #[test]
+    fn a_node_shares_its_cores_among_its_jobs_for_exit_scripts_when_told_to() {
+        assert_eq!(node_exit_jobs(None, 18, 2), None);
+        assert_eq!(node_exit_jobs(Some(""), 18, 2), None);
+        assert_eq!(node_exit_jobs(Some("0"), 18, 2), None);
+        assert_eq!(node_exit_jobs(Some("6"), 18, 2), Some(6));
+        assert_eq!(node_exit_jobs(Some("auto"), 18, 2), Some(4));
+        assert_eq!(node_exit_jobs(Some("auto"), 10, 4), Some(2));
+        assert_eq!(node_exit_jobs(Some("auto"), 4, 12), Some(1));
     }
 
     #[test]
