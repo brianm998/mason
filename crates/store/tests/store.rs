@@ -965,6 +965,8 @@ fn migration_17_applies_to_a_version_16_database() {
     assert_eq!(s.attempts_between(Some("web"), 0, 200).unwrap().len(), 1);
     assert_eq!(s.attempts_between(Some("web"), 0, 201).unwrap().len(), 2);
     assert_eq!(s.attempts_between(None, 0, 1000).unwrap().len(), 3);
+    // `u64::MAX` means no upper end, not the -1 a plain cast gives
+    assert_eq!(s.attempts_between(None, 0, u64::MAX).unwrap().len(), 3);
     let both = s.attempts_between(Some("web"), 0, 1000).unwrap();
     assert_eq!(both[0].signature, both[1].signature);
     assert_eq!(s.attempt_projects().unwrap(), vec!["api", "web"]);

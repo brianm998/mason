@@ -694,9 +694,188 @@ pub(super) fn suite_gone(def: &Definition, name: &str) -> bool {
     !def.testing.suites.is_empty() && def.testing.suite(name).is_none()
 }
 
+/// The commit of the base's first-parent line that deleted `scripts/exit/<id>.sh`, when the
+/// script is not in the tree of `tip` (decision 3481). `None` when it is there, when the base
+/// never deleted it, or when git cannot tell: then nothing is cleared.
+fn script_deleted_in(repo: &std::path::Path, tip: &str, id: &str) -> Option<String> {
+    if script_present(repo, tip, id)? {
+        return None;
+    }
+    let path = format!("scripts/exit/{id}.sh");
+    let commit = git::run(
+        repo,
+        &[
+            "log",
+            "-1",
+            "-s",
+            "--format=%H",
+            "--first-parent",
+            "--no-renames",
+            "--diff-filter=D",
+            tip,
+            "--",
+            &path,
+        ],
+    )
+    .ok()?;
+    Some(commit.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+/// Is the script in the tree of `tip`? `None` when git cannot tell.
+fn script_present(repo: &std::path::Path, tip: &str, id: &str) -> Option<bool> {
+    let path = format!("scripts/exit/{id}.sh");
+    let listed = git::run(repo, &["ls-tree", "--name-only", tip, "--", &path]).ok()?;
+    Some(!listed.trim().is_empty())
+}
+
+/// Lift the known-red entries of an exit-script suite whose script was deleted from the base
+/// branch, whoever added them, and record why. Nothing is run. An entry with no project recorded
+/// is lifted only when no project with that exit suite still has the script or cannot be read.
+pub(super) fn lift_deleted_scripts(d: &Arc<Daemon>) {
+    let Ok(rows) = d.store.ledger() else {
+        return;
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| is_script_id(exit_id(&r.test)))
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let projects: Vec<_> = d
+        .projects()
+        .into_iter()
+        .map(|(pid, p)| (pid, p.clone()))
+        .collect();
+    for row in rows {
+        let id = exit_id(&row.test);
+        let mut gone: Option<(String, String, String)> = None;
+        let mut keep = false;
+        for (pid, p) in &projects {
+            if !row.project.is_empty() && row.project != p.id {
+                continue;
+            }
+            if !d
+                .current_def(*pid)
+                .testing
+                .suite(&row.suite)
+                .is_some_and(is_exit_runner)
+            {
+                continue;
+            }
+            let Some(tip) = base_tip(p) else {
+                keep = true;
+                continue;
+            };
+            match script_deleted_in(&p.path, &tip, id) {
+                Some(commit) => gone = Some((p.id.clone(), p.base.clone(), commit)),
+                None => keep |= script_present(&p.path, &tip, id) != Some(false),
+            }
+        }
+        let Some((project, base, commit)) = gone.filter(|_| !keep) else {
+            continue;
+        };
+        if d.store
+            .remove_quarantine(&row.suite, &row.test)
+            .map_or(true, |n| n == 0)
+        {
+            continue;
+        }
+        let why = format!(
+            "script deleted from {base} in {}",
+            &commit[..commit.len().min(10)]
+        );
+        tracing::info!(suite = %row.suite, test = %row.test, "known-red entry lifted: {why}");
+        let detail = format!("{}: {} lifted from the known-red list", row.suite, row.test);
+        let _ = d.store.record_intervention(
+            "known_red_lifted",
+            row.fix_task,
+            &project,
+            "mason",
+            &detail,
+            &why,
+            now_ms(),
+        );
+    }
+}
+
+/// An owed list without the `exit:` lines whose script was deleted from the base at `tip`.
+struct LiveOwed {
+    owed: String,
+    /// `sNNN (deleted in <commit>)` per dropped line; empty when nothing was dropped.
+    dropped: Vec<String>,
+}
+
+fn live_owed(p: &crate::config::ProjectCfg, tip: &str, owed: &str) -> LiveOwed {
+    let mut dropped = vec![];
+    let kept: Vec<&str> = owed
+        .lines()
+        .filter(|l| {
+            let gone = l
+                .trim()
+                .strip_prefix("exit:")
+                .map(str::trim)
+                .filter(|i| is_script_id(i))
+                .and_then(|i| script_deleted_in(&p.path, tip, i).map(|c| (i, c)));
+            match gone {
+                Some((i, c)) => {
+                    dropped.push(format!("{i} (deleted in {})", &c[..c.len().min(10)]));
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect();
+    LiveOwed {
+        owed: kept.join("\n"),
+        dropped,
+    }
+}
+
+/// The moot reason of a debt whose owed list was only deleted exit scripts and the exit suite
+/// that ran them.
+fn only_deleted_scripts(def: &Definition, base: &str, live: &LiveOwed) -> Option<String> {
+    let nothing_else = live.owed.lines().all(|l| {
+        l.trim().is_empty()
+            || l.trim()
+                .strip_prefix("suite:")
+                .and_then(|n| def.testing.suite(n.trim()))
+                .is_some_and(is_exit_runner)
+    });
+    (!live.dropped.is_empty() && nothing_else).then(|| {
+        format!(
+            "moot: every exit script this debt owes was deleted from {base}: {}",
+            live.dropped.join(", ")
+        )
+    })
+}
+
+fn deleted_scripts_moot(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> Option<String> {
+    if !row.owed.contains("exit:") {
+        return None;
+    }
+    let def = d.current_def(d.project_id_by_name(&p.id)?);
+    let live = live_owed(p, &base_tip(p)?, &row.owed);
+    only_deleted_scripts(&def, &p.base, &live)
+}
+
+/// [`narrow_to_owed`] on what is left of an owed list after deleted scripts were dropped: with no
+/// `exit:` line left, the exit suite does not run at all, never whole.
+fn narrow_to_live(suites: &mut Vec<Suite>, live: &LiveOwed) {
+    narrow_to_owed(suites, &live.owed);
+    if !live.dropped.is_empty() && !live.owed.lines().any(|l| l.trim().starts_with("exit:")) {
+        suites.retain(|s| !is_exit_runner(s));
+    }
+}
+
 /// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
 /// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
 /// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
+/// - Every exit script it owes was deleted from the base, and it owes nothing else.
 /// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
 ///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
 ///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
@@ -711,6 +890,9 @@ pub(super) fn moot_reason(
         return Some(format!(
             "moot: `{name}` is not the test step, so skipping it had no effect"
         ));
+    }
+    if let Some(how) = deleted_scripts_moot(d, p, row) {
+        return Some(how);
     }
     if !row.landed.is_empty() {
         return None;
@@ -2173,17 +2355,24 @@ fn pay_inner(
     if row.scope.starts_with("ci:") {
         return pay_ci(d, &row, &p);
     }
+    // A debt that owes only deleted scripts is closed without a run, or a wait for one.
+    if let Some(how) = deleted_scripts_moot(d, &p, &row) {
+        d.store
+            .moot_debt(debt, now_ms(), &how)
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("closed as {how}"));
+    }
     let mut suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
     if let Some(name) = only {
         suites.retain(|s| s.name == name);
     }
     // A repay pays only what the skip left owed (an old debt: what its task's landing touched).
+    let owed = if repay.is_some() && row.owed.trim().is_empty() {
+        owed_from_landing(d, &p, &row, &def).unwrap_or_default()
+    } else {
+        row.owed.clone()
+    };
     if repay.is_some() {
-        let owed = if row.owed.trim().is_empty() {
-            owed_from_landing(d, &p, &row, &def).unwrap_or_default()
-        } else {
-            row.owed.clone()
-        };
         narrow_to_owed(&mut suites, &owed);
     }
     if suites.is_empty() {
@@ -2256,6 +2445,33 @@ fn pay_inner(
     }
     let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
     let tip = tip.trim().to_string();
+    // Owed scripts since deleted from the base are not run (decision 3481). What is left is all
+    // this payment runs, whichever one suite was asked for, and pays the debt itself.
+    let live = live_owed(&p, &tip, &owed);
+    let mut only = only;
+    if !live.dropped.is_empty() {
+        if let Some(how) = only_deleted_scripts(&def, &p.base, &live) {
+            d.store
+                .moot_debt(debt, now_ms(), &how)
+                .map_err(|e| e.to_string())?;
+            return Ok(format!("closed as {how}"));
+        }
+        only = None;
+        suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
+        narrow_to_live(&mut suites, &live);
+        if suites.is_empty() {
+            return Err(format!(
+                "still owed: with the deleted scripts dropped, only tests are left, which later greens settle ({})",
+                live.dropped.join(", ")
+            ));
+        }
+        if repay.is_none() {
+            cap_debt_shards(&mut suites, debt_units);
+        }
+        // The units held were for the suites as they were.
+        drop(lease.take());
+        held_for = None;
+    }
     // What the run checks out: the base's tip, or a repay task's fixed branch.
     let run_rev = repay
         .and_then(|r| r.rev.clone())

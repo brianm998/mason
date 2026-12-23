@@ -15,7 +15,8 @@ use std::time::Duration;
 const LANDING: &str = "window = \"0s\"\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 
 /// A world with a batch held in its verification by a suite that blocks until `release` exists.
-/// The batch is put in `phase` at round 2 (so a takeover waits for it) with a resume record.
+/// The batch is put in `phase` at round 2 with a resume record. A takeover waits for it only when
+/// a restart cannot reopen it (`promoting` after a red round); a verifying one is resumed (#3556).
 fn held(phase: &str) -> (W, u64, std::path::PathBuf) {
     let w = world(LANDING, &[]);
     let release = w.s.root.path().join("release");
@@ -73,8 +74,24 @@ fn update_now_then_restart(phase: &str) {
 }
 
 #[test]
-fn update_now_abandons_a_verifying_batch_and_a_restart_does_not_reopen_it() {
-    update_now_then_restart("verifying");
+fn update_now_abandons_a_batch_a_restart_cannot_reopen() {
+    update_now_then_restart("promoting");
+}
+
+#[test]
+fn a_takeover_neither_waits_for_nor_abandons_a_later_round_verifying_batch() {
+    let (w, id, release) = held("verifying");
+    // A long cap: were the batch waited for, this would not return while the suite is held.
+    update::drain_within(&w.d, Duration::from_secs(3600));
+    let said = w.d.update_status.lock().unwrap().log.join("\n");
+    landing::abandon_left_behind(&w.d);
+    let b = w.d.store.batch(id).unwrap().unwrap();
+    std::fs::write(release, "").unwrap();
+    w.d.landing().set_draining(false);
+    assert!(said.contains("nothing is abandoned"), "{said}");
+    assert!(said.contains(&format!("#{id} (verifying)")), "{said}");
+    assert!(b.finished_at.is_none(), "{b:?}");
+    assert_eq!(b.phase, "verifying", "{b:?}");
 }
 
 #[test]
