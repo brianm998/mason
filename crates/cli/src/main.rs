@@ -6469,6 +6469,78 @@ fn print_context_report(r: &serde_json::Value) {
     }
 }
 
+/// The `landing` section of `mason report` (s3759): one block per project.
+fn print_landing(landing: &serde_json::Value) {
+    let min = |v: &serde_json::Value| {
+        v.as_u64()
+            .map_or("-".to_string(), |m| format!("{:.1}m", m as f64 / 60_000.0))
+    };
+    for (project, v) in landing.as_object().into_iter().flatten() {
+        let l = &v["land_steps"];
+        println!(
+            "landing {project}: {} land step(s), mean {}, median {}",
+            l["count"],
+            min(&l["mean_ms"]),
+            min(&l["median_ms"])
+        );
+        if l["count"].as_u64().is_some_and(|n| n > 0) {
+            println!(
+                "  {:<16} {:>10} {:>10} {:>10}  (mean per land step)",
+                "batch step", "own batch", "behind", "total"
+            );
+            for row in l["rows"].as_array().into_iter().flatten() {
+                println!(
+                    "  {:<16} {:>10} {:>10} {:>10}",
+                    row["step"].as_str().unwrap_or(""),
+                    min(&row["mean_own_ms"]),
+                    min(&row["mean_behind_ms"]),
+                    min(&row["mean_total_ms"])
+                );
+            }
+            println!(
+                "  in batches that did not land: {}% of land time (in batches still open: {})",
+                l["not_landed_percent"],
+                min(&l["open_batch_ms"])
+            );
+        }
+        let b = &v["batches"];
+        println!(
+            "  batches {}  steps not recorded {}  suite segments not recorded {}",
+            b["total"], b["steps_not_recorded"], b["segments_not_recorded"]
+        );
+        for s in v["suites"].as_array().into_iter().flatten() {
+            println!(
+                "  suite {} on {}: {} segment(s)",
+                s["suite"].as_str().unwrap_or("?"),
+                s["host"].as_str().unwrap_or("(no host recorded)"),
+                s["segments"]
+            );
+            for (phase, p) in s["phases"].as_object().into_iter().flatten() {
+                println!(
+                    "    {phase:<10} {:>4}  total {:>9}  median {:>8}",
+                    p["segments"],
+                    min(&p["total_ms"]),
+                    min(&p["median_ms"])
+                );
+            }
+        }
+        let reds = &v["red_tests"];
+        println!("  red tests (in {} batch(es)):", reds["batches_with_reds"]);
+        for (key, label) in [
+            ("flaky", "flaky"),
+            ("base_red", "red at the base"),
+            ("parked", "parked on a task"),
+            ("excused", "excused otherwise"),
+            ("unresolved", "unresolved"),
+        ] {
+            println!(
+                "    {label:<18} {} in {} batch(es)",
+                reds[key]["tests"], reds[key]["batches"]
+            );
+        }
+    }
+}
+
 /// `mason report` as text: one block per section, from the daemon's `/report`.
 fn print_report(r: &serde_json::Value) {
     let ms = |v: &serde_json::Value| {
@@ -6599,6 +6671,7 @@ fn print_report(r: &serde_json::Value) {
             c["count"].as_u64().unwrap_or(0)
         );
     }
+    print_landing(&r["landing"]);
     let b = &r["batches"];
     if b["total"].as_u64().is_some_and(|n| n > 0) {
         println!(
