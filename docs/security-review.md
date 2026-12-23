@@ -34,8 +34,8 @@ nothing was penetration tested, and no exploit was run.
 
 ## Findings
 
-"Where" is a file and line at the commit above. "Decision" is the reviewer's recommendation
-until the owner has chosen.
+"Where" is a file and line at the commit above. "Decision" is the owner's choice of 2026-12-22:
+fix, or accept for the beta. A fix is filed as a task and is not made by this review.
 
 ### SR-01 (High): agent sessions have no sandbox by default
 
@@ -45,7 +45,7 @@ until the owner has chosen.
 - Already published: DESIGN.md Part 22 and
   [decision 3396](decisions/3396-sandbox-default.md). An agent runs as the owner's user, so it
   can read what the owner can read, including credentials and the daemon's owner secret.
-- Decision: recommended accept for the beta, with the limit stated to users.
+- Decision: accept for the beta, with the limit stated to users.
 
 ### SR-02 (Medium): checks and suites run outside any sandbox
 
@@ -54,7 +54,7 @@ until the owner has chosen.
 - Where: `crates/daemon/src/runenv.rs:3`.
 - Already published: DESIGN.md Part 22. The environment is allow-listed, but the code runs as
   the owner even when the project's agent sessions are sandboxed.
-- Decision: recommended fix.
+- Decision: fix.
 
 ### SR-03 (Low): an approved extension inherits the daemon's whole environment
 
@@ -63,7 +63,7 @@ until the owner has chosen.
 - Where: `crates/plugins/src/host.rs:75`.
 - The extension process is started without the allow-list that checks and suites get, so it
   receives the daemon's `SSH_AUTH_SOCK` and any tokens in the daemon's environment.
-- Decision: recommended fix.
+- Decision: fix.
 
 ### SR-04 (Low): releases carry no Sigstore signature and no SBOM
 
@@ -71,15 +71,17 @@ until the owner has chosen.
 - Attacker starts: tampering with the build or its hosting.
 - Where: `.github/workflows/release.yml:762` (minisign only).
 - Already published: DESIGN.md Part 22.
-- Decision: recommended accept for the beta.
+- Decision: accept for the beta.
 
-### SR-05 (Low): no check stops a workflow from naming a self-hosted runner
+### SR-05 (Low): the self-hosted runner check matches one word only
 
 - Severity: Low.
 - Attacker starts: opening a pull request that changes a workflow.
-- Where: `.github/workflows/ci.yml:166`.
-- Already published: DESIGN.md Part 22.
-- Decision: recommended fix.
+- Where: `scripts/exit/s00.sh:16`.
+- The check refuses the text `self-hosted` in a workflow. A runner named only by a custom label or
+  a group is not caught, and a pull request can change the check along with the workflow.
+  Repository settings on GitHub were not examined.
+- Decision: fix.
 
 ### SR-06 (Low): secrets are removed from stored text by pattern only
 
@@ -88,7 +90,7 @@ until the owner has chosen.
   not know.
 - Where: `crates/core/src/redact.rs:66`, `crates/daemon/src/provider_api.rs:401`.
 - Already published: DESIGN.md Part 22. Provider credentials live in environment files.
-- Decision: recommended accept.
+- Decision: accept for the beta.
 
 ### SR-07 (Info): the self-update builds the base branch without a signature
 
@@ -96,7 +98,7 @@ until the owner has chosen.
 - Attacker starts: able to push to the base branch of the repository a daemon updates from.
 - Where: `crates/daemon/src/update.rs:622`.
 - Only a project with `[self]` does this. Its trust is the branch and the new build's self-test.
-- Decision: recommended accept.
+- Decision: accept for the beta.
 
 ### SR-08 (Info): the one-line installer is not itself verified
 
@@ -104,7 +106,7 @@ until the owner has chosen.
 - Attacker starts: controlling where the script is downloaded from.
 - Where: `docs/install.md:28`.
 - This is the usual limit of `curl | bash`. The script verifies what it downloads.
-- Decision: recommended accept.
+- Decision: accept for the beta.
 
 ### SR-09 (Info): a host on the LAN can hold off pairing
 
@@ -112,7 +114,7 @@ until the owner has chosen.
 - Attacker starts: on the same network, with LAN access turned on.
 - Where: `crates/core/src/access.rs:19`.
 - A flood of wrong codes voids the live codes, by design, so that guessing does not work.
-- Decision: recommended accept.
+- Decision: accept for the beta.
 
 ### SR-10 (Info): fencing outside text is advice to a model, not a barrier
 
@@ -120,12 +122,12 @@ until the owner has chosen.
 - Attacker starts: writing text an agent reads.
 - Where: `crates/daemon/src/prompts.rs:140`, `crates/daemon/src/cifiles.rs:46`.
 - CI logs and artifacts saved for a task are read as files, labelled as data and not fenced.
-- Decision: recommended accept.
+- Decision: accept for the beta.
 
 ## Withheld
 
 A finding that can be exploited and is not fixed is not described here. The owner has the
-details. Each is listed by number and severity only.
+details. Each is listed by number and severity only. The owner chose to fix all of them.
 
 - SR-11 (High): withheld
 - SR-12 (High): withheld
