@@ -18,6 +18,8 @@ trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/checkout/scripts"
 cp scripts/build-suite.sh scripts/clippy-suite.sh scripts/lib-target-dir.sh "$root/checkout/scripts/"
 cd "$root/checkout"
+# Both suite scripts find their checkout with git (#2380), so the scratch one is a repository.
+git init -q
 # The test command's own directory: the words of the registration's `test`, evaluated here.
 want=$(sh -c 'printf "%s\n" "$HOME/.cache/mason-target/$(basename "$PWD")"')
 got_build=$(env -u CARGO_TARGET_DIR bash scripts/build-suite.sh --print-target-dir)
