@@ -2,23 +2,27 @@ crates/daemon/src/announce.rs	1	existing before #2926; not audited: wrap in catc
 crates/daemon/src/base_red_lift.rs	3	a panic leaves at most a retry-once entry (FIX_GONE, PROBED), so the freeze stays and a new base asks again; the next run removes the probe worktree first
 crates/daemon/src/bg.rs	1	spawn_loop runs every body under catch_unwind and keeps looping
 crates/daemon/src/checkcmd.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/covmap.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/conflictpredict.rs	1	bg::guarded clears `running` after a panic
+crates/daemon/src/covmap.rs	3	CloseLease closes the map run's lease however the run ends; the older: existing before #2926, not audited
 crates/daemon/src/cpu.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/daemon.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/daemon.rs	3	the host-stopping threads set nothing and are tracked to shutdown; the older: existing before #2926, not audited
 crates/daemon/src/demo.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/diagcause.rs	3	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/diagnose.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/diagproblem.rs	1	the diagnosis runs under catch_unwind and LiveGuard clears its live entry
+crates/daemon/src/difficult.rs	1	bg::guarded clears `ahead_running` after a panic
 crates/daemon/src/disk.rs	1	MeasuringGuard clears `measuring` however the thread ends (#2926)
 crates/daemon/src/dnssd.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/exitcov_reds.rs	1	bg::guarded frees BUSY and backs off after a panic
 crates/daemon/src/hostedcheck.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/http/admin.rs	1	the other spawn is not audited
 crates/daemon/src/http/update.rs	1	the update thread runs under guard_update (#2926)
-crates/daemon/src/https_credentials.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/https_credentials.rs	3	the reload's check only replaces its own alerts at its end; the older: existing before #2926, not audited
 crates/daemon/src/improve.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/introspect.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/jobs.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/jobs.rs	4	the run_filter and classify pipe threads set nothing
 crates/daemon/src/lan_doctor.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/landing.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/landing.rs	4	bg::guarded ends the race leg's cell and frees the post-land queue after a panic; the older: existing before #2926, not audited
 crates/daemon/src/longwait.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/main.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/monitor_inplace.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
@@ -33,20 +37,22 @@ crates/daemon/src/node_run.rs	2	existing before #2926; not audited: wrap in catc
 crates/daemon/src/node_serve.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/nodes.rs	3	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/notices.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/notify.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/notify.rs	2	the direct speech thread sets nothing; the older: existing before #2926, not audited
 crates/daemon/src/ownwait.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/policyd.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/pool.rs	1	pool workers catch a panicking job and go on
+crates/daemon/src/postland_untested.rs	1	runs under catch_unwind, which clears its QUEUE entry
 crates/daemon/src/progress.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/provider_api.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/recovery.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/refine.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/releases/commands.rs	3	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/releases/commands.rs	4	a follow thread holds only its LockGuard, released on unwind; the older: existing before #2926, not audited
 crates/daemon/src/releases/plans.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/releases/version.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/releases/visibility.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/remote.rs	4	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/repeatred.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/report.rs	1	Rollup::refresh frees its `running` key on drop
 crates/daemon/src/second_stage.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/stable_app.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/stall.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
@@ -54,10 +60,11 @@ crates/daemon/src/suites/evidence.rs	1	existing before #2926; not audited: wrap 
 crates/daemon/src/suites/run.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/targets.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/taskcache.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/testing_pause.rs	1	the thread sets nothing itself; a schedule's claim is a ClaimGuard
 crates/daemon/src/thermal.rs	2	the sampler samples under catch_unwind and a stale reading counts as missing (#2926); the notices follower is not audited
 crates/daemon/src/triage.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/update.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/update_plan.rs	1	the update-auto body runs under guard_update (#2926)
+crates/daemon/src/update.rs	3	the replacement build is joined and its panic read as a failed build; the older: existing before #2926, not audited
+crates/daemon/src/update_plan.rs	2	the early update check sets nothing that lasts; the planned update runs under guard_update (#2926)
 crates/daemon/src/usersession.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/watch.rs	1	the watcher body is under catch_unwind with record_bug and restarts (#2926)
 crates/daemon/src/whole_every.rs	1	ClaimGuard releases the claim and RowGuard finishes the row as cut off (#2926)

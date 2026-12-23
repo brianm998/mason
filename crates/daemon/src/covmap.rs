@@ -3287,6 +3287,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 ..Default::default()
             }),
         );
+        let lease = CloseLease { d, id };
         // Maintenance class (#3121): behind test and develop work, never promoted, with a
         // guaranteed minimum runner.
         d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
@@ -3328,7 +3329,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 save_state(&dir, &st);
             }
         }
-        d.broker.lease_close(id);
+        drop(lease);
         // Many tests still pending and this run got somewhere: ask for the next one now
         // rather than at the next look. It queues as background work like this one.
         let finished = map_head(&MAP_HEAD, &file_in(&dir)).is_some_and(|h| {
@@ -3339,6 +3340,18 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
             let (d, dir) = (d.clone(), dir.clone());
             std::thread::spawn(move || pass_in(&d, dir));
         }
+    }
+}
+
+/// A map run's lease, closed however the run ends, so a panic holds no runner.
+struct CloseLease<'a> {
+    d: &'a crate::daemon::Daemon,
+    id: u64,
+}
+
+impl Drop for CloseLease<'_> {
+    fn drop(&mut self) {
+        self.d.broker.lease_close(self.id);
     }
 }
 

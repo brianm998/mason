@@ -659,7 +659,12 @@ pub fn resume_post_land(d: &Arc<Daemon>) {
         let d2 = d.clone();
         let spawned = std::thread::Builder::new()
             .name("postland-resume".into())
-            .spawn(move || resume_project(&d2, pid, landings));
+            .spawn(move || {
+                let free = || d2.landing.postland_abandon(pid);
+                crate::bg::guarded(&d2, "resuming post-land runs", free, || {
+                    resume_project(&d2, pid, landings)
+                });
+            });
         if let Ok(t) = spawned {
             d.shutdown.track(t);
         }
@@ -892,6 +897,11 @@ impl Landing {
         let q = g.postland.entry(p).or_default();
         q.pending.push((batch, commit.to_string()));
         !std::mem::replace(&mut q.running, true)
+    }
+
+    /// The runner of `p` died: the next landing starts a new one, which takes what waits.
+    fn postland_abandon(&self, p: ProjectId) {
+        self.lock().postland.entry(p).or_default().running = false;
     }
 
     /// The landings to run now, folded into one run; `None` (and the runner is done) when
@@ -15703,8 +15713,11 @@ impl Runner {
         std::thread::Builder::new()
             .name(format!("fix-race-b{}", inputs.batch_id))
             .spawn(move || {
-                leg.race_leg(&inputs, &c);
-                c.finish();
+                let d = leg.d.clone();
+                crate::bg::guarded(&d, "the fix leg of a race", || c.finish(), || {
+                    leg.race_leg(&inputs, &c);
+                    c.finish();
+                });
             })
             .map_err(|e| e.to_string())?;
         Ok(RaceLeg {
