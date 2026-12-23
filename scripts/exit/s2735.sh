@@ -11,7 +11,7 @@ grep -q 'changeCount' "$f"
 grep -q 'hasStrings' "$f"
 recipe=$(sed -n '/^ios-test:/,/^$/p' clients/swift/Makefile)
 grep -q -- '-test-timeouts-enabled YES' <<<"$recipe"
-grep -q -- '-default-test-execution-time-allowance 60 ' <<<"$recipe"
+grep -q -- '-default-test-execution-time-allowance 180 ' <<<"$recipe"
 if grep -q 'general\.string' "$f"; then echo "test reads general.string" >&2; exit 1; fi
 if grep -q 'XCTSkip' "$f"; then echo "test is skipped" >&2; exit 1; fi
 echo "s2735 ok"

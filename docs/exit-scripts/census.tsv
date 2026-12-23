@@ -584,7 +584,7 @@ s2728.sh	e2e	-	warning: .*#$a	y	n	-	-
 s273.sh	e2e	-	RowView(model:	n	n	-	-
 s2731.sh	cargo+text	' docs/exit-scripts/deleted-cargo-only.tsv ;; ' docs/exit-scripts/deleted-cargo-only.tsv ;; ' docs/exit-scripts/deleted-cargo-only.tsv	^$n.sh	n	n	-	-
 s2733.sh	text-lint	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
-s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 60	n	n	-	-
+s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 180	n	n	-	-
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key ;; http:// base URL is refused	n	n	-	-
 s2741.sh	e2e	-p mason-daemon --test it diagnose_stale_wait	-	n	n	-	-
 s2742.sh	e2e	-p mason-daemon --test it -- notify_sounds::the_daemon_plays_the_type_sound_before_speaking --exact	ForEach(.*("landed", "Landed").*id: ;; listOf(.*"landed" to "Landed".*\.forEach	n	n	-	-

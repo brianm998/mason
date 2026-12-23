@@ -41,6 +41,7 @@ const TIMERS: &[Timer] = &[
     ("env_wait", |c| vec![c.env_wait]),
     ("network_rerun", |c| vec![c.network_rerun]),
     ("network_probe", |c| vec![c.network_probe]),
+    ("outage_step", |c| vec![c.outage_step]),
     ("network_suite_hold", |c| vec![c.network_suite_hold]),
     ("network_agent_hold", |c| vec![c.network_agent_hold]),
     ("base_red_poll", |c| vec![c.base_red_poll]),
