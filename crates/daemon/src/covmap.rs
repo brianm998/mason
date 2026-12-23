@@ -2506,6 +2506,8 @@ fn covmap_spec(
         spec.shards = want.shards;
         spec.shard_lists = vec![vec![]; want.shards as usize];
         spec.partial_lists = true;
+        // A lost shard's tests stay pending; running it again only delays the map by hours.
+        spec.keep_delivered = true;
     }
     spec
 }
@@ -5050,6 +5052,7 @@ mod tests {
         );
         assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
         assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
+        assert!(spec.keep_delivered, "a lost shard does not lose the delivered ones");
         assert_eq!(results_name(3), "covmap-shard-3.kv");
         // A node runs the whole of it.
         let node = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "node");
