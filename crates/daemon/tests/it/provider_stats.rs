@@ -130,6 +130,32 @@ fn two_accounts_show_their_own_measured_figures() {
         "{text}"
     );
     assert!(text.contains("measured: 2 steps"), "{text}");
+    let out: Value =
+        serde_json::from_str(&s.mason_ok(&["provider", "stats", "--json"])).unwrap();
+    let group = |account: &str| {
+        out["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["account"] == account)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(group("prepaid")["project"], "scratch");
+    assert_eq!(group("prepaid")["firstTestGreen"], 1);
+    assert_eq!(group("other")["model"], "gpt-test");
+    assert_eq!(group("other")["effort"], "default");
+    assert_eq!(group("other")["tasks"], 2);
+    let by = s.mason_ok(&["provider", "stats", "--by", "model", "--project", "scratch"]);
+    let first = by.lines().next().unwrap_or_default();
+    assert!(
+        first.starts_with("scratch other gpt-test effort default: 2 tasks")
+            && first.ends_with("(few tasks)"),
+        "{by}"
+    );
+    assert_eq!(by.lines().count(), 2, "{by}");
+    let none = s.mason_ok(&["provider", "stats", "--by", "model", "--project", "nope"]);
+    assert!(none.contains("No developed task"), "{none}");
 
     // The landed task now also has a step on the second account and a red `test` outcome, both
     // written to the store. `view` reads the outcome, so the task is not first try.

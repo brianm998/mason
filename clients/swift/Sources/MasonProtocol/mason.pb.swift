@@ -7782,6 +7782,59 @@ public nonisolated struct Mason_V1_ProviderStats: Sendable {
 
   public var providers: [Mason_V1_ProviderMeasured] = []
 
+  /// by project, account, model and effort; /provider/stats only
+  public var groups: [Mason_V1_ProviderGroup] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// Task 3794: one (project, account, model, effort) group. A task counts for the group of its
+/// first develop session, so a later escalation takes no credit and no blame. Not a controlled
+/// comparison: the stronger models get the last rounds and the harder tasks.
+public nonisolated struct Mason_V1_ProviderGroup: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var project: String = String()
+
+  public var account: String = String()
+
+  /// the reported name, else the asked one; "unknown" when neither is known
+  public var model: String = String()
+
+  /// "default": the CLI's own
+  public var effort: String = String()
+
+  public var tasks: UInt32 = 0
+
+  public var landed: UInt32 = 0
+
+  /// of tasks, the first green-or-red test outcome was green
+  public var firstTestGreen: UInt32 = 0
+
+  public var firstTry: UInt32 = 0
+
+  public var redChecks: UInt32 = 0
+
+  public var reviewRejections: UInt32 = 0
+
+  public var hasMeanDevelop_p: Bool = false
+
+  /// develop session time per task, all its rounds
+  public var meanDevelopMs: UInt64 = 0
+
+  public var hasTokensPerLanded_p: Bool = false
+
+  /// input + output of the landed tasks' steps / landed
+  public var tokensPerLanded: UInt64 = 0
+
+  public var hasCostPerLanded_p: Bool = false
+
+  public var costPerLandedUsd: Double = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -22767,7 +22820,7 @@ nonisolated extension Mason_V1_ProviderMeasured: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ProviderStats"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}days\0\u{1}providers\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}days\0\u{1}providers\0\u{1}groups\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -22777,6 +22830,7 @@ nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtob
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularUInt32Field(value: &self.days) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.providers) }()
+      case 3: try { try decoder.decodeRepeatedMessageField(value: &self.groups) }()
       default: break
       }
     }
@@ -22789,12 +22843,121 @@ nonisolated extension Mason_V1_ProviderStats: SwiftProtobuf.Message, SwiftProtob
     if !self.providers.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.providers, fieldNumber: 2)
     }
+    if !self.groups.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.groups, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Mason_V1_ProviderStats, rhs: Mason_V1_ProviderStats) -> Bool {
     if lhs.days != rhs.days {return false}
     if lhs.providers != rhs.providers {return false}
+    if lhs.groups != rhs.groups {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Mason_V1_ProviderGroup: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ProviderGroup"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}project\0\u{1}account\0\u{1}model\0\u{1}effort\0\u{1}tasks\0\u{1}landed\0\u{3}first_test_green\0\u{3}first_try\0\u{3}red_checks\0\u{3}review_rejections\0\u{3}has_mean_develop\0\u{3}mean_develop_ms\0\u{3}has_tokens_per_landed\0\u{3}tokens_per_landed\0\u{3}has_cost_per_landed\0\u{3}cost_per_landed_usd\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.project) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.account) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.model) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.effort) }()
+      case 5: try { try decoder.decodeSingularUInt32Field(value: &self.tasks) }()
+      case 6: try { try decoder.decodeSingularUInt32Field(value: &self.landed) }()
+      case 7: try { try decoder.decodeSingularUInt32Field(value: &self.firstTestGreen) }()
+      case 8: try { try decoder.decodeSingularUInt32Field(value: &self.firstTry) }()
+      case 9: try { try decoder.decodeSingularUInt32Field(value: &self.redChecks) }()
+      case 10: try { try decoder.decodeSingularUInt32Field(value: &self.reviewRejections) }()
+      case 11: try { try decoder.decodeSingularBoolField(value: &self.hasMeanDevelop_p) }()
+      case 12: try { try decoder.decodeSingularUInt64Field(value: &self.meanDevelopMs) }()
+      case 13: try { try decoder.decodeSingularBoolField(value: &self.hasTokensPerLanded_p) }()
+      case 14: try { try decoder.decodeSingularUInt64Field(value: &self.tokensPerLanded) }()
+      case 15: try { try decoder.decodeSingularBoolField(value: &self.hasCostPerLanded_p) }()
+      case 16: try { try decoder.decodeSingularDoubleField(value: &self.costPerLandedUsd) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.project.isEmpty {
+      try visitor.visitSingularStringField(value: self.project, fieldNumber: 1)
+    }
+    if !self.account.isEmpty {
+      try visitor.visitSingularStringField(value: self.account, fieldNumber: 2)
+    }
+    if !self.model.isEmpty {
+      try visitor.visitSingularStringField(value: self.model, fieldNumber: 3)
+    }
+    if !self.effort.isEmpty {
+      try visitor.visitSingularStringField(value: self.effort, fieldNumber: 4)
+    }
+    if self.tasks != 0 {
+      try visitor.visitSingularUInt32Field(value: self.tasks, fieldNumber: 5)
+    }
+    if self.landed != 0 {
+      try visitor.visitSingularUInt32Field(value: self.landed, fieldNumber: 6)
+    }
+    if self.firstTestGreen != 0 {
+      try visitor.visitSingularUInt32Field(value: self.firstTestGreen, fieldNumber: 7)
+    }
+    if self.firstTry != 0 {
+      try visitor.visitSingularUInt32Field(value: self.firstTry, fieldNumber: 8)
+    }
+    if self.redChecks != 0 {
+      try visitor.visitSingularUInt32Field(value: self.redChecks, fieldNumber: 9)
+    }
+    if self.reviewRejections != 0 {
+      try visitor.visitSingularUInt32Field(value: self.reviewRejections, fieldNumber: 10)
+    }
+    if self.hasMeanDevelop_p != false {
+      try visitor.visitSingularBoolField(value: self.hasMeanDevelop_p, fieldNumber: 11)
+    }
+    if self.meanDevelopMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.meanDevelopMs, fieldNumber: 12)
+    }
+    if self.hasTokensPerLanded_p != false {
+      try visitor.visitSingularBoolField(value: self.hasTokensPerLanded_p, fieldNumber: 13)
+    }
+    if self.tokensPerLanded != 0 {
+      try visitor.visitSingularUInt64Field(value: self.tokensPerLanded, fieldNumber: 14)
+    }
+    if self.hasCostPerLanded_p != false {
+      try visitor.visitSingularBoolField(value: self.hasCostPerLanded_p, fieldNumber: 15)
+    }
+    if self.costPerLandedUsd.bitPattern != 0 {
+      try visitor.visitSingularDoubleField(value: self.costPerLandedUsd, fieldNumber: 16)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ProviderGroup, rhs: Mason_V1_ProviderGroup) -> Bool {
+    if lhs.project != rhs.project {return false}
+    if lhs.account != rhs.account {return false}
+    if lhs.model != rhs.model {return false}
+    if lhs.effort != rhs.effort {return false}
+    if lhs.tasks != rhs.tasks {return false}
+    if lhs.landed != rhs.landed {return false}
+    if lhs.firstTestGreen != rhs.firstTestGreen {return false}
+    if lhs.firstTry != rhs.firstTry {return false}
+    if lhs.redChecks != rhs.redChecks {return false}
+    if lhs.reviewRejections != rhs.reviewRejections {return false}
+    if lhs.hasMeanDevelop_p != rhs.hasMeanDevelop_p {return false}
+    if lhs.meanDevelopMs != rhs.meanDevelopMs {return false}
+    if lhs.hasTokensPerLanded_p != rhs.hasTokensPerLanded_p {return false}
+    if lhs.tokensPerLanded != rhs.tokensPerLanded {return false}
+    if lhs.hasCostPerLanded_p != rhs.hasCostPerLanded_p {return false}
+    if lhs.costPerLandedUsd != rhs.costPerLandedUsd {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
