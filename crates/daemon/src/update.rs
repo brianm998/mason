@@ -3139,7 +3139,33 @@ fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
     let busy: Vec<String> = live.iter().map(|b| b.project.clone()).collect();
     live.into_iter()
         .filter(|b| takeover_waits_for(b, &busy, since_ms))
+        // A batch the new daemon reopens from its record is not waited for or abandoned (#3556).
+        .filter(|b| {
+            let r = d.store.batch_resume(b.id).ok().flatten();
+            !crate::reopen::survives_restart(b, r.as_ref())
+        })
         .collect()
+}
+
+/// The running batches the new daemon reopens after this takeover, as `<project> #<id> (<phase>)`.
+fn resumed_batches(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .iter()
+        .filter(|b| {
+            let r = d.store.batch_resume(b.id).ok().flatten();
+            crate::reopen::survives_restart(b, r.as_ref())
+        })
+        .map(|b| batch_line(d, b))
+        .collect()
+}
+
+/// What a takeover says about the batches it resumes.
+fn resumed_text(resumed: &[String]) -> String {
+    if resumed.is_empty() {
+        String::new()
+    } else {
+        format!("; resumed by the new daemon from their records: {}", resumed.join(", "))
+    }
 }
 
 fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
@@ -3471,13 +3497,22 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d.landing.wait_idle_once(Duration::from_secs(1));
                 continue;
             }
+            let resumed = resumed_batches(d);
             done(d);
             crate::takeover_cost::drain_end(false, false, &[]);
+            if !resumed.is_empty() {
+                say(
+                    d,
+                    "taking over",
+                    &format!("nothing is abandoned{}", resumed_text(&resumed)),
+                );
+            }
             return finish_drain(d, cur);
         }
         let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
         crate::takeover_cost::drain_saw(&all);
+        let resumed_now = resumed_batches(d);
         let abandons = if all.is_empty() {
             "a running batch".into()
         } else {
@@ -3502,7 +3537,8 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d,
                 "taking over",
                 &format!(
-                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}{}",
+                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}{}{}",
+                    resumed_text(&resumed_now),
                     if building.is_some() { "; the replacement being built is dropped" } else { "" }
                 ),
             );
@@ -3561,8 +3597,9 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d,
                 "taking over",
                 &format!(
-                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}",
+                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}{}",
                     cap.as_secs(),
+                    resumed_text(&resumed_now),
                 ),
             );
             return finish_drain(d, cur);

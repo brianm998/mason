@@ -1,0 +1,139 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/workflows/ios.yml/runs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 101,
+      "name": "ios",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "head_branch": "v1.0-1",
+      "event": "push",
+      "created_at": "2026-12-22T10:00:00Z",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "html_url": "https://github.com/o/r/actions/runs/101",
+      "run_attempt": 1
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/runs/101/jobs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "jobs": [
+     {
+      "id": 501,
+      "name": "macOS App Store",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": [
+       {
+        "name": "Build",
+        "status": "completed",
+        "conclusion": "success"
+       },
+       {
+        "name": "Upload to TestFlight",
+        "status": "completed",
+        "conclusion": "success"
+       }
+      ]
+     },
+     {
+      "id": 502,
+      "name": "iOS App",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "steps": []
+     },
+     {
+      "id": 503,
+      "name": "macOS App",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "steps": []
+     },
+     {
+      "id": 504,
+      "name": "Server",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "steps": []
+     },
+     {
+      "id": 599,
+      "name": "Upload assets",
+      "status": "completed",
+      "conclusion": "skipped",
+      "steps": []
+     }
+    ]
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/actions/workflows/store.yml/runs",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": []
+   }
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/check-runs/502/annotations",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+    }
+   ]
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/check-runs/503/annotations",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+    }
+   ]
+  }
+ },
+ {
+  "method": "GET",
+  "url": "/check-runs/504/annotations",
+  "repeat": true,
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+    }
+   ]
+  }
+ },
+ {
+  "method": "POST",
+  "url": "/actions/runs/101/rerun-failed-jobs",
+  "response": {"status": 201, "body": {}}
+ }
+]

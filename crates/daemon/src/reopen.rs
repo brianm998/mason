@@ -192,6 +192,11 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
             ));
         }
     }
+    // A record that says why nothing was kept (forced, Update now) is the reason, whatever the
+    // phase.
+    if let Some(why) = resume.and_then(|r| r.heads.strip_prefix(SKIPPED)) {
+        return Err(format!("it was {why}, so it kept no record to resume from"));
+    }
     // A batch promoting after a red round (early landing, #1396, or a fix) holds in memory what
     // it landed and parked; a restart would lose that, so only a plain first promotion reopens.
     if b.phase == "promoting" && (b.round > 1 || !b.landed.is_empty() || !b.parked.is_empty()) {
@@ -204,9 +209,6 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
     let r = resume.ok_or(
         "it has no resume record (none was written by this or an older daemon, or it was pruned)",
     )?;
-    if let Some(why) = r.heads.strip_prefix(SKIPPED) {
-        return Err(format!("it was {why}, so it kept no record to resume from"));
-    }
     let tasks = parse_heads(&r.heads).ok_or("its resume record could not be read")?;
     Ok(Offer {
         stacked_on: split_stacked(&r.heads).0,
@@ -221,6 +223,23 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
         since_ms: now_ms,
         held_back: vec![],
     })
+}
+
+/// Pure: will the new daemon reopen this unfinished batch from its recorded state (#3556)? Such a
+/// batch is never waited for or abandoned by a self-update takeover: its runs continue in step
+/// hosts and on nodes or GitHub, and the new daemon adopts them.
+pub fn survives_restart(b: &BatchRow, resume: Option<&ResumeRow>) -> bool {
+    classify(b, resume, 0).is_ok()
+}
+
+/// Pure: the batches among `rows` that a restart reopens, as `<project> #<id> (<phase>)`.
+pub fn resumed_lines<'a>(
+    rows: impl IntoIterator<Item = (&'a BatchRow, Option<&'a ResumeRow>)>,
+) -> Vec<String> {
+    rows.into_iter()
+        .filter(|(b, r)| survives_restart(b, *r))
+        .map(|(b, _)| format!("{} #{} ({})", b.project, b.id, b.phase))
+        .collect()
 }
 
 /// Pure: may the offered batch start again, given the queue as it is (`task`, `head`)?

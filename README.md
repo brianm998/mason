@@ -53,7 +53,7 @@ and on macOS, Linux and Windows (Compose).
   limits per provider account. GitHub Issues, pull requests and Actions, Jenkins
   or any generic build system, and plain git over ssh. Device adapters for the
   iOS simulator and devices (`simctl`, `devicectl`) and Android (`adb`).
-  Optional `sandbox-exec` or `bubblewrap` sandboxing.
+  Optional `sandbox-exec` or `bubblewrap` sandboxing, off by default.
 - **Extending without forking.** Script steps, prompt packs, and process plugins
   in `.mason/extensions/` that speak versioned JSON-RPC in any language (see
   [docs/plugin-protocol.md](docs/plugin-protocol.md)). A plugin runs only after

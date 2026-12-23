@@ -304,6 +304,23 @@ fn the_outcome_names_are_the_documented_ones() {
 }
 
 #[test]
+fn a_build_whose_jobs_never_got_a_runner_files_no_fix_task() {
+    let rig = Rig::new();
+    rig.inject(
+        1,
+        Some((
+            "build",
+            "the build run ended Failed: iOS App never got a runner, on attempt 3",
+        )),
+        Some(ReleaseOutcome::FailedBeforeUpload),
+        None,
+    );
+    let done = rig.pass(on(2));
+    assert_eq!(done, fix::Done::default());
+    assert!(rig.fix_tasks().is_empty());
+}
+
+#[test]
 fn each_failure_class_raises_an_alert_and_clearing_removes_it() {
     use ReleaseOutcome as O;
     let cases = [

@@ -187,6 +187,11 @@ fn yes_runs_without_a_terminal_and_writes_the_branch_the_overlay_and_the_notes()
         "skip",
     ]));
     assert!(out.contains(SAYING), "{out}");
+    // Agents run unsandboxed unless the owner turns it on, and init says so with the line.
+    assert!(
+        out.contains("sandbox: off") && out.contains("add the line `sandbox = "),
+        "{out}"
+    );
     // The saying comes at the workflow step: after the detection, before the written files.
     assert!(
         out.find("Found a git repository").unwrap() < out.find(SAYING).unwrap()

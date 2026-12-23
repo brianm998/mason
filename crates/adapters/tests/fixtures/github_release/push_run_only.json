@@ -1,0 +1,74 @@
+[
+ {
+  "method": "GET",
+  "url": "/actions/workflows/ios.yml/runs",
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": [
+     {
+      "id": 202,
+      "name": "ios",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "head_branch": "v1.0-1",
+      "event": "push",
+      "created_at": "2026-12-20T22:00:00Z",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/o/r/actions/runs/202",
+      "run_attempt": 1
+     }
+    ]
+   }
+  },
+  "repeat": true
+ },
+ {
+  "method": "GET",
+  "url": "/actions/runs/202/jobs",
+  "response": {
+   "status": 200,
+   "body": {
+    "jobs": [
+     {
+      "id": 702,
+      "name": "stand down",
+      "status": "completed",
+      "conclusion": "success",
+      "steps": []
+     }
+    ]
+   }
+  },
+  "repeat": true
+ },
+ {
+  "method": "GET",
+  "url": "/actions/workflows/store.yml/runs",
+  "response": {
+   "status": 200,
+   "body": {
+    "workflow_runs": []
+   }
+  },
+  "repeat": true
+ },
+ {
+  "method": "GET",
+  "url": "/releases?",
+  "response": {
+   "status": 200,
+   "body": [
+    {
+     "id": 7,
+     "tag_name": "v1.0-1",
+     "name": "1.0 (build 1)",
+     "draft": true,
+     "target_commitish": "1111111111111111111111111111111111111111",
+     "assets": []
+    }
+   ]
+  },
+  "repeat": true
+ }
+]

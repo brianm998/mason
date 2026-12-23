@@ -133,3 +133,63 @@ fn each_daemon_reports_its_own_ceiling_in_the_header() {
     assert_eq!(Ctx::new(&one.d, &wo).header("").known_red_max, 1);
     assert_eq!(Ctx::new(&five.d, &wf).header("").known_red_max, 5);
 }
+
+fn exit_entry(d: &mason_daemon::Daemon, test: &str) {
+    let t = now();
+    d.store
+        .ledger_seen_red_with(
+            "exit-scripts",
+            test,
+            "base",
+            "0123456789abcdef",
+            t,
+            "e",
+            "scratch",
+            t + mason_store::KNOWN_RED_TTL_MS,
+        )
+        .unwrap();
+}
+
+fn entries(d: &mason_daemon::Daemon) -> Vec<String> {
+    d.store.ledger().unwrap().into_iter().map(|r| r.test).collect()
+}
+
+#[test]
+fn an_entry_of_a_script_deleted_from_develop_is_lifted_with_the_reason() {
+    let (s, d, t, log) = crate::debt_moot::exit_world();
+    exit_entry(&d, "s1");
+    exit_entry(&d, "s2");
+    // Added by hand, with no project recorded.
+    d.store
+        .put_quarantine("exit-scripts", "s3", "brian", now() + 3_600_000, "why", now())
+        .unwrap();
+    crate::debt_moot::delete_script(&s, "main", "s1");
+    crate::debt_moot::delete_script(&s, "main", "s3");
+    mason_daemon::suites::after_landing(&d, t);
+    assert_eq!(entries(&d), vec!["s2".to_string()]);
+    let why: Vec<_> = d
+        .store
+        .interventions(0)
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.kind == "known_red_lifted")
+        .collect();
+    assert_eq!(why.len(), 2, "{why:?}");
+    assert!(
+        why.iter()
+            .all(|i| i.reason.starts_with("script deleted from main in ")),
+        "{why:?}"
+    );
+    assert!(!log.exists(), "nothing ran");
+}
+
+#[test]
+fn an_entry_of_a_script_missing_only_on_a_task_branch_stays() {
+    let (s, d, t, _log) = crate::debt_moot::exit_world();
+    exit_entry(&d, "s1");
+    // Never on the base at all: a script still on its way there.
+    exit_entry(&d, "s9");
+    crate::debt_moot::delete_script(&s, "a-task", "s1");
+    mason_daemon::suites::after_landing(&d, t);
+    assert_eq!(entries(&d), vec!["s1".to_string(), "s9".to_string()]);
+}

@@ -3,11 +3,12 @@
 //! A test step whose only GitHub run was never polled (#2971). A poll runs in the step host, so a
 //! run never polled after `stuck_min_ms` has none behind it: `running_of` already drops it, and
 //! the restart guard allows the restart. Waiting for a health session to notice cost hours, so the
-//! sweep does it: cancel the run, mark it finished and start the step again, once per attempt. A
-//! second such run in the same attempt is left to `stuck:host`, as before.
+//! sweep does it: cancel the run, mark it finished and start the step again, once in the retry
+//! window. A second such run in that window is left to `stuck:host`, as before. A step with no
+//! run at all is [`silent_pass`]'s, which restarts it once per attempt up to [`SILENT_CAP`].
 
 use crate::daemon::Daemon;
-use mason_core::{State, TaskId};
+use mason_core::{State, StepRunId, TaskId};
 use mason_engine::World;
 use std::sync::Arc;
 
@@ -41,7 +42,7 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         if runs.is_empty() {
             continue;
         }
-        // Once per attempt: a second time is for `stuck:host`.
+        // Once in the window: a second time is for `stuck:host`.
         let before = d
             .store
             .auto_retry_reasons_since(t.id.0, since)
@@ -69,9 +70,11 @@ pub fn pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             auto: true,
             ..Default::default()
         };
+        // On the event clock, so `silent_pass` can tell which run the restart was made for.
+        let at = d.clock.stamp();
         match crate::http::retry_task_at(d, t.id.0, ask, now) {
             Ok((to, step)) => {
-                let _ = d.store.record_auto_retry(t.id.0, now, reason);
+                let _ = d.store.record_auto_retry(t.id.0, at, reason);
                 tracing::info!(task = t.id.0, ?to, %step, "restarted a test step whose GitHub run was never polled");
                 done.push(t.id.0);
             }
@@ -110,14 +113,48 @@ pub(crate) fn is_silent(live: &Option<String>, waiting: &Option<String>) -> bool
     live.is_none() && waiting.is_none()
 }
 
+/// The most silent restarts one task gets in the retry window. Past it the step is left to the
+/// health findings.
+pub const SILENT_CAP: usize = 4;
+
+/// The silent restarts of `task` in the retry window that ends at `now`.
+pub(crate) fn silent_restarts(d: &Daemon, task: u64, now: u64) -> usize {
+    let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
+    d.store
+        .auto_retry_reasons_since(task, since)
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| *r == SILENT_REASON)
+        .count()
+}
+
+/// What is known about a silent run before it is replaced, to find why it went silent: its last
+/// note, and whether it had a step host's directory and a suites directory.
+fn traces(d: &Daemon, task: TaskId, run: StepRunId) -> (String, bool, bool) {
+    let note = d.progress_of(run.0).map(|p| p.message).unwrap_or_default();
+    let prefix = format!("t{}r{}", task.0, run.0);
+    // Run 1's prefix must not match run 12's hosts.
+    let ours = |name: &str| {
+        name.strip_prefix(&prefix)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let host = std::fs::read_dir(d.cfg.hosts_dir()).is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| ours(&e.file_name().to_string_lossy()))
+    });
+    let suites = d.task_dir(task).join(format!("suites-r{}", run.0)).is_dir();
+    (note, host, suites)
+}
+
 /// Restart each testing task whose open test run is older than `stuck_min_ms` and which the
 /// restart guard finds neither live (its host silent past `host_silent`, nothing open on a node or
 /// GitHub) nor waiting (capacity, a runner, a heat-shed hold, a paused provider, approval). Once per
-/// attempt: a second silence is left to `stuck:host`. Returns the tasks restarted.
+/// attempt, and at most [`SILENT_CAP`] times per task in the retry window: past that the task is
+/// left to `stuck:host`. Returns the tasks restarted.
 pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
     let hosts = d.cfg.hosts_dir();
     let stale = d.cfg.health.limits.stuck_min_ms;
-    let since = now.saturating_sub(d.cfg.auto_retry_window.as_millis() as u64);
     let mut done = vec![];
     // A wait that has outlived twice the limit with no request behind it in the broker is not a
     // queue place (#3297): drop it, so the guard sees the step as silent.
@@ -142,11 +179,17 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
         {
             continue;
         }
-        let before = d
+        // Once per attempt: a restart recorded after this run started was made for it. The rows
+        // and the run's start are both on the event clock.
+        let this_attempt = d
             .store
-            .auto_retry_reasons_since(t.id.0, since)
+            .auto_retry_reasons_since(t.id.0, run.started_at.0.saturating_add(1))
             .unwrap_or_default();
-        if before.iter().any(|r| r == SILENT_REASON || r == REASON || r == STALE_REASON) {
+        if this_attempt
+            .iter()
+            .any(|r| r == SILENT_REASON || r == REASON || r == STALE_REASON)
+            || silent_restarts(d, t.id.0, now) >= SILENT_CAP
+        {
             continue;
         }
         let facts = crate::restartguard::facts_at(d, w, t, now);
@@ -161,10 +204,23 @@ pub fn silent_pass(d: &Arc<Daemon>, w: &World, now: u64) -> Vec<u64> {
             auto: true,
             ..Default::default()
         };
+        // Read before the restart, which replaces the run. The stamp is no later than the start
+        // of the run the restart makes.
+        let (last_note, host_file, suites_dir) = traces(d, t.id, run.id);
+        let at = d.clock.stamp();
         match crate::http::retry_task_at(d, t.id.0, ask, now) {
             Ok((to, step)) => {
-                let _ = d.store.record_auto_retry(t.id.0, now, SILENT_REASON);
-                tracing::info!(task = t.id.0, ?to, %step, "restarted a silent test step");
+                let _ = d.store.record_auto_retry(t.id.0, at, SILENT_REASON);
+                tracing::info!(
+                    task = t.id.0,
+                    ?to,
+                    %step,
+                    run = run.id.0,
+                    %last_note,
+                    host_file,
+                    suites_dir,
+                    "restarted a silent test step"
+                );
                 done.push(t.id.0);
             }
             Err((_, e)) => {

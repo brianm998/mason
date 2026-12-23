@@ -844,10 +844,38 @@ pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> 
     }
 }
 
+/// How [`start`]'s answer begins when nothing took the job and a node was merely full.
+/// It starts "no node had room", which a split run (#1252) also reads.
+const FULL: &str = "no node had room, a node is full";
+
+/// Did [`start`] give up because a node was full? Such a run waits for a slot: it is not one of
+/// the failures [`MAX_ENV_FAILS`] counts. Pure.
+fn is_full(why: &str) -> bool {
+    why.starts_with(FULL)
+}
+
+/// Is a node that `tried` leaves out full by its last poll? A full node does not accept, so
+/// [`candidates`] has none of it: beside a broken node, or alone, it is still one to wait for.
+fn full_unasked(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec, tried: &[Candidate]) -> bool {
+    let (enabled, allowed, nodes) =
+        crate::nodes::candidates_for(d, &spec.project, &spec.suite, &spec.command);
+    let only = want.and_then(crate::place::only_for);
+    enabled
+        && allowed
+        && nodes.iter().any(|n| {
+            n.usable
+                && n.covers
+                && n.free == 0
+                && only.is_none_or(|o| o == n.nid)
+                && tried.iter().all(|c| c.nid != n.nid)
+        })
+}
+
 /// Send `spec` to a node and have the job started there, leaving the record that a restart finds
 /// it by. `want`: the node the placement chose (tried first). `cwd`: the worktree the command
 /// would run in, which a snapshot is taken of. A node with no room is not a failure: the next is
-/// tried, and when none has room the run is [`Fail::Environmental`].
+/// tried, and when none takes the job the run is [`Fail::Environmental`]; [`is_full`] says whether
+/// a node was merely full.
 pub fn start(
     d: &Arc<Daemon>,
     want: Option<&str>,
@@ -861,6 +889,11 @@ pub fn start(
     let jid = NodeJobId::for_run(&spec.id);
     let cands = candidates(d, want, spec);
     if cands.is_empty() {
+        if full_unasked(d, want, spec, &cands) {
+            return Err(Fail::Environmental(format!(
+                "{FULL}: every job slot is in use"
+            )));
+        }
         return Err(Fail::Environmental("no node is taking work".into()));
     }
     let sha = crate::remote::snapshot_gated(
@@ -879,6 +912,7 @@ pub fn start(
         tracing::warn!(run = %spec.id, project = %spec.project, "base not sent: {base_ref} does not resolve here");
     }
     let mut why: Vec<String> = vec![];
+    let mut full_seen = false;
     'nodes: for c in &cands {
         // The record first: a daemon that dies from here on finds the run.
         let rec = Record {
@@ -918,6 +952,7 @@ pub fn start(
                 Ok(Started::Yes) => return Ok(rec),
                 Ok(Started::NoRoom(w)) => {
                     why.push(format!("node {}: {w}", c.name));
+                    full_seen = true;
                     continue 'nodes;
                 }
                 // The mirror lacks the commit after all: once more with the whole history.
@@ -937,10 +972,12 @@ pub fn start(
         }
     }
     let _ = std::fs::remove_file(&rec_path);
-    Err(Fail::Environmental(format!(
-        "no node had room: {}",
-        why.join("; ")
-    )))
+    let head = if full_seen || full_unasked(d, want, spec, &cands) {
+        FULL
+    } else {
+        "no node had room"
+    };
+    Err(Fail::Environmental(format!("{head}: {}", why.join("; "))))
 }
 
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
@@ -982,7 +1019,10 @@ pub fn execute(
     let mut chosen = Some(chosen_node);
     let mut failed = 0u32;
     let mut said = false;
-    let mut waiting = Waiting::new(d, &spec.id);
+    // A cell: a try ends the wait as soon as a node has the job.
+    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id));
+    // Refusals of a full node, which only slow the tries down.
+    let mut fulls = 0u32;
     // How long to leave the nodes alone after an attempt that gave nothing.
     let mut rest = Duration::ZERO;
     let mut since = std::time::Instant::now();
@@ -1012,18 +1052,31 @@ pub fn execute(
             None => no_room(d, spec),
         };
         if sent || (since.elapsed() >= rest && room.is_none()) {
-            waiting.end();
             let want = if only {
                 Some(chosen_node)
             } else {
                 chosen.take()
             };
-            match attempt(d, want, spec, cwd, base_ref, dir, stop, live) {
+            let started = || waiting.borrow_mut().end();
+            match attempt_noting(d, want, spec, cwd, base_ref, dir, stop, live, &started) {
                 Err(Fail::Environmental(why)) if is_base_failure(&why) => {
                     tracing::warn!(run = %spec.id, "{why}");
                     return Err(Fail::Error(crate::remote::env_err(&why)));
                 }
+                // The poll said a slot was free and another run had it first: a wait.
+                Err(Fail::Environmental(why)) if is_full(&why) => {
+                    if !said {
+                        said = true;
+                        tracing::info!(run = %spec.id, project = %spec.project, "waiting for a node: {why}");
+                    }
+                    waiting.borrow_mut().start(&crate::nodewait::Why::Full);
+                    // Doubling, up to 16 polls: a freed slot is not left idle for long.
+                    rest = step * (1u32 << fulls.min(4));
+                    fulls = fulls.saturating_add(1);
+                    since = std::time::Instant::now();
+                }
                 Err(Fail::Environmental(why)) => {
+                    waiting.borrow_mut().end();
                     tracing::warn!(run = %spec.id, "{why}; waiting for a node (this project has no GitHub setup)");
                     // Doubling, up to 64 polls.
                     rest = step * (1u32 << failed.min(6));
@@ -1041,7 +1094,7 @@ pub fn execute(
                 said = true;
                 tracing::info!(run = %spec.id, project = %spec.project, "waiting for a node: {}", why.text());
             }
-            waiting.start(&why);
+            waiting.borrow_mut().start(&why);
         }
         std::thread::sleep(step);
     }

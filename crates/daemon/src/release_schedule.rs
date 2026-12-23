@@ -85,7 +85,7 @@ pub fn all_specs(p: &ProjectCfg) -> Vec<Spec> {
 
 /// The facts of one train at `now` (`tz_min`: the local offset). Read from the records in the
 /// World, so a restart keeps a failed build's hold. The quiet timer is the only memory.
-pub(crate) fn facts(
+pub fn facts(
     d: &Arc<Daemon>,
     project: &ProjectCfg,
     spec: &Spec,

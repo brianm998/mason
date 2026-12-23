@@ -59,13 +59,16 @@ fn silent_step_waiting_without_a_grant_is_restarted_once() {
     // A young wait is a place in a queue: left alone.
     assert!(pass(&d, after(&d, 1)).is_empty());
     let now = after(&d, 2);
+    let snapshot = d.world().unwrap();
     assert_eq!(pass(&d, now), vec![t.0]);
     let runs = test_runs(&d, t);
     wait_for("the step to run again", 60, || {
         state_of(&d, t) == State::Testing && test_runs(&d, t) >= runs
     });
-    let _again = mason_daemon::remote_runs::waiting(&d, t.0, "test_step", "place:u");
-    assert!(pass(&d, now + 3_600_000 * 4).is_empty(), "once per attempt");
+    assert!(
+        mason_daemon::never_polled::silent_pass(&d, &snapshot, now).is_empty(),
+        "once per attempt"
+    );
 }
 
 #[test]

@@ -210,6 +210,12 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The Provider settings dialog (task #3314): open or not, the account tab, each account's
+    /// mapping view (`GET /providers/<name>/models`) and the note of the last model choice.
+    public var providerSettingsOpen = false
+    public var providerSettingsAccount = ""
+    public var providerModels: [String: Mason_V1_ProviderModelsView] = [:]
+    public var providerModelNote: String?
     /// The daemon's refusal of a click on "Move to another provider", by task: shown on that
     /// task's row until the next sidebar poll replaces it.
     public var moveRefusals: [UInt64: String] = [:]
@@ -1816,6 +1822,7 @@ public final class MonitorModel {
     public func refreshProviders() {
         raw("GET", "/providers", id: "prov-list")
         raw("GET", "/llm/routing", id: "prov-routing-get")
+        if providerSettingsOpen { refreshProviderModels() }
     }
     public func setProviderRouting(_ m: String) {
         guard canAct else { return }
@@ -2266,6 +2273,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("np-") { handleNewProject(result: r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        if r.id.hasPrefix("prov-models:") || r.id.hasPrefix("act:set_tier_model:") || r.id.hasPrefix("act:set_provider_label:") { handleProviderModels(r) }
         if r.id.hasPrefix("standing-") { handleStanding(r) }
         handleReleaseCleanup(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }

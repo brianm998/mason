@@ -188,3 +188,104 @@ fn an_open_step_debt_with_no_effect_is_closed_as_moot() {
     // The Test step's skip has an effect and is not closed here.
     assert_eq!(row(&d, b).status, "open");
 }
+
+const EXIT_SUITE: &str = r#"
+[suite.exit-scripts]
+command = "bash scripts/run-changed-exit-scripts.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+
+/// A runner that notes in `$LOG` each script it runs: the ones asked for, or all of them.
+const RUNNER: &str = r#"#!/bin/bash
+list="${MASON_EXIT_ONLY:-$(ls scripts/exit/*.sh)}"
+echo 1..$(echo $list | wc -w)
+i=0
+for p in $list; do
+  i=$((i + 1)); echo "$p" >> "$LOG"; echo "ok $i - $(basename "$p" .sh)"
+done
+"#;
+
+/// [`world`] with an exit-scripts suite and the scripts `s1`, `s2` and `s3`; `log` gets the
+/// scripts the suite runs.
+pub(crate) fn exit_world() -> (Scratch, Arc<Daemon>, TaskId, std::path::PathBuf) {
+    let (s, d, t) = world();
+    let log = s.repo.parent().unwrap().join("exit.log");
+    let runner = RUNNER.replace("$LOG", log.to_str().unwrap());
+    let def = format!("{DEF}{EXIT_SUITE}");
+    s.push_files(
+        &[
+            (".mason/mason.toml", &def),
+            ("scripts/run-changed-exit-scripts.sh", &runner),
+            ("scripts/exit/s1.sh", "true\n"),
+            ("scripts/exit/s2.sh", "true\n"),
+            ("scripts/exit/s3.sh", "true\n"),
+        ],
+        "exit scripts",
+    );
+    fetch(&s);
+    let pid = d.project_id_by_name("scratch").unwrap();
+    wait_for("the exit suite to be defined", 60, || {
+        d.current_def(pid).testing.suite("exit-scripts").is_some()
+    });
+    (s, d, t, log)
+}
+
+fn fetch(s: &Scratch) {
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+}
+
+/// Delete `scripts/exit/<id>.sh` on `branch` of the remote; `main` is the base.
+pub(crate) fn delete_script(s: &Scratch, branch: &str, id: &str) {
+    let dir = s.repo.parent().unwrap().join("pusher");
+    sh(&dir, &["pull", "-q", "origin", "main"]);
+    if branch != "main" {
+        sh(&dir, &["checkout", "-q", "-b", branch]);
+    }
+    sh(&dir, &["rm", "-q", &format!("scripts/exit/{id}.sh")]);
+    sh(&dir, &["commit", "-q", "-m", "delete a script"]);
+    sh(&dir, &["push", "-q", "origin", &format!("HEAD:{branch}")]);
+    if branch != "main" {
+        sh(&dir, &["checkout", "-q", "main"]);
+    }
+    fetch(s);
+}
+
+fn owing(d: &Arc<Daemon>, t: TaskId, owed: &str) -> u64 {
+    let id = debt(d, t, "suite:exit-scripts");
+    d.store.set_debt_owed(id, owed, &tip(d)).unwrap();
+    d.store.set_debt_landed(id, &tip(d)).unwrap();
+    id
+}
+
+#[test]
+fn a_debt_that_owes_only_deleted_scripts_closes_without_a_run() {
+    let (s, d, t, log) = exit_world();
+    let paid = owing(&d, t, "suite:exit-scripts\nexit:s1");
+    let settled = owing(&d, t, "suite:exit-scripts\nexit:s1");
+    delete_script(&s, "main", "s1");
+    let said = suites::pay(&d, paid).unwrap();
+    assert!(said.starts_with("closed as moot:"), "{said}");
+    suites::settle_debts(&d);
+    for id in [paid, settled] {
+        let r = row(&d, id);
+        assert_eq!((r.status.as_str(), r.last_result.as_str()), ("paid", "moot"));
+        assert!(r.how.contains("s1 (deleted in "), "{}", r.how);
+    }
+    assert!(!log.exists(), "nothing ran");
+}
+
+#[test]
+fn a_debt_that_also_owes_a_live_script_runs_only_that_one() {
+    let (s, d, t, log) = exit_world();
+    let id = owing(&d, t, "suite:exit-scripts\nexit:s1\nexit:s2");
+    delete_script(&s, "main", "s1");
+    let said = suites::pay(&d, id).unwrap();
+    assert!(said.starts_with("paid"), "{said}");
+    assert_eq!(row(&d, id).status, "paid");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "scripts/exit/s2.sh\n"
+    );
+}

@@ -1222,6 +1222,13 @@ fn cause_key(r: &mason_store::LedgerRow) -> String {
     }
 }
 
+/// Does `known_red_max` count the entry? An unexpired base-red one, except one the exit-script
+/// coverage job put there (task 3745): no landing caused it lately and it has a fix task, so
+/// dozens of old failures becoming visible at once must not freeze landing.
+fn counts_toward_ceiling(r: &mason_store::LedgerRow, now: u64) -> bool {
+    r.source == "base" && r.expires_at > now && r.owner != crate::exitcov_reds::LEDGER_OWNER
+}
+
 /// Unexpired base-red ledger entries per project name that count toward `known_red_max`, as
 /// `(causes, tests)`: tests sharing a fix task (or, without one, a `first_error` signature) are
 /// one cause (#3171). An entry from before the ledger kept its project is placed by
@@ -1237,7 +1244,7 @@ pub fn known_red_tally(
         Default::default();
     let mut tests: std::collections::BTreeMap<String, usize> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
-        if r.source != "base" || r.expires_at <= now {
+        if !counts_toward_ceiling(&r, now) {
             continue;
         }
         if let Some(n) = entry_project_name(d, w, &r) {
@@ -1278,7 +1285,7 @@ pub fn known_red_owed(
 ) -> std::collections::BTreeMap<String, (usize, usize)> {
     let mut out: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
-        if r.source != "base" || r.expires_at <= now {
+        if !counts_toward_ceiling(&r, now) {
             continue;
         }
         let (Some(at), Some(n)) = (owed_landed_at(w, &r), entry_project_name(d, w, &r)) else {

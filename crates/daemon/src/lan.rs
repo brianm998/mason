@@ -373,14 +373,18 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
             Err(e) => tracing::warn!("mDNS is not advertising: {e}"),
         }
     }
-    let app = router(d.clone());
+    let app = router(d.clone()).layer(axum::middleware::from_fn_with_state(
+        d.clone(),
+        crate::loop_label::label_request,
+    ));
     tracing::info!(
         port,
         bind = ?d.cfg.lan.bind,
         "masond listening on the LAN (TLS, paired devices only)"
     );
     for listener in listeners {
-        tokio::spawn(serve(listener, acceptor.clone(), app.clone()));
+        let server = serve(listener, acceptor.clone(), app.clone());
+        tokio::spawn(crate::loop_label::labelled(d.clone(), "lan-accept", server));
     }
     Ok(port)
 }
@@ -394,6 +398,10 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/pair", post(pair))
         // Open like `/pair`, and grants nothing: a code exists only after the owner allows.
         .route("/pair/request", post(crate::pair_request::request))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d)
         .merge(guarded)
 }

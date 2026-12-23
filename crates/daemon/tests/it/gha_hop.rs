@@ -72,7 +72,7 @@ pub(crate) fn ask(
         let needs = Needs {
             exclusive: false,
             amounts: units.into_iter().collect(),
-            flex: false,
+            ..Default::default()
         };
         let lease = d
             .broker

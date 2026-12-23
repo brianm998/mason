@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod confirm;
 mod debts;
 mod evidence;
 mod full;
@@ -48,6 +49,7 @@ mod ledger_group;
 mod narrow;
 mod run;
 
+pub use self::confirm::*;
 pub use self::debts::*;
 pub use self::evidence::*;
 pub use self::full::*;
@@ -303,14 +305,14 @@ impl BatchCover {
         let needs = Needs {
             exclusive: false,
             amounts: units,
-            flex: false,
+            ..Default::default()
         };
         // A whole sharded run asks for 1 to N runner units and splits into what it is granted,
         // as a task check does, so the batch (which ranks first) never waits for all N to be
         // free at once while smaller checks take the units as they free up. A bounded split
         // (`narrowed`) keeps its width cap and all its shards.
         let needs = if sharded && !suite.narrowed && suite.shards > 1 {
-            needs.flexible()
+            crate::remote::flexible_runners(d, project, None, needs)
         } else {
             needs
         };
@@ -887,7 +889,14 @@ fn run_suite_credited(
         };
     }
     let signatures: &[Signature] = &def.testing.signatures;
-    let known = crate::knownred::known_for(&d.store, &suite.name);
+    let known_red_now = crate::knownred::known_at(&d.store, &suite.name, &tree.base);
+    // The quarantines alone: what is left out of the run and excused whatever it says. The
+    // base-red entries are run, and excused by how they fail ([`ledger_red_tests`]).
+    let known: Vec<crate::knownred::Known> = known_red_now
+        .iter()
+        .filter(|k| k.base_error.is_none())
+        .cloned()
+        .collect();
     let quarantined: Vec<String> = known
         .iter()
         .filter(|_| !who.candidate)
@@ -1819,6 +1828,9 @@ fn run_suite_credited(
                         };
                         if flaky {
                             test.outcome = "flaky".into();
+                        } else if quarantined.contains(name) {
+                            // Excused whether or not the run finished (#3566).
+                            test.outcome = "excused".into();
                         } else if known_red.contains(name) {
                             test.base = "red".into();
                             test.outcome = "excused".into();
@@ -1854,6 +1866,30 @@ fn run_suite_credited(
                     &errors,
                 );
                 let fixes = format!("{fixes}{absent_note}{ledger_note}");
+                // The quarantined tests that failed, and where each one's fix is tracked.
+                let set_aside: Vec<&crate::knownred::Known> = known
+                    .iter()
+                    .filter(|k| quarantined.contains(&k.test) && failures.contains(&k.test))
+                    .collect();
+                let tracked: Vec<String> = set_aside
+                    .iter()
+                    .filter_map(|k| Some(format!("{} ({})", k.test, k.fix.as_ref()?)))
+                    .collect();
+                let fix_note = (!tracked.is_empty())
+                    .then(|| format!("{}: known red fixes: {}", suite.name, tracked.join(" ")));
+                // Said after another excuse, so a reader of the notes still sees every test set
+                // aside by a quarantine.
+                let quarantine_note = (!set_aside.is_empty()).then(|| {
+                    format!(
+                        "{}: excused, quarantined: {}",
+                        suite.name,
+                        set_aside
+                            .iter()
+                            .map(|k| k.test.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
                 match class {
                     RedClass::Environmental { signature, advice } => {
                         env_down(who, def, suite, cwd, dev.as_ref());
@@ -1918,6 +1954,8 @@ fn run_suite_credited(
                                 not_run.join(", ")
                             ));
                         }
+                        notes.extend(fix_note);
+                        notes.extend(quarantine_note);
                         SuiteRun::Done {
                             outcome: if tests.is_empty() && shard_flakes.is_empty() {
                                 SuiteOutcome::Proven
@@ -1939,16 +1977,21 @@ fn run_suite_credited(
                             fixes
                         ))
                         .chain(reuse_note.clone())
+                        .chain(fix_note)
+                        .chain(quarantine_note)
                         .collect(),
                     },
                     RedClass::Quarantined { tests } => SuiteRun::Done {
                         outcome: SuiteOutcome::Excused,
                         results: excused_results(&suite.name, &j.results),
-                        notes: vec![format!(
-                            "{}: excused, quarantined: {}",
-                            suite.name,
-                            tests.join(", ")
-                        )],
+                        notes: fix_note
+                            .into_iter()
+                            .chain(std::iter::once(format!(
+                                "{}: excused, quarantined: {}",
+                                suite.name,
+                                tests.join(", ")
+                            )))
+                            .collect(),
                     },
                     RedClass::Product {
                         tests,

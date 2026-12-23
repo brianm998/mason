@@ -1,6 +1,8 @@
 # 2675: Sandbox read policy, cleared environment; default flip and throwaway HOME deferred
 
-Status: accepted (stage s2923, task #2407)
+Status: accepted (stage s2923, task #2407). Since task #3697 the daemon fills the read lists and
+the default is settled (stays `none`): see decision 3396, which supersedes the parts of points 1 and
+3 that say otherwise.
 
 ## Context
 
