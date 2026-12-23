@@ -20,6 +20,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use toml_edit::DocumentMut;
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
@@ -30,6 +32,12 @@ pub struct Runtime {
     last_claim: Mutex<Option<u64>>,
     landed_seen: Mutex<Option<BTreeSet<u64>>>,
     ticking: Mutex<()>,
+    /// Held from taking announcements until what they carried is recorded as delivered, and by
+    /// the dispatcher while it queues one. Without it the dispatcher reads a half-recorded play
+    /// (the sound, not yet the speech) as something still to be said, and queues it again.
+    playing: Mutex<()>,
+    /// Test switch ([`after_first_record`]): run once, part way through recording a play.
+    after_first_record: Mutex<Option<Hook>>,
     /// The speech thread is at work; the next tick leaves the announcements for it.
     speaking: Arc<std::sync::atomic::AtomicBool>,
     /// Held while the alert table is brought up to date.
@@ -55,6 +63,10 @@ struct Mem {
 }
 
 impl Runtime {
+    fn playing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.playing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mem(&self) -> std::sync::MutexGuard<'_, Mem> {
         self.mem.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -65,6 +77,14 @@ pub fn refuse_writes(d: &Daemon, on: bool) {
     d.notify
         .refuse_writes
         .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Run `hook` once, between the first delivery a play records and the rest. For tests.
+pub fn after_first_record(d: &Daemon, hook: impl FnOnce() + Send + 'static) {
+    *d.notify
+        .after_first_record
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
 }
 
 fn refused(d: &Daemon) -> bool {
@@ -850,6 +870,15 @@ fn record_played(d: &Daemon, rows: &[AnnouncementRow], sound_available: bool, no
         ] {
             if on {
                 record(d, &key, since, c, dl, Ok(()), now);
+                let hook = d
+                    .notify
+                    .after_first_record
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 if delivery == "catchup" {
                     // One announcement stood for the whole history of the alert.
                     record(d, &key, since, c, Delivery::Reminder, Ok(()), now);
@@ -908,23 +937,26 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
             since_ms: a.since,
             acked: a.acked_at.is_some(),
         };
-        let mut rows = d.store.deliveries_for(&a.key, a.since).unwrap_or_default();
-        rows.extend(
-            d.notify
-                .mem()
-                .sent
-                .iter()
-                .filter(|r| r.alert == a.key && r.since == a.since)
-                .cloned(),
-        );
-        let todo = n::due(
-            &settings.routing,
-            &a.kind,
-            st,
-            &attempts(&rows),
-            now,
-            minute,
-        );
+        let due_now = || {
+            let mut rows = d.store.deliveries_for(&a.key, a.since).unwrap_or_default();
+            rows.extend(
+                d.notify
+                    .mem()
+                    .sent
+                    .iter()
+                    .filter(|r| r.alert == a.key && r.since == a.since)
+                    .cloned(),
+            );
+            n::due(
+                &settings.routing,
+                &a.kind,
+                st,
+                &attempts(&rows),
+                now,
+                minute,
+            )
+        };
+        let todo = due_now();
         if todo.is_empty() {
             continue;
         }
@@ -970,6 +1002,12 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
                 record(d, &a.key, a.since, Channel::Speech, delivery, Ok(()), now);
             }
             if sound || speech {
+                // A monitor may have played it since `todo` was read: look again, with no play
+                // half recorded.
+                let _playing = d.notify.playing();
+                let still = due_now();
+                let sound = sound && still.contains(&(Channel::Sound, delivery));
+                let speech = speech && still.contains(&(Channel::Speech, delivery));
                 let key = format!(
                     "alert:{}:{}:{}:{}{}",
                     a.key,
@@ -981,7 +1019,7 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
                 // Queuing is not delivery: it is recorded when a monitor or the daemon plays it.
                 // While the store refuses writes nothing is queued; the same line is queued,
                 // once, when writes work again.
-                if !refused(d) {
+                if (sound || speech) && !refused(d) {
                     let _ = d
                         .store
                         .enqueue_announcement(&key, &a.kind, &line, sound, speech, now);
@@ -1204,6 +1242,7 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
     if d.notify.speaking.swap(true, Ordering::SeqCst) {
         return;
     }
+    let playing = d.notify.playing();
     let taken = d
         .store
         .take_announcements(
@@ -1225,6 +1264,7 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
         d.cfg.speech_sound_player.is_some(),
         now,
     );
+    drop(playing);
     let rows = fold_for_speech(d, s, "daemon", taken, now);
     if !rows.iter().any(|r| r.speech) {
         d.notify.speaking.store(false, Ordering::SeqCst);
@@ -1550,6 +1590,7 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
     );
     let me = !muted && speaker.as_deref() == Some(client);
     let mut played: Vec<AnnouncementRow> = vec![];
+    let playing = d.notify.playing();
     let rows = if me {
         catch_up(d, &settings, now);
         let waiting = reminder_alerts(d);
@@ -1593,6 +1634,7 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
         vec![]
     };
     record_played(d, &played, true, now);
+    drop(playing);
     json!({
         "reaches_without_monitor": settings.reaches_without_monitor(),
         "speaker": me,
