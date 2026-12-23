@@ -1015,7 +1015,8 @@ fn who_names_signatures(
         {
             for s in &sigs {
                 if rules::mentions(&t.title, s)
-                    || (mine.contains(&t.id.0) && rules::mentions(&t.body, s))
+                    || ((mine.contains(&t.id.0) || t.body.contains(crate::full_causes::MARKER))
+                        && rules::mentions(&t.body, s))
                 {
                     named.entry(s.clone()).or_insert(Some(t.id.0));
                 }
