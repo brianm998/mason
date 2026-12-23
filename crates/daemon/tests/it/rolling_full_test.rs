@@ -92,6 +92,9 @@ fn world() -> (Scratch, Arc<Daemon>, ProjectId) {
         c.introspect_interval = Duration::from_secs(36_000);
     });
     let pid = *d.projects().keys().next().unwrap();
+    d.fetch_remote(pid).unwrap();
+    d.reload_definition(pid);
+    assert!(d.current_def(pid).testing.suite("checks").is_some());
     (s, d, pid)
 }
 
