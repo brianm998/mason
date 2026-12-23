@@ -110,7 +110,12 @@ struct Who {
     /// run): a failing test that belongs to them is the change's own and must pass repeated
     /// reruns, not one, to count as flaky (#2390).
     own_files: Vec<String>,
+    /// For a landing batch: where each suite's last rerun ran, for the batch's report (#3825).
+    rerun_on: RerunOn,
 }
+
+/// Per suite, when its last rerun's command ended and its `ran on` text.
+type RerunOn = Arc<Mutex<std::collections::BTreeMap<String, (u64, String)>>>;
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
 /// what is not held already (s911, decision 0904; s943, decision 0936).
@@ -487,9 +492,21 @@ impl Members {
     }
 
     /// As [`Members::stop`], and Land now stops the run too. The builds of the batch's floor
-    /// are not stopped by it (`stop` only): what lands must still build.
+    /// are not stopped by it (`stop` only): what lands must still build. Nor is the regression
+    /// set, part of the minimum every batch runs (decision 3472), unless the owner passed the
+    /// minimum by name.
     pub fn stop_running(&self, d: &Daemon, suite: &str) -> Option<String> {
-        self.stop(d, suite).or_else(|| self.land_now(d))
+        self.stop(d, suite).or_else(|| {
+            if suite == REGRESSION_SUITE && !self.minimum_bypassed(d) {
+                return None;
+            }
+            self.land_now(d)
+        })
+    }
+
+    /// Did the owner pass the minimum (own tests and regression set) for every member?
+    pub fn minimum_bypassed(&self, d: &Daemon) -> bool {
+        !self.tasks.is_empty() && self.tasks.iter().all(|t| minimum_bypassed(d, *t))
     }
 }
 
@@ -610,6 +627,29 @@ pub const LEVEL_FILE: &str = "testing-effective.txt";
 
 /// The landing flag Land now sets on a task that is already in a running batch.
 pub const LAND_NOW_RUNNING: &str = "now_running";
+
+/// The suite that runs the regression set (decision 2756).
+pub const REGRESSION_SUITE: &str = "regression";
+
+/// The intervention kind that records the owner passing the landing minimum (decision 3472).
+pub const MINIMUM_BYPASS: &str = "minimum_bypass";
+
+/// Is the task's current Land now mark one that passes the minimum? The record must be as new as
+/// the mark: a later Land now without the choice does not inherit it.
+pub fn minimum_bypassed(d: &Daemon, task: TaskId) -> bool {
+    let Ok(Some(rec)) = d.store.latest_intervention(MINIMUM_BYPASS, task.0) else {
+        return false;
+    };
+    let flag = d.store.landing_flag(task.0).ok().flatten();
+    let Some(kind @ (LAND_NOW_RUNNING | "now")) = flag.as_deref() else {
+        return false;
+    };
+    d.store
+        .landing_flag_at(task.0, kind)
+        .ok()
+        .flatten()
+        .is_some_and(|at| rec.at >= at)
+}
 
 /// Whether `suite` of the task's definition is kept on a skip (`keep_on_skip`): only a debt that
 /// names the suite itself skips it, not a step or all-tests scope.
@@ -1185,13 +1225,15 @@ fn run_suite_credited(
                 .max(hosted_from);
             note_phase(who, &suite.name, "wait", hosted_from, began, None);
             if who.task.is_none() {
-                crate::batch_suite::segment(
+                let facts = ran.step.as_ref();
+                crate::batch_suite::run_segments(
                     &d.store,
                     &who.id_prefix,
                     &suite.name,
-                    "run",
                     end.saturating_sub(began),
-                    Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
+                    facts.and_then(|s| s.run_s),
+                    facts.and_then(|s| s.total_s),
+                    ran.ran_on.as_deref().unwrap_or("ran on this Mac"),
                 );
             }
             note_phase(

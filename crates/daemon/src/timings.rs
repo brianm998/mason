@@ -477,7 +477,7 @@ pub fn facts(d: &Daemon, now: u64, about: &dyn Fn(&str) -> bool) -> Value {
         .timing_rollups_since(day0)
         .unwrap_or_default()
         .iter()
-        .filter(|r| about(&r.project))
+        .filter(|r| about(&r.project) && !r.series.starts_with(NODE_SERIES_PREFIX))
         .map(|r| {
             json!({
                 "day": r.day, "date": utc_minute(r.day).chars().take(10).collect::<String>(),

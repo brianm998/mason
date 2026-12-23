@@ -330,6 +330,8 @@ pub struct Nodes {
     io: Mutex<Option<Arc<dyn crate::node_fleet::FleetIo>>>,
     /// The first poll of the paired nodes since the start has finished (#2520).
     polled: std::sync::atomic::AtomicBool,
+    /// Each node's open load bucket (task 3826).
+    load: Mutex<crate::node_load::LoadHistory>,
 }
 
 /// How long after a start a suite waits for the first node poll before it is placed without
@@ -421,7 +423,20 @@ impl Nodes {
             inner: Mutex::new(Inner::default()),
             io: Mutex::new(None),
             polled: std::sync::atomic::AtomicBool::new(false),
+            load: Mutex::default(),
         }
+    }
+
+    /// Fold one poll into the node's load history; the samples of a bucket it ends.
+    pub(crate) fn load_add(
+        &self,
+        nid: &str,
+        at: u64,
+        v: &View,
+        here: crate::node_load::Here<'_>,
+    ) -> Vec<(String, mason_core::introspect::TimingSample)> {
+        let mut g = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        g.add(nid, at, v, here)
     }
 
     /// Run `run` found that node `nid` cannot run `key` of `project`: the node is not sent it
@@ -857,6 +872,7 @@ pub async fn poll_once(d: &Arc<Daemon>) {
             continue;
         };
         set_capacity(d, &nid, &v, cfg.lost_after_polls);
+        crate::node_load::record(d, &nid, &v);
         d.nodes.set_view(&nid, v);
         if let Some(r) = rows_again.iter().find(|r| r.nid == nid) {
             maybe_reconnect(d, &cfg, r, now_ms());
