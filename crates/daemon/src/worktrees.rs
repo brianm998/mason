@@ -333,6 +333,8 @@ pub(crate) fn run_due_setup(c: &crate::jobs::Ctx) -> Result<(), String> {
 pub enum Kind {
     Task,
     Landing,
+    /// A task's second develop attempt, `<worktree>-alt` and its branch (task 3795).
+    Alt,
 }
 
 /// What the next sweep does to an item.
@@ -676,6 +678,105 @@ fn task_item(look: &Look, t: &Task, p: &ProjectCfg) -> Item {
     }
 }
 
+/// What is left of a task's second develop attempt: its worktree and its `-alt` branch. It goes,
+/// uncommitted work and all (an attempt that was not kept is thrown away), once no develop run of
+/// the task uses it; one kept because it could not become the task's branch only after the
+/// project's keep period for a failed task.
+fn alt_item(look: &Look, t: &Task, p: &ProjectCfg) -> Item {
+    let Look {
+        d,
+        w,
+        ref hosts,
+        now,
+        ..
+    } = *look;
+    let mut name = p.worktree(&d.cfg, t.id.0).into_os_string();
+    name.push("-alt");
+    let path = PathBuf::from(name);
+    let developing = w
+        .open_run(t.id)
+        .and_then(|r| w.step_runs.get(&r))
+        .is_some_and(|r| r.step == State::Developing);
+    let winding_down = std::fs::read_to_string(marker(d, t.id, crate::attempts::OWNER_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .is_some_and(|run| d.has_job_for_run(StepRunId(run)));
+    let skipped = if developing || winding_down {
+        Some("a develop run is using it".to_string())
+    } else if hosts.contains(&t.id.0) {
+        Some("a step host is running".into())
+    } else if crate::usersession::open_of(d, t.id).is_some() {
+        Some("an owner session is open".into())
+    } else {
+        None
+    };
+    let kept = read_ms(&marker(d, t.id, crate::attempts::KEPT_FILE));
+    let due = kept == 0 || now.saturating_sub(kept) >= p.keep.failed_h.saturating_mul(HOUR_MS);
+    let action = (skipped.is_none() && due)
+        .then(|| Action::Remove("a second develop attempt that nothing uses".into()));
+    Item {
+        kind: Kind::Alt,
+        project: p.id.clone(),
+        project_id: t.project,
+        task: Some(t.id),
+        state: mason_store::state_name(t.state).to_string(),
+        path,
+        outputs: vec![],
+        action,
+        skipped,
+        idle_since_ms: t.state_entered_at.0,
+    }
+}
+
+/// The tasks of a project that have a second attempt's worktree or branch. Read from the
+/// directory and the ref files: no git.
+fn alt_tasks(d: &Daemon, p: &ProjectCfg) -> std::collections::BTreeSet<u64> {
+    let mut found = std::collections::BTreeSet::new();
+    for e in std::fs::read_dir(d.cfg.worktrees_dir().join(&p.id))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if let Some(n) = name.strip_suffix("-alt").and_then(|n| n.parse().ok()) {
+            found.insert(n);
+        }
+    }
+    let sample = p.branch(0);
+    let Some((folder, _)) = sample.rsplit_once('/') else {
+        return found;
+    };
+    let number = |branch: &str| -> Option<u64> {
+        let stem = branch.strip_suffix("-alt")?;
+        let n = stem
+            .rsplit(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        (p.branch(n) == stem).then_some(n)
+    };
+    let git_dir = p.path.join(".git");
+    for e in std::fs::read_dir(git_dir.join("refs/heads").join(folder))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        found.extend(number(&format!(
+            "{folder}/{}",
+            e.file_name().to_string_lossy()
+        )));
+    }
+    for line in std::fs::read_to_string(git_dir.join("packed-refs"))
+        .unwrap_or_default()
+        .lines()
+    {
+        if let Some(branch) = line.split_once(" refs/heads/").map(|x| x.1) {
+            found.extend(number(branch));
+        }
+    }
+    found
+}
+
 /// `<project>-b<N>` (a batch's) or `<project>-post<N>` (its post-land run): the slot, and
 /// whether it is a batch's.
 fn scratch_slot(name: &str, project: &str) -> Option<(usize, bool)> {
@@ -855,6 +956,11 @@ pub fn plan(d: &Daemon, now: u64, all_outputs: bool) -> Vec<Item> {
                 }),
             }
         }
+        for n in alt_tasks(d, p) {
+            if let Some(t) = w.tasks.get(&TaskId(n)).filter(|t| t.project == *pid) {
+                out.push(alt_item(&look, t, p));
+            }
+        }
     }
     forget_gone();
     out.extend(landing_items(d, now));
@@ -934,8 +1040,43 @@ fn act(d: &Arc<Daemon>, item: &Item, now: u64, hosts: &HashSet<u64>, pressure: b
             None => return false,
         },
         (Kind::Task, None) => return false,
+        (Kind::Alt, task) => {
+            let Ok(w) = d.world() else { return false };
+            let Some(t) = task.and_then(|t| w.tasks.get(&t)) else {
+                return false;
+            };
+            let look = Look {
+                d,
+                w: &w,
+                hosts: hosts.clone(),
+                pressure,
+                all_outputs: false,
+                now,
+                fresh: true,
+            };
+            alt_item(&look, t, p)
+        }
     };
     match (action, &current.action) {
+        (Action::Remove(why), Some(Action::Remove(_))) if item.kind == Kind::Alt => {
+            let Some(task) = item.task else { return false };
+            if item.path.exists() && to_trash(d, &item.path, now).is_err() {
+                git::remove_worktree(&p.path, &item.path);
+            }
+            let _ = git::run(&p.path, &["worktree", "prune"]);
+            let branch = format!("{}-alt", p.branch(task.0));
+            if git::branch_exists(&p.path, &branch) {
+                if let Err(e) = git::run(&p.path, &["branch", "-q", "-D", &branch]) {
+                    tracing::warn!(task = task.0, "cannot delete the branch {branch}: {e}");
+                    return false;
+                }
+            }
+            for f in [crate::attempts::OWNER_FILE, crate::attempts::KEPT_FILE] {
+                let _ = std::fs::remove_file(marker(d, task, f));
+            }
+            tracing::info!("removed {} and {branch}: {why}", item.path.display());
+            !item.path.exists()
+        }
         (Action::Remove(why), Some(Action::Remove(_))) => {
             match to_trash(d, &item.path, now) {
                 Ok(_) => {
@@ -1198,6 +1339,7 @@ fn totals_of(g: &SizesInner) -> Vec<Total> {
         let trimmed = matches!(i.action, Some(Action::Trim(_)));
         match i.kind {
             Kind::Landing => add("landing scratch", s.all, if removed { s.all } else { 0 }),
+            Kind::Alt => add("second attempt", s.all, if removed { s.all } else { 0 }),
             Kind::Task => {
                 let rest = s.all.saturating_sub(s.outputs);
                 add("task worktree", rest, if removed { rest } else { 0 });
@@ -1231,7 +1373,7 @@ fn item_json(i: &Item, s: Option<&Size>) -> Value {
         None => 0,
     });
     json!({
-        "kind": match i.kind { Kind::Task => "task", Kind::Landing => "landing" },
+        "kind": match i.kind { Kind::Task => "task", Kind::Landing => "landing", Kind::Alt => "alt" },
         "project": i.project,
         "task": i.task.map(|t| t.0),
         "state": i.state,

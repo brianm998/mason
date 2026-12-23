@@ -5273,6 +5273,21 @@ fn main() {
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }
+                    let second = &t["second_attempt"];
+                    if second.is_object() {
+                        let secs = |k: &str| second[k].as_u64().unwrap_or(0) / 1000;
+                        let silent = match second["silent_ms"].as_u64() {
+                            Some(_) => format!(", silent for {} s", secs("silent_ms")),
+                            None => String::new(),
+                        };
+                        println!(
+                            "  second attempt (run {}): {}, {} s, {} tokens{silent}",
+                            second["run"],
+                            second["state"].as_str().unwrap_or("?"),
+                            secs("elapsed_ms"),
+                            second["tokens"].as_u64().unwrap_or(0),
+                        );
+                    }
                     for n in t["owner_notes"].as_array().into_iter().flatten() {
                         println!(
                             "  owner note ({}) {}",

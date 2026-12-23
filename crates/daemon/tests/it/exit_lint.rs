@@ -257,7 +257,7 @@ rows!(
     s129_llm_holders,
     s1365_floor,
     s1365_fn_recording_github,
-    s1431_grep_q_review_steps_queue_behind,
+    s1431_chk_m_proposals_grep_q_review,
     s1431_grep_q_something_feels_slow_refused,
     s1431_grep_q_unknown_metric_refused,
     s1431_something_feels_slow_morale_is_low,

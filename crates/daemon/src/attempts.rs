@@ -4,9 +4,11 @@
 //! when it fires, which attempt is kept, and the record of what it cost. Nothing here starts
 //! anything; `jobs/forked.rs` does.
 
+use crate::daemon::Daemon;
 use crate::roundbudget::{signature, Round, SAME};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 /// The record, in the task's folder: one entry per develop run that ran two attempts.
 pub const FILE: &str = "attempts.json";
@@ -165,6 +167,208 @@ pub fn lines(dir: &Path) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// In the task's folder: the run whose second worktree `<worktree>-alt` is. Only that run's job
+/// removes it, so the job of a run that was retried never takes the next run's.
+pub(crate) const OWNER_FILE: &str = "alt-owner";
+/// In the task's folder: when a second attempt was chosen but could not become the task's
+/// branch. Its worktree and branch are kept for the project's keep period from then.
+pub(crate) const KEPT_FILE: &str = "alt-kept";
+
+/// What one attempt came to once its session ended and, for a submission, its tests did.
+/// Kept in the task's folder, so a restarted daemon neither runs nor judges it again.
+#[derive(Debug, Clone)]
+pub struct Verdict {
+    /// The submit call it ended with; `None` when it submitted nothing.
+    pub submission: Option<(String, Value)>,
+    /// The head that was judged.
+    pub head: String,
+    pub green: bool,
+    pub finished_ms: u64,
+    pub patch: String,
+    pub tokens: u64,
+    pub proposals: Vec<Value>,
+}
+
+/// What one attempt did, as the choice keeps it for the record.
+#[derive(Debug, Clone, Copy)]
+pub struct Did {
+    pub submitted: bool,
+    pub green: bool,
+    pub tokens: u64,
+}
+
+/// The attempt that was kept, written before the task's branch is changed: a daemon that stops
+/// anywhere after this finishes the same choice.
+#[derive(Debug, Clone)]
+pub struct Choice {
+    /// 0 is attempt A, 1 is attempt B.
+    pub winner: usize,
+    /// The task's branch is at the kept head already (only attempt B needs moving).
+    pub promoted: bool,
+    pub kept: Verdict,
+    pub attempts: Vec<Did>,
+    /// What the discarded attempt noticed outside the task, still worth filing.
+    pub lost_proposals: Vec<Value>,
+}
+
+impl Verdict {
+    fn to_json(&self) -> Value {
+        json!({
+            "tool": self.submission.as_ref().map(|s| &s.0),
+            "args": self.submission.as_ref().map(|s| &s.1),
+            "head": self.head,
+            "green": self.green,
+            "finished_ms": self.finished_ms,
+            "patch": self.patch,
+            "tokens": self.tokens,
+            "proposals": self.proposals,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Verdict> {
+        Some(Verdict {
+            submission: v["tool"]
+                .as_str()
+                .map(|t| (t.to_string(), v["args"].clone())),
+            head: v["head"].as_str()?.to_string(),
+            green: v["green"].as_bool()?,
+            finished_ms: v["finished_ms"].as_u64()?,
+            patch: v["patch"].as_str()?.to_string(),
+            tokens: v["tokens"].as_u64()?,
+            proposals: v["proposals"].as_array()?.clone(),
+        })
+    }
+}
+
+impl Choice {
+    fn to_json(&self) -> Value {
+        let attempts: Vec<Value> = self
+            .attempts
+            .iter()
+            .map(|a| json!({"submitted": a.submitted, "green": a.green, "tokens": a.tokens}))
+            .collect();
+        json!({
+            "winner": self.winner,
+            "promoted": self.promoted,
+            "kept": self.kept.to_json(),
+            "attempts": attempts,
+            "lost_proposals": self.lost_proposals,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Choice> {
+        let attempts = v["attempts"]
+            .as_array()?
+            .iter()
+            .map(|a| {
+                Some(Did {
+                    submitted: a["submitted"].as_bool()?,
+                    green: a["green"].as_bool()?,
+                    tokens: a["tokens"].as_u64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Choice {
+            winner: usize::try_from(v["winner"].as_u64()?).ok()?,
+            promoted: v["promoted"].as_bool()?,
+            kept: Verdict::from_json(&v["kept"])?,
+            attempts,
+            lost_proposals: v["lost_proposals"].as_array()?.clone(),
+        })
+    }
+
+    pub fn reports(&self) -> Vec<Report> {
+        self.attempts
+            .iter()
+            .zip(["A", "B"])
+            .map(|(a, name)| Report {
+                name,
+                submitted: a.submitted,
+                green: a.green,
+                tokens: a.tokens,
+            })
+            .collect()
+    }
+}
+
+fn verdict_file(dir: &Path, run: u64, name: &str) -> PathBuf {
+    dir.join(format!("attempt-verdict-r{run}-{name}.json"))
+}
+
+fn choice_file(dir: &Path, run: u64) -> PathBuf {
+    dir.join(format!("attempt-choice-r{run}.json"))
+}
+
+fn write_json(path: &Path, value: &Value) {
+    let tmp = path.with_extension("tmp");
+    let done = std::fs::write(&tmp, value.to_string()).and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = done {
+        tracing::warn!("cannot write {}: {e}", path.display());
+    }
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// `name` is `a` or `b`.
+pub fn verdict(dir: &Path, run: u64, name: &str) -> Option<Verdict> {
+    Verdict::from_json(&read_json(&verdict_file(dir, run, name))?)
+}
+
+pub fn save_verdict(dir: &Path, run: u64, name: &str, v: &Verdict) {
+    write_json(&verdict_file(dir, run, name), &v.to_json());
+}
+
+pub fn drop_verdict(dir: &Path, run: u64, name: &str) {
+    let _ = std::fs::remove_file(verdict_file(dir, run, name));
+}
+
+pub fn choice(dir: &Path, run: u64) -> Option<Choice> {
+    Choice::from_json(&read_json(&choice_file(dir, run))?)
+}
+
+pub fn save_choice(dir: &Path, run: u64, c: &Choice) {
+    write_json(&choice_file(dir, run), &c.to_json());
+}
+
+/// The second attempt while its round runs, for `mason task show`.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub run: u64,
+    /// "waiting for a session", "working", "testing", "green" or "red".
+    pub state: &'static str,
+    pub since_ms: u64,
+    pub silent_ms: Option<u64>,
+    /// Tokens so far, by output stream (each figure is the stream's own running total).
+    pub streams: HashMap<String, u64>,
+    /// Tokens of sessions that ended before a restart.
+    pub earlier_tokens: u64,
+}
+
+/// Change the live entry of `task`'s second attempt, if it has one for `run`.
+pub(crate) fn live_update(d: &Daemon, task: u64, run: u64, f: impl FnOnce(&mut Live)) {
+    let mut m = d.second_attempts.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = m.get_mut(&task).filter(|l| l.run == run) {
+        f(l);
+    }
+}
+
+/// `second_attempt` in the task's JSON: `null` when no second attempt is running.
+pub fn view(d: &Daemon, task: u64, now_ms: u64) -> Value {
+    let m = d.second_attempts.lock().unwrap_or_else(|e| e.into_inner());
+    m.get(&task).map_or(Value::Null, |l| {
+        json!({
+            "run": l.run,
+            "state": l.state,
+            "since_ms": l.since_ms,
+            "elapsed_ms": now_ms.saturating_sub(l.since_ms),
+            "tokens": l.earlier_tokens + l.streams.values().sum::<u64>(),
+            "silent_ms": l.silent_ms,
+        })
+    })
 }
 
 #[cfg(test)]

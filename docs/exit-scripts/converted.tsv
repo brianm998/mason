@@ -95,7 +95,7 @@ s1431.sh	18	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_a
 s1431.sh	19	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
 s1431.sh	20	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
 s1431.sh	21	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
-s1431.sh	22	row	s1431_grep_q_review_steps_queue_behind
+s1431.sh	22	row	s1431_chk_m_proposals_grep_q_review
 s1431.sh	22	row	s1431_grep_q_something_feels_slow_refused
 s1431.sh	22	row	s1431_grep_q_unknown_metric_refused
 s1431.sh	22	row	s1431_something_feels_slow_morale_is_low

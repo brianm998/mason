@@ -272,6 +272,16 @@ pub struct StepReport {
 }
 
 impl StepReport {
+    /// A report that says only how a session ended: for one whose result was kept on disk
+    /// across a restart, where the session itself is not followed again.
+    pub fn ended(end: StepEnd, proposals: Vec<Value>) -> StepReport {
+        StepReport {
+            end,
+            proposals,
+            ..StepReport::empty()
+        }
+    }
+
     fn empty() -> StepReport {
         StepReport {
             end: StepEnd::Failed(FailReason::NoResult { nudges: 0 }),

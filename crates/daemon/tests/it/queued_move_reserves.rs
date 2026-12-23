@@ -180,6 +180,7 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
         shard_lists: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 1,
         width: 0,
         first: vec![],

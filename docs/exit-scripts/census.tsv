@@ -119,7 +119,6 @@ s131.sh	cargo+text	"$@" 2>&1) ;; run -p mason-landing audit ;; run -p mason-land
 s1315.sh	e2e	-p mason-daemon --test it suite_builds::exit_scripts_ 2>&1) || ! grep 'test result: ok. 2 passed' <<<"$out"; then	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s132.sh	e2e	-	app_icon_macos.png	n	n	-	-
 s1321.sh	cargo-manifest	-p mason-core -- stuck_long_does_not_count_capacity_waits a_pool_wait_past_the_limit_is_stuck_wait_only the_seventh_chec	-	n	n	-	-
-s1323.sh	cargo-manifest	-p mason-daemon --test it -- nightly_no_narrow_gate::	-	n	n	cargo suite (cargo-only.sh)	marked cargo-only
 s1325.sh	cargo-manifest	-p mason-daemon --test nodes -- a_cancelled_job_is_run_again_here_and_the_node_cleans_up a_check_in_flight_is_listed_und	-	n	n	-	-
 s133.sh	e2e	-	compile .* 1/2 in use ;; source loadavg ;; no gate now ;; ^  cpu ;; compile waiting: CPU 100% > 50% ;; "source": "loadavg" ;; "failed_reads" ;; cpu reading failed	y	n	-	-
 s1334.sh	cargo+text	-p mason-daemon --test it suite_builds -- --quiet	folded = Some(b.clone()) ;; s.build = folded.clone()	n	n	-	-
@@ -375,7 +374,7 @@ s2218.sh	e2e	-	-	y	n	-	-
 s2219.sh	e2e	run sub sub ;; run cred cred	claude_bin of project p ;; ^ran ;; ^ANTHROPIC_API_KEY=sk-from-env-file	n	n	-	cargo via helper function
 s2220.sh	e2e	-	serving: #[0-9] ;; serving: #[0-9]	y	n	-	-
 s2221.sh	e2e	-	testHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads ;; zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads ;; tileDoubleClicked(state: state) ;; model.tileDoubleClicked(state) ;; $t.*passed ;; zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads	n	n	-	-
-s2222.sh	e2e	)" ]; do ;; )"	re-checking ;; develop moved ( ;; ; re-checking ;; re-checking ;; stopped moving	y	n	-	sources scripts/lib
+s2222.sh	e2e	)" ]; do ;; )" ] || fail "the record stopped saying what the run does"	stopped moving	y	n	-	sources scripts/lib
 s2225.sh	e2e	-	^[0-9]+\. prepaid  ;; waiting ;; ^[0-9]+\. prepaid	y	n	-	-
 s2226.sh	e2e	-	ForEach(card.serving) ;; a.account == b.account ;; Account:  ;; $t.*passed	n	n	-	-
 s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; SidebarCard.pieces(row, model.accountCount ;; account = ProviderServing.rowLabel(r, accounts) ;; p.account?.let { Text(it ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row)	n	n	-	-

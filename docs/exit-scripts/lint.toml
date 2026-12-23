@@ -346,9 +346,9 @@ must_contain = 'fn recording_github'
 reason = 'from s1365.sh: crates/daemon/tests/it/landing.rs has what that stage required'
 
 [[row]]
-id = "s1431_grep_q_review_steps_queue_behind"
+id = "s1431_chk_m_proposals_grep_q_review"
 glob = 'scripts/exit/s22.sh'
-must_contain = "grep -q 'Review steps queue behind develop'"
+must_contain = "chk=$(m proposals); grep -q 'Review steps queue behind develop' <<<\"$chk\""
 reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
 
 [[row]]

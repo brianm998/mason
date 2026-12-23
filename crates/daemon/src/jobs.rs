@@ -215,6 +215,8 @@ pub struct Ctx {
     pub(crate) alt: bool,
     /// Tokens its sessions have reported.
     pub(crate) spent: AtomicU64,
+    /// The second attempt's session was found again after a daemon restart.
+    pub(crate) found_again: AtomicBool,
 }
 
 impl Ctx {
@@ -793,6 +795,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         cause: Default::default(),
         alt: false,
         spent: Default::default(),
+        found_again: Default::default(),
     })
 }
 
@@ -7808,19 +7811,22 @@ fn agent_job(c: &Ctx) {
         parks: true,
     };
     // After a repeated red, two attempts beside each other (task 1392; off by default). Not
-    // for a round about a conflict.
-    if kind == StepKind::Develop
-        && c.state == State::Developing
-        && !review_task
-        && conflicts.is_none()
-        && forked::wanted(c, &dir)
-    {
-        // Two attempts start new sessions: the waits a recovered step skipped come first.
-        if recovering(c) && waits_after_recovery(c).is_err() {
-            return;
+    // for a round about a conflict. A round that already began as two, or already chose, goes
+    // on as that after a restart, whatever the settings and the base say by then.
+    if kind == StepKind::Develop && c.state == State::Developing && !review_task {
+        if let Some(choice) = crate::attempts::choice(&dir, c.run.0) {
+            return forked::finish(c, kind, choice, None);
         }
-        if let Some(alt) = forked::open(c) {
-            return forked::run(c, alt, &input);
+        let resumed = forked::started(c);
+        if resumed || (conflicts.is_none() && forked::wanted(c, &dir)) {
+            // Two attempts start new sessions: the waits a recovered step skipped come first.
+            // A resumed round leaves them to the session that finds no live one.
+            if !resumed && recovering(c) && waits_after_recovery(c).is_err() {
+                return;
+            }
+            if let Some(alt) = forked::open(c) {
+                return forked::run(c, alt, &input, resumed);
+            }
         }
     }
     let Some(done) = run_session(c, &input, &dir) else {
@@ -8381,6 +8387,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             let alt = c.alt;
             Arc::new(move |ms| {
                 if alt {
+                    crate::attempts::live_update(&d, task, run, |l| l.silent_ms = ms);
                     return;
                 }
                 let mut m = d.silent.lock().unwrap_or_else(|e| e.into_inner());
@@ -8416,7 +8423,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // The task's budget, enforced while the session runs (task 2416): alt sessions count too.
     let budget_guard = crate::task_budget::Guard::for_task(&c.d, c.task);
     {
-        let (d, run, alt) = (c.d.clone(), c.run, c.alt);
+        let (d, run, alt, task) = (c.d.clone(), c.run, c.alt, c.task.0);
         let guard = budget_guard.clone();
         let api = c.d.accounts.iter().any(|a| {
             a.name == c.project.account && matches!(a.billing, crate::providers::Billing::Api)
@@ -8424,6 +8431,11 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.on_tokens = Some(Arc::new(move |stream, t| {
             guard.watch(&d, stream, t);
             if alt {
+                let used = [t.input, t.output, t.cache_read, t.cache_create];
+                let used = used.iter().flatten().sum();
+                crate::attempts::live_update(&d, task, run.0, |l| {
+                    l.streams.insert(stream.to_string(), used);
+                });
                 return;
             }
             d.progress_tokens(
@@ -8483,16 +8495,23 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     spec.detach = Some(Arc::new(move || shutdown.stopped()));
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let recovered = !c.alt
-        && c.d
-            .recovered
+    let recovered = if c.alt {
+        c.found_again.load(Ordering::SeqCst)
+    } else {
+        c.d.recovered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&c.run)
-            .is_some();
+            .is_some()
+    };
     let first = match adapter.reattach(&key, spec.clone()) {
         Ok(Some(mut h)) => {
-            if recovered && lease_after_recovery(c).is_err() {
+            // A second attempt takes its slot back beside the first's. Its session is running,
+            // so a held account does not stop it.
+            if recovered && c.alt {
+                forked::alt_lease(c, &|| still_open(c));
+            }
+            if recovered && !c.alt && lease_after_recovery(c).is_err() {
                 // Moved while it waited at its account's limit: the recovered session is
                 // stopped and the step starts again on the other account, in the same worktree,
                 // with the hand-off note.
@@ -8516,12 +8535,14 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 }
                 None => rec.write(c, "reattach", &spec),
             }
-            crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            if !c.alt {
+                crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            }
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {
             // No live session to go back to: a launch, after the waits a new step has.
-            if recovered && waits_after_recovery(c).is_err() {
+            if recovered && !c.alt && waits_after_recovery(c).is_err() {
                 start_elsewhere(c);
                 contract.shutdown();
                 return None;

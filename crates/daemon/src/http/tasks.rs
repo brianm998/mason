@@ -213,6 +213,7 @@ fn task_json(d: &Daemon, w: &World, t: &Task, detail: bool) -> Value {
         v["task_budget"] = crate::task_budget::view(d, t.id);
         v["blocked"] = json!(crate::jobs::blocked_connections(&d.task_dir(t.id)));
         v["send_backs"] = json!(crate::roundbudget::lines(&d.task_dir(t.id)));
+        v["second_attempt"] = crate::attempts::view(d, t.id.0, crate::daemon::now_ms());
         v["priority"] = json!(format!("{:?}", t.priority).to_lowercase());
         // Where each test step's time went, per suite and phase (#1587).
         v["step_phases"] = json!(d
