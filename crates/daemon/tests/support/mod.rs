@@ -895,6 +895,8 @@ impl Scratch {
         // A batch held for want of a network looks again after this long (15 s in production);
         // tests that hold one would wait it out (#2890).
         c.network_probe = Duration::from_millis(200);
+        // A push that meets no network is tried again after this long (30 s in production).
+        c.outage_step = Duration::from_millis(200);
         c
     }
 

@@ -19,6 +19,7 @@
 use crate::covmap::{hash_text, CoverageMap};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::Path;
 
 /// One workspace package, as far as test selection needs it.
@@ -775,7 +776,7 @@ fn compress(names: &BTreeSet<String>, all: &BTreeSet<&str>) -> BTreeSet<String> 
     }
     for t in all {
         if let Some((m, _)) = t.split_once("::") {
-            if names.iter().any(|n| t.contains(n.as_str())) {
+            if picked_by(names, t) {
                 by_mod.entry(m).or_default().0 += 1;
             }
         }
@@ -825,6 +826,7 @@ fn fold(
 /// `fold`, but a prefix may also match unpicked tests while the prefixes in use together add at
 /// most `max_extra` of them (cheapest first). Returns the list, the prefixes used and the
 /// unpicked tests the list now runs.
+#[cfg(test)]
 fn fold_inexact(
     names: &BTreeSet<String>,
     picked: &BTreeSet<String>,
@@ -832,11 +834,14 @@ fn fold_inexact(
     max: usize,
     max_extra: usize,
 ) -> Option<(BTreeSet<String>, usize, usize)> {
-    let hit: Vec<&str> = all
-        .iter()
-        .copied()
-        .filter(|t| picked.iter().any(|n| picks(n, t)))
-        .collect();
+    fold_with(names, &fold_candidates(picked, all), max, max_extra)
+}
+
+/// The module prefixes a fold may use, cheapest first: (the unpicked tests it runs, its length,
+/// the prefix). Among equals the shorter (higher-level) prefix saves more.
+fn fold_candidates(picked: &BTreeSet<String>, all: &BTreeSet<&str>) -> Vec<(usize, usize, String)> {
+    let (hit, rest): (Vec<&str>, Vec<&str>) =
+        all.iter().copied().partition(|t| picked_by(picked, t));
     let mut cands: BTreeSet<String> = BTreeSet::new();
     for t in &hit {
         let parts: Vec<&str> = t.split("::").collect();
@@ -844,48 +849,59 @@ fn fold_inexact(
             cands.insert(format!("{}::", parts[..i].join("::")));
         }
     }
-    let hit_set: BTreeSet<&str> = hit.iter().copied().collect();
     let mut ranked: Vec<(usize, usize, String)> = cands
         .into_iter()
         .map(|c| {
-            let extra = all
-                .iter()
-                .filter(|t| picks(&c, t) && !hit_set.contains(**t))
-                .count();
+            let extra = rest.iter().filter(|t| picks(&c, t)).count();
             (extra, c.len(), c)
         })
         .collect();
-    // Fewest extra tests first; among equals the shorter (higher-level) prefix saves more.
-    // A prefix that matches a test the list does not pick is never used.
-    ranked.retain(|(extra, _, _)| *extra <= max_extra);
     ranked.sort();
-    let extra_of: BTreeMap<String, usize> =
-        ranked.iter().map(|(e, _, c)| (c.clone(), *e)).collect();
+    ranked
+}
+
+/// The strings of `set` that start with `prefix`: they sit together in its order.
+fn starting_with<'a>(
+    set: &'a BTreeSet<String>,
+    prefix: &'a str,
+) -> impl Iterator<Item = &'a String> {
+    let from = (Bound::Included(prefix), Bound::Unbounded);
+    set.range::<str, _>(from)
+        .take_while(move |n| n.starts_with(prefix))
+}
+
+/// [`fold_inexact`] over candidates already ranked, so that one ranking serves every budget.
+fn fold_with(
+    names: &BTreeSet<String>,
+    ranked: &[(usize, usize, String)],
+    max: usize,
+    max_extra: usize,
+) -> Option<(BTreeSet<String>, usize, usize)> {
     let mut cur = names.clone();
-    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut chars = filter_chars(&cur);
+    // The prefixes in use, and the unpicked tests each runs.
+    let mut used: BTreeMap<&str, usize> = BTreeMap::new();
     let mut extra_total = 0usize;
-    for (_, _, c) in ranked {
-        if filter_chars(&cur) <= max {
+    // A prefix that runs more than `max_extra` unpicked tests is never used.
+    for (extra, _, c) in ranked.iter().take_while(|r| r.0 <= max_extra) {
+        if chars <= max {
             break;
         }
-        if used.iter().any(|u| c.starts_with(u.as_str())) {
+        // Already under a prefix in use.
+        if (0..=c.len()).any(|i| c.get(..i).is_some_and(|u| used.contains_key(u))) {
             continue;
         }
-        let covered: Vec<String> = cur
-            .iter()
-            .filter(|n| n.starts_with(c.as_str()))
-            .cloned()
-            .collect();
+        let covered: Vec<String> = starting_with(&cur, c).cloned().collect();
         let saved: usize = covered.iter().map(|n| n.len() + 1).sum();
         if saved <= c.len() + 1 {
             continue;
         }
-        let nested: usize = used
-            .iter()
-            .filter(|u| u.starts_with(c.as_str()))
-            .map(|u| extra_of[u])
-            .sum();
-        let new_total = extra_total - nested + extra_of[&c];
+        let nested: Vec<(&str, usize)> = used
+            .range::<str, _>((Bound::Included(c.as_str()), Bound::Unbounded))
+            .take_while(|(u, _)| u.starts_with(c.as_str()))
+            .map(|(u, e)| (*u, *e))
+            .collect();
+        let new_total = extra_total - nested.iter().map(|n| n.1).sum::<usize>() + extra;
         if new_total > max_extra {
             continue;
         }
@@ -894,10 +910,13 @@ fn fold_inexact(
             cur.remove(&n);
         }
         cur.insert(c.clone());
-        used.retain(|u| !u.starts_with(c.as_str()));
-        used.insert(c);
+        chars = chars - saved + c.len() + 1;
+        for (u, _) in nested {
+            used.remove(u);
+        }
+        used.insert(c, *extra);
     }
-    (filter_chars(&cur) <= max).then_some((cur, used.len(), extra_total))
+    (chars <= max).then_some((cur, used.len(), extra_total))
 }
 
 /// Fold a list that is too long for one run so that it splits into at most `MAX_FILTER_RUNS`
@@ -910,10 +929,11 @@ fn fold_to_runs(
     all: &BTreeSet<&str>,
     spare: usize,
 ) -> Option<(BTreeSet<String>, usize, usize)> {
+    let ranked = fold_candidates(picked, all);
     for max_extra in [0, spare] {
         let mut budget = MAX_FILTER_CHARS * MAX_FILTER_RUNS;
         for _ in 0..8 {
-            if let Some(r) = fold_inexact(names, picked, all, budget, max_extra) {
+            if let Some(r) = fold_with(names, &ranked, budget, max_extra) {
                 if split_filters(&r.0).len() <= MAX_FILTER_RUNS {
                     return Some(r);
                 }
@@ -959,6 +979,12 @@ fn split_filters(names: &BTreeSet<String>) -> Vec<Vec<&str>> {
 /// Does libtest's filter `f` pick test `t`? A filter is a substring of the full name.
 fn picks(f: &str, t: &str) -> bool {
     t.contains(f)
+}
+
+/// Does any of `filters` pick test `t`? Most filters are whole test names, so `t` is looked up
+/// before the list is walked: thousands of tests against thousands of filters are asked.
+fn picked_by(filters: &BTreeSet<String>, t: &str) -> bool {
+    filters.contains(t) || filters.iter().any(|f| picks(f, t))
 }
 
 /// The affected test targets for `changed` paths, by the coverage map `cov` where it knows and
@@ -1484,7 +1510,7 @@ pub(crate) fn select_inner(
                 .collect();
             // A test counts for the first cause that picked it: these two only for what the
             // diff's own picks did not already name.
-            let named_already = |a: &Acc, t: &str| a.names.iter().any(|n| picks(n, t));
+            let named_already = |a: &Acc, t: &str| picked_by(&a.names, t);
             let fresh: Vec<String> = pending
                 .iter()
                 .filter(|t| !named_already(a, t))
@@ -1523,7 +1549,7 @@ pub(crate) fn select_inner(
             let unmeasured = unmeasured_tests(c, id, p, files, read, &dirs);
             let fresh: Vec<String> = unmeasured
                 .into_iter()
-                .filter(|t| !a.names.iter().any(|n| picks(n, t)))
+                .filter(|t| !picked_by(&a.names, t))
                 .collect();
             a.names.extend(fresh.iter().cloned());
             a.because(NEVER_MEASURED, fresh);
@@ -1538,7 +1564,7 @@ pub(crate) fn select_inner(
                 continue;
             }
             for (t, r) in &a.extras {
-                if !a.names.iter().any(|n| picks(n, t)) {
+                if !picked_by(&a.names, t) {
                     all.push((id.clone(), t.clone(), *r));
                 }
             }
@@ -1594,7 +1620,7 @@ pub(crate) fn select_inner(
             cov.map_or_else(BTreeSet::new, |c| c.tests_of_bin(id).collect());
         let n_picked = all_tests
             .iter()
-            .filter(|t| a.names.iter().any(|n| picks(n, t)))
+            .filter(|t| picked_by(&a.names, t))
             .count();
         let mut causes: Vec<(String, usize)> = a
             .why
@@ -1606,7 +1632,7 @@ pub(crate) fn select_inner(
                 } else {
                     all_tests
                         .iter()
-                        .filter(|t| filters.iter().any(|f| picks(f, t)))
+                        .filter(|t| picked_by(filters, t))
                         .count()
                 };
                 (cause.clone(), n)
@@ -1622,12 +1648,12 @@ pub(crate) fn select_inner(
             causes,
             tests: all_tests
                 .iter()
-                .filter(|t| a.names.iter().any(|n| picks(n, t)))
+                .filter(|t| picked_by(&a.names, t))
                 .map(|t| {
                     let mut why: Vec<String> = a
                         .why
                         .iter()
-                        .filter(|(_, fs)| fs.iter().any(|f| picks(f, t)))
+                        .filter(|(_, fs)| picked_by(fs, t))
                         .map(|(c, _)| c.clone())
                         .collect();
                     if why.is_empty() {
@@ -4143,6 +4169,114 @@ mod tests {
         assert!(
             fold_inexact(&squeezed, &picked, &all, MAX_FILTER_CHARS * MAX_FILTER_RUNS, 1).is_none()
         );
+    }
+
+    /// [`fold_inexact`] written the plain way, as it was before it was made fast: every name
+    /// against every filter, and the list measured again at every step.
+    fn plain_fold(
+        names: &BTreeSet<String>,
+        picked: &BTreeSet<String>,
+        all: &BTreeSet<&str>,
+        max: usize,
+        max_extra: usize,
+    ) -> Option<(BTreeSet<String>, usize, usize)> {
+        let hit: BTreeSet<&str> = all
+            .iter()
+            .copied()
+            .filter(|t| picked.iter().any(|n| picks(n, t)))
+            .collect();
+        let mut ranked: Vec<(usize, usize, String)> = hit
+            .iter()
+            .flat_map(|t| t.match_indices("::").map(|(i, _)| t[..i + 2].to_string()))
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .map(|c| {
+                let extra = all
+                    .iter()
+                    .filter(|t| picks(&c, t) && !hit.contains(**t))
+                    .count();
+                (extra, c.len(), c)
+            })
+            .filter(|r| r.0 <= max_extra)
+            .collect();
+        ranked.sort();
+        let mut cur = names.clone();
+        let mut used: BTreeMap<String, usize> = BTreeMap::new();
+        for (extra, _, c) in ranked {
+            if filter_chars(&cur) <= max {
+                break;
+            }
+            let covered: Vec<String> = cur.iter().filter(|n| n.starts_with(&c)).cloned().collect();
+            let saved: usize = covered.iter().map(|n| n.len() + 1).sum();
+            let others: usize = used
+                .iter()
+                .filter(|(u, _)| !u.starts_with(&c))
+                .map(|(_, e)| *e)
+                .sum();
+            if used.keys().any(|u| c.starts_with(u.as_str()))
+                || saved <= c.len() + 1
+                || others + extra > max_extra
+            {
+                continue;
+            }
+            for n in covered {
+                cur.remove(&n);
+            }
+            cur.insert(c.clone());
+            used.retain(|u, _| !u.starts_with(&c));
+            used.insert(c, extra);
+        }
+        let total = used.values().sum();
+        (filter_chars(&cur) <= max).then_some((cur, used.len(), total))
+    }
+
+    #[test]
+    fn a_fold_gives_what_the_plain_fold_gives() {
+        // Nested modules of several sizes, names that are substrings of other names, and picks
+        // that are whole names, module prefixes and bare parts of names.
+        let mut tests = synthetic(12, 3, 9);
+        tests.extend(synthetic(3, 2, 4).iter().map(|t| format!("outer::{t}")));
+        tests.extend(["top_level".to_string(), "outer::lonely".to_string()]);
+        let all: BTreeSet<&str> = tests.iter().map(String::as_str).collect();
+        let picks_of: [BTreeSet<String>; 3] = [
+            tests.iter().cloned().collect(),
+            tests
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 7 != 0)
+                .map(|(_, t)| t.clone())
+                .collect(),
+            tests
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 == 0)
+                .map(|(_, t)| t.clone())
+                .chain(["outer::".to_string(), "lonely".to_string()])
+                .collect(),
+        ];
+        let (mut folded, mut refused) = (0, 0);
+        for picked in &picks_of {
+            for names in [picked.clone(), compress(picked, &all)] {
+                let full = filter_chars(&names);
+                for max in [20, full / 20, full / 5, full / 2, full - 1, full] {
+                    for extra in [0, 1, 7, 40, tests.len()] {
+                        let want = plain_fold(&names, picked, &all, max, extra);
+                        assert_eq!(
+                            fold_inexact(&names, picked, &all, max, extra),
+                            want,
+                            "max {max}, extra {extra}"
+                        );
+                        match want {
+                            Some((_, n, _)) if n > 0 => folded += 1,
+                            None => refused += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // The inputs reach both ends: folds that succeed and lists that cannot fit.
+        assert!(folded > 20 && refused > 20, "{folded} {refused}");
     }
 
     /// `shapes.rs` of the by-item tests: a struct `Cfg`, `area` naming it, and `helper` that does
