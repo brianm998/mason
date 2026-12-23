@@ -47,6 +47,8 @@ pub struct Rows {
     pub debts_made: Vec<(String, u64)>,
     /// (project, paid at) of each debt paid in the window (F2).
     pub debts_paid: Vec<(String, u64)>,
+    /// The landing batches open at some time in the window, with what each stored (s3759).
+    pub landing: Vec<crate::report_landing::BatchObs>,
 }
 
 /// One diagnosis as the per-cause counts read it.
@@ -128,6 +130,8 @@ pub struct Collector {
     sent_back_runs: BTreeSet<u64>,
     /// (project, class, stage) -> each step run's time inside the window, in ms (F2).
     runs_ms: BTreeMap<(String, String, String), Vec<u64>>,
+    /// Each land step run inside the window (s3759).
+    lands: Vec<crate::report_landing::LandStep>,
 }
 
 impl Collector {
@@ -271,6 +275,14 @@ impl Collector {
     fn note_run(&mut self, task: &TaskId, run: &mason_core::StepRun, end: u64) {
         let (lo, hi) = (run.started_at.0.max(self.from), end.min(self.to));
         if hi > lo {
+            if run.step == State::Landing {
+                self.lands.push(crate::report_landing::LandStep {
+                    project: self.project_of(task),
+                    task: task.0,
+                    from: lo,
+                    to: hi,
+                });
+            }
             let key = (
                 self.project_of(task),
                 format!("{:?}", run.step).to_lowercase(),
@@ -386,7 +398,9 @@ impl Collector {
             .map(|(_, n)| *n)
             .collect();
         let open_n = rows.open_debts.iter().filter(|(p, _)| in_p(p)).count();
+        let landing = crate::report_landing::section(&self.lands, &rows.landing, project, to);
         json!({
+            "landing": landing,
             "runner_hours": runner_hours,
             "stage_times": stage_times,
             "batch_size": {"batches": sizes.len(), "tasks": sizes.iter().sum::<u64>(),
@@ -603,10 +617,18 @@ const ROLLUP_TTL_MS: u64 = 60_000;
 impl Rollup {
     /// Make the answer for `key` now, on this thread, and keep it.
     pub fn refresh(&self, key: &str, make: impl FnOnce() -> Value) -> Value {
+        // Freed however `make` ends: a panic must not keep the key from being refreshed again.
+        struct Running<'a>(&'a Rollup, &'a str);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.running.remove(self.1);
+            }
+        }
+        let _running = Running(self, key);
         let v = make();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.done.insert(key.to_string(), (now_ms(), v.clone()));
-        g.running.remove(key);
         v
     }
 
@@ -690,6 +712,7 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
         .collect();
     let all_debts = d.store.debts(None, false).unwrap_or_default();
     let rows = Rows {
+        landing: crate::report_landing::read(&d.store, project, from, to),
         diagnoses,
         interventions: d
             .store

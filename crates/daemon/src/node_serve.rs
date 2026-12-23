@@ -283,6 +283,36 @@ pub fn node_id(data_dir: &Path) -> std::io::Result<String> {
     Ok(id)
 }
 
+/// An id of the machine itself, the same for every user and daemon on it and unchanged by a new
+/// host name or address: a hash of the hardware UUID (macOS) or the machine id (Linux). `None`
+/// where neither can be read.
+pub fn hardware_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let raw = if cfg!(target_os = "macos") {
+            let out = std::process::Command::new("/usr/sbin/ioreg")
+                .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let line = text.lines().find(|l| l.contains("IOPlatformUUID"))?;
+            line.split('"').nth(3)?.to_string()
+        } else {
+            std::fs::read_to_string("/etc/machine-id").ok()?
+        };
+        let raw = raw.trim();
+        (!raw.is_empty()).then(|| {
+            use sha2::Digest;
+            sha2::Sha256::digest(raw.as_bytes())
+                .iter()
+                .take(16)
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        })
+    })
+    .as_deref()
+}
+
 // ---- the owner's switch ---------------------------------------------------------------------
 
 pub fn switch_path(d: &Daemon) -> PathBuf {
@@ -906,7 +936,7 @@ fn gather(d: &Daemon, s: &NodeSettings, jobs_running: u32) -> Gathered {
     // the jobs' process trees.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
     let other = other_cpu(cpu_pct, d.node.jobs.cpu_pct(cores));
-    let memory = memory_now();
+    let memory = d.cfg.node_memory.unwrap_or_else(memory_now);
     Gathered {
         readings: Readings {
             switch_on: switch.on,
@@ -976,6 +1006,8 @@ pub fn status_value(d: &Daemon, s: &NodeSettings, coord: Option<&str>) -> Value 
         "version": env!("CARGO_PKG_VERSION"),
         "nid": node_id(&d.cfg.data_dir).unwrap_or_default(),
         "name": lan::hostname(),
+        // So a coordinator on this same machine knows it shares its CPU (task 3826).
+        "hardware_id": hardware_id(),
         "arch": arch(),
         "os": os_version(),
         "cores": std::thread::available_parallelism().map_or(0, |n| n.get()),
@@ -1256,10 +1288,14 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
     d.node.jobs.resume_removals();
     d.node.jobs.resume(&d);
     spawn_upkeep(&d);
-    let app = router(d.clone());
+    let app = router(d.clone()).layer(axum::middleware::from_fn_with_state(
+        d.clone(),
+        crate::loop_label::label_request,
+    ));
     tracing::info!(port, bind = ?d.cfg.node.bind, "masond serving as a node (TLS, paired coordinators only)");
     for listener in listeners {
-        tokio::spawn(serve(listener, acceptor.clone(), app.clone()));
+        let server = serve(listener, acceptor.clone(), app.clone());
+        tokio::spawn(crate::loop_label::labelled(d.clone(), "node-accept", server));
     }
     Ok(port)
 }
@@ -1281,11 +1317,19 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/node/jobs/{id}/ack", post(job_ack))
         .route(RUNTIME_ROUTE, put(runtime_put))
         .layer(axum::middleware::from_fn_with_state(d.clone(), guard))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d.clone());
     Router::new()
         .route("/node-pair", post(pair_retired))
         .route("/node-pair/start", post(pair_start))
         .route("/node-pair/finish", post(pair_finish))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d)
         .merge(guarded)
 }

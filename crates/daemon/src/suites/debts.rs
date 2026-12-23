@@ -398,7 +398,9 @@ pub(super) fn merged_branch_commit(
 
 /// The commit a debt's task landed, when the base branch `tip` contains it. Recorded on the
 /// debt the first time it is seen; `None` when the task's branch is gone or never landed, so a
-/// debt without proof of landing is never closed.
+/// debt without proof of landing is never closed. A branch head on the base proves nothing by
+/// itself: before the task's first commit it is a commit of the base. It counts once the task
+/// has landed, or when a merge on the base names it.
 pub(super) fn debt_landed(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
@@ -411,7 +413,20 @@ pub(super) fn debt_landed(
             &p.path,
             &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
         ) {
-            Ok(c) => c.trim().to_string(),
+            Ok(c) => {
+                let head = c.trim().to_string();
+                let has_landed = d
+                    .world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+                    == Some(State::Landed);
+                if !has_landed
+                    && merged_branch_commit(&p.path, &branch, tip).as_deref() != Some(&head)
+                {
+                    return None;
+                }
+                head
+            }
             // The branch is deleted once its task lands; the merge on the base names it still.
             Err(_) => merged_branch_commit(&p.path, &branch, tip)?,
         }
@@ -690,9 +705,188 @@ pub(super) fn suite_gone(def: &Definition, name: &str) -> bool {
     !def.testing.suites.is_empty() && def.testing.suite(name).is_none()
 }
 
+/// The commit of the base's first-parent line that deleted `scripts/exit/<id>.sh`, when the
+/// script is not in the tree of `tip` (decision 3481). `None` when it is there, when the base
+/// never deleted it, or when git cannot tell: then nothing is cleared.
+fn script_deleted_in(repo: &std::path::Path, tip: &str, id: &str) -> Option<String> {
+    if script_present(repo, tip, id)? {
+        return None;
+    }
+    let path = format!("scripts/exit/{id}.sh");
+    let commit = git::run(
+        repo,
+        &[
+            "log",
+            "-1",
+            "-s",
+            "--format=%H",
+            "--first-parent",
+            "--no-renames",
+            "--diff-filter=D",
+            tip,
+            "--",
+            &path,
+        ],
+    )
+    .ok()?;
+    Some(commit.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+/// Is the script in the tree of `tip`? `None` when git cannot tell.
+fn script_present(repo: &std::path::Path, tip: &str, id: &str) -> Option<bool> {
+    let path = format!("scripts/exit/{id}.sh");
+    let listed = git::run(repo, &["ls-tree", "--name-only", tip, "--", &path]).ok()?;
+    Some(!listed.trim().is_empty())
+}
+
+/// Lift the known-red entries of an exit-script suite whose script was deleted from the base
+/// branch, whoever added them, and record why. Nothing is run. An entry with no project recorded
+/// is lifted only when no project with that exit suite still has the script or cannot be read.
+pub(super) fn lift_deleted_scripts(d: &Arc<Daemon>) {
+    let Ok(rows) = d.store.ledger() else {
+        return;
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| is_script_id(exit_id(&r.test)))
+        .collect();
+    if rows.is_empty() {
+        return;
+    }
+    let projects: Vec<_> = d
+        .projects()
+        .into_iter()
+        .map(|(pid, p)| (pid, p.clone()))
+        .collect();
+    for row in rows {
+        let id = exit_id(&row.test);
+        let mut gone: Option<(String, String, String)> = None;
+        let mut keep = false;
+        for (pid, p) in &projects {
+            if !row.project.is_empty() && row.project != p.id {
+                continue;
+            }
+            if !d
+                .current_def(*pid)
+                .testing
+                .suite(&row.suite)
+                .is_some_and(is_exit_runner)
+            {
+                continue;
+            }
+            let Some(tip) = base_tip(p) else {
+                keep = true;
+                continue;
+            };
+            match script_deleted_in(&p.path, &tip, id) {
+                Some(commit) => gone = Some((p.id.clone(), p.base.clone(), commit)),
+                None => keep |= script_present(&p.path, &tip, id) != Some(false),
+            }
+        }
+        let Some((project, base, commit)) = gone.filter(|_| !keep) else {
+            continue;
+        };
+        if d.store
+            .remove_quarantine(&row.suite, &row.test)
+            .map_or(true, |n| n == 0)
+        {
+            continue;
+        }
+        let why = format!(
+            "script deleted from {base} in {}",
+            &commit[..commit.len().min(10)]
+        );
+        tracing::info!(suite = %row.suite, test = %row.test, "known-red entry lifted: {why}");
+        let detail = format!("{}: {} lifted from the known-red list", row.suite, row.test);
+        let _ = d.store.record_intervention(
+            "known_red_lifted",
+            row.fix_task,
+            &project,
+            "mason",
+            &detail,
+            &why,
+            now_ms(),
+        );
+    }
+}
+
+/// An owed list without the `exit:` lines whose script was deleted from the base at `tip`.
+struct LiveOwed {
+    owed: String,
+    /// `sNNN (deleted in <commit>)` per dropped line; empty when nothing was dropped.
+    dropped: Vec<String>,
+}
+
+fn live_owed(p: &crate::config::ProjectCfg, tip: &str, owed: &str) -> LiveOwed {
+    let mut dropped = vec![];
+    let kept: Vec<&str> = owed
+        .lines()
+        .filter(|l| {
+            let gone = l
+                .trim()
+                .strip_prefix("exit:")
+                .map(str::trim)
+                .filter(|i| is_script_id(i))
+                .and_then(|i| script_deleted_in(&p.path, tip, i).map(|c| (i, c)));
+            match gone {
+                Some((i, c)) => {
+                    dropped.push(format!("{i} (deleted in {})", &c[..c.len().min(10)]));
+                    false
+                }
+                None => true,
+            }
+        })
+        .collect();
+    LiveOwed {
+        owed: kept.join("\n"),
+        dropped,
+    }
+}
+
+/// The moot reason of a debt whose owed list was only deleted exit scripts and the exit suite
+/// that ran them.
+fn only_deleted_scripts(def: &Definition, base: &str, live: &LiveOwed) -> Option<String> {
+    let nothing_else = live.owed.lines().all(|l| {
+        l.trim().is_empty()
+            || l.trim()
+                .strip_prefix("suite:")
+                .and_then(|n| def.testing.suite(n.trim()))
+                .is_some_and(is_exit_runner)
+    });
+    (!live.dropped.is_empty() && nothing_else).then(|| {
+        format!(
+            "moot: every exit script this debt owes was deleted from {base}: {}",
+            live.dropped.join(", ")
+        )
+    })
+}
+
+fn deleted_scripts_moot(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+) -> Option<String> {
+    if !row.owed.contains("exit:") {
+        return None;
+    }
+    let def = d.current_def(d.project_id_by_name(&p.id)?);
+    let live = live_owed(p, &base_tip(p)?, &row.owed);
+    only_deleted_scripts(&def, &p.base, &live)
+}
+
+/// [`narrow_to_owed`] on what is left of an owed list after deleted scripts were dropped: with no
+/// `exit:` line left, the exit suite does not run at all, never whole.
+fn narrow_to_live(suites: &mut Vec<Suite>, live: &LiveOwed) {
+    narrow_to_owed(suites, &live.owed);
+    if !live.dropped.is_empty() && !live.owed.lines().any(|l| l.trim().starts_with("exit:")) {
+        suites.retain(|s| !is_exit_runner(s));
+    }
+}
+
 /// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
 /// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
 /// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
+/// - Every exit script it owes was deleted from the base, and it owes nothing else.
 /// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
 ///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
 ///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
@@ -708,6 +902,9 @@ pub(super) fn moot_reason(
             "moot: `{name}` is not the test step, so skipping it had no effect"
         ));
     }
+    if let Some(how) = deleted_scripts_moot(d, p, row) {
+        return Some(how);
+    }
     if !row.landed.is_empty() {
         return None;
     }
@@ -720,7 +917,18 @@ pub(super) fn moot_reason(
         return None;
     }
     let tip = base_tip(p)?;
-    if debt_landed(d, p, row, tip.trim()).is_some() {
+    // A canceled task whose branch is on the base keeps its debts too, though such a head is not
+    // recorded as its landing (`debt_landed`): it may be a commit of the base.
+    let branch_on_base = git::run(
+        &p.path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", p.branch(row.task)),
+        ],
+    )
+    .is_ok_and(|head| is_anc(&p.path, head.trim(), tip.trim()));
+    if branch_on_base || debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
     Some(format!(
@@ -770,7 +978,7 @@ pub(super) fn proof_inputs(
             .ok()?
             .hash(&mut h);
         d.store.suite_red(&row.project, &s.name).ok()?.hash(&mut h);
-        for k in crate::knownred::known_for(&d.store, &s.name) {
+        for k in crate::knownred::known_at(&d.store, &s.name, "") {
             k.test.hash(&mut h);
         }
     }
@@ -1157,7 +1365,7 @@ pub fn settle_by_run(
             .collect()
     };
     let in_range = |r: &mason_store::DebtRow| debt_landed(d, &p, r, commit).is_some();
-    let known = |s: &str| crate::knownred::known_for(&d.store, s);
+    let known = |s: &str| crate::knownred::known_at(&d.store, s, commit);
     let mut closed = 0;
     for (id, how) in debts_paid_by_run(&rows, run, commit, results, &owed_by, &in_range, &known) {
         if d.store.pay_debt(id, now_ms(), &how).unwrap_or(false) {
@@ -1807,24 +2015,33 @@ pub fn spawn_debts(d: &Arc<Daemon>) {
 
 /// Pay a debt by running the skipped suite on the base branch's tip. Green
 /// pays it; red leaves it open and says why.
-/// The debts a run is paying now, for the landing view's debt state (#1568).
-pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<u64>> =
+/// The debts a run is paying now, for the landing view's debt state (#1568), by daemon and debt
+/// id: debt ids start at 1 in every store, so daemons sharing one process (the `it` tests) must not
+/// see each other's payments.
+pub(super) static PAYING: std::sync::Mutex<std::collections::BTreeSet<(usize, u64)>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
-/// Whether a run is paying this debt now.
-pub fn debt_running(id: u64) -> bool {
-    PAYING.lock().is_ok_and(|g| g.contains(&id))
+fn daemon_key(d: &Daemon) -> usize {
+    std::ptr::from_ref(d) as usize
+}
+
+/// Whether a run of this daemon is paying this debt now.
+pub fn debt_running(d: &Daemon, id: u64) -> bool {
+    PAYING
+        .lock()
+        .is_ok_and(|g| g.contains(&(daemon_key(d), id)))
 }
 
 /// Marks a debt as being paid until dropped.
-pub(super) struct Paying(u64);
+pub(super) struct Paying((usize, u64));
 
 impl Paying {
-    fn mark(id: u64) -> Paying {
+    fn mark(d: &Daemon, id: u64) -> Paying {
+        let key = (daemon_key(d), id);
         if let Ok(mut g) = PAYING.lock() {
-            g.insert(id);
+            g.insert(key);
         }
-        Paying(id)
+        Paying(key)
     }
 }
 
@@ -1926,17 +2143,73 @@ pub fn debt_yielded(debt: u64) -> Option<String> {
 /// Starts the error of a repay run whose suites ended only in scripts that never started.
 pub const PAY_UNFINISHED: &str = "unfinished:";
 
+/// Starts the error of a repay run whose only non-green suites named no failure but flaky or
+/// quarantined tests: no code change can satisfy it, so the debt stays open, unpaid.
+pub const PAY_FLAKY: &str = "flaky-only:";
+
+/// The names a suite set aside, when that is all that keeps it from green: a cut-off run whose
+/// failures were all flaky or quarantined. A finished one is [`paid_on_rerun_or_quarantine`]'s.
+fn set_aside_only(run: &SuiteRun) -> Option<&str> {
+    match run {
+        SuiteRun::Product {
+            feedback, failing, ..
+        } if failing.is_empty() => feedback
+            .split("Last output of `")
+            .next()?
+            .lines()
+            .find_map(|l| l.strip_prefix(SET_ASIDE_ONLY)),
+        SuiteRun::Done {
+            outcome: SuiteOutcome::Excused,
+            notes,
+            ..
+        } => notes.iter().find_map(|n| n.strip_prefix(SET_ASIDE_ONLY)),
+        _ => None,
+    }
+}
+
 /// What a repay run records, per tree, for a suite that passed (kept across a restart).
 fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
 }
 
-/// How many scripts a red suite's notes excuse as failing at the base, when every note is such an
-/// excusal and every name excused is a script that never started (`not run: out of time`); 0
+/// Whether a note's text (after its `<suite>: `) only says where or how the suite ran, and gives no
+/// verdict: the notes `run_suite` adds for a remote or resumed run, and a reused baseline.
+fn informational(text: &str) -> bool {
+    [
+        "ran on GitHub (",
+        "ran on node ",
+        "split ",
+        "result kept from before the restart (",
+        "lost host after ",
+        "baseline reused from ",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
+        || text.contains(" test executables had finished green in the cut-off run")
+}
+
+/// A red run's first feedback line, past the `(<suite>: ran on ...)` line of a remote run.
+fn verdict_line(feedback: &str) -> Option<&str> {
+    feedback.lines().find(|l| {
+        !l.strip_prefix('(')
+            .and_then(|l| l.strip_suffix(')'))
+            .and_then(|l| l.split_once(": "))
+            .is_some_and(|(_, t)| informational(t))
+    })
+}
+
+/// The notes that excuse a failure (`<suite>: excused, <why>: <tests>`). The others beside them
+/// only say where the suite ran or what it took from an earlier run, and decide nothing.
+fn excusals(notes: &[String]) -> impl Iterator<Item = &String> {
+    notes.iter().filter(|n| n.contains(": excused, "))
+}
+
+/// How many scripts a red suite's notes excuse as failing at the base, when every excusal is of
+/// that kind and every name excused is a script that never started (`not run: out of time`); 0
 /// otherwise.
 fn only_unrun_excused(notes: &[String]) -> usize {
     let mut names: Vec<String> = vec![];
-    for n in notes {
+    for n in excusals(notes) {
         let Some((_, rest)) = n.split_once(evidence::BASE_EXCUSED_MARK) else {
             return 0;
         };
@@ -1957,14 +2230,23 @@ fn only_unrun_excused(notes: &[String]) -> usize {
 
 /// A suite that is not green but owes nothing a code change could pay: every failure passed on a
 /// rerun (`Flaky`), or every failure is quarantined. Base-excused and timeout excusals are not.
+/// An excused run says why in one note; the others (tests reused, where it ran) excuse nothing.
 fn paid_on_rerun_or_quarantine(outcome: &SuiteOutcome, notes: &[String]) -> bool {
     match outcome {
         SuiteOutcome::Flaky => true,
         SuiteOutcome::Excused => {
-            !notes.is_empty()
-                && notes.iter().all(|n| {
-                    n.contains(QUARANTINE_NOTE) && !n.contains(evidence::BASE_EXCUSED_MARK)
-                })
+            // Prior passes and runner location are separate notes. Require a
+            // quarantine and reject any other excusal, including base and timeout.
+            let mut quarantined = false;
+            for note in notes {
+                if let Some((_, reason)) = note.split_once(": excused, ") {
+                    match reason.strip_prefix("quarantined: ") {
+                        Some(names) if !names.trim().is_empty() => quarantined = true,
+                        _ => return false,
+                    }
+                }
+            }
+            quarantined
         }
         _ => false,
     }
@@ -2086,6 +2368,8 @@ pub struct RepayRun {
     /// The commit to run on: the task's branch once an agent fixed something; the base tip when
     /// `None`.
     pub rev: Option<String>,
+    /// Run the suites anew instead of reattaching to the last run's answer.
+    pub again: bool,
 }
 
 /// Pay `debt` for the repay task of `run`. A red run is an `Err` that names the failing tests.
@@ -2110,7 +2394,7 @@ fn pay_inner(
     if row.status != "open" {
         return Ok("already paid".into());
     }
-    let _paying = Paying::mark(row.id);
+    let _paying = Paying::mark(d, row.id);
     let pid = d
         .project_id_by_name(&row.project)
         .ok_or("its project is gone")?;
@@ -2119,17 +2403,24 @@ fn pay_inner(
     if row.scope.starts_with("ci:") {
         return pay_ci(d, &row, &p);
     }
+    // A debt that owes only deleted scripts is closed without a run, or a wait for one.
+    if let Some(how) = deleted_scripts_moot(d, &p, &row) {
+        d.store
+            .moot_debt(debt, now_ms(), &how)
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("closed as {how}"));
+    }
     let mut suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
     if let Some(name) = only {
         suites.retain(|s| s.name == name);
     }
     // A repay pays only what the skip left owed (an old debt: what its task's landing touched).
+    let owed = if repay.is_some() && row.owed.trim().is_empty() {
+        owed_from_landing(d, &p, &row, &def).unwrap_or_default()
+    } else {
+        row.owed.clone()
+    };
     if repay.is_some() {
-        let owed = if row.owed.trim().is_empty() {
-            owed_from_landing(d, &p, &row, &def).unwrap_or_default()
-        } else {
-            row.owed.clone()
-        };
         narrow_to_owed(&mut suites, &owed);
     }
     if suites.is_empty() {
@@ -2202,6 +2493,33 @@ fn pay_inner(
     }
     let tip = git::run(&p.path, &["rev-parse", &p.base_ref()]).map_err(|e| e.to_string())?;
     let tip = tip.trim().to_string();
+    // Owed scripts since deleted from the base are not run (decision 3481). What is left is all
+    // this payment runs, whichever one suite was asked for, and pays the debt itself.
+    let live = live_owed(&p, &tip, &owed);
+    let mut only = only;
+    if !live.dropped.is_empty() {
+        if let Some(how) = only_deleted_scripts(&def, &p.base, &live) {
+            d.store
+                .moot_debt(debt, now_ms(), &how)
+                .map_err(|e| e.to_string())?;
+            return Ok(format!("closed as {how}"));
+        }
+        only = None;
+        suites = debt_suites(&def, &landing_tier(d, pid), &row.scope);
+        narrow_to_live(&mut suites, &live);
+        if suites.is_empty() {
+            return Err(format!(
+                "still owed: with the deleted scripts dropped, only tests are left, which later greens settle ({})",
+                live.dropped.join(", ")
+            ));
+        }
+        if repay.is_none() {
+            cap_debt_shards(&mut suites, debt_units);
+        }
+        // The units held were for the suites as they were.
+        drop(lease.take());
+        held_for = None;
+    }
     // What the run checks out: the base's tip, or a repay task's fixed branch.
     let run_rev = repay
         .and_then(|r| r.rev.clone())
@@ -2254,6 +2572,7 @@ fn pay_inner(
         reuse: None,
         stop: Some(yield_flag.clone()),
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover {
             giver: lease.as_ref().map(|l| l.giver()),
             runners: lease.as_ref().and_then(|l| l.granted_runners()),
@@ -2279,6 +2598,8 @@ fn pay_inner(
     let mut network: Option<String> = None;
     // A suite of a repay run that ended only in scripts that never started (out of time).
     let mut unfinished: Option<String> = None;
+    // A suite of a repay run that set aside only flaky or quarantined tests (names them).
+    let mut flaky_only: Option<String> = None;
     for (si, s) in suites.iter().enumerate() {
         // A repay keeps what an earlier attempt proved on this very tree: a restart goes on at
         // the first suite not yet green.
@@ -2307,8 +2628,19 @@ fn pay_inner(
             who.cover.giver = lease.as_ref().map(|l| l.giver());
             who.cover.runners = lease.as_ref().and_then(|l| l.granted_runners());
         }
+        // A run made again after a flaky-only one must not reattach to it (#3534).
+        if repay.is_some_and(|r| r.again) {
+            super::run::forget_attempts(&who, &s.name);
+        }
         let r = run_suite(&who, &p.path, &lock, &def, s, &wt, &tree, &mut |_| {});
         match r {
+            r if repay.is_some() && set_aside_only(&r).is_some() => {
+                // Not paid, but nothing for develop to fix either.
+                all_green = false;
+                let why = format!("{}: {}", s.name, set_aside_only(&r).unwrap_or_default());
+                verdicts.push(why.clone());
+                flaky_only.get_or_insert(why);
+            }
             SuiteRun::Done {
                 outcome: SuiteOutcome::Proven | SuiteOutcome::Reused,
                 results,
@@ -2387,7 +2719,7 @@ fn pay_inner(
                     "{}: {n} script(s) never started (out of time), none that ran failed",
                     s.name
                 ));
-                verdicts.push(feedback.lines().next().unwrap_or("unfinished").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("unfinished").to_string());
             }
             SuiteRun::Product {
                 feedback, failing, ..
@@ -2395,7 +2727,7 @@ fn pay_inner(
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
                 red_tests.extend(failing);
-                verdicts.push(feedback.lines().next().unwrap_or("red").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("red").to_string());
             }
             SuiteRun::Network { line, .. } => {
                 all_green = false;
@@ -2422,6 +2754,10 @@ fn pay_inner(
     } else if let Some(why) = network {
         // Neither paid nor red: it is tried again, as a run that could not start is.
         return Err(why);
+    } else if let Some(why) = flaky_only.filter(|_| unfinished.is_none()) {
+        return Err(format!(
+            "{PAY_FLAKY} {why}; the debt stays open and the suites already green are kept"
+        ));
     } else if let Some(why) = unfinished {
         // Out of time is no red: the debt stays open, and what passed is kept for the next run.
         return Err(format!(
@@ -2917,6 +3253,7 @@ mod tests {
             vec![Known {
                 test: "a::flaky".into(),
                 fix: Some("task #9".into()),
+                ..Default::default()
             }]
         } else {
             vec![]
@@ -2945,7 +3282,7 @@ mod tests {
         assert_eq!(paid.len(), 2);
         assert!(paid[0].1.contains("a::flaky") && paid[0].1.contains("post-land run b1"));
         // An entry with no fix task does not excuse the red.
-        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None }];
+        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None, ..Default::default() }];
         assert!(debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &no_fix).is_empty());
     }
 
@@ -2972,6 +3309,55 @@ mod tests {
         closed.status = "paid".into();
         assert!(debts_paid_by_run(&[closed], "r", "abc", &results, &owes, &|_| true, &ledger).is_empty());
     }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The red a cut-off run makes from these sets, as `run_suite` words it.
+    fn cut_red(tests: &[&str], excused: &[&str], flaky: &[&str], quarantined: &[&str]) -> SuiteRun {
+        let note = super::super::set_aside_note(
+            &names(tests),
+            &names(excused),
+            &names(flaky),
+            &names(quarantined),
+        );
+        SuiteRun::Product {
+            feedback: format!(
+                "`cw` is red (it ran out of time).\n{}Last output of `cw`:\n",
+                note.map(|n| format!("{n}\n")).unwrap_or_default()
+            ),
+            failing: names(tests),
+            red: None,
+        }
+    }
+
+    #[test]
+    fn a_repay_run_red_only_on_flakes_keeps_the_debt_open_and_sends_nothing_to_develop() {
+        let run = cut_red(&[], &[], &["a::b"], &[]);
+        assert_eq!(set_aside_only(&run), Some("a::b"));
+    }
+
+    #[test]
+    fn a_repay_run_red_only_on_quarantined_tests_keeps_the_debt_open() {
+        let run = cut_red(&[], &["c::d"], &[], &["c::d"]);
+        assert_eq!(set_aside_only(&run), Some("c::d"));
+    }
+
+    #[test]
+    fn a_repay_run_with_a_real_red_still_sends_the_task_to_develop() {
+        // A named failure beside a flake, a test red at the base, and a red naming nothing.
+        assert_eq!(set_aside_only(&cut_red(&["e::f"], &[], &["a::b"], &[])), None);
+        assert_eq!(set_aside_only(&cut_red(&[], &["g::h"], &["a::b"], &[])), None);
+        assert_eq!(set_aside_only(&cut_red(&[], &[], &[], &[])), None);
+        // The line in a test's own output is not the pipeline's.
+        let run = SuiteRun::Product {
+            feedback: format!("`cw` is red.\nLast output of `cw`:\n{SET_ASIDE_ONLY}x"),
+            failing: vec![],
+            red: None,
+        };
+        assert_eq!(set_aside_only(&run), None);
+    }
 }
 
 #[cfg(test)]
@@ -2997,6 +3383,35 @@ mod paid_flake_tests {
     }
 
     #[test]
+    fn quarantine_with_reused_passes_and_restart_notes_pays() {
+        let mut notes = vec![
+            "cw: 8240 test(s) already green on this tree, not run again".to_string(),
+            "cw: result kept from before the restart (ran on GitHub (ubuntu-latest))".to_string(),
+        ];
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        notes.insert(1, "cw: excused, quarantined: x::y".to_string());
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        notes.push(
+            "cw: excused, ran out of time with only excused tests running or failing: z".into(),
+        );
+        assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    #[test]
+    fn informational_notes_do_not_block_a_quarantine_payment() {
+        let notes: Vec<String> = [
+            "cw: 8240 test(s) already green on this tree, not run again",
+            "cw: excused, quarantined: x::y",
+            "cw: result kept from before the restart (ran on GitHub, run u)",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+        assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+    }
+
+    #[test]
     fn base_excused_does_not_pay() {
         let notes = n(&format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK));
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
@@ -3016,6 +3431,125 @@ mod paid_flake_tests {
             format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
         ];
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    /// Where a remote run's note says it ran, as `run_suite` appends it.
+    fn places() -> Vec<String> {
+        let node = crate::node_exec::ran_on("marmot", "arm64", 180);
+        let github = "ran on GitHub (ubuntu-latest), run https://x/1, picked up after 757 s";
+        [
+            github.to_string(),
+            format!("{node}, base: set main@abc"),
+            format!("{node}; split 4 ways, 2 at a time"),
+            "split 2 ways: shard 1 on node marmot, 3 s; shard 2 on GitHub, 4 s".to_string(),
+            format!("result kept from before the restart ({github})"),
+            format!("lost host after 2 of 5 executables; reran 3; {node}"),
+        ]
+        .iter()
+        .map(|p| format!("cw: {p}"))
+        .collect()
+    }
+
+    const QUARANTINED: &str = "cw: excused, quarantined: x::y";
+
+    #[test]
+    fn a_quarantine_pays_on_github_and_node_runs() {
+        for place in places() {
+            let notes = vec![QUARANTINED.to_string(), place];
+            assert!(
+                paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                "{notes:?}"
+            );
+            assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        }
+    }
+
+    #[test]
+    fn a_location_note_does_not_hide_or_make_a_verdict() {
+        let others = [
+            format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
+            "cw: excused, ran out of time with only excused tests running or failing: t::u".into(),
+            "cw: excused, for a new reason: t::u".into(),
+        ];
+        for place in places() {
+            let alone = vec![place.clone()];
+            assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &alone));
+            for other in &others {
+                let notes = vec![QUARANTINED.to_string(), other.clone(), place.clone()];
+                assert!(
+                    !paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                    "{notes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_unrun_counts_with_location_note() {
+        let unrun = format!(
+            "cw: {}abc): s1 (not run: out of time), s2 (not run: out of time)",
+            evidence::BASE_EXCUSED_MARK
+        );
+        let reused = "cw: baseline reused from abc, nothing between it and def touches the suite";
+        for place in places() {
+            let notes = vec![unrun.clone(), reused.to_string(), place.clone()];
+            assert_eq!(only_unrun_excused(&notes), 2, "{notes:?}");
+            assert_eq!(only_unrun_excused(&[QUARANTINED.to_string(), place.clone()]), 0);
+            assert_eq!(only_unrun_excused(&[place]), 0);
+        }
+    }
+
+    #[test]
+    fn a_remote_red_reports_the_line_after_where_it_ran() {
+        for place in places() {
+            let feedback = format!("({place})\n`cw` is red (exit 101).\nLast output");
+            assert_eq!(verdict_line(&feedback), Some("`cw` is red (exit 101)."));
+        }
+        assert_eq!(verdict_line("`cw` is red.\nmore"), Some("`cw` is red."));
+    }
+
+    /// `notes` with what a run on GitHub that resumed an earlier one adds around them (#3512).
+    fn hosted(notes: &[String]) -> Vec<String> {
+        let mut v = n("cw: 8151 test(s) already green on this tree, not run again");
+        v.extend_from_slice(notes);
+        v.extend(n("cw: ran on GitHub (ubuntu-latest), run http://x/1, picked up after 6 s"));
+        v
+    }
+
+    #[test]
+    fn where_a_suite_ran_does_not_change_what_its_excusals_pay() {
+        let quarantined = hosted(&n("cw: excused, quarantined: x::y"));
+        assert!(paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &quarantined));
+        assert_eq!(quarantined_names(&quarantined), vec!["x::y"]);
+
+        let base = format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK);
+        for owed in [
+            vec![],
+            n(&base),
+            n("cw: excused, ran out of time with only excused tests running or failing: t::u"),
+            vec!["cw: excused, quarantined: x::y".to_string(), base.clone()],
+        ] {
+            let notes = hosted(&owed);
+            assert!(
+                !paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scripts_that_never_started_are_counted_wherever_the_suite_ran() {
+        let unrun = format!(
+            "cw: {}abc): s1 (not run: out of time; 3 left)",
+            evidence::BASE_EXCUSED_MARK
+        );
+        assert_eq!(only_unrun_excused(&n(&unrun)), 1);
+        assert_eq!(only_unrun_excused(&hosted(&n(&unrun))), 1);
+        // A script that ran and failed, a quarantine, or no excusal at all is not that.
+        let failed = format!("cw: {}abc): s2", evidence::BASE_EXCUSED_MARK);
+        assert_eq!(only_unrun_excused(&hosted(&n(&failed))), 0);
+        assert_eq!(only_unrun_excused(&hosted(&[unrun, "cw: excused, quarantined: x::y".into()])), 0);
+        assert_eq!(only_unrun_excused(&hosted(&[])), 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use crate::support::{nested_cargo_env_removals, strip_nested_cargo_env};
 
-const DROPPED: [&str; 8] = [
+const DROPPED: [&str; 9] = [
     "CARGO_MANIFEST_DIR",
     "CARGO_PKG_NAME",
     "CARGO_PKG_VERSION",
@@ -13,6 +13,7 @@ const DROPPED: [&str; 8] = [
     "CARGO_PRIMARY_PACKAGE",
     "CARGO_TARGET_TMPDIR",
     "RUSTC_BOOTSTRAP",
+    "OUT_DIR",
 ];
 
 #[test]

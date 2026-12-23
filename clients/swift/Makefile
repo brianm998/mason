@@ -57,6 +57,7 @@ ios-release:
 # coordinator Mac, where the expired Xcode test certificate hangs the Xcode test action.
 # The first available iPhone simulator, by UDID (the runner image's device names change).
 # No parentheses in the pattern: make counts them inside $(shell ...), and `[^(]` left one open.
+# The 180 s allowance covers a test that took 61.6 s on the CI simulator (run 51308034214).
 IOS_TEST_UDID ?= $(shell xcrun simctl list devices available 2>/dev/null | grep -E '^ +iPhone ' | head -1 | grep -Eo '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}')
 IOS_TEST_DEST ?= platform=iOS Simulator,id=$(IOS_TEST_UDID)
 ios-test:
@@ -65,7 +66,7 @@ ios-test:
 	@[ -n "$(IOS_TEST_UDID)" ] || { echo "make ios-test: no available iPhone simulator on this runner (xcrun simctl list devices available)" >&2; exit 1; }
 	cd ios && xcodegen generate --spec project.yml
 	xcodebuild test -project ios/MasonIOS.xcodeproj -scheme MasonIOS \
-	  -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
+	  -test-timeouts-enabled YES -default-test-execution-time-allowance 180 \
 	  -destination '$(IOS_TEST_DEST)' -derivedDataPath ios/build \
 	  CODE_SIGNING_ALLOWED=NO $(IOS_SETTINGS)
 

@@ -333,7 +333,7 @@ When an agent calls `run_check` for something long, the step host ends the turn 
 
 - A sanitized environment, explicit tool timeouts, and a prompt preamble saying no human is watching and that "stop and wait" messages aren't from a person.
 - Agents never fetch or push. The daemon does all remote git work and keeps the base ref current, because credentials in worktrees caused repeated stuck tasks.
-- Read-only steps get a read-only tool set. Optional OS sandboxing (`sandbox-exec`, `bubblewrap`) limits writes to the worktree; a read deny list (credential stores, MASON's data and config, other checkouts) is supported by the policy but not yet used by any caller (s2923). Commands the daemon runs for a task start from an allow-listed environment.
+- Read-only steps get a read-only tool set. Optional OS sandboxing (`sandbox-exec`, `bubblewrap`), off unless a project turns it on, limits an agent session's writes and denies it reads of credential stores, MASON's data and configuration and other checkouts (s3643). The daemon's own checks and suites are not wrapped in it; they start from an allow-listed environment.
 - A resumed session is told what happened and to verify the tree, since a resume that replayed the original prompt produced "already done" dead ends.
 
 ### Models, tokens and outages
@@ -938,24 +938,26 @@ Each claim has its own line in the "Enforced by" column: the path of the code or
 
 | Threat | Answer | Enforced by |
 | --- | --- | --- |
-| Prompt injection through issues, comments or logs | Only owner-approved tasks run. | `crates/daemon/src/tracker.rs` (an import starts proposed) |
-| | Outside text is fenced as untrusted. | `crates/daemon/src/prompts.rs` |
-| | Agents have no push credentials. | **not yet true**: enforced today only by `GIT_ALLOW_PROTOCOL=file` and a tool deny-list, which `/usr/bin/git` or any HTTP client walk around. The live registrations turn the sandbox on for no project, and the sandbox has no read boundary in use (the read policy exists in `sandbox.rs` but nothing fills it; the throwaway `HOME` and the default flip wait for the owner's trial, s2923). What is enforced: a check, suite or script the daemon runs starts from an allow-listed environment (`crates/daemon/src/runenv.rs`), without the daemon's `SSH_AUTH_SOCK` or tokens |
+| Prompt injection through issues, comments or logs | An imported issue starts proposed, unless the project sets `import_as = "queued"`. | `crates/daemon/src/tracker.rs` (an import starts proposed) |
+| | Text MASON classes as outside is fenced as untrusted; the fence is advice to the model, not a barrier. | `crates/daemon/src/prompts.rs` |
+| | Agents have no push credentials. | **not yet true**: enforced today only by `GIT_ALLOW_PROTOCOL=file` and a tool deny-list, which `/usr/bin/git` or any HTTP client walk around. The OS sandbox is off by default (decision 3396): `mason init`, New Project and `mason doctor` say so and give the line that turns it on. A project that turns it on has its agent sessions denied reads of credential stores, MASON's data and configuration and other checkouts, with the network still open unless the allowlist is set; this is not yet tried with the agent CLIs, and the daemon's checks and suites are not wrapped. What is enforced for every project: a check, suite or script the daemon runs starts from an allow-listed environment (`crates/daemon/src/runenv.rs`), without the daemon's `SSH_AUTH_SOCK` or tokens |
 | | Optional OS sandbox. | `crates/adapters/src/sandbox.rs` (optional; off unless a project turns it on) |
-| A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, using `pull_request` rather than `pull_request_target`. | `.github/workflows/ci.yml` |
-| | Hosted runners only, never self-hosted runners for outside PRs. | **not yet true**: `.github/workflows/ci.yml` runs on hosted images, but no check stops a workflow from naming a self-hosted runner |
+| A malicious PR to the pipeline itself | Fork PRs run CI with no secrets, using `pull_request`. The one `pull_request_target` workflow runs only for Dependabot and checks out nothing. | `.github/workflows/ci.yml`, `.github/workflows/dependabot-issues.yml` |
+| | Hosted runners only, never self-hosted runners for outside PRs. | **not yet true**: `.github/workflows/ci.yml` runs on hosted images, and `scripts/exit/s00.sh` refuses the text `self-hosted` in a workflow, but not a runner named by a custom label or group |
 | | An owner reviews CI, gate and installer changes. | `crates/daemon/src/protect.rs` (a change to the `.github` workflows, gate scripts and installers holds for the owner) |
 | A malicious PR to a client project | The pipeline ignores outside PRs and issues until the owner labels them. | `crates/daemon/src/intake.rs` |
-| | `.mason/` and extensions run only from the base branch, and only after hash approval. | `crates/daemon/src/protect.rs` |
+| | `.mason/` definitions are read from the base branch and changes to them are held; an extension runs only from the base branch, after hash approval. | `crates/daemon/src/protect.rs`, `crates/daemon/src/plugins.rs` |
 | Secrets in logs or tickets | Secrets are held as references. | **not yet true**: provider credentials are read from environment files; no check keeps them out of stored text beyond the redactor below |
 | | One shared redactor takes keys, credentials in URLs, key blocks and `name=value` secrets out of journals, logs, CI job logs, owner messages, proposals and progress lines. | `crates/core/src/redact.rs`, `crates/daemon/src/redactfile.rs` |
 | | A live journal is redacted only when it is served, until the archive sweep. | `crates/daemon/src/http/tasks.rs`, `crates/daemon/src/redactfile.rs` |
-| | Client tokens never expose provider credentials. | **not yet true**: the contract socket token and route access (P4, P1/P2) are open |
+| | Client tokens are not given provider credentials: each route names who may call it, and each contract socket requires a token for its session (which a process of the same user can still read without the sandbox). | `crates/core/src/access.rs`, `crates/daemon/src/principal.rs`, `crates/daemon/src/contract_token.rs` |
 | A compromised dependency | Lockfiles, `cargo-deny` for advisories and licence compatibility. | `deny.toml`, `.github/workflows/ci.yml` |
-| | Dependency updates reviewed like code. | `.github/workflows/ci.yml` (every update arrives as a PR through the same checks) |
+| | Dependency updates reviewed like code. | `.github/workflows/dependabot-issues.yml` (CI does not run on a Dependabot PR; it is filed as an issue, and the same change is made and tested as a task) |
 | Tampered releases | Signed and notarized macOS builds. | `.github/workflows/release.yml`, `scripts/package/notarize.sh` |
 | | Sigstore signatures and an SBOM. | **not yet true**: nothing in `.github/workflows/release.yml` produces either (S8) |
 | | An updater that verifies before switching. | `crates/daemon/src/release.rs` (checks a minisign signature against `PINNED_PUBKEY`), `scripts/install.sh` |
+
+The [security review](security-review.md) of 2026-12-22 lists what was checked and found.
 
 ### Project setup
 

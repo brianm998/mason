@@ -24,7 +24,7 @@ use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
     hold_note, worth_a_stronger_model, FailReason, RunnerConfig, StepEnd, StepReport, StepRunner,
 };
-use mason_adapters::sandbox::{NetworkPolicy, SandboxKind, SandboxPolicy};
+use mason_adapters::sandbox::{NetworkPolicy, SandboxPolicy};
 use mason_core::*;
 use mason_definition::graph::{after, Outcome, Transition};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
@@ -215,6 +215,8 @@ pub struct Ctx {
     pub(crate) alt: bool,
     /// Tokens its sessions have reported.
     pub(crate) spent: AtomicU64,
+    /// The second attempt's session was found again after a daemon restart.
+    pub(crate) found_again: AtomicBool,
 }
 
 impl Ctx {
@@ -793,6 +795,7 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         cause: Default::default(),
         alt: false,
         spent: Default::default(),
+        found_again: Default::default(),
     })
 }
 
@@ -7121,6 +7124,7 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
         &c.wt,
         log,
         Some((&c.project.account, c.provider())),
+        Some(c.task.0),
     )
 }
 
@@ -7193,7 +7197,7 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, None)
+    adapter_logged(d, project, wt, log, None, None)
 }
 
 /// The same, on an account the owner chose for the chat (task 1621): that account's adapter
@@ -7210,7 +7214,7 @@ pub(crate) fn adapter_for_account(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, Some((account, provider)))
+    adapter_logged(d, project, wt, log, Some((account, provider)), None)
 }
 
 /// The adapter name and capabilities of a provider.
@@ -7240,6 +7244,7 @@ fn adapter_logged(
     wt: &std::path::Path,
     log: EgressLog,
     chosen: Option<(&str, Provider)>,
+    task: Option<u64>,
 ) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
     let account_name = chosen.map_or(project.account.as_str(), |c| c.0);
@@ -7250,18 +7255,20 @@ fn adapter_logged(
         heartbeat: d.cfg.heartbeat,
         linger: Duration::from_secs(600),
     };
-    let mut sandbox = (agent.sandbox != SandboxKind::None).then(|| {
-        let mut p = SandboxPolicy::new(agent.sandbox, wt, &d.cfg.agent_state_dir());
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            p.extra = [".claude", ".claude.json", ".codex"]
-                .iter()
-                .map(|f| home.join(f))
-                .collect();
-        }
-        // A worktree's commits are written into the main repository's `.git`.
-        p.extra.push(project.path.join(".git"));
-        p
-    });
+    let others: Vec<PathBuf> = d.projects().values().map(|p| p.path.clone()).collect();
+    let mut sandbox = crate::sandboxing::agent_policy(
+        &d.cfg,
+        project,
+        wt,
+        &crate::sandboxing::Step {
+            task,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            other_checkouts: others,
+            agent_bin: d
+                .project_id_by_name(&project.id)
+                .and_then(|pid| crate::agentbin::borrowed(d, pid, provider)),
+        },
+    );
     let acct = d.accounts.iter().find(|a| a.name == account_name);
     let local = acct
         .and_then(|a| crate::localmodel::place(d, a))
@@ -7804,19 +7811,22 @@ fn agent_job(c: &Ctx) {
         parks: true,
     };
     // After a repeated red, two attempts beside each other (task 1392; off by default). Not
-    // for a round about a conflict.
-    if kind == StepKind::Develop
-        && c.state == State::Developing
-        && !review_task
-        && conflicts.is_none()
-        && forked::wanted(c, &dir)
-    {
-        // Two attempts start new sessions: the waits a recovered step skipped come first.
-        if recovering(c) && waits_after_recovery(c).is_err() {
-            return;
+    // for a round about a conflict. A round that already began as two, or already chose, goes
+    // on as that after a restart, whatever the settings and the base say by then.
+    if kind == StepKind::Develop && c.state == State::Developing && !review_task {
+        if let Some(choice) = crate::attempts::choice(&dir, c.run.0) {
+            return forked::finish(c, kind, choice, None);
         }
-        if let Some(alt) = forked::open(c) {
-            return forked::run(c, alt, &input);
+        let resumed = forked::started(c);
+        if resumed || (conflicts.is_none() && forked::wanted(c, &dir)) {
+            // Two attempts start new sessions: the waits a recovered step skipped come first.
+            // A resumed round leaves them to the session that finds no live one.
+            if !resumed && recovering(c) && waits_after_recovery(c).is_err() {
+                return;
+            }
+            if let Some(alt) = forked::open(c) {
+                return forked::run(c, alt, &input, resumed);
+            }
         }
     }
     let Some(done) = run_session(c, &input, &dir) else {
@@ -8377,6 +8387,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             let alt = c.alt;
             Arc::new(move |ms| {
                 if alt {
+                    crate::attempts::live_update(&d, task, run, |l| l.silent_ms = ms);
                     return;
                 }
                 let mut m = d.silent.lock().unwrap_or_else(|e| e.into_inner());
@@ -8412,7 +8423,7 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     // The task's budget, enforced while the session runs (task 2416): alt sessions count too.
     let budget_guard = crate::task_budget::Guard::for_task(&c.d, c.task);
     {
-        let (d, run, alt) = (c.d.clone(), c.run, c.alt);
+        let (d, run, alt, task) = (c.d.clone(), c.run, c.alt, c.task.0);
         let guard = budget_guard.clone();
         let api = c.d.accounts.iter().any(|a| {
             a.name == c.project.account && matches!(a.billing, crate::providers::Billing::Api)
@@ -8420,6 +8431,11 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.on_tokens = Some(Arc::new(move |stream, t| {
             guard.watch(&d, stream, t);
             if alt {
+                let used = [t.input, t.output, t.cache_read, t.cache_create];
+                let used = used.iter().flatten().sum();
+                crate::attempts::live_update(&d, task, run.0, |l| {
+                    l.streams.insert(stream.to_string(), used);
+                });
                 return;
             }
             d.progress_tokens(
@@ -8479,16 +8495,23 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
     spec.detach = Some(Arc::new(move || shutdown.stopped()));
 
     let runner = StepRunner::new(adapter.as_ref(), RunnerConfig::default());
-    let recovered = !c.alt
-        && c.d
-            .recovered
+    let recovered = if c.alt {
+        c.found_again.load(Ordering::SeqCst)
+    } else {
+        c.d.recovered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&c.run)
-            .is_some();
+            .is_some()
+    };
     let first = match adapter.reattach(&key, spec.clone()) {
         Ok(Some(mut h)) => {
-            if recovered && lease_after_recovery(c).is_err() {
+            // A second attempt takes its slot back beside the first's. Its session is running,
+            // so a held account does not stop it.
+            if recovered && c.alt {
+                forked::alt_lease(c, &|| still_open(c));
+            }
+            if recovered && !c.alt && lease_after_recovery(c).is_err() {
                 // Moved while it waited at its account's limit: the recovered session is
                 // stopped and the step starts again on the other account, in the same worktree,
                 // with the hand-off note.
@@ -8512,12 +8535,14 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
                 }
                 None => rec.write(c, "reattach", &spec),
             }
-            crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            if !c.alt {
+                crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
+            }
             runner.adopt(h, spec.clone(), &contract)
         }
         _ => {
             // No live session to go back to: a launch, after the waits a new step has.
-            if recovered && waits_after_recovery(c).is_err() {
+            if recovered && !c.alt && waits_after_recovery(c).is_err() {
                 start_elsewhere(c);
                 contract.shutdown();
                 return None;
@@ -9843,7 +9868,19 @@ fn command_job(c: &Ctx) {
                 let mut exhausted_why: Option<String> = None;
                 if is_test {
                     if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
-                        let known = crate::knownred::known_for(&c.d.store, &c.step.name);
+                        // A quarantine excuses by name; a base-red entry only while the test
+                        // fails as it records, and never the fix task's own test (#3566).
+                        let text = std::fs::read_to_string(&log).unwrap_or_default();
+                        let errors: Vec<(String, String)> = p
+                            .iter()
+                            .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
+                            .collect();
+                        let own = crate::basecheck::own_tests(&c.d.store, &c.step.name, c.task.0);
+                        let mut known = crate::knownred::excusing(
+                            crate::knownred::known_at(&c.d.store, &c.step.name, ""),
+                            &errors,
+                        );
+                        known.retain(|k| k.base_error.is_none() || !own.contains(&k.test));
                         let (mut rest, hit) = crate::knownred::split(p, &known);
                         not_yours.extend(crate::knownred::lines(&hit));
                         excused_names.extend(hit.iter().map(|k| k.test.clone()));
@@ -10332,6 +10369,11 @@ fn started(c: &Ctx, suffix: &str, k: u32) -> bool {
     c.d.cfg.hosts_dir().join(id).join("host.kv").exists()
 }
 
+/// Stop what a step whose host died left running (only what that host recorded).
+pub(crate) fn reap_lost(dir: &Path) {
+    mason_step_host::registry::reap_leftovers(dir, mason_step_host::registry::LEFTOVER_GRACE);
+}
+
 /// One run of a step's command, `what` in what it says (`` `test` ``, or
 /// `` `test`'s build ``), told that it holds `held`.
 fn run_command_once(
@@ -10586,10 +10628,13 @@ fn run_command_on(
     let rec = match result {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => Unfinished::Lost(Box::new(rep)),
                 Err(_) => Unfinished::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => return Err(format!("cannot collect the command's result: {e}").into()),
     };

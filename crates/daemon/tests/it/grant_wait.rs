@@ -10,7 +10,7 @@ use mason_daemon::cpu::FakeCpu;
 use mason_daemon::nodes::Os;
 use mason_daemon::remote::{
     wait_for_grant, Clock, Grant, NodeMove, RunSpec, Site, StopWhy, Waited, MOVED_TO_NODE,
-    NO_RESULT_INFRA,
+    NO_RESULT_INFRA, Reserved,
 };
 use mason_daemon::sched::{Broker, Lease, ResourceCfg};
 use mason_scheduler::{Needs, Rank};
@@ -54,11 +54,52 @@ fn spec() -> RunSpec {
         shard_lists: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 8,
         width: 0,
         first: vec![],
         skip: vec![],
     }
+}
+
+/// A move that takes the one unit of a node that has room.
+fn node_move() -> NodeMove {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let cfg = ResourceCfg {
+        pools: BTreeMap::from([("node:n1".to_string(), 1)]),
+        ..Default::default()
+    };
+    let b = Broker::new(
+        dir.join("locks"),
+        dir.join("limits.kv"),
+        &cfg,
+        2,
+        FakeCpu::new(0),
+        &[],
+    )
+    .unwrap();
+    NodeMove::new(
+        "grant-wait-test".into(),
+        Duration::from_secs(1),
+        dir.join("moves"),
+        Arc::new(move || {
+            Some(Reserved {
+                nid: "n1".into(),
+                name: "marmot".into(),
+                lease: b
+                    .acquire(
+                        TaskId(1),
+                        "move",
+                        Rank::new(false, 3, 0, 1, 1, false),
+                        Needs::of(&[("node:n1", 1)]),
+                        &|| true,
+                        &mut |_| {},
+                    )
+                    .unwrap(),
+                on_move: None,
+            })
+        }),
+    )
 }
 
 type Log = Arc<Mutex<Vec<Option<String>>>>;
@@ -75,11 +116,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         fallback_local: false,
         spill_after: None,
         local_room: None,
-        node_move: node_room.then(|| NodeMove {
-            key: "grant-wait-test".into(),
-            after: Duration::from_secs(1),
-            room: Arc::new(|| None),
-        }),
+        node_move: node_room.then(node_move),
         local_barred: None,
         no_place_wait: None,
         resplit: Some(Arc::new(|s, n| RunSpec {

@@ -4,6 +4,7 @@
 //! clears the entries whose tests it executed and passed, and leaves the excused one.
 
 use crate::support;
+use mason_core::TrustSource;
 use support::lw::*;
 use support::*;
 
@@ -32,8 +33,9 @@ fn tests_in_ledger(w: &W) -> Vec<String> {
 #[test]
 fn a_ledger_rerun_red_only_for_excused_tests_clears_the_owed_entries() {
     let w = world_rerun(TOML, &[("checks.sh", CHECKS)]);
-    let fix = w.task("the fix", &[("x/fix.txt", "1")]);
-    wait_for("the fix to land", 240, || w.landed(fix));
+    // Filed, never landed (claims are paused). A landed fix owes a re-run, which the daemon starts
+    // on its own thread in the same checkout as the `ledger_run` below, removing it mid-run.
+    let fix = file_task_as(&w.d, "the fix", "x", true, TrustSource::Owner, false);
     let t = now();
     for test in ["t_one", "t_two", "t_bad"] {
         w.d.store

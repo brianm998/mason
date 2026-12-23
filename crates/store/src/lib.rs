@@ -424,6 +424,10 @@ pub struct CiRecord {
     pub floor: u64,
     /// Empty until the trigger named the run.
     pub run: String,
+    /// Reruns of jobs that never got a runner made by this wait.
+    pub reruns: u32,
+    /// The run attempts it asked to rerun, `run:attempt,...`.
+    pub asked: String,
 }
 
 /// A member a batch held back: `deferred` to the next batch or `ejected` (sent back).
@@ -566,23 +570,6 @@ impl StandingApproval {
     /// Is it in force at `now_ms`? An expired grant counts as none.
     pub fn live_at(&self, now_ms: u64) -> bool {
         self.expires_at.is_none_or(|e| now_ms < e)
-    }
-}
-
-/// The owner's lift of the nightly-red admission hold in one project (#2425). It always ends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NightlyLift {
-    pub project: u64,
-    pub by: String,
-    pub reason: String,
-    pub at: u64,
-    pub expires_at: u64,
-}
-
-impl NightlyLift {
-    /// Is it in force at `now_ms`? An expired lift counts as none.
-    pub fn live_at(&self, now_ms: u64) -> bool {
-        now_ms < self.expires_at
     }
 }
 
@@ -4313,6 +4300,19 @@ impl Store {
         })
     }
 
+    /// Forget every base profile of `suite` that is not green, and give how many went. Green
+    /// rows and the partial rows of ordinary runs stay.
+    pub fn drop_red_baseline_profiles(&self, suite: &str) -> Result<usize, StoreError> {
+        let s = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM baselines WHERE suite = ?1 AND complete = 1
+                 AND (red != 0 OR vacuous != 0 OR build_error != '')",
+                params![s],
+            )
+        })
+    }
+
     /// The profile of a suite at a base commit, if one was recorded with every field.
     pub fn baseline_profile(
         &self,
@@ -6076,8 +6076,30 @@ impl Store {
         let (s, n, r) = (sha.to_string(), ref_name.to_string(), run.to_string());
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(batch, sha) DO UPDATE SET
+                    ref_name = excluded.ref_name, floor = excluded.floor,
+                    run = excluded.run, at = excluded.at",
                 params![batch as i64, s, n, floor as i64, r, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep how many reruns the CI wait of the batch's commit `sha` has made and which run
+    /// attempts it asked for (#3800). Nothing without a [`Store::put_batch_ci`] record.
+    pub fn put_batch_ci_reruns(
+        &self,
+        batch: u64,
+        sha: &str,
+        reruns: u32,
+        asked: &str,
+    ) -> Result<(), StoreError> {
+        let (s, a) = (sha.to_string(), asked.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batch_ci SET reruns = ?3, asked = ?4 WHERE batch = ?1 AND sha = ?2",
+                params![batch as i64, s, reruns, a],
             )
             .map(|_| ())
         })
@@ -6088,13 +6110,15 @@ impl Store {
         let s = sha.to_string();
         self.read(move |c| {
             c.query_row(
-                "SELECT ref_name, floor, run FROM batch_ci WHERE batch = ?1 AND sha = ?2",
+                "SELECT ref_name, floor, run, reruns, asked FROM batch_ci WHERE batch = ?1 AND sha = ?2",
                 params![batch as i64, s],
                 |r| {
                     Ok(CiRecord {
                         ref_name: r.get(0)?,
                         floor: r.get::<_, i64>(1)? as u64,
                         run: r.get(2)?,
+                        reruns: r.get(3)?,
+                        asked: r.get(4)?,
                     })
                 },
             )
@@ -6793,61 +6817,6 @@ impl Store {
             let rows = st.query_map([], standing_row)?;
             rows.collect()
         })
-    }
-
-    /// Lift the nightly-red admission hold of a project until `expires_at` (#2425). A new lift
-    /// replaces the one there.
-    pub fn set_nightly_lift(
-        &self,
-        project: u64,
-        who: &str,
-        reason: &str,
-        now_ms: u64,
-        expires_at: u64,
-    ) -> Result<(), StoreError> {
-        let (w, r) = (who.to_string(), reason.to_string());
-        self.write(move |c| {
-            c.execute(
-                "INSERT OR REPLACE INTO nightly_lifts(project, by, reason, at, expires_at) VALUES (?1,?2,?3,?4,?5)",
-                params![project as i64, w, r, now_ms as i64, expires_at as i64],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// End a project's nightly lift; true if there was one.
-    pub fn clear_nightly_lift(&self, project: u64) -> Result<bool, StoreError> {
-        self.write(move |c| {
-            Ok(c.execute(
-                "DELETE FROM nightly_lifts WHERE project = ?1",
-                params![project as i64],
-            )? > 0)
-        })
-    }
-
-    /// The project's nightly lift if it is live at `now_ms`.
-    pub fn nightly_lift(
-        &self,
-        project: u64,
-        now_ms: u64,
-    ) -> Result<Option<NightlyLift>, StoreError> {
-        let l = self.read(move |c| {
-            c.query_row(
-                "SELECT project, by, reason, at, expires_at FROM nightly_lifts WHERE project = ?1",
-                params![project as i64],
-                |r| {
-                    Ok(NightlyLift {
-                        project: r.get::<_, i64>(0)? as u64,
-                        by: r.get(1)?,
-                        reason: r.get(2)?,
-                        at: r.get::<_, i64>(3)? as u64,
-                        expires_at: r.get::<_, i64>(4)? as u64,
-                    })
-                },
-            )
-            .optional()
-        })?;
-        Ok(l.filter(|l| l.live_at(now_ms)))
     }
 
     /// Record a testing pause (#2811); returns its id.
@@ -8989,6 +8958,18 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
+    }
+
+    /// Set who an entry MASON added is from (never an owner's quarantine).
+    pub fn ledger_set_owner(&self, suite: &str, test: &str, owner: &str) -> Result<(), StoreError> {
+        let (s, t, o) = (suite.to_string(), test.to_string(), owner.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET owner = ?3 WHERE suite = ?1 AND test = ?2 AND source NOT IN ('owner', 'flaky')",
+                params![s, t, o],
+            )
+            .map(|_| ())
+        })
     }
 
     /// Set the fix task of a ledger entry (and clear the note).

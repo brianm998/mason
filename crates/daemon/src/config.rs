@@ -58,6 +58,8 @@ pub struct DaemonConfig {
     pub no_update_checker: bool,
     /// Where free disk is read for the disk floor. `None`: the test config's `disk_file`, else the OS.
     pub disk: Option<std::sync::Arc<dyn crate::disk::DiskSource>>,
+    /// Fixed memory readings for an in-process test node. Production samples the OS.
+    pub node_memory: Option<crate::node_mem::Memory>,
     /// How often the volume is read (the test config key `disk_every_ms` sets it for the exit script).
     pub disk_every: Duration,
     pub heartbeat: Duration,
@@ -126,6 +128,9 @@ pub struct DaemonConfig {
     pub network_rerun: Duration,
     /// How often a batch held because a push met no network looks whether a fetch works.
     pub network_probe: Duration,
+    /// The first wait before a landing pushes again to a remote it could not reach at all; the
+    /// later waits keep their proportion to it.
+    pub outage_step: Duration,
     /// How long a batch held because a suite could not reach the network waits before it looks:
     /// a fetch of the base may work while the host the suite needs does not.
     pub network_suite_hold: Duration,
@@ -2074,6 +2079,7 @@ impl DaemonConfig {
             cpu: None,
             no_update_checker: false,
             disk: None,
+            node_memory: None,
             disk_every: crate::disk::DEFAULT_EVERY,
             sweep_interval: Duration::from_secs(120),
             debt_interval: Duration::from_secs(3600),
@@ -2120,6 +2126,7 @@ impl DaemonConfig {
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),
+            outage_step: Duration::from_secs(30),
             network_suite_hold: Duration::from_secs(600),
             network_agent_hold: Duration::from_secs(1800),
             landing_window_always: false,
@@ -2913,6 +2920,26 @@ pub fn parse_agent_with(
     })
 }
 
+/// The switch of the `[diagnose]` table of `daemon.toml`; its two limits are `diagproblem`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagnoseSwitch {
+    /// Apply a red base's recommended rerun or code fix without asking (true); a switch and not
+    /// only a default, because the owner must be able to stop automatic fixes without a new build.
+    pub apply_base_fixes: bool,
+}
+
+impl DiagnoseSwitch {
+    /// On when absent. A file or a value that cannot be read turns it off.
+    pub fn parse(text: &str) -> DiagnoseSwitch {
+        let apply_base_fixes = text.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("diagnose")
+                .and_then(|t| t.get("apply_base_fixes"))
+                .is_none_or(|v| v.as_bool() == Some(true))
+        });
+        DiagnoseSwitch { apply_base_fixes }
+    }
+}
+
 /// `[self]` of the project file (Part 13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfCfg {
@@ -3206,6 +3233,8 @@ pub enum CiKind {
         status: String,
         /// Cancels a run MASON stops waiting on; optional.
         cancel: Option<String>,
+        /// Reruns the failed jobs of a run; optional.
+        rerun: Option<String>,
         cwd: PathBuf,
     },
     /// Jenkins: a parameterised job taking `REF` and `SHA`.
@@ -3259,6 +3288,9 @@ pub struct TrackerCfg {
     pub ignore_labels: Vec<String>,
     /// Authors whose unadmitted issues are filtered the same way. Default empty.
     pub ignore_authors: Vec<String>,
+    /// The owner's logins on this tracker. An issue or reply by one of them, or by the
+    /// token's own account, is the owner's; anyone else's is an outsider's. Default empty.
+    pub owner_logins: Vec<String>,
     /// `auto` (default) or `off`: whether a task that enters `Proposed` from the tracker is
     /// refined by a read-only session (#1749).
     pub refine: RefineMode,
@@ -3294,6 +3326,7 @@ impl Default for TrackerCfg {
             require_label: false,
             ignore_labels: vec![],
             ignore_authors: vec![],
+            owner_logins: vec![],
             refine: RefineMode::Auto,
             refine_max: 3,
             refine_quiet_s: 300,
@@ -3511,6 +3544,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
                 trigger: need(t, "ci", "trigger")?,
                 status: need(t, "ci", "status")?,
                 cancel: get(t, "cancel"),
+                rerun: get(t, "rerun"),
                 cwd: get(t, "cwd").map_or_else(|| PathBuf::from("."), PathBuf::from),
             },
             "jenkins" => CiKind::Jenkins {
@@ -3796,6 +3830,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let ignore_labels = list("ignore_labels")?;
         let ignore_authors = list("ignore_authors")?;
+        let owner_logins = list("owner_logins")?;
         let refine = match get(t, "refine").as_deref() {
             None | Some("auto") => RefineMode::Auto,
             Some("off") => RefineMode::Off,
@@ -3840,6 +3875,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             require_label,
             ignore_labels,
             ignore_authors,
+            owner_logins,
             refine,
             refine_max,
             refine_quiet_s,
@@ -3934,6 +3970,61 @@ impl ProjectCfg {
             "{} only runs on {what}; a task waiting at its limit cannot move (`agents`/`account` in {}.toml)",
             self.id, self.id
         ))
+    }
+
+    /// What the owner is told while the project's agents run with no OS sandbox (s3643), with
+    /// the line that turns it on; `None` when it is on. For `mason init`, New Project, Add
+    /// Project, `mason doctor` and `mason project show`.
+    pub fn sandbox_off_notice(&self) -> Option<String> {
+        if self.agent().sandbox != mason_adapters::sandbox::SandboxKind::None {
+            return None;
+        }
+        let native = if cfg!(target_os = "macos") {
+            "sandbox-exec"
+        } else {
+            "bubblewrap"
+        };
+        Some(format!(
+            "sandbox: off. An agent can read and change whatever you can (SSH keys, tokens, \
+             other projects) with the network open, while it reads issue text. To turn it on, \
+             add the line `sandbox = \"{native}\"` near the top of projects/{id}.toml (before any \
+             [table]) and run `mason project reload --project {id}`. It is not yet tried with \
+             the agent CLIs, and `swift test` and `uv run` fail under it (docs/stages/s3643.md)",
+            id = self.id
+        ))
+    }
+
+    /// The state of the project's OS sandbox in plain words (s3643), and whether it needs
+    /// attention (on, with its binary missing from `path_var`, a `PATH` value). For
+    /// `mason doctor` and `mason project show`.
+    pub fn sandbox_report(&self, path_var: Option<&std::ffi::OsStr>) -> (bool, String) {
+        use mason_adapters::sandbox::{require_in, SandboxKind};
+        let a = self.agent();
+        let name = match a.sandbox {
+            SandboxKind::None => return (false, self.sandbox_off_notice().unwrap_or_default()),
+            SandboxKind::SandboxExec => "sandbox-exec",
+            SandboxKind::Bubblewrap => "bubblewrap",
+        };
+        if let Err(why) = require_in(a.sandbox, path_var) {
+            return (
+                true,
+                format!("sandbox: {name}, but {why}. Agent steps are refused"),
+            );
+        }
+        let network = if a.network_allow.is_some() {
+            "network limited to the allowlist"
+        } else {
+            "network open"
+        };
+        (
+            false,
+            format!(
+                "sandbox: {name}. Agent sessions write only to their worktree, the repository's \
+                 .git and agent state, and cannot read credential stores, MASON's data and \
+                 configuration or other projects' checkouts; {network}. MASON's own checks and \
+                 suites are not sandboxed"
+            ),
+        )
     }
 
     /// One line per adapter the project's steps may run on, preferred first, saying which

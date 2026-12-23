@@ -5,6 +5,7 @@
 
 use mason_adapter_api::release_provider::*;
 use mason_adapter_api::service::{ApiError, ErrorKind};
+use std::collections::VecDeque;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug)]
@@ -29,10 +30,18 @@ struct State {
     /// Drafts made by `create_draft`, in order (the tag of each).
     drafts_created: Vec<String>,
     create_calls: u32,
+    /// The errors the next `create_draft` calls answer, first first.
+    create_errors: VecDeque<ApiError>,
     /// What the forge says about the draft's `make_latest`; always false here.
     pub_latest: bool,
     /// What the run `rerun_failed` starts reports (default: still running).
-    after_rerun: Option<(RunEvidence, Option<Visibility>)>,
+    after_rerun: VecDeque<(RunEvidence, Option<Visibility>, Option<RunFailures>)>,
+    /// What `failures` reports (default: the provider cannot say).
+    failures: Option<RunFailures>,
+    /// Looks at `failures` after a rerun that still show the old attempt, and what follows.
+    lag: u32,
+    lagging: Option<(RunEvidence, Option<Visibility>, Option<RunFailures>)>,
+    cancels: u32,
     no_rerun: bool,
     reruns: u32,
     /// Earlier tags this fake has seen, with what the forge says of each (one build's tag is
@@ -156,9 +165,29 @@ impl FakeRelease {
         let mut s = self.s.lock().unwrap();
         let ev = s.evidence.take().unwrap();
         let vis = s.visibility;
-        s.after_rerun = Some((ev, vis));
+        s.after_rerun.push_back((ev, vis, None));
         s.evidence = before.0;
         s.visibility = before.1;
+    }
+
+    /// What `failures` reports now.
+    pub fn set_failures(&self, f: RunFailures) {
+        self.s.lock().unwrap().failures = Some(f);
+    }
+
+    /// A further attempt: what the next rerun not yet scripted will report.
+    pub fn script_attempt(&self, sc: Scenario, f: RunFailures) {
+        self.script_after_rerun(sc);
+        self.s.lock().unwrap().after_rerun.back_mut().unwrap().2 = Some(f);
+    }
+
+    /// After a rerun the old attempt is still shown for this many looks at `failures`.
+    pub fn lag_reruns(&self, looks: u32) {
+        self.s.lock().unwrap().lag = looks;
+    }
+
+    pub fn cancels(&self) -> u32 {
+        self.s.lock().unwrap().cancels
     }
 
     /// The provider cannot run failed jobs again.
@@ -207,6 +236,12 @@ impl FakeRelease {
     /// The tags `create_draft` actually created (a find is not a creation).
     pub fn drafts_created(&self) -> Vec<String> {
         self.s.lock().unwrap().drafts_created.clone()
+    }
+
+    /// The next `create_draft` fails with an error of `kind`; later ones are answered.
+    pub fn fail_next_create(&self, kind: ErrorKind) {
+        let e = ApiError::new(kind, "no answer");
+        self.s.lock().unwrap().create_errors.push_back(e);
     }
 
     pub fn create_calls(&self) -> u32 {
@@ -261,6 +296,9 @@ impl ReleaseProvider for FakeRelease {
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
         let mut s = self.s.lock().unwrap();
         s.create_calls += 1;
+        if let Some(e) = s.create_errors.pop_front() {
+            return Err(e);
+        }
         s.switch_to(&r.tag);
         let exists = s.tag == r.tag
             && matches!(
@@ -343,6 +381,21 @@ impl ReleaseProvider for FakeRelease {
         self.known(run)?;
         Ok(self.evidence())
     }
+    fn failures(&self, run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
+        self.known(run)?;
+        let mut s = self.s.lock().unwrap();
+        if s.lagging.is_some() {
+            if s.lag == 0 {
+                let (e, v, f) = s.lagging.take().unwrap();
+                s.evidence = Some(e);
+                s.visibility = v.or(s.visibility);
+                s.failures = f;
+            } else {
+                s.lag -= 1;
+            }
+        }
+        Ok(s.failures.clone())
+    }
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
         self.known(run)?;
         let mut s = self.s.lock().unwrap();
@@ -353,10 +406,12 @@ impl ReleaseProvider for FakeRelease {
         s.reruns += 1;
         let id = format!("run-{}", s.runs_started);
         s.run = Some(id.clone());
-        match s.after_rerun.take() {
-            Some((e, v)) => {
+        match s.after_rerun.pop_front() {
+            Some(next) if s.lag > 0 => s.lagging = Some(next),
+            Some((e, v, f)) => {
                 s.evidence = Some(e);
                 s.visibility = v.or(s.visibility);
+                s.failures = f;
             }
             None => s.evidence = None,
         }
@@ -364,6 +419,7 @@ impl ReleaseProvider for FakeRelease {
     }
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
         self.known(run)?;
+        self.s.lock().unwrap().cancels += 1;
         let over = self.evidence().run != RunEnd::Running;
         if !over {
             self.s.lock().unwrap().evidence = Some(RunEvidence {

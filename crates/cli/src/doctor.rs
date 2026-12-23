@@ -55,7 +55,7 @@ pub fn check_path_command(out: &mut Vec<Finding>) {
         .ok()
         .and_then(|e| e.canonicalize().ok());
     let Some(found) = on_path("mason") else {
-        out.push(warn("`mason` is not on PATH, so typing `mason` finds nothing. Add this program's folder to PATH, or reinstall with the install script or Homebrew"));
+        out.push(warn("`mason` is not on PATH, so typing `mason` finds nothing. Add this program's folder to PATH, or reinstall from a package (see docs/install.md)"));
         return;
     };
     if found.canonicalize().ok() == exe {
@@ -346,6 +346,11 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
         }
         return;
     };
+    if t.owner_logins.is_empty() {
+        out.push(note(format!(
+            "project {name}: no `owner_logins` under [tracker], so only issues by the tracker token's own account count as yours and every other author is an outsider; if you file issues under another login, add `owner_logins = [\"your-login\"]` to the project file and run `mason project reload --project {name}`"
+        )));
+    }
     let Some(s) = status else {
         out.push(ok(format!(
             "project {name}: tracker {} configured, {}; the poll state is unknown while masond is not running",
@@ -903,6 +908,9 @@ fn check_providers(p: &ProjectCfg, config_dir: &Path, out: &mut Vec<Finding>) {
     for line in p.agents_report() {
         out.push(ok(format!("project {}: agent {line}", p.id)));
     }
+    let (bad, line) = p.sandbox_report(std::env::var_os("PATH").as_deref());
+    let line = format!("project {}: {line}", p.id);
+    out.push(if bad { warn(line) } else { note(line) });
     if !p.skipped_adapters.is_empty() {
         let names: Vec<&str> = p.skipped_adapters.iter().map(|a| a.name()).collect();
         out.push(ok(format!(

@@ -63,9 +63,6 @@ fn store(d: &Daemon, id: u64, a: &Value, revise: bool) -> Result<String, String>
                 p.push(format!("steps[{i}].{e}"));
             }
         }
-        if s.run.trim().is_empty() && s.url.is_empty() {
-            p.push(format!("steps[{i}]: needs a run command or a url"));
-        }
     }
     if !p.is_empty() {
         return Err(format!("{tool}: {}", p.join("; ")));

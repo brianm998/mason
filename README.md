@@ -10,22 +10,24 @@ of projects at once, with SwiftUI and Compose monitors.
 ## Status: alpha
 
 MASON runs its own development every day and also runs other projects, but it
-has no published release yet and a small user base.
+has a small user base. The first release, v0.1.0 (build 7), has been public
+since 2026-12-14, signed, with packages for macOS, Linux and Windows. Get it
+from the [download page](https://brianm998.github.io/mason/); see
+[docs/install.md](docs/install.md).
 
 - **What works:** everything under [What it does](#what-it-does). MASON runs as
   its own pipeline (see [docs/self-hosting.md](docs/self-hosting.md)).
-- **What is missing:** no release has been published yet, so
-  [docs/install.md](docs/install.md) means building from source until one is.
-  Release automation exists ([docs/RELEASING.md](docs/RELEASING.md)), but its
-  signing and notarising steps and the iOS TestFlight upload
-  ([docs/ios-testflight.md](docs/ios-testflight.md)) need credentials that have
-  not all been set up. There has been no security review. The App Store
-  licence permission is still waiting for legal review.
+- **What is missing:** the phone clients are not published (see
+  [docs/ios-testflight.md](docs/ios-testflight.md)). An internal
+  [security review](docs/security-review.md) on 2026-12-22, by an automated agent and not an
+  outside audit, lists what is still open. The App Store licence permission is still waiting
+  for legal review.
 - **What to expect:** configuration, the protocol and the stored data can still
   change without a migration path. Breaking changes are not announced.
 
-The daemon targets macOS and Linux, with a Windows port in progress. The
-monitors run on macOS (SwiftUI) and on macOS, Linux and Windows (Compose).
+The daemon targets macOS and Linux. On Windows the monitor works; the daemon is a
+preview that cannot run pipeline steps yet. The monitors run on macOS (SwiftUI)
+and on macOS, Linux and Windows (Compose).
 
 ## What it does
 
@@ -53,7 +55,7 @@ monitors run on macOS (SwiftUI) and on macOS, Linux and Windows (Compose).
   limits per provider account. GitHub Issues, pull requests and Actions, Jenkins
   or any generic build system, and plain git over ssh. Device adapters for the
   iOS simulator and devices (`simctl`, `devicectl`) and Android (`adb`).
-  Optional `sandbox-exec` or `bubblewrap` sandboxing.
+  Optional `sandbox-exec` or `bubblewrap` sandboxing, off by default.
 - **Extending without forking.** Script steps, prompt packs, and process plugins
   in `.mason/extensions/` that speak versioned JSON-RPC in any language (see
   [docs/plugin-protocol.md](docs/plugin-protocol.md)). A plugin runs only after
@@ -102,6 +104,6 @@ Report vulnerabilities privately, see [SECURITY.md](SECURITY.md).
 
 `crates/` Rust workspace, `clients/` monitors and phone clients, `schemas/`
 protocol and definition schemas, `templates/` starter workflows, `prompts/`
-default prompt packs, `packaging/` Homebrew and Windows packaging, `site/` the
+default prompt packs, `packaging/` Windows packaging, `site/` the
 download page, `spikes/` early experiments, `docs/` design, decisions, spikes
 and stage reports, `scripts/exit/` per-stage exit tests.

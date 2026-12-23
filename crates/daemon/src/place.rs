@@ -178,6 +178,7 @@ pub fn warm_place(f: &Facts) -> Option<Place> {
         || mode == Mode::Local
         || (f.project_runs_on.is_none() && f.project.is_some())
         || shared_stay(f).is_some()
+        || f.suite_github_only
     {
         return None;
     }
@@ -561,6 +562,11 @@ impl Place {
         matches!(self, Place::Node { nid, .. } if wait_for(nid) == Some(""))
     }
 
+    /// Is this a `github_only` run that waits for the approval, for no node?
+    pub fn waits_for_approval(&self) -> bool {
+        matches!(self, Place::Node { nid, .. } if wait_for(nid) == Some(AWAITS_APPROVAL))
+    }
+
     /// Does the run leave this machine (GitHub or a node)? What decides that a run needs none
     /// of this Mac's `compile` or `test-suite` slots and no CPU or heat gate.
     pub fn is_off_machine(&self) -> bool {
@@ -576,6 +582,9 @@ impl Place {
             }
             Place::GitHub { runs_on, from, why } => {
                 format!("on GitHub ({runs_on}), from the {}: {why}", from.label())
+            }
+            Place::Node { from, why, .. } if self.waits_for_approval() => {
+                format!("waiting, from the {}: {why}", from.label())
             }
             Place::Node { from, why, .. } if self.waits_for_node() => {
                 format!(
@@ -612,6 +621,10 @@ const WAIT: &str = "wait:";
 pub fn wait_nid(nid: &str) -> String {
     format!("{WAIT}{nid}")
 }
+
+/// Inside [`wait_nid`]: a `github_only` run that waits for the owner's approval of the workflow
+/// edit. It names no node, holds no node's unit, and `node_exec` refuses to run it (#3737).
+pub const AWAITS_APPROVAL: &str = "approval";
 
 /// The node chosen for a run marked by [`wait_nid`] (empty: none yet); `None` for any other id.
 pub fn wait_for(nid: &str) -> Option<&str> {
@@ -797,8 +810,17 @@ pub fn decide(f: &Facts) -> Place {
 pub const WAITS_FOR_WORKFLOW_APPROVAL: &str = "waits for the owner's approval of the workflow edit";
 
 /// The place of a run that GitHub would have taken but must not (an unapproved workflow edit,
-/// where GitHub's overlay shows the base's workflows): a node if one has room, else a wait.
+/// where GitHub's overlay shows the base's workflows): a node if one has room, else a wait. A
+/// `github_only` suite has no node: it waits for the approval itself (#3737).
 fn without_github(f: &Facts) -> Place {
+    if f.suite_github_only {
+        return Place::Node {
+            nid: wait_nid(AWAITS_APPROVAL),
+            name: String::new(),
+            from: Source::Suite,
+            why: WAITS_FOR_WORKFLOW_APPROVAL.into(),
+        };
+    }
     let mut g = f.clone();
     g.suite_github = false;
     g.workflow_edit_unapproved = false;
@@ -1790,7 +1812,8 @@ pub fn facts_for(
         warm: None,
         coordinator_only: coordinator_only(d),
         slow_notes: vec![],
-        workflow_edit_unapproved: task.is_some_and(|t| workflow_edit_unapproved(d, project, t)),
+        workflow_edit_unapproved: !suite.base_run
+            && task.is_some_and(|t| workflow_edit_unapproved(d, project, t)),
         host_os: crate::nodes::host_os(),
     };
     let r = crate::nodes::rooms_with_notes(d, project, Some(suite));
@@ -2167,7 +2190,11 @@ pub fn place_of_at(
         note(project, task, &suite.name, kind, &p);
         return p;
     }
-    let balanced = !f.coordinator_only && (f.spill.is_some() || f.remote_spill.is_some());
+    // A base run is not held to, and does not set, the place of the task's own run of the suite:
+    // the two are restricted differently.
+    let balanced = !suite.base_run
+        && !f.coordinator_only
+        && (f.spill.is_some() || f.remote_spill.is_some());
     let moved = MOVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3800,6 +3827,40 @@ mod workflow_edit_tests {
             "{}",
             p.text()
         );
+    }
+
+    #[test]
+    fn unapproved_workflow_edit_of_a_github_only_suite_waits_and_never_names_a_node() {
+        for mode in [
+            Mode::Local,
+            Mode::Remote,
+            Mode::FavorLocal,
+            Mode::FavorRemote,
+        ] {
+            for coordinator_only in [false, true] {
+                let p = decide(&Facts {
+                    global: mode,
+                    coordinator_only,
+                    suite_github_only: true,
+                    project_runs_on: Some("macos-15".into()),
+                    ..facts(false, vec![room()])
+                });
+                assert!(p.waits_for_approval(), "{mode:?}: {p:?}");
+                assert!(!p.waits_for_node(), "{p:?}");
+                match &p {
+                    Place::Node { nid, name, .. } => {
+                        assert!(name.is_empty(), "{p:?}");
+                        assert!(crate::remote::node_units_of(nid).is_empty(), "{p:?}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert!(
+                    p.text().contains(WAITS_FOR_WORKFLOW_APPROVAL),
+                    "{}",
+                    p.text()
+                );
+            }
+        }
     }
 
     #[test]

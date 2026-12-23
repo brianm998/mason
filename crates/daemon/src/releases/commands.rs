@@ -2,6 +2,7 @@
 
 //! The owner's commands on the release runner (task 1698, decision 1823): start (and its dry
 //! run), cancel, retry, watch, clear-failed, and the read of the last refused or failed attempt.
+//! `spawn_resume` follows, at daemon start, the builds a restart cut off (task 3733).
 //! The HTTP routes in `http.rs` and the protocol arm in `ws.rs` both end here; each route has
 //! checked that the caller is the owner before it calls in.
 //!
@@ -14,7 +15,7 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
-use super::runner::{Drive, Job, Ledger, Locks, RunError, Runner};
+use super::runner::{Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
 use super::version::{config_in, Repo};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
@@ -25,7 +26,7 @@ use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts,
 use mason_releases::tags::fill_tag;
 use mason_releases::Train;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -143,6 +144,22 @@ impl Service {
     }
 }
 
+/// The workflow files of the project's release trains (`.mason/release.toml` at the base):
+/// their runs are never the branch's CI. Empty when there is no readable configuration.
+pub fn release_workflows(p: &crate::config::ProjectCfg) -> Vec<String> {
+    let Ok(cfg) = config_in(&Repo::from(p)) else {
+        return vec![];
+    };
+    cfg.trains
+        .iter()
+        .filter_map(|t| match &t.provider {
+            mason_releases::Provider::Github(g) => Some(g),
+            _ => None,
+        })
+        .flat_map(|g| g.workflows.iter().map(|w| w.file.clone()))
+        .collect()
+}
+
 /// MASON's own judgements for a project's runner.
 pub struct DaemonJudge {
     pub d: Arc<Daemon>,
@@ -183,15 +200,7 @@ impl Judge for DaemonJudge {
                 }
             }
         }
-        if let Ok(cfg) = config_in(&Repo::from(p)) {
-            for t in &cfg.trains {
-                if let mason_releases::Provider::Github(g) = &t.provider {
-                    which
-                        .never
-                        .extend(g.workflows.iter().map(|w| w.file.clone()));
-                }
-            }
-        }
+        which.never = release_workflows(p);
         let adapter = match crate::services::ci(p) {
             Ok(a) => a,
             Err(e) => {
@@ -632,7 +641,8 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
             "gate": "gate",
             "ok": true,
             "reason": format!(
-                "CI is still running: the build will wait up to {} min",
+                "CI is {}: the build will wait up to {} min",
+                reading.why,
                 c.train.ci_wait.max_minutes
             ),
         }));
@@ -812,29 +822,120 @@ pub fn watch(d: &Arc<Daemon>, id: &str) -> Out {
     if r.finished() {
         return Ok(json!({"ok": true, "driving": false, "record": super::record_json(&w, &r)}));
     }
-    let c = ctx(d, r.project, Some(&r.train))?;
-    let job = job_of(&c, &r, "watch");
-    let driving = match c.runner.lock(&job) {
-        // A thread already follows it.
-        Err(_) => false,
-        Ok(guard) => {
-            let runner = c.runner.clone();
+    let driving = match take(d, &r, "watch")? {
+        None => false,
+        Some(f) => {
             let d2 = d.clone();
-            let build = r.build;
-            let key = (r.project.0, r.train.clone());
-            let spawned = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("release-watch".into())
-                .spawn(move || {
-                    let res = {
-                        let _guard = guard;
-                        runner.run_begun(&job, build)
-                    };
-                    note_end(&d2, &key, "watch", build, res);
-                });
-            spawned.is_ok()
+                .spawn(move || f.run(&d2, "watch"))
+                .is_ok()
         }
     };
     Ok(json!({"ok": true, "driving": driving, "record": super::record_json(&w, &r)}))
+}
+
+/// An unfinished build taken over to be followed. Its lock is held until [`Follow::run`] ends.
+struct Follow {
+    runner: Runner,
+    job: Job,
+    guard: LockGuard,
+    build: u64,
+}
+
+impl Follow {
+    /// Drive the build from its record to an end and note how it ended.
+    fn run(self, d: &Arc<Daemon>, kind: &str) {
+        let res = {
+            let _guard = self.guard;
+            self.runner.run_begun(&self.job, self.build)
+        };
+        let key = (self.job.project.0, self.job.train.name.clone());
+        note_end(d, &key, kind, self.build, res);
+    }
+}
+
+/// Take over the unfinished build `r`, for `watch` and for the daemon's start. `None`: its lock
+/// is held (a thread follows it, or another build on the same bump branch), or it has ended.
+fn take(d: &Arc<Daemon>, r: &BuildRecord, trigger: &str) -> Result<Option<Follow>, Refusal> {
+    let c = ctx(d, r.project, Some(&r.train))?;
+    let job = job_of(&c, r, trigger);
+    let Ok(guard) = c.runner.lock(&job) else {
+        return Ok(None);
+    };
+    // Whoever held the lock a moment ago may have ended it.
+    if world(d)?.releases.get(&r.id).is_none_or(|r| r.finished()) {
+        return Ok(None);
+    }
+    Ok(Some(Follow {
+        runner: c.runner,
+        job,
+        guard,
+        build: r.build,
+    }))
+}
+
+/// Between two looks at the builds a restart left that are not followed yet.
+const RESUME_EVERY: Duration = Duration::from_secs(5);
+
+fn open_builds(d: &Daemon) -> Option<BTreeSet<ReleaseId>> {
+    let w = d.world().ok()?;
+    let open = w.releases.iter().filter(|(_, r)| !r.finished());
+    Some(open.map(|(id, _)| *id).collect())
+}
+
+/// On daemon start: follow every build an earlier daemon left without an outcome, each on its
+/// own thread, so a long one holds up no other train. No build is started here; each goes on
+/// from its record. One that cannot be taken yet (its train or provider cannot be read, or its
+/// lock is held) is tried again until it has ended. The loop stops when none is left.
+pub fn spawn_resume(d: &Arc<Daemon>) {
+    // Read before returning, so that only what the earlier daemon left is in the list.
+    let mut open = open_builds(d);
+    let mut said: BTreeMap<ReleaseId, String> = BTreeMap::new();
+    crate::bg::spawn_loop(d, "release-resume", move |weak| {
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if open.is_none() {
+            open = open_builds(&d);
+        }
+        if let (Some(open), Ok(w)) = (open.as_mut(), d.world()) {
+            open.retain(|id| w.releases.get(id).is_some_and(|r| !r.finished()));
+            for r in open.iter().filter_map(|id| w.releases.get(id)) {
+                let f = match take(&d, r, "resume") {
+                    Ok(Some(f)) => f,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        // Said once per reason, not on every look.
+                        if said.get(&r.id) != Some(&e.reason) {
+                            tracing::warn!(
+                                train = %r.train,
+                                build = r.build,
+                                "cannot follow the release build yet: {}",
+                                e.reason
+                            );
+                            said.insert(r.id, e.reason);
+                        }
+                        continue;
+                    }
+                };
+                tracing::info!(train = %r.train, build = r.build, "following the release build");
+                let d2 = d.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("release-follow".into())
+                    .spawn(move || f.run(&d2, "resume"));
+                if let Err(e) = spawned {
+                    tracing::warn!("cannot follow the release build: {e}");
+                }
+            }
+            if open.is_empty() {
+                return false;
+            }
+        }
+        drop(d);
+        crate::bg::sleep(RESUME_EVERY);
+        true
+    });
 }
 
 /// Delete the draft a `failed-after-upload` build kept (never its tag). Its jobs can no longer

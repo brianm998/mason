@@ -329,6 +329,10 @@ pub struct RunSpec {
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
     /// that ran none of them is then no defect, so no shard is counted as listing any.
     pub partial_lists: bool,
+    /// Whatever shards delivered are the answer: a shard with no result is left out and not run
+    /// again, and the run fails only when none delivered. Only the coverage map's run sets it (its
+    /// lost tests stay pending); a suite with a missing shard must never pass.
+    pub keep_delivered: bool,
     /// How many shards the suite asked for, when this run was split for a grant of fewer
     /// runner units ([`split_for_grant`]); 0 when it was not sized by a grant.
     pub shards_wanted: u32,
@@ -493,40 +497,91 @@ pub struct Site {
 /// unit), or `None` when it has room. Polled by the wait loop: it must be cheap.
 pub type RoomFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
-/// [`Site::node_move`]: the bound and the room test.
+/// A node's unit held for a run that is about to move to that node (#3739). Dropping it gives
+/// the unit back.
+pub struct Reserved {
+    pub nid: String,
+    pub name: String,
+    pub lease: crate::sched::Lease,
+    /// What else the move changes (a check's home host): run only when the run is moved.
+    pub on_move: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Takes the unit of a node that has room for the run, or `None` when there is none to take.
+/// Polled by the wait loop: it must be cheap and never wait.
+pub type ReserveFn = Arc<dyn Fn() -> Option<Reserved> + Send + Sync>;
+
+/// [`Site::node_move`]: the bound, the unit to take and where the moves are counted.
 #[derive(Clone)]
 pub struct NodeMove {
-    /// Names the step (project, task, suite) for the count of its moves ([`moves_of`]).
+    /// Names the step (project, task, suite).
     pub key: String,
     pub after: Duration,
-    pub room: RoomFn,
+    pub reserve: ReserveFn,
+    /// The record of the step's moves, kept so a restart does not reset [`MAX_MOVES`].
+    pub record: PathBuf,
+    /// The unit of the move made, until the caller that places the run takes it.
+    held: Arc<Mutex<Option<Reserved>>>,
+}
+
+impl NodeMove {
+    pub fn new(key: String, after: Duration, record: PathBuf, reserve: ReserveFn) -> NodeMove {
+        NodeMove {
+            key,
+            after,
+            reserve,
+            record,
+            held: Default::default(),
+        }
+    }
+
+    /// The unit held for a run that was moved, once. `None`: the run was not moved.
+    pub fn take(&self) -> Option<Reserved> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// The run is moved: count it, and keep its unit for the caller.
+    fn moved(&self, tree: &str, mut unit: Reserved) {
+        note_move(self, tree);
+        if let Some(f) = unit.on_move.take() {
+            f();
+        }
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(unit);
+    }
 }
 
 /// A step is moved to a node at most this many times; after that its run stays where it is.
 pub const MAX_MOVES: u32 = 2;
 
-static MOVES: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
-
-/// How often the step `key` has been moved to a node by this daemon (reset by a restart).
-pub fn moves_of(key: &str) -> u32 {
-    let v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
-    v.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n)
-}
-
-/// Counts one more move of the step `key`.
-pub fn note_move(key: &str) {
-    let mut v = MOVES.lock().unwrap_or_else(|e| e.into_inner());
-    match v.iter_mut().find(|(k, _)| k == key) {
-        Some((_, n)) => *n += 1,
-        None => v.push((key.to_string(), 1)),
+/// How often the run of the tree and command `tree` has been moved to a node.
+pub fn moves_of(m: &NodeMove, tree: &str) -> u32 {
+    match read_kv(&m.record) {
+        Ok(kv) if kv.get("tree_key").map(String::as_str) == Some(tree) => {
+            kv.get("moves").and_then(|v| v.parse().ok()).unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 
-/// The site's node move, unless its step has been moved [`MAX_MOVES`] times already.
-fn live_move(site: &Site) -> Option<&NodeMove> {
+/// Counts one more move.
+pub fn note_move(m: &NodeMove, tree: &str) {
+    let n = moves_of(m, tree) + 1;
+    if let Some(dir) = m.record.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = write_kv(
+        &m.record,
+        &[("tree_key", tree.to_string()), ("moves", n.to_string())],
+    ) {
+        tracing::warn!(key = %m.key, "cannot record a move to a node: {e}");
+    }
+}
+
+/// The site's node move, unless its run has been moved [`MAX_MOVES`] times already.
+fn live_move<'a>(site: &'a Site, tree: &str) -> Option<&'a NodeMove> {
     site.node_move
         .as_ref()
-        .filter(|m| moves_of(&m.key) < MAX_MOVES)
+        .filter(|m| moves_of(m, tree) < MAX_MOVES)
 }
 
 /// Is a job of this name the sharded run's `build` job (the `run` jobs need it)?
@@ -538,6 +593,14 @@ fn is_build_job(name: &str) -> bool {
 pub fn build_running(jobs: &[mason_adapters::github::ActionJob]) -> bool {
     jobs.iter()
         .any(|j| is_build_job(&j.name) && j.status == "in_progress")
+}
+
+/// A runner has, or had, the run's `build` job or one of its `run` jobs. Pure.
+fn work_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
+    build_started(jobs)
+        || jobs.iter().any(|j| {
+            is_run_job(&j.name) && matches!(j.status.as_str(), "in_progress" | "completed")
+        })
 }
 
 /// The `build` job has run or is running: its work is not thrown away by a move. Pure.
@@ -631,10 +694,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
         // task or project sets it or follows the global mode. Plain `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
-        fallback_local: !crate::place::coordinator_only(d)
-            && crate::place::task_choice(d, task)
-                .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-                == crate::place::Mode::FavorRemote,
+        fallback_local: falls_back_here(d, project, task),
         spill_after: None,
         node_move: None,
         local_room: None,
@@ -653,6 +713,37 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         on_poll: None,
         owner_tag: coordinator_tag(&d.cfg.data_dir),
     })
+}
+
+/// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
+pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    !crate::place::coordinator_only(d)
+        && crate::place::task_choice(d, task)
+            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
+            == crate::place::Mode::FavorRemote
+}
+
+/// A flexible request for the runners of a sharded run. Where the run cannot come back to this
+/// machine, a grant under [`min_shards`] of them is of no use (the run would only give it back
+/// and wait), so the request is not granted fewer (#3714). Where it can, one unit is still
+/// taken: the run then goes on this machine.
+pub fn flexible_runners(
+    d: &Daemon,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    needs: mason_scheduler::Needs,
+) -> mason_scheduler::Needs {
+    let shards = needs
+        .amounts
+        .get(mason_scheduler::GHA)
+        .copied()
+        .unwrap_or(0);
+    let needs = needs.flexible();
+    if falls_back_here(d, project, task.map(|t| t.0)) {
+        needs
+    } else {
+        needs.at_least(min_shards(shards))
+    }
 }
 
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
@@ -727,23 +818,24 @@ pub fn site_for_run(
     Some(site)
 }
 
-/// [`RoomCache`] for [`NodeMove::room`].
+/// When [`NodeMove::reserve`] last gave no unit: it is asked again only after
+/// [`ROOM_EVERY_MS`], as it reads the broker's state.
 #[derive(Default)]
 struct MoveRoomCache {
-    at: Option<u64>,
-    why: Option<String>,
+    refused: Option<u64>,
 }
 
 impl MoveRoomCache {
-    fn no_room(&mut self, m: &NodeMove, now: u64) -> Option<String> {
+    fn reserve(&mut self, m: &NodeMove, now: u64) -> Option<Reserved> {
         if self
-            .at
-            .is_none_or(|a| now.saturating_sub(a) >= ROOM_EVERY_MS)
+            .refused
+            .is_some_and(|a| now.saturating_sub(a) < ROOM_EVERY_MS)
         {
-            self.why = (m.room)();
-            self.at = Some(now);
+            return None;
         }
-        self.why.clone()
+        let unit = (m.reserve)();
+        self.refused = unit.is_none().then_some(now);
+        unit
     }
 }
 
@@ -982,7 +1074,7 @@ impl AccountJobs {
 }
 
 fn job_is_macos(j: &mason_adapters::github::ActionJob) -> bool {
-    j.labels.iter().any(|l| l.starts_with("macos"))
+    j.labels.iter().any(|l| is_macos(l))
 }
 
 impl AccountJobs {
@@ -2966,6 +3058,7 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
     } else {
         &st.shards
     };
+    let mut kept = 0;
     for &k in shards {
         let name = artifact_name(!st.shards.is_empty(), k);
         match site.gh.download_artifact(run, &name, &zip) {
@@ -2991,15 +3084,18 @@ pub(crate) fn collect_finished_map(site: &Site, dir: &Path, tip: &str) -> bool {
             });
         let _ = std::fs::remove_file(&zip);
         match part {
-            Ok(part) => match &mut map {
-                Some(m) => m.absorb(&part),
-                None => map = Some(part),
-            },
+            Ok(part) => {
+                kept += 1;
+                match &mut map {
+                    Some(m) => m.absorb(&part),
+                    None => map = Some(part),
+                }
+            }
             Err(e) => error = Some(e),
         }
     }
     if let Some(m) = map {
-        if let Err(e) = covmap::save_adopted(dir, &m) {
+        if let Err(e) = covmap::save_adopted(dir, &site.cwd, m, kept < shards.len()) {
             tracing::warn!("coverage map: cannot save adopted map: {e}");
             return true;
         }
@@ -3642,6 +3738,9 @@ pub fn execute(
     }
     let mut poller = Poller::new(site.poll_s);
     let mut outage_since: Option<u64> = None;
+    // MASON's limit is judged only on a fresh view of the run: not before this process has read
+    // it, nor after a poll the quota refused, when it may have ended unseen.
+    let mut blind = true;
     let mut artifact_misses = 0u32;
     let mut live = Live::default();
     // The jobs whose runner unit has been given back (#820).
@@ -3659,7 +3758,10 @@ pub fn execute(
         let now = site.clock.now_ms();
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
-            if now >= p.saturating_add(spec.limit.as_millis() as u64) {
+            // (A run seen to have ended is only being collected. While the quota is used up the
+            // run can be neither seen nor cancelled.)
+            let past = now >= p.saturating_add(spec.limit.as_millis() as u64);
+            if past && !blind && !st.completed && github_budget::wait_s().is_none() {
                 st.cancelled_by = "limit".into();
                 st.save(&rec);
                 cancel(site, &st);
@@ -3695,29 +3797,32 @@ pub fn execute(
             ));
             let timed_out = waited >= site.pickup_timeout.as_millis() as u64;
             // #2523: unpicked for the move bound and a node has room: the run did no work, so
-            // it is cancelled and the caller places it on the node.
-            if let Some(m) = live_move(site) {
+            // it is cancelled and the caller places it on the node. The node's unit is taken
+            // first (#3739): without one the run keeps its place in GitHub's queue.
+            if let Some(m) = live_move(site, &st.tree_key) {
                 if waited >= m.after.as_millis() as u64
                     && !timed_out
-                    && !build_started(&live.jobs)
-                    && room_node.no_room(m, now).is_none()
+                    && !work_started(&live.jobs)
                 {
-                    // The jobs may be up to a minute old: read them as they are before a
-                    // build that just started is cancelled.
-                    let fresh = match st.run_id {
-                        Some(id) if live.stale(now, 10_000) => {
-                            live.refresh(site, id, now).is_ok() && !build_started(&live.jobs)
+                    if let Some(unit) = room_node.reserve(m, now) {
+                        // The jobs may be old: read them as they are now, so a run that has
+                        // started is not cancelled. Dropping `unit` gives it back.
+                        let fresh = match st.run_id {
+                            Some(id) => {
+                                live.refresh(site, id, now).is_ok() && !work_started(&live.jobs)
+                            }
+                            None => true,
+                        };
+                        if fresh {
+                            m.moved(&st.tree_key, unit);
+                            retire(site, &mut st, &rec);
+                            return Err(Fail::Environmental(format!(
+                                "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
+                                st.ref_name,
+                                waited / 1000
+                            )));
                         }
-                        _ => true,
-                    };
-                    if fresh {
-                        note_move(&m.key);
-                        retire(site, &mut st, &rec);
-                        return Err(Fail::Environmental(format!(
-                            "{MOVED_TO_NODE}no runner picked up {} within {} s and a node has room for it",
-                            st.ref_name,
-                            waited / 1000
-                        )));
+                        room_node.refused = Some(now);
                     }
                 }
             }
@@ -3831,7 +3936,10 @@ pub fn execute(
             );
         }
         match step {
-            Ok(Step::Wait) => outage_since = None,
+            Ok(Step::Wait) => {
+                outage_since = None;
+                blind = false;
+            }
             Ok(Step::Fail(why)) => {
                 retire(site, &mut st, &rec);
                 let _ = std::fs::remove_dir_all(&scratch);
@@ -3964,6 +4072,7 @@ pub fn execute(
                 // poller waits for the reset.
                 if matches!(e.kind, ErrorKind::RateLimited { .. }) {
                     outage_since = None;
+                    blind = true;
                     continue;
                 }
                 match ev {
@@ -4198,7 +4307,10 @@ fn poll(
         // The run is still going: the health check does not call its step silent.
         crate::remote_runs::polled(rec, st.picked_ms, now);
         if let Some(f) = &site.on_phase {
-            let moved = site.node_move.as_ref().map_or(0, |m| moves_of(&m.key));
+            let moved = site
+                .node_move
+                .as_ref()
+                .map_or(0, |m| moves_of(m, &st.tree_key));
             let text = phase_text_moved(jobs, st.shards.len(), now, st.pushed_ms, moved);
             if live.said.as_deref() != Some(text.as_str()) {
                 f(&text);
@@ -4208,7 +4320,8 @@ fn poll(
     }
     if run.status != "completed" {
         // A shard that never got a runner while the others are done would hold the run until its
-        // limit: end the run, and its missing artifact has that shard alone run again (#701).
+        // limit: end the run, and its missing artifact has that shard alone run again (#701; not
+        // a `keep_delivered` run, which goes without it).
         if let (false, Some(p)) = (st.shards.is_empty(), st.picked_ms) {
             if now >= p.saturating_add(site.pickup_timeout.as_millis() as u64) {
                 let of = |s: &str| {
@@ -4625,8 +4738,10 @@ fn with_kept(kept: &[Part], mut f: Finished) -> Finished {
 }
 
 /// [`execute`] for a run split into shards (#701). The shards that got a result are kept; a
-/// shard that never got a runner or was cancelled before it ran is made again by itself, up to
-/// twice, and the merged result is returned. A run that is not sharded is just [`execute`].
+/// shard that got none is made again by itself, up to twice, and the merged result is returned.
+/// A [`RunSpec::keep_delivered`] run returns what was delivered and makes no shard again: why a
+/// shard sent nothing (no runner, or a runner lost part way) is not told apart here. A run that
+/// is not sharded is just [`execute`].
 pub fn execute_sharded(
     site: &Site,
     spec: &RunSpec,
@@ -4690,9 +4805,16 @@ pub fn execute_sharded(
                     return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
                 }
             }
-            let f = match execute(site, &ws, dir, stop, grant)? {
-                Outcome::Done(f) => f,
-                stopped => return Ok(stopped),
+            let f = match execute(site, &ws, dir, stop, grant) {
+                Ok(Outcome::Done(f)) => f,
+                Ok(stopped) => return Ok(stopped),
+                // A later wave that lost every shard leaves what the earlier ones delivered.
+                Err(Fail::Environmental(e)) if spec.keep_delivered && !kept.is_empty() => {
+                    tracing::warn!(run = %ws.id, "a wave delivered nothing: {e}");
+                    missing.extend(wave.iter().copied());
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             if f.timed_out {
                 return Ok(Outcome::Done(with_kept(&kept, f)));
@@ -4704,16 +4826,8 @@ pub fn execute_sharded(
         }
         let f = last.expect("a bounded split has waves");
         kept.sort_by_key(|p| p.shard);
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4745,16 +4859,9 @@ pub fn execute_sharded(
         }
         kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
         kept.extend(f.parts.iter().cloned());
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        // `execute` fails a run that delivered no shard at all, so `kept` is not empty here.
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4763,6 +4870,24 @@ pub fn execute_sharded(
         "shards {:?} of {} got no result after {SHARD_RERUNS} reruns",
         attempt_spec.only, spec.id
     )))
+}
+
+/// The answer of a sharded run made of `kept`, the shards that delivered. `lost` is empty except
+/// for a [`RunSpec::keep_delivered`] run.
+fn delivered(spec: &RunSpec, f: Finished, mut kept: Vec<Part>, lost: &[u32]) -> Outcome {
+    if !lost.is_empty() {
+        tracing::warn!(run = %spec.id, ?lost, "shards without a result: left out, not run again");
+    }
+    kept.sort_by_key(|p| p.shard);
+    let (code, signal, output) = crate::shards::merge(&kept);
+    Outcome::Done(Finished {
+        code,
+        signal,
+        output,
+        parts: kept,
+        missing: vec![],
+        ..f
+    })
 }
 
 /// The shards the suite asked for: what it was split for, or its shards when it was not sized
@@ -4790,13 +4915,12 @@ const SHARD_RERUNS: u32 = 2;
 
 // ---- runner pools (#700) ----------------------------------------------------------------------
 
-/// Is this a macOS runner? (`macos-14`, `macos-latest`, a `macos-*-xlarge`.) GitHub counts macOS
-/// jobs separately: at most 5 at once on the free plan.
+/// Is this a macOS runner? (`macos-14`, `macos-latest`, a `macos-*-xlarge`, and the macOS images
+/// named after their Xcode: `xcode-27`, `xcode-27-xlarge`.) GitHub counts macOS jobs separately:
+/// at most 5 at once on the free plan.
 pub fn is_macos(runs_on: &str) -> bool {
-    runs_on
-        .trim()
-        .trim_matches(['[', ']', '"'])
-        .starts_with("macos")
+    let label = runs_on.trim().trim_matches(['[', ']', '"']);
+    label.starts_with("macos") || label.starts_with("xcode-")
 }
 
 /// What a remote run holds while it is out: one `gha` unit per job, and with a macOS runner one
@@ -4849,7 +4973,7 @@ pub fn jobs_of(suite: Option<&mason_testing::Suite>, cmd: &str) -> u32 {
 /// executor, not for a slot here).
 pub fn node_units_of(nid: &str) -> std::collections::BTreeMap<String, u32> {
     let real = crate::place::wait_for(nid).unwrap_or(nid);
-    if real.is_empty() {
+    if real.is_empty() || real == crate::place::AWAITS_APPROVAL {
         Default::default()
     } else {
         std::collections::BTreeMap::from([(crate::nodes::resource(real), 1)])
@@ -4947,7 +5071,11 @@ pub fn suite_pool_needs(
     match run_place(d, project, task, Some(suite), &suite.command, Kind::Suite) {
         RunPlace::GitHub { units, .. } => {
             let n = with_units(needs, units);
-            Some(if flexible { n.flexible() } else { n })
+            Some(if flexible {
+                flexible_runners(d, project, task, n)
+            } else {
+                n
+            })
         }
         RunPlace::Node { units, .. } => Some(with_units(needs, units)),
         RunPlace::Local => None,
@@ -5015,7 +5143,7 @@ pub fn with_units(
             .filter(|(k, _)| survives_placement(k))
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
-        flex: false,
+        ..Default::default()
     };
     for (k, v) in units {
         let have = out.amounts.entry(k).or_insert(0);
@@ -5418,6 +5546,21 @@ pub struct BatchOwner {
     pub watch: bool,
     /// The project's name, to read its freeze for Land now.
     pub project: String,
+    /// Whether this wait is for part of the landing minimum, which Land now does not end.
+    pub kept: Kept,
+}
+
+/// Which waits of a batch Land now leaves alone (decision 3472). Force, a split and a dropped
+/// batch end every wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kept {
+    /// Not part of the minimum: Land now ends the wait.
+    #[default]
+    No,
+    /// Lint and the build floor: Land now never ends the wait.
+    Always,
+    /// The regression set and the own tests: only the owner passing the minimum ends the wait.
+    UntilBypass,
 }
 
 /// The error a batch's broker wait returns when the owner pressed Land now or Force on a
@@ -5436,7 +5579,12 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some() || m.forced(d).is_some()
+        let ends_on_land_now = match self.kept {
+            Kept::No => true,
+            Kept::Always => false,
+            Kept::UntilBypass => m.minimum_bypassed(d),
+        };
+        (ends_on_land_now && m.land_now(d).is_some()) || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?
@@ -7595,6 +7743,7 @@ pub fn spec_for(
         skip: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 0,
         width: 0,
     }
@@ -7801,11 +7950,11 @@ pub fn wait_for_grant(
     if !granted {
         if over.get() && stop().is_none() {
             let waited = site.clock.now_ms().saturating_sub(began) / 1000;
-            let can_move = live_move(site).is_some_and(|m| (m.room)().is_none());
-            if can_move {
-                if let Some(m) = &site.node_move {
-                    note_move(&m.key);
-                }
+            let unit = live_move(site, &spec.tree_key)
+                .and_then(|m| (m.reserve)().map(|unit| (m, unit)));
+            let can_move = unit.is_some();
+            if let Some((m, unit)) = unit {
+                m.moved(&spec.tree_key, unit);
             }
             let why = if can_move {
                 format!(
@@ -8005,6 +8154,12 @@ pub(crate) fn run_retrying_check(
                 Err(Fail::Error(e)) => Err(e),
             };
         };
+        // A run moved to a node (#2523) is the caller's to place, not GitHub's to run again.
+        if why.starts_with(MOVED_TO_NODE) {
+            said(&why);
+            grant.give_runners();
+            return Ok((None, notes));
+        }
         if hand_back_pickup && why.starts_with(NO_RUNNER_PICKED_UP) {
             said(&why);
             grant.give_runners();
@@ -8458,6 +8613,7 @@ mod tests {
             skip: vec![],
             shard_command: None,
             partial_lists: false,
+            keep_delivered: false,
             shards_wanted: 0,
             width: 0,
         }
@@ -8528,6 +8684,17 @@ mod tests {
         download_names: Mutex<Vec<String>>,
         /// A `build` job listed before the run jobs, with this status (a sharded run's build).
         build_status: Mutex<Option<&'static str>>,
+        /// The quota used up for a while: see [`Blackout`].
+        blackout: Mutex<Option<Blackout>>,
+    }
+
+    /// Every request is refused for the quota for `len_ms`, from the first read of the run after
+    /// `looks` of them.
+    struct Blackout {
+        clock: Arc<FakeClock>,
+        looks: u32,
+        len_ms: u64,
+        until: Option<u64>,
     }
 
     impl FakeGh {
@@ -8557,7 +8724,22 @@ mod tests {
                 download_fails: Mutex::new(0),
                 download_names: Mutex::new(vec![]),
                 build_status: Mutex::new(None),
+                blackout: Mutex::new(None),
             })
+        }
+        fn refused(&self, url: &str) -> bool {
+            let mut b = self.blackout.lock().unwrap();
+            let Some(b) = b.as_mut() else {
+                return false;
+            };
+            let now = b.clock.now_ms();
+            if b.until.is_none()
+                && url.ends_with("/actions/runs/4242")
+                && *self.looks.lock().unwrap() >= b.looks
+            {
+                b.until = Some(now + b.len_ms);
+            }
+            b.until.is_some_and(|u| now < u)
         }
         fn requests(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -8613,6 +8795,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", r.method, r.url));
+            if self.refused(&r.url) {
+                return Ok(Response {
+                    status: 429,
+                    headers: vec![("retry-after".into(), "60".into())],
+                    body: "{\"message\":\"API rate limit exceeded\"}".into(),
+                });
+            }
             if let Mode::Status(code) = self.mode {
                 return Ok(Response {
                     status: code,
@@ -10842,6 +11031,106 @@ mod tests {
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
     }
 
+    /// A run of `mode` picked up, after which every request is refused for the quota until past
+    /// its limit of 600 s.
+    fn blacked_out(mode: Mode, id: &str) -> (Finished, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, mode);
+        let clk = clock();
+        *gh.blackout.lock().unwrap() = Some(Blackout {
+            clock: clk.clone(),
+            looks: 2,
+            len_ms: 900_000,
+            until: None,
+        });
+        let s = site(&r, gh.clone(), clk, false);
+        let logs = tempfile::tempdir().unwrap();
+        let Outcome::Done(f) =
+            execute(&s, &spec(id), logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(gh.blackout.lock().unwrap().as_ref().unwrap().until.is_some());
+        (f, gh)
+    }
+
+    fn cancels_sent(gh: &FakeGh) -> usize {
+        let sent = gh.requests();
+        sent.iter().filter(|q| q.ends_with("/cancel")).count()
+    }
+
+    #[test]
+    fn a_run_that_ended_while_the_quota_refused_requests_is_collected_not_timed_out() {
+        let (f, gh) = blacked_out(Mode::Normal, "q1");
+        assert!(!f.timed_out && f.code == 0, "{}", f.output);
+        assert_eq!(f.output, HUNG_OUT);
+        assert_eq!(cancels_sent(&gh), 0);
+    }
+
+    #[test]
+    fn a_run_still_going_when_the_quota_is_back_past_its_limit_is_cut_off() {
+        let (f, gh) = blacked_out(Mode::Hung, "q2");
+        assert!(f.timed_out);
+        assert!(f
+            .output
+            .contains("the run was cancelled after its limit of 600 s"));
+        assert_eq!(cancels_sent(&gh), 1);
+    }
+
+    /// A run left (a detached stop) once picked up and attached to again past its limit, when
+    /// `then` has set what GitHub answers from there on.
+    fn taken_over_past_its_limit(
+        id: &str,
+        then: impl FnOnce(&Repo, &Path, Arc<FakeGh>) -> Arc<FakeGh>,
+    ) -> (Result<Outcome, Fail>, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let clk = clock();
+        let s = site(&r, gh.clone(), clk.clone(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let picked = || (*gh.looks.lock().unwrap() >= 2).then_some(StopWhy::Detached);
+        let left = execute(&s, &spec(id), logs.path(), &picked, &Grant::test()).unwrap();
+        assert!(matches!(left, Outcome::Stopped(StopWhy::Detached)));
+        clk.sleep(900_000);
+        let gh = then(&r, &zip, gh.clone());
+        let s = site(&r, gh.clone(), clk, false);
+        let got = execute(&s, &spec(id), logs.path(), &|| None, &Grant::test());
+        (got, gh)
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_ended_green_is_collected() {
+        // The second time its artifact answers late: a run seen to have ended is not cut off.
+        for (id, late) in [("q3", 0), ("q4", 1)] {
+            let (got, gh) = taken_over_past_its_limit(id, |_, _, gh| {
+                *gh.download_fails.lock().unwrap() = late;
+                gh
+            });
+            let Ok(Outcome::Done(f)) = got else {
+                panic!("not done");
+            };
+            assert!(!f.timed_out && f.code == 0, "{id}: {}", f.output);
+            assert_eq!(f.output, HUNG_OUT, "{id}");
+            assert_eq!(cancels_sent(&gh), 0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_github_never_answers_for_ends_as_an_outage() {
+        let (got, _) =
+            taken_over_past_its_limit("q5", |r, zip, _| FakeGh::new(r, zip, Mode::Status(502)));
+        let Err(Fail::Environmental(why)) = got else {
+            panic!("not an outage");
+        };
+        assert!(why.contains("GitHub did not answer"), "{why}");
+    }
+
     #[test]
     fn a_run_cancelled_at_its_limit_writes_the_result_files_its_artifact_holds() {
         token();
@@ -11381,6 +11670,48 @@ mod tests {
         assert!(!foreign_os("self-hosted", Os::Macos));
     }
 
+    /// The tree key of [`spec`]: moves are counted per run of a tree.
+    const TREE: &str = "treekey+abc";
+
+    /// A node move that takes a real unit of a node with plenty when `room`, and none otherwise;
+    /// its record is in the directory returned, which keeps it.
+    fn test_move(after_s: u64, room: bool) -> (NodeMove, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::sched::ResourceCfg {
+            pools: std::collections::BTreeMap::from([("node:n1".to_string(), 8)]),
+            ..Default::default()
+        };
+        let broker = crate::sched::Broker::new(
+            dir.path().join("locks"),
+            dir.path().join("limits.kv"),
+            &cfg,
+            2,
+            crate::cpu::FakeCpu::new(0),
+            &[],
+        )
+        .unwrap();
+        let reserve: ReserveFn = Arc::new(move || {
+            room.then(|| Reserved {
+                nid: "n1".into(),
+                name: "marmot".into(),
+                lease: broker
+                    .acquire(
+                        mason_core::TaskId(1),
+                        "move",
+                        mason_scheduler::Rank::new(false, 3, 0, 1, 1, false),
+                        mason_scheduler::Needs::of(&[("node:n1", 1)]),
+                        &|| true,
+                        &mut |_| {},
+                    )
+                    .unwrap(),
+                on_move: None,
+            })
+        });
+        let record = dir.path().join("moves");
+        let m = NodeMove::new("test-step".into(), Duration::from_secs(after_s), record, reserve);
+        (m, dir)
+    }
+
     /// #2523: a run no runner has picked up for the move bound is cancelled when a node has room
     /// for it, and the caller places it there. The run did no work; its ref is deleted.
     #[test]
@@ -11393,10 +11724,8 @@ mod tests {
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         // Well under the pickup timeout: it is the node's room that ends the wait.
-        s.node_move = Some(NodeMove {
-            key: "test-step-1".into(),            after: Duration::from_secs(30),
-            room: Arc::new(|| None),
-        });
+        let (mv, _kept) = test_move(30, true);
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let start = clk.now_ms();
         let out = run_or_fallback(
@@ -11426,13 +11755,12 @@ mod tests {
         let mut s = site(&r, gh.clone(), clk.clone(), false);
         let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let a = asked.clone();
-        s.node_move = Some(NodeMove {
-            key: "test-step-2".into(),            after: Duration::from_secs(30),
-            room: Arc::new(move || {
-                a.fetch_add(1, Ordering::SeqCst);
-                Some("no node has room".into())
-            }),
+        let (mut mv, _kept) = test_move(30, false);
+        mv.reserve = Arc::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            None
         });
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let out = run_or_fallback(
             &s,
@@ -11457,10 +11785,8 @@ mod tests {
         let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 1);
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
-        s.node_move = Some(NodeMove {
-            key: "test-step-3".into(),            after: Duration::from_secs(3600),
-            room: Arc::new(|| None),
-        });
+        let (mv, _kept) = test_move(3600, true);
+        s.node_move = Some(mv);
         let logs = tempfile::tempdir().unwrap();
         let out = run_or_fallback(
             &s,
@@ -11477,7 +11803,7 @@ mod tests {
     /// returns the outcome, the cancels made and how often the step was moved.
     fn run_unpicked_with_build(
         id: &str,
-        key: &str,
+        mv: &NodeMove,
         build: Option<&'static str>,
     ) -> (Result<Option<Outcome>, String>, usize) {
         token();
@@ -11488,11 +11814,7 @@ mod tests {
         *gh.build_status.lock().unwrap() = build;
         let clk = clock();
         let mut s = site(&r, gh.clone(), clk.clone(), false);
-        s.node_move = Some(NodeMove {
-            key: key.into(),
-            after: Duration::from_secs(120),
-            room: Arc::new(|| None),
-        });
+        s.node_move = Some(mv.clone());
         let logs = tempfile::tempdir().unwrap();
         let end = clk.now_ms() + 20 * 60_000;
         let c = clk.clone();
@@ -11505,47 +11827,45 @@ mod tests {
     /// A sharded run whose `build` job compiles is being worked: it is not moved to a node.
     #[test]
     fn a_run_with_its_build_job_running_is_not_moved_to_a_node_as_unpicked() {
-        let key = "test-build-running";
-        let (out, _) = run_unpicked_with_build("x30", key, Some("in_progress"));
+        let (mv, _kept) = test_move(120, true);
+        let (out, _) = run_unpicked_with_build("x30", &mv, Some("in_progress"));
         assert!(!matches!(out, Ok(None)), "not handed back for a node");
         if let Err(e) = &out {
             assert!(!e.contains(MOVED_TO_NODE), "{e}");
         }
-        assert_eq!(moves_of(key), 0);
+        assert_eq!(moves_of(&mv, TREE), 0);
     }
 
     /// With no job started (the build still queued) the run is moved after the bound as before.
     #[test]
     fn a_run_with_nothing_started_is_still_moved_after_the_bound() {
-        let key = "test-nothing-started";
-        let (out, cancels) = run_unpicked_with_build("x31", key, Some("queued"));
+        let (mv, _kept) = test_move(120, true);
+        let (out, cancels) = run_unpicked_with_build("x31", &mv, Some("queued"));
         assert!(matches!(out, Ok(None)), "handed back for a node");
         assert_eq!(cancels, 1);
-        assert_eq!(moves_of(key), 1);
+        assert_eq!(moves_of(&mv, TREE), 1);
+        assert!(mv.take().is_some(), "the unit is held for the caller");
     }
 
     /// A step moved twice already is not moved a third time: it runs where it is.
     #[test]
     fn a_step_moved_twice_runs_where_it_is() {
-        let key = "test-moved-twice";
-        note_move(key);
-        note_move(key);
-        assert_eq!(moves_of(key), 2);
+        let (mv, _kept) = test_move(1, true);
+        note_move(&mv, TREE);
+        note_move(&mv, TREE);
+        assert_eq!(moves_of(&mv, TREE), 2);
         let r = repo();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
         let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
         let mut s = site(&r, gh, clock(), false);
-        s.node_move = Some(NodeMove {
-            key: key.into(),
-            after: Duration::from_secs(1),
-            room: Arc::new(|| None),
-        });
-        assert!(live_move(&s).is_none());
-        s.node_move.as_mut().unwrap().key = "test-moved-once".into();
-        note_move("test-moved-once");
-        assert!(live_move(&s).is_some());
-        let (out, _) = run_unpicked_with_build("x32", key, None);
+        s.node_move = Some(mv.clone());
+        assert!(live_move(&s, TREE).is_none());
+        let (once, _kept_once) = test_move(1, true);
+        note_move(&once, TREE);
+        s.node_move = Some(once);
+        assert!(live_move(&s, TREE).is_some());
+        let (out, _) = run_unpicked_with_build("x32", &mv, None);
         assert!(!matches!(out, Ok(None)), "stays on GitHub");
     }
 
@@ -12758,6 +13078,8 @@ mod tests {
         assert!(!u.contains_key("gha-macos"));
         assert_eq!(units_for("macos-latest", 3)["gha-macos"], 3);
         assert!(is_macos("[\"macos-14\"]") && !is_macos("ubuntu-latest"));
+        assert_eq!(units_for("xcode-27", 1)["gha-macos"], 1);
+        assert!(is_macos("[\"xcode-27-xlarge\"]"));
     }
 
     #[test]
@@ -13493,6 +13815,71 @@ mod tests {
         assert_eq!(second["shards"], 3);
     }
 
+    /// A 3-way map run against `lost`: each shard's artifact carries its result file, and a lost
+    /// shard sends nothing in the first run. Returns the answer, the fake and the checkout.
+    fn run_map_shards(lost: Vec<u32>) -> (Result<Outcome, Fail>, Arc<ShardGh>, Repo) {
+        let r = repo();
+        token();
+        let mut zips = std::collections::BTreeMap::new();
+        for k in 1..=3u32 {
+            let d = r._t.path().join(format!("shard{k}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let file = format!("covmap-shard-{k}.kv");
+            zips.insert(k, artifact(&d, "measured\n", 0, Some((&file, "map\n"))));
+        }
+        let gh = Arc::new(ShardGh {
+            bare: r.bare.clone(),
+            zips,
+            lost,
+            shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
+            cut_zips: Default::default(),
+            at_limit: false,
+        });
+        let mut s = site(
+            &r,
+            FakeGh::new(&r, &artifact(r._t.path(), GREEN, 0, None), Mode::Normal),
+            clock(),
+            false,
+        );
+        s.gh = GitHub::new(
+            gh.clone(),
+            "https://api.github.com",
+            "o/r",
+            TokenRef::Env("MASON_TEST_REMOTE_TOKEN".into()),
+        );
+        let mut sp = sharded_spec("cm1", &[&[], &[], &[]]);
+        sp.partial_lists = true;
+        sp.keep_delivered = true;
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let dir = r._t.path().join("runs");
+        let out = execute_sharded(&s, &sp, &dir, &|| None, &Grant::test());
+        (out, gh, r)
+    }
+
+    #[test]
+    fn a_map_run_with_a_dead_shard_keeps_the_others_and_dispatches_once() {
+        let (out, gh, r) = run_map_shards(vec![2]);
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("the delivered shards are the answer: {out:?}");
+        };
+        assert_eq!((f.code, f.missing.len()), (0, 0));
+        assert_eq!(f.parts.iter().map(|p| p.shard).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(gh.shas.lock().unwrap().len(), 1, "no shard is run again");
+        for (k, there) in [(1, true), (2, false), (3, true)] {
+            let file = r.wt.join(format!("covmap-shard-{k}.kv"));
+            assert_eq!(file.exists(), there, "shard {k}");
+        }
+    }
+
+    #[test]
+    fn a_map_run_where_every_shard_died_is_an_error() {
+        let (out, gh, _r) = run_map_shards(vec![1, 2, 3]);
+        assert!(matches!(out, Err(Fail::Environmental(_))), "{out:?}");
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn a_build_goes_in_its_own_field_not_joined_to_the_command() {
         let mut sp = spec("b1");
@@ -13850,6 +14237,22 @@ mod tests {
                 "CLI Build",
                 ".github/workflows/cli.yml",
                 jobs(2, "in_progress", "macos-14"),
+            )],
+        )]);
+        let mut seen = AccountJobs::default();
+        let other = seen.poll(&[source(&api, "o/star", &[])], 1);
+        assert_eq!((other.gha(), other.macos()), (2, 2));
+    }
+
+    #[test]
+    fn a_job_on_an_xcode_image_counts_as_macos() {
+        let api = fake(vec![(
+            "o/star",
+            vec![(
+                1,
+                "CLI Build",
+                ".github/workflows/cli.yml",
+                jobs(2, "in_progress", "xcode-27"),
             )],
         )]);
         let mut seen = AccountJobs::default();

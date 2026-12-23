@@ -19,6 +19,7 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
         .route("/node/jobs", get(crate::node_serve::jobs))
         .route("/node/doctor", post(crate::node_serve::doctor))
         .route("/nodes", get(crate::nodes::list))
+        .route("/nodes/load", get(crate::node_load::load))
         .route("/nodes/add", post(crate::nodes::add))
         .route("/nodes/update", post(crate::nodes::update))
         .route("/nodes/remove", post(crate::nodes::remove))

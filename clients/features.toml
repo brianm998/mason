@@ -155,7 +155,7 @@ android = "difference"
 android_phone = "phone.agent-sessions"
 
 [feature.instructions-dialog]
-description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and one multi-line answer box below (placeholder \"Paste what the steps printed, or tell the agent what went wrong\", about four lines high, growing to a cap and then scrolling; Return adds a line, Command-Return sends; the draft is kept with the ticks); steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Send (once every step is settled or the box has text) sends the answer with steps_run, the box text as its context and unticked steps as pending, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
+description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect (a step by hand, with no command, shows what to do as plain text with nothing to copy and a prominent Chat with an agent about this step button, Send then not prominent, and its text is the row preview), a Done / Skipped / I changed it choice per step with a note, and one multi-line answer box below (placeholder \"Paste what the steps printed, or tell the agent what went wrong\", about four lines high, growing to a cap and then scrolling; Return adds a line, Command-Return sends; the draft is kept with the ticks); steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Send (once every step is settled or the box has text) sends the answer with steps_run, the box text as its context and unticked steps as pending, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
 platform_reason = "The phone and iPad apps have no agent sessions"
 swift = "done"
 compose = "done"
@@ -1458,6 +1458,13 @@ ios = "done"
 android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
+[feature.provider-settings]
+description = "A gear in the upper right of the LLM Providers page opens a Provider settings dialog (full screen on the phone), one tab per account in priority order: the name (SetProviderLabel), Pause or Resume and the sessions stepper, and Models MASON uses (\"shared by every <adapter> account\"): the nine tier-level cells grouped under deep, light and strong plus diagnose and repeat diagnose, MASON's name with a ? popover of the tier's uses and last-7-days counts, an arrow, and a ? popover of the model's description, context window and tokens beside a dropdown of the adapter's models (SetTierModel), the effort read-only, a project's own override read-only and linking to that project's settings, cells unused for 30 days dimmed"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "done"
+
 [feature.provider_move_refusal]
 description = "On a task waiting at a provider limit, Move to another provider is enabled only when the daemon's task row names an account (TaskRow.move_offered) and then says \"Move to <account>\"; otherwise it is disabled and the daemon's reason (TaskRow.move_refusal, or its refusal of a click) sits on that task's row in the attention colour until the next poll"
 swift = "done"
@@ -1489,6 +1496,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.release-downloads-suspect]
+description = "The downloads line names the probable-scan downloads left out of the last 7 and 30 days, on the Releases card and the Downloads page totals (suspect)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code; the Android phone app has no downloads screens yet"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
 [feature.release-downloads-page]

@@ -228,6 +228,37 @@ pub fn ci_progress_since(c: &crate::batch_ci::CiNow, entered_ms: u64) -> u64 {
     }
 }
 
+/// The approval a step parked for a gated diff waits for (selfguard `wait_for_owner`): a test
+/// step before its tests, or a landing.
+fn hold_text(state: State, head: &str, reasons: &str) -> Option<String> {
+    let before = match state {
+        State::Testing => " before its tests",
+        State::Landing => "",
+        _ => return None,
+    };
+    let head = mason_core::full_test::short(head);
+    Some(format!("{head}{before}: {reasons}"))
+}
+
+#[cfg(test)]
+mod hold_text_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_test_or_land_step_names_its_approval() {
+        let text = |s| hold_text(s, "303921c98a0f", "touches .mason");
+        assert_eq!(
+            text(State::Testing).as_deref(),
+            Some("303921c98a before its tests: touches .mason")
+        );
+        assert_eq!(
+            text(State::Landing).as_deref(),
+            Some("303921c98a: touches .mason")
+        );
+        assert_eq!(text(State::Developing), None);
+    }
+}
+
 /// A land batch in `verifying` or `red` is running its suites (same phases as the monitor's
 /// batch phase); its step host is silent for long by design.
 fn suites_running(state: State, phase: &str) -> bool {
@@ -373,6 +404,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
+                let restarts = crate::never_polled::silent_restarts(d, t.id.0, now);
+                if restarts > 0 {
+                    x.silent_restarts.push((t.id.0, restarts as u64));
+                }
             }
             // Held for the owner's approval: the same test as views.rs `pending_hold`.
             let pending = d
@@ -382,14 +417,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 .flatten()
                 .filter(|h| h.approved_by.is_none());
             let held = pending.is_some();
-            // A test step parked before its tests for a gated diff (selfguard `wait_for_owner`).
-            let hold_on = pending.filter(|_| t.state == State::Testing).map(|h| {
-                format!(
-                    "{} before its tests: {}",
-                    mason_core::full_test::short(&h.head),
-                    h.reasons
-                )
-            });
+            let hold_on = pending.and_then(|h| hold_text(t.state, &h.head, &h.reasons));
             let runs = d.store.check_runs(t.id.0).unwrap_or_default();
             let attempt = w
                 .step_runs

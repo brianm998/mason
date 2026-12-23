@@ -109,6 +109,14 @@ pub struct CoverageMap {
     /// Tests the job listed but did not finish measuring, as test keys, or `bin/module::` for a
     /// whole module of a version 1 map. Selection always runs them: nothing is known of them.
     pub pending: BTreeSet<String>,
+    /// The pending tests that are pending on purpose (over [`TEST_LIMIT_SECS`], or one the job
+    /// does not measure): selection runs them like the rest, but they are no work left.
+    pub never: BTreeSet<String>,
+    /// Per pending test, when (unix seconds) it first went without a measurement: the next run
+    /// starts with the oldest.
+    pub waiting: BTreeMap<String, u64>,
+    /// Per test, the seconds measuring it took the last time it was measured.
+    pub took: BTreeMap<String, u32>,
     syms: Vec<String>,
     sym_ix: BTreeMap<String, u32>,
     tests: BTreeMap<String, Entry>,
@@ -198,6 +206,9 @@ impl CoverageMap {
             }
         }
         self.insert_test(bin, name, &fns, &reads);
+        if let Some(t) = from.took.get(key) {
+            self.took.insert(key.to_string(), *t);
+        }
     }
 
     fn sym(&self, i: u32) -> &str {
@@ -357,6 +368,40 @@ impl CoverageMap {
         }
     }
 
+    /// The pending tests a refresh still has to measure: all but the ones in `never`.
+    pub fn work_left(&self) -> usize {
+        self.pending
+            .iter()
+            .filter(|k| !self.never.contains(*k))
+            .count()
+    }
+
+    /// The pending tests that are not measurable.
+    pub fn not_measurable(&self) -> usize {
+        self.pending.len() - self.work_left()
+    }
+
+    /// Date and mark this map's pending tests from the map it followed: a test already pending
+    /// there keeps its place in line (and its mark), a newly pending one waits from `made_at`,
+    /// and the seconds a measurement took are kept.
+    pub fn date_pending(&mut self, prior: Option<&CoverageMap>) {
+        for k in &self.pending {
+            let since = match prior {
+                Some(p) if p.pending.contains(k) => *p.waiting.get(k).unwrap_or(&p.made_at),
+                _ => *self.waiting.get(k).unwrap_or(&self.made_at),
+            };
+            self.waiting.insert(k.clone(), since);
+            if let Some(p) = prior {
+                if p.never.contains(k) {
+                    self.never.insert(k.clone());
+                }
+                if let Some(t) = p.took.get(k) {
+                    self.took.entry(k.clone()).or_insert(*t);
+                }
+            }
+        }
+    }
+
     /// Did a run stop before every test was measured?
     pub fn partial(&self) -> bool {
         !self.pending.is_empty()
@@ -401,6 +446,15 @@ impl CoverageMap {
         }
         for k in &self.pending {
             s.push_str(&format!("pending {k}\n"));
+        }
+        for k in &self.never {
+            s.push_str(&format!("never {k}\n"));
+        }
+        for (k, at) in &self.waiting {
+            s.push_str(&format!("wait {at} {k}\n"));
+        }
+        for (k, secs) in &self.took {
+            s.push_str(&format!("secs {secs} {k}\n"));
         }
         s
     }
@@ -451,6 +505,14 @@ impl CoverageMap {
                 m.tests.insert(k.to_string(), Entry { fns, reads });
             } else if let Some(r) = line.strip_prefix("pending ") {
                 m.pending.insert(r.trim().to_string());
+            } else if let Some(r) = line.strip_prefix("never ") {
+                m.never.insert(r.trim().to_string());
+            } else if let Some(r) = line.strip_prefix("wait ") {
+                let (at, k) = r.split_once(' ')?;
+                m.waiting.insert(k.trim().to_string(), at.parse().ok()?);
+            } else if let Some(r) = line.strip_prefix("secs ") {
+                let (secs, k) = r.split_once(' ')?;
+                m.took.insert(k.trim().to_string(), secs.parse().ok()?);
             } else if let Some((k, v)) = line.split_once('=') {
                 match k {
                     "version" => {
@@ -530,6 +592,14 @@ impl CoverageMap {
             self.fn_hashes.entry(k.clone()).or_insert(*h);
         }
         self.pending.extend(other.pending.iter().cloned());
+        self.never.extend(other.never.iter().cloned());
+        for (k, at) in &other.waiting {
+            let e = self.waiting.entry(k.clone()).or_insert(*at);
+            *e = (*e).min(*at);
+        }
+        for (k, secs) in &other.took {
+            self.took.entry(k.clone()).or_insert(*secs);
+        }
         let keys: Vec<String> = other.tests.keys().cloned().collect();
         for k in keys {
             if !self.tests.contains_key(&k) {
@@ -540,6 +610,8 @@ impl CoverageMap {
         let held: Vec<String> = self.tests.keys().cloned().collect();
         for k in held {
             self.pending.remove(&k);
+            self.never.remove(&k);
+            self.waiting.remove(&k);
         }
     }
 }
@@ -902,15 +974,23 @@ fn v0_fn_name(sym: &str) -> Option<String> {
 }
 
 /// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
-/// with a nonzero count in a Rust file under `root` (not under `target/`), and those files.
-pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+/// with a nonzero count in a Rust file under `root` (not under `target/`), and those files. An
+/// export that does not parse, or lacks its `data` or a `functions` list, is an error and never an
+/// empty answer: that would record a test as reaching nothing, and selection would leave it out.
+pub fn covered_functions(
+    json: &str,
+    root: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
     let mut fns = BTreeSet::new();
     let mut files = BTreeSet::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return (fns, files);
-    };
-    for d in v["data"].as_array().into_iter().flatten() {
-        for f in d["functions"].as_array().into_iter().flatten() {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
+    let data = v["data"].as_array().ok_or("llvm-cov export: no `data`")?;
+    for d in data {
+        let functions = d["functions"]
+            .as_array()
+            .ok_or("llvm-cov export: no `functions`")?;
+        for f in functions {
             if f["count"].as_u64().unwrap_or(0) == 0 {
                 continue;
             }
@@ -928,7 +1008,20 @@ pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet
             }
         }
     }
-    (fns, files)
+    Ok((fns, files))
+}
+
+/// Run an `llvm-cov export` and read what it printed. A child that fails is an error whatever it
+/// printed.
+fn run_export(
+    cmd: &mut Command,
+    root: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let out = cmd.output().map_err(|e| format!("llvm-cov: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("llvm-cov export failed ({})", out.status));
+    }
+    covered_functions(&String::from_utf8_lossy(&out.stdout), root)
 }
 
 /// Full test names from `<test exe> --list` output (`mod::test_name: test`).
@@ -1267,6 +1360,126 @@ pub struct Ran {
     pub reads: BTreeSet<String>,
 }
 
+/// Below this much available memory or free disk (MiB) the job says so at once.
+const LOW_ROOM_MB: u64 = 3 * 1024;
+
+/// What is left must get this far above [`LOW_ROOM_MB`] before a new fall is news, so a value
+/// that wavers around the mark does not fill the log.
+const ROOM_BACK_MB: u64 = LOW_ROOM_MB + 512;
+
+/// `MemAvailable` in the text of `/proc/meminfo`, in MiB.
+fn mem_available_mb(meminfo: &str) -> Option<u64> {
+    let rest = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+/// The command name and resident memory (MiB) in the text of `/proc/<pid>/status`; `None` for a
+/// process without any (a kernel thread, a zombie).
+fn status_rss(status: &str) -> Option<(String, u64)> {
+    let field = |k: &str| status.lines().find_map(|l| l.strip_prefix(k));
+    let name = field("Name:")?.trim().to_string();
+    let kb: u64 = field("VmRSS:")?.split_whitespace().next()?.parse().ok()?;
+    Some((name, kb / 1024))
+}
+
+/// Warn now, with `left` MiB left and `last` what was left at the last warning (`None`: none since
+/// there was room)? Gives the answer and the `last` to keep. It warns on falling under
+/// [`LOW_ROOM_MB`], then each time what is left has halved.
+fn low_room(left: u64, last: Option<u64>) -> (bool, Option<u64>) {
+    match last {
+        _ if left >= ROOM_BACK_MB => (false, None),
+        None if left < LOW_ROOM_MB => (true, Some(left)),
+        Some(l) if left < l && left <= l / 2 => (true, Some(left)),
+        _ => (false, last),
+    }
+}
+
+/// Available memory, where `/proc` says.
+fn mem_left_mb() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| mem_available_mb(&t))
+}
+
+/// Free disk where the job runs (its checkout and target directory).
+fn disk_left_mb() -> Option<u64> {
+    mason_platform::disk::available_bytes(Path::new(".")).map(|b| (b / (1024 * 1024)) as u64)
+}
+
+/// What this machine has left, in words. What cannot be read is left out.
+fn room_note(mem: Option<u64>, disk: Option<u64>) -> String {
+    let mem = mem.map(|m| format!(", {m} MiB memory available"));
+    let disk = disk.map(|d| format!(", {d} MiB disk free"));
+    mem.into_iter().chain(disk).collect()
+}
+
+/// The `n` processes with the most resident memory, as "pid name MiB". None where there is no
+/// `/proc`.
+fn largest_processes(n: usize) -> Vec<String> {
+    let mut all: Vec<(u64, u32, String)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+            let (name, mb) = status_rss(&status)?;
+            Some((mb, pid, name))
+        })
+        .collect();
+    all.sort_by(|a, b| b.cmp(a));
+    all.into_iter()
+        .take(n)
+        .map(|(mb, pid, name)| format!("{pid} {name} {mb} MiB"))
+        .collect()
+}
+
+/// Look about once a second, until every sender of `done` is gone, whether memory or disk is
+/// running out, and say at once what is left, which tests are running and what holds the memory:
+/// a runner that is killed for it says nothing more.
+fn watch_room(
+    done: &std::sync::mpsc::Receiver<()>,
+    running: &std::sync::Mutex<BTreeSet<String>>,
+    say: &(dyn Fn(&str) + Sync),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (mut mem_said, mut disk_said) = (None, None);
+    loop {
+        let (mem, disk) = (mem_left_mb(), disk_left_mb());
+        let mut low = false;
+        for (left, said) in [(mem, &mut mem_said), (disk, &mut disk_said)] {
+            if let Some(left) = left {
+                let (warn, keep) = low_room(left, *said);
+                *said = keep;
+                low |= warn;
+            }
+        }
+        if low {
+            let tests = running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let largest = largest_processes(5).join(", ");
+            say(&format!(
+                "running low{}; running: {tests}; largest: {largest}",
+                room_note(mem, disk)
+            ));
+        }
+        // Ends at once when the last worker does.
+        if done.recv_timeout(std::time::Duration::from_secs(1))
+            != Err(RecvTimeoutError::Timeout)
+        {
+            return;
+        }
+    }
+}
+
 /// Run `one` for every test on `workers` threads, until all are done, `go_on` says stop, or all
 /// that remain fail. A test whose `one` fails is left out (it stays pending) and the first reason
 /// is kept. `say` gets a progress line every few tests and at the end.
@@ -1288,15 +1501,26 @@ pub fn collect(
         workers
     }
     .min(tests.len().max(1));
+    let running = std::sync::Mutex::new(BTreeSet::new());
+    // Each worker holds a sender: the watcher ends when the last of them does.
+    let (alive, gone) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|sc| {
+        let running = &running;
+        sc.spawn(move || watch_room(&gone, running, say));
         for _ in 0..workers {
-            sc.spawn(|| loop {
+            let alive = alive.clone();
+            let (next, finished, out) = (&next, &finished, &out);
+            sc.spawn(move || loop {
+                let _alive = &alive;
                 if !go_on() {
                     return;
                 }
                 let n = next.fetch_add(1, Ordering::SeqCst);
                 let Some(t) = tests.get(n) else { return };
+                let locked = || running.lock().unwrap_or_else(|e| e.into_inner());
+                locked().insert(t.clone());
                 let r = one(n, t);
+                locked().remove(t);
                 let done = finished.fetch_add(1, Ordering::SeqCst) + 1;
                 {
                     let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -1311,13 +1535,15 @@ pub fn collect(
                 }
                 if done.is_multiple_of(25) {
                     say(&format!(
-                        "{done}/{} tests, {} s",
+                        "{done}/{} tests, {} s{}",
                         tests.len(),
-                        started.elapsed().as_secs()
+                        started.elapsed().as_secs(),
+                        room_note(mem_left_mb(), disk_left_mb())
                     ));
                 }
             });
         }
+        drop(alive);
     });
     let (done, err) = out.into_inner().unwrap_or_else(|e| e.into_inner());
     say(&format!(
@@ -1488,6 +1714,155 @@ pub fn shard_of(to_run: &[String], shard: (u32, u32)) -> Vec<String> {
         .filter(|(k, _)| (*k as u32) % n == i - 1)
         .map(|(_, t)| t.clone())
         .collect()
+}
+
+/// Order what a refresh has to measure: the tests that have waited longest first (the pending
+/// ones of `prior` by since when, oldest first), then the newly stale and new ones, and the ones
+/// known not to be measurable last, so they only get what budget is left.
+pub fn refresh_order(prior: Option<&CoverageMap>, to_run: &mut [String]) {
+    let rank = |k: &String| match prior {
+        Some(p) if p.never.contains(k) => (2, 0),
+        Some(p) if p.pending.contains(k) => (0, *p.waiting.get(k).unwrap_or(&p.made_at)),
+        _ => (1, 0),
+    };
+    to_run.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+}
+
+/// The start of the reason a test that ran over its limit is left out with: it is marked not
+/// measurable.
+pub const OVER_LIMIT: &str = "over the per-test limit";
+
+/// One run's share of measuring a map: what there is, what it may reuse, how long it may take.
+pub struct Refresh<'a> {
+    /// Every test the binaries list.
+    pub listed: &'a BTreeSet<String>,
+    pub prior: Option<&'a CoverageMap>,
+    /// The paths changed since the prior map's commit (see [`with_changed_execs`]).
+    pub changed: &'a BTreeSet<String>,
+    pub cur: &'a Current<'a>,
+    /// (shard 1-based, shards): shard 1 carries the prior map's entries over.
+    pub shard: (u32, u32),
+    pub workers: usize,
+    pub go_on: &'a (dyn Fn() -> bool + Sync),
+    pub say: &'a (dyn Fn(&str) + Sync),
+}
+
+/// Fill `map` (its commit, time and binaries set) with this shard's part of the refresh: carry
+/// what still holds, measure the rest with `one`, longest waiting first, and leave what was not
+/// reached pending.
+pub fn measure(
+    mut map: CoverageMap,
+    r: &Refresh,
+    one: &(dyn Fn(usize, &str) -> Result<Ran, String> + Sync),
+) -> Result<CoverageMap, JobError> {
+    let carried = match r.prior {
+        Some(p) if r.shard.0 <= 1 => carry(&mut map, p, r.listed, r.changed, r.cur),
+        Some(p) => {
+            let mut scratch = CoverageMap::default();
+            carry(&mut scratch, p, r.listed, r.changed, r.cur)
+        }
+        None => BTreeSet::new(),
+    };
+    let mut to_run_all: Vec<String> = r
+        .listed
+        .iter()
+        .filter(|k| !carried.contains(*k))
+        .cloned()
+        .collect();
+    refresh_order(r.prior, &mut to_run_all);
+    let (tests, unmeasured): (Vec<String>, Vec<String>) = shard_of(&to_run_all, r.shard)
+        .into_iter()
+        .partition(|k| !not_measured(k));
+    (r.say)(&format!(
+        "shard {}/{}: {} tests to run of {}, {} carried over",
+        r.shard.0,
+        r.shard.1,
+        tests.len(),
+        to_run_all.len(),
+        carried.len()
+    ));
+    let over = std::sync::Mutex::new(BTreeSet::new());
+    let took = std::sync::Mutex::new(BTreeMap::new());
+    let timed = |n: usize, key: &str| {
+        let began = std::time::Instant::now();
+        let ran = one(n, key);
+        match &ran {
+            Ok(_) => {
+                let secs = began.elapsed().as_secs().clamp(1, u32::MAX.into()) as u32;
+                took.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.to_string(), secs);
+            }
+            Err(e) if e.starts_with(OVER_LIMIT) => {
+                over.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.to_string());
+            }
+            Err(_) => {}
+        }
+        ran
+    };
+    let (done, err) = collect(&tests, r.workers, r.go_on, r.say, &timed);
+    let over = over.into_inner().unwrap_or_else(|e| e.into_inner());
+    if done.is_empty() && !tests.is_empty() && over.is_empty() {
+        return Err(JobError::Failed(
+            err.unwrap_or_else(|| "stopped before any test finished".into()),
+        ));
+    }
+    assemble(&mut map, &tests, &done, r.cur);
+    map.took
+        .extend(took.into_inner().unwrap_or_else(|e| e.into_inner()));
+    // Left pending on purpose: selection always runs them.
+    map.pending.extend(unmeasured.iter().cloned());
+    map.never.extend(unmeasured);
+    map.never.extend(over);
+    map.date_pending(r.prior);
+    Ok(map)
+}
+
+/// A shard of a refresh left no result: keep every entry of `prior` that still holds and is not
+/// in `new`, and leave the rest of `prior`'s tests pending (in their place in line), so a cut-off
+/// run loses no ground. `changed` is every path that differs from `prior`'s commit. An entry that
+/// started a binary is dropped when any source file changed: which binary is not known here.
+pub fn keep_prior(
+    new: &mut CoverageMap,
+    prior: &CoverageMap,
+    changed: &BTreeSet<String>,
+    read: &dyn Fn(&str) -> Option<String>,
+) {
+    let mut changed = changed.clone();
+    if changed
+        .iter()
+        .any(|c| c.starts_with("src/") || c.contains("/src/") || c.ends_with("build.rs"))
+    {
+        let execs: Vec<String> = prior
+            .syms
+            .iter()
+            .filter(|s| s.starts_with("exec:"))
+            .cloned()
+            .collect();
+        changed.extend(execs);
+    }
+    let absent = |new: &CoverageMap, k: &str| !new.has_test(k) && !new.pending.contains(k);
+    let measured: BTreeSet<String> = prior
+        .test_keys()
+        .filter(|k| absent(new, k))
+        .map(String::from)
+        .collect();
+    let cur = Current::new(read);
+    let carried = carry(new, prior, &measured, &changed, &cur);
+    let left: Vec<String> = measured
+        .difference(&carried)
+        .cloned()
+        .chain(prior.pending.iter().filter(|k| absent(new, k)).cloned())
+        .collect();
+    for k in &left {
+        if let Some(t) = prior.took.get(k) {
+            new.took.insert(k.clone(), *t);
+        }
+    }
+    new.pending.extend(left);
+    new.date_pending(Some(prior));
 }
 
 /// The test binaries of the workspace, as the job runs them.
@@ -1680,26 +2055,6 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
     // Entries the prior map still answers for are not run again (only shard 1 writes them).
     let listed: BTreeSet<String> = all.iter().cloned().collect();
     let changed_x = with_changed_execs(j.changed, &pkgs);
-    let carried = match j.prior {
-        Some(p) if j.shard.0 <= 1 => carry(&mut map, p, &listed, &changed_x, &cur),
-        Some(p) => {
-            let mut scratch = CoverageMap::default();
-            carry(&mut scratch, p, &listed, &changed_x, &cur)
-        }
-        None => BTreeSet::new(),
-    };
-    let to_run_all: Vec<String> = all.into_iter().filter(|k| !carried.contains(k)).collect();
-    let (tests, unmeasured): (Vec<String>, Vec<String>) = shard_of(&to_run_all, j.shard)
-        .into_iter()
-        .partition(|k| !not_measured(k));
-    (j.say)(&format!(
-        "shard {}/{}: {} tests to run of {}, {} carried over",
-        j.shard.0,
-        j.shard.1,
-        tests.len(),
-        to_run_all.len(),
-        carried.len()
-    ));
     let objects: Vec<&str> = spawned.iter().map(|e| e.path.as_str()).collect();
     let one = |n: usize, key: &str| -> Result<Ran, String> {
         let (exe, cwd) = cwd_of.get(key).ok_or("unknown test")?;
@@ -1739,7 +2094,7 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         let limit = test_limit_secs();
         if run_test_limited(&mut c, std::time::Duration::from_secs(limit), n)?.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("over {limit} s, killed"));
+            return Err(format!("{OVER_LIMIT} of {limit} s, killed"));
         }
         let reads = if strace {
             std::fs::read_to_string(dir.join("strace.txt"))
@@ -1781,24 +2136,26 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         for o in objects.iter().filter(|o| **o != exe.as_str()) {
             c.arg(format!("-object={o}"));
         }
-        let out = c.output().map_err(|e| format!("llvm-cov: {e}"))?;
+        let ran = run_export(&mut c, &root);
         // The profiles are large: keep none past their test.
         let _ = std::fs::remove_dir_all(&dir);
-        if !out.status.success() {
-            return Err("llvm-cov export failed".into());
-        }
-        let (fns, files) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
+        let (fns, files) = ran?;
         Ok(Ran { fns, files, reads })
     };
-    let (done, err) = collect(&tests, j.workers, j.go_on, j.say, &one);
-    if done.is_empty() && !tests.is_empty() {
-        return Err(JobError::Failed(
-            err.unwrap_or_else(|| "stopped before any test finished".into()),
-        ));
-    }
-    assemble(&mut map, &tests, &done, &cur);
-    // Left pending on purpose: selection always runs them.
-    map.pending.extend(unmeasured);
+    let mut map = measure(
+        map,
+        &Refresh {
+            listed: &listed,
+            prior: j.prior,
+            changed: &changed_x,
+            cur: &cur,
+            shard: j.shard,
+            workers: j.workers,
+            go_on: j.go_on,
+            say: j.say,
+        },
+        &one,
+    )?;
     // Every Rust file the map should know, with its residue as it stands at this commit.
     for f in tracked_list.iter().filter(|f| f.ends_with(".rs")) {
         if let Some(h) = cur.residue(f) {
@@ -1830,7 +2187,8 @@ pub fn refresh_stale(config_dir: &Path) -> usize {
         .map_or(REFRESH_STALE, |n| n.max(0) as usize)
 }
 
-/// Is a new map due? None yet, or the one on disk is of the old format, or a run was cut short,
+/// Is a new map due? None yet, or the one on disk is of the old format, or many tests are still
+/// pending (at once, without an age floor), or a run was cut short,
 /// or it is a day old and Rust sources or manifests changed since its commit (`changed_src`), or
 /// more entries are stale than the threshold (`stale_over`) and the map is at least
 /// [`REFRESH_FLOOR_SECS`] old, or somebody asked for one (`forced`: honoured at once).
@@ -1847,21 +2205,25 @@ pub fn due(
             let age = now_secs.saturating_sub(m.made_at);
             forced
                 || m.legacy()
-                || (m.partial() && age >= 6 * 3600)
+                || m.work_left() > REFRESH_STALE
+                || (m.work_left() > 0 && age >= 6 * 3600)
                 || (age >= 24 * 3600 && changed_src)
                 || (stale_over && age >= REFRESH_FLOOR_SECS)
         }
     }
 }
 
-/// Should a landing ask for a new map: more entries stale than `threshold`, and the map not
-/// younger than the age floor. Pure.
+/// Should a landing ask for a new map: more tests pending than `threshold`, or more entries stale
+/// than it and the map not younger than the age floor. Pure.
 pub fn should_refresh(
     old: Option<&CoverageMap>,
     now_secs: u64,
     stale: Option<usize>,
     threshold: usize,
 ) -> bool {
+    if old.is_some_and(|m| m.work_left() > threshold) {
+        return true;
+    }
     match (old, stale) {
         (Some(m), Some(n)) => {
             n > threshold && now_secs.saturating_sub(m.made_at) >= REFRESH_FLOOR_SECS
@@ -1895,6 +2257,17 @@ pub fn age_note(m: &CoverageMap, now_secs: u64, stale: usize) -> String {
     format!("map {how} old, {} entries stale", thousands(stale))
 }
 
+/// What the map holds and lacks, beside [`age_note`]'s stale count: "1,710 tests measured,
+/// 6,641 pending (not reached), 27 not measurable". Pure.
+pub fn counts_note(m: &CoverageMap) -> String {
+    format!(
+        "{} tests measured, {} pending (not reached), {} not measurable",
+        thousands(m.test_count()),
+        thousands(m.work_left()),
+        thousands(m.not_measurable())
+    )
+}
+
 /// How many of the map's tests no longer hold against the text `read` gives. The picker's own
 /// test, so it is the number of tests staleness adds to a pick of every binary.
 pub fn stale_count(m: &CoverageMap, read: &dyn Fn(&str) -> Option<String>) -> usize {
@@ -1919,20 +2292,45 @@ pub fn stale_alert(age_secs: u64, stale: usize, threshold: usize) -> Option<Stri
     })
 }
 
-/// How many runners a map run is split over: a map made from nothing is a full build and run of
-/// every test (about 4,600 on 2026-12-05) and goes to [`MAX_SHARDS`]; one with a prior map only
-/// runs the tests that no longer hold, about [`PER_SHARD`] to a runner.
-pub fn shards_for(stale_tests: Option<usize>) -> u32 {
-    match stale_tests {
+/// What a refresh of `m` has to measure, in test-seconds: its `stale` entries and its pending
+/// tests that can be measured, each at the seconds it took last time or [`UNKNOWN_SECS`].
+pub fn work_secs<'a>(m: &'a CoverageMap, stale: impl IntoIterator<Item = &'a str>) -> u64 {
+    stale
+        .into_iter()
+        .chain(
+            m.pending
+                .iter()
+                .map(String::as_str)
+                .filter(|k| !m.never.contains(*k)),
+        )
+        .map(|k| m.took.get(k).map_or(UNKNOWN_SECS, |t| u64::from(*t)))
+        .sum()
+}
+
+/// How many runners a map run is split over, by the test-seconds it has to measure
+/// ([`work_secs`]): a map made from nothing (`None`) is a full build and run of every test and
+/// goes to [`MAX_SHARDS`].
+pub fn shards_for_secs(work: Option<u64>) -> u32 {
+    match work {
         None => MAX_SHARDS,
-        Some(n) => (n.div_ceil(PER_SHARD) as u32).clamp(1, MAX_SHARDS),
+        Some(s) => s.div_ceil(SHARD_SECS).clamp(1, u64::from(MAX_SHARDS)) as u32,
     }
+}
+
+/// [`shards_for_secs`] for tests whose time is not known.
+pub fn shards_for(tests: Option<usize>) -> u32 {
+    shards_for_secs(tests.map(|n| n as u64 * UNKNOWN_SECS))
 }
 
 /// The most runners one map run uses.
 pub const MAX_SHARDS: u32 = 10;
-/// How many measured tests one runner is given.
+/// How many tests of unknown time one runner is given.
 pub const PER_SHARD: usize = 500;
+/// The seconds a test is taken to need when it was never timed.
+pub const UNKNOWN_SECS: u64 = 20;
+/// The test-seconds one runner is given: inside [`BUDGET_SECS`] with two tests at once.
+pub const SHARD_SECS: u64 = PER_SHARD as u64 * UNKNOWN_SECS;
+const _: () = assert!(SHARD_SECS <= 2 * BUDGET_SECS);
 
 /// What the runner runs for a `covmap` run (#780): the daemon's own coverage job, in this
 /// checkout, writing [`RESULTS_GLOB`]. `rustup component add llvm-tools` is here, not in the
@@ -2125,7 +2523,11 @@ pub fn job_main() -> i32 {
         prior: prior.as_ref(),
         changed: &changed,
         shard: (shard, shards),
-        say: &|l| eprintln!("covmap-job: {l}"),
+        // Unbuffered, and one write a line: what is said before a kill is in the pipe.
+        say: &|l| {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(format!("covmap-job: {l}\n").as_bytes());
+        },
     });
     let code = match r {
         Ok(m) => match std::fs::write(cwd.join(results_name(shard)), m.encode()) {
@@ -2233,6 +2635,14 @@ fn result_files(cwd: &Path) -> Vec<PathBuf> {
     v
 }
 
+/// How many shard result files in `cwd` hold a map of `tip`.
+fn kept_shards(cwd: &Path, tip: &str) -> usize {
+    result_files(cwd)
+        .iter()
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| accept(&t, tip).is_ok()))
+        .count()
+}
+
 /// The run that makes the map of `want.tip`, away from this machine.
 fn covmap_spec(
     want: &Want,
@@ -2251,6 +2661,8 @@ fn covmap_spec(
         spec.shards = want.shards;
         spec.shard_lists = vec![vec![]; want.shards as usize];
         spec.partial_lists = true;
+        // A lost shard's tests stay pending; running it again only delays the map by hours.
+        spec.keep_delivered = true;
     }
     spec
 }
@@ -2347,6 +2759,10 @@ pub struct RunState {
     pub waiting_since: u64,
     /// How many runner units it waits for.
     pub waiting_units: u32,
+    /// Finished runs in a row after which no fewer tests were pending than before.
+    pub stalls: u32,
+    /// The pending tests after the last finished run.
+    pub pending_left: usize,
 }
 
 /// A map that has waited this long for runner units ranks ahead of ordinary task work.
@@ -2358,17 +2774,22 @@ pub const WAIT_ALERT_AFTER_S: u64 = 300;
 /// Failures in a row that raise an alert.
 pub const ALERT_AFTER: u32 = 2;
 
+/// Finished runs in a row without fewer pending tests that raise an alert.
+pub const STALL_ALERT_AFTER: u32 = 3;
+
 impl RunState {
     pub fn encode(&self) -> String {
         format!(
             "failures={}\nlast_fail={}\nout_since={}\nlast_error={}\nwaiting_since={}\n\
-             waiting_units={}\n",
+             waiting_units={}\nstalls={}\npending_left={}\n",
             self.failures,
             self.last_fail,
             self.out_since,
             self.last_error.replace('\n', " "),
             self.waiting_since,
-            self.waiting_units
+            self.waiting_units,
+            self.stalls,
+            self.pending_left
         )
     }
 
@@ -2382,6 +2803,8 @@ impl RunState {
                 Some(("last_error", v)) => s.last_error = v.into(),
                 Some(("waiting_since", v)) => s.waiting_since = v.parse().unwrap_or(0),
                 Some(("waiting_units", v)) => s.waiting_units = v.parse().unwrap_or(0),
+                Some(("stalls", v)) => s.stalls = v.parse().unwrap_or(0),
+                Some(("pending_left", v)) => s.pending_left = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -2432,6 +2855,30 @@ impl RunState {
                 self.last_error = e;
             }
         }
+    }
+
+    /// A finished run left `after` tests pending where there were `before`.
+    pub fn pending_went(&mut self, before: usize, after: usize) {
+        self.pending_left = after;
+        self.stalls = if after > 0 && after >= before {
+            self.stalls + 1
+        } else {
+            0
+        };
+    }
+
+    /// The alert text once [`STALL_ALERT_AFTER`] finished runs in a row did not shrink the
+    /// pending list.
+    pub fn stall_alert(&self, project: &str) -> Option<String> {
+        (self.stalls >= STALL_ALERT_AFTER).then(|| {
+            format!(
+                "The coverage map of project {project} has had {} finished refreshes without \
+                 fewer pending tests ({} pending): every pick of their binaries runs them. Check \
+                 the coverage map job's log for tests that fail to measure or runners cut off.",
+                self.stalls,
+                thousands(self.pending_left)
+            )
+        })
     }
 
     /// "waiting for N runner units since T", once the wait is long enough to matter.
@@ -2650,6 +3097,9 @@ pub fn alerts(d: &crate::daemon::Daemon) -> Vec<(String, String, String)> {
         .map(|t| ("covmap".to_string(), "covmap".to_string(), t))
         .into_iter()
         .collect();
+    if let Some(t) = load_state(&dir).stall_alert(&project) {
+        out.push(("covmap-pending".to_string(), "covmap".to_string(), t));
+    }
     // No refresh for 12 h while the stale count is over the threshold.
     if let (Some(head), Some(p)) = (head, proj) {
         let age = now_secs().saturating_sub(head.made_at);
@@ -2768,12 +3218,32 @@ pub fn request(d: &std::sync::Arc<crate::daemon::Daemon>) -> Result<String, Stri
         .ok_or("the coverage map job is off (debt_interval is zero)")?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(request_file(&dir), b"requested\n").map_err(|e| e.to_string())?;
+    let status = status_text(d, &dir);
     let d = d.clone();
     std::thread::spawn(move || pass(&d));
-    Ok(
-        "a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`"
-            .to_string(),
-    )
+    Ok(format!(
+        "a coverage map build was requested; progress is in the daemon log and `covmap/state.kv`\n\
+         {status}"
+    ))
+}
+
+/// The map on disk in one line: its age, its stale entries at the base tip, and its counts.
+fn status_text(d: &crate::daemon::Daemon, dir: &Path) -> String {
+    let Some(m) = std::fs::read_to_string(file_in(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+    else {
+        return "there is no map yet".to_string();
+    };
+    let stale = d
+        .projects()
+        .into_values()
+        .find(|p| maps_project(p))
+        .and_then(|p| stale_estimate(&p.path, Some(&m), &tip_of(&p.path, &p.base_ref())));
+    match stale {
+        Some(n) => format!("{}; {}", age_note(&m, now_secs(), n), counts_note(&m)),
+        None => counts_note(&m),
+    }
 }
 
 static SAID_NO_TOOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2960,7 +3430,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
             return;
         }
         // A GitHub map holds one runner unit per shard it runs (R1 of the 2026-12-17 plan).
-        let shards = shards_for(stale_estimate(&p.path, old.as_ref(), &tip));
+        let shards = shards_for_secs(old.as_ref().and_then(|m| refresh_secs(&p.path, m, &tip)));
         let units = if remote { hold_units(shards) } else { 1 };
         let mut uses = BTreeMap::new();
         uses.insert(if remote { "gha" } else { "test-suite" }.to_string(), units);
@@ -2974,6 +3444,7 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 ..Default::default()
             }),
         );
+        let lease = CloseLease { d, id };
         // Maintenance class (#3121): behind test and develop work, never promoted, with a
         // guaranteed minimum runner.
         d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
@@ -3015,8 +3486,36 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
                 save_state(&dir, &st);
             }
         }
-        d.broker.lease_close(id);
+        drop(lease);
+        // Many tests still pending and this run got somewhere: ask for the next one now
+        // rather than at the next look. It queues as background work like this one.
+        let finished = map_head(&MAP_HEAD, &file_in(&dir)).is_some_and(|h| {
+            old.as_ref()
+                .is_none_or(|m| m.made_at != h.made_at || m.commit != h.commit)
+        });
+        if granted && finished && wants_another(&dir) {
+            let (d, dir) = (d.clone(), dir.clone());
+            std::thread::spawn(move || pass_in(&d, dir));
+        }
     }
+}
+
+/// A map run's lease, closed however the run ends, so a panic holds no runner.
+struct CloseLease<'a> {
+    d: &'a crate::daemon::Daemon,
+    id: u64,
+}
+
+impl Drop for CloseLease<'_> {
+    fn drop(&mut self) {
+        self.d.broker.lease_close(self.id);
+    }
+}
+
+/// Did the last run finish, shrink the pending list and leave more than [`REFRESH_STALE`] on it?
+fn wants_another(dir: &Path) -> bool {
+    let st = load_state(dir);
+    st.failures == 0 && st.stalls == 0 && st.pending_left > REFRESH_STALE
 }
 
 // A dispatched run is pinned to its own commit. Only an unstarted run tracks the base.
@@ -3024,8 +3523,16 @@ fn wait_moved(tip: &str, adopted: Option<&str>, base: impl FnOnce() -> String) -
     adopted.map_or_else(|| base() != tip, |commit| commit != tip)
 }
 
-pub(crate) fn save_adopted(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
-    write_map(dir, m)?;
+pub(crate) fn save_adopted(
+    dir: &Path,
+    repo: &Path,
+    mut m: CoverageMap,
+    shards_missing: bool,
+) -> std::io::Result<()> {
+    if shards_missing {
+        keep_prior_on_disk(dir, repo, &mut m);
+    }
+    write_map(dir, &m)?;
     note(
         dir,
         &if m.partial() {
@@ -3104,6 +3611,45 @@ fn stale_memo(
 }
 
 fn stale_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<usize> {
+    stale_keys_from_git(repo, old, tip).map(|k| k.len())
+}
+
+/// [`work_secs`] of `old` at `tip`. `None` without a map of this format or when git cannot say.
+fn refresh_secs(repo: &Path, old: &CoverageMap, tip: &str) -> Option<u64> {
+    if old.legacy() {
+        return None;
+    }
+    let stale = stale_keys_from_git(repo, old, tip)?;
+    Some(work_secs(old, stale.iter().map(String::as_str)))
+}
+
+/// [`keep_prior`] with the map on disk and what `repo` says changed between its commit and
+/// `new`'s. Nothing to do without one, or when git cannot say.
+fn keep_prior_on_disk(dir: &Path, repo: &Path, new: &mut CoverageMap) {
+    use mason_landing::git;
+    let Some(prior) = std::fs::read_to_string(file_in(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t))
+    else {
+        return;
+    };
+    let Ok(diff) = git::run(repo, &["diff", "--name-only", &prior.commit, &new.commit]) else {
+        return;
+    };
+    let tip = new.commit.clone();
+    let files: BTreeSet<String> = prior
+        .fn_keys()
+        .map(|k| key_file(k).to_string())
+        .collect();
+    let batch = git::texts_at(repo, &tip, &files.into_iter().collect::<Vec<_>>());
+    let changed = diff.lines().map(String::from).collect();
+    keep_prior(new, &prior, &changed, &|p| match batch.get(p) {
+        Some(t) => t.clone(),
+        None => git::run(repo, &["show", &format!("{tip}:{p}")]).ok(),
+    });
+}
+
+fn stale_keys_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<Vec<String>> {
     use mason_landing::git;
     let changed: BTreeSet<String> = git::run(repo, &["diff", "--name-only", &old.commit, tip])
         .ok()?
@@ -3119,19 +3665,30 @@ fn stale_from_git(repo: &Path, old: &CoverageMap, tip: &str) -> Option<usize> {
         .flat_map(|k| old.fns_of(k).map(|f| key_file(f).to_string()))
         .collect();
     let batch = git::texts_at(repo, tip, &files.into_iter().collect::<Vec<_>>());
-    Some(stale_with(old, &changed, &batch, |p| {
+    Some(stale_keys(old, &changed, &batch, |p| {
         git::run(repo, &["show", &format!("{tip}:{p}")]).ok()
     }))
 }
 
-/// [`stale_from_git`]'s count, with each file's text from `batch` when it has it and from `alone`
-/// when it does not.
+/// [`stale_from_git`]'s count.
+#[cfg(test)]
 fn stale_with(
     old: &CoverageMap,
     changed: &BTreeSet<String>,
     batch: &BTreeMap<String, Option<String>>,
     alone: impl Fn(&str) -> Option<String>,
 ) -> usize {
+    stale_keys(old, changed, batch, alone).len()
+}
+
+/// The tests that no longer hold, with each file's text from `batch` when it has it and from `alone`
+/// when it does not.
+fn stale_keys(
+    old: &CoverageMap,
+    changed: &BTreeSet<String>,
+    batch: &BTreeMap<String, Option<String>>,
+    alone: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let read = |p: &str| match batch.get(p) {
         Some(t) => t.clone(),
         None => alone(p),
@@ -3139,7 +3696,8 @@ fn stale_with(
     let cur = Current::new(&read);
     old.test_keys()
         .filter(|k| !(reads_hold(old, k, changed) && entry_holds(old, k, &cur)))
-        .count()
+        .map(String::from)
+        .collect()
 }
 
 /// Make the map away from this machine, from a checkout of the tip, and keep it: on the node
@@ -3190,7 +3748,7 @@ fn make_away(
         );
     }
     let stop = || d.is_shutting_down().then_some(crate::remote::StopWhy::Gone);
-    let r = match node {
+    let mut r = match node {
         Some(nid) => crate::node_exec::execute(
             d,
             Some(nid),
@@ -3240,6 +3798,12 @@ fn make_away(
             None => Err("the project has no [remote_runs] section".into()),
         },
     };
+    // A GitHub run split over runners may have lost some shards' files: keep what they carried.
+    if node.is_none() && kept_shards(&wt, want.tip) < want.shards.max(1) as usize {
+        if let Ok(Some(m)) = r.as_mut() {
+            keep_prior_on_disk(dir, repo, m);
+        }
+    }
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);
@@ -3270,14 +3834,24 @@ pub fn store(dir: &Path, m: &CoverageMap, tip: &str) {
     if write_map(dir, m).is_err() {
         tracing::warn!("coverage map: cannot write it");
     } else {
-        tracing::info!(commit = tip, tests = m.test_count(), "coverage map made");
+        tracing::info!(commit = tip, "coverage map made: {}", counts_note(m));
     }
 }
 
 fn write_map(dir: &Path, m: &CoverageMap) -> std::io::Result<()> {
+    let before = std::fs::read_to_string(file_in(dir))
+        .ok()
+        .and_then(|t| CoverageMap::decode(&t));
     let tmp = dir.join("covmap.kv.tmp");
     std::fs::write(&tmp, m.encode())?;
-    std::fs::rename(tmp, file_in(dir))
+    std::fs::rename(tmp, file_in(dir))?;
+    // The first map there ever was has nothing to have shrunk from.
+    if let Some(b) = before {
+        let mut st = load_state(dir);
+        st.pending_went(b.work_left(), m.work_left());
+        save_state(dir, &st);
+    }
+    Ok(())
 }
 
 fn make(
@@ -4423,7 +4997,7 @@ mod tests {
             {"name":"_ZN1c1b3baz17h0123456789abcdefE","count":1,"filenames":["/w/crates/c/tests/b.rs"]},
             {"name":"_ZN1c1b3qux17h0123456789abcdefE","count":1,"filenames":["/w/target/debug/build/x/out.rs"]},
             {"name":"_ZN1c1b3out17h0123456789abcdefE","count":1,"filenames":["/home/u/.cargo/registry/src/dep.rs"]}]}]}"#;
-        let (fns, files) = covered_functions(json, Path::new("/w"));
+        let (fns, files) = covered_functions(json, Path::new("/w")).unwrap();
         assert_eq!(
             fns,
             set(&["crates/c/src/a.rs::foo", "crates/c/tests/b.rs::baz"])
@@ -4439,7 +5013,7 @@ mod tests {
             {"name":"_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_","count":1,"filenames":["/w/crates/c/src/b.rs"]},
             {"name":"_RNvCs2I9osUIdZl7_3lib4gone","count":0,"filenames":["/w/crates/c/src/b.rs"]},
             {"name":"_RNvCs2I9osUIdZl7_3lib12closure_us","count":1,"filenames":["/w/crates/c/src/b.rs"]}]}]}"#;
-        let (fns, _) = covered_functions(json, Path::new("/w"));
+        let (fns, _) = covered_functions(json, Path::new("/w")).unwrap();
         assert_eq!(
             fns,
             set(&[
@@ -4449,6 +5023,101 @@ mod tests {
                 "crates/c/src/b.rs::_RNvCs2I9osUIdZl7_3lib12closure_us",
             ])
         );
+    }
+
+    /// An export as llvm-cov writes it: regions, more than one `data` entry, members nobody
+    /// reads, and functions that never ran.
+    const EXPORT: &str = r#"{"data":[
+        {"files":[{"filename":"/w/src/a.rs","segments":[[1,2,3,true,true,false]]}],
+         "functions":[
+            {"branches":[],"count":2,"filenames":["/w/src/a.rs","/w/src/macro.rs"],
+             "name":"_ZN1c1a3foo17h0123456789abcdefE","regions":[[1,1,3,2,2,0,0,0]]},
+            {"count":0,"filenames":["/w/src/a.rs"],"name":"_ZN1c1a3bar17h0123456789abcdefE",
+             "regions":[[4,1,6,2,0,0,0,0]]}],
+         "totals":{"functions":{"count":2,"covered":1}}},
+        {"functions":[
+            {"count":7,"filenames":["/w/src/b.rs"],"name":"_ZN1c1b3baz17h0123456789abcdefE",
+             "regions":[[1,1,2,2,7,0,0,0]]},
+            {"count":0,"filenames":["/w/src/c.rs"],"name":"_ZN1c1c3qux17h0123456789abcdefE",
+             "regions":[]}]}],
+        "type":"llvm.coverage.json.export","version":"3.1.0"}"#;
+
+    #[test]
+    fn an_export_is_read_across_its_data_entries_and_a_broken_one_is_an_error() {
+        let (fns, files) = covered_functions(EXPORT, Path::new("/w")).unwrap();
+        assert_eq!(fns, set(&["src/a.rs::foo", "src/b.rs::baz"]));
+        assert_eq!(files, set(&["src/a.rs", "src/b.rs"]));
+        // Cut off anywhere, and anything that is not an export: never "ran nothing".
+        for bad in [
+            &EXPORT[..EXPORT.len() - 1],
+            &EXPORT[..EXPORT.len() / 2],
+            "",
+            "{}",
+            r#"{"data":[{}]}"#,
+            "no export",
+        ] {
+            assert!(covered_functions(bad, Path::new("/w")).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_that_fails_or_is_cut_off_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("export.json");
+        std::fs::write(&file, EXPORT).unwrap();
+        let run = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script, "sh"]).arg(&file);
+            run_export(&mut c, Path::new("/w"))
+        };
+        assert_eq!(
+            run(r#"cat "$1""#).unwrap().0,
+            set(&["src/a.rs::foo", "src/b.rs::baz"])
+        );
+        // A whole export and a bad exit, a cut one and a good exit.
+        assert!(run(r#"cat "$1"; exit 1"#).is_err());
+        assert!(run(r#"head -c 100 "$1""#).is_err());
+    }
+
+    #[test]
+    fn meminfo_gives_the_available_memory() {
+        let t = "MemTotal:       16374512 kB\nMemFree:          210000 kB\nMemAvailable:    3145728 kB\n";
+        assert_eq!(mem_available_mb(t), Some(3072));
+        assert_eq!(mem_available_mb("MemTotal: 1 kB\n"), None);
+        assert_eq!(mem_available_mb("MemAvailable: many kB\n"), None);
+    }
+
+    #[test]
+    fn a_process_status_gives_its_name_and_resident_memory() {
+        let t = "Name:\tllvm-cov\nUmask:\t0022\nVmPeak:\t 9999999 kB\nVmRSS:\t 2097152 kB\n";
+        assert_eq!(status_rss(t), Some(("llvm-cov".to_string(), 2048)));
+        // A kernel thread has no VmRSS.
+        assert_eq!(status_rss("Name:\tkworker\nThreads:\t1\n"), None);
+    }
+
+    #[test]
+    fn low_room_is_said_on_falling_under_the_mark_and_again_only_when_it_has_halved() {
+        let mut last = None;
+        // What is left, and whether that is said.
+        for (left, said) in [
+            (8000, false),
+            (LOW_ROOM_MB, false),
+            (3000, true),
+            (2999, false),
+            (1501, false),
+            (1500, true),
+            (LOW_ROOM_MB + 1, false),
+            (2900, false),
+            (ROOM_BACK_MB, false),
+            (2900, true),
+            (0, true),
+            (0, false),
+        ] {
+            let (warn, keep) = low_room(left, last);
+            assert_eq!(warn, said, "{left} after {last:?}");
+            last = keep;
+        }
     }
 
     #[test]
@@ -4633,6 +5302,7 @@ mod tests {
         );
         assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
         assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
+        assert!(spec.keep_delivered, "a lost shard does not lose the delivered ones");
         assert_eq!(results_name(3), "covmap-shard-3.kv");
         // A node runs the whole of it.
         let node = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "node");

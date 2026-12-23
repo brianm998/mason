@@ -103,13 +103,24 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   and goes on at the first step not done. It never starts a build.
 - One build per train at a time; trains whose bump commits go to the same branch share a lock.
 - `push` calls the provider's `create_draft` (tag `{tag}`, title `{version} (build {build})`,
-  never latest, idempotent by tag) before it pushes the tag.
+  never latest, idempotent by tag) before it pushes the tag. A rate limit on it is waited out,
+  up to `[train.ci_wait] max_minutes`.
+- The gate waits, up to `[train.ci_wait] max_minutes`, while CI is running, being rerun or not
+  yet started, and while a rate limit or an outage keeps it from being read.
 - Cleanup: `failed-before-upload` deletes the tag and the draft and reverts the bump;
   `failed-after-upload` keeps all three and marks the draft failed. Nothing is decided while a
   run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.
 - Retry: after `failed-after-upload`, the failed jobs run again into the same tag and draft
   when the provider can; otherwise, and always after `failed-before-upload`, a new build of
   the same version with the next build number. A pushed tag is never moved.
+- Jobs that never got a GitHub runner (task 3734): when a run ends and every job that did not
+  succeed or skip was never taken by a runner (no steps, and GitHub's annotation says it was
+  not acquired), MASON runs the failed jobs again, at most twice per run (GitHub's attempt
+  number), five minutes before the second. The job `[release.steps]` maps to `draft` (by job
+  name) may have failed beside them, since it lacks their assets: it is rerun with them
+  (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
+  is not rerun by itself, nor is a build the owner cancelled. When the reruns are used up the reason names the jobs, and no
+  release-fix task is filed.
 
 ### Assets, the visibility watcher and cleanup (task 1696)
 

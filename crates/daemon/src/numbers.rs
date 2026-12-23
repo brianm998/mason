@@ -164,6 +164,14 @@ pub fn ceiling(kind: &str) -> u32 {
     }
 }
 
+/// The changes that need no new test, stage note or decision record, in the words of
+/// `.mason/task-footer.md` (`task_format::` holds the two together).
+pub const EXEMPT_CHANGE: &str = "only alters text or wording, a colour, font, spacing or size, \
+an image or icon, docs or comments";
+/// What makes a change need a decision record, in the footer's words.
+pub const DECISION_WHEN: &str = "a decision someone may later need to look up (a rule, a default, \
+a format, a trade-off)";
+
 /// The lines put in every agent prompt.
 pub fn prompt_block(m: &Mine) -> String {
     let (Some(note), Some(script)) = (m.stage_note(), m.exit_script()) else {
@@ -176,8 +184,11 @@ pub fn prompt_block(m: &Mine) -> String {
         "Your numbers were handed out by MASON: your stage note is {note}, your decision record is {dec}, \
          the stage note and decision record numbers are the task's own, and the exit script {script} (and {script_real}, {script_manual}) \
          is yours only if the exception applies: a cargo test cannot prove the change. Do not look for \
-         the next number yourself; do not take another number. Do not add an entry to README.md for your \
-         change; edit README.md only when your change makes something it says wrong.",
+         the next number yourself; do not take another number. A change that {EXEMPT_CHANGE} needs no \
+         stage note and no decision record: its commit message says what changed. Any other change needs \
+         the stage note, and a decision record only when it makes {DECISION_WHEN}. A number you do not \
+         use is not an error. Do not add an entry to README.md for your change; edit README.md only when \
+         your change makes something it says wrong.",
         script_real = script.replace(".sh", "-real.sh"),
         script_manual = script.replace(".sh", "-manual.sh"),
     )
@@ -193,18 +204,25 @@ pub fn review_block(m: &Mine) -> String {
         Some(d) => (format!("decision record {d}, "), ""),
         None => (
             String::new(),
-            " A decision record under docs/decisions/ is expected too.",
+            " A decision record, when one is needed, goes under docs/decisions/.",
         ),
     };
     format!(
         "MASON reserved these files for this task: stage note {note}, {dec}exit script {script} \
-         (and its -real/-manual variants).{also} Every task is required to add its stage note and decision \
-         record under exactly these numbers, which are MASON's counters and are not derived from the task \
-         number. Their presence is required, not scope creep, even when the task or plan lists only other \
-         files; do not ask for them to be removed or renumbered. Judge their content only (accurate, states \
-         what was not verified). Finding: a new exit script under scripts/exit that passes `bash scripts/cargo-only.sh valid` \
-         (a cargo wrapper), or a body whose Exit test names no cargo test and no reason, is a finding: move the \
-         tests into the crate and name them. A task with no new test for new behaviour is a finding too."
+         (and its -real/-manual variants).{also} A change that {EXEMPT_CHANGE} needs no stage note and no \
+         decision record: do not ask for them, and do not object when they are there. Any other change \
+         is required to add its stage note, and a decision record only when it makes {DECISION_WHEN}. \
+         Both go under exactly these numbers, which are MASON's counters and are not derived from the task \
+         number. They are not scope creep, even when the task or plan lists only other files; do not ask \
+         for them to be removed or renumbered. Judge their content only (accurate, states what was not \
+         verified). Finding: a new exit script under scripts/exit that passes `bash scripts/cargo-only.sh valid` \
+         (a cargo wrapper), or a body whose Exit test names no cargo test and no reason (`No new test: <reason>` \
+         is one), is a finding: move the tests into the crate and name them. Do not ask for a test on a change \
+         that {EXEMPT_CHANGE}. \
+         New logic or a real bug fix (layout bugs such as overlap, clipping or wrong wrapping included) with no \
+         test that fails without the change is a finding, and so is `No new test` on a change that alters logic. \
+         A new test that only repeats a label, colour or size from the diff, or a check another test already \
+         makes, is a minor finding."
     )
 }
 
@@ -732,6 +750,25 @@ mod tests {
         });
         assert!(b.contains("docs/stages/s40.md") && b.contains("docs/decisions/0018-<slug>.md"));
         assert!(b.contains("scripts/exit/s40.sh") && b.contains("do not take another number"));
+        for want in [
+            "needs no stage note and no decision record: its commit message says what changed",
+            "a decision record only when it makes a decision someone may later need to look up",
+            "A number you do not use is not an error",
+        ] {
+            assert!(b.contains(want), "{want} missing from {b}");
+        }
+    }
+
+    #[test]
+    fn a_task_with_neither_stage_note_nor_decision_record_passes() {
+        let mine = Mine {
+            exit: Some(40),
+            decision: Some(18),
+            from_stage: false,
+        };
+        let base = v(&["docs/stages/s20.md", "docs/decisions/0017-a.md"]);
+        assert!(check_added(&v(&["README.md", "src/a.rs"]), &base, &mine).is_empty());
+        assert!(check_added(&[], &base, &mine).is_empty());
     }
 
     #[test]
@@ -748,6 +785,13 @@ mod tests {
             "scripts/exit/s1084.sh",
             "required",
             "not scope creep",
+            "needs no stage note and no decision record",
+            "do not object when they are there",
+            "a decision record only when it makes a decision someone may later need to look up",
+            "Do not ask for a test on a change that only alters text",
+            "no test that fails without the change is a finding",
+            "`No new test` on a change that alters logic",
+            "is a minor finding",
         ] {
             assert!(b.contains(want), "{want} missing from {b}");
         }
@@ -756,7 +800,7 @@ mod tests {
             decision: None,
             ..mine
         });
-        assert!(b.contains("under docs/decisions/ is expected"), "{b}");
+        assert!(b.contains("goes under docs/decisions/"), "{b}");
         assert!(
             !b.contains("docs/decisions/1") && !b.contains("NNNN"),
             "{b}"
