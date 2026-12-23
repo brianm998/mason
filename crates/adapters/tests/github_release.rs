@@ -521,7 +521,10 @@ fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
 fn a_failed_draft_job_is_marked_unless_a_destination_upload_ran() {
     let mut script: serde_json::Value = serde_json::from_str(&fixture("runnerless.json")).unwrap();
     for r in script.as_array_mut().unwrap() {
-        let Some(jobs) = r["response"]["body"]["jobs"].as_array_mut() else {
+        let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        else {
             continue;
         };
         for j in jobs.iter_mut().filter(|j| j["id"] == 599) {
@@ -542,7 +545,10 @@ fn a_failed_draft_job_is_marked_unless_a_destination_upload_ran() {
     // The fixture's first job uploaded to TestFlight.
     assert_eq!(marked(&script), (false, false));
     for r in script.as_array_mut().unwrap() {
-        if let Some(jobs) = r["response"]["body"]["jobs"].as_array_mut() {
+        if let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        {
             jobs.retain(|j| j["id"] != 501);
         }
     }
