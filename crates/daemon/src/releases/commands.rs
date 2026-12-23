@@ -643,7 +643,8 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
             "gate": "gate",
             "ok": true,
             "reason": format!(
-                "CI is still running: the build will wait up to {} min",
+                "CI is {}: the build will wait up to {} min",
+                reading.why,
                 c.train.ci_wait.max_minutes
             ),
         }));

@@ -9,11 +9,13 @@ use crate::support::lw::*;
 use crate::support::release_fake::{FakeRelease, Scenario};
 use crate::support::*;
 use mason_adapter_api::service::*;
+use mason_core::ReleaseOutcome;
 use mason_daemon::releases::ci_read::{self, CiReading, Which};
 use mason_daemon::releases::commands::{start, Kit, StartReq};
 use mason_daemon::releases::githost::Judge;
 use mason_releases::release_run::Ci;
 use mason_releases::Train;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -45,6 +47,18 @@ struct FakeCi {
     run: Mutex<CommitRun>,
     jobs: Mutex<Vec<JobFailure>>,
     reruns: Mutex<Vec<String>>,
+    /// Scripted errors: the next calls of `commit_runs`, `red_jobs` and `rerun_failed_jobs`
+    /// take one each, first first.
+    read_errors: Mutex<VecDeque<ErrorKind>>,
+    jobs_errors: Mutex<VecDeque<ErrorKind>>,
+    rerun_errors: Mutex<VecDeque<ErrorKind>>,
+}
+
+fn scripted(q: &Mutex<VecDeque<ErrorKind>>) -> Result<(), ApiError> {
+    match q.lock().unwrap().pop_front() {
+        Some(kind) => Err(ApiError::new(kind, "no answer")),
+        None => Ok(()),
+    }
 }
 
 impl BuildSystemAdapter for FakeCi {
@@ -58,12 +72,15 @@ impl BuildSystemAdapter for FakeCi {
         }
     }
     fn commit_runs(&self, _sha: &str) -> Result<Vec<CommitRun>, ApiError> {
+        scripted(&self.read_errors)?;
         Ok(vec![self.run.lock().unwrap().clone()])
     }
     fn red_jobs(&self, _run: &str, _wf: &str) -> Result<Vec<JobFailure>, ApiError> {
+        scripted(&self.jobs_errors)?;
         Ok(self.jobs.lock().unwrap().clone())
     }
     fn rerun_failed_jobs(&self, run: &str) -> Result<(), ApiError> {
+        scripted(&self.rerun_errors)?;
         self.reruns.lock().unwrap().push(run.into());
         let mut r = self.run.lock().unwrap();
         r.attempt = 2;
@@ -232,4 +249,88 @@ fn exit_a_real_failure_is_red_and_never_rerun() {
     let why = t.start().expect_err("refused");
     assert!(why.contains("red"), "{why}");
     assert_eq!(t.ci.reruns(), 0);
+}
+
+const LIMITED: ErrorKind = ErrorKind::RateLimited {
+    retry_after_s: Some(1247),
+};
+
+fn read(ci: &FakeCi, seen: &ci_read::Requested) -> CiReading {
+    ci_read::read_rerunning(Some(ci), &Which::default(), "abc", seen)
+}
+
+#[test]
+fn a_read_refused_for_a_passing_reason_is_pending() {
+    let ci = FakeCi::default();
+    for (kind, say) in [
+        (LIMITED, "GitHub's rate limit, 21 min left"),
+        (
+            ErrorKind::RateLimited {
+                retry_after_s: Some(40),
+            },
+            "GitHub's rate limit, 40 s left",
+        ),
+        (ErrorKind::Unavailable, "unavailable (no answer)"),
+    ] {
+        for plain in [false, true] {
+            ci.read_errors.lock().unwrap().push_back(kind.clone());
+            let r = if plain {
+                ci_read::read(Some(&ci), &Which::default(), "abc")
+            } else {
+                read(&ci, &Default::default())
+            };
+            assert_eq!((r.ci, r.pending), (Ci::Unknown, true), "{}", r.why);
+            assert!(r.why.contains(say), "{}", r.why);
+            assert!(!r.why.contains("RateLimited"), "{}", r.why);
+        }
+    }
+    ci.read_errors.lock().unwrap().push_back(ErrorKind::Auth);
+    let r = read(&ci, &Default::default());
+    assert_eq!((r.ci, r.pending), (Ci::Unknown, false));
+    assert_eq!(r.why, "the CI could not be read: Auth: no answer");
+}
+
+#[test]
+fn a_red_whose_jobs_cannot_be_read_yet_is_pending() {
+    let ci = FakeCi::default();
+    ci.red(vec![job("unit", None)]);
+    ci.jobs_errors.lock().unwrap().push_back(LIMITED);
+    let r = read(&ci, &Default::default());
+    assert_eq!((r.ci, r.pending), (Ci::Unknown, true), "{}", r.why);
+    ci.jobs_errors.lock().unwrap().push_back(ErrorKind::Auth);
+    let r = read(&ci, &Default::default());
+    assert_eq!((r.ci, r.pending), (Ci::Red, false), "{}", r.why);
+}
+
+#[test]
+fn a_rerun_refused_by_a_rate_limit_is_asked_again() {
+    let ci = FakeCi::default();
+    let seen = ci_read::Requested::default();
+    ci.red(vec![job("macOS App", Some("never got a runner"))]);
+    ci.rerun_errors.lock().unwrap().push_back(LIMITED);
+    let r = read(&ci, &seen);
+    assert_eq!((r.ci, r.pending), (Ci::Unknown, true), "{}", r.why);
+    assert_eq!(ci.reruns(), 0);
+    let r = read(&ci, &seen);
+    assert!(r.pending, "{}", r.why);
+    assert_eq!((ci.reruns(), r.notes.len()), (1, 1), "{:?}", r.notes);
+}
+
+#[test]
+fn a_build_waits_out_a_rate_limited_read_and_becomes_ready() {
+    let t = rig();
+    t.ci.red(vec![]);
+    t.ci.run.lock().unwrap().conclusion = Some("success".into());
+    t.ci.read_errors.lock().unwrap().extend([LIMITED, LIMITED]);
+    let v = t.start().expect("the gate waits and passes");
+    assert_eq!(v["build"], 1, "{v}");
+    wait_for("build 1 to be ready", 60, || {
+        t.w.d
+            .world()
+            .unwrap()
+            .releases
+            .values()
+            .any(|r| r.outcome == Some(ReleaseOutcome::Ready))
+    });
+    assert!(t.ci.read_errors.lock().unwrap().is_empty());
 }

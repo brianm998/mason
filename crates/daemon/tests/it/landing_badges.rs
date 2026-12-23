@@ -135,17 +135,24 @@ fn a_predicted_conflict_shows_on_both_batches() {
     assert_eq!(client.lane_text, "client-only");
     }));
     // Leave nothing open for the daemon's shutdown to wait on: end the recorded batch, let the
-    // queue land.
+    // queue land. The window is ten minutes, so it is closed by hand for each group that
+    // forms; else nothing ever lands and the wait only runs out.
     w.d.store
         .set_batch(batch, "abandoned", "", "", "", "", true, now())
         .unwrap();
     w.d.landing().set_draining(false);
     w.d.landing().wake();
-    let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
-    while !(w.landed(one) && w.landed(two) && w.landed(swift)) && std::time::Instant::now() < end {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for("the queue to land", 240, || {
+            // An error says no group is waiting on the window now.
+            let _ = mason_daemon::landing::close_window(&w.d, pid, "brian");
+            w.landed(one) && w.landed(two) && w.landed(swift)
+        });
+    }));
     if let Err(e) = checked {
+        std::panic::resume_unwind(e);
+    }
+    if let Err(e) = drained {
         std::panic::resume_unwind(e);
     }
 }

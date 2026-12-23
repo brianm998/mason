@@ -582,12 +582,10 @@ mod tests {
     fn local_version_comes_from_the_fake_swift() {
         let t = tempfile::tempdir().unwrap();
         let sw = t.path().join("swift");
-        std::fs::write(
+        write_script(
             &sw,
             "#!/bin/sh\necho 'Apple Swift version 6.1 (swiftlang-6.1)'\n",
-        )
-        .unwrap();
-        make_executable(&sw);
+        );
         assert_eq!(
             local_swift_version(sw.to_str().unwrap()).as_deref(),
             Some("6.1")
@@ -599,6 +597,20 @@ mod tests {
     fn make_executable(p: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Write an executable script from a child process, so this process never holds a write
+    /// descriptor for it. Another test thread's fork would inherit one, and running the script
+    /// then fails for a moment with ETXTBSY on Linux.
+    fn write_script(p: &Path, body: &str) {
+        let mut c = Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(p)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success(), "{}", p.display());
     }
 
     fn sh(dir: &Path, cmd: &str) {
@@ -646,8 +658,7 @@ mod tests {
         } else {
             "echo '[1/3] Compiling MonitorCore Model.swift'\necho 'error: boom'\nexit 1\n"
         };
-        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-        make_executable(&p);
+        write_script(&p, &format!("#!/bin/sh\n{body}"));
         // Anything copied that may run is signed ad hoc (CLAUDE.md); a script has no signature
         // to give, so this only matters when a Mach-O is used in its place.
         let _ = Command::new("codesign").args(["-s", "-"]).arg(&p).output();

@@ -23,6 +23,12 @@ public enum ReleaseDownloads {
     }
 
     public static func line(_ d: Mason_V1_DownloadsSummary) -> String {
+        let suspect = d.suspect > 0 ? " · +\(d.suspect) probable scan, not counted" : ""
+        return counts(d) + suspect
+    }
+
+    /// The line without the probable-scan suffix; the Downloads page words that itself.
+    static func counts(_ d: Mason_V1_DownloadsSummary) -> String {
         if d.total == 0 { return "no downloads yet" }
         let noun = d.total == 1 ? "download" : "downloads"
         return "\(d.total) \(noun) · \(d.last7D) last 7 days · \(d.last30D) last 30 days"

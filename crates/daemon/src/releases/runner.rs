@@ -334,7 +334,8 @@ enum AfterRed {
     Runnerless(String, Vec<(String, u32)>),
 }
 
-/// A reading worth asking again: runs still going or being rerun, or none yet.
+/// A reading worth asking again: runs still going or being rerun, none yet, or a question a
+/// rate limit or outage refused.
 fn ci_waits(r: &super::ci_read::CiReading) -> bool {
     r.ci == Ci::Unknown && (r.pending || r.why == "no CI runs on it")
 }
@@ -1047,18 +1048,45 @@ impl Runner {
             tag: r.tag.clone(),
         };
         // The draft first, so the workflows the tag fires have somewhere to upload.
-        self.provider
-            .create_draft(&rel)
-            .map_err(|e| before(format!("the draft could not be created: {e}")))?;
+        self.draft(job, r, &rel)?;
         if let Err(e) = self.host.push_tag(&r.tag, &sha) {
             return Err(before(format!("the tag {} was not pushed: {e}", r.tag)));
         }
-        let _ = job;
         self.attach_git(r, "push", &sha).map_err(|e| Stop {
             reason: e.to_string(),
             // The tag is out: whatever it started is not ours to call unstarted.
             ended: Ended::Unconfirmed,
         })
+    }
+
+    /// Make the draft, waiting out a rate limit for up to the train's `ci_wait` or until the
+    /// owner cancels. A rate-limited request did nothing, so asking again is safe; after an
+    /// outage the draft may exist, so that fails at once.
+    fn draft(&self, job: &Job, r: &BuildRecord, rel: &ReleaseRef) -> Result<(), Stop> {
+        let key = build_key(job.project, &job.train.name, r.build);
+        let max_polls = job.train.ci_wait.max_minutes;
+        let mut polls = 0;
+        loop {
+            let Err(e) = self.provider.create_draft(rel) else {
+                return Ok(());
+            };
+            if !matches!(e.kind, ErrorKind::RateLimited { .. })
+                || polls >= max_polls
+                || self.locks.cancel_asked(&key)
+            {
+                return Err(before(format!("the draft could not be created: {e}")));
+            }
+            if polls == 0 {
+                self.note(
+                    r,
+                    &[format!(
+                        "waiting to create the draft: rate limited (up to {max_polls} min)"
+                    )],
+                )?;
+            }
+            self.host.ci_pause();
+            polls += 1;
+        }
     }
 
     fn after_red(&self, run: &RunRef) -> AfterRed {
