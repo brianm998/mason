@@ -640,6 +640,13 @@ pub struct CiProgress {
     pub workflows: Vec<CiWorkflowJobs>,
 }
 
+/// One finished run that did not pass, and the attempt it is at (1 for the first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedRun {
+    pub id: String,
+    pub attempt: u32,
+}
+
 /// One workflow run of a commit, as the release gate reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitRun {
@@ -673,6 +680,19 @@ pub trait BuildSystemAdapter: Send + Sync {
     }
     /// Rerun the failed jobs of a finished run (a new attempt of the same run).
     fn rerun_failed_jobs(&self, _run: &str) -> Result<(), ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot rerun the failed jobs of a run",
+        ))
+    }
+    /// The finished runs that did not pass, among those a landing's verdict is made of (on
+    /// `git_ref`, above `floor` or adopted). A system that cannot rerun failed jobs refuses.
+    fn red_attempts(
+        &self,
+        _run: &str,
+        _git_ref: &str,
+        _floor: u64,
+    ) -> Result<Vec<RedRun>, ApiError> {
         Err(ApiError::new(
             ErrorKind::Invalid,
             "this CI system cannot rerun the failed jobs of a run",
