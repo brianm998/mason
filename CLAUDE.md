@@ -90,7 +90,14 @@ mason task add "<title>" --project mason --body-file F --explored [--priority hi
   (no timing assertions) naming the cargo tests that prove the change (package, target, `--exact`
   names; a new daemon integration test goes in a new module under `crates/daemon/tests/it/`), and
   **Exit test** naming the command that runs them: `run_check` name `tests` with `tests: [...]`
-  giving those test names. A `scripts/exit/sNNNN.sh` is the exception, only for what a cargo test
+  giving those test names. A change that only alters text or wording, a colour, font, spacing or
+  size, an image or icon, docs or comments needs no new test: **Tests** says `No new test: <reason>`,
+  **Exit test** names the existing suites or checks that must stay green, and an existing test that
+  asserts the old text is updated. Any other change first extends an existing test that covers the
+  code; add one only when none fits, and test a behaviour once per implementation, at the lowest
+  layer that shows it, not again in each screen that uses it. New logic and a fix for a real bug
+  (a layout bug such as overlap, clipping or wrong wrapping is one) still need a test that fails
+  without the change. A `scripts/exit/sNNNN.sh` is the exception, only for what a cargo test
   cannot do (driving several real binaries, building the clients), and the body says why. End with
   the "How to work in this repository" footer, copied from `.mason/task-footer.md`.
 - Use `--after` only where two tasks change the same function or one needs the other's result.
