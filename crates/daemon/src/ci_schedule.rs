@@ -1122,8 +1122,8 @@ fn is_cut(c: &str) -> bool {
 }
 
 /// The priority of a task filed for a red the schedule found. MASON's own project files them
-/// urgent, so the nightly hold (which stops everything else while the full test is red) admits
-/// the fix; the hold is the one reader of this, and tasks of other projects keep `Normal`.
+/// urgent: a red full test holds nothing, so priority is what gets the fix done first (and a
+/// `green:` update channel waits for it). Tasks of other projects keep `Normal`.
 fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     if d.project(pid).is_some_and(crate::selfguard::is_self) {
         Priority::Urgent
@@ -2042,6 +2042,29 @@ fn range_note(d: &Daemon, pid: ProjectId, schedule: &str, sha: &str) -> String {
 
 // ---- showing the record ----------------------------------------------------------------------
 
+/// The open tasks of `project` that the full test `schedule` filed for its reds, by number.
+fn open_fixes(d: &Daemon, project: &str, schedule: &str) -> Vec<u64> {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return vec![];
+    };
+    let Ok(w) = d.world() else {
+        return vec![];
+    };
+    let marks = [
+        format!("Filed by the schedule `{schedule}`."),
+        format!("Filed by the scheduled CI run `{schedule}`."),
+    ];
+    let mut ids: Vec<u64> = w
+        .tasks
+        .values()
+        .filter(|t| t.project == pid && !t.state.is_terminal())
+        .filter(|t| marks.iter().any(|m| t.body.contains(m.as_str())))
+        .map(|t| t.id.0)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// What `mason status`, `mason schedule list` and the monitor show for one full-test schedule.
 pub fn full_view(d: &Daemon, project: &ProjectCfg, spec: &Spec) -> Value {
     let now = crate::daemon::now_ms();
@@ -2100,11 +2123,21 @@ pub fn full_view(d: &Daemon, project: &ProjectCfg, spec: &Spec) -> Value {
             when_text(r.started_ms, now)
         );
     }
+    // A red full test stops nothing (#3744): it is shown here with the tasks that fix it.
+    let open_fixes = match last {
+        Some(l) if l.verdict == full::RED => open_fixes(d, &project.id, &spec.name),
+        _ => vec![],
+    };
+    if !open_fixes.is_empty() {
+        let ids: Vec<String> = open_fixes.iter().map(|t| format!("#{t}")).collect();
+        line += &format!("; open fix tasks: {}", ids.join(", "));
+    }
     line += &format!("; next: {next}");
     json!({
         "project": project.id,
         "schedule": spec.name,
         "line": line,
+        "open_fixes": open_fixes,
         "next": next,
         "last": last.map(|l| json!({
             "commit": l.commit, "finished_ms": l.finished_ms, "verdict": l.verdict,
