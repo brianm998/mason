@@ -5604,6 +5604,21 @@ pub struct BatchOwner {
     pub watch: bool,
     /// The project's name, to read its freeze for Land now.
     pub project: String,
+    /// Whether this wait is for part of the landing minimum, which Land now does not end.
+    pub kept: Kept,
+}
+
+/// Which waits of a batch Land now leaves alone (decision 3472). Force, a split and a dropped
+/// batch end every wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kept {
+    /// Not part of the minimum: Land now ends the wait.
+    #[default]
+    No,
+    /// Lint and the build floor: Land now never ends the wait.
+    Always,
+    /// The regression set and the own tests: only the owner passing the minimum ends the wait.
+    UntilBypass,
 }
 
 /// The error a batch's broker wait returns when the owner pressed Land now or Force on a
@@ -5622,7 +5637,12 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some() || m.forced(d).is_some()
+        let ends_on_land_now = match self.kept {
+            Kept::No => true,
+            Kept::Always => false,
+            Kept::UntilBypass => m.minimum_bypassed(d),
+        };
+        (ends_on_land_now && m.land_now(d).is_some()) || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?

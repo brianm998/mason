@@ -519,9 +519,21 @@ impl Members {
     }
 
     /// As [`Members::stop`], and Land now stops the run too. The builds of the batch's floor
-    /// are not stopped by it (`stop` only): what lands must still build.
+    /// are not stopped by it (`stop` only): what lands must still build. Nor is the regression
+    /// set, part of the minimum every batch runs (decision 3472), unless the owner passed the
+    /// minimum by name.
     pub fn stop_running(&self, d: &Daemon, suite: &str) -> Option<String> {
-        self.stop(d, suite).or_else(|| self.land_now(d))
+        self.stop(d, suite).or_else(|| {
+            if suite == REGRESSION_SUITE && !self.minimum_bypassed(d) {
+                return None;
+            }
+            self.land_now(d)
+        })
+    }
+
+    /// Did the owner pass the minimum (own tests and regression set) for every member?
+    pub fn minimum_bypassed(&self, d: &Daemon) -> bool {
+        !self.tasks.is_empty() && self.tasks.iter().all(|t| minimum_bypassed(d, *t))
     }
 }
 
@@ -642,6 +654,29 @@ pub const LEVEL_FILE: &str = "testing-effective.txt";
 
 /// The landing flag Land now sets on a task that is already in a running batch.
 pub const LAND_NOW_RUNNING: &str = "now_running";
+
+/// The suite that runs the regression set (decision 2756).
+pub const REGRESSION_SUITE: &str = "regression";
+
+/// The intervention kind that records the owner passing the landing minimum (decision 3472).
+pub const MINIMUM_BYPASS: &str = "minimum_bypass";
+
+/// Is the task's current Land now mark one that passes the minimum? The record must be as new as
+/// the mark: a later Land now without the choice does not inherit it.
+pub fn minimum_bypassed(d: &Daemon, task: TaskId) -> bool {
+    let Ok(Some(rec)) = d.store.latest_intervention(MINIMUM_BYPASS, task.0) else {
+        return false;
+    };
+    let flag = d.store.landing_flag(task.0).ok().flatten();
+    let Some(kind @ (LAND_NOW_RUNNING | "now")) = flag.as_deref() else {
+        return false;
+    };
+    d.store
+        .landing_flag_at(task.0, kind)
+        .ok()
+        .flatten()
+        .is_some_and(|at| rec.at >= at)
+}
 
 /// Whether `suite` of the task's definition is kept on a skip (`keep_on_skip`): only a debt that
 /// names the suite itself skips it, not a step or all-tests scope.

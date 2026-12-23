@@ -23,6 +23,7 @@ fn cover() -> BatchCover {
             runs: vec![],
             watch: false,
             project: String::new(),
+            kept: Default::default(),
         })),
         held: None,
         pool: None,
