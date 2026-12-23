@@ -1211,6 +1211,7 @@ fn failed_jobs(attempt: u32, jobs: &[(&str, Option<&str>)]) -> RunFailures {
                 .map(|(name, infra)| FailedJob {
                     name: (*name).into(),
                     infra: infra.map(String::from),
+                    fills_draft: *name == "upload",
                 })
                 .collect(),
         }],
@@ -1266,6 +1267,64 @@ fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
         assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
         assert_eq!(rig.fake.reruns(), 0, "{other:?}");
     }
+}
+
+// ---- task 3806: the upload job fails because an asset's job never ran ----
+
+const E2E_AND_UPLOAD: [(&str, Option<&str>); 2] = [
+    ("macos-tarball-e2e", Some(NEVER_GOT_A_RUNNER)),
+    ("upload", None),
+];
+
+#[test]
+fn a_draft_job_that_failed_for_a_runnerless_job_is_rerun_with_it() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &E2E_AND_UPLOAD));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    let t = texts.lock().unwrap().clone();
+    assert!(
+        t.iter()
+            .any(|l| l == "macos-tarball-e2e never got a runner; rerunning, attempt 2"),
+        "{t:?}"
+    );
+}
+
+#[test]
+fn a_draft_job_alone_or_beside_another_failure_is_not_rerun() {
+    let runnerless = ("macos-tarball-e2e", Some(NEVER_GOT_A_RUNNER));
+    for jobs in [
+        vec![("upload", None)],
+        vec![runnerless, ("upload", None), ("linux-package", None)],
+        vec![runnerless, ("upload", None), ("testflight", None)],
+    ] {
+        let rig = Rig::new();
+        rig.fake.script(Scenario::FailedAfterUpload);
+        rig.fake.set_failures(failed_jobs(1, &jobs));
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+        assert_eq!(rig.fake.reruns(), 0, "{jobs:?}");
+    }
+}
+
+#[test]
+fn a_failing_draft_job_keeps_the_limit_of_two_reruns() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(failed_jobs(1, &E2E_AND_UPLOAD));
+    for attempt in [2, 3] {
+        rig.fake.script_attempt(
+            Scenario::FailedBeforeUpload,
+            failed_jobs(attempt, &E2E_AND_UPLOAD),
+        );
+    }
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 2);
 }
 
 #[test]

@@ -36,7 +36,7 @@ mod tasks;
 mod update;
 
 pub use notifications::alert_json;
-pub use projects::{nightly_lift_json, standing_json};
+pub use projects::standing_json;
 pub use resources::LEASE_REFUSED;
 pub use serve::{ensure_single, port_taken_message, serve, serve_until};
 pub use tasks::{

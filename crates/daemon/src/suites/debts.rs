@@ -398,7 +398,9 @@ pub(super) fn merged_branch_commit(
 
 /// The commit a debt's task landed, when the base branch `tip` contains it. Recorded on the
 /// debt the first time it is seen; `None` when the task's branch is gone or never landed, so a
-/// debt without proof of landing is never closed.
+/// debt without proof of landing is never closed. A branch head on the base proves nothing by
+/// itself: before the task's first commit it is a commit of the base. It counts once the task
+/// has landed, or when a merge on the base names it.
 pub(super) fn debt_landed(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
@@ -411,7 +413,20 @@ pub(super) fn debt_landed(
             &p.path,
             &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
         ) {
-            Ok(c) => c.trim().to_string(),
+            Ok(c) => {
+                let head = c.trim().to_string();
+                let has_landed = d
+                    .world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+                    == Some(State::Landed);
+                if !has_landed
+                    && merged_branch_commit(&p.path, &branch, tip).as_deref() != Some(&head)
+                {
+                    return None;
+                }
+                head
+            }
             // The branch is deleted once its task lands; the merge on the base names it still.
             Err(_) => merged_branch_commit(&p.path, &branch, tip)?,
         }
@@ -902,7 +917,18 @@ pub(super) fn moot_reason(
         return None;
     }
     let tip = base_tip(p)?;
-    if debt_landed(d, p, row, tip.trim()).is_some() {
+    // A canceled task whose branch is on the base keeps its debts too, though such a head is not
+    // recorded as its landing (`debt_landed`): it may be a commit of the base.
+    let branch_on_base = git::run(
+        &p.path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", p.branch(row.task)),
+        ],
+    )
+    .is_ok_and(|head| is_anc(&p.path, head.trim(), tip.trim()));
+    if branch_on_base || debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
     Some(format!(
@@ -2146,6 +2172,32 @@ fn repay_credit_key(s: &Suite) -> String {
     format!("repay:{}:{}", s.name, s.command)
 }
 
+/// Whether a note's text (after its `<suite>: `) only says where or how the suite ran, and gives no
+/// verdict: the notes `run_suite` adds for a remote or resumed run, and a reused baseline.
+fn informational(text: &str) -> bool {
+    [
+        "ran on GitHub (",
+        "ran on node ",
+        "split ",
+        "result kept from before the restart (",
+        "lost host after ",
+        "baseline reused from ",
+    ]
+    .iter()
+    .any(|p| text.starts_with(p))
+        || text.contains(" test executables had finished green in the cut-off run")
+}
+
+/// A red run's first feedback line, past the `(<suite>: ran on ...)` line of a remote run.
+fn verdict_line(feedback: &str) -> Option<&str> {
+    feedback.lines().find(|l| {
+        !l.strip_prefix('(')
+            .and_then(|l| l.strip_suffix(')'))
+            .and_then(|l| l.split_once(": "))
+            .is_some_and(|(_, t)| informational(t))
+    })
+}
+
 /// The notes that excuse a failure (`<suite>: excused, <why>: <tests>`). The others beside them
 /// only say where the suite ran or what it took from an earlier run, and decide nothing.
 fn excusals(notes: &[String]) -> impl Iterator<Item = &String> {
@@ -2666,7 +2718,7 @@ fn pay_inner(
                     "{}: {n} script(s) never started (out of time), none that ran failed",
                     s.name
                 ));
-                verdicts.push(feedback.lines().next().unwrap_or("unfinished").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("unfinished").to_string());
             }
             SuiteRun::Product {
                 feedback, failing, ..
@@ -2674,7 +2726,7 @@ fn pay_inner(
                 all_green = false;
                 red_suite.get_or_insert(s.name.clone());
                 red_tests.extend(failing);
-                verdicts.push(feedback.lines().next().unwrap_or("red").to_string());
+                verdicts.push(verdict_line(&feedback).unwrap_or("red").to_string());
             }
             SuiteRun::Network { line, .. } => {
                 all_green = false;
@@ -3378,6 +3430,81 @@ mod paid_flake_tests {
             format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
         ];
         assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes));
+    }
+
+    /// Where a remote run's note says it ran, as `run_suite` appends it.
+    fn places() -> Vec<String> {
+        let node = crate::node_exec::ran_on("marmot", "arm64", 180);
+        let github = "ran on GitHub (ubuntu-latest), run https://x/1, picked up after 757 s";
+        [
+            github.to_string(),
+            format!("{node}, base: set main@abc"),
+            format!("{node}; split 4 ways, 2 at a time"),
+            "split 2 ways: shard 1 on node marmot, 3 s; shard 2 on GitHub, 4 s".to_string(),
+            format!("result kept from before the restart ({github})"),
+            format!("lost host after 2 of 5 executables; reran 3; {node}"),
+        ]
+        .iter()
+        .map(|p| format!("cw: {p}"))
+        .collect()
+    }
+
+    const QUARANTINED: &str = "cw: excused, quarantined: x::y";
+
+    #[test]
+    fn a_quarantine_pays_on_github_and_node_runs() {
+        for place in places() {
+            let notes = vec![QUARANTINED.to_string(), place];
+            assert!(
+                paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                "{notes:?}"
+            );
+            assert_eq!(quarantined_names(&notes), vec!["x::y"]);
+        }
+    }
+
+    #[test]
+    fn a_location_note_does_not_hide_or_make_a_verdict() {
+        let others = [
+            format!("cw: {}abc): t::u", evidence::BASE_EXCUSED_MARK),
+            "cw: excused, ran out of time with only excused tests running or failing: t::u".into(),
+            "cw: excused, for a new reason: t::u".into(),
+        ];
+        for place in places() {
+            let alone = vec![place.clone()];
+            assert!(!paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &alone));
+            for other in &others {
+                let notes = vec![QUARANTINED.to_string(), other.clone(), place.clone()];
+                assert!(
+                    !paid_on_rerun_or_quarantine(&SuiteOutcome::Excused, &notes),
+                    "{notes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_unrun_counts_with_location_note() {
+        let unrun = format!(
+            "cw: {}abc): s1 (not run: out of time), s2 (not run: out of time)",
+            evidence::BASE_EXCUSED_MARK
+        );
+        let reused = "cw: baseline reused from abc, nothing between it and def touches the suite";
+        for place in places() {
+            let notes = vec![unrun.clone(), reused.to_string(), place.clone()];
+            assert_eq!(only_unrun_excused(&notes), 2, "{notes:?}");
+            assert_eq!(only_unrun_excused(&[QUARANTINED.to_string(), place.clone()]), 0);
+            assert_eq!(only_unrun_excused(&[place]), 0);
+        }
+    }
+
+    #[test]
+    fn a_remote_red_reports_the_line_after_where_it_ran() {
+        for place in places() {
+            let feedback = format!("({place})\n`cw` is red (exit 101).\nLast output");
+            assert_eq!(verdict_line(&feedback), Some("`cw` is red (exit 101)."));
+        }
+        assert_eq!(verdict_line("`cw` is red.\nmore"), Some("`cw` is red."));
     }
 
     /// `notes` with what a run on GitHub that resumed an earlier one adds around them (#3512).
