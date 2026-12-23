@@ -8,7 +8,10 @@ cd "$(dirname "$0")/../.."
 c=clients/compose
 grep -q 'object ProviderServing' $c/core/src/main/kotlin/mason/monitor/Providers.kt
 grep -q 'ServingList(model, card.name, status)' $c/app/src/main/kotlin/mason/monitor/ui/ProvidersPage.kt
-grep -q 'ProviderServing.rowLabel(row, model.accountCount)' $c/app/src/main/kotlin/mason/monitor/ui/Sidebar.kt
+# The sidebar row is a task card since decision 2057: its account comes through SidebarCard.pieces.
+grep -q 'SidebarCard.pieces(row, model.accountCount' $c/app/src/main/kotlin/mason/monitor/ui/Sidebar.kt
+grep -q 'account = ProviderServing.rowLabel(r, accounts)' $c/core/src/main/kotlin/mason/monitor/SidebarCard.kt
+grep -q 'p.account?.let { Text(it' $c/app/src/main/kotlin/mason/monitor/ui/Sidebar.kt
 grep -q 'ProviderServing.pageLine(r)' $c/app/src/main/kotlin/mason/monitor/ui/Pages.kt
 grep -q 'ProviderServing.rowLabel(r, accounts)' $c/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt
 grep -q 'ProviderServing.pageLine(row)' $c/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt
