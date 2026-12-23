@@ -28,8 +28,10 @@ fn full_rows(w: &W) -> Vec<mason_store::FullTestRow> {
         .unwrap_or_default()
 }
 
-fn start(w: &W, set: &str, ids: &[u64]) -> mason_store::TestingPause {
-    testing_pause::start(
+/// `batch` is the size landing forms at while the pause is on: a test that files that many
+/// tasks has its batch form at once, with no window to wait out.
+fn start(w: &W, set: &str, ids: &[u64], batch: u64) -> mason_store::TestingPause {
+    testing_pause::start_sized(
         &w.d,
         pid(w),
         "landing",
@@ -39,6 +41,7 @@ fn start(w: &W, set: &str, ids: &[u64]) -> mason_store::TestingPause {
         "queue is long",
         &owner(w),
         mason_daemon::daemon::now_ms(),
+        batch,
     )
     .unwrap()
 }
@@ -55,7 +58,7 @@ fn one_full_test(w: &W) {
 #[test]
 fn the_last_task_of_the_set_landing_ends_the_pause_and_starts_one_full_test() {
     let w = world(WORLD, &[("checks.sh", CHECKS)]);
-    let p = start(&w, "until_empty", &[]);
+    let p = start(&w, "until_empty", &[], 2);
     let t: Vec<TaskId> = (0..2)
         .map(|i| w.task(&format!("t{i}"), &[(&format!("x/{i}.txt"), "1")]))
         .collect();
@@ -85,7 +88,7 @@ fn the_last_task_of_the_set_landing_ends_the_pause_and_starts_one_full_test() {
 fn ending_by_hand_starts_the_full_test() {
     let w = world(WORLD, &[("checks.sh", CHECKS)]);
     let t = w.task("t0", &[("x/0.txt", "1")]);
-    start(&w, "list", &[t.0]);
+    start(&w, "list", &[t.0], 1);
     assert!(testing_pause::end(&w.d, pid(&w), Some(&owner(&w)), "owner").unwrap());
     one_full_test(&w);
 }
@@ -107,7 +110,7 @@ fn expiry_ends_the_pause_with_its_own_reason_and_starts_the_full_test() {
 fn a_green_full_test_pays_the_debts_of_its_pause() {
     let w = world(WORLD, &[("checks.sh", CHECKS)]);
     let t = w.task("t0", &[("x/0.txt", "1")]);
-    let p = start(&w, "waiting", &[]);
+    let p = start(&w, "waiting", &[], 1);
     wait_for("landed", 240, || w.landed(t));
     assert!(w.d.store.debts(Some(t.0), true).unwrap().len() == 1);
     let row = mason_store::FullTestRow {

@@ -20,6 +20,7 @@ fn quick(c: &mut mason_daemon::config::DaemonConfig) {
     c.network_backoff = vec![Duration::from_millis(20); 3];
     c.network_rerun = Duration::from_millis(20);
     c.network_probe = Duration::from_millis(200);
+    c.outage_step = Duration::from_millis(20);
     c.network_suite_hold = Duration::from_millis(200);
 }
 

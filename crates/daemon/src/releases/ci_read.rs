@@ -4,7 +4,9 @@
 //! the project's `[ci]` adapter; [`judge_runs`] folds them into green, red or unknown and says
 //! why, so a refusal can name the run. Pure over the runs, so it is tested on fixtures.
 
-use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
+use mason_adapter_api::service::{
+    ApiError, BuildSystemAdapter, CommitRun, ErrorKind, JobFailure,
+};
 use mason_adapters::ci_infra::all_infra;
 use mason_releases::release_run::Ci;
 use std::collections::HashSet;
@@ -14,7 +16,8 @@ use std::sync::Mutex;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CiReading {
     pub ci: Ci,
-    /// Unknown because runs are still queued or in progress: worth asking again later.
+    /// Unknown for a passing reason: runs are still queued, in progress or being rerun, or a
+    /// rate limit or outage refused the question. Worth asking again later.
     pub pending: bool,
     /// Why, for the refusal text ("still running (CI)"); empty when green.
     pub why: String,
@@ -45,6 +48,39 @@ impl CiReading {
             why: why.into(),
             ..CiReading::plain(Ci::Unknown)
         }
+    }
+}
+
+/// Why a question will be answered later: a rate limit (with the wait, when known) or an
+/// outage. `None`: asking again changes nothing.
+fn passing(e: &ApiError) -> Option<String> {
+    match e.kind {
+        ErrorKind::RateLimited {
+            retry_after_s: Some(s),
+        } if s >= 120 => Some(format!("GitHub's rate limit, {} min left", s.div_ceil(60))),
+        ErrorKind::RateLimited {
+            retry_after_s: Some(s),
+        } => Some(format!("GitHub's rate limit, {s} s left")),
+        ErrorKind::RateLimited {
+            retry_after_s: None,
+        } => Some("GitHub's rate limit".into()),
+        ErrorKind::Unavailable => {
+            let line = e.detail.lines().next().unwrap_or_default();
+            let short: String = line.chars().take(200).collect();
+            Some(format!("the CI service is unavailable ({short})"))
+        }
+        ErrorKind::NotFound | ErrorKind::Invalid | ErrorKind::Auth => None,
+    }
+}
+
+/// The reading when the runs of a sha could not be listed.
+fn unread(e: &ApiError) -> CiReading {
+    match passing(e) {
+        Some(why) => CiReading {
+            pending: true,
+            ..CiReading::unknown(format!("not readable yet: {why}"))
+        },
+        None => CiReading::unknown(format!("the CI could not be read: {e}")),
     }
 }
 
@@ -226,7 +262,8 @@ pub fn read_rerunning_persisted(
 
 /// Like [`read`], but a red whose every red job is infrastructure is rerun once (the failed jobs
 /// of the run, through the adapter) and read as pending. A second infrastructure red names the
-/// job and reason; a real failure reads as before.
+/// job and reason; a real failure reads as before. A question or rerun refused by a rate limit
+/// or an outage reads as pending too.
 pub fn read_rerunning(
     adapter: Option<&dyn BuildSystemAdapter>,
     which: &Which,
@@ -238,7 +275,7 @@ pub fn read_rerunning(
     };
     let runs = match a.commit_runs(sha) {
         Ok(r) => r,
-        Err(e) => return CiReading::unknown(format!("the CI could not be read: {e}")),
+        Err(e) => return unread(&e),
     };
     let mut reading = judge_runs(&runs, which);
     if reading.ci != Ci::Red {
@@ -248,7 +285,20 @@ pub fn read_rerunning(
     for r in red_runs(&runs, which) {
         match a.red_jobs(&r.id, &r.workflow) {
             Ok(jobs) => reds.push((r, jobs)),
-            Err(_) => return reading,
+            // Not knowing why it is red is no verdict while the question can be asked again.
+            Err(e) => {
+                let Some(why) = passing(&e) else {
+                    return reading;
+                };
+                return CiReading {
+                    pending: true,
+                    runs: reading.runs,
+                    ..CiReading::unknown(format!(
+                        "not settled: {}; the failed jobs could not be read yet: {why}",
+                        reading.why
+                    ))
+                };
+            }
         }
     }
     match plan_red(&reds) {
@@ -272,8 +322,21 @@ pub fn read_rerunning(
                     if let Ok(mut s) = seen.lock() {
                         s.remove(&key);
                     }
-                    reading.why = format!("{}: {line}; the rerun was refused: {e}", reading.why);
-                    return reading;
+                    let Some(why) = passing(&e) else {
+                        reading.why =
+                            format!("{}: {line}; the rerun was refused: {e}", reading.why);
+                        reading.notes = notes;
+                        return reading;
+                    };
+                    return CiReading {
+                        pending: true,
+                        notes,
+                        runs: reading.runs,
+                        ..CiReading::unknown(format!(
+                            "not settled: {}: {line}; the rerun could not be asked for yet: {why}",
+                            reading.why
+                        ))
+                    };
                 }
                 notes.push(format!(
                     "CI run {run}: {line}; rerunning its failed jobs (attempt {})",
@@ -299,7 +362,7 @@ pub fn read(adapter: Option<&dyn BuildSystemAdapter>, which: &Which, sha: &str) 
     };
     match a.commit_runs(sha) {
         Ok(runs) => judge_runs(&runs, which),
-        Err(e) => CiReading::unknown(format!("the CI could not be read: {e}")),
+        Err(e) => unread(&e),
     }
 }
 

@@ -364,7 +364,13 @@ pub fn kick(d: &Arc<Daemon>) {
     }
     let d = d.clone();
     std::thread::spawn(move || {
-        confirm_pending(&d);
+        let free = || {
+            lock(&NOT_BEFORE).insert(dir.clone(), now_secs() + RETRY_SECS);
+            lock(&BUSY).remove(&dir);
+        };
+        crate::bg::guarded(&d, "exit-script confirmation", free, || {
+            confirm_pending(&d);
+        });
     });
 }
 

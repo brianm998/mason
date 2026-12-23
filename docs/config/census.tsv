@@ -241,6 +241,7 @@ AgentCfg.llm_policy	config	crates/daemon/src/config.rs	owner config	typed defaul
 AgentCfg.llm_routing	config	crates/daemon/src/config.rs	owner config	typed default	display	`llm_routing` in the overlay: this project's routing mode over the daemon's (task 2192).	keep
 AgentDefaults.default	config	crates/daemon/src/config.rs	owner config	typed default	display	`[agents] default` of `daemon.toml`: the default provider of a project that names none.	keep
 AgentDefaults.deny	config	crates/daemon/src/config.rs	owner config	typed default	display	`[agents] deny` of `daemon.toml`: providers no project uses unless its own `agents_deny` says otherwise.	keep
+DiagnoseSwitch.apply_base_fixes	config	crates/daemon/src/config.rs	owner config	typed default	gate	turns off the automatic fixes of a red base without a new build, so a typed default is not enough (config.rs DiagnoseSwitch); checked by hand	keep
 SelfCfg.protect	config	crates/daemon/src/config.rs	owner config	typed default	trust	More globs to protect, added to the compiled list (never removing from it).	keep
 SelfCfg.max_open	config	crates/daemon/src/config.rs	owner config	typed default	budget	Self-tasks that may be open (not landed, failed or cancelled) at once.	keep
 SelfCfg.per_week	config	crates/daemon/src/config.rs	owner config	typed default	display	Self-tasks that may be filed in a week.	keep

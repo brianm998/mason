@@ -884,6 +884,7 @@ pub fn start(
     base_ref: &str,
     dir: &Path,
 ) -> Result<Record, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _ = std::fs::create_dir_all(dir);
     let rec_path = record_path(dir, &spec.id);
     let jid = NodeJobId::for_run(&spec.id);
@@ -980,6 +981,33 @@ pub fn start(
     Err(Fail::Environmental(format!("{head}: {}", why.join("; "))))
 }
 
+/// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
+/// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
+/// places the run again later, when the owner may have approved the workflow edit.
+pub fn allowed_on_a_node(
+    d: &Daemon,
+    want: Option<&str>,
+    spec: &RunSpec,
+) -> Result<(), Fail> {
+    let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
+        d.current_def(p)
+            .testing
+            .suite(&spec.suite)
+            .is_some_and(|s| s.github_only)
+    });
+    if !github_only {
+        return Ok(());
+    }
+    let mut why = format!(
+        "`{}` runs only on GitHub (github_only), so no node is sent it",
+        spec.suite
+    );
+    if want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL) {
+        why = format!("{why}; it {}", crate::place::WAITS_FOR_WORKFLOW_APPROVAL);
+    }
+    Err(Fail::Error(crate::remote::env_err(&why)))
+}
+
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
 /// the job its record names), then [`follow`] it. `live` is told each piece of output as it
 /// arrives.
@@ -1001,6 +1029,7 @@ pub fn execute(
     stop: &dyn Fn() -> Option<StopWhy>,
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _run = crate::nodewait::register(&spec.id, &spec.project, &spec.suite, now_ms());
     let Some(chosen) = want.and_then(crate::place::wait_for) else {
         return attempt(d, want, spec, cwd, base_ref, dir, stop, live);

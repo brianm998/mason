@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import mason.monitor.Codec
@@ -42,6 +43,14 @@ class DownloadsPageTest {
         onNodeWithTag(DownloadsRules.platformId("macos")).assertTextContains("macos 106 (70%)")
         onNodeWithTag(DownloadsRules.releaseId("v1.0.0-1")).assertExists()
         onNodeWithTag(DownloadsRules.releaseId("v1.1.0-1")).assertExists()
+    }
+
+    @Test
+    fun theDaemonsNotesShow() = runComposeUiTest {
+        val m = model("tracked-hidden-other")
+        m.downloads = m.downloads!!.copy(notes = listOf("24 downloads looked like a scan"))
+        show(m)
+        onNodeWithText("24 downloads looked like a scan").assertExists()
     }
 
     @Test

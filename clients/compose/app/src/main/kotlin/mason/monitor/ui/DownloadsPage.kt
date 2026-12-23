@@ -63,6 +63,7 @@ private fun DownloadsContent(model: MonitorModel, d: Downloads, readOnly: Boolea
             style = theme.small(color = theme.muted),
         )
     }
+    d.notes.forEach { Text(it, style = theme.small(color = theme.muted)) }
     Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
         DownloadsRules.UNITS.forEach { u ->
             val on = u == model.downloadsBy

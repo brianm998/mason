@@ -1498,6 +1498,15 @@ ios = "done"
 android = "todo"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
+[feature.release-downloads-suspect]
+description = "The downloads line names the probable-scan downloads left out of the last 7 and 30 days, on the Releases card and the Downloads page totals (suspect)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code; the Android phone app has no downloads screens yet"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
 [feature.release-downloads-page]
 description = "The per-project Downloads page: day, week or month buckets by platform, per-release and per-asset counts, the before-tracking figure and a switch for other releases (ViewKind DOWNLOADS)"
 swift = "done"

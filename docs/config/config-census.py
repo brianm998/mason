@@ -88,6 +88,7 @@ HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),
 }
 HAND_CONFIG = {
+    "DiagnoseSwitch.apply_base_fixes": ("gate", "turns off the automatic fixes of a red base without a new build, so a typed default is not enough (config.rs DiagnoseSwitch); checked by hand", "keep"),
     "ProjectCfg.test_env": ("trust", "injects variables into every run's environment (config.rs ProjectCfg); checked by hand", "keep"),
 }
 

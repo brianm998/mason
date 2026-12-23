@@ -27,6 +27,11 @@ object ReleaseDownloads {
     fun line(t: TrainReleases): String? = t.downloads?.let { line(it) }
 
     fun line(d: DownloadsSummary): String {
+        val suspect = if (d.suspect > 0) " · +${d.suspect} probable scan, not counted" else ""
+        return counts(d) + suspect
+    }
+
+    private fun counts(d: DownloadsSummary): String {
         if (d.total == 0L) return "no downloads yet"
         val noun = if (d.total == 1L) "download" else "downloads"
         return "${d.total} $noun · ${d.last_7d} last 7 days · ${d.last_30d} last 30 days"

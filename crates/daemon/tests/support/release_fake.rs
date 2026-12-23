@@ -30,6 +30,8 @@ struct State {
     /// Drafts made by `create_draft`, in order (the tag of each).
     drafts_created: Vec<String>,
     create_calls: u32,
+    /// The errors the next `create_draft` calls answer, first first.
+    create_errors: VecDeque<ApiError>,
     /// What the forge says about the draft's `make_latest`; always false here.
     pub_latest: bool,
     /// What the run `rerun_failed` starts reports (default: still running).
@@ -236,6 +238,12 @@ impl FakeRelease {
         self.s.lock().unwrap().drafts_created.clone()
     }
 
+    /// The next `create_draft` fails with an error of `kind`; later ones are answered.
+    pub fn fail_next_create(&self, kind: ErrorKind) {
+        let e = ApiError::new(kind, "no answer");
+        self.s.lock().unwrap().create_errors.push_back(e);
+    }
+
     pub fn create_calls(&self) -> u32 {
         self.s.lock().unwrap().create_calls
     }
@@ -288,6 +296,9 @@ impl ReleaseProvider for FakeRelease {
     fn create_draft(&self, r: &ReleaseRef) -> Result<Draft, ApiError> {
         let mut s = self.s.lock().unwrap();
         s.create_calls += 1;
+        if let Some(e) = s.create_errors.pop_front() {
+            return Err(e);
+        }
         s.switch_to(&r.tag);
         let exists = s.tag == r.tag
             && matches!(
