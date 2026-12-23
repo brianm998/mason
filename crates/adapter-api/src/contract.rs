@@ -550,10 +550,10 @@ fn owner_steps_schema() -> Value {
         "items": {"type": "object", "properties": {
             "host": {"type": "string", "description": "`coordinator`, `any`, or a registered node's name such as marmot"},
             "dir": {"type": "string", "description": "Directory to run it in; required when host is a node"},
-            "run": {"type": "string", "maxLength": crate::card::STEP_RUN_MAX, "description": "The command text, shown verbatim; at most 2000 characters"},
-            "why": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "Why this step is needed"},
-            "expect": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "What the owner should see when it worked and what to paste back if it differs; required when host is a node"}},
-            "required": ["host", "run", "why"]}})
+            "run": {"type": "string", "maxLength": crate::card::STEP_RUN_MAX, "description": "A bash command the owner copies, shown verbatim; at most 2000 characters. Leave it out for work by hand: never write instructions here"},
+            "why": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "Why this step is needed; for work by hand, what to do"},
+            "expect": {"type": "string", "maxLength": crate::card::STEP_TEXT_MAX, "description": "What the owner should see when it worked and what to paste back if it differs; required when host is a node, and for work by hand (how to tell it is done)"}},
+            "required": ["why"]}})
 }
 
 /// What every tool that takes `owner_steps` says about it.
@@ -570,7 +570,10 @@ const OWNER_STEPS_DESCRIPTION: &str =
      own `command` with a filter added. A branch a step names must be on the remote (MASON pushes \
      the task's branch, or refuses the card). Prefer run_check with a suite when one can do it. \
      Say who acts: a label that needs the owner starts with \"You \", and work by hand counts as \
-     owner work, not only commands (leave `run` empty where it is only a judgement or labelling). \
+     owner work, not only commands. `run` is bash, which the owner copies: a step that needs a \
+     `host` and `run` is a command, and work a person must think through or click through has \
+     `run` empty, `why` saying what to do and `expect` how to tell it is done (both required); \
+     prose or unparseable text in `run` is refused. \
      A step's `dir` must already exist when it starts: never the directory its own `run` creates \
      (`git worktree add`, `git clone`, `mkdir`); repository commands (`git worktree`, `git \
      checkout`, `.mason/…`, repo-relative scripts) must `cd` into the project's checkout first or \
@@ -930,7 +933,10 @@ pub fn tool_spec(tool: &str) -> Option<(String, Value)> {
              The question is a decision card: one sentence, why only the owner can settle it, 2 to 4 \
              complete answers with exactly one recommended, and at most 10 lines of evidence. A card \
              that does not fit is rewritten for you. When an option needs the owner to run anything \
-             on a machine, give it `owner_steps` and never put commands in its label. After calling \
+             on a machine, give it `owner_steps` and never put commands in its label. Before asking the owner to \
+             install a tool, look for it in the usual places, including `/usr/local/opt` and \
+             `/usr/local/Cellar` (Homebrew on Intel), `/opt/homebrew/opt`, `/opt/local` and the \
+             host's version managers, and list where you looked in `evidence`. After calling \
              this, end your turn: you will be resumed with the answer.",
             json!({
                 "ask": {"type": "string", "description": "One sentence, at most 200 characters"},
@@ -1536,8 +1542,7 @@ fn diagnosis_problems(a: &Value, p: &mut Vec<String>, task_less: bool) {
             Some(_) => false,
         };
         // Work by hand (a step with `run` empty) is owner work like a command is.
-        let steps =
-            crate::card::parse_steps_with(o.get("owner_steps"), "owner_steps", &mut q, true);
+        let steps = crate::card::parse_steps(o.get("owner_steps"), "owner_steps", &mut q);
         if o.get("who").is_some() {
             q.push("who: MASON sets it from owner_steps and the actions; do not give it".into());
         }
@@ -3302,13 +3307,16 @@ pub type AskRewriter = Box<dyn Fn(&Value, &[String]) -> Option<Value> + Send + S
 /// The names of the registered nodes, read each time an `owner_steps` host is checked.
 pub type HostLister = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// See [`ContractHandle::set_shell_check`].
+pub type ShellCheck = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// See [`ContractHandle::set_steps_hook`].
 pub type StepsHook = Arc<dyn Fn(&[crate::card::OwnerStep]) -> Vec<String> + Send + Sync>;
 
 /// The `owner_steps` a call carries, each list with the name it is reported under.
 fn steps_of(tool: &str, a: &Value) -> Vec<(String, Vec<crate::card::OwnerStep>)> {
     let read = |v: Option<&Value>, at: String| {
-        let steps = crate::card::parse_steps_with(v, &at, &mut vec![], tool == "submit_diagnosis");
+        let steps = crate::card::parse_steps(v, &at, &mut vec![]);
         (at, steps)
     };
     match tool {
@@ -3333,6 +3341,7 @@ struct Inner {
     ask_rewriter: Mutex<Option<AskRewriter>>,
     host_lister: Mutex<Option<HostLister>>,
     steps_hook: Mutex<Option<StepsHook>>,
+    shell_check: Mutex<Option<ShellCheck>>,
     on_accept: Mutex<Option<OnAccept>>,
     on_progress: Mutex<Option<OnProgress>>,
     on_edit: Mutex<Option<OnEdit>>,
@@ -3406,6 +3415,7 @@ impl ContractHandle {
             ask_rewriter: Mutex::new(None),
             host_lister: Mutex::new(None),
             steps_hook: Mutex::new(None),
+            shell_check: Mutex::new(None),
             on_accept: Mutex::new(None),
             on_progress: Mutex::new(None),
             on_edit: Mutex::new(None),
@@ -3488,8 +3498,37 @@ impl ContractHandle {
         *self.0.host_lister.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
     }
 
-    /// Problems with the hosts of the `owner_steps` in a call.
+    /// Says why a step's `run` does not parse as shell; it must not execute the text. With it,
+    /// such a step is a problem the agent is told about, and a rebuilt or rewritten card carries
+    /// it as work by hand.
+    pub fn set_shell_check(&self, f: ShellCheck) {
+        *self.0.shell_check.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    }
+
+    fn shell_check(&self) -> Option<ShellCheck> {
+        self.0
+            .shell_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Problems with the `run` texts and the hosts of the `owner_steps` in a call.
     fn host_problems(&self, tool: &str, args: &Value) -> Vec<String> {
+        let mut shell = vec![];
+        if let Some(check) = self.shell_check() {
+            for (at, steps) in steps_of(tool, args) {
+                for (i, s) in steps.iter().enumerate() {
+                    // Prose is already a problem of the list itself.
+                    if s.run.is_empty() || crate::card::prose_run(&s.run).is_some() {
+                        continue;
+                    }
+                    if let Some(why) = check(&s.run) {
+                        shell.push(crate::card::not_bash_problem(&format!("{at}[{i}]"), &why));
+                    }
+                }
+            }
+        }
         let lister = self
             .0
             .host_lister
@@ -3497,7 +3536,7 @@ impl ContractHandle {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let Some(list) = lister else {
-            return vec![];
+            return shell;
         };
         let nodes = list();
         let hook = self
@@ -3506,7 +3545,7 @@ impl ContractHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut out = vec![];
+        let mut out = shell;
         for (at, steps) in steps_of(tool, args) {
             let mut bad = crate::card::unknown_hosts(&steps, &nodes, &at);
             bad.extend(crate::card::node_step_gaps(&steps, &nodes, &at));
@@ -3799,7 +3838,11 @@ impl ContractHandle {
                     } else {
                         "rebuilt"
                     };
-                    let card = rewritten.unwrap_or_else(|| crate::card::fallback(args, &problems));
+                    let mut card =
+                        rewritten.unwrap_or_else(|| crate::card::fallback(args, &problems));
+                    if let Some(check) = self.shell_check() {
+                        card.steps_by_hand_where(&*check);
+                    }
                     st.rejections += 1;
                     let list: Vec<String> = problems.iter().map(|m| format!("- {m}")).collect();
                     (
@@ -5683,6 +5726,7 @@ mod tests {
         assert!(validate("revise_steps", &a).is_err());
         let mut a = steps_args();
         a["steps"][0]["run"] = json!("");
+        a["steps"][0].as_object_mut().unwrap().remove("expect");
         assert!(validate("revise_steps", &a).is_err());
         let mut a = steps_args();
         a["option"] = json!(0);
@@ -5696,6 +5740,71 @@ mod tests {
         };
         assert!(h(json!([{"host": "any", "run": "ls", "why": "w"}])).is_ok());
         assert!(h(json!([{"host": "any", "run": "", "why": "w"}])).is_err());
+        // Every tool takes a step by hand, and refuses one without `expect` or prose in `run`.
+        let hand = json!({"why": "Turn it on in the settings", "expect": "it says On"});
+        let calls = |step: &Value| {
+            [
+                (
+                    "revise_steps",
+                    json!({"option": 1, "why": "w", "steps": [step]}),
+                ),
+                ("propose_steps", json!({"why": "w", "steps": [step]})),
+                (
+                    "submit_health",
+                    json!({"summary": "s", "needs_owner": {"question": "q",
+                        "recommendation": "r", "owner_steps": [step]}}),
+                ),
+                (
+                    "submit_diagnosis",
+                    who_card(
+                        "You turn it on",
+                        Some(json!([step])),
+                        vec![json!({"action": "retry", "note": "again"})],
+                    ),
+                ),
+            ]
+        };
+        for (tool, args) in calls(&hand) {
+            let r = validate(tool, &args);
+            assert!(r.is_ok(), "{tool}: {r:?}");
+        }
+        for bad in [
+            json!({"why": "Turn it on"}),
+            json!({"host": "any", "why": "w", "run": "Turn it on in the settings"}),
+        ] {
+            for (tool, args) in calls(&bad) {
+                assert!(validate(tool, &args).is_err(), "{tool}: {bad}");
+            }
+        }
+        let ask = |step: &Value| {
+            crate::card::parse(&json!({"ask": "Which?", "why": "only you", "options": [
+                {"label": "You turn it on", "recommended": true, "owner_steps": [step]},
+                {"label": "Leave it alone"}]}))
+        };
+        assert!(ask(&hand).is_ok());
+        assert!(ask(&json!({"why": "Turn it on"})).is_err());
+    }
+
+    #[test]
+    fn a_run_the_shell_check_refuses_is_a_problem_and_a_rebuilt_card_holds_it_as_work_by_hand() {
+        let c = ContractHandle::new(StepKind::Explore, Box::new(NoChecks));
+        c.set_shell_check(Arc::new(|run| run.contains('(').then(|| "syntax".into())));
+        let r = c.call(
+            "ask",
+            &json!({"ask": "Which fix?", "why": "only you can reach it", "options": [
+                {"label": "You run the fix", "recommended": true,
+                 "owner_steps": [{"host": "any", "run": "open it (the app)", "why": "w"}]},
+                {"label": "Leave it alone"}]}),
+        );
+        assert!(
+            r.ok && r.text.contains("is not a bash command"),
+            "{}",
+            r.text
+        );
+        let card = c.state().asked.expect("a card");
+        let step = &card["options"][0]["owner_steps"][0];
+        assert_eq!(step["run"], "");
+        assert_eq!(step["why"], "open it (the app) (w)");
     }
 
     #[test]
