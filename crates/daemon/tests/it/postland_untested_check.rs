@@ -8,7 +8,7 @@
 
 use crate::support;
 use mason_core::*;
-use mason_daemon::suites::skip;
+use mason_daemon::suites::{skip, OWED_TO_FULL_TEST};
 use support::lw::*;
 use support::*;
 
@@ -41,10 +41,13 @@ fn world(extra: &[(&str, &str)]) -> W {
     world_built(TOML, &files)
 }
 
-/// A task with `files` whose test step the owner skips before it is admitted.
+/// A task with `files` whose test step the owner skips before it is admitted. The debt is marked
+/// for the full test, so the immediate whole-suite payment of a landed debt stays out of the way
+/// and what the check did is all there is to see.
 fn skipped(w: &W, title: &str, files: &[(&str, &str)]) -> TaskId {
     w.task_with(title, files, |w, t| {
-        skip(&w.d, t, "step:test", "in a hurry", "owner", false).unwrap();
+        let why = format!("{OWED_TO_FULL_TEST}in a hurry");
+        skip(&w.d, t, "step:test", &why, "owner", false).unwrap();
     })
 }
 
