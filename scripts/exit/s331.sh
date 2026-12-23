@@ -25,9 +25,15 @@ tar -czf "$rel/mason-9.9.9-$tgt.tar.gz" -C "$rel/pkg" .
 sha=$( (sha256sum "$rel/mason-9.9.9-$tgt.tar.gz" 2>/dev/null || shasum -a 256 "$rel/mason-9.9.9-$tgt.tar.gz") | cut -d' ' -f1)
 echo "$sha  mason-9.9.9-$tgt.tar.gz" > "$rel/SHA256SUMS"
 
+# install.sh pins the owner's minisign key, so it refuses a release without a signature and without
+# minisign. This script is about the profile edit, so (as in s26) the release carries a placeholder
+# signature and a stand-in `minisign` accepts it; the real signature check is s274.
+: > "$rel/SHA256SUMS.minisig"
+mkdir "$root/shim"; printf '#!/bin/sh\nexit 0\n' > "$root/shim/minisign"; chmod +x "$root/shim/minisign"
+
 home="$root/home"; mkdir -p "$home"
 unset XDG_DATA_HOME
-inst() { env HOME="$home" SHELL=/bin/bash bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$home/.local" "$@"; }
+inst() { env HOME="$home" SHELL=/bin/bash PATH="$root/shim:$PATH" bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$home/.local" "$@"; }
 snap() { (cd "$home" && find . -type f ! -path './.local/*' -exec cksum {} + | sort); }
 printf 'export FOO=1\n' > "$home/.bash_profile"; printf 'export BAR=2\n' > "$home/.profile"
 
@@ -57,7 +63,7 @@ grep -q stale "$home/.bash_profile" && fail "the block was not replaced"
 [ "$(tail -n 1 "$home/.bash_profile")" = 'export AFTER=3' ] || fail "text after the block moved"
 
 echo "== zsh and others"
-env HOME="$home" SHELL=/bin/zsh bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$home/.local" --profile >/dev/null 2>&1
+env HOME="$home" SHELL=/bin/zsh PATH="$root/shim:$PATH" bash scripts/install.sh --version 9.9.9 --base-url "file://$rel" --prefix "$home/.local" --profile >/dev/null 2>&1
 [ -f "$home/.zprofile" ] || fail "zsh did not get .zprofile"
 
 echo "== the function runs the current runtime"
