@@ -21,6 +21,19 @@ class ReleaseDownloadsTest {
     }
 
     @Test
+    fun `the line names the suspect count`() {
+        val s = summary(62).copy(last_7d = 0, last_30d = 0, suspect = 24)
+        assertEquals("62 downloads · 0 last 7 days · 0 last 30 days · +24 probable scan, not counted", ReleaseDownloads.line(s))
+        assertEquals("1 download · 11 last 7 days · 11 last 30 days · +1 probable scan, not counted", ReleaseDownloads.line(summary(1).copy(suspect = 1)))
+    }
+
+    @Test
+    fun `the line is unchanged without suspect`() {
+        val s = summary(62).copy(last_7d = 0, last_30d = 0, suspect = 0)
+        assertEquals("62 downloads · 0 last 7 days · 0 last 30 days", ReleaseDownloads.line(s))
+    }
+
+    @Test
     fun trackingRule() {
         val day = 86_400_000L
         assertEquals("tracking since 2026-11-30", ReleaseDownloads.trackingLine(summary(1), java.time.ZoneOffset.UTC))

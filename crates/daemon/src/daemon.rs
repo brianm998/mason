@@ -585,6 +585,7 @@ impl Daemon {
             crate::demo::seed_usage(&d);
         } else {
             d.load_definitions();
+            crate::baselift::drop_github_only_reds(&d);
             crate::targets::spawn(&d);
             if !d.cfg.no_update_checker {
                 crate::update::spawn_checker(&d);
