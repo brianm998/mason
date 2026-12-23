@@ -864,16 +864,17 @@ pub fn follow_up(
     None
 }
 
-/// The tests in `suite`'s ledger whose fix is task `task`.
+/// The tests in `suite`'s ledger (and that of its `~ledger` re-run) whose fix is task `task`.
 pub fn own_tests(store: &mason_store::Store, suite: &str, task: u64) -> Vec<String> {
     if task == 0 {
         return vec![];
     }
+    let rerun = format!("{suite}~ledger");
     store
         .ledger()
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r.suite == suite && r.fix_task == Some(task))
+        .filter(|r| (r.suite == suite || r.suite == rerun) && r.fix_task == Some(task))
         .map(|r| r.test)
         .collect()
 }

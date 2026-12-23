@@ -1096,6 +1096,8 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
         }
     };
     d.admit();
+    let mut warnings = created.warnings;
+    warnings.extend(d.project(pid).and_then(|p| p.sandbox_off_notice()));
     let _ = d.store.set_owner_session_project(id, pid.0);
     stage(
         d,
@@ -1145,7 +1147,7 @@ pub fn create(d: &Arc<Daemon>, id: u64, who: &str) -> Result<Value, Refusal> {
         "url": hosted.as_ref().map(|h| h.web_url.clone()),
         "files": created.files,
         "proof_task": proof_task,
-        "warnings": created.warnings,
+        "warnings": warnings,
         "progress": progress,
     }))
 }
