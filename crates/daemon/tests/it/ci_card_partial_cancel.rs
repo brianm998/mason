@@ -15,7 +15,7 @@ use mason_protocol::{CiStatus, ViewKind};
 use mason_releases::release_run::Ci;
 use support::lw::*;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str = "window = \"1s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const CI_TOML: &str = "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n";
 const SHA: &str = "014ddf913c0000000000000000000000000000ab";
 const TRAIN: &str = r#"schema = 1
