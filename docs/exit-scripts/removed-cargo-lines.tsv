@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Lines #3798 removed from end-to-end exit scripts, and what still proves each. The tests run in the
+# cargo-workspace suite (`cargo test --workspace`); none is ignored or needs a feature or variable.
+script	line removed	covered by
+s07.sh	cargo test -p mason-definition --test properties	every test of crates/definition/tests/properties.rs
+s07.sh	cargo test -p mason-daemon --test it -- --exact definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores	mason-daemon it definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores
+s07.sh	cargo test -p mason-daemon --test it -- --exact definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running	mason-daemon it definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running
+s07.sh	cargo test -p mason-daemon --test it -- --exact definitions::two_different_definitions_run_through_the_same_daemon	mason-daemon it definitions::two_different_definitions_run_through_the_same_daemon
+s08.sh	cargo test -p mason-scheduler -p mason-resources	every test of mason-scheduler and mason-resources
+s08.sh	cargo test -p mason-daemon --test scheduling	every test of crates/daemon/tests/scheduling.rs
+s09.sh	cargo test -p mason-testing	every test of mason-testing
+s09.sh	cargo test -p mason-definition --test testing_tables	every test of crates/definition/tests/testing_tables.rs
+s09.sh	cargo test -p mason-daemon --test it testing::	mason-daemon it testing:: (testing::a_debt_whose_task_added_the_skipped_test_is_not_paid_by_a_green_that_skipped_it is quarantined: it runs, its red does not count)
+s10.sh	cargo test -p mason-adapter-api card	mason-adapter-api tests matching card
+s10.sh	cargo test -p mason-daemon --test it attention::	mason-daemon it attention::
+s1032.sh	cargo test -p mason-daemon --test it a_demo_client_gets_all_three_views	mason-daemon it protocol::a_demo_client_gets_all_three_views_at_every_step_even_when_nothing_changed
+s1032.sh	four `yes` processes, then three runs of MASON_NO_GUI=1 bash scripts/exit/s13.sh (script deleted)	scripts/exit/s13.sh itself, and the demo-client test above, which holds the resend that s13 flaked without

@@ -48,7 +48,7 @@ wait_state() {
   done
 }
 id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/'; }
-new_id() { sed -E 's/^Filed task #([0-9]+).*/\1/'; }
+new_id() { sed -n -E 's/^Filed task #([0-9]+).*/\1/p'; }
 blockers_of() { m task show "$1" --json | python3 -I -c 'import json,sys; print(",".join(str(n) for n in sorted(json.load(sys.stdin).get("blocked_by") or [])))'; }
 show_has() { m task show "$1" | grep -q -- "$2" || { m task show "$1" >&2; fail "task show $1 does not say: $2"; }; }
 alerts_have() { m alerts | grep -q -- "$1" || { m alerts >&2; fail "no alert saying: $1"; }; }
