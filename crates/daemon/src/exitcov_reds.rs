@@ -9,6 +9,7 @@
 
 use crate::daemon::{now_ms, Daemon};
 use crate::exitcov::{decide, now_secs, script_hashes, script_id, ExitMap, MAX_AGE_SECS};
+use crate::exitcov_job::Why;
 use crate::suites::Confirmed;
 use mason_core::failure_cause::{group, Cause, Failure};
 use mason_core::{Effect, EventKind, Priority, ProjectId, TaskId, TrustSource};
@@ -205,6 +206,60 @@ fn code_changed(
         .map_or(true, |o| !o.trim().is_empty())
 }
 
+const NEVER_RUN: &str = "never-run.kv";
+
+/// `(project, script id)` of the scripts a full test never ran and no coverage pass has since.
+fn read_never(dir: &Path) -> BTreeSet<(String, String)> {
+    std::fs::read_to_string(dir.join(NEVER_RUN))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(p, s)| (p.to_string(), s.to_string()))
+        .collect()
+}
+
+fn change_never(dir: &Path, f: impl FnOnce(&mut BTreeSet<(String, String)>)) {
+    let _g = lock(&FILE);
+    let mut set = read_never(dir);
+    let before = set.clone();
+    f(&mut set);
+    if set == before {
+        return;
+    }
+    let text: String = set.iter().map(|(p, s)| format!("{p}\t{s}\n")).collect();
+    let _ = std::fs::create_dir_all(dir);
+    if std::fs::write(dir.join(NEVER_RUN), text).is_err() {
+        tracing::warn!("exit scripts that never ran: cannot keep them");
+    }
+}
+
+/// A full test never ran these scripts (`s12`): neither red nor passed, the next coverage pass
+/// runs them first.
+pub fn note_never_run(d: &Daemon, project: &str, ids: &[String]) {
+    change_never(&dir_of(d), |set| {
+        set.extend(ids.iter().map(|i| (project.to_string(), i.clone())));
+    });
+}
+
+/// Put the scripts a full test never ran at the head of what a coverage pass measures.
+/// `hashes`: the runnable scripts of its commit.
+pub fn never_run_first(
+    d: &Daemon,
+    project: &str,
+    hashes: &BTreeMap<String, u64>,
+    todo: &mut BTreeMap<String, Why>,
+) {
+    let never = {
+        let _g = lock(&FILE);
+        read_never(&dir_of(d))
+    };
+    for script in hashes.keys() {
+        if never.contains(&(project.to_string(), script_id(script).to_string())) {
+            todo.insert(script.clone(), Why::CutOff);
+        }
+    }
+}
+
 /// Take in what the shards of a stored wave measured at `tip`: queue the scripts that newly
 /// exited nonzero for a confirmation (one over the time limit is slow, not red), and lift the
 /// entries of this source whose script now passes. `old`: the map the pass began with.
@@ -225,6 +280,13 @@ pub fn note_wave(
         return;
     };
     let dir = dir_of(d);
+    change_never(&dir, |set| {
+        for m in wave {
+            for s in m.scripts.keys().chain(m.skipped.keys()) {
+                set.remove(&(project.to_string(), script_id(s).to_string()));
+            }
+        }
+    });
     let ours: BTreeSet<String> = d
         .store
         .ledger()

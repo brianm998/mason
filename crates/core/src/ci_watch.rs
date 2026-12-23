@@ -251,7 +251,7 @@ fn rustc_head(l: &str) -> Option<(Option<&str>, &str)> {
 
 /// A failed test of a runner that is not cargo's: Gradle/JUnit `Class > test() FAILED` as
 /// `Class > test()`; XCTest `Test Case '-[Suite test]' failed` as `Suite.test`.
-fn other_test_failure(l: &str) -> Option<String> {
+pub(crate) fn other_test_failure(l: &str) -> Option<String> {
     let t = l.trim();
     if let Some(head) = t.strip_suffix(" FAILED") {
         if head.contains(" > ")
@@ -340,7 +340,7 @@ pub fn signatures(log: &str) -> Vec<String> {
 /// what a failing test printed is its own output (often fixture text such as
 /// `test a::b ... FAILED`), not a result. A block runs until `failures:`, the next `---- `
 /// header or `test result:`. True when `l` is inside a block or is its header.
-fn in_captured_block(open: &mut bool, l: &str) -> bool {
+pub(crate) fn in_captured_block(open: &mut bool, l: &str) -> bool {
     let t = l.trim();
     if t.starts_with("---- ") && t.ends_with(" stdout ----") {
         *open = true;
