@@ -305,14 +305,14 @@ impl BatchCover {
         let needs = Needs {
             exclusive: false,
             amounts: units,
-            flex: false,
+            ..Default::default()
         };
         // A whole sharded run asks for 1 to N runner units and splits into what it is granted,
         // as a task check does, so the batch (which ranks first) never waits for all N to be
         // free at once while smaller checks take the units as they free up. A bounded split
         // (`narrowed`) keeps its width cap and all its shards.
         let needs = if sharded && !suite.narrowed && suite.shards > 1 {
-            needs.flexible()
+            crate::remote::flexible_runners(d, project, None, needs)
         } else {
             needs
         };

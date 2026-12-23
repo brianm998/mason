@@ -356,6 +356,8 @@ pub struct Facts {
     pub paused: bool,
     /// Step hosts that are alive but silent: (task, silent ms).
     pub silent_hosts: Vec<(u64, u64)>,
+    /// Of those, the ones the sweep restarted as silent in the retry window: (task, restarts).
+    pub silent_restarts: Vec<(u64, u64)>,
     /// Slot waits: (task, slot, ms).
     pub slot_waits: Vec<(u64, String, u64)>,
     /// Urgent tasks holding a GitHub runner pool unit: (task, ms since the run went out). A full
@@ -937,12 +939,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             l.host_silent_ms
         };
         if *ms > limit && !waiting {
+            let restarted = x
+                .silent_restarts
+                .iter()
+                .find(|(id, _)| id == t)
+                .map_or_else(String::new, |(_, n)| {
+                    format!("; restarted {n} times as silent in the retry window")
+                });
             out.push(f(
                 format!("stuck:host:{t}"),
                 "stuck",
                 Severity::Warn,
                 format!(
-                    "the step host of #{t} is alive but silent for {} min",
+                    "the step host of #{t} is alive but silent for {} min{restarted}",
                     mins(*ms)
                 ),
                 vec![],
