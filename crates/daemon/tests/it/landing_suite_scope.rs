@@ -252,12 +252,14 @@ level = "unit"
     let project = w.d.project(pid).unwrap().clone();
     let failing = [("cargo".to_string(), vec!["flaky".to_string()])].into();
     let logs = tempfile::tempdir().unwrap();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("flaky.sh"), FLAKY).unwrap();
     let out = suites::run_alone(
         &w.d,
         &project,
         &w.d.current_def(pid),
         &failing,
-        &w.s.repo,
+        tree.path(),
         logs.path(),
         "b88-r1xn",
         None,
