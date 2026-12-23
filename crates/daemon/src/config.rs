@@ -2924,14 +2924,6 @@ pub struct DiagnoseSwitch {
     pub apply_base_fixes: bool,
 }
 
-impl Default for DiagnoseSwitch {
-    fn default() -> Self {
-        Self {
-            apply_base_fixes: true,
-        }
-    }
-}
-
 impl DiagnoseSwitch {
     /// On when absent. A file or a value that cannot be read turns it off.
     pub fn parse(text: &str) -> DiagnoseSwitch {

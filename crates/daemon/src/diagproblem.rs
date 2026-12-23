@@ -16,7 +16,7 @@
 //! in the develop queue), `deep` or `strong` (the same tasks, their develop step started at
 //! once in a session of that tier; every later step runs as for any task). [`answer`] applies
 //! the owner's pick. The one exception is a red base: its recommended rerun or code fix is applied
-//! without asking ([`crate::diagapply`], task 3815, decision 3510).
+//! without asking ([`settle`], task 3815, decision 3510).
 //!
 //! The session runs at the `strong` tier of the account's provider ([`crate::tiermap`] resolves
 //! it through `builtin_diagnose`), never named here. Automatic starts are capped per project per
@@ -28,6 +28,7 @@ use crate::contract_token::ServeSession;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::contract::{ContractHandle, NoChecks};
 use mason_adapter_api::StepKind;
+use mason_adapters::github::ActionsRun;
 use mason_adapters::runner::{RunnerConfig, StepEnd, StepRunner};
 use mason_core::*;
 use mason_definition::tiers::{Entry, Level, Mapping, Tier};
@@ -379,9 +380,9 @@ struct Live {
 static LIVE: Mutex<Vec<Live>> = Mutex::new(Vec::new());
 static GATE: Mutex<()> = Mutex::new(());
 /// Held while a card is carried out, so the owner's answer and MASON's own never both do it.
-pub(crate) static APPLY: Mutex<()> = Mutex::new(());
+static APPLY: Mutex<()> = Mutex::new(());
 
-pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -769,9 +770,9 @@ pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
     let rows = d.store.diagnoses(Some(0)).map_err(|e| Refused::new(500, e.to_string()))?;
     let (cap, _) = limits(d);
     may_start(&rows, &project, key, now, cap, owner).map_err(|e| Refused::new(429, e))?;
-    let red_base = crate::diagapply::is_red_base(d, key);
+    let red_base = is_red_base(d, key);
     if !owner && red_base {
-        if let Some(t) = crate::diagapply::open_fix(d, &project) {
+        if let Some(t) = open_fix(d, &project) {
             return Err(Refused::new(409, format!("#{t} is fixing the red base")));
         }
     }
@@ -813,7 +814,7 @@ pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
                 tracing::error!(key = key2, "the problem diagnosis panicked");
                 let _ = d2.store.set_diagnosis_status(id, "none", now_ms());
             } else {
-                crate::diagapply::settle(&d2, id);
+                settle(&d2, id);
             }
         });
     match spawned {
@@ -829,7 +830,7 @@ pub fn pass(d: &Arc<Daemon>) {
     // Cards that waited before anything looked at them (task 3815).
     for r in d.store.diagnoses(Some(0)).unwrap_or_default() {
         if r.status == "pending" && key_of_row(&r).is_some() {
-            crate::diagapply::settle(d, r.id);
+            settle(d, r.id);
         }
     }
     let (cap, _) = limits(d);
@@ -886,7 +887,7 @@ fn run(d: &Arc<Daemon>, id: u64, key: &str, pid: ProjectId, base: &Value, guard:
     let text = prompt(key, base["problem_line"].as_str().unwrap_or(""), &facts);
     // The CI run the problem is about, as it is now: the one a `rerun_ci` answer reruns.
     let named = (base["red_base"] == true)
-        .then(|| crate::diagapply::run_of(d, pid, key))
+        .then(|| run_of(d, pid, key))
         .flatten();
     let checkout = crate::diagcause::make_checkout(d, id, &project);
     let (agent, eff) = crate::jobs::session_agent_for(d, &project);
@@ -1005,7 +1006,7 @@ pub fn pending_row(d: &Daemon, key: &str) -> Option<DiagnosisRow> {
 }
 
 /// The option the owner picked: a 1-based number or a label.
-pub(crate) fn pick<'a>(a: &'a Value, option: &str) -> Option<&'a Value> {
+fn pick<'a>(a: &'a Value, option: &str) -> Option<&'a Value> {
     let opts = a["options"].as_array()?;
     match option.trim().parse::<usize>() {
         Ok(n) if (1..=opts.len()).contains(&n) => opts.get(n - 1),
@@ -1013,7 +1014,7 @@ pub(crate) fn pick<'a>(a: &'a Value, option: &str) -> Option<&'a Value> {
     }
 }
 
-pub(crate) fn actions_of(o: &Value) -> Vec<Value> {
+fn actions_of(o: &Value) -> Vec<Value> {
     match o["actions"].as_array().filter(|l| !l.is_empty()) {
         Some(l) => l.clone(),
         None => vec![o.clone()],
@@ -1073,7 +1074,7 @@ pub fn answer(
 
 /// How the tasks of an answer are filed.
 #[derive(Clone, Debug)]
-pub(crate) struct Filing {
+struct Filing {
     pub priority: Priority,
     pub trust: TrustSource,
     /// The red-fix marker line, when the red is the project's gate.
@@ -1099,7 +1100,7 @@ impl Filing {
 }
 
 /// What is being answered.
-pub(crate) struct Ask<'a> {
+struct Ask<'a> {
     pub project: &'a str,
     pub key: &'a str,
     pub route: Option<Route>,
@@ -1109,7 +1110,7 @@ pub(crate) struct Ask<'a> {
 
 /// What carrying an option out has done so far.
 #[derive(Debug, Default)]
-pub(crate) struct Done {
+struct Done {
     pub said: Vec<String>,
     /// The tasks that are the fix.
     pub fixed: Vec<u64>,
@@ -1119,7 +1120,7 @@ pub(crate) struct Done {
 }
 
 /// Store an answered card: what was done, and `applied` or `dismissed`.
-pub(crate) fn store_answer(d: &Daemon, id: u64, mut a: Value, done: &Done) {
+fn store_answer(d: &Daemon, id: u64, mut a: Value, done: &Done) {
     a["fixed"] = json!(done.fixed);
     if let Some(run) = done.reran {
         a["reran"] = json!(run);
@@ -1130,7 +1131,7 @@ pub(crate) fn store_answer(d: &Daemon, id: u64, mut a: Value, done: &Done) {
 }
 
 /// Do the actions of option `o`, in order. What was done before a failing one stays in `done`.
-pub(crate) fn carry_out(
+fn carry_out(
     d: &Arc<Daemon>,
     row: &DiagnosisRow,
     a: &Value,
@@ -1178,7 +1179,7 @@ pub(crate) fn carry_out(
                 } else if name == "wait_for" {
                     // A problem card has no tasks to make wait: the open task is the fix.
                     let t = act["task"].as_u64().ok_or((409, "wait_for names no task".to_string()))?;
-                    if !crate::diagapply::open_task_of(d, project, t) {
+                    if !open_task_of(d, project, t) {
                         return Err((409, format!("#{t} is not an open task of {project}")));
                     }
                     done.fixed.push(t);
@@ -1278,9 +1279,9 @@ fn rerun_ci(
         let src = src.ok_or("the CI cannot be read")?;
         let runs = src.runs(&base)?;
         let run = named
-            .or_else(|| crate::diagapply::named_run(&runs, key))
+            .or_else(|| named_run(&runs, key))
             .ok_or("no failed run of the base branch")?;
-        if !crate::diagapply::still_failed(&runs, run) {
+        if !still_failed(&runs, run) {
             return Ok((
                 format!("run {run} has been rerun or replaced: nothing was rerun"),
                 None,
@@ -1422,9 +1423,407 @@ fn file_parts_as(
     })
 }
 
+// ---- a red base's own answer ------------------------------------------------------------------
+//
+// Task 3815, decision 3510, which amends 3133. [`settle`] looks once at a waiting card: it
+// dismisses one whose problem is gone, applies the recommended option when [`eligible`] allows it,
+// and leaves every other card to the owner. `[diagnose] apply_base_fixes = false` in `daemon.toml`
+// turns it off.
+
+/// The reason stored on a card whose problem is gone.
+pub const GONE: &str = "no longer a problem";
+
+/// The freezes a red base causes: landing's two and the CI watch's.
+const RED_FREEZES: [&str; 3] = ["post-land", "base-red", "ci"];
+
+/// Whether the switch is on.
+fn switched_on(d: &Daemon) -> bool {
+    match std::fs::read_to_string(d.cfg.config_dir.join("daemon.toml")) {
+        Ok(t) => crate::config::DiagnoseSwitch::parse(&t).apply_base_fixes,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether `key` is a red base of its project: a `base:` problem, or a `freeze:` one that a red
+/// base caused.
+pub fn is_red_base(d: &Daemon, key: &str) -> bool {
+    match kind_of(key) {
+        Some("base") => true,
+        Some("freeze") => {
+            let project = project_of(key).unwrap_or_default();
+            let since = id_of(key);
+            d.store.freezes().unwrap_or_default().iter().any(|f| {
+                f.project == project
+                    && f.since.to_string() == since
+                    && RED_FREEZES.contains(&f.source.as_str())
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether task `t` is an open task of `project`.
+pub fn open_task_of(d: &Daemon, project: &str, t: u64) -> bool {
+    let Some(pid) = d.project_id_by_name(project) else {
+        return false;
+    };
+    d.world().is_ok_and(|w| {
+        w.tasks.get(&TaskId(t)).is_some_and(|t| {
+            t.project == pid && !t.state.is_terminal() && t.state != State::Failed
+        })
+    })
+}
+
+/// An open task that an earlier diagnosis of `project`'s red base filed or waits for. While there
+/// is one, no other diagnosis of that base starts and nothing more is applied for it.
+pub fn open_fix(d: &Daemon, project: &str) -> Option<u64> {
+    let rows = d.store.diagnoses(Some(0)).ok()?;
+    let w = d.world().ok()?;
+    rows.iter()
+        .filter_map(|r| serde_json::from_str::<Value>(&r.args).ok())
+        .filter(|a| a["kind"] == "problem" && a["project"].as_str() == Some(project))
+        .filter(|a| {
+            a["red_base"] == true || a["key"].as_str().is_some_and(|k| is_red_base(d, k))
+        })
+        .flat_map(|a| a["fixed"].as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t.as_u64())
+        .find(|t| {
+            w.tasks
+                .get(&TaskId(*t))
+                .is_some_and(|t| !t.state.is_terminal() && t.state != State::Failed)
+        })
+}
+
+/// Whether a later run of the same workflow replaced `r`.
+fn replaced(runs: &[ActionsRun], r: &ActionsRun) -> bool {
+    runs.iter()
+        .any(|x| x.workflow == r.workflow && (x.created_ms, x.id) > (r.created_ms, r.id))
+}
+
+/// Whether run `id` is still the failed run it was: not run again, not replaced.
+pub fn still_failed(runs: &[ActionsRun], id: u64) -> bool {
+    runs.iter().any(|r| {
+        r.id == id && r.conclusion.as_deref() == Some("failure") && !replaced(runs, r)
+    })
+}
+
+/// The failed run problem `key` is about: at the commit a `base:` key names, else of a workflow
+/// its text names, else the newest. Only runs nothing replaced count.
+pub fn named_run(runs: &[ActionsRun], key: &str) -> Option<u64> {
+    let id = id_of(key);
+    let is_base = kind_of(key) == Some("base");
+    let failed: Vec<&ActionsRun> = runs
+        .iter()
+        .filter(|r| r.conclusion.as_deref() == Some("failure") && !replaced(runs, r))
+        .collect();
+    let newest = |v: Vec<&ActionsRun>| v.iter().max_by_key(|r| (r.created_ms, r.id)).map(|r| r.id);
+    if is_base && id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return newest(
+            failed
+                .into_iter()
+                .filter(|r| {
+                    !r.sha.is_empty() && (r.sha.starts_with(&id) || id.starts_with(&r.sha))
+                })
+                .collect(),
+        );
+    }
+    let named: Vec<&ActionsRun> = failed
+        .iter()
+        .copied()
+        .filter(|r| is_base && id.contains(&format!("{}/", r.workflow)))
+        .collect();
+    newest(if named.is_empty() { failed } else { named })
+}
+
+/// [`named_run`] over the runs of the project's base branch, as the CI reads now.
+pub fn run_of(d: &Daemon, pid: ProjectId, key: &str) -> Option<u64> {
+    let base = d.project(pid)?.base.clone();
+    crate::diagcause::with_source(d, pid, |src| {
+        named_run(&src?.runs(&base).ok()?, key)
+    })
+}
+
+/// The words of `text` that may be paths.
+fn paths_in(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;:=".contains(c))
+        .map(|w| w.trim_end_matches('.').trim_start_matches("./"))
+        .filter(|w| w.contains('/') || w.contains('.'))
+}
+
+/// Whether a plan reads as removing or loosening a test, a limit or a gate: such a verb within a
+/// few words of such a thing, in one sentence. It errs towards the owner.
+pub fn loosens(text: &str) -> bool {
+    const VERBS: [&str; 17] = [
+        "remov", "delet", "drop", "disabl", "skip", "ignor", "loosen", "relax", "rais", "increas",
+        "lower", "weaken", "quarantin", "bump", "extend", "widen", "allow",
+    ];
+    const THINGS: [&str; 12] = [
+        "test", "assert", "limit", "timeout", "gate", "budget", "threshold", "check", "lint",
+        "deadline", "guard", "cap",
+    ];
+    let text = text.to_lowercase();
+    if text.contains("#[ignore") || text.contains("#[allow") {
+        return true;
+    }
+    text.split(['\n', ';', '!', '?'])
+        .flat_map(|l| l.split(". "))
+        .any(|sentence| {
+            let words: Vec<&str> = sentence
+                .split(|c: char| !c.is_ascii_alphabetic())
+                .filter(|w| !w.is_empty())
+                .collect();
+            let at = |f: &dyn Fn(&str) -> bool| -> Vec<usize> {
+                (0..words.len()).filter(|i| f(words[*i])).collect()
+            };
+            let verbs = at(&|w| VERBS.iter().any(|v| w.starts_with(v)));
+            let things = at(&|w| {
+                THINGS
+                    .iter()
+                    .any(|t| w == *t || w.strip_suffix('s') == Some(*t) || w == format!("{t}ed"))
+            });
+            verbs
+                .iter()
+                .any(|v| things.iter().any(|t| v != t && v.abs_diff(*t) <= 6))
+        })
+}
+
+/// Why a plan stays with the owner: a protected path, or a looser test, limit or gate.
+fn plan_is_the_owners(files: &[String], text: &str, protect: &[String]) -> Result<(), String> {
+    for p in files.iter().map(String::as_str).chain(paths_in(text)) {
+        if let Some(why) = crate::protect::protected_because(p, protect) {
+            return Err(format!("`{p}` is protected ({why})"));
+        }
+    }
+    if loosens(text) {
+        return Err("the plan removes or loosens a test, a limit or a gate".into());
+    }
+    Ok(())
+}
+
+/// The option of card `a` that MASON applies by itself, or why the card stays the owner's.
+fn eligible(d: &Daemon, project: &str, key: &str, a: &Value) -> Result<Value, String> {
+    if !(a["red_base"] == true || is_red_base(d, key)) {
+        return Err("it is not a red base".into());
+    }
+    if crate::challenge::keeps_for_owner(a) {
+        return Err("a challenge refuted the diagnosis".into());
+    }
+    if crate::diagnose::recommended_who(a).owner_acts() {
+        return Err("the owner acts on the recommended option".into());
+    }
+    let o = a["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["recommended"].as_bool() == Some(true))
+        .ok_or("no option is recommended")?;
+    let protect = d
+        .project_id_by_name(project)
+        .and_then(|i| d.project(i))
+        .and_then(|p| p.self_cfg.as_ref().map(|c| c.protect.clone()))
+        .unwrap_or_default();
+    for act in actions_of(o) {
+        match act["action"].as_str().unwrap_or("none") {
+            "rerun_ci" => {}
+            "fix" => {
+                for p in parse_parts(&act)? {
+                    let text = format!("{}\n{}", p.title, p.plan);
+                    plan_is_the_owners(&p.files, &text, &protect)?;
+                }
+            }
+            "file_task" => {
+                if act["project"].as_str().is_some_and(|p| p != project) {
+                    return Err("the ticket is for another project".into());
+                }
+                let text = format!(
+                    "{}\n{}",
+                    act["title"].as_str().unwrap_or(""),
+                    act["body"].as_str().unwrap_or("")
+                );
+                plan_is_the_owners(&[], &text, &protect)?;
+            }
+            "wait_for" => {
+                if !act["task"]
+                    .as_u64()
+                    .is_some_and(|t| open_task_of(d, project, t))
+                {
+                    return Err(format!("it waits for no open task of {project}"));
+                }
+            }
+            other => return Err(format!("`{other}` is the owner's to choose")),
+        }
+    }
+    if let Some(t) = open_fix(d, project) {
+        return Err(format!("#{t} is fixing the red base"));
+    }
+    Ok(o.clone())
+}
+
+/// The red-fix marker of a fix for `key`, when the red is the project's gate.
+fn red_mark(d: &Daemon, project: &str, key: &str, run: Option<u64>) -> Option<String> {
+    let pid = d.project_id_by_name(project)?;
+    let frozen = d
+        .store
+        .freezes()
+        .unwrap_or_default()
+        .iter()
+        .any(|f| f.project == project && RED_FREEZES.contains(&f.source.as_str()));
+    let gate_job = crate::ci_watch::load(d, &d.project(pid)?.id)
+        .state
+        .workflows
+        .values()
+        .flat_map(|w| w.jobs.values())
+        .any(|j| j.red && j.freeze);
+    if !(frozen || gate_job) {
+        return None;
+    }
+    let base = d.project(pid)?.base.clone();
+    let workflow = run.and_then(|id| {
+        crate::diagcause::with_source(d, pid, |src| {
+            let runs = src?.runs(&base).ok()?;
+            runs.into_iter().find(|r| r.id == id).map(|r| r.workflow)
+        })
+    });
+    Some(crate::redfix::mark_line(&crate::redfix::signature(
+        workflow.as_deref().unwrap_or("base"),
+        &id_of(key),
+    )))
+}
+
+/// The keys of the project's red problems now; `None` when they cannot be read.
+fn current_keys(d: &Daemon, project: &str) -> Option<Vec<String>> {
+    d.world().ok()?;
+    Some(
+        current(d, project)
+            .into_iter()
+            .map(|p| p.key)
+            .collect(),
+    )
+}
+
+/// Look once at the waiting card of diagnosis `id`: dismiss it when its problem is gone, apply its
+/// recommended option when that is MASON's to do, else leave it to the owner. A card that was
+/// looked at carries `auto` and is not looked at again.
+pub fn settle(d: &Arc<Daemon>, id: u64) {
+    if !switched_on(d) {
+        return;
+    }
+    let _apply = lock(&APPLY);
+    let Some(row) = d
+        .store
+        .diagnoses(Some(0))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.id == id && r.status == "pending")
+    else {
+        return;
+    };
+    let mut a: Value = serde_json::from_str(&row.args).unwrap_or_default();
+    if !a["auto"].is_null() {
+        return;
+    }
+    let Some(key) = key_of_row(&row) else {
+        return;
+    };
+    let Some(project) = project_of(&key) else {
+        return;
+    };
+    let Some(keys) = current_keys(d, &project) else {
+        return;
+    };
+    if !keys.contains(&key) {
+        a["auto"] = json!({"left": GONE});
+        a["reason"] = json!(GONE);
+        let _ = d.store.set_diagnosis_args(id, &a.to_string());
+        let _ = d.store.set_diagnosis_status(id, "dismissed", now_ms());
+        log(d, "problem_answered", &project, "daemon", &key, &format!("dismissed: {GONE}"));
+        d.poke();
+        return;
+    }
+    let o = match eligible(d, &project, &key, &a) {
+        Ok(o) => o,
+        Err(why) => {
+            a["auto"] = json!({"left": why});
+            let _ = d.store.set_diagnosis_args(id, &a.to_string());
+            return;
+        }
+    };
+    let files = actions_of(&o)
+        .iter()
+        .any(|x| x["action"] == "fix" || x["action"] == "file_task");
+    let mark = files
+        .then(|| red_mark(d, &project, &key, a["run"].as_u64()))
+        .flatten();
+    let ask = Ask {
+        project: &project,
+        key: &key,
+        route: Some(Route::Tasks),
+        context: "",
+        filing: Filing {
+            priority: Priority::Urgent,
+            // The text comes from a session that read CI logs.
+            trust: TrustSource::OwnerAgent,
+            mark,
+        },
+    };
+    let mut done = Done::default();
+    let label = o["label"].as_str().unwrap_or("").to_string();
+    match carry_out(d, &row, &a, &o, &ask, &mut done) {
+        Ok(()) => {
+            a["auto"] = json!({"applied": true});
+            a["answered"] = json!({"by": "mason", "option": label, "at": now_ms()});
+            let said = done.said.join(" | ");
+            store_answer(d, id, a, &done);
+            log(
+                d,
+                "problem_answered",
+                &project,
+                "daemon",
+                &key,
+                &format!("option {label:?}: {said}"),
+            );
+        }
+        Err((_, why)) => {
+            tracing::warn!(key, "a red base's recommended option could not be applied: {why}");
+            a["auto"] = json!({"failed": why});
+            a["fixed"] = json!(done.fixed);
+            if let Some(run) = done.reran {
+                a["reran"] = json!(run);
+            }
+            let mut lines = vec![json!(format!("MASON could not apply it: {why}"))];
+            lines.extend(a["evidence_lines"].as_array().cloned().unwrap_or_default());
+            a["evidence_lines"] = json!(lines);
+            let _ = d.store.set_diagnosis_args(id, &a.to_string());
+            if let Some(card) = crate::diagnose::build_card(id, 0, &a) {
+                let _ = d.store.set_diagnosis_card(id, &card.to_string());
+            }
+        }
+    }
+    d.poke();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_that_loosens_something_is_seen() {
+        for text in [
+            "Raise the step timeout to 900 s.",
+            "Delete the flaky test",
+            "mark it #[ignore]",
+            "Skip these checks on macOS",
+        ] {
+            assert!(loosens(text), "{text}");
+        }
+        for text in [
+            "change x.rs so the build passes",
+            "Fix the parser. Add a test for it.",
+            "Remove the unused import in the module that the compiler names, then run the test",
+        ] {
+            assert!(!loosens(text), "{text}");
+        }
+    }
 
     fn row(id: u64, at: u64, args: Value, status: &str) -> DiagnosisRow {
         DiagnosisRow {
