@@ -107,6 +107,22 @@ impl Held {
         std::fs::write(self.dir.join("go"), "").unwrap();
     }
 
+    /// Every batch row and each of `tasks`, for a failure message.
+    fn report(&self, tasks: &[TaskId]) -> String {
+        let mut out = String::new();
+        for b in self.w.d.store.batches(Some("scratch"), 20).unwrap() {
+            out.push_str(&format!(
+                "batch {} {:?} {:?}: {}\n",
+                b.id, b.phase, b.tasks, b.note
+            ));
+        }
+        for t in tasks {
+            out.push_str(&describe_task(&self.w.d, *t));
+            out.push('\n');
+        }
+        out
+    }
+
     /// The row of the red batch: the first one.
     fn red(&self) -> mason_store::BatchRow {
         self.w
@@ -125,9 +141,12 @@ fn a_red_batch_does_not_hold_the_next_batch() {
     let h = Held::new();
     let later = h.w.task("later", &[("y/later.txt", "3")]);
     let next = h.w.task("next", &[("y/next.txt", "4")]);
-    wait_for("the later pair to land beside the red batch", 240, || {
-        h.w.landed(later) && h.w.landed(next)
-    });
+    wait_for_reporting(
+        "the later pair to land beside the red batch",
+        240,
+        || h.w.landed(later) && h.w.landed(next),
+        || h.report(&[h.good, h.bad, later, next]),
+    );
     assert!(h.red().finished_at.is_none(), "{:?}", h.red());
     assert!(h.w.sent_back(h.bad).is_none() && !h.w.landed(h.good));
     h.release();
