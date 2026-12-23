@@ -179,13 +179,7 @@ m definition reload | grep -qE 'Nothing changed|Applied'
 ! m definition show | grep -q REFUSED
 echo "refusal cleared"
 
-# The rest: the definition crate's tests (validator rules, property tests, clarity,
-# layers, dry run) and the daemon's definition end-to-end tests.
+# The definition crate's property tests and the daemon's definition tests run in the
+# cargo-workspace suite (#3798, docs/exit-scripts/removed-cargo-lines.tsv).
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-definition --test properties
-  cargo test -p mason-daemon --test it -- --exact definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores
-  cargo test -p mason-daemon --test it -- --exact definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running
-  cargo test -p mason-daemon --test it -- --exact definitions::two_different_definitions_run_through_the_same_daemon
-fi
 echo "s07 OK"
