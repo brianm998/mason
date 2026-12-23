@@ -682,9 +682,10 @@ pub async fn node_inventories(
     let mut tasks = vec![];
     for row in rows {
         let d = d.clone();
+        let (labelled_d, name) = (d.clone(), row.name.clone());
         tasks.push((
-            row.name.clone(),
-            tokio::spawn(async move {
+            name,
+            tokio::spawn(crate::loop_label::labelled(labelled_d, "node-inventory", async move {
                 let Some((_, client, _)) = d.nodes.client_for(&d, &row.nid) else {
                     return Err("this Mac cannot reach the node".to_string());
                 };
@@ -693,7 +694,7 @@ pub async fn node_inventories(
                     Ok(r) => crate::inventory::from_reply(r.status, &r.json()),
                     Err(e) => Err(format!("did not answer: {e}")),
                 }
-            }),
+            })),
         ));
     }
     let mut out = vec![];
