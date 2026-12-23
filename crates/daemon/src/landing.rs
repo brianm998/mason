@@ -14157,7 +14157,12 @@ impl Runner {
                 );
                 self.alive(OUTAGE_STEP_S);
             },
-            |s| self.nap(s),
+            // The ladder counts in steps of `OUTAGE_STEP_S`; `outage_step` is what one takes.
+            |s| {
+                let steps = u32::try_from(s / OUTAGE_STEP_S).unwrap_or(u32::MAX);
+                self.d
+                    .wait_for_shutdown(self.d.cfg.outage_step.saturating_mul(steps));
+            },
         );
         self.d.landing.clear(self.pid, &key);
         pushed.map_err(|e| {
