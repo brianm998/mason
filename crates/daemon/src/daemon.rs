@@ -619,6 +619,7 @@ impl Daemon {
             crate::landing::abandon_left_behind(&d);
             // The post-land hold and the post-land runs a restart cut off (#3012).
             crate::landing::resume_post_land(&d);
+            crate::postland_untested::resume(&d);
             d.spawn_progress_ticker();
             d.spawn_sweeper();
             crate::https_credentials::spawn_refresh(&d);
