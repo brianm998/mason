@@ -97,7 +97,7 @@ pub(crate) fn plan(
 
 /// Where a run that showed a batch's red ran (#3876): a rerun goes there first, and a pass
 /// somewhere else is recorded as such.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RedHost {
     pub kind: RedKind,
     /// The node's name, "GitHub" or "this Mac".
@@ -106,7 +106,7 @@ pub struct RedHost {
     pub os: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RedKind {
     Node,
     Github,
@@ -152,6 +152,29 @@ impl RedHost {
         }
     }
 
+    fn to_json(&self) -> String {
+        let kind = match self.kind {
+            RedKind::Node => "node",
+            RedKind::Github => "github",
+            RedKind::Mac => "mac",
+        };
+        serde_json::json!({"kind": kind, "name": self.name, "os": self.os}).to_string()
+    }
+
+    fn from_json(text: &str) -> Option<RedHost> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(RedHost {
+            kind: match v["kind"].as_str()? {
+                "node" => RedKind::Node,
+                "github" => RedKind::Github,
+                "mac" => RedKind::Mac,
+                _ => return None,
+            },
+            name: v["name"].as_str()?.to_string(),
+            os: v["os"].as_str()?.to_string(),
+        })
+    }
+
     /// "same" when `again` ran on this host and OS, else "other".
     pub fn compare(&self, again: &RedHost) -> &'static str {
         let os = self.os.is_empty() || again.os.is_empty() || self.os == again.os;
@@ -178,14 +201,12 @@ pub fn red_host(store: &Store, batch: u64, suite: &str) -> Option<RedHost> {
             )
         })
         .ok()
-        .and_then(|v| serde_json::from_str(&v).ok())
+        .and_then(|v| RedHost::from_json(&v))
 }
 
 pub fn set_red_host(store: &Store, batch: u64, suite: &str, host: &RedHost) {
     let key = red_key(batch, suite);
-    let Ok(value) = serde_json::to_string(host) else {
-        return;
-    };
+    let value = host.to_json();
     if let Err(error) = store.write(move |c| {
         c.execute(
             "INSERT OR REPLACE INTO meta(key,value) VALUES (?1,?2)",
