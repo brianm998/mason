@@ -743,6 +743,12 @@ fn proof_in(d: &Daemon, names: &[&str], sha: &str) -> Proof {
     best
 }
 
+/// Whether every test of the daemon's own project has a standing pass on `sha`.
+fn fully_tested(d: &Daemon, sha: &str) -> bool {
+    crate::proposals::self_project(d)
+        .is_some_and(|(_, p)| d.store.rolling_tested(&p.id, sha).unwrap_or(false))
+}
+
 /// The commit a `green:<branch>` channel points at, with why newer commits are not it.
 pub fn resolve_green(
     d: &Daemon,
@@ -755,9 +761,14 @@ pub fn resolve_green(
         format!("the green:{branch} channel points at {rev}, which does not exist in the source")
     })?;
     let commits: Vec<String> = log.lines().map(String::from).collect();
+    // Beside the present green: a commit the rolling full test found fully tested (#3750).
+    let whole = |c: &str| match proof_in(d, GREEN_SUITES, c) {
+        Proof::Untested if fully_tested(d, c) => Proof::Green,
+        p => p,
+    };
     pick_green(
         &commits,
-        &|c| proof_in(d, GREEN_SUITES, c),
+        &whole,
         &|c| proof_in(d, URGENT_SUITES, c),
         urgent,
     )

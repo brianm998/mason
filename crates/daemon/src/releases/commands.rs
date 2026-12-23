@@ -200,12 +200,21 @@ impl Judge for DaemonJudge {
                     .with_why(format!("the `[ci]` adapter cannot start: {e}")))
             }
         };
-        Ok(ci_read::read_rerunning_persisted(
+        let reading = ci_read::read_rerunning_persisted(
             adapter.as_ref().map(|(a, _)| a.as_ref()),
             &which,
             sha,
             &self.d.cfg.data_dir.join("release-ci-reruns"),
-        ))
+        );
+        // Beside a green CI: a commit with no red and nothing running that the rolling full
+        // test found fully tested (#3750).
+        if reading.ci == Ci::Unknown
+            && !reading.pending
+            && self.d.store.rolling_tested(&p.id, sha).unwrap_or(false)
+        {
+            return Ok(CiReading::plain(Ci::Green));
+        }
+        Ok(reading)
     }
 
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String> {

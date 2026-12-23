@@ -58,6 +58,9 @@ pub struct Spec {
     /// `runs_here = true`: keep this schedule's shell command on this Mac although
     /// `[nodes] coordinator_only` is on (#2011).
     pub runs_here: bool,
+    /// The `rolling` kind's settings (`suites`, `max_share`, `max_tickets`), kept apart from
+    /// `ci` so it is never taken for a full-test schedule (#3750).
+    pub rolling: Option<CiSpec>,
 }
 
 /// What a `kind = "deps"` schedule says (s1419).
@@ -130,6 +133,9 @@ pub struct CiSpec {
     /// deferred this long since its due time it starts anyway, with `max_runners` capped to the
     /// full-CI share of the pool. `None`: a deferral may repeat without limit.
     pub max_defer_ms: Option<u64>,
+    /// `kind = "rolling"` (#3750): the most of the GitHub runner pool its slices take, in
+    /// percent (`max_share`).
+    pub max_share: u32,
 }
 
 impl Default for CiSpec {
@@ -151,11 +157,12 @@ impl Default for CiSpec {
             max_macos_runners: None,
             request_gap_ms: crate::ci_schedule::REQUEST_GAP_MS,
             max_defer_ms: None,
+            max_share: 25,
         }
     }
 }
 
-pub const KINDS: [&str; 9] = [
+pub const KINDS: [&str; 10] = [
     "task",
     "base-health",
     "mutants",
@@ -165,6 +172,7 @@ pub const KINDS: [&str; 9] = [
     "command",
     "deps",
     "release",
+    "rolling",
 ];
 
 /// The keys a `kind = "release"` schedule takes.
@@ -233,6 +241,7 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             deps: None,
             cmd: None,
             release: None,
+            rolling: None,
             runs_here: false,
         };
         let mut deps = DepsSpec {
@@ -448,6 +457,14 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
                             })?,
                     );
                 }
+                "max_share" => {
+                    ci_keys.push(k);
+                    ci.max_share = v
+                        .as_integer()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| format!("{at} `max_share` must be a percent from 1 to 100"))?
+                        as u32;
+                }
                 "max_runners" => {
                     ci_keys.push(k);
                     ci.max_runners = v
@@ -575,6 +592,14 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
             spec.release = Some(rel);
         } else if let Some(k) = cmd_keys.first() {
             return Err(format!("{at} `{k}` belongs to `kind = \"command\"`"));
+        } else if spec.kind == "rolling" {
+            if let Some(k) = ci_keys
+                .iter()
+                .find(|k| !["suites", "max_share", "max_tickets"].contains(k))
+            {
+                return Err(format!("{at} `{k}` is not a key of kind = \"rolling\""));
+            }
+            spec.rolling = Some(ci);
         } else if spec.kind == "suites" {
             // Runs MASON's own suites: no workflow and no CI host, so only the timing keys.
             if let Some(k) = ci_keys
@@ -599,6 +624,9 @@ pub fn parse(id: &str, doc: &DocumentMut) -> Result<Vec<Spec>, String> {
         } else if spec.kind == "ci" {
             if ci.at.is_some() && ci.max_defer_ms.is_none() {
                 ci.max_defer_ms = Some(crate::ci_schedule::DEFAULT_MAX_DEFER_MS);
+            }
+            if ci_keys.contains(&"max_share") {
+                return Err(format!("{at} `max_share` belongs to `kind = \"rolling\"`"));
             }
             if !ci.suites.is_empty() {
                 return Err(format!("{at} `suites` belongs to `kind = \"suites\"`"));
@@ -720,6 +748,8 @@ pub fn run_at(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> S
         run_task(d, project, spec, &mut row)
     } else if spec.kind == "suites" {
         crate::ci_schedule::run_suites(d, project, spec, now)
+    } else if spec.kind == "rolling" {
+        crate::rolling::run(d, project, spec, now)
     } else if spec.kind == "command" {
         let say = crate::command_schedule::run(d, project, spec, &mut row, now);
         // What the command brought in (downloads, say) shows in the notices at once.
@@ -1161,7 +1191,7 @@ every = "7d"
 
     #[test]
     fn a_release_schedule_reads_its_triggers_and_refuses_the_rest() {
-        assert_eq!(KINDS.len(), 9);
+        assert_eq!(KINDS.len(), 10);
         let doc: DocumentMut = r#"
 [schedule.night]
 kind = "release"

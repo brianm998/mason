@@ -3596,6 +3596,152 @@ impl Store {
         })
     }
 
+    /// Keep what a run on the develop commit `sha` did (#3750): `passes` are `(test, ms)` (0: not
+    /// timed), `reds` the failed tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_test_history(
+        &self,
+        project: &str,
+        group: &str,
+        system: &str,
+        sha: &str,
+        passes: &[(String, u64)],
+        reds: &[String],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, g, s, c_) = (
+            project.to_string(),
+            group.to_string(),
+            system.to_string(),
+            sha.to_string(),
+        );
+        let (passes, reds) = (passes.to_vec(), reds.to_vec());
+        self.write(move |c| {
+            let mut pass = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, pass_sha, pass_ms, took_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET pass_sha = excluded.pass_sha, pass_ms = excluded.pass_ms, \
+                 took_ms = CASE WHEN excluded.took_ms > 0 THEN excluded.took_ms ELSE took_ms END",
+            )?;
+            for (name, ms) in &passes {
+                pass.execute(params![p, g, name, s, c_, now_ms as i64, *ms as i64])?;
+            }
+            let mut red = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, red_sha, red_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET red_sha = excluded.red_sha, red_ms = excluded.red_ms",
+            )?;
+            for name in &reds {
+                // A millisecond later than a pass of the same moment, so the red wins.
+                red.execute(params![p, g, name, s, c_, now_ms as i64 + 1])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A slice asked for these tests (`(group, test, system)`).
+    pub fn note_tests_tried(
+        &self,
+        project: &str,
+        tests: &[(String, String, String)],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.write(move |c| {
+            let mut ins = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, tried_ms) \
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET tried_ms = excluded.tried_ms",
+            )?;
+            for (group, test, system) in &t {
+                ins.execute(params![p, group, test, system, now_ms as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Everything [`Store::record_test_history`] keeps of a project.
+    pub fn test_history(
+        &self,
+        project: &str,
+    ) -> Result<
+        std::collections::BTreeMap<mason_core::rolling::Id, mason_core::rolling::Record>,
+        StoreError,
+    > {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT grp, test, system, pass_sha, pass_ms, red_sha, red_ms, tried_ms, took_ms \
+                 FROM test_history WHERE project = ?1",
+            )?;
+            let rows = q.query_map(params![p], |r| {
+                Ok((
+                    mason_core::rolling::Id {
+                        group: r.get(0)?,
+                        name: r.get(1)?,
+                        system: r.get(2)?,
+                    },
+                    mason_core::rolling::Record {
+                        pass_sha: r.get(3)?,
+                        pass_ms: r.get::<_, i64>(4)? as u64,
+                        red_sha: r.get(5)?,
+                        red_ms: r.get::<_, i64>(6)? as u64,
+                        tried_ms: r.get::<_, i64>(7)? as u64,
+                        took_ms: r.get::<_, i64>(8)? as u64,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The tests of `suite` that have had a time recorded since `since_ms`.
+    pub fn tests_timed_since(
+        &self,
+        project: &str,
+        suite: &str,
+        since_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT test FROM test_times WHERE project = ?1 AND suite = ?2 AND at_ms >= ?3",
+            )?;
+            let rows = q.query_map(params![p, s, since_ms as i64], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Every test has a standing pass on `sha` (#3750).
+    pub fn put_rolling_tested(
+        &self,
+        project: &str,
+        sha: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO rolling_tested(project, sha, at_ms) VALUES (?1,?2,?3)",
+                params![p, s, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn rolling_tested(&self, project: &str, sha: &str) -> Result<bool, StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.read(move |c| {
+            c.query_row(
+                "SELECT 1 FROM rolling_tested WHERE project = ?1 AND sha = ?2",
+                params![p, s],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
+        })
+    }
+
     /// A suite went green for this base: its test count is the next run's expected total.
     pub fn put_suite_green(
         &self,

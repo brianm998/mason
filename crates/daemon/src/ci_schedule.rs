@@ -41,6 +41,10 @@ pub trait Host {
     fn log_long(&self, job: u64) -> Option<String> {
         self.log_tail(job)
     }
+    /// The whole log as far as it is kept, for the test history (#3750).
+    fn log_full(&self, job: u64) -> Option<String> {
+        self.log_long(job)
+    }
     fn rerun_failed(&self, run: u64) -> Result<(), String>;
     /// Cancel a run that is still going.
     fn cancel_run(&self, run: u64) -> Result<(), String>;
@@ -68,6 +72,9 @@ impl Host for GitHub {
     }
     fn log_long(&self, job: u64) -> Option<String> {
         self.job_log_tail(job, 4000)
+    }
+    fn log_full(&self, job: u64) -> Option<String> {
+        self.job_log_tail(job, 200_000)
     }
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         GitHub::rerun_failed(self, run).map_err(|e| e.to_string())
@@ -973,6 +980,16 @@ pub fn dispatch_as(
         let mut inputs = dispatch_inputs(ci, m_ceiling, left_out.is_some());
         let (_, limit, share) = d.broker.gha_use();
         let cap = cap_max_runners(&mut inputs, full_runner_cap(limit, share));
+        // Size the shards by the measured times, when the workflow takes them (#3750).
+        let takes = repo
+            .file_at_tip(&format!(".github/workflows/{}", ci.workflow))
+            .is_ok_and(|w| w.contains("exit_weights:"));
+        if takes {
+            let weights = crate::rolling::weights_input(d, &project_name(d, pid));
+            if !weights.is_empty() {
+                inputs.push(("exit_weights".to_string(), weights));
+            }
+        }
         host.dispatch(&ci.workflow, &branch, &inputs)?;
         d.broker.note_full_run(&row.name, cap, now);
         let _ = d.store.add_full_test(&FullTestRow {
@@ -1124,7 +1141,7 @@ fn is_cut(c: &str) -> bool {
 /// The priority of a task filed for a red the schedule found. MASON's own project files them
 /// urgent: a red full test holds nothing, so priority is what gets the fix done first (and a
 /// `green:` update channel waits for it). Tasks of other projects keep `Normal`.
-fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
+pub(crate) fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     if d.project(pid).is_some_and(crate::selfguard::is_self) {
         Priority::Urgent
     } else {
@@ -1278,6 +1295,7 @@ pub fn follow(
             format!("run {} was cancelled; not rerun, nothing filed", f.run_id)
         }
         (Step::Check, Some(r)) => {
+            record_jobs(d, pid, host, f.run_id, &r.sha);
             let outdated = repo.fetch().is_ok() && repo.tip().is_ok_and(|t| t != r.sha);
             match check(host, &mut f, outdated, &r.workflow, &ci.group_by) {
                 Ok(Checked::Rerunning(say)) => {
@@ -1350,6 +1368,7 @@ pub fn follow(
             }
         }
         (Step::Classify, Some(r)) => {
+            record_jobs(d, pid, host, f.run_id, &r.sha);
             match classify_and_file(d, pid, ci, name, host, &f, r, &branch) {
                 Ok((say, verdict, red)) => {
                     // Before the row ends, so a finished red is never seen without its jobs.
@@ -1381,6 +1400,22 @@ pub fn follow(
     };
     row.follow.clear();
     say
+}
+
+/// Keep what the test jobs of a finished full run did, for the rolling full test (#3750).
+/// Only for a project that has one: it reads whole logs.
+fn record_jobs(d: &Daemon, pid: ProjectId, host: &dyn Host, run: u64, sha: &str) {
+    let Some(p) = d.project(pid) else { return };
+    if !p.schedules().iter().any(|s| s.rolling.is_some()) {
+        return;
+    }
+    for j in host.jobs(run).unwrap_or_default() {
+        if j.name.starts_with("test") || j.name.starts_with("exit-scripts") {
+            if let Some(log) = host.log_full(j.id) {
+                crate::rolling::record_log(d, &p.id, sha, &j.name, &log);
+            }
+        }
+    }
 }
 
 /// The first attempt finished. `Ok(None)` when it was green; otherwise the failures are taken
@@ -2254,7 +2289,7 @@ pub fn full_view(d: &Daemon, project: &ProjectCfg, spec: &Spec) -> Value {
 
 /// [`full_view`] for a schedule row (`project/name`); null for anything else.
 pub fn full_view_of_row(d: &Daemon, row: &ScheduleRow) -> Value {
-    if row.kind != "ci" && row.kind != "suites" {
+    if !["ci", "suites", "rolling"].contains(&row.kind.as_str()) {
         return Value::Null;
     }
     let Some((p, s)) = row.name.split_once('/') else {
@@ -2266,7 +2301,10 @@ pub fn full_view_of_row(d: &Daemon, row: &ScheduleRow) -> Value {
             pc.schedules()
                 .into_iter()
                 .find(|x| x.name == s)
-                .map(|spec| full_view(d, pc, &spec))
+                .map(|spec| match spec.kind.as_str() {
+                    "rolling" => crate::rolling::view(d, pc, &spec),
+                    _ => full_view(d, pc, &spec),
+                })
         })
         .unwrap_or(Value::Null)
 }
@@ -2278,6 +2316,8 @@ pub fn full_views(d: &Daemon) -> Vec<Value> {
         for spec in p.schedules() {
             if spec.kind == "ci" || spec.kind == "suites" {
                 out.push(full_view(d, p, &spec));
+            } else if spec.kind == "rolling" {
+                out.push(crate::rolling::view(d, p, &spec));
             }
         }
     }

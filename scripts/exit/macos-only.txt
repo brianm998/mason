@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The exit scripts that behave differently on macOS, so the full run and the rolling full test
+# (task 3750) run them there too; every other script runs on Linux only. One `sNNN reason` per
+# line. The owner approves this list. Made from the code lines of each script (comments left out).
+s12 launchd or a plist; branches on the system
+s13 branches on the system
+s16 branches on the system
+s18 branches on the system
+s20 a macOS tool
+s21 code signing or the keychain
+s26 branches on the system
+s27 a macOS tool
+s49 branches on the system
+s64 branches on the system
+s79 branches on the system
+s96 branches on the system
+s121 launchd or a plist; a macOS tool
+s134 branches on the system
+s151 branches on the system
+s193 branches on the system
+s204 branches on the system
+s212 launchd or a plist; branches on the system
+s223 branches on the system
+s224 launchd or a plist; a macOS tool; branches on the system
+s237 branches on the system
+s240 a macOS tool; branches on the system
+s270 branches on the system
+s273 branches on the system
+s274 branches on the system
+s299 branches on the system
+s331 branches on the system
+s357 branches on the system
+s438 branches on the system
+s439 branches on the system
+s440 branches on the system
+s447 branches on the system
+s456 branches on the system
+s457 launchd or a plist
+s458 branches on the system
+s459 branches on the system
+s513 code signing or the keychain; branches on the system
+s527 branches on the system
+s530 branches on the system
+s531 branches on the system
+s534 branches on the system
+s540 branches on the system
+s557 branches on the system
+s560 branches on the system
+s566 branches on the system
+s567 branches on the system
+s585 branches on the system
+s586 branches on the system
+s591 branches on the system
+s645 branches on the system
+s661 branches on the system
+s673 branches on the system
+s715 branches on the system
+s737 branches on the system
+s754 branches on the system
+s792 branches on the system
+s811 branches on the system
+s819 branches on the system
+s858 branches on the system
+s872 branches on the system
+s876 branches on the system
+s960 branches on the system
+s983 branches on the system
+s984 branches on the system
+s1027 branches on the system
+s1052 branches on the system
+s1058 branches on the system
+s1073 branches on the system
+s1174 branches on the system
+s1177 branches on the system
+s1181 branches on the system
+s1413 a macOS tool
+s1599 branches on the system
+s1609 branches on the system
+s1661 branches on the system
+s1685 launchd or a plist; code signing or the keychain; branches on the system
+s1688 branches on the system
+s1693 branches on the system
+s1782 launchd or a plist; code signing or the keychain; branches on the system
+s1789 branches on the system
+s1800 code signing or the keychain
+s2056 branches on the system
+s2067 branches on the system
+s2082 branches on the system
+s2104 branches on the system
+s2105 branches on the system
+s2109 branches on the system
+s2126 branches on the system
+s2129 branches on the system
+s2130 branches on the system
+s2136 branches on the system
+s2161 branches on the system
+s2162 branches on the system
+s2172 branches on the system
+s2176 branches on the system
+s2188 branches on the system
+s2192 branches on the system
+s2194 branches on the system
+s2215 branches on the system
+s2216 branches on the system
+s2219 code signing or the keychain
+s2221 branches on the system
+s2226 branches on the system
+s2233 branches on the system
+s2235 branches on the system
+s2240 branches on the system
+s2247 branches on the system
+s2248 branches on the system
+s2254 branches on the system
+s2261 branches on the system
+s2265 branches on the system
+s2267 branches on the system
+s2268 branches on the system
+s2269 branches on the system
+s2292 branches on the system
+s2293 branches on the system
+s2294 branches on the system
+s2313 branches on the system
+s2318 branches on the system
+s2319 branches on the system
+s2324 branches on the system
+s2336 code signing or the keychain; a macOS tool
+s2342 launchd or a plist
+s2363 branches on the system
+s2364 branches on the system
+s2436 branches on the system
+s2502 branches on the system
+s2552 code signing or the keychain
+s2557 branches on the system
+s2596 code signing or the keychain
+s2721 branches on the system
+s2745 branches on the system
+s2746 branches on the system
+s2751 branches on the system
+s2763 branches on the system
+s2766 branches on the system
+s2807 branches on the system
+s2823 branches on the system
+s2847 branches on the system
+s2850 branches on the system
+s2886 branches on the system
+s2899 branches on the system
+s2985 branches on the system
+s3110 branches on the system
+s3135 branches on the system
+s3141 branches on the system
+s3217 branches on the system
