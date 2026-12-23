@@ -357,18 +357,12 @@ pub fn report(samples: &[TimingSample], nid: &str, now: u64, hours: u64) -> Valu
     })
 }
 
-#[derive(serde::Deserialize)]
-pub struct LoadQuery {
-    name: Option<String>,
-    hours: Option<u64>,
-}
-
 type Res = Result<axum::Json<Value>, (axum::http::StatusCode, axum::Json<Value>)>;
 
 /// `GET /nodes/load?name=&hours=`: every paired node's history, or the named one's.
 pub async fn load(
     axum::extract::State(d): axum::extract::State<Arc<Daemon>>,
-    axum::extract::Query(q): axum::extract::Query<LoadQuery>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Res {
     let fail = |code: axum::http::StatusCode, msg: String| (code, axum::Json(json!({"error": msg})));
     let internal = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
@@ -376,7 +370,7 @@ pub async fn load(
         .store
         .list_nodes()
         .map_err(|e| fail(internal, e.to_string()))?;
-    if let Some(name) = &q.name {
+    if let Some(name) = q.get("name") {
         rows.retain(|r| &r.name == name);
         if rows.is_empty() {
             return Err(fail(
@@ -385,7 +379,11 @@ pub async fn load(
             ));
         }
     }
-    let hours = q.hours.unwrap_or(24).clamp(1, MAX_HOURS);
+    let hours = q
+        .get("hours")
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(24)
+        .clamp(1, MAX_HOURS);
     let now = crate::daemon::now_ms();
     let samples = d
         .store
