@@ -8,16 +8,20 @@
 use crate::config::CiKind;
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget;
-use mason_adapter_api::http::Curl;
-use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
+use mason_adapter_api::http::{Curl, Http, Request, Response, Transport};
+use mason_adapter_api::service::{
+    classify_at, BuildSystemAdapter, CommitRun, ErrorKind, JobFailure,
+};
 use mason_adapters::github::{ActionsJob, ActionsRun, GitHub};
 use mason_core::ci_watch::{
     self as rules, Ctx, File, Filed, JobRec, JobState, RecentTask, RunRec, RunRef, Why,
 };
 use mason_core::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// How long a landed or closed task still counts as having covered a red (s551).
@@ -25,6 +29,213 @@ pub const LOOKBACK_MS: u64 = 7 * 24 * 3_600_000;
 
 /// Lines of a failed job's log put in the task.
 const LOG_LINES: usize = 60;
+
+/// The most answers [`Memory`] keeps, and the most bytes of their bodies.
+const KEPT_ANSWERS: usize = 256;
+const KEPT_BYTES: usize = 32 << 20;
+
+/// What the watch keeps between passes: GitHub's last answers by ETag, so a repeated `GET` is
+/// conditional (a 304 is not charged to the quota), and until when a refusal for the quota said
+/// to send nothing.
+pub struct Memory {
+    kept: Mutex<Kept>,
+    max_answers: usize,
+    max_bytes: usize,
+    /// Epoch seconds.
+    clock: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+#[derive(Default)]
+struct Kept {
+    /// By a hash of the credentials (never the token itself) and the URL: when last used, and
+    /// the answer.
+    answers: HashMap<(u64, String), (u64, Arc<Response>)>,
+    bytes: usize,
+    used: u64,
+    refused_until: u64,
+}
+
+impl Default for Memory {
+    fn default() -> Memory {
+        let clock = || now_ms() / 1000;
+        Memory::new(KEPT_ANSWERS, KEPT_BYTES, Box::new(clock))
+    }
+}
+
+impl Memory {
+    pub fn new(
+        max_answers: usize,
+        max_bytes: usize,
+        clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Memory {
+        Memory {
+            kept: Default::default(),
+            max_answers,
+            max_bytes,
+            clock,
+        }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Seconds still to wait after a refusal for the quota.
+    pub fn wait_s(&self) -> Option<u64> {
+        let left = self.kept().refused_until.saturating_sub((self.clock)());
+        (left > 0).then_some(left)
+    }
+
+    /// The epoch second that wait ends.
+    fn refused_until(&self) -> Option<u64> {
+        let now = (self.clock)();
+        Some(self.kept().refused_until).filter(|t| *t > now)
+    }
+
+    fn get(&self, key: &(u64, String)) -> Option<Arc<Response>> {
+        let mut k = self.kept();
+        k.used += 1;
+        let used = k.used;
+        let (at, answer) = k.answers.get_mut(key)?;
+        *at = used;
+        Some(answer.clone())
+    }
+
+    /// Keep `answer` (or forget the key's), dropping the least recently used past the bounds.
+    fn put(&self, key: (u64, String), answer: Option<&Response>) {
+        let mut k = self.kept();
+        if let Some((_, old)) = k.answers.remove(&key) {
+            k.bytes -= old.body.len();
+        }
+        let Some(answer) = answer.filter(|a| a.body.len() <= self.max_bytes) else {
+            return;
+        };
+        k.used += 1;
+        let used = k.used;
+        k.bytes += answer.body.len();
+        k.answers.insert(key, (used, Arc::new(answer.clone())));
+        while k.answers.len() > self.max_answers || k.bytes > self.max_bytes {
+            let Some(oldest) = k
+                .answers
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((_, old)) = k.answers.remove(&oldest) {
+                k.bytes -= old.body.len();
+            }
+        }
+    }
+}
+
+/// The watch's `Http`: a repeated `GET` of the API's JSON asks `If-None-Match` and a 304 gives
+/// the remembered answer; after a refusal for the quota nothing is sent until its wait is over.
+/// Downloads, redirects and requests without credentials pass through unremembered.
+pub struct Conditional {
+    pub inner: Arc<dyn Http>,
+    pub memory: Arc<Memory>,
+}
+
+impl Conditional {
+    fn refusal(&self) -> Option<Response> {
+        let until = self.memory.refused_until()?;
+        let wait = self.memory.wait_s()?;
+        Some(Response {
+            status: 403,
+            headers: github_budget::refusal_headers(wait, until),
+            body: format!(
+                "{{\"message\":\"API rate limit exceeded (not sent: the CI watch waits {wait} s)\"}}"
+            ),
+        })
+    }
+
+    fn note_refusal(&self, r: &Response) {
+        let now = (self.memory.clock)();
+        let Some(e) = classify_at(now, r.status, &r.headers, &r.body) else {
+            return;
+        };
+        if let ErrorKind::RateLimited { retry_after_s } = e.kind {
+            let until = now + retry_after_s.unwrap_or(60).clamp(1, 3600);
+            let mut k = self.memory.kept();
+            k.refused_until = k.refused_until.max(until);
+        }
+    }
+}
+
+impl Http for Conditional {
+    fn send(&self, r: &Request) -> Result<Response, Transport> {
+        if let Some(refused) = self.refusal() {
+            return Ok(refused);
+        }
+        let named = |name: &str| {
+            r.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        // A job's log is not kept (it answers with a redirect), nor a caller's own condition.
+        let key = named("authorization")
+            .filter(|_| r.method == "GET" && named("if-none-match").is_none())
+            .filter(|_| !r.url.ends_with("/logs"))
+            .map(|auth| {
+                let mut h = DefaultHasher::new();
+                (auth, named("accept")).hash(&mut h);
+                (h.finish(), r.url.clone())
+            });
+        let kept = key.as_ref().and_then(|k| self.memory.get(k));
+        let resp = match kept.as_deref().and_then(|a| a.header("etag")) {
+            Some(etag) => self.inner.send(&r.clone().with("If-None-Match", etag))?,
+            None => self.inner.send(r)?,
+        };
+        self.note_refusal(&resp);
+        let Some(key) = key else {
+            return Ok(resp);
+        };
+        match resp.status {
+            304 => Ok(kept.map_or(resp, |a| Response::clone(&a))),
+            200 => {
+                let json = resp
+                    .header("content-type")
+                    .is_none_or(|t| t.contains("json"));
+                let keep = json && resp.header("etag").is_some();
+                self.memory.put(key, keep.then_some(&resp));
+                Ok(resp)
+            }
+            404 => {
+                self.memory.put(key, None);
+                Ok(resp)
+            }
+            _ => Ok(resp),
+        }
+    }
+
+    fn download(&self, r: &Request, dest: &std::path::Path) -> Result<Response, Transport> {
+        if let Some(refused) = self.refusal() {
+            return Ok(refused);
+        }
+        let resp = self.inner.download(r, dest)?;
+        self.note_refusal(&resp);
+        Ok(resp)
+    }
+
+    fn download_capped(
+        &self,
+        r: &Request,
+        dest: &std::path::Path,
+        max: u64,
+    ) -> Result<Option<Response>, Transport> {
+        if let Some(refused) = self.refusal() {
+            return Ok(Some(refused));
+        }
+        let resp = self.inner.download_capped(r, dest, max)?;
+        if let Some(resp) = &resp {
+            self.note_refusal(resp);
+        }
+        Ok(resp)
+    }
+}
 
 /// Where the runs come from. The GitHub adapter is one; tests give another.
 pub trait Source {
@@ -447,11 +658,12 @@ fn base_sha(repo: &std::path::Path, base: &str) -> Result<String, mason_landing:
 /// Start the watch. One loop looks at every project; a project whose definition has no
 /// `[watch.ci]` costs nothing (no call to the CI host).
 pub fn spawn(d: &Arc<Daemon>) {
+    let memory = Arc::new(Memory::default());
     crate::bg::spawn_loop(d, "ci-watch", move |weak| {
         let Some(d) = weak.upgrade() else {
             return false;
         };
-        if let Some(w) = github_budget::wait_s() {
+        if let Some(w) = github_budget::wait_s().or_else(|| memory.wait_s()) {
             // The GitHub quota is used up until its reset: nothing is asked, and nothing is
             // logged for it (the alert says it once).
             drop(d);
@@ -472,9 +684,10 @@ pub fn spawn(d: &Arc<Daemon>) {
                 .suites
                 .iter()
                 .any(|s| !s.ci_jobs.is_empty())
+                && memory.wait_s().is_none()
                 && ci_proof_due()
             {
-                if let Ok((gh, _)) = source(p, "ci_jobs") {
+                if let Ok((gh, _)) = watched(p, "ci_jobs", &memory) {
                     crate::suites::record_ci_greens(&d, *pid, &gh);
                     // A landing base-red freeze whose cause CI shows fixed lifts here.
                     if let Ok(base) = base_sha(&p.path, &p.base) {
@@ -490,7 +703,11 @@ pub fn spawn(d: &Arc<Daemon>) {
                 }
                 continue;
             };
-            let gh = match source(p, "[watch.ci]") {
+            // Refused earlier in this turn: no further project is asked.
+            if memory.wait_s().is_some() {
+                continue;
+            }
+            let gh = match watched(p, "[watch.ci]", &memory) {
                 Ok((gh, poll_s)) => {
                     every = every.min(poll_s.max(1));
                     gh
@@ -505,7 +722,7 @@ pub fn spawn(d: &Arc<Daemon>) {
                 }
             };
             if let Err(e) = pass(&d, *pid, &rules, &gh, now_ms()) {
-                let e = match github_budget::exhausted_until() {
+                let e = match github_budget::exhausted_until().or_else(|| memory.refused_until()) {
                     Some(t) => crate::bg::quota_text(t),
                     None => {
                         tracing::warn!(project = %p.id, "base-branch CI watch: {e}");
@@ -531,17 +748,33 @@ pub fn spawn(d: &Arc<Daemon>) {
 /// The GitHub Actions host of a project, or why there is none: the watch reads runs, so
 /// it needs the project's `[ci]` to be `github-actions`.
 pub(crate) fn source(p: &crate::config::ProjectCfg, what: &str) -> Result<(GitHub, u64), String> {
+    source_over(p, what, Arc::new(Curl::default()))
+}
+
+/// [`source`] for the watch's own loop, whose requests are repeated: see [`Conditional`].
+fn watched(
+    p: &crate::config::ProjectCfg,
+    what: &str,
+    memory: &Arc<Memory>,
+) -> Result<(GitHub, u64), String> {
+    let http = Conditional {
+        inner: Arc::new(Curl::default()),
+        memory: memory.clone(),
+    };
+    source_over(p, what, Arc::new(http))
+}
+
+fn source_over(
+    p: &crate::config::ProjectCfg,
+    what: &str,
+    http: Arc<dyn Http>,
+) -> Result<(GitHub, u64), String> {
     match p.services.ci.as_ref() {
         Some(c) => match &c.kind {
             CiKind::GithubActions {
                 api, repo, token, ..
             } => Ok((
-                GitHub::new(
-                    Arc::new(Curl::default()),
-                    api,
-                    repo,
-                    crate::services::token(token)?,
-                ),
+                GitHub::new(http, api, repo, crate::services::token(token)?),
                 c.poll_s,
             )),
             _ => Err(format!(
@@ -594,9 +827,16 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
 }
 
 /// The CI card's reading of the newest push commit, from one request for that commit's runs
-/// (and the jobs of its red runs). `None` when the host could not say: the old reading stays and
-/// goes stale on its own.
-fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) -> Option<crate::ci_card::Reading> {
+/// (and the jobs of its red and cancelled runs). `None` when the host could not say: the old
+/// reading stays and goes stale on its own. `release` are the release trains' workflow files,
+/// whose runs are not the branch's CI.
+fn read_card(
+    src: &dyn Source,
+    r: &rules::Rules,
+    release: &[String],
+    runs: &[ActionsRun],
+    now: u64,
+) -> Option<crate::ci_card::Reading> {
     let Some(newest) = runs
         .iter()
         .filter(|a| a.event == "push")
@@ -614,12 +854,13 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
     };
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
-        never: vec![],
+        never: release.to_vec(),
     };
     let set = src.commit_runs(&newest.sha).ok()?;
     let (mut sha, mut since, mut set) = (newest.sha.clone(), newest.created_ms, set);
     let mut superseded = None;
-    if card_superseded(src, &set, &which) {
+    let mut excused = excused_runs(src, &set, &which)?;
+    if all_excused(&set, &excused, &which) {
         // Only cancelled by a newer push: nothing failed. Read the newest commit whose runs
         // finished any other way; when there is none, the newest stays as read.
         let mut seen = vec![newest.sha.clone()];
@@ -633,13 +874,40 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
             let Ok(prev) = src.commit_runs(&a.sha) else {
                 continue;
             };
-            if card_superseded(src, &prev, &which) {
+            let prev_excused = excused_runs(src, &prev, &which)?;
+            if all_excused(&prev, &prev_excused, &which) {
                 continue;
             }
             superseded = Some(newest.sha.clone());
+            excused = prev_excused;
             (sha, since, set) = (a.sha.clone(), a.created_ms, prev);
             break;
         }
+    }
+    // A cancelled run that did not fail says nothing about the commit: judge the rest. When
+    // nothing would be left the runs stay as read.
+    let mut left_out = vec![];
+    let cancelled = if all_excused(&set, &excused, &which) {
+        vec![]
+    } else {
+        set.retain(|r| !excused.contains(r));
+        workflow_names(excused.iter())
+    };
+    if !cancelled.is_empty() {
+        left_out.push(format!(
+            "cancelled with no failed or timed-out job: {}",
+            cancelled.join(", ")
+        ));
+    }
+    let any_file = crate::releases::ci_read::Which {
+        only: which.only.clone(),
+        never: vec![],
+    };
+    let releases = workflow_names(set.iter().filter(|r| {
+        crate::releases::ci_read::counts(r, &any_file) && !crate::releases::ci_read::counts(r, &which)
+    }));
+    if !releases.is_empty() {
+        left_out.push(format!("release workflows: {}", releases.join(", ")));
     }
     let mut infra = BTreeMap::new();
     for run in crate::releases::ci_read::red_runs(&set, &which) {
@@ -650,6 +918,9 @@ fn read_card(src: &dyn Source, r: &rules::Rules, runs: &[ActionsRun], now: u64) 
     let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
+    }
+    if !left_out.is_empty() {
+        card.line = format!("{} (left out, {})", card.line, left_out.join("; "));
     }
     Some(crate::ci_card::with_full(card, read_card_full(src, runs)))
 }
@@ -681,35 +952,60 @@ fn read_card_full(src: &dyn Source, runs: &[ActionsRun]) -> Option<crate::ci_car
     })
 }
 
-/// Whether the runs that count for a commit were all cancelled and none of them was cut off at
-/// its time limit: a newer push superseded them and nothing failed. The judge for releases
-/// (`judge_runs`) is unchanged; only the card reads this.
-fn card_superseded(
+/// The counted runs of a commit that were cancelled with no failed job and none cut off at its
+/// time limit: a newer push or their own concurrency group stopped them and nothing failed. The
+/// judge for releases (`judge_runs`) still counts them as red; only the card reads this. `None`
+/// when a run's jobs could not be read.
+fn excused_runs(
     src: &dyn Source,
     set: &[CommitRun],
     which: &crate::releases::ci_read::Which,
+) -> Option<Vec<CommitRun>> {
+    let mut out = vec![];
+    for r in set.iter().filter(|r| {
+        crate::releases::ci_read::counts(r, which)
+            && r.status == "completed"
+            && r.conclusion.as_deref() == Some("cancelled")
+    }) {
+        let jobs = match r.id.parse::<u64>() {
+            Ok(id) => src.jobs(id).ok()?,
+            Err(_) => vec![],
+        };
+        // A run that says "cancelled" with a job at its time limit is a timeout.
+        let failed = jobs.iter().any(|j| match j.conclusion.as_deref() {
+            Some("failure" | "timed_out") => true,
+            Some("cancelled") => src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE)),
+            _ => false,
+        });
+        if !failed {
+            out.push(r.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Whether there are counted runs and every one of them is excused: the commit was superseded.
+fn all_excused(
+    set: &[CommitRun],
+    excused: &[CommitRun],
+    which: &crate::releases::ci_read::Which,
 ) -> bool {
-    let mine: Vec<&CommitRun> = set
+    let counted = set
         .iter()
         .filter(|r| crate::releases::ci_read::counts(r, which))
-        .collect();
-    if mine.is_empty()
-        || !mine
-            .iter()
-            .all(|r| r.status == "completed" && r.conclusion.as_deref() == Some("cancelled"))
-    {
-        return false;
+        .count();
+    counted > 0 && counted == excused.len()
+}
+
+/// The workflow names of `runs`, each once.
+fn workflow_names<'a>(runs: impl Iterator<Item = &'a CommitRun>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = vec![];
+    for r in runs {
+        if !out.contains(&r.workflow.as_str()) {
+            out.push(&r.workflow);
+        }
     }
-    // A run that says "cancelled" with a job at its time limit is a timeout, not a supersede.
-    !mine.iter().any(|r| {
-        let Ok(id) = r.id.parse::<u64>() else {
-            return false;
-        };
-        src.jobs(id).unwrap_or_default().iter().any(|j| {
-            j.conclusion.as_deref() == Some("cancelled")
-                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
-        })
-    })
+    out
 }
 
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
@@ -736,7 +1032,8 @@ pub fn pass(
         created_ms: a.created_ms,
         conclusion: a.conclusion.clone(),
     });
-    if let Some(card) = read_card(src, r, &runs, now) {
+    let release = crate::releases::commands::release_workflows(p);
+    if let Some(card) = read_card(src, r, &release, &runs, now) {
         saved.card = Some(card);
     }
     let mut recs: Vec<RunRec> = runs
@@ -1015,7 +1312,8 @@ fn who_names_signatures(
         {
             for s in &sigs {
                 if rules::mentions(&t.title, s)
-                    || (mine.contains(&t.id.0) && rules::mentions(&t.body, s))
+                    || ((mine.contains(&t.id.0) || t.body.contains(crate::full_causes::MARKER))
+                        && rules::mentions(&t.body, s))
                 {
                     named.entry(s.clone()).or_insert(Some(t.id.0));
                 }
@@ -1976,7 +2274,7 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &runs, 500).unwrap()
+        read_card(&src, &r, &[], &runs, 500).unwrap()
     }
 
     #[test]
@@ -1999,5 +2297,138 @@ mod tests {
         let c = card("success", true);
         assert_eq!(c.state, "red");
         assert_eq!(c.sha, "e600873217");
+    }
+
+    /// Answers `/a`, `/b`, ... with an ETag of their current text, and 304 when asked with it.
+    #[derive(Default)]
+    struct Host {
+        text: Mutex<HashMap<String, String>>,
+        /// The URL and `If-None-Match` of each request.
+        asked: Mutex<Vec<(String, Option<String>)>>,
+        refuse: Mutex<Option<u64>>,
+    }
+
+    impl Http for Host {
+        fn send(&self, r: &Request) -> Result<Response, Transport> {
+            let cond = r
+                .headers
+                .iter()
+                .find(|(k, _)| k == "If-None-Match")
+                .map(|(_, v)| v.clone());
+            self.asked
+                .lock()
+                .unwrap()
+                .push((r.url.clone(), cond.clone()));
+            let answer = |status, headers: Vec<(&str, String)>, body: &str| {
+                Ok(Response {
+                    status,
+                    headers: headers.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+                    body: body.into(),
+                })
+            };
+            if let Some(s) = *self.refuse.lock().unwrap() {
+                return answer(403, vec![("retry-after", s.to_string())], "{}");
+            }
+            let text = self
+                .text
+                .lock()
+                .unwrap()
+                .get(&r.url)
+                .cloned()
+                .unwrap_or_else(|| r.url.clone());
+            let etag = format!("\"{text}\"");
+            if cond.as_ref() == Some(&etag) {
+                return answer(304, vec![], "");
+            }
+            answer(200, vec![("etag", etag)], &text)
+        }
+    }
+
+    fn conditional(
+        max_answers: usize,
+        max_bytes: usize,
+    ) -> (Conditional, Arc<Host>, Arc<Mutex<u64>>) {
+        let host = Arc::new(Host::default());
+        let now = Arc::new(Mutex::new(1000));
+        let at = now.clone();
+        let memory = Memory::new(
+            max_answers,
+            max_bytes,
+            Box::new(move || *at.lock().unwrap()),
+        );
+        let c = Conditional {
+            inner: host.clone(),
+            memory: Arc::new(memory),
+        };
+        (c, host, now)
+    }
+
+    fn get(c: &Conditional, url: &str, token: &str) -> Response {
+        c.send(&Request::get(url).with("Authorization", token))
+            .unwrap()
+    }
+
+    fn conditions(host: &Host) -> Vec<bool> {
+        let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+        asked.into_iter().map(|(_, c)| c.is_some()).collect()
+    }
+
+    #[test]
+    fn a_repeated_get_is_conditional_and_a_changed_answer_replaces_the_remembered_one() {
+        let (c, host, _) = conditional(8, 1000);
+        host.text.lock().unwrap().insert("/a".into(), "one".into());
+        assert_eq!(get(&c, "/a", "t").body, "one");
+        let again = get(&c, "/a", "t");
+        assert_eq!((again.status, again.body.as_str()), (200, "one"));
+        assert_eq!(conditions(&host), [false, true]);
+        host.text.lock().unwrap().insert("/a".into(), "two".into());
+        assert_eq!(get(&c, "/a", "t").body, "two");
+        assert_eq!(get(&c, "/a", "t").body, "two");
+        let asked = host.asked.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(asked.1.as_deref(), Some("\"two\""));
+        conditions(&host);
+        // Another credential's answers are its own; a job's log is never kept.
+        get(&c, "/a", "other");
+        get(&c, "/jobs/1/logs", "t");
+        get(&c, "/jobs/1/logs", "t");
+        assert_eq!(conditions(&host), [false, false, false]);
+    }
+
+    #[test]
+    fn the_remembered_answers_stay_within_their_bounds() {
+        // Two answers at most: the least recently used goes.
+        let (c, host, _) = conditional(2, 1000);
+        for url in ["/a", "/b", "/a", "/c", "/a", "/b"] {
+            get(&c, url, "t");
+        }
+        assert_eq!(conditions(&host), [false, false, true, false, true, false]);
+        assert_eq!(c.memory.kept().answers.len(), 2);
+        // Six bytes at most (each answer here is its URL); a larger one is not kept at all.
+        let (c, host, _) = conditional(8, 6);
+        for url in ["/aa", "/bb", "/cc", "/aa", "/longer", "/longer"] {
+            get(&c, url, "t");
+        }
+        assert_eq!(conditions(&host), [false; 6]);
+        assert_eq!(c.memory.kept().bytes, 6);
+    }
+
+    #[test]
+    fn after_a_refusal_nothing_is_sent_until_the_wait_is_over() {
+        let (c, host, now) = conditional(8, 1000);
+        get(&c, "/a", "t");
+        *host.refuse.lock().unwrap() = Some(200);
+        assert_eq!(get(&c, "/b", "t").status, 403);
+        assert_eq!(c.memory.wait_s(), Some(200));
+        *host.refuse.lock().unwrap() = None;
+        conditions(&host);
+        *now.lock().unwrap() += 199;
+        let held = get(&c, "/a", "other");
+        assert_eq!(held.status, 403);
+        assert_eq!(held.header("retry-after"), Some("1"));
+        assert!(conditions(&host).is_empty());
+        *now.lock().unwrap() += 1;
+        assert_eq!(c.memory.wait_s(), None);
+        assert_eq!(get(&c, "/a", "t").status, 200);
+        assert_eq!(conditions(&host), [true]);
     }
 }

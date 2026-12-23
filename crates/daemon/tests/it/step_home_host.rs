@@ -130,13 +130,19 @@ fn a_queued_github_check_moves_to_the_home_node_when_it_has_room() {
     assert!(matches!(at(&d, &s, 0), Place::GitHub { .. }));
     let mv = nodes::queued_check_move(&d, "scratch", Some(T), Some(&s)).expect("a move is set");
     assert!(
-        (mv.room)().is_some(),
+        (mv.reserve)().is_none(),
         "no node has room, so the check stays queued"
     );
     // The node frees up: the queued check may move, and the step's home goes with it, once.
     drop(full);
     free_node(&d);
-    assert_eq!((mv.room)(), None);
+    let mut unit = (mv.reserve)().expect("the node's unit is taken");
+    assert_eq!(d.broker.used(&nodes::resource(NID)), 1);
+    // The home goes with the run only once the run is cancelled.
+    assert!(step_home::switches(&data(&d), "scratch", T).is_empty());
+    unit.on_move.take().expect("the home moves with the run")();
+    drop(unit);
+    assert_eq!(d.broker.used(&nodes::resource(NID)), 0);
     let h = step_home::get(&data(&d), "scratch", T).unwrap();
     assert!(matches!(h.host, step_home::Host::Node { .. }), "{h:?}");
     assert_eq!(h.switches.len(), 1, "{h:?}");

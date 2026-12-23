@@ -153,8 +153,6 @@ struct Bulk {
     tracker: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Arc<crate::blockers::TrackerRead>>,
     >,
-    /// The nightly hold's reads, by project.
-    nightly: crate::selfguard::NightlyCache,
 }
 
 type LogCache = std::collections::HashMap<u64, (Vec<crate::http::LogStamp>, String)>;
@@ -352,11 +350,6 @@ impl<'a> Ctx<'a> {
     pub fn per_row(mut self) -> Self {
         self.bulk.off = true;
         self
-    }
-
-    /// The nightly hold's store reads, when this build shares them.
-    fn nightly(&self) -> Option<&crate::selfguard::NightlyCache> {
-        (!self.bulk.off).then_some(&self.bulk.nightly)
     }
 
     /// `store.diagnoses(Some(task))`.
@@ -857,7 +850,7 @@ impl<'a> Ctx<'a> {
             );
         }
         if matches!(t.activity, Activity::Waiting(WaitReason::Slot)) {
-            return match self.d.queued_wait_in(self.w, t, self.nightly()) {
+            return match self.d.queued_wait(self.w, t) {
                 Some((s, Some(other))) => (s, Some(other), "landing"),
                 // Admitted past the freeze is not a wait (#2978).
                 Some((s, None)) if s == crate::inflight::FREEZE_ADMIT => (s, None, ""),
@@ -987,7 +980,7 @@ impl<'a> Ctx<'a> {
         let active_github = self.active_github(t);
         let mut activity = self
             .d
-            .queued_wait_text_in(self.w, t, self.nightly())
+            .queued_wait_text(self.w, t)
             .unwrap_or_else(|| crate::http::activity_text(&t.activity));
         if t.state == State::Landing {
             if let Some((mark, state, left)) = crate::landing::force_status(self.d, t.id, self.now)
