@@ -1362,14 +1362,18 @@ impl Landing {
 
     /// The running batch the next one may be stacked on, if the window has room: the latest
     /// one verifying a tree that has not gone red and that nothing is stacked on yet.
-    fn stackable(&self, p: ProjectId, max: usize) -> Option<Arc<Link>> {
+    fn stackable(&self, p: ProjectId, max: usize, fp: &Footprint) -> Option<Arc<Link>> {
         let (window, _) = self.speculation(p, max);
         let g = self.lock();
         let running = g.running.get(&p)?;
         // Only batches that still hold their lane use a window slot: one in its red ladder
         // (`searching`) has left the line, as `holding_lane` already says (decision 3278).
+        // A batch of the other lane that shares no file takes no slot and is not stacked on
+        // (#3803): a red fix never waits for, or builds on, a client batch beside it.
+        let related = |r: &&Running| r.footprint.lane == fp.lane || !r.footprint.files.is_disjoint(&fp.files);
         let holding = running
             .iter()
+            .filter(related)
             .filter(|r| !g.searching.contains(&(Arc::as_ptr(&r.link) as usize)))
             .count();
         if holding >= window {
@@ -1378,6 +1382,7 @@ impl Landing {
         running
             .iter()
             .rev()
+            .filter(related)
             .map(|r| &r.link)
             .find(|l| {
                 !l.failed()
@@ -4441,29 +4446,99 @@ fn waits_for_red_fix(red_lane: bool, task_is_red_fix: bool) -> bool {
     red_lane && !task_is_red_fix
 }
 
-/// Is a red fix waiting that can land now, so the rest of the queue waits for it? Only a fix the
-/// red pause counts as live (it fails nothing, asks the owner nothing, waits for no approval),
-/// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
-/// the lane off with the pause). A red fix that cannot move never holds the queue.
-fn red_fix_can_land(
+/// May a task that would wait for the red fix form a batch beside it (#3803)? Only a
+/// client-only one, when every fix holding the lane (`fixes`) is a Rust one with known files that
+/// shares no file with it, and no suite but `guards`, and none of its own suites is in
+/// `base_red`. Its batch then cannot block the fix (`plan::alongside_blocker`).
+fn passes_red_fixes(task: &Footprint, fixes: &[Footprint], base_red: &BTreeSet<String>) -> bool {
+    task.lane == plan::Lane::Clients
+        && !fixes.is_empty()
+        && task.suites.is_disjoint(base_red)
+        && fixes.iter().all(|f| {
+            f.lane == plan::Lane::Rust
+                && !f.files.is_empty()
+                && f.files.is_disjoint(&task.files)
+                && f.suites.intersection(&task.suites).all(|s| s == "guards")
+        })
+}
+
+/// Is the red lane on, and which waiting tasks does it hold: every task but a red fix and those
+/// [`passes_red_fixes`] lets by. `form_and_start` and the plan view both ask this.
+fn red_lane_holds(
     d: &Daemon,
     pid: ProjectId,
     waiting: &[Wait],
     red_tasks: &BTreeSet<u64>,
     freeze: Option<&mason_store::FreezeRow>,
-) -> bool {
-    let Ok(w) = d.world() else { return false };
+) -> (bool, BTreeSet<u64>) {
+    let live = live_red_fixes(d, pid, waiting, red_tasks, freeze);
+    let batch_running = red_batch_running(d, pid);
+    let red_lane = in_red_lane(!live.is_empty(), batch_running);
+    if !red_lane {
+        return (false, BTreeSet::new());
+    }
+    let mut fixes: Vec<Footprint> = live;
+    if batch_running {
+        let g = d.landing.lock();
+        fixes.extend(
+            g.running
+                .get(&pid)
+                .into_iter()
+                .flatten()
+                .filter(|r| r.red)
+                .map(|r| r.footprint.clone()),
+        );
+    }
+    let base_red: BTreeSet<String> = waiting
+        .iter()
+        .filter(|w| w.footprint.lane == plan::Lane::Clients)
+        .flat_map(|w| w.footprint.suites.iter())
+        .filter(|s| red_at_base(d, s))
+        .cloned()
+        .collect();
+    let held = waiting
+        .iter()
+        .filter(|w| {
+            waits_for_red_fix(red_lane, red_tasks.contains(&w.task.0))
+                && !passes_red_fixes(&w.footprint, &fixes, &base_red)
+        })
+        .map(|w| w.task.0)
+        .collect();
+    (red_lane, held)
+}
+
+/// Does the latest baseline of `suite` name a test that ran and failed?
+fn red_at_base(d: &Daemon, suite: &str) -> bool {
+    d.store
+        .latest_baseline(suite)
+        .ok()
+        .flatten()
+        .is_some_and(|(_, red)| crate::base_red_once::has_failure(&red))
+}
+
+/// The footprints of the red fixes waiting that can land now, so the rest of the queue waits for
+/// them. Only a fix the red pause counts as live (it fails nothing, asks the owner nothing, waits for no approval),
+/// that a freeze does not hold back, and while the pause is inside `red_pause_max_s` (0 turns
+/// the lane off with the pause). A red fix that cannot move never holds the queue.
+fn live_red_fixes(
+    d: &Daemon,
+    pid: ProjectId,
+    waiting: &[Wait],
+    red_tasks: &BTreeSet<u64>,
+    freeze: Option<&mason_store::FreezeRow>,
+) -> Vec<Footprint> {
+    let Ok(w) = d.world() else { return vec![] };
     let cap = d.project(pid).map_or(0, |p| p.red_pause_max_s);
-    let ids: Vec<TaskId> = waiting
+    waiting
         .iter()
         .filter(|x| red_tasks.contains(&x.task.0))
-        .map(|x| x.task)
-        .collect();
-    crate::redlane::fix_holds_landing(&w, pid, cap, now_ms(), &ids, &|t| {
-        waiting.iter().find(|x| x.task == t).is_some_and(|x| {
-            freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(d, pid, f, x))
+        .filter(|x| {
+            crate::redlane::fix_holds_landing(&w, pid, cap, now_ms(), &[x.task], &|t| {
+                freeze.is_some_and(|f| f.fix_task != Some(t.0) && held_by_freeze(d, pid, f, x))
+            })
         })
-    })
+        .map(|x| x.footprint.clone())
+        .collect()
 }
 
 /// Does a running batch of `pid` consist of red fixes? Always no when the project turned the
@@ -4500,12 +4575,9 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
     let red_tasks = red_fix_ids(d);
-    // What `form_and_start` does: while a red fix waits or a batch of them runs, only red fixes
-    // form batches, so the plan leaves the other groups out (they wait for the red fix).
-    let red_lane = in_red_lane(
-        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
-        red_batch_running(d, pid),
-    );
+    // What `form_and_start` does: while a red fix waits or a batch of them runs, the plan leaves
+    // out the tasks that wait for it.
+    let (_, held) = red_lane_holds(d, pid, &waiting, &red_tasks, freeze.as_ref());
     for w in &waiting {
         let flag = flag_of(d, w);
         let alone = match flag.as_deref() {
@@ -4516,7 +4588,7 @@ fn planned_candidates(d: &Daemon, pid: ProjectId) -> Option<(Vec<Candidate>, Lan
             _ => false,
         };
         if alone
-            || waits_for_red_fix(red_lane, red_tasks.contains(&w.task.0))
+            || held.contains(&w.task.0)
             || freeze
                 .as_ref()
                 .is_some_and(|f| f.fix_task != Some(w.task.0) && held_by_freeze(d, pid, f, w))
@@ -5274,14 +5346,11 @@ fn form_and_start(
         .ok()
         .and_then(|v| v.into_iter().find(|f| f.project == pname));
     let mut normal: Vec<Candidate> = vec![];
-    // A red fix waiting (or a batch of them running) is the project's one landing business:
-    // only red fixes form batches until it is on the base. A batch already verifying is left
-    // to finish; the owner's force and land-now marks still stand.
+    // While a red fix waits (or a batch of them runs) only red fixes form batches until it is
+    // on the base, and the client-only ones that cannot get in its way (#3803). A batch already
+    // verifying is left to finish; the owner's force and land-now marks still stand.
     let red_tasks = red_fix_ids(d);
-    let red_lane = in_red_lane(
-        red_fix_can_land(d, pid, &waiting, &red_tasks, freeze.as_ref()),
-        red_batch_running(d, pid),
-    );
+    let (red_lane, held) = red_lane_holds(d, pid, &waiting, &red_tasks, freeze.as_ref());
     let mut singles: Vec<(Wait, String)> = vec![];
     // Tasks that qualify to land alone under `verify = "after"`: they land together (#3131).
     let mut solos: Vec<Wait> = vec![];
@@ -5297,7 +5366,7 @@ fn form_and_start(
             {
                 singles.push((w.clone(), "now".to_string()))
             }
-            _ if waits_for_red_fix(red_lane, red_tasks.contains(&w.task.0)) => {
+            _ if held.contains(&w.task.0) => {
                 // Waits for the red fix: the queue looks again when its batch has ended.
                 let text = "waits: a red fix lands first".to_string();
                 d.progress_report(w.run, |p, now| p.set_message(&text, now));
@@ -5390,7 +5459,12 @@ fn form_and_start(
         take(d, pid, w.task);
         start(d, pid, vec![w], cfg.clone(), &kind, None);
     }
-    let solo_wait = start_solo_group(d, pid, &cfg, solos);
+    // A red fix and the client tasks let past it never share a batch.
+    let (red_solos, other_solos): (Vec<Wait>, Vec<Wait>) = solos
+        .into_iter()
+        .partition(|w| red_tasks.contains(&w.task.0));
+    let red_wait = start_solo_group(d, pid, &cfg, red_solos);
+    let solo_wait = start_solo_group(d, pid, &cfg, other_solos).or(red_wait);
     note_overlaps(d, pid, &normal, &waiting);
     note_difficult(d, pid, &cfg, &normal, &waiting);
     let now = landing_clock(d);
@@ -5430,9 +5504,7 @@ fn form_and_start(
                     .iter()
                     .filter_map(|i| waiting.iter().find(|w| w.task.0 == *i).cloned())
                     .collect();
-                let fp = members
-                    .iter()
-                    .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+                let fp = batch_footprint(&members);
                 let running: Vec<Footprint> = {
                     let g = d.landing.lock();
                     let searching = &g.searching;
@@ -5460,10 +5532,18 @@ fn form_and_start(
                             .seed_speculation(pid, speculate, &recent_outcomes(d, pid));
                     }
                     let stack = (speculate > 0 && freeze.is_none())
-                        .then(|| d.landing.stackable(pid, speculate))
+                        .then(|| d.landing.stackable(pid, speculate, &fp))
                         .flatten();
                     match stack {
                         Some(a) => Some(a),
+                        // In the red lane the other lane's group (a red fix, or a client one
+                        // beside it) still forms: only this group waits.
+                        None if red_lane => {
+                            normal.retain(|c| !ids.contains(&c.id));
+                            // A closed window stays closed for the next look.
+                            closing = false;
+                            continue;
+                        }
                         None => break,
                     }
                 };
@@ -5551,9 +5631,7 @@ fn start_solo_group(
         }
         members.push(w);
     }
-    let fp = members
-        .iter()
-        .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let fp = batch_footprint(&members);
     let running: Vec<Footprint> = {
         let g = d.landing.lock();
         let searching = &g.searching;
@@ -5749,6 +5827,22 @@ pub(crate) fn take(d: &Arc<Daemon>, pid: ProjectId, task: TaskId) {
     }
 }
 
+/// What a batch of `members` touches. Its lane is `Clients` when every member's is: a plain
+/// union from the default footprint would always say `Rust`.
+fn batch_footprint(members: &[Wait]) -> Footprint {
+    let mut fp = members
+        .iter()
+        .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    if !members.is_empty()
+        && members
+            .iter()
+            .all(|w| w.footprint.lane == plan::Lane::Clients)
+    {
+        fp.lane = plan::Lane::Clients;
+    }
+    fp
+}
+
 /// Start a batch on its own thread, in the lowest free integration slot. `ahead`: the running
 /// batch it is stacked on.
 fn start(
@@ -5759,9 +5853,7 @@ fn start(
     kind: &str,
     ahead: Option<Arc<Link>>,
 ) {
-    let fp = members
-        .iter()
-        .fold(Footprint::default(), |a, w| a.union(&w.footprint));
+    let fp = batch_footprint(&members);
     let red = !members.is_empty() && {
         let reds = red_fix_ids(d);
         members.iter().all(|w| reds.contains(&w.task.0))
@@ -23105,6 +23197,75 @@ mod red_lane_plan_tests {
         assert!(waits_for_red_fix(true, false));
         assert!(!waits_for_red_fix(true, true));
         assert!(!waits_for_red_fix(false, false));
+        // A Rust-lane task is not let past a fix.
+        let rust = Footprint::new(["crates/a/src/b.rs"], ["cargo-workspace"]);
+        let fix = Footprint::new(["crates/a/src/lib.rs"], ["cargo-workspace"]);
+        assert!(!passes_red_fixes(&rust, &[fix], &BTreeSet::new()));
+    }
+
+    #[test]
+    fn a_client_only_task_passes_a_rust_red_fix_and_waits_for_one_it_touches() {
+        let clients = |files: &[&str], suites: &[&str]| {
+            let mut f = Footprint::new(files.iter().copied(), suites.iter().copied());
+            f.lane = plan::Lane::Clients;
+            f
+        };
+        let task = clients(&["clients/swift/App.swift"], &["swift-clients", "guards"]);
+        let fix = Footprint::new(["crates/a/src/lib.rs"], ["cargo-workspace", "guards"]);
+        let none = BTreeSet::new();
+        // Sharing only `guards` does not hold it.
+        assert!(passes_red_fixes(&task, std::slice::from_ref(&fix), &none));
+        let waits = |fixes: &[Footprint], red: &BTreeSet<String>| {
+            !passes_red_fixes(&task, fixes, red)
+        };
+        // A clients-lane fix, also beside a Rust one.
+        let client_fix = clients(&["clients/compose/A.kt"], &["compose-clients"]);
+        assert!(waits(&[fix.clone(), client_fix], &none));
+        // A shared file.
+        let shared_file = Footprint::new(["clients/swift/App.swift"], ["cargo-workspace"]);
+        assert!(waits(&[shared_file], &none));
+        // A shared client suite.
+        let shared_suite = Footprint::new(["schemas/a.json"], ["cargo-workspace", "swift-clients"]);
+        assert!(waits(&[shared_suite], &none));
+        // A fix with no known footprint.
+        assert!(waits(&[Footprint::default()], &none));
+        // An own suite red at the base; another one's red does not hold it.
+        assert!(waits(
+            std::slice::from_ref(&fix),
+            &["swift-clients".to_string()].into()
+        ));
+        assert!(!waits(
+            std::slice::from_ref(&fix),
+            &["cargo-workspace".to_string()].into()
+        ));
+    }
+
+    #[test]
+    fn a_batch_of_client_tasks_is_in_the_clients_lane_and_stacks_apart() {
+        let mut client = Footprint::new(["clients/swift/App.swift"], ["swift-clients"]);
+        client.lane = plan::Lane::Clients;
+        let wait = |task: u64, footprint: Footprint| Wait {
+            task: TaskId(task),
+            run: StepRunId(task),
+            branch: String::new(),
+            head: String::new(),
+            rank: task,
+            ready_at: 0,
+            footprint,
+        };
+        let members = [wait(1, client.clone()), wait(2, client.clone())];
+        assert_eq!(batch_footprint(&members).lane, plan::Lane::Clients);
+        let mixed = [wait(1, client.clone()), wait(2, Footprint::default())];
+        assert_eq!(batch_footprint(&mixed).lane, plan::Lane::Rust);
+        // A Rust group does not stack on a client batch it shares no file with.
+        let p = ProjectId(1);
+        let mut running = running_link(super::Tip::Verifying("m1".into()));
+        running.footprint = client.clone();
+        let l = landing_with(vec![running], &[]);
+        l.seed_speculation(p, 2, &[]);
+        let rust = Footprint::new(["crates/a/src/lib.rs"], ["cargo-workspace"]);
+        assert!(l.stackable(p, 2, &rust).is_none());
+        assert!(l.stackable(p, 2, &client).is_some());
     }
 
     fn running_link(tip: super::Tip) -> super::Running {
@@ -23142,7 +23303,7 @@ mod red_lane_plan_tests {
         let want = running[1].link.clone();
         let l = landing_with(running, &[0]);
         assert_eq!(l.seed_speculation(p, 2, &[]), 2);
-        let got = l.stackable(p, 2).expect("stacks beside the searched batch");
+        let got = l.stackable(p, 2, &Default::default()).expect("stacks beside the searched batch");
         assert!(std::sync::Arc::ptr_eq(&got, &want));
     }
 
@@ -23157,7 +23318,7 @@ mod red_lane_plan_tests {
         let want = running[2].link.clone();
         let l = landing_with(running, &[0, 1]);
         l.seed_speculation(p, 2, &[]);
-        let got = l.stackable(p, 2).expect("window counts lane holders only");
+        let got = l.stackable(p, 2, &Default::default()).expect("window counts lane holders only");
         assert!(std::sync::Arc::ptr_eq(&got, &want));
     }
 
@@ -23170,7 +23331,7 @@ mod red_lane_plan_tests {
         ];
         let l = landing_with(running, &[]);
         l.seed_speculation(p, 2, &[]);
-        assert!(l.stackable(p, 2).is_none());
+        assert!(l.stackable(p, 2, &Default::default()).is_none());
     }
 
     #[test]
