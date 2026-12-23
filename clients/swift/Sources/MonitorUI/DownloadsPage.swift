@@ -39,6 +39,7 @@ struct DownloadsPage: View {
             Text(empty).font(theme.body()).foregroundStyle(theme.muted).accessibilityIdentifier("downloads:empty")
         } else {
             header(d, other: other)
+            notes(d)
             unitPicker
             DownloadsChart(bars: DownloadsRules.bars(d))
             legend
@@ -63,6 +64,12 @@ struct DownloadsPage: View {
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(DownloadsRules.headerId())
+    }
+
+    @ViewBuilder private func notes(_ d: Mason_V1_Downloads) -> some View {
+        ForEach(Array(d.notes.enumerated()), id: \.offset) { _, note in
+            Text(note).font(theme.small()).foregroundStyle(theme.muted)
+        }
     }
 
     private var unitPicker: some View {
