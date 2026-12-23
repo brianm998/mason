@@ -5,6 +5,7 @@
 //! checks pass it. Nothing here asserts a duration; each step waits for the state it names.
 
 use crate::gha_hop::{hold, world, ON};
+use crate::support::wait_for;
 use mason_core::TaskId;
 use mason_daemon::suites::{BatchCover, Members};
 use mason_scheduler::Rank;
@@ -67,17 +68,23 @@ fn ask(d: &Arc<mason_daemon::Daemon>, suite: Arc<mason_testing::Suite>) -> Asked
 fn a_whole_batch_suite_is_granted_the_free_units_and_splits_that_many_ways() {
     let (_s, d) = world(ON);
     d.broker.set_limit("gha", 8).unwrap();
-    // Five of the eight units are held by task checks.
-    let _held: Vec<_> = (0..5).map(|i| hold(&d, "gha", 901 + i)).collect();
+    // Five of the eight units are held by task checks. The suite cannot finish on fewer than
+    // four runners, so three free units are not taken: the request waits for a fourth.
+    let mut held: Vec<_> = (0..5).map(|i| hold(&d, "gha", 901 + i)).collect();
     let rx = ask(&d, sharded("bf-whole", false));
+    wait_for("the request queued for runner units", 60, || {
+        d.broker.gha_waiting() == 1
+    });
+    assert_eq!(d.broker.used("gha"), 5, "it holds nothing while it waits");
+    held.pop();
     let (lease, n) = rx
         .recv_timeout(Duration::from_secs(300))
         .expect("granted what is free, not all 8");
-    assert_eq!(n, 3);
-    assert_eq!(lease.granted_runners(), Some(3));
+    assert_eq!(n, 4);
+    assert_eq!(lease.granted_runners(), Some(4));
     assert_eq!(
         mason_daemon::remote::shards_granted(8, lease.granted_runners()),
-        3,
+        4,
         "the run splits into as many shards as it holds units"
     );
     assert_eq!(d.broker.used("gha"), 8);
