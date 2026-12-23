@@ -698,6 +698,34 @@ Not verified: any of this on the Studio itself, how the data directory is chosen
 (read from the code, not run), and whether the Studio's disk keeps `min_disk_free_gb` with eight
 slots of Rust `target` directories.
 
+## Choosing `max_jobs` from the node's load
+
+MASON keeps 30 days of each paired node's load, in 5-minute buckets, in its store (so it moves
+with the store to another coordinator, and survives renaming the node):
+
+```sh
+mason node load                      # every paired node, the last 24 hours, one line an hour
+mason node load studio --hours 168   # one node, a week
+mason node load studio --json
+```
+
+A line gives CPU and other work's CPU (mean/peak), jobs running (mean/peak), memory pressure and
+swap (peak), free disk (lowest), the time the node did not answer, the time it ran `max_jobs` jobs
+and the time it refused work, by reason. The summary gives the share of the time at `max_jobs`, the
+share refused with the most common reason, and the peak swap. Shares are of the time watched: time
+the coordinator's daemon was not running is not counted.
+
+- At `max_jobs` often, with CPU to spare, pressure 1 and little swap: raise it one step.
+- Swap growing, pressure 2 or 4, refusals for `memory pressure` or `swap`: lower it.
+- Refusals for `other CPU`: other work fills the machine, so more job slots will not help. Look at
+  that work, or at `max_other_cpu_pct`.
+- Unreachable time: the node or the network, not `max_jobs`.
+
+When the node runs on the coordinator's own Mac, masond and its agents count as "other work" for
+the node. The line then shows their CPU apart ("MASON's coordinator") from the rest. The node says
+which machine it is on (a hash of its hardware id in its status); a node running an older runtime
+does not, and is treated as another machine.
+
 ## One task at a time
 
 The cap lives on the **coordinator**, not on the node: the node reads its settings from every

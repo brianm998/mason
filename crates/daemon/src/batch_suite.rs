@@ -142,35 +142,91 @@ pub fn segment(
     edit(store, round, suite, move |r| {
         let mut host = String::new();
         if let Some(text) = actual {
-            r.runner = runner_of(&text);
-            r.started_ms = crate::daemon::now_ms().saturating_sub(ms);
-            host = text
-                .strip_prefix("ran on node ")
-                .and_then(|s| s.split_whitespace().next())
-                .map(|s| s.trim_end_matches(',').to_string())
-                .unwrap_or_else(|| {
-                    if text.contains("GitHub") {
-                        "GitHub".into()
-                    } else {
-                        "this Mac".into()
-                    }
-                });
-            r.actual = format!("{text}; took {}", placetimes::span(ms));
+            host = ran(r, &text, ms);
         }
-        if let Some(prev) = r
-            .segments
-            .last_mut()
-            .filter(|s| phase == "wait" && s.phase == "wait")
-        {
-            prev.duration_ms = prev.duration_ms.saturating_add(ms);
-        } else {
-            r.segments.push(BatchSuiteSegment {
-                phase,
-                duration_ms: ms,
-                host,
-            });
-        }
+        push(r, phase, ms, host);
     });
+}
+
+/// A batch's run of a suite, `span_ms` long (#3825). When the runner said both how long its
+/// command ran (`run_s`) and how long it built and ran (`total_s`), the build is a `build`
+/// segment and the rest a `run` segment: the two add up to `span_ms`. Else, and when the build
+/// does not fit in the span, the whole span is `run`: the split is never guessed.
+pub fn run_segments(
+    store: &Store,
+    round: &str,
+    suite: &str,
+    span_ms: u64,
+    run_s: Option<u64>,
+    total_s: Option<u64>,
+    ran_on: &str,
+) {
+    let build_ms = run_s
+        .zip(total_s)
+        .and_then(|(run, total)| total.checked_sub(run))
+        .map(|s| s.saturating_mul(1000))
+        .filter(|ms| *ms > 0 && *ms <= span_ms);
+    let ran_on = ran_on.to_owned();
+    edit(store, round, suite, move |r| {
+        let host = ran(r, &ran_on, span_ms);
+        if let Some(build) = build_ms {
+            push(r, "build".into(), build, host.clone());
+        }
+        push(r, "run".into(), span_ms - build_ms.unwrap_or(0), host);
+    });
+}
+
+/// A segment on the host a `ran on` text names (a build made apart from the run, a rerun),
+/// which leaves what the report says of the suite's own run as it is. `None`: no host ran it.
+pub fn hosted_segment(
+    store: &Store,
+    round: &str,
+    suite: &str,
+    phase: &str,
+    ms: u64,
+    ran_on: Option<&str>,
+) {
+    let phase = phase.to_owned();
+    let host = ran_on.map(host_of).unwrap_or_default();
+    edit(store, round, suite, move |r| push(r, phase, ms, host));
+}
+
+/// Sets what the report says of the suite's run, and returns its host.
+fn ran(r: &mut BatchSuiteRun, text: &str, ms: u64) -> String {
+    r.runner = runner_of(text);
+    r.started_ms = crate::daemon::now_ms().saturating_sub(ms);
+    r.actual = format!("{text}; took {}", placetimes::span(ms));
+    host_of(text)
+}
+
+fn push(r: &mut BatchSuiteRun, phase: String, ms: u64, host: String) {
+    if let Some(prev) = r
+        .segments
+        .last_mut()
+        .filter(|s| phase == "wait" && s.phase == "wait")
+    {
+        prev.duration_ms = prev.duration_ms.saturating_add(ms);
+    } else {
+        r.segments.push(BatchSuiteSegment {
+            phase,
+            duration_ms: ms,
+            host,
+        });
+    }
+}
+
+/// The host a run's `ran on` text names: a node's name, "GitHub" or "this Mac".
+fn host_of(text: &str) -> String {
+    text.strip_prefix("ran on node ")
+        .and_then(|s| s.split_whitespace().next())
+        .map(|s| s.trim_end_matches(',').to_string())
+        .unwrap_or_else(|| {
+            if text.contains("GitHub") {
+                "GitHub".into()
+            } else {
+                "this Mac".into()
+            }
+        })
 }
 
 /// The runner label a run's `ran on` text names: GitHub's `runs-on` label, a node's name, or
