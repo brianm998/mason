@@ -22,6 +22,23 @@ final class ReleaseDownloadsTests: XCTestCase {
         XCTAssertNil(ReleaseDownloads.line(Mason_V1_TrainReleases()))
     }
 
+    func testLineNamesTheSuspectCount() {
+        var s = summary(total: 62)
+        s.last7D = 0; s.last30D = 0; s.suspect = 24
+        XCTAssertEqual(ReleaseDownloads.line(s),
+                       "62 downloads · 0 last 7 days · 0 last 30 days · +24 probable scan, not counted")
+        var one = summary(total: 1)
+        one.suspect = 1
+        XCTAssertEqual(ReleaseDownloads.line(one),
+                       "1 download · 11 last 7 days · 11 last 30 days · +1 probable scan, not counted")
+    }
+
+    func testLineIsUnchangedWithoutSuspect() {
+        var s = summary(total: 62)
+        s.last7D = 0; s.last30D = 0; s.suspect = 0
+        XCTAssertEqual(ReleaseDownloads.line(s), "62 downloads · 0 last 7 days · 0 last 30 days")
+    }
+
     func testTrackingRule() {
         XCTAssertEqual(ReleaseDownloads.trackingLine(summary(total: 1), timeZone: utc), "tracking since 2026-11-30")
         let day: UInt64 = 86_400_000
