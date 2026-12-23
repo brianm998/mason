@@ -888,3 +888,34 @@ fn a_backlog_and_a_fold_are_one_summary_not_two() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(!said[0].contains("still waiting"), "{said:?}");
 }
+
+/// The dispatcher looks while a claim has recorded the sound and not yet the speech (s114 on
+/// b663229f4b): what was just handed out is not queued a second time.
+#[test]
+fn a_tick_during_a_claim_does_not_queue_the_alert_again() {
+    let s = world();
+    let d = start(&s);
+    notify_toml(&s, "[routing.paused]\nsound = \"0\"\nspeech = \"0\"\n");
+    pause(&d);
+    let t0 = mason_daemon::daemon::now_ms();
+    notify::tick_at(&d, t0);
+    let ticker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::default();
+    let (slot, daemon) = (ticker.clone(), d.clone());
+    notify::after_first_record(&d, move || {
+        let (done, finished) = std::sync::mpsc::channel();
+        *slot.lock().unwrap() = Some(std::thread::spawn(move || {
+            notify::tick_at(&daemon, t0 + 100);
+            let _ = done.send(());
+        }));
+        // The tick waits for this claim, so this runs out; a tick that does not wait is done
+        // long before it does.
+        let _ = finished.recv_timeout(Duration::from_secs(2));
+    });
+    let first = notify::claim_at(&d, "mon", false, t0 + 100);
+    assert_eq!(count(&first), 1, "{first}");
+    let ticker = ticker.lock().unwrap().take().expect("the hook ran");
+    ticker.join().unwrap();
+    let second = notify::claim_at(&d, "mon", false, t0 + 200);
+    assert_eq!(count(&second), 0, "{second}");
+    assert_eq!(announcements(&d), 1);
+}
