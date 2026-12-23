@@ -45,12 +45,13 @@ level = "unit"
 
 /// `ladder` has no fix: the hunt is the rerun, then the blame by impact, which runs the one task
 /// whose files reach the red suite alone.
-const TOML: &str = "window = \"60s\"\nmax_size = 2\nparallel = 1\n\
+const TOML: &str = "window = \"60s\"\nmax_size = 2\nparallel = 1\nspeculate = 0\n\
     [[tier]]\nname = \"batch\"\nsuites = [\"alpha\", \"beta\"]\n\
     [on_red]\nladder = [\"rerun-failed\", \"blame-by-impact\", \"bisect\"]\n";
 
 /// A batch of a good and a bad task whose hunt stands still: `alpha` is red at once over both, and
-/// hangs over the bad task alone until `release` (or the end of the test process).
+/// hangs over the bad task alone until `release` (or the end of the test process). `beta` hangs
+/// over a tree with `y/slow.txt` until `release`, to hold a green batch in its verification.
 struct Held {
     w: W,
     dir: PathBuf,
@@ -74,12 +75,20 @@ impl Held {
             d = dir.display(),
             owner = std::process::id()
         );
+        let beta = format!(
+            "if [ -e y/slow.txt ]; then\n\
+             while [ ! -e '{d}/go' ] && kill -0 {owner} 2>/dev/null; do sleep 0.2; done\n\
+             fi\n\
+             echo '1..1'\necho 'ok 1 - beta'\n",
+            d = dir.display(),
+            owner = std::process::id()
+        );
         let w = world(
             TOML,
             &[
                 (".mason/mason.toml", DEFINITION),
                 ("alpha.sh", &alpha),
-                ("beta.sh", "echo '1..1'\necho 'ok 1 - beta'\n"),
+                ("beta.sh", &beta),
             ],
         );
         let good = w.task("good", &[("y/good.txt", "1")]);
@@ -177,19 +186,31 @@ fn a_refused_fix_forward_parks_suspects_at_once() {
 fn a_queued_task_says_what_it_waits_on_when_a_red_batch_runs() {
     let h = Held::new();
     let red = h.red().id;
-    // Alone in the queue: it waits for the window, not for the red batch.
-    let later = h.w.task("later", &[("y/later.txt", "3")]);
+    // A second batch forms beside the red one and stays in its verification.
+    let slow = h.w.task("slow", &[("y/slow.txt", "3")]);
+    let second = || -> Option<u64> {
+        let rows = h.w.d.store.batches(Some("scratch"), 20).unwrap();
+        rows.iter().map(|b| b.id).find(|id| *id != red)
+    };
+    wait_for("the second batch to form", 240, || second().is_some());
+    let second = second().unwrap();
+    // The lane is taken by the green batch: the task waits on that one, not on the red one.
+    let later = h.w.task("later", &[("y/later.txt", "4")]);
     let waits = || -> Option<String> {
         let world = h.w.d.world().ok()?;
         let x = world.waits.get(&later)?;
         (x.class.as_deref() == Some("landing")).then(|| x.on.clone())
     };
-    let want = format!("waiting for the batch window (red batch #{red} is searched beside it)");
+    let want = format!("behind batch #{second} (");
     wait_for_reporting(
         "the queued task to say what it waits on",
         120,
-        || waits().as_deref() == Some(want.as_str()),
+        || waits().is_some_and(|on| on.starts_with(&want)),
         || format!("{:?}", waits()),
     );
+    assert!(h.red().finished_at.is_none(), "{:?}", h.red());
     h.release();
+    wait_for("everything green to land", 240, || {
+        h.w.landed(slow) && h.w.landed(later) && h.w.landed(h.good)
+    });
 }
