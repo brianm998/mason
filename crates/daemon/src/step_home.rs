@@ -119,13 +119,17 @@ fn place_at(f: &Facts, h: &Host, why: String) -> Place {
     let from = f.effective().1;
     match h {
         Host::GitHub => Place::GitHub {
+            // A node left out for being slower than GitHub is said here too (#2029).
+            why: std::iter::once(why)
+                .chain(f.slow_notes.iter().cloned())
+                .collect::<Vec<_>>()
+                .join("; "),
             runs_on: f
                 .suite_runs_on
                 .clone()
                 .or_else(|| f.project_runs_on.clone())
                 .unwrap_or_default(),
             from,
-            why,
         },
         n => node_place(n, from, why),
     }
@@ -427,6 +431,23 @@ mod tests {
             "{:?}",
             h.switches
         );
+    }
+
+    #[test]
+    fn a_github_home_says_why_a_slow_node_was_left_out() {
+        let note = "plain takes 28 min on marmot (median of 10) and 3 min on GitHub: waiting for GitHub";
+        let mut f = facts(false);
+        f.slow_notes = vec![note.into()];
+        // The home's first pick and every later use of it.
+        for home in [None, Some(github_home(None))] {
+            let (p, _) = decide(&f, &view(false), home.as_ref(), 1_000);
+            match p {
+                Some(Place::GitHub { why, .. }) => {
+                    assert!(why.contains("step home") && why.ends_with(note), "{why}")
+                }
+                p => panic!("{p:?}"),
+            }
+        }
     }
 
     #[test]

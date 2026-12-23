@@ -548,7 +548,8 @@ fn main() {
         }
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let d_stop = d.clone();
-        tokio::spawn(async move {
+        let d_label = d.clone();
+        let on_stop = async move {
             let what = mason_daemon::stopsig::wait().await;
             tracing::info!("masond stopping: {what}");
             mason_daemon::hostloss::note_daemon_stop(
@@ -571,7 +572,12 @@ fn main() {
             })
             .await;
             let _ = tx.send(());
-        });
+        };
+        tokio::spawn(mason_daemon::loop_label::labelled(
+            d_label,
+            "stop-signal",
+            on_stop,
+        ));
         let stopped = std::sync::Arc::new(tokio::sync::Notify::new());
         let stopped2 = stopped.clone();
         let serving = http::serve_until(d, async move {

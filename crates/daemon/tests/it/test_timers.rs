@@ -167,6 +167,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("project_problems.rs", NOT_LANDING),
     ("projects_view.rs", LAND_NOW),
     ("queued_in_base.rs", LAND_NOW),
+    ("red_full_test_admits.rs", "The test reads the queue text of a task waiting for the batch window; a short window could close before it is read, and nothing waits it out."),
     ("regression_set.rs", BATCHING),
     ("release_accounting.rs", NOT_LANDING),
     ("release_accounting_draft_tag.rs", NOT_LANDING),

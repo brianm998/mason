@@ -105,7 +105,9 @@ pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<Path
 /// The variables to drop from a nested `cargo`, given the names of the current environment.
 /// Cargo and `scripts/test-shard.py` set these for a test binary; `ring`'s build script declares
 /// `rerun-if-env-changed` for `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, so a nested build that
-/// kept them reruns it and rebuilds rustls and everything above it. `CARGO`, `CARGO_HOME`,
+/// kept them reruns it and rebuilds rustls and everything above it. It watches `OUT_DIR` too, which
+/// cargo sets for the tests of a package with a build script (`mason-daemon`): a nested build that
+/// kept it leaves the next cargo call, which has none, to rebuild again. `CARGO`, `CARGO_HOME`,
 /// `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and the like are kept: the nested build needs them.
 /// A copy lives in `crates/adapters/tests/common/mod.rs`; keep the two in step.
 pub fn nested_cargo_env_removals<I, S>(names: I) -> Vec<String>
@@ -125,6 +127,7 @@ where
                     | "CARGO_PRIMARY_PACKAGE"
                     | "CARGO_TARGET_TMPDIR"
                     | "RUSTC_BOOTSTRAP"
+                    | "OUT_DIR"
             ) || n.starts_with("CARGO_PKG_")
                 || n.starts_with("CARGO_BIN_")
         })

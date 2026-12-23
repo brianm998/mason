@@ -18,14 +18,14 @@ use support::*;
 
 /// A CI host whose runs and jobs the test edits. A rerun swaps in the second attempt's jobs.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     runs: Mutex<Vec<WorkflowRun>>,
     jobs: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     second: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     calls: Mutex<Vec<String>>,
     refuse_rerun: Mutex<bool>,
     /// The log of a job, where a test says more than the default.
-    logs: Mutex<BTreeMap<u64, String>>,
+    pub(crate) logs: Mutex<BTreeMap<u64, String>>,
 }
 
 fn job(id: u64, name: &str, c: &str) -> ActionsJob {
@@ -43,7 +43,7 @@ fn job(id: u64, name: &str, c: &str) -> ActionsJob {
 }
 
 impl Fake {
-    fn run(&self, id: u64, status: &str, conclusion: &str, sha: &str, event: &str) {
+    pub(crate) fn run(&self, id: u64, status: &str, conclusion: &str, sha: &str, event: &str) {
         let mut runs = self.runs.lock().unwrap();
         runs.retain(|r| r.id != id);
         runs.insert(
@@ -111,7 +111,7 @@ impl Host for Fake {
     }
 }
 
-struct FakeRepo {
+pub(crate) struct FakeRepo {
     tip: String,
     changed: Option<Vec<String>>,
     paths_file: Option<String>,
@@ -132,7 +132,7 @@ impl Repo for FakeRepo {
     }
 }
 
-fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
+pub(crate) fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
     let s = Scratch::new("true", happy_script());
     // Nothing is admitted, so a filed task stays open.
     let d = s.start_with(|c| c.max_concurrent = 0);
@@ -140,7 +140,7 @@ fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
     (s, d, pid)
 }
 
-fn spec(max: usize) -> CiSpec {
+pub(crate) fn spec(max: usize) -> CiSpec {
     CiSpec {
         workflow: "full.yml".into(),
         run_name: "Full".into(),
@@ -151,11 +151,11 @@ fn spec(max: usize) -> CiSpec {
     }
 }
 
-fn tasks(d: &Arc<Daemon>) -> Vec<Task> {
+pub(crate) fn tasks(d: &Arc<Daemon>) -> Vec<Task> {
     d.world().unwrap().tasks.values().cloned().collect()
 }
 
-fn row() -> ScheduleRow {
+pub(crate) fn row() -> ScheduleRow {
     ScheduleRow {
         name: "scratch/nightly".into(),
         project: "scratch".into(),
@@ -166,7 +166,7 @@ fn row() -> ScheduleRow {
 }
 
 /// The run `id` finished with these first-attempt jobs; the rerun will give `second`.
-fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) {
+pub(crate) fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) {
     f.run(id, "completed", "failure", "tipsha", "workflow_dispatch");
     let mk = |base: u64, v: &[(&str, &str)]| {
         v.iter()
@@ -181,7 +181,7 @@ fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) 
         .insert(id, mk(id * 100 + 50, second));
 }
 
-fn following(id: u64, at: u64) -> String {
+pub(crate) fn following(id: u64, at: u64) -> String {
     encode(&Follow {
         run_id: id,
         phase: Phase::Await1,
@@ -563,7 +563,7 @@ fn with_no_ci_schedule_configured_the_tick_makes_no_ci_call_and_adds_no_row() {
 
 // ---- the record of full tests (s782, decision 0775) ----------------------------------------------
 
-fn repo_at(tip: &str, changed: Option<&[&str]>) -> FakeRepo {
+pub(crate) fn repo_at(tip: &str, changed: Option<&[&str]>) -> FakeRepo {
     FakeRepo {
         tip: tip.into(),
         changed: changed.map(|c| c.iter().map(|s| s.to_string()).collect()),
@@ -1294,4 +1294,79 @@ fn the_red_fix_of_a_self_project_is_urgent_and_a_flake_is_not() {
     };
     assert_eq!(by("beta").priority, Priority::Urgent);
     assert_eq!(by("gamma").priority, Priority::Low);
+}
+
+/// #3714: a run GitHub has given no runner is cancelled once a task's request for runner units
+/// has waited 60 minutes, and is left due; one a runner has started goes on.
+#[test]
+fn a_queued_full_run_gives_way_to_a_task_request_that_has_waited_an_hour() {
+    use mason_daemon::ci_schedule::{dispatch_as, YIELD_AFTER_MS};
+    let (_s, d, pid) = start();
+    d.broker.set_limit("gha", 1).unwrap();
+    let other = crate::gha_hop::hold(&d, "gha", 901);
+    let rx = crate::gha_hop::ask(&d, 7, crate::gha_hop::suite(None), &[("gha", 1)]);
+    crate::gha_hop::queued(&d, 1);
+    let early = mason_daemon::daemon::now_ms();
+    let late = early + YIELD_AFTER_MS + 60_000;
+    let open = |started| open_row_of(&d, "tipsha", started);
+    let queued_run = |f: &Fake, status: &str, job_status: &str| {
+        f.run(7, status, "", "tipsha", "workflow_dispatch");
+        let mut j = job(1, "alpha/linux", "");
+        j.status = job_status.into();
+        f.jobs.lock().unwrap().insert(7, vec![j]);
+    };
+    let step = |f: &Fake, r: &mut ScheduleRow, now| {
+        follow(
+            &d,
+            pid,
+            &spec(6),
+            "nightly",
+            f,
+            &repo_at("tipsha", None),
+            r,
+            now,
+        )
+    };
+    open(1);
+    let f = Fake::default();
+    let mut r = row();
+    r.last_run = late;
+    queued_run(&f, "queued", "queued");
+    // Not yet an hour: the run keeps its place.
+    r.follow = following(7, early);
+    step(&f, &mut r, early);
+    // An hour, but a runner has taken a job: the run goes on.
+    queued_run(&f, "in_progress", "in_progress");
+    r.follow = following(7, late);
+    step(&f, &mut r, late);
+    assert!(f.calls().iter().all(|c| !c.starts_with("cancel")));
+    assert!(!r.follow.is_empty());
+    // An hour, and no runner has taken it.
+    queued_run(&f, "queued", "queued");
+    let said = step(&f, &mut r, late);
+    assert!(said.contains("cancelled run 7"), "{said}");
+    assert!(f.calls().contains(&"cancel 7".to_string()));
+    assert!(r.follow.is_empty());
+    assert!(r.last_run < late, "the schedule is left due");
+    let rows = d.store.full_tests("scratch", "nightly").unwrap();
+    assert_eq!(rows[0].verdict, "cut off");
+    assert!(
+        mason_daemon::ci_schedule::cut_off_cards("scratch", "nightly", &rows).is_empty(),
+        "giving way is not a cut-off to raise"
+    );
+    // While the request still waits, nothing is dispatched in its way.
+    let said = dispatch_as(
+        &d,
+        pid,
+        &spec(6),
+        &f,
+        &repo_at("tipsha", None),
+        &mut r,
+        late,
+        &asked("nightly", false),
+    );
+    assert!(said.starts_with("deferred: a task request"), "{said}");
+    assert_eq!(dispatches(&f), 0);
+    drop(other);
+    let _lease = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
 }

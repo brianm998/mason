@@ -6,7 +6,8 @@
 //! Steps, the same on every train: `releasable`, `gate`, `version`, `bump`, `push`, `build`,
 //! `destinations`, `draft`. The build number is recorded (`ReleaseBuildCreated`) before any
 //! step runs, so it is never handed out twice. Every step writes its events to the ledger,
-//! and the runner rebuilds where it was from them: [`Runner::resume`] after a restart.
+//! and the runner rebuilds where it was from them. After a restart the daemon follows every
+//! unfinished build (`commands::spawn_resume`).
 //!
 //! What a gate refuses, what cleanup does and which retry is allowed are decided by the pure
 //! functions of `mason_releases::release_run`; this file gathers the facts through [`Host`]
@@ -14,8 +15,8 @@
 //! the version; a pushed tag is never moved.
 
 use mason_adapter_api::release_provider::{
-    classify, DeleteBy, DestinationState, Outcome, ReleaseProvider, ReleaseRef, RunEnd,
-    RunEvidence, RunRef, Visibility, NEVER_GOT_A_RUNNER,
+    classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
+    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunRef, Visibility, NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
@@ -991,10 +992,11 @@ impl Runner {
         let mut names: Vec<&str> = vec![];
         let mut runs = vec![];
         for x in failures.runs.iter().filter(|x| !x.failed.is_empty()) {
-            for j in &x.failed {
-                if j.infra.as_deref() != Some(NEVER_GOT_A_RUNNER) {
-                    return AfterRed::Stands;
-                }
+            if !only_for_want_of_a_runner(&x.failed) {
+                return AfterRed::Stands;
+            }
+            let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
+            for j in x.failed.iter().filter(runnerless) {
                 if !names.contains(&j.name.as_str()) {
                     names.push(&j.name);
                 }
