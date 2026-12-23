@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -p mason-daemon --test early_exit_demo
-cargo test -p mason-daemon --test early_exit_demo wait_tests
+cargo test -p mason-daemon --test it support_selftests::
 out=$(MASON_EARLY_EXIT_DEMO=1 cargo test -p mason-daemon --test early_exit_demo 2>&1) && {
   echo "s545: the demo scenario should fail" >&2; exit 1; }
 echo "$out" | grep -q 'reached Canceled while waiting for Landed' || { echo "$out" >&2; echo "s545: not the early-exit message" >&2; exit 1; }

@@ -13,6 +13,8 @@ cargo test -q -p mason-daemon --lib views::
 cargo test -q -p mason-daemon --test it history_cap::
 root=$(mktemp -d /tmp/mason-s97.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
+# The daemon wants the owner's secret on /ws and the HTTP API; the Python client reads it from here.
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
