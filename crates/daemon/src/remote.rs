@@ -329,6 +329,10 @@ pub struct RunSpec {
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
     /// that ran none of them is then no defect, so no shard is counted as listing any.
     pub partial_lists: bool,
+    /// Whatever shards delivered are the answer: a shard with no result is left out and not run
+    /// again, and the run fails only when none delivered. Only the coverage map's run sets it (its
+    /// lost tests stay pending); a suite with a missing shard must never pass.
+    pub keep_delivered: bool,
     /// How many shards the suite asked for, when this run was split for a grant of fewer
     /// runner units ([`split_for_grant`]); 0 when it was not sized by a grant.
     pub shards_wanted: u32,
@@ -4316,7 +4320,8 @@ fn poll(
     }
     if run.status != "completed" {
         // A shard that never got a runner while the others are done would hold the run until its
-        // limit: end the run, and its missing artifact has that shard alone run again (#701).
+        // limit: end the run, and its missing artifact has that shard alone run again (#701; not
+        // a `keep_delivered` run, which goes without it).
         if let (false, Some(p)) = (st.shards.is_empty(), st.picked_ms) {
             if now >= p.saturating_add(site.pickup_timeout.as_millis() as u64) {
                 let of = |s: &str| {
@@ -4733,8 +4738,10 @@ fn with_kept(kept: &[Part], mut f: Finished) -> Finished {
 }
 
 /// [`execute`] for a run split into shards (#701). The shards that got a result are kept; a
-/// shard that never got a runner or was cancelled before it ran is made again by itself, up to
-/// twice, and the merged result is returned. A run that is not sharded is just [`execute`].
+/// shard that got none is made again by itself, up to twice, and the merged result is returned.
+/// A [`RunSpec::keep_delivered`] run returns what was delivered and makes no shard again: why a
+/// shard sent nothing (no runner, or a runner lost part way) is not told apart here. A run that
+/// is not sharded is just [`execute`].
 pub fn execute_sharded(
     site: &Site,
     spec: &RunSpec,
@@ -4798,9 +4805,16 @@ pub fn execute_sharded(
                     return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
                 }
             }
-            let f = match execute(site, &ws, dir, stop, grant)? {
-                Outcome::Done(f) => f,
-                stopped => return Ok(stopped),
+            let f = match execute(site, &ws, dir, stop, grant) {
+                Ok(Outcome::Done(f)) => f,
+                Ok(stopped) => return Ok(stopped),
+                // A later wave that lost every shard leaves what the earlier ones delivered.
+                Err(Fail::Environmental(e)) if spec.keep_delivered && !kept.is_empty() => {
+                    tracing::warn!(run = %ws.id, "a wave delivered nothing: {e}");
+                    missing.extend(wave.iter().copied());
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             if f.timed_out {
                 return Ok(Outcome::Done(with_kept(&kept, f)));
@@ -4812,16 +4826,8 @@ pub fn execute_sharded(
         }
         let f = last.expect("a bounded split has waves");
         kept.sort_by_key(|p| p.shard);
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4853,16 +4859,9 @@ pub fn execute_sharded(
         }
         kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
         kept.extend(f.parts.iter().cloned());
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        // `execute` fails a run that delivered no shard at all, so `kept` is not empty here.
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4871,6 +4870,24 @@ pub fn execute_sharded(
         "shards {:?} of {} got no result after {SHARD_RERUNS} reruns",
         attempt_spec.only, spec.id
     )))
+}
+
+/// The answer of a sharded run made of `kept`, the shards that delivered. `lost` is empty except
+/// for a [`RunSpec::keep_delivered`] run.
+fn delivered(spec: &RunSpec, f: Finished, mut kept: Vec<Part>, lost: &[u32]) -> Outcome {
+    if !lost.is_empty() {
+        tracing::warn!(run = %spec.id, ?lost, "shards without a result: left out, not run again");
+    }
+    kept.sort_by_key(|p| p.shard);
+    let (code, signal, output) = crate::shards::merge(&kept);
+    Outcome::Done(Finished {
+        code,
+        signal,
+        output,
+        parts: kept,
+        missing: vec![],
+        ..f
+    })
 }
 
 /// The shards the suite asked for: what it was split for, or its shards when it was not sized
@@ -7726,6 +7743,7 @@ pub fn spec_for(
         skip: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 0,
         width: 0,
     }
@@ -8595,6 +8613,7 @@ mod tests {
             skip: vec![],
             shard_command: None,
             partial_lists: false,
+            keep_delivered: false,
             shards_wanted: 0,
             width: 0,
         }
@@ -13794,6 +13813,71 @@ mod tests {
         .unwrap();
         assert_eq!(second["matrix"], serde_json::json!([2]));
         assert_eq!(second["shards"], 3);
+    }
+
+    /// A 3-way map run against `lost`: each shard's artifact carries its result file, and a lost
+    /// shard sends nothing in the first run. Returns the answer, the fake and the checkout.
+    fn run_map_shards(lost: Vec<u32>) -> (Result<Outcome, Fail>, Arc<ShardGh>, Repo) {
+        let r = repo();
+        token();
+        let mut zips = std::collections::BTreeMap::new();
+        for k in 1..=3u32 {
+            let d = r._t.path().join(format!("shard{k}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let file = format!("covmap-shard-{k}.kv");
+            zips.insert(k, artifact(&d, "measured\n", 0, Some((&file, "map\n"))));
+        }
+        let gh = Arc::new(ShardGh {
+            bare: r.bare.clone(),
+            zips,
+            lost,
+            shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
+            cut_zips: Default::default(),
+            at_limit: false,
+        });
+        let mut s = site(
+            &r,
+            FakeGh::new(&r, &artifact(r._t.path(), GREEN, 0, None), Mode::Normal),
+            clock(),
+            false,
+        );
+        s.gh = GitHub::new(
+            gh.clone(),
+            "https://api.github.com",
+            "o/r",
+            TokenRef::Env("MASON_TEST_REMOTE_TOKEN".into()),
+        );
+        let mut sp = sharded_spec("cm1", &[&[], &[], &[]]);
+        sp.partial_lists = true;
+        sp.keep_delivered = true;
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let dir = r._t.path().join("runs");
+        let out = execute_sharded(&s, &sp, &dir, &|| None, &Grant::test());
+        (out, gh, r)
+    }
+
+    #[test]
+    fn a_map_run_with_a_dead_shard_keeps_the_others_and_dispatches_once() {
+        let (out, gh, r) = run_map_shards(vec![2]);
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("the delivered shards are the answer: {out:?}");
+        };
+        assert_eq!((f.code, f.missing.len()), (0, 0));
+        assert_eq!(f.parts.iter().map(|p| p.shard).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(gh.shas.lock().unwrap().len(), 1, "no shard is run again");
+        for (k, there) in [(1, true), (2, false), (3, true)] {
+            let file = r.wt.join(format!("covmap-shard-{k}.kv"));
+            assert_eq!(file.exists(), there, "shard {k}");
+        }
+    }
+
+    #[test]
+    fn a_map_run_where_every_shard_died_is_an_error() {
+        let (out, gh, _r) = run_map_shards(vec![1, 2, 3]);
+        assert!(matches!(out, Err(Fail::Environmental(_))), "{out:?}");
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
     }
 
     #[test]
