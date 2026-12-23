@@ -152,7 +152,7 @@ def classify(name, text, wts):
 
 # Rows the regexes could not decide, read by hand (#2419). Anything not listed keeps cargo+text.
 HAND = {
-    "s01.sh": "e2e", "s1032.sh": "e2e", "s1061.sh": "e2e", "s1413-real.sh": "e2e",
+    "s01.sh": "e2e", "s1061.sh": "e2e", "s1413-real.sh": "e2e",
     "s1669.sh": "e2e", "s2239.sh": "e2e", "s26-manual.sh": "e2e", "s720.sh": "e2e",
 }
 

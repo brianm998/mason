@@ -6,13 +6,14 @@
 
 use crate::support;
 use crate::support::lw;
-use mason_adapter_api::http::Recorded;
+use mason_adapter_api::http::{Http, Recorded, Request, Response, Transport};
 use mason_adapters::github::{ActionsJob, ActionsRun, GitHub, TokenRef};
 use mason_core::ci_watch::Rules;
 use mason_core::*;
-use mason_daemon::ci_watch::{pass, Source};
+use mason_daemon::ci_watch::{pass, Conditional, Memory, Source};
 use mason_daemon::Daemon;
 use mason_store::TrackerItemRow;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use support::*;
@@ -824,4 +825,91 @@ fn three_jobs_of_two_workflows_on_one_compile_error_are_one_task_and_a_fourth_ad
     let all = tasks(&d);
     assert_eq!(all.len(), 1, "{all:#?}");
     assert!(all[0].body.contains("CLI Build/extra"), "{}", all[0].body);
+}
+
+/// The runs and jobs of a red base branch, each with an ETag, and 304 when asked with it.
+#[derive(Default)]
+struct EtagHost {
+    /// Path, whether it was conditional, and whether the answer was charged (not a 304).
+    asked: Mutex<Vec<(String, bool, bool)>>,
+}
+
+impl Http for EtagHost {
+    fn send(&self, r: &Request) -> Result<Response, Transport> {
+        let path = r.url.split("/repos/o/r").nth(1).unwrap_or_default();
+        let body = if path.starts_with("/actions/runs?branch=") || path.contains("head_sha=") {
+            json!({"workflow_runs": [{"id": 2, "name": "CI", "workflow_id": 7, "head_sha": "a".repeat(40),
+                "status": "completed", "conclusion": "failure", "event": "push",
+                "html_url": "https://github.com/o/r/actions/runs/2",
+                "created_at": "2026-11-29T10:02:00Z"}]})
+        } else if path.starts_with("/actions/runs/2/jobs") {
+            json!({"jobs": [{"id": 21, "name": "pr-gate", "status": "completed",
+                "conclusion": "success"}]})
+        } else {
+            json!({"workflows": [{"id": 7, "name": "CI"}]})
+        };
+        let etag = format!("\"{}\"", body.to_string().len());
+        let asked = r.headers.iter().find(|(k, _)| k == "If-None-Match");
+        let same = asked.is_some_and(|(_, v)| *v == etag);
+        self.asked
+            .lock()
+            .unwrap()
+            .push((path.to_string(), asked.is_some(), !same));
+        Ok(Response {
+            status: if same { 304 } else { 200 },
+            headers: vec![("etag".into(), etag)],
+            body: if same {
+                String::new()
+            } else {
+                body.to_string()
+            },
+        })
+    }
+}
+
+#[test]
+fn a_second_identical_pass_asks_conditionally_and_decides_the_same() {
+    let (_s, d, pid) = start();
+    let p = d.project(pid).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let tok = dir.path().join("token");
+    std::fs::write(&tok, "ghp_recorded_test_token\n").unwrap();
+    let host = Arc::new(EtagHost::default());
+    let memory = Arc::new(Memory::default());
+    let look = |now: u64| {
+        // A new client each pass, as the watch's loop makes.
+        let http = Conditional {
+            inner: host.clone(),
+            memory: memory.clone(),
+        };
+        let gh = GitHub::new(
+            Arc::new(http),
+            "https://api.github.com",
+            "o/r",
+            TokenRef::File(tok.clone()),
+        );
+        pass(&d, pid, &rules(), &gh, now).unwrap();
+        let saved =
+            mason_daemon::ci_watch::decode(&d.store.ci_watch_state(&p.id).unwrap().unwrap());
+        let asked = std::mem::take(&mut *host.asked.lock().unwrap());
+        (saved, asked)
+    };
+    // The first pass seeds the state; the second is the normal one.
+    look(10_000);
+    let (first, asked_first) = look(20_000);
+    let (second, asked) = look(30_000);
+    // The base's runs, the workflows' names, the newest commit's runs, its red run's jobs.
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(
+        asked.iter().all(|(_, cond, charged)| *cond && !*charged),
+        "{asked:?}"
+    );
+    assert_eq!(asked.len(), asked_first.len(), "{asked_first:?} {asked:?}");
+    assert_eq!(second.state, first.state);
+    assert_eq!(second.latest, first.latest);
+    let card = |s: &mason_daemon::ci_watch::Saved| {
+        let c = s.card.clone().unwrap();
+        (c.state, c.line, c.sha)
+    };
+    assert_eq!(card(&second), card(&first));
 }

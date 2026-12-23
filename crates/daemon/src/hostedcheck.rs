@@ -1111,6 +1111,7 @@ fn remote_check(
     progress: Option<&CheckProgress>,
     grant: &crate::remote::Grant,
     pickup_left: Option<Duration>,
+    node_failed: &mut Option<String>,
 ) -> Option<Shared> {
     use crate::remote as rm;
     let runs_on = runs_on_github(d, spec)?;
@@ -1255,7 +1256,14 @@ fn remote_check(
             grant,
             stays_off_this_mac(d, spec),
         ) {
-            Ok((None, _)) => return None,
+            Ok((None, _)) => {
+                // A queued run that moved to a node (#2523) runs there on the unit the move
+                // took (#3739).
+                let unit = site.node_move.as_ref().and_then(rm::NodeMove::take)?;
+                drop(_hold);
+                let held = rm::Grant::of(unit.lease);
+                return node_check(d, spec, id, progress, Some(unit.nid), &held, node_failed);
+            }
             Ok((Some(rm::Outcome::Stopped(_)), _)) => Ok(CheckOutcome {
                 passed: false,
                 timed_out: false,
@@ -1798,12 +1806,13 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let mut site = if ps.github_only {
+    let site = if ps.github_only {
         site.never_here()
     } else {
         site
     };
-    site.node_move = crate::nodes::queued_check_move(d, &project, task.map(|t| t.0), place.map(|(_, s)| s));
+    // No node move for these: they are the shards the node had no room for, and the split
+    // itself takes them back when it has (#2031).
     let rs_id = format!("{id}-g{round}");
     let mut rs = rm::with_site_env(
         rm::with_build(check_run_spec(&project, &rs_id, spec, runs_on), build),
@@ -2158,14 +2167,17 @@ fn wait_after_pickup(
         if left.is_zero() {
             return None;
         }
-        remote_check(
+        let mut base_failure = None;
+        let result = remote_check(
             d,
             spec,
             id,
             progress,
             own.as_ref().unwrap_or(grant),
             Some(left),
-        )
+            &mut base_failure,
+        );
+        result.or_else(|| base_failure.map(|why| Err(format!("{OUTAGE_PREFIX}{why}"))))
     };
     let report = || {
         let message = placement_wait_line(d, spec);
@@ -2327,7 +2339,9 @@ fn collect_placed(
             {
                 return wait_after_pickup(d, spec, id, progress, active_grant, waiting);
             }
-            if let Some(r) = remote_check(d, spec, id, progress, active_grant, None) {
+            if let Some(r) =
+                remote_check(d, spec, id, progress, active_grant, None, node_failed)
+            {
                 return r;
             }
             // GitHub gave the check back (it waited too long for a runner): a node with room takes it

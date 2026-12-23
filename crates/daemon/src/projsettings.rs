@@ -479,6 +479,7 @@ pub static KEYS: &[K] = &[
     k("ci.trigger", "services", Str, "null", Program, Live),
     k("ci.status", "services", Str, "null", Program, Live),
     k("ci.cancel", "services", Str, "null", Program, Live),
+    k("ci.rerun", "services", Str, "null", Program, Live),
     k("ci.cwd", "services", Str, "\".\"", Guard, Live),
     k("ci.url", "services", Str, "null", Guard, Live),
     k("ci.job", "services", Str, "null", Plain, Live),

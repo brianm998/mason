@@ -389,6 +389,7 @@ fn the_command_ci_passes_the_build_kit() {
     let d = tempfile::tempdir().unwrap();
     let ci = CommandCi {
         cancel: None,
+        rerun: None,
         trigger: "echo run-$MASON_SHA".into(),
         status: "echo green".into(),
         cwd: d.path().into(),
@@ -397,6 +398,7 @@ fn the_command_ci_passes_the_build_kit() {
     assert_eq!(ci.trigger("r", "abc").unwrap(), "run-abc");
     let red = CommandCi {
         cancel: None,
+        rerun: None,
         trigger: "true".into(),
         status: "printf 'red\\nunit, e2e\\n'".into(),
         cwd: d.path().into(),
@@ -412,6 +414,7 @@ fn the_command_ci_passes_the_build_kit() {
     );
     let pend = CommandCi {
         cancel: None,
+        rerun: None,
         trigger: "true".into(),
         status: "echo".into(),
         cwd: d.path().into(),

@@ -5,6 +5,7 @@
 //! why, so a refusal can name the run. Pure over the runs, so it is tested on fixtures.
 
 use mason_adapter_api::service::{BuildSystemAdapter, CommitRun, JobFailure};
+use mason_adapters::ci_infra::all_infra;
 use mason_releases::release_run::Ci;
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -135,9 +136,9 @@ pub enum RedPlan {
 /// Judge the red runs by their red jobs. Pure: the runs with their jobs in, the plan out.
 pub fn plan_red(reds: &[(&CommitRun, Vec<JobFailure>)]) -> RedPlan {
     if reds.is_empty()
-        || reds.iter().any(|(r, jobs)| {
-            r.id.is_empty() || jobs.is_empty() || jobs.iter().any(|j| j.infra.is_none())
-        })
+        || reds
+            .iter()
+            .any(|(r, jobs)| r.id.is_empty() || !all_infra(jobs))
     {
         return RedPlan::Real;
     }

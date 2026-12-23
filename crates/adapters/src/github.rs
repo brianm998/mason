@@ -1538,6 +1538,33 @@ impl BuildSystemAdapter for GitHub {
             .collect())
     }
 
+    fn red_attempts(&self, run: &str, git_ref: &str, floor: u64) -> Result<Vec<RedRun>, ApiError> {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        let all = self.paged(
+            &format!("/actions/runs?head_sha={run}&per_page=100"),
+            "workflow_runs",
+        )?;
+        Ok(self
+            .owned(run, all)
+            .iter()
+            .filter(|r| {
+                r["head_branch"].as_str() == Some(branch)
+                    && self.counts(branch, r, floor)
+                    && r["status"] == "completed"
+                    && !matches!(
+                        r["conclusion"].as_str(),
+                        Some("success" | "neutral" | "skipped")
+                    )
+            })
+            .filter_map(|r| {
+                Some(RedRun {
+                    id: r["id"].as_u64()?.to_string(),
+                    attempt: r["run_attempt"].as_u64().unwrap_or(1) as u32,
+                })
+            })
+            .collect())
+    }
+
     fn rerun_failed_jobs(&self, run: &str) -> Result<(), ApiError> {
         let n: u64 = run
             .parse()
