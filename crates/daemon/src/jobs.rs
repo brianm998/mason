@@ -9847,7 +9847,19 @@ fn command_job(c: &Ctx) {
                 let mut exhausted_why: Option<String> = None;
                 if is_test {
                     if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
-                        let known = crate::knownred::known_for(&c.d.store, &c.step.name);
+                        // A quarantine excuses by name; a base-red entry only while the test
+                        // fails as it records, and never the fix task's own test (#3566).
+                        let text = std::fs::read_to_string(&log).unwrap_or_default();
+                        let errors: Vec<(String, String)> = p
+                            .iter()
+                            .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
+                            .collect();
+                        let own = crate::basecheck::own_tests(&c.d.store, &c.step.name, c.task.0);
+                        let mut known = crate::knownred::excusing(
+                            crate::knownred::known_at(&c.d.store, &c.step.name, ""),
+                            &errors,
+                        );
+                        known.retain(|k| k.base_error.is_none() || !own.contains(&k.test));
                         let (mut rest, hit) = crate::knownred::split(p, &known);
                         not_yours.extend(crate::knownred::lines(&hit));
                         excused_names.extend(hit.iter().map(|k| k.test.clone()));

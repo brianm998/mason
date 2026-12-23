@@ -10625,7 +10625,14 @@ impl Runner {
             return false;
         };
         let failing = crate::rerun::failing_names(&text);
-        let known = crate::knownred::known_for(&self.d.store, step);
+        let errors: Vec<(String, String)> = failing
+            .iter()
+            .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
+            .collect();
+        let known = crate::knownred::excusing(
+            crate::knownred::known_at(&self.d.store, step, ""),
+            &errors,
+        );
         if !crate::knownred::all_known(&failing, &known) {
             return false;
         }
@@ -17295,9 +17302,13 @@ impl Runner {
                             .filter(|r| &r.suite == suite)
                             .map(|r| (r.name.clone(), r.first_failure_line.clone()))
                             .collect();
-                        self.d.store.ledger_base_reds(suite, now).is_ok_and(|rows| {
-                            crate::knownred::base_red_as_recorded(&rows, tests, &seen)
-                        })
+                        // A quarantine matches by name; a base entry by its error.
+                        let rows: Vec<(String, String)> =
+                            crate::knownred::known_at_time(&self.d.store, suite, now)
+                                .into_iter()
+                                .map(|k| (k.test, k.base_error.unwrap_or_default()))
+                                .collect();
+                        crate::knownred::base_red_as_recorded(&rows, tests, &seen)
                     });
                     if all {
                         plan::BaseKnown::Red
