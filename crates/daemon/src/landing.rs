@@ -24,6 +24,7 @@ use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
+use crate::landing_triage;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapters::ci_infra::{all_infra, all_never_got_a_runner};
@@ -7910,6 +7911,139 @@ impl Runner {
                 .record(d, self.pid)
             };
             let mut base_excused = false;
+            // Triage before the batch is called red (#3554): a failing test that passes when
+            // rerun alone was flaky, and one in the known-red ledger is red at the base too.
+            // Neither holds the queue in "finding the cause"; only a red that reproduced and is
+            // not known at the base does. The verify run already made its base run: a test red at
+            // the merge base is excused there. A pass alone is confirmed as the ladder's
+            // `rerun-failed` confirms it (decision 2625), and that rung is then not run again.
+            let mut triaged = false;
+            if !vr.green
+                && !force
+                && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ci_infra_now()
+                && vr.timed_out.is_empty()
+                && vr.unfinished.is_empty()
+                && !not_run_only(&vr.failing)
+                && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
+            {
+                triaged = true;
+                let n: usize = vr.failing.values().map(Vec::len).sum();
+                self.say(&format!(
+                    "batch #{batch_id} is red: triage reruns the {n} failing test(s) alone"
+                ));
+                let r1 = self.run_alone(
+                    &def,
+                    &vr.failing,
+                    &int_wt,
+                    &log_dir,
+                    &format!("b{batch_id}-r{rounds}tr"),
+                    false,
+                    true,
+                );
+                red_tests::record(&d.store, batch_id, &r1.test_report, TestRun::Rerun);
+                if let Some(e) = self.take_service_error() {
+                    break Err(e);
+                }
+                // A rerun that could not say (a build failure, no names) triages nothing.
+                if r1.green || r1.failing.values().any(|t| !t.is_empty()) {
+                    let still = landing_triage::still_red(&vr.failing, &r1.failed, &r1.failing);
+                    // How each failed, as the rerun read it; the first run's where it did not say.
+                    let mut errors = landing_triage::Errors::new();
+                    for red in r1.test_report.reds.iter().chain(&vr.test_report.reds) {
+                        let seen = errors.entry(red.suite.clone()).or_default();
+                        if seen.iter().all(|(n, _)| *n != red.name) {
+                            seen.push((red.name.clone(), red.first_failure_line.clone()));
+                        }
+                    }
+                    let mut t = landing_triage::triage(d, &vr.failing, &still, &errors);
+                    let mut confirmed = None;
+                    if !t.batch_red() && t.flaky_count() > 0 {
+                        let rerun: Vec<String> = vr.failed.iter().cloned().collect();
+                        let (r2, line) = self.confirm_rerun(
+                            &def,
+                            &vr,
+                            &rerun,
+                            true,
+                            &int_wt,
+                            &asm.base_tip,
+                            &log_dir,
+                            &format!("b{batch_id}-r{rounds}"),
+                            &run_key,
+                        );
+                        red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
+                        if let Some(e) = self.take_service_error() {
+                            break Err(e);
+                        }
+                        if r2.green {
+                            confirmed = Some(line);
+                        } else {
+                            // Green alone, red with its binary: not a flake, a red to search.
+                            t.unconfirmed();
+                            // The red to search is the first run's, which was no red floor.
+                            self.ev
+                                .floor_red
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                                vr.notes.extend(r2.notes.clone());
+                            }
+                        }
+                    }
+                    self.say(&format!("batch #{batch_id}: {}", t.note()));
+                    // Only a test the rerun saw pass is filed: one that a stopped suite never
+                    // ran is no flake.
+                    let seen = t.flaky_seen(&r1.test_report.passes);
+                    if let Some(first) = active.first().filter(|_| !seen.is_empty()) {
+                        for (suite, test, task) in
+                            landing_triage::file_flaky(d, self.pid, first.id, &seen)
+                        {
+                            self.say(&format!(
+                                "batch #{batch_id}: {suite} {test} is flaky: {}",
+                                task.map_or("no fix task could be filed".to_string(), |t| {
+                                    format!("fix task #{}", t.0)
+                                })
+                            ));
+                        }
+                    }
+                    // A suite that stops at its first failing binary did not run the rest, so
+                    // its red vouches for nothing else (#2262).
+                    let project_test = self.legacy_cmd(&def).map(|c| c.test);
+                    let stopped_early = vr.failed.iter().any(|n| {
+                        def.testing.suite(n).is_some_and(|s| {
+                            crate::suites::stops_at_first_failure(s, project_test.as_deref())
+                        })
+                    });
+                    if t.batch_red() {
+                        vr.notes.push(t.note());
+                    } else if !t.clears(confirmed.is_some(), stopped_early) {
+                        vr.notes.push(format!(
+                            "{}; the suite stopped at its first failing binary, so the rest is unproven and the batch stays red",
+                            t.note()
+                        ));
+                    } else {
+                        let mut n = t.note();
+                        if let Some(line) = &confirmed {
+                            n.push_str(&format!("; {line}"));
+                        }
+                        for (suite, tests) in &t.at_base {
+                            for (test, fix) in tests {
+                                n.push_str(&format!(
+                                    "; {suite} {test}: {}",
+                                    fix.as_ref().map_or(
+                                        "red at base (no fix is tracked)".to_string(),
+                                        |f| format!("red at base (fix: {f})")
+                                    )
+                                ));
+                            }
+                        }
+                        vr.notes.push(n.clone());
+                        note = n;
+                        vr.green = true;
+                    }
+                }
+            }
             if !vr.green {
                 self.link
                     .failed
@@ -8497,6 +8631,8 @@ impl Runner {
                         }
                     }
                     match rung {
+                        // The triage made this very rerun before the batch was called red.
+                        Rung::RerunFailed if triaged => continue,
                         Rung::RerunFailed if timeout_only => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             let first = vr.unfinished.clone();
@@ -8774,10 +8910,13 @@ impl Runner {
                             continue 'outer;
                         }
                         Rung::RerunFailed => {
-                            let again: Vec<String> = vr.failed.iter().cloned().collect();
                             // A red floor is rerun as the floor, a build, not as the whole
                             // runs of the suites it names: no names, no suites, the floor.
-                            let rerun = if floor { vec![] } else { again.clone() };
+                            let rerun: Vec<String> = if floor {
+                                vec![]
+                            } else {
+                                vr.failed.iter().cloned().collect()
+                            };
                             // The red run named its failing tests: rerun just those first,
                             // one at a time, so a red that came from load shows as green. Still
                             // red is a product red, and the ladder goes on to the search. Green
@@ -8821,64 +8960,23 @@ impl Runner {
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.ev.floor_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            let narrow = if alone_green {
-                                self.narrow_rerun(&def, &vr, &log_dir)
-                            } else {
-                                None
-                            };
-                            let r2 = match &narrow {
-                                Some(n) => {
-                                    self.say(&format!(
-                                        "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
-                                        n.binaries,
-                                        n.flags.join("; ")
-                                    ));
-                                    *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        n.cut.clone();
-                                    let _cut_guard = CutGuard(&self.cut_rest);
-                                    self.verify_kept(
-                                        &n.def,
-                                        &rerun,
-                                        &int_wt,
-                                        &asm.base_tip,
-                                        &log_dir,
-                                        &format!("b{batch_id}-r{rounds}xb"),
-                                        &run_key,
-                                        &format!(
-                                            "rerun-bin|{}|{}",
-                                            rerun.join(","),
-                                            n.flags.join(";")
-                                        ),
-                                    )
-                                }
-                                None => self.verify_kept(
-                                    &def,
-                                    &rerun,
-                                    &int_wt,
-                                    &asm.base_tip,
-                                    &log_dir,
-                                    &format!("b{batch_id}-r{rounds}x"),
-                                    &run_key,
-                                    &format!("rerun|{}", rerun.join(",")),
-                                ),
-                            };
+                            let (r2, confirmed) = self.confirm_rerun(
+                                &def,
+                                &vr,
+                                &rerun,
+                                alone_green,
+                                &int_wt,
+                                &asm.base_tip,
+                                &log_dir,
+                                &format!("b{batch_id}-r{rounds}"),
+                                &run_key,
+                            );
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
                             if r2.green {
-                                note = match &narrow {
-                                    Some(n) => format!(
-                                        "{} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run b{batch_id}-r{rounds} passed on this tree and is credited",
-                                        again.join(", "),
-                                        n.binaries,
-                                        n.flags.join("; ")
-                                    ),
-                                    None => format!(
-                                        "{} was red once and green on a rerun",
-                                        again.join(", ")
-                                    ),
-                                };
+                                note = confirmed;
                                 // Which jobs were infrastructure, for the batch note.
                                 let judged: Vec<&String> =
                                     vr.notes.iter().filter(|n| n.ends_with(", rerun")).collect();
@@ -14157,7 +14255,12 @@ impl Runner {
                 );
                 self.alive(OUTAGE_STEP_S);
             },
-            |s| self.nap(s),
+            // The ladder counts in steps of `OUTAGE_STEP_S`; `outage_step` is what one takes.
+            |s| {
+                let steps = u32::try_from(s / OUTAGE_STEP_S).unwrap_or(u32::MAX);
+                self.d
+                    .wait_for_shutdown(self.d.cfg.outage_step.saturating_mul(steps));
+            },
         );
         self.d.landing.clear(self.pid, &key);
         pushed.map_err(|e| {
@@ -17706,6 +17809,72 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// The run a rerun's green rests on (decision 2625): nothing lands on a filtered run alone.
+    /// When the failing tests passed alone (`alone_green`) and the logs name their binaries,
+    /// those binaries whole; else the suites of `rerun` whole. The run, and the batch note's
+    /// line for when it is green. `round` is the round's run prefix (`b12-r1`).
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        rerun: &[String],
+        alone_green: bool,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        round: &str,
+        run_key: &str,
+    ) -> (crate::suites::OverRun, String) {
+        let batch_id = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let red = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let narrow = if alone_green {
+            self.narrow_rerun(def, vr, log_dir)
+        } else {
+            None
+        };
+        match &narrow {
+            Some(n) => {
+                self.say(&format!(
+                    "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
+                    n.binaries,
+                    n.flags.join("; ")
+                ));
+                *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) = n.cut.clone();
+                let _cut_guard = CutGuard(&self.cut_rest);
+                let r = self.verify_kept(
+                    &n.def,
+                    rerun,
+                    wt,
+                    base,
+                    log_dir,
+                    &format!("{round}xb"),
+                    run_key,
+                    &format!("rerun-bin|{}|{}", rerun.join(","), n.flags.join(";")),
+                );
+                let note = format!(
+                    "{red} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run {round} passed on this tree and is credited",
+                    n.binaries,
+                    n.flags.join("; ")
+                );
+                (r, note)
+            }
+            None => {
+                let r = self.verify_kept(
+                    def,
+                    rerun,
+                    wt,
+                    base,
+                    log_dir,
+                    &format!("{round}x"),
+                    run_key,
+                    &format!("rerun|{}", rerun.join(",")),
+                );
+                (r, format!("{red} was red once and green on a rerun"))
+            }
+        }
     }
 
     /// The rerun of only the test binaries that held the failing tests (#2875): for every red

@@ -128,6 +128,9 @@ pub struct DaemonConfig {
     pub network_rerun: Duration,
     /// How often a batch held because a push met no network looks whether a fetch works.
     pub network_probe: Duration,
+    /// The first wait before a landing pushes again to a remote it could not reach at all; the
+    /// later waits keep their proportion to it.
+    pub outage_step: Duration,
     /// How long a batch held because a suite could not reach the network waits before it looks:
     /// a fetch of the base may work while the host the suite needs does not.
     pub network_suite_hold: Duration,
@@ -2123,6 +2126,7 @@ impl DaemonConfig {
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),
+            outage_step: Duration::from_secs(30),
             network_suite_hold: Duration::from_secs(600),
             network_agent_hold: Duration::from_secs(1800),
             landing_window_always: false,
