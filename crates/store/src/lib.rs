@@ -424,6 +424,10 @@ pub struct CiRecord {
     pub floor: u64,
     /// Empty until the trigger named the run.
     pub run: String,
+    /// Reruns of jobs that never got a runner made by this wait.
+    pub reruns: u32,
+    /// The run attempts it asked to rerun, `run:attempt,...`.
+    pub asked: String,
 }
 
 /// A member a batch held back: `deferred` to the next batch or `ejected` (sent back).
@@ -6059,8 +6063,30 @@ impl Store {
         let (s, n, r) = (sha.to_string(), ref_name.to_string(), run.to_string());
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(batch, sha) DO UPDATE SET
+                    ref_name = excluded.ref_name, floor = excluded.floor,
+                    run = excluded.run, at = excluded.at",
                 params![batch as i64, s, n, floor as i64, r, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep how many reruns the CI wait of the batch's commit `sha` has made and which run
+    /// attempts it asked for (#3800). Nothing without a [`Store::put_batch_ci`] record.
+    pub fn put_batch_ci_reruns(
+        &self,
+        batch: u64,
+        sha: &str,
+        reruns: u32,
+        asked: &str,
+    ) -> Result<(), StoreError> {
+        let (s, a) = (sha.to_string(), asked.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batch_ci SET reruns = ?3, asked = ?4 WHERE batch = ?1 AND sha = ?2",
+                params![batch as i64, s, reruns, a],
             )
             .map(|_| ())
         })
@@ -6071,13 +6097,15 @@ impl Store {
         let s = sha.to_string();
         self.read(move |c| {
             c.query_row(
-                "SELECT ref_name, floor, run FROM batch_ci WHERE batch = ?1 AND sha = ?2",
+                "SELECT ref_name, floor, run, reruns, asked FROM batch_ci WHERE batch = ?1 AND sha = ?2",
                 params![batch as i64, s],
                 |r| {
                     Ok(CiRecord {
                         ref_name: r.get(0)?,
                         floor: r.get::<_, i64>(1)? as u64,
                         run: r.get(2)?,
+                        reruns: r.get(3)?,
+                        asked: r.get(4)?,
                     })
                 },
             )
