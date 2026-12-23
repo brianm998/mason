@@ -309,8 +309,8 @@ fn exit_a_retry_after_a_failure_after_upload_runs_the_failed_jobs_into_the_same_
     );
     let (_, last) = t.owner("GET", LAST, Value::Null);
     assert_eq!(last["attempt"]["reason"], r["error"]);
-    assert_eq!(t.records(), [rec.clone()]);
-    assert_eq!(t.origin_tags(), [rec.tag.clone()]);
+    assert_eq!(t.records(), std::slice::from_ref(&rec));
+    assert_eq!(t.origin_tags(), std::slice::from_ref(&rec.tag));
     t.fake.script_after_rerun(Scenario::Ready);
     let (code, rr) = t.owner(
         "POST",
