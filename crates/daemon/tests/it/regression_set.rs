@@ -2,7 +2,8 @@
 
 //! The regression set (decision 2756, amending 2811): a batch of tasks that are all immune to
 //! testing (a testing pause) runs the `regression` suite after lint and the build floor, a red
-//! there parks the batch, a green settles no `tests:all` debt, and any other batch is unchanged.
+//! there parks the batch, a green settles no `tests:all` debt, and every other batch runs it too
+//! (decision 3472).
 //! Over the real tree, every line of `.mason/regression-tests.txt` names a package and a target
 //! that exist. The test step's pick for C0 and C3 changes is tested in `scope.rs`.
 
@@ -110,8 +111,9 @@ fn a_red_regression_test_parks_an_immune_batch_naming_the_task() {
     assert!(!w.on_main("x/red.regression"));
 }
 
+/// Amended by decision 3472: the regression set is part of the minimum of every batch.
 #[test]
-fn a_batch_that_is_not_immune_does_not_run_the_regression_suite() {
+fn a_batch_that_is_not_immune_runs_the_regression_suite_beside_its_tier() {
     let probe = tempfile::tempdir().unwrap();
     let log = probe.path().join("calls");
     let w = world_of(&log);
@@ -120,7 +122,7 @@ fn a_batch_that_is_not_immune_does_not_run_the_regression_suite() {
     wait_for("both to land", 240, || w.landed(a) && w.landed(b));
     let calls = ran(&log);
     assert!(calls.iter().any(|c| c == "alpha"), "{calls:?}");
-    assert!(!calls.iter().any(|c| c == "regression"), "{calls:?}");
+    assert!(calls.iter().any(|c| c == "regression"), "{calls:?}");
 }
 
 /// One line of the file as (package, selector, filters).

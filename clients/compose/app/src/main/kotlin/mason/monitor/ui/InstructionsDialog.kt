@@ -53,7 +53,7 @@ fun InstructionsDialog(model: MonitorModel) {
                     )
                     if (showPrevious) SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(theme.spacingSmall)) {
-                            p.steps.forEachIndexed { i, st -> Text("${i + 1}. ${OwnerStepsRules.hostName(st.host)}: ${OwnerStepsRules.oneLine(st)}", style = theme.mono()) }
+                            p.steps.forEachIndexed { i, st -> Text("${i + 1}. ${OwnerStepsRules.hostName(st.host)}: ${OwnerStepsRules.oneLine(st)}", style = if (OwnerStepsRules.byHand(st)) theme.small() else theme.mono()) }
                         }
                     }
                 }
@@ -68,7 +68,7 @@ fun InstructionsDialog(model: MonitorModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing), verticalAlignment = Alignment.CenterVertically) {
                 if (s.steps.isNotEmpty() && !s.allSettled && s.draft.isBlank()) Text("${s.remaining} to go", style = theme.small())
                 TextButton(onClick = { model.closeInstructions() }, modifier = Modifier.testTag("instructions-close")) { Text("Close") }
-                Pill("Send", prominent = true, enabled = s.canSend, modifier = Modifier.testTag("instructions-done")) { model.sendInstructionsAnswer() }
+                Pill("Send", prominent = !OwnerStepsRules.chatIsProminent(s.steps), enabled = s.canSend, modifier = Modifier.testTag("instructions-done")) { model.sendInstructionsAnswer() }
             }
         },
     )
@@ -109,12 +109,22 @@ private fun InstructionStepView(model: MonitorModel, index: Int, step: OwnerStep
             )
         }
         if (step.dir.isNotEmpty()) SelectionContainer { Text("in ${step.dir}", style = theme.mono()) }
-        CodeBox(model, step.run, copyTag = "instructions-step:$index:copy")
-        Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
-            Pill("Copy as one line", modifier = Modifier.testTag("instructions-step:$index:copy-line")) { copy(OwnerStepsRules.oneLine(step)) }
+        val byHand = OwnerStepsRules.byHand(step)
+        if (byHand) {
+            SelectionContainer { Text(step.why, style = theme.body(), modifier = Modifier.testTag("instructions-step:$index:by-hand")) }
+        } else {
+            CodeBox(model, step.run, copyTag = "instructions-step:$index:copy")
+            Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
+                Pill("Copy as one line", modifier = Modifier.testTag("instructions-step:$index:copy-line")) { copy(OwnerStepsRules.oneLine(step)) }
+            }
+            if (step.why.isNotEmpty()) Text(step.why, style = theme.small())
         }
-        if (step.why.isNotEmpty()) Text(step.why, style = theme.small())
         if (step.expect_.isNotEmpty()) Text("Expect: ${step.expect_}", style = theme.small())
+        if (byHand) {
+            Pill(OwnerStepsRules.CHAT_ABOUT_STEP, prominent = true, modifier = Modifier.testTag("instructions-step:$index:chat")) {
+                model.writeToStepsChat(OwnerStepsRules.chatMessage(index, step))
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
             tick(model, index, "Done", StepStatus.DONE, progress)
             tick(model, index, "Skipped", StepStatus.SKIPPED, progress)
