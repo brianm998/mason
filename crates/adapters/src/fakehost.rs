@@ -423,6 +423,9 @@ pub struct CommandCi {
     /// Cancels the runs of `MASON_RUN` (may be empty) on `MASON_REF`, and may print how
     /// many it cancelled (no number: one). Without it nothing is cancelled.
     pub cancel: Option<String>,
+    /// Reruns the failed jobs of `MASON_RUN`; without it none can be rerun. The status of a
+    /// red run may then say which attempt it is (`attempt: N`, 1 without the line).
+    pub rerun: Option<String>,
     pub cwd: PathBuf,
 }
 
@@ -465,27 +468,31 @@ pub fn parse_status(out: &str) -> CiState {
                     .collect()
             };
             let failed = names(lines.next().unwrap_or(""));
-            // An optional `infra: a, b` line names the jobs that are infrastructure; the
-            // rest are real. No such line: nothing is judged.
-            let jobs = match lines
-                .next()
-                .map(str::trim)
-                .and_then(|l| l.strip_prefix("infra:"))
-            {
-                Some(l) => {
-                    let infra = names(l);
-                    failed
-                        .iter()
-                        .map(|f| JobFailure {
-                            workflow: "ci".into(),
-                            job: f.clone(),
-                            infra: infra.contains(f).then(|| "runner lost".to_string()),
-                            log: None,
-                            url: None,
-                        })
-                        .collect()
-                }
-                None => vec![],
+            // An optional `infra: a, b` line names the jobs that are infrastructure, and an
+            // optional `norunner: a, b` line those that never got a runner; the rest are real.
+            // Neither line: nothing is judged.
+            let rest: Vec<&str> = lines.map(str::trim).collect();
+            let listed = |key: &str| rest.iter().find_map(|l| l.strip_prefix(key)).map(names);
+            let infra = listed("infra:");
+            let starved = listed("norunner:");
+            let jobs = if infra.is_none() && starved.is_none() {
+                vec![]
+            } else {
+                let (infra, starved) = (infra.unwrap_or_default(), starved.unwrap_or_default());
+                failed
+                    .iter()
+                    .map(|f| JobFailure {
+                        workflow: "ci".into(),
+                        job: f.clone(),
+                        infra: if starved.contains(f) {
+                            Some(crate::ci_infra::NEVER_GOT_A_RUNNER.to_string())
+                        } else {
+                            infra.contains(f).then(|| "runner lost".to_string())
+                        },
+                        log: None,
+                        url: None,
+                    })
+                    .collect()
             };
             CiState::Red {
                 jobs,
@@ -533,6 +540,42 @@ impl BuildSystemAdapter for CommandCi {
     fn status(&self, run: &str) -> Result<CiState, ApiError> {
         let out = self.run(&self.status, &[("MASON_RUN", run)])?;
         Ok(parse_status(&out))
+    }
+
+    fn red_attempts(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        _floor: u64,
+    ) -> Result<Vec<RedRun>, ApiError> {
+        if self.rerun.is_none() {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "this CI has no `rerun` command",
+            ));
+        }
+        let out = self.run(&self.status, &[("MASON_RUN", run)])?;
+        if !matches!(parse_status(&out), CiState::Red { .. }) {
+            return Ok(vec![]);
+        }
+        let attempt = out
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("attempt:")?.trim().parse().ok())
+            .unwrap_or(1);
+        Ok(vec![RedRun {
+            id: run.to_string(),
+            attempt,
+        }])
+    }
+
+    fn rerun_failed_jobs(&self, run: &str) -> Result<(), ApiError> {
+        let Some(cmd) = &self.rerun else {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "this CI has no `rerun` command",
+            ));
+        };
+        self.run(cmd, &[("MASON_RUN", run)]).map(|_| ())
     }
 
     /// A pending answer with a `held: <conclusion> <run id>: <why>` line is a verdict that
