@@ -1670,10 +1670,19 @@ pub(super) fn evidence_of(
     reds.sort();
     reds.dedup();
     let finished = run_finished(ran);
-    let mut greens: Vec<String> = if finished {
+    // Of a cut split run, only what passed in a shard that finished by itself (#3848).
+    let shard_passes: std::collections::BTreeSet<String> = ran
+        .step
+        .as_ref()
+        .filter(|s| !finished && ran.stalled.is_none() && !s.finished_output.is_empty())
+        .and_then(|s| parse(suite.parser, &s.finished_output, suite).ok())
+        .map(|r| passed_names(&r).into_iter().collect())
+        .unwrap_or_default();
+    let mut greens: Vec<String> = if finished || !shard_passes.is_empty() {
         j.results
             .cases
             .iter()
+            .filter(|c| finished || shard_passes.contains(&c.name))
             .filter(|c| c.status == mason_testing::Status::Pass && !c.credited)
             .map(|c| c.name.clone())
             .filter(|n| !known.contains(n) && reds.binary_search(n).is_err())
@@ -3163,6 +3172,21 @@ mod credit_tests {
         let cr = credit_of(&st, "t");
         assert_eq!(cr.names.iter().cloned().collect::<Vec<_>>(), names(&["a"]));
         assert_eq!(all_credited(&cr, &names(&["a", "b"])), None);
+    }
+
+    #[test]
+    fn a_cut_split_run_keeps_the_passes_of_finished_shards_only() {
+        let mut cut = ran("node-1", true);
+        cut.timed_out = true;
+        cut.step = Some(crate::suites::run::StepFacts {
+            finished_output: "test a ... ok\n".into(),
+            ..Default::default()
+        });
+        let j = judged(vec![Case::pass("a"), Case::pass("in_cut_shard")], "");
+        let s = regex_suite("cargo-workspace");
+        let ev = evidence_of(&s, &[], &cut, &j, &[], true).expect("recorded");
+        assert_eq!(ev.greens, names(&["a"]));
+        assert_eq!(ev.listing, None);
     }
 
     #[test]
