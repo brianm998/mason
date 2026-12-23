@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod confirm;
 mod debts;
 mod evidence;
 mod full;
@@ -48,6 +49,7 @@ mod ledger_group;
 mod narrow;
 mod run;
 
+pub use self::confirm::*;
 pub use self::debts::*;
 pub use self::evidence::*;
 pub use self::full::*;
