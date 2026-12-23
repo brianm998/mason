@@ -18,6 +18,9 @@ fn failed_task(title: &str) -> (Scratch, Arc<Daemon>, TaskId) {
         "false",
         json!({"steps": {"explore": [explore_turn()], "develop": [develop_turn()]}}),
     );
+    // No recovery session: the script has no turn for one, so it would end without a verdict
+    // and the ladder would send the task back to develop while the test reads it (task 3804).
+    s.write_project("scratch", "false", "diagnose = false");
     let d = s.start();
     let t = file_task(&d, title);
     wait_state(&d, t, State::Failed, 300);
