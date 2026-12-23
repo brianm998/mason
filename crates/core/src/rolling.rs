@@ -113,15 +113,15 @@ pub fn slices(
             .map(|r| r.took_ms)
             .filter(|t| *t > 0)
             .unwrap_or(DEFAULT_TEST_MS);
-        let open = out.iter_mut().find(|(s, sum)| {
+        let open = out.iter().position(|(s, sum)| {
             s[0].group == id.group
                 && s[0].system == id.system
                 && sum.saturating_add(took) <= budget_ms
         });
         match open {
-            Some((s, sum)) => {
-                s.push(id.clone());
-                *sum += took;
+            Some(n) => {
+                out[n].0.push(id.clone());
+                out[n].1 += took;
             }
             None if out.len() < count => out.push((vec![id.clone()], took)),
             None => {}
