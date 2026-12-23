@@ -963,12 +963,13 @@ fn main() {
         let p =
             mason_daemon::config::load_project(&config_dir, &project).unwrap_or_else(|e| die(&e));
         let ag = p.agent();
+        let (_, sandbox) = p.sandbox_report(std::env::var_os("PATH").as_deref());
         if json_out {
             let names: Vec<&str> = ag.adapters().iter().map(|x| x.name()).collect();
             let denied: Vec<&str> = ag.agents_deny.iter().map(|x| x.name()).collect();
             println!(
                 "{:#}",
-                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report()})
+                json!({"project": p.id, "agents": names, "default": ag.provider.name(), "denied": denied, "protections": p.agents_report(), "sandbox": sandbox})
             );
             exit(0);
         }
@@ -978,6 +979,7 @@ fn main() {
         if let Some(w) = p.lock_warning() {
             println!("warning: {w}");
         }
+        println!("{sandbox}");
         println!("agents:");
         for line in p.agents_report() {
             println!("  {line}");

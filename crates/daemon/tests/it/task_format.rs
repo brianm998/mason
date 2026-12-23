@@ -2,7 +2,7 @@
 //! The task format: the footer file, CLAUDE.md's filing rule and the review block (#2885).
 
 use mason_daemon::file_hold::paths_in_body;
-use mason_daemon::numbers::{review_block, Mine};
+use mason_daemon::numbers::{review_block, Mine, DECISION_WHEN, EXEMPT_CHANGE};
 use std::path::Path;
 
 fn root_file(p: &str) -> String {
@@ -22,6 +22,14 @@ fn the_footer_file_starts_with_the_recognised_line_and_has_the_cargo_bullet() {
         !named.iter().any(|p| p.starts_with("scripts/exit")),
         "{named:?}"
     );
+}
+
+#[test]
+fn the_footer_exempts_the_same_changes_from_tests_and_from_paperwork() {
+    let f = root_file(".mason/task-footer.md");
+    assert!(f.contains(&format!("A change that {EXEMPT_CHANGE} needs no new test")));
+    assert!(f.contains("needs no stage note and no decision record"));
+    assert!(f.contains(DECISION_WHEN));
 }
 
 #[test]
