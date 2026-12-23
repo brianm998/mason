@@ -433,7 +433,7 @@ s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
 s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
 s2237.sh	cargo+text	-p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
-s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it landing >/dev/null 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	hand-checked
+s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it -- --exact "${beside[@]}" >"$log" 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	-
 s224.sh	e2e	-	-	n	n	-	-
 s2240.sh	e2e	-	dragLabel ;; LLM Providers	n	n	-	-
 s2241.sh	e2e	-	PageLink("LLM Providers" ;; Text("LLM Providers" ;; Top priority	n	n	-	-
@@ -680,7 +680,7 @@ s2729.sh	cargo-manifest	-p mason-daemon --test it landing_timeout:: 2>&1 | tail 
 s273.sh	e2e	-	RowView(model:	n	n	-	-
 s2731.sh	cargo+text	' docs/exit-scripts/deleted-cargo-only.tsv	^$n.sh	n	n	-	-
 s2733.sh	text-lint	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
-s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 60	n	n	-	-
+s2735.sh	e2e	-	func testPasteboardCopierWritesTheSystemPasteboard ;; CommandPasteboard.copy( ;; changeCount ;; hasStrings ;; -test-timeouts-enabled YES ;; -default-test-execution-time-allowance 180	n	n	-	-
 s2739.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "idle build output reported and removed, sources kept" -p mason-daemon --test it a_waiting_developing_task_loses_idl	-	n	n	-	cargo via helper function
 s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$ ;; $2 ;; signature ok ;; not a key ;; http:// base URL is refused	n	n	-	-
 s2741.sh	e2e	-p mason-daemon --test it diagnose_stale_wait	-	n	n	-	-
