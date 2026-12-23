@@ -956,8 +956,10 @@ fn read_card(
     }
     let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
     // Only the newest commit's runs are ever rerun.
-    let gave_up = superseded.is_none()
-        && runnerless_push(src, (&set, &excused), &which, (&sha, since), reruns, &mut card, now);
+    let gave_up = superseded.is_none() && {
+        let seen = (set.as_slice(), excused.as_slice(), &infra);
+        runnerless_push(src, seen, &which, (&sha, since), reruns, &mut card, now)
+    };
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
     }
@@ -971,7 +973,7 @@ fn read_card(
 /// something else of the commit is red. Returns whether the card now says it gave up.
 fn runnerless_push(
     src: &dyn Source,
-    (set, excused): (&[CommitRun], &[CommitRun]),
+    (set, excused, infra): (&[CommitRun], &[CommitRun], &BTreeMap<String, Vec<JobFailure>>),
     which: &crate::releases::ci_read::Which,
     (sha, created_ms): (&str, u64),
     reruns: &mut Vec<crate::ci_rerun::Record>,
@@ -979,6 +981,7 @@ fn runnerless_push(
     now: u64,
 ) -> bool {
     use crate::ci_rerun::{classify, forget, in_flight, settle, Class, Run, Wait};
+    use mason_adapters::ci_infra::all_never_got_a_runner;
     let red = crate::releases::ci_read::red_runs(set, which);
     let (mut waits, mut failed, mut unread) = (vec![], vec![], false);
     for c in set.iter().filter(|c| crate::releases::ci_read::counts(c, which)) {
@@ -991,7 +994,13 @@ fn runnerless_push(
         } else if !red.contains(&c) {
             forget(reruns, id);
         } else {
-            match classify(src, id) {
+            // The jobs already read say whether it is worth asking for annotations.
+            let class = match infra.get(&c.id) {
+                Some(j) if all_never_got_a_runner(j) => classify(src, id),
+                Some(j) if !j.is_empty() => Class::Other,
+                _ => Class::Unknown,
+            };
+            match class {
                 Class::Runnerless { job, kind } => {
                     let run = Run {
                         id,

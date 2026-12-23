@@ -13,7 +13,7 @@ use mason_daemon::views::Ctx;
 use mason_protocol::{CiStatus, ViewKind};
 use std::sync::Mutex;
 
-const CFG: &str = "window = \"600s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const CFG: &str = "window = \"5s\"\nmax_size = 10\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
 const CI_TOML: &str = "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n";
 const URL: &str = "https://github.com/o/r/actions/runs/";
 const SHA: &str = "e3fd9b79aa0000000000000000000000000000ab";
