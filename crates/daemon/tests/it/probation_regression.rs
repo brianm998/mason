@@ -219,10 +219,12 @@ fn a_probation_flake_that_passes_on_rerun_is_handled_as_before() {
 fn the_fix_tasks_own_batch_is_not_excused_for_its_test() {
     let dir = tempfile::tempdir().unwrap();
     let w = world(dir.path().join("once").to_str().unwrap());
-    // The first task of this world is the one the quarantine names; it breaks the test.
-    quarantine(&w, "auto: flaky in 3 tasks since 2026-12-01; task #1");
-    let t = w.task("fix", &[("x/broken", "1")]);
-    assert_eq!(t.0, 1);
+    let t = w.task_with("fix", &[("x/broken", "1")], |w, t| {
+        quarantine(
+            w,
+            &format!("auto: flaky in 3 tasks since 2026-12-01; task #{}", t.0),
+        );
+    });
     wait_for("the fix task to be sent back", 240, || {
         w.sent_back(t).is_some()
     });
