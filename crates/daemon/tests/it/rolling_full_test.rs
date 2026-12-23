@@ -37,6 +37,7 @@ category = "testing"
 suites = ["checks"]
 uses = { compile = 1 }
 on_red = "develop"
+max_rounds = 4
 next = "land"
 
 [step.land]
@@ -94,7 +95,11 @@ fn world() -> (Scratch, Arc<Daemon>, ProjectId) {
     let pid = *d.projects().keys().next().unwrap();
     d.fetch_remote(pid).unwrap();
     d.reload_definition(pid);
-    assert!(d.current_def(pid).testing.suite("checks").is_some());
+    assert!(
+        d.current_def(pid).testing.suite("checks").is_some(),
+        "{:?}",
+        d.definition_error(pid)
+    );
     (s, d, pid)
 }
 
