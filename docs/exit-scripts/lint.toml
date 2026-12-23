@@ -1148,6 +1148,20 @@ must_contain = 'MiniTaskGraph(model)'
 reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
 
 [[row]]
+id = "s2394_internal_fun_minitaskgraph_n_n_n"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = '(?m)^internal fun MiniTaskGraph.*\n(?:(?:[^}\n].*)?\n)*?.*TaskGraphCanvas\('
+regex = true
+reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
+id = "s2394_internal_fun_minitaskgraph_n_n_n_2"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt'
+must_contain = '(?m)^internal fun MiniTaskGraph.*\n(?:(?:[^}\n].*)?\n)*?.*TaskCardSize\.XS'
+regex = true
+reason = 'from s2394.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt has what that stage required'
+
+[[row]]
 id = "s2402_already_hold_these_values"
 glob = 'crates/daemon/src/releases/githost.rs'
 must_not_contain = 'already hold these values'
@@ -1372,6 +1386,13 @@ reason = 'from s2561.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pa
 
 [[row]]
 id = "s2580_feature_needs_you_question_list_n"
+glob = 'clients/features.toml'
+must_contain = '(?m)^\[feature\.needs\-you\-question\-list\]\n(?:[^\[\n].*\n|\n)*?compose = "done"'
+regex = true
+reason = 'from s2580.sh: clients/features.toml has what that stage required'
+
+[[row]]
+id = "s2580_feature_needs_you_question_list_n_2"
 glob = 'clients/features.toml'
 must_not_contain = '(?m)^\[feature\.needs\-you\-question\-list\]\n(?:[^\[\n].*\n|\n)*?platform_reason'
 regex = true
@@ -2059,6 +2080,13 @@ id = "s946_does_not_build_first_cause"
 glob = 'crates/daemon/src/landing.rs'
 must_contain = 'does not build ({first}{cause})'
 reason = 'from s946.sh: crates/daemon/src/landing.rs has what that stage required'
+
+[[row]]
+id = "s948_contention_not_the_change_s_fault"
+glob = 'crates/daemon/src/landing.rs'
+must_contain = "(?s)\\A(?:.*?Contention, not the change's fault){2}"
+regex = true
+reason = 'from s948.sh: crates/daemon/src/landing.rs has what that stage required'
 
 [[row]]
 id = "s989_spawn_red_watch"

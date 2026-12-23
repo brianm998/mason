@@ -299,7 +299,8 @@ s2378.sh	18	dropped	the test a_filter_that_names_no_test_never_starts_the_filter
 s2394.sh	8	row	s2394_taskgraphstripview
 s2394.sh	8	row	s2394_taskgraphstripview_2
 s2394.sh	9	row	s2394_minitaskgraph_model
-s2394.sh	10	dropped	assigned and never checked
+s2394.sh	11	row	s2394_internal_fun_minitaskgraph_n_n_n
+s2394.sh	12	row	s2394_internal_fun_minitaskgraph_n_n_n_2
 s2402.sh	7	row	s2402_already_hold_these_values
 s2407.sh	7	row	s2278_mason_it_modules_it_modules
 s2407.sh	8	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
@@ -356,7 +357,8 @@ s2561.sh	11	row	s2561_detail_task_always_allow
 s2561.sh	12	row	s2561_settings_approvals_grant_project_off
 s2561.sh	13	row	s2561_section_approvals
 s2576.sh	6	dropped	the lint suites run check-exit-guards.sh
-s2580.sh	8	row	s2580_feature_needs_you_question_list_n
+s2580.sh	7	row	s2580_feature_needs_you_question_list_n
+s2580.sh	8	row	s2580_feature_needs_you_question_list_n_2
 s2580.sh	10	row	s2580_fun_needsyoulist
 s2580.sh	11	row	s2580_fun_needsyouquestions
 s2580.sh	12	row	s2580_needs_attention_needsyoulist_model
@@ -431,6 +433,7 @@ s2892.sh	6	row	s2892_no_newer_build_is_known_yet
 s2892.sh	7	dropped	the test a_refused_config_for_self_holds_without_a_newer_build in crates/daemon/src/update_plan.rs runs in its suite
 s2892.sh	8	dropped	wording of a stage note or decision record
 s2903.sh	7	dropped	order inside the refused-config arm of landing.rs: it::landing_config_hold drives it
+s2903.sh	9	dropped	it::landing_config_hold shows the refused arm holds
 s2903.sh	13	row	s2903_check_once
 s2909.sh	6	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
 s2909.sh	7	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
@@ -686,6 +689,7 @@ s930.sh	6	dropped	only runs s799, which the runner runs anyway
 s934.sh	5	row	s934_forget_whole_total
 s946.sh	6	row	s946_does_not_build_first_cause
 s948.sh	6	dropped	the lint suites run clippy over all targets
+s948.sh	7	row	s948_contention_not_the_change_s_fault
 s950.sh	6	dropped	wording of a stage note or decision record
 s989.sh	11	row	s989_spawn_red_watch
 s989.sh	12	row	s989_redwatch_alerts

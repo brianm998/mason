@@ -48,6 +48,7 @@ def drop(reason):
 
 
 CI = ".github/workflows/ci.yml"
+MINI = r"(?m)^internal fun MiniTaskGraph.*\n(?:(?:[^}\n].*)?\n)*?.*"
 S13 = [("MASON_NO_GUI=1 bash scripts/exit/s13", [row(CI, "MASON_NO_GUI=1 bash scripts/exit/s13.sh")])]
 T30 = [("timeout-minutes: 30", [row(CI, "timeout-minutes: 30")])]
 CITES = [("d=docs/decisions", []), ('[ -f "$d" ]', [drop(NOTE)]), ('"$d" &&', [drop(NOTE)])]
@@ -196,6 +197,7 @@ HAND = {
                  ("suites_protected", [drop("it::suites_protected runs in cargo-workspace")])],
     "s2903.sh": [("refused=", [drop("order inside the refused-config arm of landing.rs: it::landing_config_hold "
                                     "drives it")]),
+                 ("grep -q 'landing_hold'", [drop("it::landing_config_hold shows the refused arm holds")]),
                  ("_line", []),
                  ("check_once", [row("crates/daemon/src/update_plan.rs", "check_once")])],
     "s2909.sh": [("", [drop("order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait")])],
@@ -292,10 +294,16 @@ HAND = {
     "s2394.sh": [("TaskGraphStripView' \"$pages\"", [row(f"clients/compose/app/src/main/kotlin/mason/monitor/ui/{p}.kt",
                                                          "TaskGraphStripView", "must_not_contain")
                                                      for p in ("Pages", "TaskGraphPage")]),
-                 ("body=", [drop("assigned and never checked")])],
+                 ("body=", []),
+                 ("TaskGraphCanvas(", [row("clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt",
+                                           MINI + r"TaskGraphCanvas\(", regex=True)]),
+                 ("TaskCardSize.XS", [row("clients/compose/app/src/main/kotlin/mason/monitor/ui/TaskGraphPage.kt",
+                                          MINI + r"TaskCardSize\.XS", regex=True)])],
     "s2416.sh": [("awk", [row(".mason/mason.toml", toml("suite.exit-scripts-landing", "timeout"), regex=True)])],
     "s2561.sh": [("awk", [row("clients/features.toml", toml("feature.standing-approval", 'compose = "done"'), regex=True)])],
     "s2580.sh": [("block=", []),
+                 ("compose = \"done\"", [row("clients/features.toml", toml("feature.needs-you-question-list", 'compose = "done"'),
+                                              regex=True)]),
                  ("platform_reason", [row("clients/features.toml", toml("feature.needs-you-question-list", "platform_reason"),
                                           "must_not_contain", True,
                                           "[feature.needs-you-question-list]\nplatform_reason = 1")])],
@@ -321,30 +329,63 @@ def git_show(base, path):
     return subprocess.check_output(["git", "show", f"{base}:{path}"]).decode()
 
 
+def open_quote(s, stack=()):
+    """What is still open after `s`, read from inside `stack`: quotes, and `$(` whose inside has
+    quoting of its own. Empty when nothing is."""
+    st, i = list(stack), 0
+    while i < len(s):
+        c, top = s[i], st[-1] if st else ""
+        if top == "'":
+            if c == "'":
+                st.pop()
+        elif c == "\\":
+            i += 1
+        elif s.startswith("$(", i):
+            st.append("(")
+            i += 1
+        elif top == '"':
+            if c == '"':
+                st.pop()
+        elif c in "'\"":
+            st.append(c)
+        elif c == "(" and top == "(":
+            st.append("(")
+        elif c == ")" and top == "(":
+            st.pop()
+        elif c == "#" and (i == 0 or s[i - 1].isspace()):
+            break
+        i += 1
+    return tuple(st)
+
+
 def logical_lines(text):
-    """(line number, text) of the non-comment lines, continuations joined, heredocs skipped."""
-    out, cur, start, here = [], "", 0, None
+    """(line number, text) of the non-comment lines, continuations joined, heredocs skipped. Text
+    left unfinished at the end of the file is an error, never dropped."""
+    out, cur, start, here, quote = [], "", 0, None, ()
     for i, raw in enumerate(text.split("\n"), 1):
         if here is not None:
             if raw.strip() == here:
                 here = None
             continue
         s = raw.strip()
-        if not s or s.startswith("#"):
+        if not quote and (not s or s.startswith("#")):
             continue
         start = start or i
         cur += (" " if cur else "") + s.rstrip("\\").strip()
-        if s.endswith(("\\", "&&", "||", "|")) or cur.count("'") % 2:
+        quote = open_quote(s, quote)
+        if quote or s.endswith(("\\", "&&", "||", "|")):
             continue
         m = re.search(r"<<-?\s*['\"]?(\w+)['\"]?", cur)
         here = m.group(1) if m and "<<<" not in cur else None
         out.append((start, cur))
         cur, start = "", 0
+    if cur:
+        raise SystemExit(f"unfinished at line {start}: {cur}")
     return out
 
 
 TRIVIAL = re.compile(
-    r"^(set -|cd |echo |exit( |$)|done$|fi$|else$|then$|fail\(\) *\{|fail=0$|\[ \"?\$fail\"?|cat <<)")
+    r"^(set -|cd |echo [^|]*$|exit( |$)|done$|fi$|else$|then$|fail\(\) *\{|fail=0$|\[ \"?\$fail\"?|cat <<)")
 
 
 def expand(s, env):

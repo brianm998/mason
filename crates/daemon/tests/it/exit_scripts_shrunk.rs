@@ -168,7 +168,30 @@ fn the_daemon_has_few_top_level_test_targets() {
         let dir = root().join("crates/daemon/tests");
         assert!(!dir.join(format!("{m}.rs")).exists(), "{m} is a target again");
         assert!(dir.join(format!("it/{m}.rs")).exists(), "it/{m}.rs is missing");
+        // Nothing may still run it as a target of its own.
+        for top in ["scripts", ".github", ".mason"] {
+            let runs = naming_the_target(&root().join(top), m);
+            assert!(runs.is_empty(), "--test {m} in {runs:?}");
+        }
     }
+}
+
+/// The files under `dir` that pass `--test <module>` to cargo.
+fn naming_the_target(dir: &Path, module: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            found.extend(naming_the_target(&p, module));
+        } else if std::fs::read_to_string(&p).is_ok_and(|t| {
+            t.split(&format!("--test {module}")).skip(1).any(|rest| {
+                !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            })
+        }) {
+            found.push(p);
+        }
+    }
+    found
 }
 
 #[test]
