@@ -23,7 +23,24 @@ b = s.index('#endif', a)
 blk = s[a:b]
 for w in ('func install(', 'func relaunchInPlace(', 'static func replace('):
     assert w in blk, w
-assert '#if !MASON_APP_STORE\n        model.onInstall' in s
+# The new monitor is installed only through `model.onInstall` (set per window since the multi-window
+# change): every place that sets it must be inside an `#if !MASON_APP_STORE` branch.
+stack, opened, found = [], [], 0
+for line in s.splitlines():
+    w = line.strip()
+    if w.startswith('#if'):
+        opened.append(w)
+        stack.append(w == '#if !MASON_APP_STORE')
+    elif w == '#else':
+        stack[-1] = opened[-1] == '#if MASON_APP_STORE'
+    elif w.startswith('#elseif'):
+        stack[-1] = False
+    elif w.startswith('#endif'):
+        stack.pop(); opened.pop()
+    if 'onInstall =' in w:
+        found += 1
+        assert any(stack), 'onInstall set in the store build: ' + w
+assert found, 'onInstall is never set'
 PY
 bash scripts/tests/macos-testflight-workflow.sh
 if command -v xcodegen >/dev/null 2>&1; then
