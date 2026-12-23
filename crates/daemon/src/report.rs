@@ -617,10 +617,18 @@ const ROLLUP_TTL_MS: u64 = 60_000;
 impl Rollup {
     /// Make the answer for `key` now, on this thread, and keep it.
     pub fn refresh(&self, key: &str, make: impl FnOnce() -> Value) -> Value {
+        // Freed however `make` ends: a panic must not keep the key from being refreshed again.
+        struct Running<'a>(&'a Rollup, &'a str);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let mut g = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.running.remove(self.1);
+            }
+        }
+        let _running = Running(self, key);
         let v = make();
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.done.insert(key.to_string(), (now_ms(), v.clone()));
-        g.running.remove(key);
         v
     }
 

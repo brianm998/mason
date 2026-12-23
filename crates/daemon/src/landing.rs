@@ -24,6 +24,7 @@ use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
+use crate::landing_triage;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapters::ci_infra::{all_infra, all_never_got_a_runner};
@@ -95,6 +96,61 @@ pub(crate) fn step_entries(
 struct StepTrack {
     /// The step the batch is in, with the round it was entered in.
     current: Option<(StepId, u64)>,
+}
+
+/// How long the own tests of a batch's minimum may take by measured times (decision 3472).
+const OWN_TESTS_BUDGET_MS: u64 = 10 * 60 * 1000;
+/// What a test nothing has timed yet counts: the bound a regression test is kept under.
+const UNTIMED_TEST_MS: u64 = 10_000;
+
+/// Marks the runner's waits as the minimum's until dropped, then restores the earlier mark.
+struct KeptGuard<'a>(&'a Mutex<crate::remote::Kept>, crate::remote::Kept);
+
+impl<'a> KeptGuard<'a> {
+    fn new(cell: &'a Mutex<crate::remote::Kept>, kept: crate::remote::Kept) -> Self {
+        let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let before = std::mem::replace(&mut *g, kept);
+        KeptGuard(cell, before)
+    }
+}
+
+impl Drop for KeptGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = self.1;
+    }
+}
+
+/// A member whose own test failed in the minimum.
+struct OwnRed {
+    task: u64,
+    suite: String,
+    names: Vec<String>,
+    log: String,
+}
+
+/// One own test or exit script of a member, with what it is expected to cost.
+struct OwnItem {
+    task: u64,
+    suite: String,
+    /// The test's fn name, or the script's path.
+    name: String,
+    exit: bool,
+    ms: u64,
+}
+
+/// Quickest first, while the total stays within `budget_ms`: what runs, and what waits.
+fn fit_own(mut items: Vec<OwnItem>, budget_ms: u64) -> (Vec<OwnItem>, Vec<OwnItem>) {
+    items.sort_by(|a, b| (a.ms, a.task, &a.name).cmp(&(b.ms, b.task, &b.name)));
+    let mut used = 0u64;
+    let n = items
+        .iter()
+        .take_while(|i| {
+            used = used.saturating_add(i.ms);
+            used <= budget_ms
+        })
+        .count();
+    let wait = items.split_off(n);
+    (items, wait)
 }
 
 /// Whether every task of a batch is immune to testing (`flags`, one per task, true when the task
@@ -659,7 +715,12 @@ pub fn resume_post_land(d: &Arc<Daemon>) {
         let d2 = d.clone();
         let spawned = std::thread::Builder::new()
             .name("postland-resume".into())
-            .spawn(move || resume_project(&d2, pid, landings));
+            .spawn(move || {
+                let free = || d2.landing.postland_abandon(pid);
+                crate::bg::guarded(&d2, "resuming post-land runs", free, || {
+                    resume_project(&d2, pid, landings)
+                });
+            });
         if let Ok(t) = spawned {
             d.shutdown.track(t);
         }
@@ -892,6 +953,11 @@ impl Landing {
         let q = g.postland.entry(p).or_default();
         q.pending.push((batch, commit.to_string()));
         !std::mem::replace(&mut q.running, true)
+    }
+
+    /// The runner of `p` died: the next landing starts a new one, which takes what waits.
+    fn postland_abandon(&self, p: ProjectId) {
+        self.lock().postland.entry(p).or_default().running = false;
     }
 
     /// The landings to run now, folded into one run; `None` (and the runner is done) when
@@ -6046,6 +6112,10 @@ impl Runner {
                     waiting_checks: Mutex::new((0, None)),
                     offline: Mutex::new(None),
                     stopped: Default::default(),
+                    own_green: Default::default(),
+                    kept: Default::default(),
+                    own_red: Default::default(),
+                    own_owed: Default::default(),
                     link,
                     stack: Mutex::new(None),
                 }
@@ -6165,6 +6235,14 @@ struct Runner {
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
+    /// Own-test commands already green over a tree (tree, command): Land now keeps them.
+    own_green: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Set while a part of the landing minimum waits or runs: see [`crate::remote::Kept`].
+    kept: Mutex<crate::remote::Kept>,
+    /// The members whose own test failed in the last minimum run (decision 3472).
+    own_red: Mutex<Vec<OwnRed>>,
+    /// Own tests the last minimum run did not run, per task and suite: owed after the merge.
+    own_owed: Mutex<Vec<(u64, String, String)>>,
     /// Run results taken from an earlier batch over the same base and task heads (s705).
     reused: std::sync::atomic::AtomicUsize,
     /// Set when a split search stopped at a run boundary because an update is taking over.
@@ -7667,9 +7745,15 @@ impl Runner {
             } else {
                 self.suites_for(&def, &batch, &asm)
             };
-            // A testing pause's batch runs the regression set after the build floor (decision 2756).
-            if all_immune && !force && def.testing.suite("regression").is_some() {
-                suites.push("regression".to_string());
+            // Every batch runs the regression set, a testing pause's too (decisions 2756, 3472),
+            // ahead of the long suites so a Land now meanwhile keeps its result, unless every task is at testing level `none` (lint and build only).
+            let regression = crate::suites::REGRESSION_SUITE.to_string();
+            if !force
+                && def.testing.suite(&regression).is_some()
+                && !suites.contains(&regression)
+                && !self.all_level_none(&int_wt, &asm.base_tip)
+            {
+                suites.insert(0, regression);
             }
             let definition_impact = self.definition_impact(
                 &int_wt,
@@ -7900,6 +7984,139 @@ impl Runner {
                 .record(d, self.pid)
             };
             let mut base_excused = false;
+            // Triage before the batch is called red (#3554): a failing test that passes when
+            // rerun alone was flaky, and one in the known-red ledger is red at the base too.
+            // Neither holds the queue in "finding the cause"; only a red that reproduced and is
+            // not known at the base does. The verify run already made its base run: a test red at
+            // the merge base is excused there. A pass alone is confirmed as the ladder's
+            // `rerun-failed` confirms it (decision 2625), and that rung is then not run again.
+            let mut triaged = false;
+            if !vr.green
+                && !force
+                && !self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.ci_infra_now()
+                && vr.timed_out.is_empty()
+                && vr.unfinished.is_empty()
+                && !not_run_only(&vr.failing)
+                && !vr.failed.iter().any(|s| definition_impact.whole(s))
+                && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing)
+            {
+                triaged = true;
+                let n: usize = vr.failing.values().map(Vec::len).sum();
+                self.say(&format!(
+                    "batch #{batch_id} is red: triage reruns the {n} failing test(s) alone"
+                ));
+                let r1 = self.run_alone(
+                    &def,
+                    &vr.failing,
+                    &int_wt,
+                    &log_dir,
+                    &format!("b{batch_id}-r{rounds}tr"),
+                    false,
+                    true,
+                );
+                red_tests::record(&d.store, batch_id, &r1.test_report, TestRun::Rerun);
+                if let Some(e) = self.take_service_error() {
+                    break Err(e);
+                }
+                // A rerun that could not say (a build failure, no names) triages nothing.
+                if r1.green || r1.failing.values().any(|t| !t.is_empty()) {
+                    let still = landing_triage::still_red(&vr.failing, &r1.failed, &r1.failing);
+                    // How each failed, as the rerun read it; the first run's where it did not say.
+                    let mut errors = landing_triage::Errors::new();
+                    for red in r1.test_report.reds.iter().chain(&vr.test_report.reds) {
+                        let seen = errors.entry(red.suite.clone()).or_default();
+                        if seen.iter().all(|(n, _)| *n != red.name) {
+                            seen.push((red.name.clone(), red.first_failure_line.clone()));
+                        }
+                    }
+                    let mut t = landing_triage::triage(d, &vr.failing, &still, &errors);
+                    let mut confirmed = None;
+                    if !t.batch_red() && t.flaky_count() > 0 {
+                        let rerun: Vec<String> = vr.failed.iter().cloned().collect();
+                        let (r2, line) = self.confirm_rerun(
+                            &def,
+                            &vr,
+                            &rerun,
+                            true,
+                            &int_wt,
+                            &asm.base_tip,
+                            &log_dir,
+                            &format!("b{batch_id}-r{rounds}"),
+                            &run_key,
+                        );
+                        red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
+                        if let Some(e) = self.take_service_error() {
+                            break Err(e);
+                        }
+                        if r2.green {
+                            confirmed = Some(line);
+                        } else {
+                            // Green alone, red with its binary: not a flake, a red to search.
+                            t.unconfirmed();
+                            // The red to search is the first run's, which was no red floor.
+                            self.ev
+                                .floor_red
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                            if self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                                vr.notes.extend(r2.notes.clone());
+                            }
+                        }
+                    }
+                    self.say(&format!("batch #{batch_id}: {}", t.note()));
+                    // Only a test the rerun saw pass is filed: one that a stopped suite never
+                    // ran is no flake.
+                    let seen = t.flaky_seen(&r1.test_report.passes);
+                    if let Some(first) = active.first().filter(|_| !seen.is_empty()) {
+                        for (suite, test, task) in
+                            landing_triage::file_flaky(d, self.pid, first.id, &seen)
+                        {
+                            self.say(&format!(
+                                "batch #{batch_id}: {suite} {test} is flaky: {}",
+                                task.map_or("no fix task could be filed".to_string(), |t| {
+                                    format!("fix task #{}", t.0)
+                                })
+                            ));
+                        }
+                    }
+                    // A suite that stops at its first failing binary did not run the rest, so
+                    // its red vouches for nothing else (#2262).
+                    let project_test = self.legacy_cmd(&def).map(|c| c.test);
+                    let stopped_early = vr.failed.iter().any(|n| {
+                        def.testing.suite(n).is_some_and(|s| {
+                            crate::suites::stops_at_first_failure(s, project_test.as_deref())
+                        })
+                    });
+                    if t.batch_red() {
+                        vr.notes.push(t.note());
+                    } else if !t.clears(confirmed.is_some(), stopped_early) {
+                        vr.notes.push(format!(
+                            "{}; the suite stopped at its first failing binary, so the rest is unproven and the batch stays red",
+                            t.note()
+                        ));
+                    } else {
+                        let mut n = t.note();
+                        if let Some(line) = &confirmed {
+                            n.push_str(&format!("; {line}"));
+                        }
+                        for (suite, tests) in &t.at_base {
+                            for (test, fix) in tests {
+                                n.push_str(&format!(
+                                    "; {suite} {test}: {}",
+                                    fix.as_ref().map_or(
+                                        "red at base (no fix is tracked)".to_string(),
+                                        |f| format!("red at base (fix: {f})")
+                                    )
+                                ));
+                            }
+                        }
+                        vr.notes.push(n.clone());
+                        note = n;
+                        vr.green = true;
+                    }
+                }
+            }
             if !vr.green {
                 self.link
                     .failed
@@ -7967,6 +8184,45 @@ impl Runner {
                 );
                 // The red ladder.
                 let mut resolved = false;
+                // A red own test names its task: that one goes back, before any other rung
+                // (decision 3472).
+                let own = std::mem::take(
+                    &mut *self.own_red.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                let blamed: Vec<u64> = active
+                    .iter()
+                    .map(|t| t.id)
+                    .filter(|id| own.iter().any(|r| r.task == *id))
+                    .collect();
+                if !blamed.is_empty() {
+                    let before = parked.len();
+                    self.park(&mut parked, &mut active, &blamed, batch_id, &vr);
+                    for p in parked.iter_mut().skip(before) {
+                        for r in own.iter().filter(|r| r.task == p.task) {
+                            let names = r.names.join(", ");
+                            p.reason = format!(
+                                "red in batch #{batch_id}: {}: its own test {names} failed",
+                                r.suite
+                            );
+                            p.feedback = format!(
+                                "Your change's own test {names} failed in landing (batch #{batch_id}, {}).\n{}",
+                                r.suite, r.log
+                            );
+                        }
+                    }
+                    let n = format!(
+                        "batch #{batch_id}: own tests failed for task(s) {}; only they go back",
+                        blamed
+                            .iter()
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    self.say(&n);
+                    provisional.clear();
+                    note = n;
+                    continue 'outer;
+                }
                 // A build that fails may be the base's own. A base that does not build makes
                 // every batch red, and the ladder would blame the first task of each one in
                 // turn: look at the base alone first. If it does not build, nobody is blamed,
@@ -8487,6 +8743,8 @@ impl Runner {
                         }
                     }
                     match rung {
+                        // The triage made this very rerun before the batch was called red.
+                        Rung::RerunFailed if triaged => continue,
                         Rung::RerunFailed if timeout_only => {
                             let again: Vec<String> = vr.failed.iter().cloned().collect();
                             let first = vr.unfinished.clone();
@@ -8764,10 +9022,13 @@ impl Runner {
                             continue 'outer;
                         }
                         Rung::RerunFailed => {
-                            let again: Vec<String> = vr.failed.iter().cloned().collect();
                             // A red floor is rerun as the floor, a build, not as the whole
                             // runs of the suites it names: no names, no suites, the floor.
-                            let rerun = if floor { vec![] } else { again.clone() };
+                            let rerun: Vec<String> = if floor {
+                                vec![]
+                            } else {
+                                vr.failed.iter().cloned().collect()
+                            };
                             // The red run named its failing tests: rerun just those first,
                             // one at a time, so a red that came from load shows as green. Still
                             // red is a product red, and the ladder goes on to the search. Green
@@ -8811,64 +9072,23 @@ impl Runner {
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.ev.floor_red
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            let narrow = if alone_green {
-                                self.narrow_rerun(&def, &vr, &log_dir)
-                            } else {
-                                None
-                            };
-                            let r2 = match &narrow {
-                                Some(n) => {
-                                    self.say(&format!(
-                                        "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
-                                        n.binaries,
-                                        n.flags.join("; ")
-                                    ));
-                                    *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        n.cut.clone();
-                                    let _cut_guard = CutGuard(&self.cut_rest);
-                                    self.verify_kept(
-                                        &n.def,
-                                        &rerun,
-                                        &int_wt,
-                                        &asm.base_tip,
-                                        &log_dir,
-                                        &format!("b{batch_id}-r{rounds}xb"),
-                                        &run_key,
-                                        &format!(
-                                            "rerun-bin|{}|{}",
-                                            rerun.join(","),
-                                            n.flags.join(";")
-                                        ),
-                                    )
-                                }
-                                None => self.verify_kept(
-                                    &def,
-                                    &rerun,
-                                    &int_wt,
-                                    &asm.base_tip,
-                                    &log_dir,
-                                    &format!("b{batch_id}-r{rounds}x"),
-                                    &run_key,
-                                    &format!("rerun|{}", rerun.join(",")),
-                                ),
-                            };
+                            let (r2, confirmed) = self.confirm_rerun(
+                                &def,
+                                &vr,
+                                &rerun,
+                                alone_green,
+                                &int_wt,
+                                &asm.base_tip,
+                                &log_dir,
+                                &format!("b{batch_id}-r{rounds}"),
+                                &run_key,
+                            );
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
                             if r2.green {
-                                note = match &narrow {
-                                    Some(n) => format!(
-                                        "{} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run b{batch_id}-r{rounds} passed on this tree and is credited",
-                                        again.join(", "),
-                                        n.binaries,
-                                        n.flags.join("; ")
-                                    ),
-                                    None => format!(
-                                        "{} was red once and green on a rerun",
-                                        again.join(", ")
-                                    ),
-                                };
+                                note = confirmed;
                                 // Which jobs were infrastructure, for the batch note.
                                 let judged: Vec<&String> =
                                     vr.notes.iter().filter(|n| n.ends_with(", rerun")).collect();
@@ -9785,7 +10005,8 @@ impl Runner {
                     return true;
                 }
                 let outside = self.cfg.mode.uses_candidate_ref();
-                if suites.is_empty() && !outside {
+                // The regression set alone is not a test tier: the legacy path still re-tests.
+                if suites.iter().all(|s| s == crate::suites::REGRESSION_SUITE) && !outside {
                     let Some(cmds) = legacy.as_ref() else {
                         return true;
                     };
@@ -9947,7 +10168,12 @@ impl Runner {
                 // testing was skipped or waived for every task, where the skip debts say so.
                 let r = self.moved_checks(&def, &wt_for_cmd, &asm.base_tip, &log_dir, &prefix);
                 if r.green && !tests_skipped && !all_immune {
-                    owed_moved.borrow_mut().extend(suites.iter().cloned());
+                    owed_moved.borrow_mut().extend(
+                        suites
+                            .iter()
+                            .filter(|s| *s != crate::suites::REGRESSION_SUITE)
+                            .cloned(),
+                    );
                 }
                 r.green
             };
@@ -11883,6 +12109,17 @@ impl Runner {
         if !scopes.is_empty() {
             crate::suites::defer_stopped(&self.d, &self.project().id, landed, &scopes);
         }
+        let owed = self.own_owed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (task, suite, what) in owed.iter().filter(|o| landed.contains(&o.0)) {
+            crate::suites::owe_to_full_test(
+                &self.d,
+                &self.project().id,
+                &[*task],
+                &[format!("suite:{suite}")],
+                false,
+                &format!("landing did not run {what}; owed after the merge"),
+            );
+        }
     }
 
     /// The members that are forced at the head they joined with. Read live, as the owner may
@@ -11971,6 +12208,8 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.own_red.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.own_owed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Force lands past verification, CI included.
         if self.kind == "force" {
             return green();
@@ -12018,15 +12257,14 @@ impl Runner {
                 self.ev.floor_red
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            let mut notes = l.notes;
-            notes.extend(f.notes);
-            return crate::suites::OverRun {
-                green: f.green,
-                failed: f.failed,
-                notes,
-                failing: Default::default(),
-                ..Default::default()
-            };
+            let mut out = f;
+            out.notes.splice(0..0, l.notes);
+            // The task's own tests ran in its test step on this base; the regression set is
+            // the rest of the minimum (decision 3472).
+            if out.green && !self.all_level_none(wt, base) {
+                self.run_regression(&mut out, def, wt, base, log_dir, prefix);
+            }
+            return out;
         }
         // The lint tier's suites just ran, judged by their exit status. Run again through the
         // suites' own judge, `lint` (whose pass pattern a clean run never matches) read as
@@ -12042,7 +12280,7 @@ impl Runner {
         let mut r = if focused {
             green()
         } else {
-            self.run_local(def, &rest, wt, base, log_dir, prefix)
+            self.run_batch_suites(def, rest, wt, base, log_dir, prefix)
         };
         // Land now stopped the tests (kept: the freeze, the merge and the build floor); what it
         // stopped is owed after the merge. What lands must still build.
@@ -12053,7 +12291,11 @@ impl Runner {
             out.notes.splice(0..0, r.notes);
             return out;
         }
-        if !r.green {
+        // A red does not end a verification whose members' tests were not run: the floor and
+        // the minimum still run, so that no rerun or excuse of the red lands without them.
+        let ci_mode = self.cfg.mode.uses_candidate_ref() || self.cfg.mode.uses_pr();
+        let minimum_owed = !ci_mode && (land_now || !self.tests_taken(def, false).is_empty());
+        if !r.green && !minimum_owed {
             return r;
         }
         r.notes.extend(l.notes);
@@ -12068,32 +12310,32 @@ impl Runner {
                 .ok_or_else(|| "the worktree has no HEAD".to_string())
                 .and_then(|h| self.pr_verify(wt, h))
         } else {
-            // No suites for the batch and no CI: nothing has built what is about to land.
-            if self.cfg.batch_suites().is_none() || land_now {
+            // No suites for the batch, or some members' tests not run, and no CI: nothing has
+            // built what is about to land, and the minimum is not proven.
+            if self.cfg.batch_suites().is_none()
+                || land_now
+                || !self.tests_taken(def, false).is_empty()
+            {
                 let f = self.build_floor(def, wt, base, log_dir, prefix);
                 if !f.green {
                     self.ev.floor_red
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                r.green = f.green;
+                r.green &= f.green;
                 r.failed.extend(f.failed);
                 r.notes.extend(f.notes);
                 if f.green && land_now {
-                    // Land now stopped the testing, the fast tier and the new tests of the
-                    // skipped tasks included: they are tests, not the build floor, and the
-                    // new-tests check can go to GitHub and fail the batch for want of a runner
-                    // (batch #613, 2026-11-22). Owed after the merge, as any stopped suite is.
-                    self.owe_stopped_tiers(&mut r, def, wt, base);
-                } else {
-                    if f.green && self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
-                        let t = self.fast_tests(def, wt, base, log_dir, prefix);
-                        r.green = t.green;
-                        r.failed.extend(t.failed);
-                        r.notes.extend(t.notes);
-                    }
-                    if r.green {
-                        self.merge_new_tests(&mut r, def, wt, base, log_dir, prefix);
-                    }
+                    // Land now stopped the testing, the fast tier included: owed after the
+                    // merge, as any stopped suite is. The minimum still runs.
+                    self.owe_stopped_fast_tier(&mut r, def, wt, base);
+                } else if f.green && self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
+                    let t = self.fast_tests(def, wt, base, log_dir, prefix);
+                    r.green &= t.green;
+                    r.failed.extend(t.failed);
+                    r.notes.extend(t.notes);
+                }
+                if f.green {
+                    self.minimum(&mut r, def, wt, base, log_dir, prefix, land_now);
                 }
             }
             return r;
@@ -12118,10 +12360,11 @@ impl Runner {
                     r.failed.extend(f.failed);
                     r.notes.extend(f.notes);
                     if r.green && land_now {
-                        // As above: Land now stopped the tests; the new ones are owed.
-                        self.owe_stopped_tiers(&mut r, def, wt, base);
-                    } else if r.green {
-                        self.merge_new_tests(&mut r, def, wt, base, log_dir, prefix);
+                        // As above: Land now stopped the tests; the minimum still runs.
+                        self.owe_stopped_fast_tier(&mut r, def, wt, base);
+                    }
+                    if r.green {
+                        self.minimum(&mut r, def, wt, base, log_dir, prefix, land_now);
                     }
                 }
             }
@@ -12145,10 +12388,10 @@ impl Runner {
         r
     }
 
-    /// Land now is in effect: the fast tier and the new-tests check are not run. Each suite
-    /// they would have run counts as stopped (`suite:NAME`), so `defer_stopped` makes it a debt
+    /// Land now is in effect: the fast tier is not run. Each suite
+    /// it would have run counts as stopped (`suite:NAME`), so `defer_stopped` makes it a debt
     /// of every landed member, run on the base after the merge (s943). Says so in the notes.
-    fn owe_stopped_tiers(
+    fn owe_stopped_fast_tier(
         &self,
         r: &mut crate::suites::OverRun,
         def: &mason_definition::Definition,
@@ -12183,44 +12426,10 @@ impl Runner {
                 }
             }
         }
-        // The new tests of the tasks whose testing was skipped: they count under the suite
-        // `new_tests` names for them.
-        let files: Vec<String> = self
-            .member_tasks
-            .iter()
-            .filter(|t| crate::suites::skip_for(&self.d, **t, "", &step.name).is_some())
-            .filter_map(|t| self.fps.get(&t.0))
-            .flat_map(|fp| fp.files.iter().cloned())
-            .collect();
-        if !files.is_empty() {
-            if let Ok(a) = crate::newtests::in_range(wt, base, "HEAD") {
-                let added = a.restricted(&files);
-                if !added.names().is_empty() {
-                    let project_test = self.legacy_cmd(def).map(|c| c.test);
-                    if let Some(n) = step.suites.iter().find(|n| {
-                        def.testing.suite(n).is_some_and(|s| {
-                            crate::suites::with_project_test(s, project_test.as_deref()).is_ok()
-                                && s.rerun.as_deref().is_some_and(|t| t.contains("{tests}"))
-                        })
-                    }) {
-                        owed.insert(n.clone());
-                    }
-                }
-                if !added.exits.is_empty() {
-                    owed.insert(
-                        step.suites
-                            .iter()
-                            .find(|n| n.starts_with("exit-scripts"))
-                            .cloned()
-                            .unwrap_or_else(|| "exit-scripts".into()),
-                    );
-                }
-            }
-        }
         for n in owed {
             members.note_stopped(&format!("suite:{n}"));
             r.notes.push(format!(
-                "{n}: the fast tier and the new tests were not run: land now by the owner; owed after the merge"
+                "{n}: the fast tier was not run: land now by the owner; owed after the merge"
             ));
         }
     }
@@ -12365,9 +12574,91 @@ impl Runner {
         out
     }
 
-    /// [`Self::new_tests`] after a green floor, its red recorded as the floor's own so that the
-    /// ladder blames by file (the files that add the failing tests).
-    fn merge_new_tests(
+    /// The testing levels of the members over the batch's changed files: the tasks at `none`
+    /// keep lint and build only.
+    fn level_none_members(&self, wt: &Path, base: &str) -> BTreeSet<u64> {
+        let paths = definition_selection::paths_between(wt, base, "HEAD").unwrap_or_default();
+        let wants = crate::scope::wants_for(wt, &paths);
+        let members: Vec<_> = self
+            .member_tasks
+            .iter()
+            .map(|t| crate::suites::testing_of(&self.d, t.0))
+            .collect();
+        self.member_tasks
+            .iter()
+            .zip(crate::scope::member_levels(&members, &wants))
+            .filter(|(_, l)| l.level == mason_core::testing_level::TestingLevel::None)
+            .map(|(t, _)| t.0)
+            .collect()
+    }
+
+    fn all_level_none(&self, wt: &Path, base: &str) -> bool {
+        !self.member_tasks.is_empty()
+            && self.level_none_members(wt, base).len() == self.member_tasks.len()
+    }
+
+    /// The members whose own test step the batch does not stand in for: their testing was
+    /// skipped (a debt, immunity, a testing pause), or everyone under Land now.
+    fn tests_taken(&self, def: &mason_definition::Definition, land_now: bool) -> Vec<TaskId> {
+        let Some(step) = crate::suites::test_step_name(def) else {
+            return vec![];
+        };
+        self.member_tasks
+            .iter()
+            .filter(|t| land_now || crate::suites::skip_for(&self.d, **t, "", &step).is_some())
+            .copied()
+            .collect()
+    }
+
+    /// The batch's suites, the regression set first and on its own: its waits are the
+    /// minimum's, so a Land now meanwhile neither drops it nor runs it twice. The other suites
+    /// run even when it is red: a rerun reruns only the red ones, and counts the rest as run.
+    fn run_batch_suites(
+        &self,
+        def: &mason_definition::Definition,
+        mut suites: Vec<String>,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+    ) -> crate::suites::OverRun {
+        let name = crate::suites::REGRESSION_SUITE;
+        if !suites.iter().any(|s| s == name) || def.testing.suite(name).is_none() {
+            return self.run_local(def, &suites, wt, base, log_dir, prefix);
+        }
+        suites.retain(|s| s != name);
+        let first = {
+            let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+            self.run_local(
+                def,
+                &[name.to_string()],
+                wt,
+                base,
+                log_dir,
+                &format!("{prefix}-min"),
+            )
+        };
+        if self.forced() {
+            return first;
+        }
+        let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
+        r.green &= first.green;
+        r.failed.extend(first.failed);
+        r.failing.extend(first.failing);
+        r.unfinished.extend(first.unfinished);
+        r.timed_out.extend(first.timed_out);
+        r.cut_logs.extend(first.cut_logs);
+        r.passed.extend(first.passed);
+        r.network = r.network.take().or(first.network);
+        r.test_report.reds.extend(first.test_report.reds);
+        r.test_report.passes.extend(first.test_report.passes);
+        r.notes.splice(0..0, first.notes);
+        r
+    }
+
+    /// Run the regression suite if this verification has not (decision 3472): what was green
+    /// over this tree already is reused.
+    fn run_regression(
         &self,
         r: &mut crate::suites::OverRun,
         def: &mason_definition::Definition,
@@ -12376,141 +12667,252 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) {
-        let t = self.new_tests(def, wt, base, log_dir, prefix);
-        if !t.green {
-            self.ev.floor_red
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+        let name = crate::suites::REGRESSION_SUITE.to_string();
+        if def.testing.suite(&name).is_none()
+            || r.passed.contains_key(&name)
+            || r.failed.contains(&name)
+        {
+            return;
         }
-        r.green = t.green;
-        r.failed.extend(t.failed);
-        r.notes.extend(t.notes);
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+        let g = self.run_local(
+            def,
+            std::slice::from_ref(&name),
+            wt,
+            base,
+            log_dir,
+            &format!("{prefix}-min"),
+        );
+        // Run after all: a Land now that ended an earlier wait owes nothing for it.
+        if g.passed.contains_key(&name) {
+            self.stopped
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&format!("suite:{name}"));
+        }
+        r.passed.extend(g.passed);
+        r.green &= g.green;
+        r.failed.extend(g.failed);
+        r.failing.extend(g.failing);
+        r.notes.extend(g.notes);
     }
 
-    /// The tests the batch's skipped tasks add (#812). The floor only proves the merged tree
-    /// builds, so a fast-tracked task whose change adds a failing test, or whose code never got
-    /// made, used to land. The new `#[test]` fns of the tasks whose testing was skipped run here
-    /// by name (and their new exit scripts), and nothing else of the suites does. A red names the
-    /// files that add the failing tests (`lint_files`), so only the task that added them is parked.
-    fn new_tests(
+    /// The minimum every batch runs after lint and the build floor (decision 3472): the
+    /// regression set, and the tests and exit scripts each member added or edited.
+    #[allow(clippy::too_many_arguments)]
+    fn minimum(
         &self,
+        r: &mut crate::suites::OverRun,
         def: &mason_definition::Definition,
         wt: &Path,
         base: &str,
         log_dir: &Path,
         prefix: &str,
-    ) -> crate::suites::OverRun {
+        land_now: bool,
+    ) {
+        let none = self.level_none_members(wt, base);
+        let mut tasks = self.tests_taken(def, land_now);
+        tasks.retain(|t| !none.contains(&t.0));
+        let bypass = self.members(def).minimum_bypassed(&self.d);
+        if bypass {
+            r.notes.push(
+                "the owner passed the minimum: own tests and the regression set were not run"
+                    .to_string(),
+            );
+        } else if !self.all_level_none(wt, base) {
+            self.run_regression(r, def, wt, base, log_dir, prefix);
+        }
+        if !tasks.is_empty() {
+            self.own_tests(r, def, wt, base, log_dir, prefix, &tasks, bypass);
+        }
+    }
+
+    /// The tests each of `tasks` added or edited, read from its diff, run by name and exit
+    /// script by exit script, quickest first within [`OWN_TESTS_BUDGET_MS`]. What does not fit
+    /// (or runs out of time, or the owner passed) is owed. A red is recorded against its task.
+    #[allow(clippy::too_many_arguments)]
+    fn own_tests(
+        &self,
+        r: &mut crate::suites::OverRun,
+        def: &mason_definition::Definition,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        prefix: &str,
+        tasks: &[TaskId],
+        bypass: bool,
+    ) {
         let d = &self.d;
-        let mut out = crate::suites::OverRun {
-            green: true,
-            failed: BTreeSet::new(),
-            notes: vec![],
-            failing: Default::default(),
-            ..Default::default()
-        };
         let Some(step) = def
             .steps
             .iter()
             .find(|s| s.kind == mason_definition::StepType::Test)
         else {
-            return out;
+            return;
         };
-        // Only the tasks whose testing the owner skipped: the others had theirs run.
-        let mut files: Vec<String> = vec![];
-        for t in &self.member_tasks {
-            if crate::suites::skip_for(d, *t, "", &step.name).is_some() {
-                if let Some(fp) = self.fps.get(&t.0) {
-                    files.extend(fp.files.iter().cloned());
-                }
-            }
-        }
-        if files.is_empty() {
-            return out;
-        }
-        let added = match crate::newtests::in_range(wt, base, "HEAD") {
-            Ok(a) => a.restricted(&files),
-            Err(e) => {
-                let why = format!("the new-tests tier could not read the batch's diff: {e}");
-                self.fail_service(why.clone());
-                out.green = false;
-                out.notes.push(why);
-                return out;
-            }
-        };
-        if added.is_empty() {
-            return out;
-        }
-        self.step(StepId::Fast);
-        self.ev.lint_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         let project_test = self.legacy_cmd(def).map(|c| c.test);
-        // (suite it counts under, command, the tests it runs)
-        let mut runs: Vec<(String, String, crate::newtests::Added)> = vec![];
-        let names = added.names();
-        if !names.is_empty() {
-            for sname in &step.suites {
-                let Some(suite) = def.testing.suite(sname) else {
-                    continue;
-                };
-                let Ok(suite) = crate::suites::with_project_test(suite, project_test.as_deref())
-                else {
-                    continue;
-                };
-                let Some(t) = suite.rerun.as_deref().filter(|t| t.contains("{tests}")) else {
-                    continue;
-                };
-                let words: Vec<String> = names
-                    .iter()
-                    .map(|n| format!("'{}'", n.replace('\'', "'\\''")))
-                    .collect();
-                let cmd = t
-                    .replace("--exact ", "")
-                    .replace("{tests}", &words.join(" "));
-                let only = Added {
-                    tests: added.tests.clone(),
-                    exits: vec![],
-                };
-                runs.push((sname.clone(), cmd, only));
-                break;
+        // The suite that can run tests by name, and its command.
+        let by_name = step.suites.iter().find_map(|n| {
+            let s = crate::suites::with_project_test(def.testing.suite(n)?, project_test.as_deref())
+                .ok()?;
+            let t = s.rerun.filter(|t| t.contains("{tests}"))?;
+            Some((n.clone(), t))
+        });
+        let exit_suite = step
+            .suites
+            .iter()
+            .find(|n| n.starts_with("exit-scripts"))
+            .cloned()
+            .unwrap_or_else(|| "exit-scripts".into());
+        let times = by_name
+            .as_ref()
+            .and_then(|(n, _)| d.store.test_medians(&self.project().id, n, None).ok())
+            .unwrap_or_default();
+        let weights = crate::exitcov_job::weights(&|p| std::fs::read_to_string(wt.join(p)).ok());
+        let mut items = vec![];
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
+        // What the merged tree holds: a task parked in an earlier round is still a member, and
+        // its tests are not in this tree.
+        let merged = match crate::newtests::changed_in_range(wt, base, "HEAD") {
+            Ok(a) => a,
+            Err(e) => {
+                let why = format!("the minimum could not read the batch's diff: {e}");
+                self.fail_service(why.clone());
+                r.green = false;
+                r.notes.push(why);
+                return;
+            }
+        };
+        for t in tasks {
+            let Some(w) = self.waits.iter().find(|w| w.task == *t) else {
+                continue;
+            };
+            // The task's own diff, not the batch's: two tasks editing one file each answer for
+            // the tests they changed.
+            let read = git::run(wt, &["merge-base", base, &w.head])
+                .and_then(|mb| crate::newtests::changed_in_range(wt, mb.trim(), &w.head));
+            let mut own = match read {
+                Ok(a) => a,
+                Err(e) => {
+                    let why = format!("the minimum could not read task #{}'s diff: {e}", t.0);
+                    self.fail_service(why.clone());
+                    r.green = false;
+                    r.notes.push(why);
+                    return;
+                }
+            };
+            own.tests.retain(|t| merged.tests.contains(t));
+            own.exits.retain(|p| merged.exits.contains(p));
+            if let Some((suite, _)) = &by_name {
+                for name in own.names() {
+                    // The filter runs every test of this name: they all count.
+                    let tail = format!("::{name}");
+                    let ms: u64 = times
+                        .iter()
+                        .filter(|(k, _)| **k == name || k.ends_with(&tail))
+                        .map(|(_, v)| *v)
+                        .sum();
+                    let timed = times.keys().any(|k| *k == name || k.ends_with(&tail));
+                    items.push(OwnItem {
+                        task: t.0,
+                        suite: suite.clone(),
+                        name,
+                        exit: false,
+                        ms: if timed { ms } else { UNTIMED_TEST_MS },
+                    });
+                }
+            } else if let (false, Some(suite)) = (own.names().is_empty(), step.suites.first()) {
+                let names = own.names().join(", ");
+                r.notes.push(format!(
+                    "task #{}: no suite can run tests by name; owed after the merge: {names}",
+                    t.0
+                ));
+                self.own_owed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((t.0, suite.clone(), names));
+            }
+            for path in own.exits {
+                let stem = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_end_matches(".sh")
+                    .to_string();
+                items.push(OwnItem {
+                    task: t.0,
+                    suite: exit_suite.clone(),
+                    ms: weights.get(&stem).copied().unwrap_or(60).saturating_mul(1000),
+                    name: path,
+                    exit: true,
+                });
             }
         }
-        if !added.exits.is_empty() {
-            let list: Vec<String> = added.exits.iter().map(|e| format!("'{e}'")).collect();
-            let cmd = format!(
-                "for s in {}; do bash \"$s\" || exit 1; done",
-                list.join(" ")
-            );
-            let name = step
-                .suites
-                .iter()
-                .find(|n| n.starts_with("exit-scripts"))
-                .cloned()
-                .unwrap_or_else(|| "exit-scripts".into());
-            runs.push((
-                name,
-                cmd,
-                Added {
-                    tests: vec![],
-                    exits: added.exits.clone(),
+        let (run, mut wait) = if bypass {
+            (vec![], items)
+        } else {
+            fit_own(items, OWN_TESTS_BUDGET_MS)
+        };
+        if !wait.is_empty() {
+            let list: Vec<&str> = wait.iter().map(|i| i.name.as_str()).collect();
+            r.notes.push(format!(
+                "own tests not run ({}), owed after the merge: {}",
+                if bypass {
+                    "the owner passed the minimum"
+                } else {
+                    "over the 10 minute limit"
                 },
+                list.join(", ")
             ));
+        }
+        // One run per task and suite for tests, one per exit script: a red names its owner.
+        let mut runs: BTreeMap<(u64, String, String), Vec<OwnItem>> = BTreeMap::new();
+        for i in run {
+            let script = if i.exit { i.name.clone() } else { String::new() };
+            runs.entry((i.task, i.suite.clone(), script))
+                .or_default()
+                .push(i);
+        }
+        if !runs.is_empty() {
+            self.step(StepId::Fast);
         }
         let members = self.members(def);
         let runs_n = runs.len();
-        for (k, (name, cmd, only)) in runs.into_iter().enumerate() {
-            self.suite_k_of_n(StepId::Fast, k + 1, runs_n, &name);
+        for (k, ((task, suite, script), its)) in runs.into_iter().enumerate() {
+            self.suite_k_of_n(StepId::Fast, k + 1, runs_n, &suite);
+            let names: Vec<String> = its.iter().map(|i| i.name.clone()).collect();
+            let quote = |n: &str| format!("'{}'", n.replace('\'', "'\\''"));
+            let cmd = if script.is_empty() {
+                let Some((_, t)) = &by_name else {
+                    continue;
+                };
+                let words: Vec<String> = names.iter().map(|n| quote(n)).collect();
+                t.replace("--exact ", "")
+                    .replace("{tests}", &words.join(" "))
+            } else {
+                format!("bash {}", quote(&script))
+            };
+            let tree = crate::hostedcheck::tree_key(wt);
+            let done = (tree.clone(), cmd.clone());
+            if self
+                .own_green
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&done)
+            {
+                continue;
+            }
             let spec = crate::hostedcheck::CheckSpec {
-                id_prefix: format!("{prefix}-new-{name}"),
+                id_prefix: format!("{prefix}-own-{task}-{k}"),
                 log_dir: log_dir.to_path_buf(),
                 cmd,
                 build: None,
                 cwd: wt.to_path_buf(),
                 env: vec![],
                 limit: self.project().test_timeout,
-                tree: crate::hostedcheck::tree_key(wt),
+                tree,
                 holds: Default::default(),
-                label: name.clone(),
+                label: suite.clone(),
                 stop: Some({
                     let (d, m) = (d.clone(), members.clone());
                     Arc::new(move || m.forced(&d)) as crate::hostedcheck::StopFn
@@ -12519,60 +12921,103 @@ impl Runner {
                 global: true,
                 reuse_delivered: false,
             };
+            let what = names.join(", ");
+            let owe = || {
+                self.own_owed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((task, suite.clone(), what.clone()));
+            };
             match self.landing_check(def, d, &spec, self.test_step_needs(def, false)) {
-                Ok(o) if o.stopped.is_some() => out.notes.push(format!(
-                    "{name}: the new tests were not run to the end: {}",
-                    o.stopped.unwrap_or_default()
-                )),
-                Ok(o) if o.passed => out.notes.push(format!(
-                    "{name}: the new tests of the skipped tasks pass ({})",
-                    only.describe()
-                )),
-                Ok(o) => {
-                    out.green = false;
-                    out.failed.insert(name.clone());
-                    let bad = crate::newtests::failing_among(&only, &o.full);
-                    // The files that add what failed; every file that adds a test when no
-                    // name can be read.
-                    let blame: Vec<String> = if bad.is_empty() {
-                        only.files()
-                    } else {
-                        only.restricted(
-                            &only
-                                .tests
-                                .iter()
-                                .filter(|(_, n)| bad.contains(n))
-                                .map(|(f, _)| f.clone())
-                                .collect::<Vec<_>>(),
-                        )
-                        .files()
-                    };
-                    let mut lf = self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner());
-                    for f in blame {
-                        if !lf.contains(&f) {
-                            lf.push(f);
-                        }
-                    }
-                    out.notes.push(format!(
-                        "{name}: a test a skipped task adds failed{}\n{}",
-                        if bad.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", bad.join(", "))
-                        },
-                        crate::jobs::tail(&o.output, 15)
+                Ok(o) if o.stopped.is_some() => {
+                    r.notes.push(format!(
+                        "{suite}: own tests of task #{task} were not run to the end, owed after the merge: {}",
+                        o.stopped.unwrap_or_default()
+                    ));
+                    owe();
+                }
+                Ok(o) if o.passed => {
+                    self.own_green
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(done);
+                    r.notes.push(format!(
+                        "{suite}: own tests of task #{task} pass ({what})"
                     ));
                 }
+                // Out of time is not red, unless a test had already failed.
+                Ok(o)
+                    if o.timed_out
+                        && (!script.is_empty()
+                            || crate::rerun::failing_names(&o.full).is_empty()) =>
+                {
+                    r.notes.push(format!(
+                        "{suite}: own tests of task #{task} ran out of time, owed after the merge: {what}"
+                    ));
+                    owe();
+                }
+                Ok(o) => {
+                    let failing: Vec<String> = if script.is_empty() {
+                        crate::rerun::failing_names(&o.full)
+                    } else {
+                        let stem = script.rsplit('/').next().unwrap_or_default();
+                        vec![stem.trim_end_matches(".sh").to_string()]
+                    };
+                    let known = crate::knownred::known_for(&d.store, &suite);
+                    if crate::knownred::all_known(&failing, &known) {
+                        r.notes.push(format!(
+                            "{suite}: own tests of task #{task} are red only in known-red tests: {}",
+                            failing.join(", ")
+                        ));
+                        continue;
+                    }
+                    let only = Added {
+                        tests: names
+                            .iter()
+                            .map(|n| (String::new(), n.clone()))
+                            .collect(),
+                        exits: vec![],
+                    };
+                    let mut bad = if script.is_empty() {
+                        crate::newtests::failing_among(&only, &o.full)
+                    } else {
+                        vec![script.clone()]
+                    };
+                    if bad.is_empty() {
+                        bad = names.clone();
+                    }
+                    let log = crate::jobs::tail(&o.output, 15);
+                    r.green = false;
+                    r.failed.insert(suite.clone());
+                    r.notes.push(format!(
+                        "{suite}: own test of task #{task} failed ({})\n{log}",
+                        bad.join(", ")
+                    ));
+                    self.own_red
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(OwnRed {
+                            task,
+                            suite: suite.clone(),
+                            names: bad,
+                            log,
+                        });
+                }
                 Err(e) => {
-                    let why = format!("{name}: the new tests gave no result: {e}");
+                    let why = format!("{suite}: the own tests gave no result: {e}");
                     self.fail_service(why.clone());
-                    out.green = false;
-                    out.notes.push(why);
-                    return out;
+                    r.green = false;
+                    r.notes.push(why);
+                    return;
                 }
             }
         }
-        out
+        for i in wait.drain(..) {
+            self.own_owed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((i.task, i.suite, i.name));
+        }
     }
 
     /// Every file any member task's diff touches: the only paths a guard's `<path>: <message>`
@@ -12641,6 +13086,7 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) -> crate::suites::OverRun {
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::Always);
         let d = &self.d;
         let mut out = crate::suites::OverRun {
             green: true,
@@ -12925,6 +13371,7 @@ impl Runner {
         log_dir: &Path,
         prefix: &str,
     ) -> crate::suites::OverRun {
+        let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::Always);
         let green = || crate::suites::OverRun {
             green: true,
             failed: BTreeSet::new(),
@@ -13577,6 +14024,7 @@ impl Runner {
             runs: self.member_runs.clone(),
             watch,
             project: self.project().id.clone(),
+            kept: *self.kept.lock().unwrap_or_else(|e| e.into_inner()),
         }))
     }
 
@@ -14147,7 +14595,12 @@ impl Runner {
                 );
                 self.alive(OUTAGE_STEP_S);
             },
-            |s| self.nap(s),
+            // The ladder counts in steps of `OUTAGE_STEP_S`; `outage_step` is what one takes.
+            |s| {
+                let steps = u32::try_from(s / OUTAGE_STEP_S).unwrap_or(u32::MAX);
+                self.d
+                    .wait_for_shutdown(self.d.cfg.outage_step.saturating_mul(steps));
+            },
         );
         self.d.landing.clear(self.pid, &key);
         pushed.map_err(|e| {
@@ -15731,6 +16184,7 @@ impl Runner {
         );
         leg.dropped = self.dropped.clone();
         leg.stopped = self.stopped.clone();
+        leg.own_green = self.own_green.clone();
         leg.batch_id.store(
             self.batch_id.load(std::sync::atomic::Ordering::SeqCst),
             std::sync::atomic::Ordering::SeqCst,
@@ -15753,8 +16207,11 @@ impl Runner {
         std::thread::Builder::new()
             .name(format!("fix-race-b{}", inputs.batch_id))
             .spawn(move || {
-                leg.race_leg(&inputs, &c);
-                c.finish();
+                let d = leg.d.clone();
+                crate::bg::guarded(&d, "the fix leg of a race", || c.finish(), || {
+                    leg.race_leg(&inputs, &c);
+                    c.finish();
+                });
             })
             .map_err(|e| e.to_string())?;
         Ok(RaceLeg {
@@ -17693,6 +18150,72 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
+    }
+
+    /// The run a rerun's green rests on (decision 2625): nothing lands on a filtered run alone.
+    /// When the failing tests passed alone (`alone_green`) and the logs name their binaries,
+    /// those binaries whole; else the suites of `rerun` whole. The run, and the batch note's
+    /// line for when it is green. `round` is the round's run prefix (`b12-r1`).
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_rerun(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        rerun: &[String],
+        alone_green: bool,
+        wt: &Path,
+        base: &str,
+        log_dir: &Path,
+        round: &str,
+        run_key: &str,
+    ) -> (crate::suites::OverRun, String) {
+        let batch_id = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let red = vr.failed.iter().cloned().collect::<Vec<_>>().join(", ");
+        let narrow = if alone_green {
+            self.narrow_rerun(def, vr, log_dir)
+        } else {
+            None
+        };
+        match &narrow {
+            Some(n) => {
+                self.say(&format!(
+                    "batch #{batch_id}: the failing tests pass alone; rerunning {} test binary(ies) ({}) instead of the whole suite",
+                    n.binaries,
+                    n.flags.join("; ")
+                ));
+                *self.cut_rest.lock().unwrap_or_else(|e| e.into_inner()) = n.cut.clone();
+                let _cut_guard = CutGuard(&self.cut_rest);
+                let r = self.verify_kept(
+                    &n.def,
+                    rerun,
+                    wt,
+                    base,
+                    log_dir,
+                    &format!("{round}xb"),
+                    run_key,
+                    &format!("rerun-bin|{}|{}", rerun.join(","), n.flags.join(";")),
+                );
+                let note = format!(
+                    "{red} was red once and green on rerun of binaries: rerun of {} binary(ies) ({}); every other test binary of run {round} passed on this tree and is credited",
+                    n.binaries,
+                    n.flags.join("; ")
+                );
+                (r, note)
+            }
+            None => {
+                let r = self.verify_kept(
+                    def,
+                    rerun,
+                    wt,
+                    base,
+                    log_dir,
+                    &format!("{round}x"),
+                    run_key,
+                    &format!("rerun|{}", rerun.join(",")),
+                );
+                (r, format!("{red} was red once and green on a rerun"))
+            }
+        }
     }
 
     /// The rerun of only the test binaries that held the failing tests (#2875): for every red
@@ -21229,6 +21752,22 @@ mod tests {
     }
 
     #[test]
+    fn own_tests_are_fitted_quickest_first_up_to_the_budget() {
+        let item = |name: &str, ms: u64| super::OwnItem {
+            task: 1,
+            suite: "alpha".into(),
+            name: name.into(),
+            exit: false,
+            ms,
+        };
+        let names = |v: &[super::OwnItem]| v.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+        let (run, wait) =
+            super::fit_own(vec![item("slow", 500), item("quick", 100), item("mid", 400)], 500);
+        assert_eq!(names(&run), ["quick", "mid"]);
+        assert_eq!(names(&wait), ["slow"]);
+    }
+
+    #[test]
     fn a_batch_is_all_immune_only_when_every_task_is() {
         assert!(super::batch_all_immune(&[true, true]));
         assert!(!super::batch_all_immune(&[true, false]));
@@ -21246,6 +21785,10 @@ mod tests {
                 e(
                     "clients/features.toml",
                     &["client-conformance", "swift-clients"],
+                ),
+                e(
+                    "clients/tokens.toml",
+                    &["client-conformance", "cargo-workspace", "swift-clients"],
                 ),
             ],
             overrides: vec![],
@@ -21282,11 +21825,17 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_exit_script_features_or_a_crate_path_is_the_rust_lane() {
+    fn a_features_toml_edit_with_client_code_is_the_clients_lane() {
+        let paths = ["clients/swift/App.swift", "clients/features.toml"];
+        assert_eq!(lane(&paths, &[]), plan::Lane::Clients);
+    }
+
+    #[test]
+    fn an_edited_exit_script_tokens_or_a_crate_path_is_the_rust_lane() {
         let own = ["docs/stages/s1.md", "scripts/exit/s1.sh"];
         for extra in [
             "scripts/exit/s9.sh",
-            "clients/features.toml",
+            "clients/tokens.toml",
             "crates/core/src/a.rs",
         ] {
             let mut paths = vec!["clients/swift/App.swift", extra];
