@@ -177,6 +177,31 @@ pub fn refused_effort_fallback(msg: &str, asked: &str) -> Option<String> {
         .map(|r| EFFORT_SCALE[r].to_string())
 }
 
+/// The model in the last `turn_context` line of a session file. `None` when the file cannot be
+/// read, holds no such line, or that line names none.
+fn last_model(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let turn = text.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        (v["type"] == "turn_context").then_some(v)
+    })?;
+    turn["payload"]["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(String::from)
+}
+
+/// What a session that may write is told about its commit messages; `name` is the trailer's
+/// author, the model that runs or `Codex` when that is unknown.
+fn commit_instruction(name: &str) -> String {
+    format!(
+        "End every git commit message you write, merge commits included, with the line \
+         `Co-Authored-By: {name} <noreply@openai.com>` in the same trailer block as \
+         `Signed-off-by`. Keep the trailers already there, never add the same line twice, and \
+         do not rewrite existing commits to add it."
+    )
+}
+
 /// What a retry of a refused session repeats.
 enum Again {
     Start,
@@ -412,6 +437,51 @@ impl CodexAdapter {
         self.unlisted_note(spec.model.as_deref()?)
     }
 
+    /// The model to pass with `-m` and the model that runs, for a new session or (`thread`) a
+    /// resumed one. A resumed thread with no usable model keeps its own, read from its session
+    /// file; a new one gets the catalogue's first offered. `None` when unknown.
+    fn models_of(
+        &self,
+        spec: &SessionSpec,
+        thread: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        // A claude model name never reaches this CLI (task 2961).
+        let chosen = spec
+            .model
+            .as_ref()
+            .filter(|m| self.unlisted_note(m).is_none())
+            .cloned();
+        if chosen.is_some() {
+            return (chosen.clone(), chosen);
+        }
+        match thread {
+            Some(id) => {
+                let ran = self
+                    .home()
+                    .and_then(|h| session_file(&h.join("sessions"), id))
+                    .and_then(|f| last_model(&f));
+                (None, ran)
+            }
+            None => {
+                let first = self
+                    .catalogue()
+                    .and_then(|c| c.iter().find(|i| i.offered).map(|i| i.slug.clone()));
+                (first.clone(), first)
+            }
+        }
+    }
+
+    /// The catalogue's display name of `slug`, or the slug when it is not listed.
+    fn display_name(&self, slug: &str) -> String {
+        self.catalogue()
+            .and_then(|c| {
+                c.iter()
+                    .find(|i| i.slug == slug)
+                    .map(|i| i.display_name.clone())
+            })
+            .unwrap_or_else(|| slug.to_string())
+    }
+
     /// The effort the session's model does take instead of the asked one, from the catalogue.
     /// The model is the chosen one, or the CLI's default (the first offered) when none passes.
     /// `None` when nothing needs to move or the catalogue does not know the model.
@@ -485,6 +555,7 @@ impl CodexAdapter {
                 args.extend(["--add-dir".into(), d.display().to_string()]);
             }
         }
+        let (pass, runs) = self.models_of(spec, resume.map(|(id, _)| id));
         let mut cfg = |k: &str, v: String| args.extend(["-c".into(), format!("{k}={v}")]);
         cfg("approval_policy", toml_str("never"));
         if let Some(m) = self.effort_for(spec).or_else(|| spec.effort.clone()) {
@@ -527,11 +598,16 @@ impl CodexAdapter {
             "mcp_servers.mason.tool_timeout_sec",
             spec.tool_timeout.as_secs().max(1).to_string(),
         );
-        if let Some(m) = &spec.model {
-            // A claude model name never reaches this CLI: it runs its default (task 2961).
-            if self.unlisted_note(m).is_none() {
-                args.extend(["-m".into(), m.clone()]);
-            }
+        // Not part of the prompt: on a resume stdin stays the note alone.
+        if !read_only {
+            let name = runs.map_or_else(|| "Codex".into(), |m| self.display_name(&m));
+            cfg(
+                "developer_instructions",
+                toml_str(&commit_instruction(&name)),
+            );
+        }
+        if let Some(m) = pass {
+            args.extend(["-m".into(), m]);
         }
         let stdin = match resume {
             Some((id, note)) => {
@@ -1914,7 +1990,13 @@ mod tests {
             "{note}"
         );
         let c = a.build_command(&sp, None).unwrap();
-        assert!(!c.args.iter().any(|x| x == "-m"), "{:?}", c.args);
+        // The typo never reaches the CLI; the catalogue's first runs instead.
+        assert!(!c.args.iter().any(|x| x == "gpt-typo"), "{:?}", c.args);
+        assert!(
+            c.args.join(" ").contains("-m gpt-6.3-astra"),
+            "{:?}",
+            c.args
+        );
         // Without a catalogue only the family rule applies.
         assert!(adapter().foreign_note(&sp).is_none());
     }
@@ -1948,5 +2030,92 @@ mod tests {
         assert_eq!(ids, ["seven_day", "five_hour"]);
         assert!(m.utilization && !m.overage && !m.spend);
         assert!(a.usage_model(BillingKind::Api).windows.is_empty());
+    }
+
+    /// The `developer_instructions` argument, when there is one.
+    fn instruction(c: &AgentCommand) -> Option<&str> {
+        c.args
+            .iter()
+            .find_map(|a| a.strip_prefix("developer_instructions="))
+    }
+
+    /// Whether the command tells the session to sign as `name`.
+    fn names(c: &AgentCommand, name: &str) -> bool {
+        let line = format!("`Co-Authored-By: {name} <noreply@openai.com>`");
+        instruction(c).is_some_and(|t| t.contains(&line))
+    }
+
+    fn model_arg(c: &AgentCommand) -> Option<&str> {
+        let at = c.args.iter().position(|a| a == "-m")?;
+        c.args.get(at + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn a_writing_session_is_told_to_name_its_chosen_model() {
+        let (_d, a) = with_catalogue();
+        let mut sp = spec(StepKind::Develop);
+        sp.model = Some("gpt-6-luna".into());
+        for resume in [None, Some(("thr-9", "carry on"))] {
+            let c = a.build_command(&sp, resume).unwrap();
+            assert_eq!(model_arg(&c), Some("gpt-6-luna"));
+            assert!(names(&c, "GPT-6-Luna"), "{:?}", c.args);
+        }
+        // Without a catalogue the slug is the name.
+        sp.model = Some("gpt-5-codex".into());
+        let c = adapter().build_command(&sp, None).unwrap();
+        assert!(names(&c, "gpt-5-codex"), "{:?}", c.args);
+    }
+
+    #[test]
+    fn with_no_model_the_catalogues_first_is_passed_and_named() {
+        let (_d, a) = with_catalogue();
+        for model in [None, Some("opus")] {
+            for step in [StepKind::Develop, StepKind::Explore] {
+                let mut sp = spec(step);
+                sp.model = model.map(String::from);
+                let c = a.build_command(&sp, None).unwrap();
+                assert_eq!(model_arg(&c), Some("gpt-6.3-astra"), "{model:?}");
+                assert_eq!(names(&c, "GPT-6.3-Astra"), step == StepKind::Develop);
+                assert_eq!(a.foreign_note(&sp).is_some(), model.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_resume_names_the_threads_own_model() {
+        let (d, a) = with_catalogue();
+        let day = d.path().join("sessions/2026/12/12");
+        std::fs::create_dir_all(&day).unwrap();
+        let turn = |m: &str| format!(r#"{{"type":"turn_context","payload":{{"model":"{m}"}}}}"#);
+        std::fs::write(
+            day.join(format!("rollout-2026-12-12T22-33-10-{THREAD}.jsonl")),
+            [turn("gpt-6.2-sol"), turn("gpt-6-luna"), "junk".into()].join("\n"),
+        )
+        .unwrap();
+        let mut sp = spec(StepKind::Develop);
+        sp.model = None;
+        let c = a.build_command(&sp, Some((THREAD, "carry on"))).unwrap();
+        assert!(names(&c, "GPT-6-Luna"), "{:?}", c.args);
+        assert_eq!(model_arg(&c), None);
+        assert_eq!(c.stdin, "carry on");
+    }
+
+    #[test]
+    fn an_unknown_model_is_named_codex() {
+        let mut sp = spec(StepKind::Develop);
+        sp.model = None;
+        for resume in [None, Some((THREAD, "carry on"))] {
+            let c = adapter().build_command(&sp, resume).unwrap();
+            assert!(names(&c, "Codex"), "{:?}", c.args);
+            assert_eq!(model_arg(&c), None);
+        }
+    }
+
+    #[test]
+    fn a_read_only_session_gets_no_commit_instruction() {
+        let c = adapter()
+            .build_command(&spec(StepKind::Explore), None)
+            .unwrap();
+        assert_eq!(instruction(&c), None, "{:?}", c.args);
     }
 }

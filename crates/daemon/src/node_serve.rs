@@ -1256,10 +1256,14 @@ pub async fn start(d: Arc<Daemon>) -> std::io::Result<u16> {
     d.node.jobs.resume_removals();
     d.node.jobs.resume(&d);
     spawn_upkeep(&d);
-    let app = router(d.clone());
+    let app = router(d.clone()).layer(axum::middleware::from_fn_with_state(
+        d.clone(),
+        crate::loop_label::label_request,
+    ));
     tracing::info!(port, bind = ?d.cfg.node.bind, "masond serving as a node (TLS, paired coordinators only)");
     for listener in listeners {
-        tokio::spawn(serve(listener, acceptor.clone(), app.clone()));
+        let server = serve(listener, acceptor.clone(), app.clone());
+        tokio::spawn(crate::loop_label::labelled(d.clone(), "node-accept", server));
     }
     Ok(port)
 }
@@ -1281,11 +1285,19 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/node/jobs/{id}/ack", post(job_ack))
         .route(RUNTIME_ROUTE, put(runtime_put))
         .layer(axum::middleware::from_fn_with_state(d.clone(), guard))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d.clone());
     Router::new()
         .route("/node-pair", post(pair_retired))
         .route("/node-pair/start", post(pair_start))
         .route("/node-pair/finish", post(pair_finish))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d)
         .merge(guarded)
 }
