@@ -24,6 +24,7 @@ use crate::batch_red_tests::{self as red_tests, Run as TestRun};
 use crate::daemon::{now_ms, Daemon};
 use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
+use crate::landing_base_first;
 use crate::landing_triage;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
@@ -7332,6 +7333,8 @@ impl Runner {
         let mut carry: Option<SplitCarry> = None;
         // What the last such round's re-check ran, or why it ran the whole pick, for the note.
         let mut recheck_note = String::new();
+        // What the base check before the cause hunt read (#3568).
+        let mut base_note = String::new();
         // Tasks that landed ahead of the rest of a red batch (#1396), and what to say of them.
         let mut early_ids: Vec<u64> = vec![];
         let mut early_commits: Vec<String> = vec![];
@@ -8078,10 +8081,10 @@ impl Runner {
             let mut base_excused = false;
             // Triage before the batch is called red (#3554): a failing test that passes when
             // rerun alone was flaky, and one in the known-red ledger is red at the base too.
-            // Neither holds the queue in "finding the cause"; only a red that reproduced and is
-            // not known at the base does. The verify run already made its base run: a test red at
-            // the merge base is excused there. A pass alone is confirmed as the ladder's
-            // `rerun-failed` confirms it (decision 2625), and that rung is then not run again.
+            // Neither holds the queue in "finding the cause". A red that reproduced and is not in
+            // the ledger is run at the base first (#3568); only one not red there the same way
+            // does. A pass alone is confirmed as the ladder's `rerun-failed` confirms it
+            // (decision 2625), and that rung is then not run again.
             let mut triaged = false;
             if !vr.green
                 && !force
@@ -8124,6 +8127,30 @@ impl Runner {
                         }
                     }
                     let mut t = landing_triage::triage(d, &vr.failing, &still, &errors);
+                    let unexplained = landing_base_first::unexplained(&t.real, &still);
+                    if !unexplained.is_empty() {
+                        let members: Vec<u64> = active.iter().map(|a| a.id).collect();
+                        let found = self.base_first(
+                            &def,
+                            &unexplained,
+                            &errors,
+                            &members,
+                            &int_wt,
+                            &int_branch,
+                            &asm,
+                            &log_dir,
+                            batch_id,
+                            rounds,
+                        );
+                        if let Some(e) = self.take_service_error() {
+                            break Err(e);
+                        }
+                        if let Some(found) = found {
+                            t.excuse(&found.excused);
+                            base_note = found.note();
+                            self.say(&format!("batch #{batch_id}: {base_note}"));
+                        }
+                    }
                     let mut confirmed = None;
                     if !t.batch_red() && t.flaky_count() > 0 {
                         let rerun: Vec<String> = vr.failed.iter().cloned().collect();
@@ -8182,6 +8209,9 @@ impl Runner {
                     });
                     if t.batch_red() {
                         vr.notes.push(t.note());
+                        if !base_note.is_empty() {
+                            vr.notes.push(base_note.clone());
+                        }
                     } else if !t.clears(confirmed.is_some(), stopped_early) {
                         vr.notes.push(format!(
                             "{}; the suite stopped at its first failing binary, so the rest is unproven and the batch stays red",
@@ -8246,6 +8276,13 @@ impl Runner {
                     format!("{outside_note}; {note}")
                 };
             }
+            if !base_note.is_empty() && !note.contains(&base_note) {
+                note = if note.is_empty() {
+                    base_note.clone()
+                } else {
+                    format!("{note}; {base_note}")
+                };
+            }
             // And what the round after it re-checked (#2262).
             if !recheck_note.is_empty() && !note.contains(&recheck_note) {
                 note = if note.is_empty() {
@@ -8263,12 +8300,17 @@ impl Runner {
                     &landed,
                     &parked,
                     &format!(
-                        "{}{}",
+                        "{}{}{}",
                         vr.failed.iter().cloned().collect::<Vec<_>>().join(", "),
                         if vr.only_unfinished() {
                             format!(" ({TIMED_OUT_ONCE})")
                         } else {
                             String::new()
+                        },
+                        if base_note.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; {base_note}")
                         }
                     ),
                     &asm.head,
@@ -10583,6 +10625,13 @@ impl Runner {
         } else {
             format!("{early_note}; {final_note}")
         };
+        // What the base check read stays in the note however the search ended (#3568).
+        let final_note = if base_note.is_empty() || final_note.contains(&base_note) {
+            final_note
+        } else {
+            // Ahead of the search's own account, which can be long enough to be cut.
+            format!("{base_note}; {final_note}")
+        };
         let final_note = if assemble_note.is_empty() || final_note.contains(&assemble_note) {
             final_note
         } else {
@@ -12139,6 +12188,85 @@ impl Runner {
             self.heed_network(&r);
             r
         })
+    }
+
+    /// Run `asked`, the reproduced reds no ledger entry explains, at the batch's base before
+    /// any cause is searched for (#3568): those tests alone, on any free runner, and once more
+    /// for what the first run could not judge. The integration worktree is put back on the
+    /// batch's tree. `None` when the batch stopped under it: nothing is recorded then.
+    #[allow(clippy::too_many_arguments)]
+    fn base_first(
+        &self,
+        def: &mason_definition::Definition,
+        asked: &landing_triage::Named,
+        errors: &landing_triage::Errors,
+        members: &[u64],
+        wt: &Path,
+        branch: &str,
+        asm: &Assembled,
+        log_dir: &Path,
+        batch_id: u64,
+        round: usize,
+    ) -> Option<landing_base_first::Outcome> {
+        let mut reading = landing_base_first::Reading::default();
+        // A tree a check has changed is not moved: the base stays unread.
+        let clean = git::rev_parse(wt, "HEAD").is_ok_and(|h| h == asm.head)
+            && git::run(wt, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty());
+        if clean {
+            let n: usize = asked.values().map(Vec::len).sum();
+            self.say(&format!(
+                "batch #{batch_id}: running the {n} unexplained red test(s) at the base"
+            ));
+            match git::run(wt, &["checkout", "--detach", "--force", &asm.base_tip]) {
+                Ok(_) => {
+                    for attempt in 1..=2 {
+                        let left = reading.unread(asked);
+                        if left.is_empty() || self.forced() {
+                            break;
+                        }
+                        let r = self.run_alone(
+                            def,
+                            &left,
+                            wt,
+                            log_dir,
+                            &format!("b{batch_id}-r{round}base{attempt}"),
+                            true,
+                            true,
+                        );
+                        reading.take(&left, &r.test_report);
+                    }
+                }
+                Err(e) => tracing::warn!(batch = batch_id, %e, "could not check out the base"),
+            }
+            if let Err(e) = crate::fixagent::restore(wt, branch, &asm.head) {
+                self.fail_service(e);
+                return None;
+            }
+        }
+        if self.forced() {
+            return None;
+        }
+        let found = landing_base_first::settle(
+            &self.d,
+            &landing_base_first::Checked {
+                project: self.pid,
+                project_name: &self.project().id,
+                base: &asm.base_tip,
+                members,
+            },
+            asked,
+            &reading,
+            errors,
+        );
+        let excused: landing_triage::Named = found
+            .excused
+            .iter()
+            .map(|(s, t)| (s.clone(), t.iter().map(|(t, _)| t.clone()).collect()))
+            .collect();
+        red_tests::based(&self.d.store, batch_id, &excused, "red");
+        red_tests::based(&self.d.store, batch_id, &found.different, "red_different");
+        red_tests::based(&self.d.store, batch_id, &found.green, "green");
+        Some(found)
     }
 
     /// The batch's tasks, for what the owner does to them while it verifies.
@@ -14267,6 +14395,7 @@ impl Runner {
                 reds: serde_json::from_value(v["test_report"]["reds"].clone()).unwrap_or_default(),
                 passes: serde_json::from_value(v["test_report"]["passes"].clone())
                     .unwrap_or_default(),
+                ..Default::default()
             },
         };
         self.ev.floor_red.store(
