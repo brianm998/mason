@@ -3209,6 +3209,8 @@ pub enum CiKind {
         status: String,
         /// Cancels a run MASON stops waiting on; optional.
         cancel: Option<String>,
+        /// Reruns the failed jobs of a run; optional.
+        rerun: Option<String>,
         cwd: PathBuf,
     },
     /// Jenkins: a parameterised job taking `REF` and `SHA`.
@@ -3514,6 +3516,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
                 trigger: need(t, "ci", "trigger")?,
                 status: need(t, "ci", "status")?,
                 cancel: get(t, "cancel"),
+                rerun: get(t, "rerun"),
                 cwd: get(t, "cwd").map_or_else(|| PathBuf::from("."), PathBuf::from),
             },
             "jenkins" => CiKind::Jenkins {
