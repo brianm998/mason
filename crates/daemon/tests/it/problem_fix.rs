@@ -504,3 +504,265 @@ fn failed_task_route_strong_is_a_repair_at_that_tier() {
         "{log:?}"
     );
 }
+
+// ---- task 3815: a red base's recommendation is applied without asking -------------------------
+
+/// The CI freeze's words: they make the red base's key and name the red workflow.
+const RED: &str = "cargo-workspace/test red on main";
+
+/// A CI whose base runs are fixed, remembering what was run again.
+struct Runs {
+    runs: Vec<mason_adapters::github::ActionsRun>,
+    reran: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl mason_daemon::ci_watch::Source for Runs {
+    fn runs(&self, _branch: &str) -> Result<Vec<mason_adapters::github::ActionsRun>, String> {
+        Ok(self.runs.clone())
+    }
+    fn jobs(&self, _run: u64) -> Result<Vec<mason_adapters::github::ActionsJob>, String> {
+        Ok(vec![])
+    }
+    fn log_tail(&self, _job: u64) -> Option<String> {
+        None
+    }
+    fn rerun_failed(&self, run: u64) -> Result<(), String> {
+        self.reran.lock().unwrap().push(run);
+        Ok(())
+    }
+}
+
+/// Freeze the base for its own CI and give the problem's key.
+fn red_base(r: &R, reason: &str) -> String {
+    r.d.store.set_ci_freeze("scratch", reason, None, 1000).unwrap();
+    diagproblem::current(&r.d, "scratch")
+        .into_iter()
+        .find(|p| p.kind == "red_base")
+        .expect("the red base is a problem")
+        .key
+}
+
+/// A card's arguments with one recommended option (and one the owner could pick).
+fn answer_with(first: Value) -> Value {
+    let mut first = first;
+    first["label"] = json!("Do it");
+    first["recommended"] = json!(true);
+    json!({
+        "summary": "1. The base is red.",
+        "quote": "The red base branch",
+        "cause": "code_defect",
+        "evidence_lines": ["the base is red"],
+        "options": [first,
+            {"label": "Leave it", "recommended": false, "action": "dismiss", "reason": "known"}]
+    })
+}
+
+fn fix_of(plan: &str, file: &str) -> Value {
+    json!({"action": "fix", "route_hint": "deep", "route_why": "small",
+           "parts": [{"title": "Fix the base", "plan": plan, "files": [file], "tests": ["a_test"]}]})
+}
+
+/// A card that waits, as one stored before anything looked at it.
+fn waiting(r: &R, key: &str, first: Value) -> u64 {
+    let mut a = answer_with(first);
+    a["kind"] = json!("problem");
+    a["key"] = json!(key);
+    a["project"] = json!("scratch");
+    a["tasks"] = json!([]);
+    r.d.store
+        .add_diagnosis(0, "problem", &a.to_string(), "pending", mason_daemon::daemon::now_ms(), 0)
+        .unwrap()
+}
+
+fn row_of(r: &R, id: u64) -> (String, Value) {
+    let row = r.d.store.diagnoses(Some(0)).unwrap().into_iter().find(|x| x.id == id).unwrap();
+    (row.status, serde_json::from_str(&row.args).unwrap())
+}
+
+#[test]
+fn a_recommended_fix_of_a_red_base_is_filed_urgent_without_the_owner() {
+    let r = rig(
+        |rec| gated(rec, answer_with(fix_of("change x.rs so the build passes", "x.rs"))),
+        false,
+    );
+    let key = red_base(&r, RED);
+    let top = r.top();
+    let id = diagproblem::start(&r.d, &key, false).unwrap();
+    std::fs::write(r.rec.path().join("go"), "").unwrap();
+    wait_for("the fix applied", 180, || row_of(&r, id).0 == "applied");
+    let filed = r.filed_since(top);
+    assert_eq!(filed.len(), 1, "{filed:?}");
+    assert!(filed[0].explored);
+    assert_eq!(filed[0].priority, Priority::Urgent);
+    assert_eq!(filed[0].trust, TrustSource::OwnerAgent);
+    assert!(filed[0].body.contains("mason-red-fix:"), "the gate is red: {}", filed[0].body);
+    assert!(model_of(&r.overrides(&filed[0])).is_none(), "the tasks route, never a tier");
+    let a = row_of(&r, id).1;
+    assert_eq!(a["answered"]["by"], "mason", "{a}");
+    assert_eq!(a["answered"]["option"], "Do it", "{a}");
+    assert!(a["answered"]["at"].as_u64().is_some(), "{a}");
+    let log = r.d.store.interventions(0).unwrap();
+    assert!(
+        log.iter().any(|i| i.kind == "problem_answered" && i.who == "daemon" && i.detail.contains(&key)),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn a_recommended_rerun_reruns_the_run_the_problem_names_once() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let run = |id: u64, workflow: &str, at: u64| mason_adapters::github::ActionsRun {
+        id,
+        workflow: workflow.into(),
+        sha: "0123456789".into(),
+        url: String::new(),
+        created_ms: at,
+        conclusion: Some("failure".into()),
+        event: "push".into(),
+    };
+    let reran = Arc::new(std::sync::Mutex::new(Vec::new()));
+    diagcause::set_source(
+        &r.d,
+        Arc::new(Runs {
+            // Run 9 is newer but of a workflow the problem does not name; run 5 was replaced.
+            runs: vec![run(9, "lint", 30), run(7, "cargo-workspace", 20), run(5, "cargo-workspace", 10)],
+            reran: reran.clone(),
+        }),
+    );
+    let key = red_base(&r, RED);
+    let first = waiting(&r, &key, json!({"action": "rerun_ci"}));
+    diagproblem::pass(&r.d);
+    assert_eq!(row_of(&r, first).0, "applied", "{}", row_of(&r, first).1);
+    assert_eq!(*reran.lock().unwrap(), vec![7]);
+    // The same problem again: it was rerun once.
+    let again = waiting(&r, &key, json!({"action": "rerun_ci"}));
+    diagproblem::pass(&r.d);
+    assert_eq!(row_of(&r, again).0, "applied");
+    assert_eq!(*reran.lock().unwrap(), vec![7]);
+    // A problem whose run has been replaced: nothing is done, and it says so.
+    let key = red_base(&r, "cargo-workspace/other red on main");
+    let old = waiting(&r, &key, json!({"action": "rerun_ci"}));
+    let mut a = row_of(&r, old).1;
+    a["run"] = json!(5);
+    r.d.store.set_diagnosis_args(old, &a.to_string()).unwrap();
+    diagproblem::pass(&r.d);
+    assert_eq!(*reran.lock().unwrap(), vec![7]);
+    let log = r.d.store.interventions(0).unwrap();
+    assert!(log.iter().any(|i| i.detail.contains("rerun or replaced")), "{log:?}");
+}
+
+#[test]
+fn a_fix_naming_a_protected_path_waits_for_the_owner() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let key = red_base(&r, RED);
+    let top = r.top();
+    let ids = [
+        waiting(&r, &key, fix_of("change it", "crates/daemon/src/protect.rs")),
+        waiting(&r, &key, fix_of("edit .mason/landing.toml so it passes", "x.rs")),
+        waiting(&r, &key, fix_of("Raise the step timeout.", "x.rs")),
+        waiting(&r, &key, json!({"action": "land_now"})),
+        waiting(&r, &key, json!({"action": "file_task", "project": "elsewhere",
+                                  "title": "Fix it", "body": "Make it green."})),
+    ];
+    diagproblem::pass(&r.d);
+    for id in ids {
+        let (status, a) = row_of(&r, id);
+        assert_eq!(status, "pending", "{a}");
+        assert!(a["auto"]["left"].is_string(), "{a}");
+    }
+    assert!(r.filed_since(top).is_empty());
+}
+
+#[test]
+fn a_release_problem_is_never_applied_by_itself() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let top = r.top();
+    let id = waiting(&r, &r.key, fix_of("change x.rs", "x.rs"));
+    diagproblem::pass(&r.d);
+    let (status, a) = row_of(&r, id);
+    assert_eq!(status, "pending", "{a}");
+    assert_eq!(a["auto"]["left"], "it is not a red base", "{a}");
+    assert!(r.filed_since(top).is_empty());
+}
+
+#[test]
+fn wait_for_an_open_task_reads_fixing() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let t = file_task(&r.d, "The fix");
+    let key = red_base(&r, RED);
+    let id = waiting(&r, &key, json!({"action": "wait_for", "task": t.0}));
+    diagproblem::pass(&r.d);
+    let (status, a) = row_of(&r, id);
+    assert_eq!(status, "applied", "{a}");
+    assert_eq!(a["fixed"], json!([t.0]), "{a}");
+    let p = diagproblem::current(&r.d, "scratch").into_iter().find(|p| p.key == key).unwrap();
+    assert_eq!((p.fix_state.as_str(), p.fix_task), ("fixing", t.0));
+}
+
+#[test]
+fn an_open_fix_stops_a_second_one_after_a_landing() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    let key = red_base(&r, RED);
+    let top = r.top();
+    waiting(&r, &key, fix_of("change x.rs", "x.rs"));
+    diagproblem::pass(&r.d);
+    assert_eq!(r.filed_since(top).len(), 1);
+    // A landing moved the key: the same red reads as a new problem.
+    let next = red_base(&r, "cargo-workspace/test red on main again");
+    assert_ne!(key, next);
+    let refused = diagproblem::start(&r.d, &next, false).unwrap_err();
+    assert!(refused.why.contains("fixing the red base"), "{refused:?}");
+    let second = waiting(&r, &next, fix_of("change y.rs", "y.rs"));
+    diagproblem::pass(&r.d);
+    assert_eq!(row_of(&r, second).0, "pending", "{}", row_of(&r, second).1);
+    assert_eq!(r.filed_since(top).len(), 1);
+}
+
+#[test]
+fn a_waiting_card_whose_problem_is_gone_is_dismissed() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    red_base(&r, RED);
+    let id = waiting(&r, "base:scratch:gone", fix_of("change x.rs", "x.rs"));
+    // And a session that a restart lost.
+    let lost = r
+        .d
+        .store
+        .add_diagnosis(
+            0,
+            "problem",
+            &json!({"kind": "problem", "key": "base:scratch:lost", "project": "scratch"}).to_string(),
+            "running",
+            1,
+            0,
+        )
+        .unwrap();
+    let top = r.top();
+    diagproblem::pass(&r.d);
+    let (status, a) = row_of(&r, id);
+    assert_eq!(status, "dismissed", "{a}");
+    assert_eq!(a["reason"], "no longer a problem", "{a}");
+    assert_eq!(row_of(&r, lost).0, "none");
+    assert!(r.filed_since(top).is_empty());
+}
+
+#[test]
+fn the_switch_leaves_every_card_to_the_owner() {
+    let r = rig(|_| json!([{"sh": "true"}]), false);
+    std::fs::write(
+        r.d.cfg.config_dir.join("daemon.toml"),
+        "[diagnose]\napply_base_fixes = false\n",
+    )
+    .unwrap();
+    let key = red_base(&r, RED);
+    let top = r.top();
+    let ids = [
+        waiting(&r, &key, fix_of("change x.rs", "x.rs")),
+        waiting(&r, "base:scratch:gone", fix_of("change x.rs", "x.rs")),
+    ];
+    diagproblem::pass(&r.d);
+    for id in ids {
+        assert_eq!(row_of(&r, id).0, "pending");
+    }
+    assert!(r.filed_since(top).is_empty());
+    assert_eq!(diagproblem::limits(&r.d), (6, 2), "the limits still read beside the switch");
+}
