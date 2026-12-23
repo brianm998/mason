@@ -690,10 +690,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
         // task or project sets it or follows the global mode. Plain `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
-        fallback_local: !crate::place::coordinator_only(d)
-            && crate::place::task_choice(d, task)
-                .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-                == crate::place::Mode::FavorRemote,
+        fallback_local: falls_back_here(d, project, task),
         spill_after: None,
         node_move: None,
         local_room: None,
@@ -712,6 +709,37 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         on_poll: None,
         owner_tag: coordinator_tag(&d.cfg.data_dir),
     })
+}
+
+/// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
+pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    !crate::place::coordinator_only(d)
+        && crate::place::task_choice(d, task)
+            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
+            == crate::place::Mode::FavorRemote
+}
+
+/// A flexible request for the runners of a sharded run. Where the run cannot come back to this
+/// machine, a grant under [`min_shards`] of them is of no use (the run would only give it back
+/// and wait), so the request is not granted fewer (#3714). Where it can, one unit is still
+/// taken: the run then goes on this machine.
+pub fn flexible_runners(
+    d: &Daemon,
+    project: &str,
+    task: Option<mason_core::TaskId>,
+    needs: mason_scheduler::Needs,
+) -> mason_scheduler::Needs {
+    let shards = needs
+        .amounts
+        .get(mason_scheduler::GHA)
+        .copied()
+        .unwrap_or(0);
+    let needs = needs.flexible();
+    if falls_back_here(d, project, task.map(|t| t.0)) {
+        needs
+    } else {
+        needs.at_least(min_shards(shards))
+    }
 }
 
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
@@ -5016,7 +5044,11 @@ pub fn suite_pool_needs(
     match run_place(d, project, task, Some(suite), &suite.command, Kind::Suite) {
         RunPlace::GitHub { units, .. } => {
             let n = with_units(needs, units);
-            Some(if flexible { n.flexible() } else { n })
+            Some(if flexible {
+                flexible_runners(d, project, task, n)
+            } else {
+                n
+            })
         }
         RunPlace::Node { units, .. } => Some(with_units(needs, units)),
         RunPlace::Local => None,
@@ -5084,7 +5116,7 @@ pub fn with_units(
             .filter(|(k, _)| survives_placement(k))
             .map(|(k, v)| (k.clone(), *v))
             .collect(),
-        flex: false,
+        ..Default::default()
     };
     for (k, v) in units {
         let have = out.amounts.entry(k).or_insert(0);
