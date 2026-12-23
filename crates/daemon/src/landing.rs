@@ -749,6 +749,52 @@ pub fn run_outside_post_land(
     r.post_land_outside(range, &def, &log_dir)
 }
 
+/// The definition and suites chosen over a checkout; `None`: they could not be worked out.
+pub(crate) type Picked = Option<(mason_definition::Definition, Vec<String>)>;
+
+/// How the untested-landing check (#3567) chooses what to run.
+pub(crate) type UntestedPick<'a> =
+    dyn Fn(&Path, &LandingConfig, &mason_definition::Definition) -> Picked + 'a;
+
+/// A run of the untested-landing check (#3567) on `commit`, ranked as the landing of `tasks`, so
+/// it is ahead of debt repay work. `pick` chooses the definition and suites over the checkout.
+/// Returns as [`Runner::run_checkout`] does.
+#[allow(clippy::type_complexity)]
+pub(crate) fn run_untested(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    tasks: &[TaskId],
+    commit: &str,
+    log_dir: &Path,
+    label: &str,
+    pick: &UntestedPick,
+) -> Option<Option<crate::suites::OverRun>> {
+    let cfg = read_config(d, pid).ok()?;
+    let p = d.project(pid)?;
+    let (ci, host) = (|| -> Result<_, String> {
+        Ok((crate::services::ci(p)?, crate::services::host(p)?))
+    })()
+    .ok()?;
+    let def = d.current_def(pid);
+    let link = Arc::new(Link::default());
+    let mut r = Runner::new(d.clone(), pid, 0, vec![], cfg.clone(), "postland".into(), link, ci, host);
+    r.member_tasks = tasks.to_vec();
+    r.run_checkout("untested", &def, commit, log_dir, label, &|wt| {
+        pick(wt, &cfg, &def)
+    })
+}
+
+/// The exit scripts the untested-landing check runs: the change's own, then the coverage map's
+/// picks while the landing budget (20 min by the weights) allows.
+pub(crate) fn untested_exit_list(
+    wt: &Path,
+    base: &str,
+    paths: &[String],
+    own: &[String],
+) -> Vec<String> {
+    Runner::fit_exit(wt, base, paths, own, &[], true, &mut vec![]).run
+}
+
 impl State {
     /// Count `elapsed` as idle while tasks wait with nothing running; any other look ends the
     /// idle spell, so the reading is how long the queue has idled now, not a lifetime total.
@@ -6806,6 +6852,8 @@ impl Runner {
         let p = self.project().clone();
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
         let listed = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        // The base before anything of this batch lands (#3567).
+        let started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
         let mut reopen = d.landing.take_reopened(&ids);
         let added = match &reopen {
             Some(o) => d
@@ -10410,6 +10458,24 @@ impl Runner {
                 format!("{n}; {m}")
             }
         });
+        // What the owner let past its tests is run on the new tip (#3567). A solo landing's
+        // post-land run below runs what it owes.
+        let unchecked = if self.kind != "solo"
+            && (outcome.is_ok() || !early_ids.is_empty())
+            && !commit.is_empty()
+        {
+            crate::postland_untested::untested(d, &landed)
+        } else {
+            vec![]
+        };
+        let final_note = if unchecked.is_empty() {
+            final_note
+        } else {
+            format!(
+                "{final_note}; {}",
+                crate::postland_untested::queued_note(&unchecked)
+            )
+        };
         self.record(
             batch_id,
             phase,
@@ -10558,6 +10624,16 @@ impl Runner {
             &commit,
             true,
         );
+        if !unchecked.is_empty() {
+            // The parent is the base as the batch found it; a batch taken up again after its
+            // push finds its own commit there.
+            let parent = if started_tip.is_empty() || started_tip == commit {
+                format!("{commit}^1")
+            } else {
+                started_tip
+            };
+            crate::postland_untested::enqueue(d, self.pid, batch_id, &parent, &commit, unchecked);
+        }
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             // One call: a landing may leave the coverage map stale; it asks for a refresh then.
@@ -18435,9 +18511,24 @@ impl Runner {
         log_dir: &Path,
         label: &str,
     ) -> Option<crate::suites::OverRun> {
+        let pick = |_: &Path| Some((def.clone(), suites.to_vec()));
+        self.run_checkout("postland", def, commit, log_dir, label, &pick)?
+    }
+
+    /// Run what `pick` chooses in a checkout of `commit` of its own (`<project>-<dir>`).
+    /// `None`: it could not be run at all. `Some(None)`: `pick` found no suite to run.
+    fn run_checkout(
+        &self,
+        dir: &str,
+        def: &mason_definition::Definition,
+        commit: &str,
+        log_dir: &Path,
+        label: &str,
+        pick: &dyn Fn(&Path) -> Picked,
+    ) -> Option<Option<crate::suites::OverRun>> {
         let d = &self.d;
         let p = self.project().clone();
-        let wt = self.int_wt().with_file_name(format!("{}-postland", p.id));
+        let wt = self.int_wt().with_file_name(format!("{}-{dir}", p.id));
         let lock = d.repo_lock(self.pid);
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -18456,6 +18547,15 @@ impl Runner {
             tracing::warn!("post-land suites not run: {e}");
             cleanup();
             return None;
+        }
+        let Some((def, suites)) = pick(&wt) else {
+            cleanup();
+            return None;
+        };
+        let (def, suites) = (&def, suites.as_slice());
+        if suites.is_empty() {
+            cleanup();
+            return Some(None);
         }
         let Ok((_lease, cover)) = self.hold_suites(def, suites, false) else {
             cleanup();
@@ -18479,7 +18579,7 @@ impl Runner {
             None,
         );
         cleanup();
-        Some(r)
+        Some(Some(r))
     }
 
     /// The post-land run of a push landing did not make (#3172); see [`run_outside_post_land`].
