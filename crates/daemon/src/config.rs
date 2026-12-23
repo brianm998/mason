@@ -3284,6 +3284,9 @@ pub struct TrackerCfg {
     pub ignore_labels: Vec<String>,
     /// Authors whose unadmitted issues are filtered the same way. Default empty.
     pub ignore_authors: Vec<String>,
+    /// The owner's logins on this tracker. An issue or reply by one of them, or by the
+    /// token's own account, is the owner's; anyone else's is an outsider's. Default empty.
+    pub owner_logins: Vec<String>,
     /// `auto` (default) or `off`: whether a task that enters `Proposed` from the tracker is
     /// refined by a read-only session (#1749).
     pub refine: RefineMode,
@@ -3319,6 +3322,7 @@ impl Default for TrackerCfg {
             require_label: false,
             ignore_labels: vec![],
             ignore_authors: vec![],
+            owner_logins: vec![],
             refine: RefineMode::Auto,
             refine_max: 3,
             refine_quiet_s: 300,
@@ -3822,6 +3826,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let ignore_labels = list("ignore_labels")?;
         let ignore_authors = list("ignore_authors")?;
+        let owner_logins = list("owner_logins")?;
         let refine = match get(t, "refine").as_deref() {
             None | Some("auto") => RefineMode::Auto,
             Some("off") => RefineMode::Off,
@@ -3866,6 +3871,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             require_label,
             ignore_labels,
             ignore_authors,
+            owner_logins,
             refine,
             refine_max,
             refine_quiet_s,
