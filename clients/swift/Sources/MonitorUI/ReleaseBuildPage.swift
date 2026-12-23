@@ -44,6 +44,10 @@ struct ReleaseBuildPage: View {
             Text(ReleaseBuild.isRunning(v) ? "running" : v.outcome).font(theme.body()).foregroundStyle(theme.muted)
                 .accessibilityIdentifier(ReleaseBuild.id("outcome"))
         }
+        if let reply = model.releaseRetryReplies[v.id], !reply.isEmpty {
+            Text(reply).font(theme.body()).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier(ReleaseBuild.id("retry-reply"))
+        }
         failureBox(v)
         block("Progress") {
             ForEach(Array(v.steps.enumerated()), id: \.offset) { i, s in

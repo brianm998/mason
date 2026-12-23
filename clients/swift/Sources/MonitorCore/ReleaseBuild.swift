@@ -234,9 +234,24 @@ public enum ReleaseBuild {
     public static func id(_ name: String) -> String { "release-build:\(name)" }
 }
 
+extension ReleaseBuild {
+    /// The daemon's answer to Re-run failed jobs or Retry, and the build that was pressed: the
+    /// reply's note (rerun, or the new build and why), or why it was refused. Nil for any other result.
+    public static func retryReply(_ r: Mason_V1_CommandResult) -> (build: UInt64, text: String)? {
+        let prefix = "act:release_retry:"
+        guard r.id.hasPrefix(prefix),
+              let last = r.id.dropFirst(prefix.count).split(separator: "/").last,
+              let n = last.split(separator: ":").first, let build = UInt64(n) else { return nil }
+        if !r.ok { return (build, r.error) }
+        let o = (try? JSONSerialization.jsonObject(with: Data(r.json.utf8))) as? [String: Any]
+        return (build, o?["note"] as? String ?? "")
+    }
+}
+
 extension MonitorModel {
     /// Press a button of the release page.
     public func pressRelease(_ a: ReleaseBuild.Action, _ v: Mason_V1_ReleaseView) {
+        if a.command == "retry" { releaseRetryReplies[v.id] = nil }
         send(ReleaseBuild.command(a, v))
     }
 
@@ -254,6 +269,10 @@ extension MonitorModel {
 }
 
 extension MonitorModel {
+    func handleReleaseRetry(result r: Mason_V1_CommandResult) {
+        if let reply = ReleaseBuild.retryReply(r) { releaseRetryReplies[reply.build] = reply.text }
+    }
+
     func handleReleaseCleanup(result r: Mason_V1_CommandResult) {
         switch r.id {
         case ReleaseBuild.listId:
