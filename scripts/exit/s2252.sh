@@ -19,7 +19,7 @@ write 'agents = ["claude", "codex"]
 agents_ack = ["codex-without-guard-hook"]'
 out=$(m project show scratch)
 echo "$out"
-echo "$out" | grep -q 'claude (preferred)' || { echo "FAILED: claude is not listed as preferred" >&2; exit 1; }
+echo "$out" | grep -q 'claude (preferred, default)' || { echo "FAILED: claude is not listed as preferred and default" >&2; exit 1; }
 echo "$out" | grep -q 'codex: no command guard hook' || { echo "FAILED: codex's protections are not listed" >&2; exit 1; }
 
 refused() { # extra lines, what, expected text
