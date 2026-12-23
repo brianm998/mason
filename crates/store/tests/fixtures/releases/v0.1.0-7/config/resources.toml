@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 [cpu]
 compile_cpu_max = 70
 compile_jobs = 2

@@ -104,7 +104,7 @@ cat > "$root/repo/.mason/landing.toml" <<'EOF'
 # SPDX-License-Identifier: GPL-3.0-or-later
 mode = "direct"
 EOF
-printf 'if [ -e broken.txt ]; then echo "test greeting ... FAILED"; exit 1; fi\necho "test greeting ... ok"\n' \
+printf '# SPDX-License-Identifier: GPL-3.0-or-later\nif [ -e broken.txt ]; then echo "test greeting ... FAILED"; exit 1; fi\necho "test greeting ... ok"\n' \
   > "$root/repo/run-tests.sh"
 printf 'A small project.\n' > "$root/repo/README"
 run git -C "$root/repo" add -A
@@ -128,6 +128,7 @@ EOF
 
 # The configuration a user of the release keeps, with the settings it documents.
 cat > "$root/config/projects/fixture.toml" <<EOF
+# SPDX-License-Identifier: GPL-3.0-or-later
 path = "$root/repo"
 base = "main"
 remote = "origin"
@@ -143,6 +144,7 @@ max_test_rounds = 1
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
 EOF
 cat > "$root/config/daemon.toml" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
 [daemon]
 port = 0
 retention_days = 30
@@ -164,6 +166,7 @@ second_stage = false
 roots = []
 EOF
 cat > "$root/config/providers.toml" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
 [provider.claude]
 label = "Claude"
 adapter = "claude"
@@ -174,6 +177,7 @@ critical_at = 0.9
 priority = 1
 EOF
 cat > "$root/config/update.toml" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
 channel = "release"
 check_interval_s = 0
 min_gap_s = 7200
@@ -183,6 +187,7 @@ takeover_wait_s = 3600
 keep = 5
 EOF
 cat > "$root/config/notify.toml" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
 [routing.decision]
 monitor = "0s"
 
@@ -202,6 +207,7 @@ after = "30m"
 long_wait = "2h"
 EOF
 cat > "$root/config/resources.toml" <<'EOF'
+# SPDX-License-Identifier: GPL-3.0-or-later
 [cpu]
 compile_cpu_max = 70
 compile_jobs = 2
