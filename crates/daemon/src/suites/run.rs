@@ -2506,7 +2506,7 @@ pub(super) enum Rerun {
 
 /// The suite's `rerun` template with `{tests}` filled in; one test at a time (`serial`) adds
 /// libtest's `--test-threads=1` after a `--`, so a red that came from load shows as green.
-pub(super) fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
+pub(crate) fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
     let Some(t) = &suite.rerun else {
         // The exit scripts rerun the named scripts, not the whole selection (#1962).
         if is_exit_runner(suite) {
