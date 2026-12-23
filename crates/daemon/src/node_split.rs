@@ -132,7 +132,9 @@ pub struct NodeSeat<'a> {
 /// limit counts from the moment the tests start ([`Budget::tests_started`]), and until then only
 /// what the build used beyond its allowance counts against it.
 pub struct Budget {
-    start: Instant,
+    start: Mutex<Instant>,
+    /// What the first build of this check took.
+    built: Mutex<Option<Duration>>,
     limit: Duration,
     build: Duration,
     waited_ms: AtomicU64,
@@ -152,7 +154,8 @@ impl Budget {
     /// The same, started at `start` (for a test that drives the clock).
     pub fn new_at(start: Instant, limit: Duration, build: Duration) -> Self {
         Budget {
-            start,
+            start: Mutex::new(start),
+            built: Mutex::new(None),
             limit,
             build,
             waited_ms: AtomicU64::new(0),
@@ -172,10 +175,32 @@ impl Budget {
     }
 
     pub fn tests_started_at(&self, now: Instant) {
-        self.tests_at
+        let t = *self
+            .tests_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_or_insert(now);
+        let took = t.saturating_duration_since(self.started());
+        self.built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert(took);
+    }
+
+    fn started(&self) -> Instant {
+        *self.start.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Shards given back by a share that was cut never had their limit (#3848): they get the
+    /// check's limit anew, with the build's allowance if they build again.
+    pub fn renew(&self) {
+        self.renew_at(Instant::now());
+    }
+
+    pub fn renew_at(&self, now: Instant) {
+        *self.start.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        *self.tests_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.waited_ms.store(0, Ordering::SeqCst);
     }
 
     /// Reads a runner's output for the line that says its tests started ([`TESTS_START`]).
@@ -192,8 +217,7 @@ impl Budget {
 
     /// How long the build took: from the start to the tests starting. `None` before that.
     pub fn build_elapsed(&self) -> Option<Duration> {
-        let t = (*self.tests_at.lock().unwrap_or_else(|e| e.into_inner()))?;
-        Some(t.saturating_duration_since(self.start))
+        *self.built.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// What the build may take on top of the limit; none once the tests have started.
@@ -222,7 +246,7 @@ impl Budget {
             Some(t) => now.saturating_duration_since(t),
             // Before the tests start, the build's allowance is not the tests' time.
             None => now
-                .saturating_duration_since(self.start)
+                .saturating_duration_since(self.started())
                 .saturating_sub(self.build),
         };
         total.saturating_sub(used)
@@ -283,7 +307,12 @@ pub fn merge(done: Vec<(usize, Finished)>, width: usize) -> Finished {
         .map(|(i, f)| Part {
             shard: *i as u32 + 1,
             listed: 0,
-            code: f.code,
+            // A cut job's part is never a passing one.
+            code: if f.timed_out && f.code == 0 && f.signal == 0 {
+                1
+            } else {
+                f.code
+            },
             signal: f.signal,
             output: f.output.clone(),
             run_s: f.ran_ms.unwrap_or(0) / 1000,
@@ -407,6 +436,17 @@ pub fn merge_hosts(runs: Vec<HostRun>, not_run: &[u32]) -> Finished {
     };
     mark_not_run(&mut f, not_run);
     f
+}
+
+/// The shards the hosts' own results say they never started.
+fn not_run(runs: &[HostRun]) -> Vec<u32> {
+    let mut v: Vec<u32> = runs
+        .iter()
+        .flat_map(|r| r.f.missing.iter().copied())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 type Pending = Result<(), Result<Outcome, Fail>>;
@@ -554,7 +594,10 @@ pub fn run_planned(
             take(&mut runs, &mut result, &claimed, r);
         }
         match result {
-            Ok(()) => Ok(Outcome::Done(merge_hosts(runs, &[]))),
+            Ok(()) => {
+                let not_run = not_run(&runs);
+                Ok(Outcome::Done(merge_hosts(runs, &not_run)))
+            }
             Err(r) => r,
         }
     })
@@ -851,12 +894,133 @@ pub fn mark_not_run(f: &mut Finished, shards: &[u32]) {
     if f.code == 0 && f.signal == 0 {
         f.code = 1;
     }
+    f.missing.extend_from_slice(shards);
+    f.missing.sort_unstable();
+    f.missing.dedup();
     if !f.output.is_empty() && !f.output.ends_with('\n') {
         f.output.push('\n');
     }
     f.output.push_str(&format!(
         "shards {shards:?} not run: the check's time limit ended before they could start\n"
     ));
+    // Every shard that ran passed and no test failed: only the time ran out (#3848).
+    if !f.parts.is_empty()
+        && f.parts.iter().all(|p| p.code == 0 && p.signal == 0)
+        && crate::rerun::failing_names(&f.output).is_empty()
+    {
+        f.output.push_str(ONLY_TIME_RAN_OUT);
+        f.output.push('\n');
+    }
+}
+
+/// The line of a split run that was cut between shards with nothing failed: no result (#3848).
+pub const ONLY_TIME_RAN_OUT: &str = "mason-share: only time ran out, no result";
+
+/// Whether this output carries [`ONLY_TIME_RAN_OUT`].
+pub fn only_time_ran_out(output: &str) -> bool {
+    output.lines().any(|l| l == ONLY_TIME_RAN_OUT)
+}
+
+/// The shards of a share job's output that finished by themselves: they printed their end line,
+/// and not as killed by a signal.
+pub fn finished_shards(output: &str) -> Vec<u32> {
+    output
+        .lines()
+        .filter_map(|l| {
+            let rest = l.trim_end().strip_prefix("mason-share: shard ")?;
+            let mut w = rest.split_whitespace();
+            let n = w.next()?.parse::<u32>().ok()?;
+            let code = (w.next()? == "end").then(|| w.next())??.parse::<i32>().ok()?;
+            (code < 128).then_some(n)
+        })
+        .collect()
+}
+
+/// A share job of `shards` (its parts in `f.parts`) that was cut at the time limit (#3848). When
+/// some shard finished by itself, the others are given back: their parts are dropped (a cut
+/// shard proves nothing) and they are returned to run elsewhere. A cut shard that already named
+/// a failing test keeps its red and is not run again. With nothing finished, the shards that
+/// never began are only marked not run: one shard had the whole limit and did not end.
+fn give_back(f: &mut Finished, shards: &[u32]) -> Vec<u32> {
+    let done = finished_shards(&f.output);
+    let parts = std::mem::take(&mut f.parts);
+    if done.is_empty() {
+        let late: Vec<u32> = shards
+            .iter()
+            .copied()
+            .filter(|s| !parts.iter().any(|p| p.shard == *s))
+            .collect();
+        f.parts = parts;
+        mark_not_run(f, &late);
+        return vec![];
+    }
+    let (kept, cut): (Vec<Part>, Vec<Part>) = parts.into_iter().partition(|p| {
+        done.contains(&p.shard) || !crate::rerun::failing_names(&p.output).is_empty()
+    });
+    drop(cut);
+    let back: Vec<u32> = shards
+        .iter()
+        .copied()
+        .filter(|s| !kept.iter().any(|p| p.shard == *s))
+        .collect();
+    f.timed_out = kept.iter().any(|p| !done.contains(&p.shard));
+    (f.code, f.signal, f.output) = crate::shards::merge(&kept);
+    f.parts = kept;
+    back
+}
+
+/// A node's share when no other host may take shards (#3848): [`run_node_share`], and a new node
+/// job for what a cut job gave back, until nothing is left. Each job that gives shards back has
+/// finished at least one, so this ends.
+pub fn run_node_alone(
+    host: &str,
+    jobs: &[RunSpec],
+    width: usize,
+    total: u32,
+    shard_command: &str,
+    budget: &Budget,
+    exec: &Exec<'_>,
+) -> Result<SplitRun, Fail> {
+    let mut run = run_node_share(jobs, width, total, shard_command, budget, exec)?;
+    let mut runs: Vec<HostRun> = vec![];
+    let mut shards: Vec<u32> = jobs.iter().filter_map(|j| j.only.first().copied()).collect();
+    loop {
+        let back = std::mem::take(&mut run.unstarted);
+        let f = match run.outcome {
+            Outcome::Done(f) => f,
+            outcome => {
+                return Ok(SplitRun {
+                    outcome,
+                    unstarted: vec![],
+                })
+            }
+        };
+        if back.is_empty() && runs.is_empty() {
+            return Ok(SplitRun {
+                outcome: Outcome::Done(f),
+                unstarted: vec![],
+            });
+        }
+        runs.push(HostRun {
+            host: host.to_string(),
+            shards: std::mem::replace(&mut shards, back.clone()),
+            f,
+        });
+        if back.is_empty() {
+            break;
+        }
+        let rest: Vec<RunSpec> = jobs
+            .iter()
+            .filter(|j| j.only.first().is_some_and(|n| back.contains(n)))
+            .cloned()
+            .collect();
+        run = run_node_share(&rest, width, total, shard_command, budget, exec)?;
+    }
+    let not_run = not_run(&runs);
+    Ok(SplitRun {
+        outcome: Outcome::Done(merge_hosts(runs, &not_run)),
+        unstarted: vec![],
+    })
 }
 
 // ---- a node's share built once (decision 2925) ---------------------------------------------
@@ -995,19 +1159,17 @@ pub fn run_node_share(
         if let Outcome::Done(f) = &mut run.outcome {
             let parts = parts_of(&f.output);
             if !parts.is_empty() {
-                let begun: Vec<u32> = parts.iter().map(|p| p.shard).collect();
-                let late: Vec<u32> = shards
-                    .iter()
-                    .copied()
-                    .filter(|s| !begun.contains(s))
-                    .collect();
                 if f.code == 0 && parts.iter().any(|p| p.code != 0) {
                     f.code = 1;
                 }
                 f.parts = parts;
                 f.ran_on = format!("{}; built once", f.ran_on);
                 if f.timed_out {
-                    mark_not_run(f, &late);
+                    let back = give_back(f, &shards);
+                    if !back.is_empty() {
+                        budget.renew();
+                        run.unstarted.extend(back);
+                    }
                 }
             }
         }

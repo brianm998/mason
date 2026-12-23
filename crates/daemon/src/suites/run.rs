@@ -97,6 +97,8 @@ pub(super) struct StepFacts {
     pub(super) cut: bool,
     /// The OS (and architecture) the runner said it ran on: `Linux/X64`, `macOS` for a node.
     pub(super) platform: Option<String>,
+    /// Of a cut split run: the output of the shards that passed by themselves.
+    pub(super) finished_output: String,
 }
 
 /// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
@@ -1676,7 +1678,22 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
             _ => 1,
         };
         (f.code, f.signal, f.output) = crate::shards::merge_judged(&f.parts, &count);
+        // The parts' outputs do not name the shards that never started: say them again.
+        let missing = f.missing.clone();
+        if f.timed_out {
+            crate::node_split::mark_not_run(&mut f, &missing);
+        }
     }
+    // The outputs of the shards of a cut run that passed by themselves (#3848).
+    let finished_output = if f.timed_out {
+        f.parts
+            .iter()
+            .filter(|p| p.code == 0 && p.signal == 0)
+            .map(|p| format!("{}\n", p.output))
+            .collect()
+    } else {
+        String::new()
+    };
     let step = StepFacts {
         has_result: !f.timed_out && f.parts.is_empty() && f.ran_ms.is_some(),
         phase: f.phase.clone(),
@@ -1685,6 +1702,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         timeout_min: f.timeout_min,
         cut: f.timed_out,
         platform: f.platform.clone(),
+        finished_output,
     };
     Ran {
         code: f.code,

@@ -1673,7 +1673,12 @@ pub fn follow(
             node_stop,
             &finished.output,
         );
-    let cut_off = !bound && (killed || is_no_result(finished.timed_out, &finished.output));
+    // A share job that finished a shard before its cut is not thrown away: its shards are kept
+    // and the rest given back (#3848).
+    let cut_share = finished.timed_out
+        && !crate::node_split::finished_shards(&finished.output).is_empty();
+    let cut_off =
+        !bound && !cut_share && (killed || is_no_result(finished.timed_out, &finished.output));
     // The end of a red run, kept beside the placement note: the node forgets the job once acked.
     if finished.code != 0 || finished.signal != 0 {
         let end = format!(
