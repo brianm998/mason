@@ -770,7 +770,7 @@ pub(super) fn proof_inputs(
             .ok()?
             .hash(&mut h);
         d.store.suite_red(&row.project, &s.name).ok()?.hash(&mut h);
-        for k in crate::knownred::known_for(&d.store, &s.name) {
+        for k in crate::knownred::known_at(&d.store, &s.name, "") {
             k.test.hash(&mut h);
         }
     }
@@ -1157,7 +1157,7 @@ pub fn settle_by_run(
             .collect()
     };
     let in_range = |r: &mason_store::DebtRow| debt_landed(d, &p, r, commit).is_some();
-    let known = |s: &str| crate::knownred::known_for(&d.store, s);
+    let known = |s: &str| crate::knownred::known_at(&d.store, s, commit);
     let mut closed = 0;
     for (id, how) in debts_paid_by_run(&rows, run, commit, results, &owed_by, &in_range, &known) {
         if d.store.pay_debt(id, now_ms(), &how).unwrap_or(false) {
@@ -3010,6 +3010,7 @@ mod tests {
             vec![Known {
                 test: "a::flaky".into(),
                 fix: Some("task #9".into()),
+                ..Default::default()
             }]
         } else {
             vec![]
@@ -3038,7 +3039,7 @@ mod tests {
         assert_eq!(paid.len(), 2);
         assert!(paid[0].1.contains("a::flaky") && paid[0].1.contains("post-land run b1"));
         // An entry with no fix task does not excuse the red.
-        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None }];
+        let no_fix = |_: &str| vec![Known { test: "a::flaky".into(), fix: None, ..Default::default() }];
         assert!(debts_paid_by_run(&rows, "r", "abc", &results, &owes, &|_| true, &no_fix).is_empty());
     }
 
