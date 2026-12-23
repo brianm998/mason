@@ -465,8 +465,10 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
     let alpha = format!(
         "#!/bin/sh\necho alpha >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
     );
-    let regression =
-        format!("#!/bin/sh\necho regression >> {log}\necho 1..1\necho ok 1 - regression\n");
+    // While `<hold>.flaky` exists, the next run is red and removes it.
+    let regression = format!(
+        "#!/bin/sh\necho regression >> {log}\necho 1..1\nif [ -f {hold}.flaky ]; then rm {hold}.flaky; echo not ok 1 - regression; exit 1; fi\necho ok 1 - regression\n"
+    );
     let newtests = NEWTESTS.replacen(
         "bad=0\n",
         &format!("echo \"newtests $*\" >> {log}\nbad=0\n"),

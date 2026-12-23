@@ -266,3 +266,33 @@ fn land_now_with_no_free_slot_waits_and_runs_the_own_tests() {
     wait_for("it to land", 180, || w.landed(t));
     assert_eq!(named(&p.log), vec!["added_one"]);
 }
+
+/// Makes the next regression run red, once.
+fn flaky_once(p: &Probe) {
+    std::fs::write(p.hold.with_extension("flaky"), "").unwrap();
+}
+
+#[test]
+fn a_regression_set_red_once_does_not_stand_in_for_the_other_suites() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    flaky_once(&p);
+    let t = w.task("tested", &[("a/ok.txt", "1")]);
+    wait_for("it to land", 180, || w.landed(t));
+    assert_eq!(count(&p.log, "regression"), 2, "{:?}", lines(&p.log));
+    assert!(count(&p.log, "alpha") >= 1, "{:?}", lines(&p.log));
+}
+
+#[test]
+fn a_regression_set_red_once_does_not_stand_in_for_the_own_tests() {
+    let p = probe();
+    let w = world_minimum(ONE, &p.log, &p.hold);
+    flaky_once(&p);
+    let t = w.task_with(
+        "skipped",
+        &[("x/new.rs", "#[test]\nfn added_one() {}\n")],
+        |w, t| skip(w, t, ALL_TESTS),
+    );
+    wait_for("it to land", 180, || w.landed(t));
+    assert!(named(&p.log).contains(&"added_one".to_string()));
+}

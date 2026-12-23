@@ -12104,7 +12104,11 @@ impl Runner {
             out.notes.splice(0..0, r.notes);
             return out;
         }
-        if !r.green {
+        // A red does not end a verification whose members' tests were not run: the floor and
+        // the minimum still run, so that no rerun or excuse of the red lands without them.
+        let ci_mode = self.cfg.mode.uses_candidate_ref() || self.cfg.mode.uses_pr();
+        let minimum_owed = !ci_mode && (land_now || !self.tests_taken(def, false).is_empty());
+        if !r.green && !minimum_owed {
             return r;
         }
         r.notes.extend(l.notes);
@@ -12130,7 +12134,7 @@ impl Runner {
                     self.ev.floor_red
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-                r.green = f.green;
+                r.green &= f.green;
                 r.failed.extend(f.failed);
                 r.notes.extend(f.notes);
                 if f.green && land_now {
@@ -12139,11 +12143,11 @@ impl Runner {
                     self.owe_stopped_fast_tier(&mut r, def, wt, base);
                 } else if f.green && self.fast_tier.load(std::sync::atomic::Ordering::SeqCst) {
                     let t = self.fast_tests(def, wt, base, log_dir, prefix);
-                    r.green = t.green;
+                    r.green &= t.green;
                     r.failed.extend(t.failed);
                     r.notes.extend(t.notes);
                 }
-                if r.green {
+                if f.green {
                     self.minimum(&mut r, def, wt, base, log_dir, prefix, land_now);
                 }
             }
@@ -12420,7 +12424,8 @@ impl Runner {
     }
 
     /// The batch's suites, the regression set first and on its own: its waits are the
-    /// minimum's, so a Land now meanwhile neither drops it nor runs it twice.
+    /// minimum's, so a Land now meanwhile neither drops it nor runs it twice. The other suites
+    /// run even when it is red: a rerun reruns only the red ones, and counts the rest as run.
     fn run_batch_suites(
         &self,
         def: &mason_definition::Definition,
@@ -12446,11 +12451,20 @@ impl Runner {
                 &format!("{prefix}-min"),
             )
         };
-        if !first.green || self.forced() {
+        if self.forced() {
             return first;
         }
         let mut r = self.run_local(def, &suites, wt, base, log_dir, prefix);
+        r.green &= first.green;
+        r.failed.extend(first.failed);
+        r.failing.extend(first.failing);
+        r.unfinished.extend(first.unfinished);
+        r.timed_out.extend(first.timed_out);
+        r.cut_logs.extend(first.cut_logs);
         r.passed.extend(first.passed);
+        r.network = r.network.take().or(first.network);
+        r.test_report.reds.extend(first.test_report.reds);
+        r.test_report.passes.extend(first.test_report.passes);
         r.notes.splice(0..0, first.notes);
         r
     }
@@ -12467,7 +12481,10 @@ impl Runner {
         prefix: &str,
     ) {
         let name = crate::suites::REGRESSION_SUITE.to_string();
-        if def.testing.suite(&name).is_none() || r.passed.contains_key(&name) {
+        if def.testing.suite(&name).is_none()
+            || r.passed.contains_key(&name)
+            || r.failed.contains(&name)
+        {
             return;
         }
         let _kept = KeptGuard::new(&self.kept, crate::remote::Kept::UntilBypass);
@@ -12487,7 +12504,7 @@ impl Runner {
                 .remove(&format!("suite:{name}"));
         }
         r.passed.extend(g.passed);
-        r.green = g.green;
+        r.green &= g.green;
         r.failed.extend(g.failed);
         r.failing.extend(g.failing);
         r.notes.extend(g.notes);
@@ -12518,7 +12535,7 @@ impl Runner {
         } else if !self.all_level_none(wt, base) {
             self.run_regression(r, def, wt, base, log_dir, prefix);
         }
-        if r.green && !tasks.is_empty() {
+        if !tasks.is_empty() {
             self.own_tests(r, def, wt, base, log_dir, prefix, &tasks, bypass);
         }
     }
@@ -12617,11 +12634,16 @@ impl Runner {
                         ms: if timed { ms } else { UNTIMED_TEST_MS },
                     });
                 }
-            } else if !own.names().is_empty() {
+            } else if let (false, Some(suite)) = (own.names().is_empty(), step.suites.first()) {
+                let names = own.names().join(", ");
                 r.notes.push(format!(
-                    "task #{}: no suite can run tests by name; its own tests were not run",
+                    "task #{}: no suite can run tests by name; owed after the merge: {names}",
                     t.0
                 ));
+                self.own_owed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((t.0, suite.clone(), names));
             }
             for path in own.exits {
                 let stem = path
@@ -12736,8 +12758,12 @@ impl Runner {
                         "{suite}: own tests of task #{task} pass ({what})"
                     ));
                 }
-                // Out of time is not red.
-                Ok(o) if o.timed_out => {
+                // Out of time is not red, unless a test had already failed.
+                Ok(o)
+                    if o.timed_out
+                        && (!script.is_empty()
+                            || crate::rerun::failing_names(&o.full).is_empty()) =>
+                {
                     r.notes.push(format!(
                         "{suite}: own tests of task #{task} ran out of time, owed after the merge: {what}"
                     ));
