@@ -3850,12 +3850,15 @@ fn difficult_of(
                     || p.semantic_pairs()
                         .iter()
                         .any(|(a, b, _)| *a == task || *b == task),
-                p.apart_of(task).len(),
+                p.apart_of(task)
+                    .iter()
+                    .map(|o| p.base_conflict(*o).is_some())
+                    .collect::<Vec<_>>(),
             ),
-            None => (None, false, 0),
+            None => (None, false, vec![]),
         }
     };
-    plan::difficult_reason(base.as_deref(), semantic, conflicting, files, &cfg.hotspots)
+    plan::difficult_reason(base.as_deref(), semantic, &conflicting, files, &cfg.hotspots)
 }
 
 /// Say on each difficult waiting task why it is, and whether its conflict with the base is
