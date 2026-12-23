@@ -592,7 +592,7 @@ s25.sh	e2e	-	suite emu-a1 ;; suite emu-a2 ;; ios-simulator.*sim-i1.*leased by ;;
 s250.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the decision, the cap, the card and the prompt" -p mason-daemon --lib -- diagnose ;; run "the retry note is shown once" -p mason-daemon --lib -- retry_note ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s2500.sh	e2e	-	gates ;; ^(command|dev_command|shard_command|dev_shard_command) = .*(bash|python3 -I) scripts/ ;; git rev-parse --show-toplevel	n	n	-	-
 s2502.sh	e2e	-p mason-pipeline --bin mason definition::tests::the_paths_that_ran_everything_are_now_mapped ;; -p mason-pipeline --bin mason definition::tests::no_tracked_file_but_the_definition_is_unmapped	-	n	n	-	-
-s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; no standing approval	y	n	-	-
+s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; owner ;; ends in ;; no standing approval	y	n	-	-
 s251.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the round decision and the key" -p mason-daemon --lib -- last_round escalate_model ;; run "the last round is escalated, the earlier ones are not" -p mason-daemon --test it escalate::	-	n	n	-	cargo via helper function
 s2513.sh	text-lint	-	id = " ;; id = "RUSTSEC-2026-0620" ;; id = "RUSTSEC-2026-0620", *reason = "[^"]+"	n	n	-	-
 s2514.sh	e2e	-	-	n	n	-	-
@@ -1049,7 +1049,7 @@ s870.sh	cargo-manifest	-p mason-daemon --lib -- a_superseded_check_is_cancelled_
 s871.sh	e2e	-	-	n	n	-	-
 s872.sh	e2e	-	-	n	n	-	-
 s876.sh	e2e	-	^\[feature\.settings-placement\] ;; "/remote" ;; "/remote" ;; RemoteSettings ;; RemoteSettings	n	n	-	-
-s88.sh	e2e	-	Git work is stuck ;; held by http.rs	y	n	-	-
+s88.sh	e2e	-	Git work is stuck ;; held by admin.rs:	y	n	-	-
 s883.sh	text-lint	-	active_models_lists_only_tasks_that_hold_a_session ;; take_when_granted(&d, id, "other session")	n	n	-	-
 s885.sh	text-lint	-	.github/workflows/mason-run.yml ;; fn a_floor_set_to_github_goes_there	n	n	-	-
 s899.sh	text-lint	-	-	n	n	-	-
