@@ -440,16 +440,16 @@ s2892.sh	8	dropped	wording of a stage note or decision record
 s2903.sh	7	dropped	order inside the refused-config arm of landing.rs: it::landing_config_hold drives it
 s2903.sh	9	dropped	it::landing_config_hold shows the refused arm holds
 s2903.sh	13	row	s2903_check_once
-s2909.sh	6	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	7	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	8	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	9	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	10	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	11	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	12	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	13	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	14	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
-s2909.sh	15	dropped	order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait
+s2909.sh	6	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	7	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	8	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	9	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	10	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	11	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	12	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	13	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	14	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
+s2909.sh	15	dropped	order of calls in selfguard.rs: it::trust_review runs the review before the wait
 s2924.sh	7	dropped	stale: the Hosts section moved off Pages.kt (51466c6b7b); the script fails on the base
 s2924.sh	8	row	s2924_taskcard
 s2924.sh	9	row	s2924_hosts_cards
@@ -458,6 +458,8 @@ s2924.sh	11	row	s2924_fun_cards
 s2924.sh	12	row	s2924_feature_home_hosts_n_n_n
 s298.sh	6	dropped	replaced by exit_scripts_shrunk::no_tracked_file_ends_in_dash_e
 s3029.sh	9	row	s3029_home_needs_you
+s3029.sh	9	row	s3029_home_open_landing
+s3029.sh	9	row	s3029_hosts_card
 s3029.sh	11	row	s3029_active_models
 s3029.sh	12	dropped	stale: each provider card has its own stepper since #2829 (e4d9688013); the script fails on the base
 s3029.sh	13	row	s3029_feature_home_needs_you_button_n
@@ -668,6 +670,7 @@ s885.sh	7	dropped	the test a_floor_set_to_github_goes_there in crates/daemon/tes
 s899.sh	8	dropped	it is the unit test a_304_changes_nothing_and_asks_for_nothing_more's own setup
 s899.sh	9	row	s899_fn_source_n_n_0_12
 s901.sh	7	row	s901_steps
+s901.sh	8	row	s901_grep_name
 s901.sh	10	row	s901_hold_err
 s901.sh	10	row	s901_hold_rc
 s901.sh	10	row	s901_hold_err_2

@@ -1794,6 +1794,18 @@ must_contain = 'home:needs-you'
 reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
 
 [[row]]
+id = "s3029_home_open_landing"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_contain = 'home:open-landing'
+reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
+
+[[row]]
+id = "s3029_hosts_card"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_contain = 'hosts:card:'
+reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
+
+[[row]]
 id = "s3029_active_models"
 glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
 must_not_contain = 'Active models'
@@ -2251,6 +2263,12 @@ id = "s901_steps"
 glob = 'scripts/exit/s09.sh'
 must_contain = '["steps"]'
 reason = 'from s901.sh: scripts/exit/s09.sh has what that stage required'
+
+[[row]]
+id = "s901_grep_name"
+glob = 'scripts/exit/s09.sh'
+must_not_contain = "grep '\\\"name\\\":'"
+reason = 'from s901.sh: scripts/exit/s09.sh lacks what that stage required'
 
 [[row]]
 id = "s901_hold_err"

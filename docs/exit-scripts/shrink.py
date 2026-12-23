@@ -48,6 +48,8 @@ def drop(reason):
 
 
 CI = ".github/workflows/ci.yml"
+# A line whose check another line of the same hand entry already recorded.
+SEEN = [("seen",)]
 MINI = r"(?m)^internal fun MiniTaskGraph.*\n(?:(?:[^}\n].*)?\n)*?.*"
 S13 = [("MASON_NO_GUI=1 bash scripts/exit/s13", [row(CI, "MASON_NO_GUI=1 bash scripts/exit/s13.sh")])]
 T30 = [("timeout-minutes: 30", [row(CI, "timeout-minutes: 30")])]
@@ -95,7 +97,7 @@ HAND = {
                                      "settle: quiet exit, views at")]),
                  ("for f in", [row("clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt",
                                    "QUIET_TICKS", "must_not_contain")]),
-                 ("QUIET_TICKS", []), ("done", []),
+                 ("QUIET_TICKS", SEEN), ("done", []),
                  ("bash scripts/exit", [runs("s1068 and s1026 (converted here)")])],
     "s1187.sh": [("s69", [runs("s69")])],
     "s1188.sh": [("status:begin", [row("README.md", "status:(begin|end)", "must_not_contain", True,
@@ -119,7 +121,7 @@ HAND = {
                  ("", [drop("replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed")])],
     "s1484.sh": [("s299", [runs("s299")]), ("bash -n", [parses()]), ("for n in", [parses()])],
     "s1466.sh": [("grep -B2", [drop("the windows-check suite compiles the tests for Windows")]),
-                 ("grep -qF", []), ("s759", [runs("s759")]), ("s299", [runs("s299")])],
+                 ("grep -qF", SEEN), ("s759", [runs("s759")]), ("s299", [runs("s299")])],
     "s1482.sh": [("grep -qF", [row("scripts/exit/s759.sh", "grep -v '^MASON-EXIT-TIME '")]),
                  ("s759", [runs("s759 (sharded in CI)")]), ("out", [])],
     "s1483.sh": [("grep -qF", [row("scripts/exit/s759.sh",
@@ -135,16 +137,16 @@ HAND = {
             "push|destinations").split("|")]),
         ("for t in visibility", [row("docs/releases.md", "`visibility`"),
                                  row("docs/releases.md", "`outcome`")]),
-        ("grep -qF", []),
+        ("grep -qF", SEEN),
         ("for n in", [row("docs/releases.md", rf"(?m)^- \*\*C{n}\*\* ", regex=True)
                       for n in range(1, 16)]),
-        ("grep -qE", []), ("c=$(grep", [row("docs/releases.md", r"(?m)^- \*\*C(1[6-9]|[2-9][0-9])\*\* ",
+        ("grep -qE", SEEN), ("c=$(grep", [row("docs/releases.md", r"(?m)^- \*\*C(1[6-9]|[2-9][0-9])\*\* ",
                                             "must_not_contain", True, "- **C16** x")]),
         ('"$c" -eq 15', []), ("Not verified", [drop(NOTE)]), ('exit "$fail"', [])],
     "s2053.sh": [("-eq 5", [drop("the windows-check suite compiles the tests for Windows")])],
     "s1249.sh": [("cli/tests/init.rs", [drop("the windows-check suite compiles the cli tests for Windows")]),
                  ("for f in", [drop("the windows-check suite compiles the cli tests for Windows")]),
-                 ("grep -q", []), ("done", [])],
+                 ("grep -q", SEEN), ("done", [])],
     "s2197.sh": [("fast=", [row(".mason/mason.toml", toml("suite.cargo-workspace",
                   r"fast_command[ \t]*=.*(--lib.*\{project_test\}|\{project_test\}.*--lib)"), regex=True)]),
                  ("", [])],
@@ -168,7 +170,7 @@ HAND = {
     "s2407.sh": [("it_modules", [row("crates/daemon/tests/it/main.rs", "mason_it_modules::it_modules!();")]),
                  ("for m in", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
                  ("n=$(", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
-                 ("$((n + 3))", []), ("decision 1656", [drop(COMMENT)]), ("", [])],
+                 ("$((n + 3))", []), ("decision 1656", [drop(COMMENT)]), ("--test $m", SEEN), ("", [])],
     "s2408.sh": [("", [drop(NOTE)])],
     "s2490.sh": [("ids=", [row("deny.toml", 'id = "RUSTSEC-2026-0620"')]),
                  ('test "$ids"', [row("deny.toml", r'(?s)id = "RUSTSEC-.*id = "RUSTSEC-',
@@ -205,16 +207,16 @@ HAND = {
     "s2814.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s2843.sh": [("d=crates", []),
                  ("suites.rs ]", [drop(COMPILE)]), ("for f in", [drop(COMPILE)]), ('[ -f "$d/$f.rs" ]', []),
-                 ("for m in", [drop(COMPILE)]), ('grep -q "^mod', []), ("done", []),
+                 ("for m in", [drop(COMPILE)]), ('grep -q "^mod', SEEN), ("done", []),
                  ("base_red;", [drop(COMPILE)]),
                  ("protect.rs", [row("crates/daemon/src/protect.rs", '"crates/daemon/src/suites/**"')]),
                  ("suites_protected", [drop("it::suites_protected runs in cargo-workspace")])],
     "s2903.sh": [("refused=", [drop("order inside the refused-config arm of landing.rs: it::landing_config_hold "
                                     "drives it")]),
                  ("grep -q 'landing_hold'", [drop("it::landing_config_hold shows the refused arm holds")]),
-                 ("_line", []),
+                 ("_line", SEEN),
                  ("check_once", [row("crates/daemon/src/update_plan.rs", "check_once")])],
-    "s2909.sh": [("", [drop("order of calls in selfguard.rs: it::trust_review_paths runs the review and the wait")])],
+    "s2909.sh": [("", [drop("order of calls in selfguard.rs: it::trust_review runs the review before the wait")])],
     "s298.sh": [("git ls-files", [drop("replaced by exit_scripts_shrunk::no_tracked_file_ends_in_dash_e")]),
                 ("", [])],
     "s317.sh": [("llm_holders' crates/daemon/src/views", [row("crates/daemon/src/views.rs", "llm_holders")]),
@@ -229,7 +231,7 @@ HAND = {
                 ('package\\."', [row("Cargo.toml", toml('profile.dev.package."*"', "debug = false"), regex=True)]),
                 ("docs/stages", [drop(NOTE)])],
     "s480.sh": [("", [drop(NOTE)])],
-    "s489.sh": [("d=docs", []), ("for w in", [drop(NOTE)]), ("grep -Eq", []), ("done", []),
+    "s489.sh": [("d=docs", []), ("for w in", [drop(NOTE)]), ("grep -Eq", SEEN), ("done", []),
                 ("prune_task_objects", [row("crates/daemon/src/suites/**", "prune_task_objects")])],
     "s559.sh": [("", [drop(NOTE)])],
     "s592.sh": [("f=scripts", []), ("fail=0", []),
@@ -287,7 +289,7 @@ HAND = {
                            row("crates/daemon/tests/it/landing_floor.rs", FN_FLOOR + r'window = \\"2s\\"',
                                "must_not_contain", True,
                                'fn two_changes_that_merge_cleanly_x() {\n    window = \\"2s\\"')]),
-                ("", [])],
+                ("if echo", SEEN), ("", [])],
     "s849.sh": [("t=$(", [row(CI, r"(?m)^  exit-scripts:\n(?:(?:    .*)?\n)*?\s*timeout-minutes:", regex=True)]),
                 ('[ -n "$t" ]', []), ("from 60 to 90", [drop(NOTE)]),
                 ("MASON_EXIT_SCRIPT_LIMIT_S", [row(CI, r"MASON_EXIT_SCRIPT_LIMIT_S.*workflow_dispatch.*3600", regex=True)]),
@@ -298,6 +300,7 @@ HAND = {
                 ("hold.err", [row(f"scripts/exit/{x}.sh", n) for x in ("s748", "s750") for n in ("hold.err", "hold.rc")]),
                 ("kill -0", [row(f"scripts/exit/{x}.sh", 'kill -0 "$holder" || fail "the held slots were released"') for x in ("s748", "s750")]),
                 ("s592", [row("scripts/run-exit-scripts.sh", "tot[best] += wt[i]"), drop(REMOVED)]),
+                ("\"grep '", [row("scripts/exit/s09.sh", "grep '\\\"name\\\":'", "must_not_contain")]),
                 ("", [])],
     "s912.sh": CITES + [('"$d" ||', [drop(NOTE)])] + S13 + T30,
     "s930.sh": [("s799", [runs("s799")])],
@@ -312,7 +315,7 @@ HAND = {
     "s470.sh": [("command -v", [drop("actionlint only if installed; s2719.sh runs it on this workflow")])],
     "s556.sh": [("ok=0", []), ("for f in", [row("CLAUDE.md", "mason project reload"),
                                              row("docs/self-hosting.md", "mason project reload")]),
-                ("grep -q 'mason project", []), ("done", []),
+                ("grep -q 'mason project", SEEN), ("done", []),
                 ("kickstart", [row("CLAUDE.md", r"(?i)do not[^\n]*kickstart", regex=True),
                                 row("CLAUDE.md", r"(?is)kickstart.*kickstart", "must_not_contain", True,
                                     "kickstart it")]),
@@ -323,7 +326,7 @@ HAND = {
         ("for t in ipad", [row("clients/features.toml", rf"(?m)^\[{re.escape(t)}\]", regex=True) for t in (
             "ipad.tab-layout ipad.landscape-split ipad.compact-pages ipad.chats-screen ipad.task-page "
             "phone.split-layout phone.keyboard-pointer phone.release-actions").split()]),
-        ("grep -q", []), ("done", [])],
+        ("grep -q", SEEN), ("done", [])],
     "s2394.sh": [("TaskGraphStripView' \"$pages\"", [row(f"clients/compose/app/src/main/kotlin/mason/monitor/ui/{p}.kt",
                                                          "TaskGraphStripView", "must_not_contain")
                                                      for p in ("Pages", "TaskGraphPage")]),
@@ -349,7 +352,7 @@ HAND = {
                                              "the script fails on the base")]),
                  ("for t in home-needs", [row("clients/features.toml", toml(f"feature.{t}", 'android = "done"'), regex=True)
                                           for t in ("home-needs-you-button", "home-landing-preview", "home-hosts")]),
-                 ('sed -n "/', []), ("done", [])],
+                 ('sed -n "/', SEEN), ("done", [])],
     "s3070.sh": [("awk", [row("clients/features.toml", toml("feature.task-graph-board", 'compose = "done"'), regex=True)])],
     "s899.sh": [("f=crates", []),
                 ("a_304", [drop("it is the unit test a_304_changes_nothing_and_asks_for_nothing_more's own setup")]),
@@ -555,8 +558,12 @@ def read_script(name, text):
     while i < len(lines):
         n, line = lines[i]
         i += 1
-        h = hand_for(name, line)
+        h = None if line == "done" and loops else hand_for(name, line)
         if h is not None:
+            if h == SEEN:
+                continue
+            if not h and re.search(r"\bgrep\b", line):
+                bad.append(f"{name}:{n}: a check matched by a hand entry that records nothing: {line}")
             out += [(n, o) for o in h]
             continue
         m = re.match(r"^for (\w+) in (.*?); do$", line)
@@ -606,6 +613,8 @@ def read_script(name, text):
                 out.append((n, classify_row(kind, path, pat, regex, None)))
             continue
         bad.append(f"{name}:{n}: {line}")
+    if loops:
+        bad.append(f"{name}: a loop over {loops[-1][0]} is never closed")
     if bad:
         raise SystemExit("unaccounted lines:\n" + "\n".join(bad))
     return out
@@ -694,7 +703,7 @@ def main(argv):
     with open("docs/exit-scripts/converted.tsv", "w", encoding="utf-8") as f:
         f.write("# SPDX-License-Identifier: GPL-3.0-or-later\n")
         f.write("script\tline\toutcome\trow or reason\n")
-        f.writelines("\t".join(r) + "\n" for r in table)
+        f.writelines("\t".join(r) + "\n" for r in dict.fromkeys(table))
     rs = "crates/daemon/tests/it/exit_lint.rs"
     text = open(rs, encoding="utf-8").read()
     listed = re.search(r"rows!\(\n(.*?)\n\);", text, re.S)
