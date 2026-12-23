@@ -69,3 +69,37 @@ fn a_panic_in_a_forced_whole_run_finishes_its_row_as_cut_off() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].verdict, full::CUT_OFF);
 }
+
+#[test]
+fn a_panic_in_a_guarded_thread_body_runs_its_cleanup_and_is_filed() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let mut cleared = 0;
+    mason_daemon::bg::guarded(&d, "quiet body", || cleared += 1, || {});
+    assert_eq!(cleared, 0, "no cleanup after a body that ended");
+    mason_daemon::bg::guarded(&d, "panicking body", || cleared += 1, || {
+        panic!("injected thread panic");
+    });
+    assert_eq!(cleared, 1);
+}
+
+#[test]
+fn a_panic_in_a_report_rollup_frees_its_key() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let rollup = d.report_rollup.clone();
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        rollup.refresh("panics", || panic!("injected report panic"))
+    }));
+    assert!(r.is_err());
+    // A key left as running would never be made again.
+    let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let m = made.clone();
+    rollup.answer("panics", move || {
+        m.store(true, std::sync::atomic::Ordering::SeqCst);
+        serde_json::json!({})
+    });
+    wait_for("the rollup to be made again", 30, || {
+        made.load(std::sync::atomic::Ordering::SeqCst)
+    });
+}
