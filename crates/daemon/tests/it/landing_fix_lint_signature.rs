@@ -68,7 +68,8 @@ level = "unit"
     } else {
         ""
     };
-    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"check\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
+    // The test queues two tasks: the batch is full, and forms, when the second arrives.
+    let landing = "window = \"60s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"check\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\nfix_attempts = 2\nfix_failures = 3\n";
     let landing = landing.replacen("[on_red]", &format!("{lint_part}[on_red]"), 1);
     scratch.push_files(
         &[
