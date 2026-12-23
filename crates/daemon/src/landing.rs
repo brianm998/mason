@@ -10537,7 +10537,8 @@ impl Runner {
         let final_note = if base_note.is_empty() || final_note.contains(&base_note) {
             final_note
         } else {
-            format!("{final_note}; {base_note}")
+            // Ahead of the search's own account, which can be long enough to be cut.
+            format!("{base_note}; {final_note}")
         };
         let final_note = if assemble_note.is_empty() || final_note.contains(&assemble_note) {
             final_note

@@ -16,8 +16,11 @@ use std::time::Duration;
 use support::lw::*;
 use support::*;
 
-const LANDING: &str =
-    "window = \"2s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n[on_red]\nladder = [\"bisect\"]\n";
+fn landing(ladder: &str) -> String {
+    format!(
+        "window = \"2s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n[on_red]\nladder = [\"{ladder}\"]\n"
+    )
+}
 
 const DEFINITION: &str = r#"schema = 1
 start = "develop"
@@ -69,14 +72,19 @@ struct Fx {
 }
 
 fn fx(red_at_base: bool) -> Fx {
+    fx_with(red_at_base, "bisect")
+}
+
+fn fx_with(red_at_base: bool, ladder: &str) -> Fx {
     let state = tempfile::tempdir().unwrap();
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "");
     let checks = checks(state.path(), red_at_base);
+    let landing = landing(ladder);
     s.push_files(
         &[
             (".mason/mason.toml", DEFINITION),
-            (".mason/landing.toml", LANDING),
+            (".mason/landing.toml", &landing),
             ("checks.sh", &checks),
             ("shared.txt", "base\n"),
         ],
@@ -145,13 +153,17 @@ fn red_batch(f: &Fx, red_at_base: bool) {
 
 #[test]
 fn an_unexplained_red_is_run_at_the_base_before_the_cause_hunt() {
-    let f = fx(false);
-    red_batch(&f, false);
+    // A ladder whose one rung the triage already made: the search runs nothing, so every base
+    // run seen is the verify run's own reading or the check under test.
+    let f = fx_with(false, "rerun-failed");
+    let bad = f.w.task("bad", &[("x/bad.red", "1")]);
+    let two = f.w.task("two", &[("x/two.txt", "2")]);
+    wait_for("both to go back", 240, || {
+        f.w.sent_back(bad).is_some() && f.w.sent_back(two).is_some()
+    });
     let runs = f.runs();
-    let split = runs.iter().position(|r| r == "part").expect("a split run");
-    // The verify run's own base reading, the check under test, and the search's own probe.
-    let base = runs[..split].iter().filter(|r| *r == "base").count();
-    assert_eq!(base, 3, "{runs:?}");
+    let base = runs.iter().filter(|r| *r == "base").count();
+    assert_eq!(base, 2, "{runs:?}");
 }
 
 #[test]
