@@ -187,14 +187,22 @@ fn has_branch(repo: &Path, branch: &str) -> bool {
         .any(|b| b == branch)
 }
 
-fn running_hosts(d: &Arc<mason_daemon::Daemon>, prefix: &str) -> Vec<String> {
-    Registry::new(d.cfg.hosts_dir())
+fn running_hosts(hosts: PathBuf, prefix: &str) -> Vec<String> {
+    Registry::new(hosts)
         .scan()
         .unwrap()
         .into_iter()
         .filter(|h| h.state == HostState::Running && h.info.id.starts_with(prefix))
         .map(|h| h.info.id)
         .collect()
+}
+
+/// A session can say it started before its host is listed: the host runs its child before it
+/// writes its record.
+fn wait_for_both_hosts(hosts: PathBuf, prefix: &str) {
+    wait_for("both session hosts to be listed", 120, || {
+        running_hosts(hosts.clone(), prefix).len() == 2
+    });
 }
 
 /// No `-alt` branch is left and one worktree of the repository fewer than with it.
@@ -254,6 +262,9 @@ fn a_restart_during_two_attempts_keeps_both_and_lands_the_green_one() {
     wait_for("both sessions to start", 600, || g.starts() == ["A", "B"]);
 
     // While both sessions run.
+    wait_for("both session hosts to be listed", 120, || {
+        running_hosts(s.config().hosts_dir(), "t0r").len() == 2
+    });
     restart(&s, &mut daemons);
     wait_for("the second attempt to work again", 120, || {
         second_state(&s) == "working"
@@ -351,7 +362,7 @@ fn a_cancel_during_two_attempts_leaves_no_second_worktree_or_branch() {
         !wt.exists() && !has_branch(&s.repo, &branch)
     });
     wait_for("both sessions to stop", 120, || {
-        running_hosts(&d, &format!("t{}r", t.0)).is_empty() && d.jobs_running() == 0
+        running_hosts(d.cfg.hosts_dir(), &format!("t{}r", t.0)).is_empty() && d.jobs_running() == 0
     });
     assert_no_second(&s);
 }
@@ -365,7 +376,7 @@ fn a_step_failure_during_two_attempts_stops_both() {
     wait_for("both sessions to start", 600, || g.starts() == ["A", "B"]);
     let run = d.world().unwrap().open_run(t).unwrap();
     let prefix = format!("t{}r{}", t.0, run.0);
-    assert_eq!(running_hosts(&d, &prefix).len(), 2);
+    wait_for_both_hosts(d.cfg.hosts_dir(), &prefix);
     d.emit(EventKind::StepFailed {
         task: t,
         reason: "stopped by the test".into(),
@@ -374,7 +385,7 @@ fn a_step_failure_during_two_attempts_stops_both() {
     })
     .unwrap();
     wait_for("both sessions to stop", 120, || {
-        running_hosts(&d, &prefix).is_empty()
+        running_hosts(d.cfg.hosts_dir(), &prefix).is_empty()
     });
 }
 
