@@ -1,4 +1,5 @@
 crates/daemon/src/announce.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/base_red_lift.rs	3	a panic leaves at most a retry-once entry (FIX_GONE, PROBED), so the freeze stays and a new base asks again; the next run removes the probe worktree first
 crates/daemon/src/bg.rs	1	spawn_loop runs every body under catch_unwind and keeps looping
 crates/daemon/src/checkcmd.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/covmap.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
