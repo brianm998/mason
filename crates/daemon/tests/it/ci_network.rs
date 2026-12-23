@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! #2598 (decision 2383): a network error on a CI read in a landing batch is tried again, and a
-//! batch that still cannot read is held, not failed. A refused read ends the batch as before.
-//! `fake-github` drops the connection (or answers a status) for the reads of a ref's runs, as
-//! its file `runs-floor-fault` says; the waits between tries are zero.
+//! batch that still cannot read is held, not failed. A rate-limited read is waited out (#3801).
+//! A refused read ends the batch as before. `fake-github` drops the connection (or answers a
+//! status or a rate limit) for the reads of a ref's runs, as its file `runs-floor-fault` says;
+//! the waits between network tries are zero.
 
 use crate::support;
 use crate::support::lw;
@@ -135,6 +136,19 @@ fn a_read_that_keeps_failing_holds_the_batch_and_it_lands_when_the_network_is_ba
     wait_for("the batch to land", 180, || w.landed(t));
     assert!(w.on_main("x/one.txt"));
     assert!(no_step_failed(&w, t));
+}
+
+#[test]
+fn a_rate_limited_read_is_waited_out_and_the_batch_lands() {
+    let f = Fake::start();
+    f.put("runs-floor-fault", "ratelimit:2");
+    let w = world(&f);
+    let t = w.task("one", &[("x/one.txt", "1")]);
+    wait_for("the batch to land", 180, || w.landed(t));
+    assert!(w.on_main("x/one.txt"));
+    assert!(f.floor_reads() >= 3, "{}", f.floor_reads());
+    assert!(w.sent_back(t).is_none());
+    assert!(no_step_failed(&w, t), "a step failed for a rate limit");
 }
 
 #[test]
