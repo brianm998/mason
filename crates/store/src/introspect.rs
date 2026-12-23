@@ -7,6 +7,12 @@ use crate::{Store, StoreError};
 use mason_core::introspect::Attempt;
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// A time bound as SQLite holds it. A `u64` past `i64::MAX` is capped, so `u64::MAX` means no
+/// upper end; a plain cast makes it -1, which matches no row.
+fn time_bound(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
+}
+
 /// A finding that became a proposal, and what came of its fix.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FindingRow {
@@ -152,7 +158,7 @@ impl Store {
                  FROM step_attempts
                  WHERE at >= ?1 AND at < ?2 AND (?3 IS NULL OR project = ?3) ORDER BY id",
             )?;
-            let rows = st.query_map(params![from as i64, to as i64, p], |r| {
+            let rows = st.query_map(params![time_bound(from), time_bound(to), p], |r| {
                 Ok(Attempt {
                     task: r.get::<_, i64>(0)? as u64,
                     project: r.get(1)?,
@@ -311,7 +317,7 @@ impl Store {
                 "SELECT task, project, step, done, at FROM step_history
                  WHERE at >= ?1 AND at < ?2 ORDER BY at, run",
             )?;
-            let rows = st.query_map(params![from as i64, to as i64], |r| {
+            let rows = st.query_map(params![time_bound(from), time_bound(to)], |r| {
                 Ok(StepHistoryRow {
                     task: r.get::<_, i64>(0)? as u64,
                     project: r.get(1)?,
@@ -519,7 +525,7 @@ impl Store {
             let mut st = c.prepare(
                 "SELECT project, task, scope, reason FROM debts WHERE at >= ?1 AND at < ?2 ORDER BY id",
             )?;
-            let rows = st.query_map(params![from as i64, to as i64], |r| {
+            let rows = st.query_map(params![time_bound(from), time_bound(to)], |r| {
                 Ok((r.get(0)?, r.get::<_, i64>(1)? as u64, r.get(2)?, r.get(3)?))
             })?;
             rows.collect()

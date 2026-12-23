@@ -6,7 +6,8 @@
 //! Steps, the same on every train: `releasable`, `gate`, `version`, `bump`, `push`, `build`,
 //! `destinations`, `draft`. The build number is recorded (`ReleaseBuildCreated`) before any
 //! step runs, so it is never handed out twice. Every step writes its events to the ledger,
-//! and the runner rebuilds where it was from them: [`Runner::resume`] after a restart.
+//! and the runner rebuilds where it was from them. After a restart the daemon follows every
+//! unfinished build (`commands::spawn_resume`).
 //!
 //! What a gate refuses, what cleanup does and which retry is allowed are decided by the pure
 //! functions of `mason_releases::release_run`; this file gathers the facts through [`Host`]
