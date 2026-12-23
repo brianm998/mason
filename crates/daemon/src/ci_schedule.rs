@@ -1892,6 +1892,17 @@ fn file_groups(
     let sel = rules::select(flaky, ci.max_tickets.saturating_sub(filings.len()), &|g| {
         keys_of(g).iter().any(|k| named.contains_key(k))
     });
+    // The suspects of each red filing: the open debts of the range whose changes reach its failing
+    // tests (the maps are read once, here).
+    let changes = if filings.iter().any(|f| !f.units.is_empty()) {
+        range_debt_changes(d, pid, name, &run.sha)
+    } else {
+        vec![]
+    };
+    let (cov, exit) = match changes.is_empty() {
+        true => (None, None),
+        false => crate::nightly_suspects::load_maps(crate::daemon::now_ms() / 1000),
+    };
     covered.extend(sel.covered.iter().map(|g| g.group.clone()));
     for g in &sel.file {
         filings.push(Filing {
@@ -1909,7 +1920,30 @@ fn file_groups(
 
     let mut filed = vec![];
     let mut failed = vec![];
-    for f in filings {
+    for mut f in filings {
+        if !f.units.is_empty() {
+            let mut red: Vec<String> = f
+                .units
+                .iter()
+                .flat_map(|u| {
+                    u.names.iter().map(|n| match u.scripts.contains(n) {
+                        true => format!("scripts/exit/{n}.sh"),
+                        false => n.clone(),
+                    })
+                })
+                .collect();
+            red.sort();
+            red.dedup();
+            let top = crate::nightly_suspects::render(&crate::nightly_suspects::suspects(
+                &red,
+                &changes,
+                cov.as_ref(),
+                exit.as_ref(),
+            ));
+            if !top.is_empty() {
+                f.body = format!("{top}\n\n{}", f.body);
+            }
+        }
         match emit_task(d, pid, f.title, f.body, f.priority, false) {
             Ok(Some(t)) => {
                 // A red's task starts with the failed jobs' whole logs (task 1466).
@@ -1964,6 +1998,72 @@ fn file_groups(
         parts.push(format!("could not file: {}", failed.join(", ")));
     }
     parts
+}
+
+/// The open debts of tasks landed since the last green full test, each with the files its task
+/// changed (best effort: empty when the range cannot be read).
+fn range_debt_changes(
+    d: &Daemon,
+    pid: ProjectId,
+    schedule: &str,
+    sha: &str,
+) -> Vec<crate::nightly_suspects::DebtChange> {
+    let Some(p) = d.project(pid) else {
+        return vec![];
+    };
+    let project = project_name(d, pid);
+    let rows = d.store.full_tests(&project, schedule).unwrap_or_default();
+    let Some(green) = rows
+        .iter()
+        .find(|r| r.verdict == full::GREEN && r.commit != sha)
+    else {
+        return vec![];
+    };
+    let debts: Vec<_> = d
+        .store
+        .debts(None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.project == project)
+        .collect();
+    if debts.is_empty() {
+        return vec![];
+    }
+    let range = format!("{}..{sha}", green.commit);
+    let git = |args: &[&str]| mason_landing::git::run(&p.path, args).map_err(|e| e.to_string());
+    let Ok(merges) = git(&["log", "--merges", "--format=%H\t%s", &range]) else {
+        return vec![];
+    };
+    let mut pairs: Vec<(u64, Vec<String>)> = vec![];
+    for line in merges.lines() {
+        let Some((hash, subject)) = line.split_once('\t') else {
+            continue;
+        };
+        // Only the branch merged in names the task: "origin/develop into mason/p/tN" brings in
+        // other tasks' files.
+        let merged = subject.split(" into ").next().unwrap_or_default();
+        let tasks = full::tasks_in(&[merged.to_string()]);
+        let Some(t) = tasks.first() else { continue };
+        if !debts.iter().any(|r| r.task == *t) {
+            continue;
+        }
+        let files = git(&["diff", "--name-only", &format!("{hash}^1"), hash])
+            .map(|o| o.lines().map(String::from).collect::<Vec<_>>())
+            .unwrap_or_default();
+        pairs.push((*t, files));
+    }
+    let files = crate::nightly_suspects::by_task(&pairs);
+    debts
+        .into_iter()
+        .filter_map(|r| {
+            Some(crate::nightly_suspects::DebtChange {
+                task: r.task,
+                debt: r.id,
+                scope: r.scope,
+                files: files.get(&r.task)?.clone(),
+            })
+        })
+        .collect()
 }
 
 /// For a red ticket: the commits since the last green full test and the tasks landed in them
