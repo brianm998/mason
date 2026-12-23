@@ -113,8 +113,10 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
 - Jobs that never got a GitHub runner (task 3734): when a run ends and every job that did not
   succeed or skip was never taken by a runner (no steps, and GitHub's annotation says it was
   not acquired), MASON runs the failed jobs again, at most twice per run (GitHub's attempt
-  number), five minutes before the second. A job that ran a step is never rerun by itself, nor
-  is a build the owner cancelled. When the reruns are used up the reason names the jobs, and no
+  number), five minutes before the second. The job `[release.steps]` maps to `draft` (by job
+  name) may have failed beside them, since it lacks their assets: it is rerun with them
+  (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
+  is not rerun by itself, nor is a build the owner cancelled. When the reruns are used up the reason names the jobs, and no
   release-fix task is filed.
 
 ### Assets, the visibility watcher and cleanup (task 1696)
