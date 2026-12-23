@@ -95,6 +95,7 @@ fn base_commit(s: &Scratch, date: Option<&str>) -> String {
     let dir = s.repo.parent().unwrap().join("pusher");
     let mut c = std::process::Command::new("git");
     c.current_dir(&dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(["commit", "-q", "--allow-empty", "-m", "on the base"]);
     if let Some(date) = date {
         c.env("GIT_COMMITTER_DATE", date);
