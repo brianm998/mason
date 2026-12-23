@@ -96,7 +96,10 @@ fn a_red_there_enters_the_ledger_with_a_fix_task_naming_the_landed_task() {
         assert_eq!(r.first_base, head);
         assert!(r.fix_task.is_some(), "{r:?}");
     }
-    assert!(row("tests::always_red").is_none(), "red on the parent too");
+    assert!(
+        row("tests::always_red").is_none(),
+        "red on the parent too: {note} {rows:?}"
+    );
     let fix = row("tests::broke_new").unwrap().fix_task.unwrap();
     let world = w.d.world().unwrap();
     let task = &world.tasks[&TaskId(fix)];
