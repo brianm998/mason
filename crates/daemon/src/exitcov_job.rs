@@ -11,8 +11,8 @@
 //! runners, asks for the runs, and merges what comes back with the entries it carries over.
 
 use crate::exitcov::{
-    decide, executed, file_in, is_runnable, now_secs, script_hash, script_hashes, traced_reads,
-    Entry, ExitMap, Skip, MAX_AGE_SECS,
+    changed_items, decide, diff_files, executed, file_in, is_runnable, now_secs, script_hash,
+    script_hashes, traced_reads, Entry, ExitMap, Skip, MAX_AGE_SECS,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -51,6 +51,21 @@ const RED_HOLD_SECS: u64 = 24 * 3600;
 
 /// An entry measured longer ago than this is measured again, after the scripts with no entry.
 const REFRESH_AFTER_SECS: u64 = MAX_AGE_SECS / 2;
+
+/// An affected script is measured before its entry is old only when what changed of what it ran
+/// is at most this many functions or files,
+const EARLY_ITEMS: usize = 5;
+
+/// each of them one that at most a tenth of the map's scripts (or this many) ran or opened: not
+/// start-up code.
+const EARLY_SHARED: usize = 2;
+
+/// The most runner hours a day the passes may use (`[exitcov] runner_hours_a_day` of
+/// `daemon.toml`).
+pub const RUNNER_HOURS_A_DAY: u64 = 20;
+
+/// What a shard is charged for beside its scripts: the instrumented build and the upload.
+pub const SHARD_OVERHEAD_SECS: u64 = 10 * 60;
 
 /// The least time between two rebuilds while the map still lacks scripts (seconds).
 const INCOMPLETE_GAP_SECS: u64 = 2 * 3600;
@@ -458,19 +473,19 @@ pub fn weights(read: &dyn Fn(&str) -> Option<String>) -> BTreeMap<String, u64> {
     w
 }
 
-/// Why a script is on a rebuild's list, in the order a rebuild takes them: a script with no entry
-/// first, then one whose text changed, then one a code change since its entry may have altered,
-/// then an entry that has grown old, and last one that was tried and could not be measured and
-/// is due another try.
+/// Why a script is on a rebuild's list, in the order a rebuild takes them and spends the day's
+/// hours: a script with no entry first, then one whose text changed, then one that was tried and
+/// could not be measured and is due another try, then an entry that has grown old, and last one a
+/// code change since its entry may have altered and that pays to measure early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Why {
     /// A full test never ran it (task 3746).
     CutOff,
     Unmapped,
     Edited,
-    Affected,
-    Aged,
     Retry,
+    Aged,
+    Affected,
 }
 
 impl Why {
@@ -494,11 +509,19 @@ pub struct Assess {
     pub hashes: BTreeMap<String, u64>,
     pub todo: BTreeMap<String, Why>,
     /// Scripts whose entry may be out of date after a change since it was measured. They are in
-    /// `todo` unless held back; the merge keeps such an entry at its old commit unless it is
-    /// measured again.
+    /// `todo` only when old or when it pays to measure them early (decision 3471); the merge keeps
+    /// such an entry at its old commit, which marks it, unless it is measured again.
     pub affected: BTreeSet<String>,
     /// Scripts not tried, because a try failed recently: path -> why that try failed.
     pub held: BTreeMap<String, String>,
+}
+
+fn hold_secs(k: &Skip) -> u64 {
+    if k.over_limit() {
+        OVER_LIMIT_HOLD_SECS
+    } else {
+        RED_HOLD_SECS
+    }
 }
 
 /// The part of [`assess`] that needs no repository history: scripts with no entry or a changed
@@ -525,12 +548,7 @@ pub fn needs(
         if let (Some(w), Some(k)) = (why, old.and_then(|m| m.skipped.get(p))) {
             // The same text was tried and could not be measured.
             if k.hash == *h {
-                let hold = if k.over_limit() {
-                    OVER_LIMIT_HOLD_SECS
-                } else {
-                    RED_HOLD_SECS
-                };
-                if now.saturating_sub(k.at) < hold {
+                if now.saturating_sub(k.at) < hold_secs(k) {
                     held.insert(p.clone(), k.why.clone());
                     why = None;
                 } else if w == Why::Unmapped {
@@ -561,7 +579,23 @@ pub fn assess(
         hashes,
         ..Assess::default()
     };
+    let mut early = BTreeSet::new();
     if let Some(m) = old {
+        // Item -> how many scripts of the map ran or opened it.
+        let mut shared: BTreeMap<&str, usize> = BTreeMap::new();
+        for e in m.scripts.values() {
+            let all: BTreeSet<&str> = e
+                .fns
+                .iter()
+                .chain(&e.files)
+                .chain(&e.reads)
+                .map(String::as_str)
+                .collect();
+            for i in all {
+                *shared.entry(i).or_default() += 1;
+            }
+        }
+        let few = (m.scripts.len() / 10).max(EARLY_SHARED);
         let mut groups: BTreeMap<&str, BTreeMap<String, Entry>> = BTreeMap::new();
         for (p, e) in &m.scripts {
             if a.hashes.get(p) == Some(&e.hash) {
@@ -590,11 +624,36 @@ pub fn assess(
                 ),
                 Err(_) => a.affected.extend(es.keys().cloned()),
             }
+            let show = |p: &str, new: bool| {
+                run(
+                    &["show", &format!("{}:{p}", if new { tip } else { c })],
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            let Ok(diffs) = diff_files(run, c, tip) else {
+                continue;
+            };
+            early.extend(
+                changed_items(&sub, &diffs, &show)
+                    .into_iter()
+                    .filter(|(_, items)| {
+                        items.len() <= EARLY_ITEMS
+                            && items
+                                .iter()
+                                .all(|i| shared.get(i.as_str()).is_some_and(|n| *n <= few))
+                    })
+                    .map(|(s, _)| s),
+            );
         }
     }
     let (mut todo, held) = needs(old, &a.hashes, now);
-    for s in &a.affected {
-        if !held.contains_key(s) {
+    for s in a.affected.intersection(&early) {
+        // A try of this text that failed lately is not repeated.
+        let failed = old.and_then(|m| m.skipped.get(s)).is_some_and(|k| {
+            a.hashes.get(s) == Some(&k.hash) && now.saturating_sub(k.at) < hold_secs(k)
+        });
+        if !held.contains_key(s) && !failed {
             todo.entry(s.clone()).or_insert(Why::Affected);
         }
     }
@@ -615,13 +674,7 @@ pub fn plan(
     weights: &BTreeMap<String, u64>,
     known: &BTreeMap<String, u64>,
 ) -> (usize, Vec<(usize, String)>) {
-    let weight = |p: &str| -> f64 {
-        if let Some(s) = known.get(p).filter(|s| **s > 0) {
-            return *s as f64;
-        }
-        let name = p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh");
-        weights.get(name).copied().unwrap_or(60) as f64 * SLOWDOWN
-    };
+    let weight = |p: &str| script_secs(p, weights, known);
     let total: f64 = todo.keys().map(|p| weight(p)).sum();
     let n = ((total / SHARD_SECS).ceil() as usize).clamp(1, MAX_SHARDS);
     let mut order: Vec<&String> = todo.keys().collect();
@@ -646,6 +699,135 @@ pub fn plan(
         out.extend(s.into_iter().map(|p| (i + 1, p.clone())));
     }
     (n, out)
+}
+
+/// The seconds a script is planned for.
+fn script_secs(p: &str, weights: &BTreeMap<String, u64>, known: &BTreeMap<String, u64>) -> f64 {
+    if let Some(s) = known.get(p).filter(|s| **s > 0) {
+        return *s as f64;
+    }
+    let name = p.rsplit('/').next().unwrap_or(p).trim_end_matches(".sh");
+    weights.get(name).copied().unwrap_or(60) as f64 * SLOWDOWN
+}
+
+// ---- the daily bound ------------------------------------------------------------------------
+
+/// `[exitcov] runner_hours_a_day` of a `daemon.toml` text.
+pub fn parse_runner_hours(text: &str) -> Result<u64, String> {
+    let doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("daemon.toml: {e}"))?;
+    match doc.get("exitcov").and_then(|t| t.get("runner_hours_a_day")) {
+        None => Ok(RUNNER_HOURS_A_DAY),
+        Some(v) => v
+            .as_integer()
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| {
+                "daemon.toml: exitcov.runner_hours_a_day must be a whole number".to_string()
+            }),
+    }
+}
+
+/// The bound in seconds, from `config_dir`; the default when the file cannot be used.
+fn day_limit_secs(config_dir: &Path) -> u64 {
+    let hours = match std::fs::read_to_string(config_dir.join("daemon.toml")) {
+        Ok(t) => parse_runner_hours(&t).unwrap_or_else(|e| {
+            tracing::warn!("{e}");
+            RUNNER_HOURS_A_DAY
+        }),
+        Err(_) => RUNNER_HOURS_A_DAY,
+    };
+    hours.saturating_mul(3600)
+}
+
+fn spend_file(dir: &Path) -> PathBuf {
+    dir.join("spend.kv")
+}
+
+/// The runs of the last day: (when, runner seconds).
+fn spends(dir: &Path, now: u64) -> Vec<(u64, u64)> {
+    std::fs::read_to_string(spend_file(dir))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (at, s) = l.split_once(' ')?;
+            Some((at.parse().ok()?, s.parse().ok()?))
+        })
+        .filter(|(at, _)| now.saturating_sub(*at) < 24 * 3600)
+        .collect()
+}
+
+/// Runner seconds used in the 24 hours before `now`.
+pub fn spent(dir: &Path, now: u64) -> u64 {
+    spends(dir, now).iter().map(|(_, s)| s).sum()
+}
+
+/// Record a run of `secs` runner seconds.
+pub fn charge(dir: &Path, now: u64, secs: u64) {
+    let mut all = spends(dir, now);
+    all.push((now, secs));
+    let text: String = all.iter().map(|(a, s)| format!("{a} {s}\n")).collect();
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(spend_file(dir), text);
+}
+
+/// Cut `todo` to what `left_secs` of runner time cover, shard overhead included: in the order of
+/// [`Why`], the oldest measurement first within one, stopping at the first that does not fit.
+/// Returns (what to measure, what is left).
+pub fn within_bound(
+    todo: &BTreeMap<String, Why>,
+    old: Option<&ExitMap>,
+    weights: &BTreeMap<String, u64>,
+    known: &BTreeMap<String, u64>,
+    left_secs: u64,
+) -> (BTreeMap<String, Why>, BTreeMap<String, Why>) {
+    let at = |p: &str| old.and_then(|m| m.scripts.get(p)).map_or(0, |e| e.at);
+    let mut order: Vec<(&String, Why)> = todo.iter().map(|(p, w)| (p, *w)).collect();
+    order.sort_by_key(|(p, w)| (*w, at(p), *p));
+    let (mut taken, mut left) = (BTreeMap::new(), BTreeMap::new());
+    let mut secs = 0f64;
+    for (p, w) in order {
+        let next = secs + script_secs(p, weights, known);
+        let shards = (next / SHARD_SECS).ceil().max(1.0);
+        if left.is_empty() && next + shards * SHARD_OVERHEAD_SECS as f64 <= left_secs as f64 {
+            secs = next;
+            taken.insert(p.clone(), w);
+        } else {
+            left.insert(p.clone(), w);
+        }
+    }
+    (taken, left)
+}
+
+/// What the status says of the scripts the bound left out.
+pub fn left_text(left: &BTreeMap<String, Why>, limit_secs: u64) -> String {
+    let mut by: BTreeMap<Why, usize> = BTreeMap::new();
+    for w in left.values() {
+        *by.entry(*w).or_default() += 1;
+    }
+    let parts: Vec<String> = by
+        .iter()
+        .map(|(w, n)| format!("{n} {}", w.word()))
+        .collect();
+    format!(
+        "the daily bound of {} runner hours is reached: {} scripts left to measure ({})\n",
+        limit_secs / 3600,
+        left.len(),
+        parts.join(", ")
+    )
+}
+
+fn left_file(dir: &Path) -> PathBuf {
+    dir.join("left.txt")
+}
+
+fn save_left(dir: &Path, left: &BTreeMap<String, Why>, limit_secs: u64) {
+    if left.is_empty() {
+        let _ = std::fs::remove_file(left_file(dir));
+    } else {
+        let text = left_text(left, limit_secs);
+        tracing::info!("exit-script coverage map: {}", text.trim_end());
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(left_file(dir), text);
+    }
 }
 
 /// The map of `tip` from the last map, what was assessed and what the shards measured.
@@ -1071,6 +1253,13 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             continue;
         }
         let mut state = load_state(&dir);
+        // The day's hours are spent: nothing starts, but runs a restart left are taken up.
+        if load_plan(&dir, &tip).is_none()
+            && spent(&dir, now) + SHARD_OVERHEAD_SECS >= day_limit_secs(&d.cfg.config_dir)
+        {
+            tracing::debug!("exit-script coverage map: not started: the daily bound is reached");
+            continue;
+        }
         if load_plan(&dir, &tip).is_some() {
             // A pass a restart cut off: its shards are taken up again, not waited out.
             state.out_since = 0;
@@ -1278,38 +1467,72 @@ fn plan_and_run(
     // entry stands at to the tip; and what it has no entry for.
     let mut asm = assess(&run, old, tip, now_secs())?;
     crate::exitcov_reds::never_run_first(d, project, &asm.hashes, &mut asm.todo);
-    if asm.todo.is_empty() {
-        let map = merge(tip, now_secs(), old, &asm, &[]);
-        write_status(dir, &map, asm.hashes.len());
-        return Ok((map, None));
+    let limit = day_limit_secs(&d.cfg.config_dir);
+    let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
+    let mut known: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(m) = old {
+        known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
+        known.extend(m.skipped.iter().map(|(p, k)| (p.clone(), k.secs)));
+    }
+    let (todo, left) = match saved {
+        Some(_) => (BTreeMap::new(), BTreeMap::new()),
+        None => within_bound(
+            &asm.todo,
+            old,
+            &w,
+            &known,
+            limit.saturating_sub(spent(dir, now_secs())),
+        ),
+    };
+    if !resumed {
+        save_left(dir, &left, limit);
+        if todo.is_empty() {
+            let map = merge(tip, now_secs(), old, &asm, &[]);
+            write_status(dir, &map, asm.hashes.len());
+            return Ok((map, None));
+        }
     }
     let (n, text) = match saved {
         Some(p) => (p.n, p.todo),
         None => {
-            let w = weights(&|f| std::fs::read_to_string(wt.join(f)).ok());
-            let mut known: BTreeMap<String, u64> = BTreeMap::new();
-            if let Some(m) = old {
-                known.extend(m.scripts.iter().map(|(p, e)| (p.clone(), e.secs)));
-                known.extend(m.skipped.iter().map(|(p, k)| (p.clone(), k.secs)));
-            }
-            let (n, lines) = plan(&asm.todo, &w, &known);
-            let count = |why: Why| asm.todo.values().filter(|w| **w == why).count();
+            let (n, lines) = plan(&todo, &w, &known);
+            let count = |why: Why| todo.values().filter(|w| **w == why).count();
             tracing::info!(
                 "exit-script coverage map: measuring {} of {} scripts on {n} runners ({} unmapped, \
-                 {} edited, {} affected, {} old, {} retried; {} held back as not measurable)",
-                asm.todo.len(),
+                 {} edited, {} retried, {} old, {} affected; {} affected wait for their age; {} \
+                 held back as not measurable)",
+                todo.len(),
                 asm.hashes.len(),
                 count(Why::Unmapped),
                 count(Why::Edited),
-                count(Why::Affected),
-                count(Why::Aged),
                 count(Why::Retry),
+                count(Why::Aged),
+                count(Why::Affected),
+                asm.affected
+                    .iter()
+                    .filter(|s| !asm.todo.contains_key(*s))
+                    .count(),
                 asm.held.len()
             );
             let text: String = lines.iter().map(|(i, p)| format!("{i} {p}\n")).collect();
             save_plan(dir, tip, n, &text, old);
             (n, text)
         }
+    };
+    // The scripts of shard `i`, and the runner seconds it is planned to take.
+    let of_shard = |i: usize| -> Vec<String> {
+        text.lines()
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(s, _)| s.parse() == Ok(i))
+            .map(|(_, p)| p.to_string())
+            .collect()
+    };
+    let cost = |i: usize| -> u64 {
+        let secs: f64 = of_shard(i)
+            .iter()
+            .map(|p| script_secs(p, &w, &known))
+            .sum();
+        secs as u64 + SHARD_OVERHEAD_SECS
     };
     std::fs::write(wt.join(TODO), &text).map_err(|e| e.to_string())?;
     // A stop leaves the shard runs going: a later start attaches to them (#3091).
@@ -1327,21 +1550,35 @@ fn plan_and_run(
     } else {
         vec![]
     };
-    let left = resume(tip, n, &finished, &live);
+    let after = resume(tip, n, &finished, &live);
     if resumed {
         tracing::info!(
             "exit-script coverage map: goes on after a restart: {} shards done, {} still running, \
              {} to start",
-            left.collected.len(),
-            left.attach.len(),
-            left.fresh.len()
+            after.collected.len(),
+            after.attach.len(),
+            after.fresh.len()
         );
     }
-    let shards: Vec<usize> = left.attach.iter().chain(&left.fresh).copied().collect();
+    let shards: Vec<usize> = after.attach.iter().chain(&after.fresh).copied().collect();
     let mut at = 0;
+    let mut bounded = false;
     while at < shards.len() {
         let size = wave_size(held, shards.len() - at);
         let wave = &shards[at..at + size];
+        // Runs already going are waited on; a new wave starts only within the day's hours.
+        let planned: u64 = wave.iter().map(|&i| cost(i)).sum();
+        if !wave.iter().any(|i| after.attach.contains(i)) && spent(dir, now_secs()) + planned > limit
+        {
+            let rest: BTreeMap<String, Why> = shards[at..]
+                .iter()
+                .flat_map(|&i| of_shard(i))
+                .filter_map(|p| asm.todo.get(&p).map(|w| (p.clone(), *w)))
+                .collect();
+            save_left(dir, &rest, limit);
+            bounded = true;
+            break;
+        }
         at += size;
         let results: std::sync::Mutex<Vec<(usize, Result<ExitMap, String>)>> =
             std::sync::Mutex::new(vec![]);
@@ -1363,6 +1600,16 @@ fn plan_and_run(
         let mut done = results.into_inner().unwrap_or_else(|e| e.into_inner());
         done.sort_by_key(|(i, _)| *i);
         for (i, r) in done {
+            // A run a daemon stop left going is charged when it is collected.
+            match &r {
+                Ok(m) => {
+                    let ran: u64 = m.scripts.values().map(|e| e.secs).sum::<u64>()
+                        + m.skipped.values().map(|k| k.secs).sum::<u64>();
+                    charge(dir, now_secs(), ran + SHARD_OVERHEAD_SECS);
+                }
+                Err(_) if !d.is_shutting_down() => charge(dir, now_secs(), cost(i)),
+                Err(_) => {}
+            }
             match r {
                 Ok(m) => maps.push(m),
                 Err(_) if d.is_shutting_down() => {}
@@ -1383,7 +1630,7 @@ fn plan_and_run(
             crate::exitcov_reds::kick(d);
         }
     }
-    if maps.is_empty() {
+    if maps.is_empty() && !(bounded && errors.is_empty()) {
         return Err(errors.join("; "));
     }
     let map = merge(tip, now_secs(), old, &asm, &maps);
@@ -1548,9 +1795,10 @@ fn clear_plan(dir: &Path) {
 
 /// Write `status.txt` next to the map: what [`status_text`] says of it.
 fn write_status(dir: &Path, m: &ExitMap, total: usize) {
+    let left = std::fs::read_to_string(left_file(dir)).unwrap_or_default();
     let _ = std::fs::write(
         dir.join("status.txt"),
-        status_text(m, Some(total), now_secs()),
+        status_text(m, Some(total), now_secs()) + &left,
     );
 }
 
@@ -1564,6 +1812,10 @@ pub fn status_main(default_data: &Path, map_file: Option<&Path>) -> i32 {
     {
         Some(m) => {
             print!("{}", status_text(&m, None, now_secs()));
+            if map_file.is_none() {
+                let left = left_file(&default_data.join("exitcov"));
+                print!("{}", std::fs::read_to_string(left).unwrap_or_default());
+            }
             0
         }
         None => {
@@ -1967,8 +2219,8 @@ mod tests {
                 "scripts/exit/s3.sh",
                 "scripts/exit/s2.sh",
                 "scripts/exit/s5.sh",
-                "scripts/exit/s1.sh",
-                "scripts/exit/s4.sh"
+                "scripts/exit/s4.sh",
+                "scripts/exit/s1.sh"
             ]
         );
     }

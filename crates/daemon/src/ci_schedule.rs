@@ -904,6 +904,14 @@ pub fn dispatch_as(
     asked: &Go,
 ) -> String {
     let mut go = || -> Result<String, String> {
+        // Before anything is read from GitHub, and past `max_defer` too: a run dispatched now
+        // would queue ahead of that task and be cancelled again (#3714).
+        if let Some(waited) = tasks_overdue(d, now).filter(|_| !asked.force) {
+            return Ok(format!(
+                "{DEFERRED}a task request has waited {} for GitHub runner units",
+                span_text(waited)
+            ));
+        }
         let branch = branch_of(d, pid, ci)?;
         repo.fetch()?;
         let tip = repo.tip()?;
@@ -1065,7 +1073,9 @@ pub fn cut_off_cards(
 ) -> Vec<(String, String, String)> {
     let rows: Vec<&mason_store::FullTestRow> = rows
         .iter()
-        .filter(|r| r.finished_ms != 0 && !r.note.starts_with("cancelled"))
+        .filter(|r| {
+            r.finished_ms != 0 && !r.note.starts_with("cancelled") && !r.note.contains(YIELDED)
+        })
         .collect();
     let Some(last) = rows.first() else {
         return vec![];
@@ -1122,6 +1132,79 @@ fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     }
 }
 
+/// How long a task's request for GitHub runner units may wait before a full-CI run that no runner
+/// has picked up is cancelled to let it pass, and no other is started (#3714).
+pub const YIELD_AFTER_MS: u64 = 3_600_000;
+
+/// What the row of a full test cancelled for waiting task work says; not a cut-off to raise.
+const YIELDED: &str = "cancelled: it had no runner and a task request had waited";
+
+/// Why task work is held back so long that no full-CI run should stand in its way, if it is.
+fn tasks_overdue(d: &Daemon, now: u64) -> Option<u64> {
+    let waited = d.broker.gha_task_oldest_wait_ms(now);
+    (waited >= YIELD_AFTER_MS).then_some(waited)
+}
+
+/// Has no runner taken any job of this run? A run that lost no work by being cancelled: GitHub
+/// has it waiting, and its jobs are all unstarted (or were skipped, which runs nothing).
+fn no_runner_yet(status: &str, jobs: &[ActionsJob]) -> bool {
+    matches!(status, "queued" | "pending" | "waiting" | "requested")
+        && jobs.iter().all(|j| {
+            j.status != "in_progress"
+                && (j.status != "completed" || j.conclusion.as_deref() == Some("skipped"))
+        })
+}
+
+/// Leave the schedule due, so the ticks ask again for the run that was cancelled.
+fn due_again(ci: &CiSpec, row: &mut ScheduleRow, now: u64) {
+    row.last_run = match ci.at {
+        Some(at) => {
+            let t = mason_core::ci_schedule::latest_start(now, at, local_offset_min());
+            (t.max(1) as u64) - 1
+        }
+        None => now.saturating_sub(row.every_ms),
+    };
+}
+
+/// Cancel the followed run when task work has waited [`YIELD_AFTER_MS`] for the runners and
+/// GitHub has given the run none yet (#3714). Only a first attempt of a run the schedule started
+/// itself: a rerun's cancel would lose the first attempt's failures, and a run somebody asked
+/// for could not be asked for again. Says what it did.
+#[allow(clippy::too_many_arguments)]
+fn yield_to_tasks(
+    d: &Daemon,
+    pid: ProjectId,
+    ci: &CiSpec,
+    name: &str,
+    host: &dyn Host,
+    run: &WorkflowRun,
+    row: &mut ScheduleRow,
+    now: u64,
+) -> Option<String> {
+    let waited = tasks_overdue(d, now)?;
+    let asked_for = d
+        .store
+        .full_tests(&project_name(d, pid), name)
+        .unwrap_or_default()
+        .iter()
+        .find(|r| r.finished_ms == 0)
+        .is_some_and(|r| r.trigger == full::MANUAL || r.trigger == full::TESTING_PAUSE);
+    if asked_for || !no_runner_yet(&run.status, &host.jobs(run.id).ok()?) {
+        return None;
+    }
+    host.cancel_run(run.id).ok()?;
+    let why = format!("{YIELDED} {}", span_text(waited));
+    finish_full_of(d, pid, name, &run.sha, full::CUT_OFF, "", &why);
+    row.follow.clear();
+    due_again(ci, row, now);
+    Some(format!(
+        "cancelled run {}: no runner had taken it and a task request had waited {}; it is dispatched again when none has waited {}",
+        run.id,
+        span_text(waited),
+        span_text(YIELD_AFTER_MS)
+    ))
+}
+
 /// Move the followed run one step. Nothing here waits: the next tick looks again.
 #[allow(clippy::too_many_arguments)]
 pub fn follow(
@@ -1165,7 +1248,12 @@ pub fn follow(
         attempt: r.attempt,
     });
     let say = match (rules::step(&f, seen, now), run) {
-        (Step::Wait, _) => {
+        (Step::Wait, waiting) => {
+            if let Some(r) = waiting.filter(|_| f.phase == Phase::Await1) {
+                if let Some(say) = yield_to_tasks(d, pid, ci, name, host, r, row, now) {
+                    return say;
+                }
+            }
             row.follow = encode(&f);
             return match f.phase {
                 Phase::Locate => "waiting for the dispatched run to appear".into(),
