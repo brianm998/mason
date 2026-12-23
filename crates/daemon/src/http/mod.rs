@@ -322,6 +322,10 @@ pub fn api_router(d: Arc<Daemon>) -> Router {
             d.clone(),
             record_interventions,
         ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            d.clone(),
+            crate::loop_label::label_route,
+        ))
         .with_state(d)
 }
 
