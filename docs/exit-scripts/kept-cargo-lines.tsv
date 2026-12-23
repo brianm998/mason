@@ -86,7 +86,6 @@ s53	not reviewed by #3798: the cargo lines stay until a later task checks each a
 s584	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s634	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s638	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
-s668	kept by #3790, not reviewed by #3798
 s669	the census row is text or a helper call, not a cargo test run of this workspace
 s675	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s687	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
