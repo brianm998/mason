@@ -107,7 +107,9 @@ parser = "tap"
 min_tests = 1
 level = "unit"
 "#;
-    let landing = "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"first\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\n";
+    // The tests using this queue two tasks: the batch is full, and forms, when the second
+    // arrives.
+    let landing = "window = \"60s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"first\"]\n\n[on_red]\nladder = [\"rerun-failed\", \"fix\", \"bisect\"]\n";
     scratch.push_files(
         &[
             (".mason/mason.toml", definition),

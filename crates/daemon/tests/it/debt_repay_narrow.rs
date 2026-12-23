@@ -283,6 +283,10 @@ fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
         },
         || describe_task(&w.d, second),
     );
+    // Canceling the first attempt under its diagnosis must not hold the project's claims: the
+    // agent CLI is fine, its directory went with the task.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    assert_eq!(mason_daemon::agentbin::why(&w.d, pid), None);
     // Alpha passed on this tree already: the new attempt does not run it again.
     assert_eq!(w.runs("alpha"), 1, "{}", describe_task(&w.d, second));
     let _ = beta_first;
