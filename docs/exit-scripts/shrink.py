@@ -22,7 +22,7 @@ CLASSES = ("text-lint", "wrapper", "dead")
 BEGIN = "# --- rows converted from exit scripts by shrink.py (#3751) ---"
 
 NOTE = "wording of a stage note or decision record"
-SCRIPT = "checks the text of another exit script, not behaviour"
+REMOVED = "the script it checked is removed by this change"
 COMMENT = "wording of a source comment"
 COMPILE = "the crate or the module's users do not compile without it"
 
@@ -76,16 +76,18 @@ def toml(table, key_line):
 HAND = {
     "s1022.sh": [("export MASON_EXIT_SHARD", [drop("a sharded run sets it for s249 and s782")]),
                  ("s249", [runs("s249")]), ("s782", [runs("s782")])],
-    "s1039.sh": [("unset MASON_EXIT_SHARD", [drop(SCRIPT)]),
+    "s1039.sh": [("unset MASON_EXIT_SHARD", [row("scripts/exit/s782.sh", r"(?m)^unset MASON_EXIT_SHARD", regex=True)]),
                  ("export MASON_EXIT_SHARD", [drop("a sharded run sets it for s249 and s782")]),
                  ("s249", [runs("s249")]), ("s782", [runs("s782")])],
     "s1026.sh": [("for n in 0905", [drop(NOTE)])],
     "s1053.sh": [("grep -rEq", [row("clients/compose/android/src/**", "add-project|AddProject|addProject",
                                     "must_not_contain", True, "addProject")])],
-    "s1100.sh": [("for s in", [drop(SCRIPT)]), ("f=scripts", []), ("if grep", [drop(SCRIPT)]),
-                 ("echo", []), ("exit 1", []), ("fi", []), ("grep -qF", [drop(SCRIPT)]),
+    "s1100.sh": [("for s in", [drop(REMOVED)]), ("f=scripts", []), ("if grep", [drop(REMOVED)]),
+                 ("echo", []), ("exit 1", []), ("fi", []), ("grep -qF", [drop(REMOVED)]),
                  ('bash "$f"', [runs("s1026 and s1068 (converted here)")])],
-    "s1102.sh": [("s70.sh", [parses()]), ("bash scripts/exit/s10", [runs("s1068 and s1026 (converted here)")])],
+    "s1102.sh": [("counts", [row("scripts/exit/s70.sh", 'counts[-1]["total"] == 40')]),
+                 ("total_source", [row("scripts/exit/s70.sh", 'total_source"] == "expected"', "must_not_contain")]),
+                 ("bash -n", [parses()]), ("bash scripts/exit/s10", [runs("s1068 and s1026 (converted here)")])],
     "s1104.sh": [("t=clients", []),
                  ("covered = model", [row("clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt",
                                           "covered = model.lastViewSeq >= seq")]),
@@ -108,12 +110,21 @@ HAND = {
                 ("readme_banner.png)' README.md", [drop("the s1188 row checks the banner at the top of README.md")]),
                 ("test -f", [row("docs/images/readme_banner.png", None, "file_exists")]),
                 ("social_card", [drop("replaced by exit_scripts_shrunk::the_social_card_is_1280_by_640")])],
-    "s1431.sh": [("", [drop("checks the text of section 3 of the end-to-end s22.sh, which runs itself")])],
+    "s1431.sh": [("Review steps queue", [row("scripts/exit/s22.sh", "grep -q 'Review steps queue behind develop'"),
+                                        row("scripts/exit/s22.sh", 'grep -q "Something feels slow" "$refused"'),
+                                        row("scripts/exit/s22.sh", 'grep -q "unknown metric" "$refused"'),
+                                        row("scripts/exit/s22.sh", "Something feels slow\\|Morale is low"),
+                                        row("scripts/exit/s22.sh", '"rule": "review"'),
+                                        row("scripts/exit/s22.sh", '[ -n "$refused" ]')]),
+                 ("", [drop("replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed")])],
     "s1484.sh": [("s299", [runs("s299")]), ("bash -n", [parses()]), ("for n in", [parses()])],
     "s1466.sh": [("grep -B2", [drop("the windows-check suite compiles the tests for Windows")]),
                  ("grep -qF", []), ("s759", [runs("s759")]), ("s299", [runs("s299")])],
-    "s1482.sh": [("grep -qF", [drop(SCRIPT)]), ("s759", [runs("s759 (sharded in CI)")]), ("out", [])],
-    "s1483.sh": [("grep -qF", [drop(SCRIPT)]), ("s759", [runs("s759")])],
+    "s1482.sh": [("grep -qF", [row("scripts/exit/s759.sh", "grep -v '^MASON-EXIT-TIME '")]),
+                 ("s759", [runs("s759 (sharded in CI)")]), ("out", [])],
+    "s1483.sh": [("grep -qF", [row("scripts/exit/s759.sh",
+                                  "grep -v '^MASON-EXIT-TIME ' | grep -v '^exit-scripts: ')\" = \"PASS s001\" ]")]),
+                 ("s759", [runs("s759")])],
     "s1646.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s1654.sh": [
         ("doc=", []), ("fail=0", []), ("for f in", [drop(NOTE)]), ('[ -f "$f" ]', []), ("done", []),
@@ -144,7 +155,10 @@ HAND = {
                                       "must_not_contain", True, "kinds.len(), 9")]),
                  ("echo", []), ("fi", []),
                  ("variants_without", [row("crates/store/src/codec.rs", "variants_without_sample")])],
-    "s2209.sh": [("grep", [drop(SCRIPT)]), ("s22.sh", [runs("s22")])],
+    "s2209.sh": [("answer = false", [row("scripts/exit/s22.sh", "answer = false")]),
+                 ("would answer", [row("scripts/exit/s22.sh", "would answer")]),
+                 ("off by default", [row("scripts/exit/s22.sh", "off by default", "must_not_contain")]),
+                 ("s22.sh", [runs("s22")])],
     "s2272.sh": [("ios-testflight-workflow", [drop("s2719.sh runs the same scripts/tests/ios-testflight-workflow.sh")])],
     "s2347.sh": [("line=$", [row("scripts/install.sh", r'(?m)^PINNED_PUBKEY="RW[A-Za-z0-9+/=]{54}"$', regex=True)]),
                  ("key=", []), ("grep -qF", [drop("s2733's replacement, exit_scripts_shrunk::the_pinned_keys_agree")])],
@@ -154,7 +168,7 @@ HAND = {
     "s2407.sh": [("it_modules", [row("crates/daemon/tests/it/main.rs", "mason_it_modules::it_modules!();")]),
                  ("for m in", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
                  ("n=$(", [drop("replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets")]),
-                 ("$((n + 3))", []), ("decision 1656", [drop(SCRIPT)]), ("", [])],
+                 ("$((n + 3))", []), ("decision 1656", [drop(COMMENT)]), ("", [])],
     "s2408.sh": [("", [drop(NOTE)])],
     "s2490.sh": [("ids=", [row("deny.toml", 'id = "RUSTSEC-2026-0620"')]),
                  ('test "$ids"', [row("deny.toml", r'(?s)id = "RUSTSEC-.*id = "RUSTSEC-',
@@ -178,7 +192,7 @@ HAND = {
     "s2665.sh": [("cargo check", [gate("clippy over all targets")])],
     "s268.sh": [("command -v", [drop("actionlint only if installed; s275 does the same for release.yml")]),
                 ("actionlint", []), ("else", []), ("fi", []),
-                ("release-assets", [runs("scripts/tests/release-assets.sh, as s271, s2270 and s275 do")]),
+                ("release-assets", [runs("scripts/tests/release-assets.sh, as s2270 and s275 do")]),
                 ("windows-e2e", [row(".github/workflows/release.yml", r"(?m)^  windows-e2e:", regex=True)])],
     "s2733.sh": [("a=$", [drop("replaced by exit_scripts_shrunk::the_pinned_keys_agree")]), ("b=$", []),
                  ('[ -n "$a" ]', []), ('"${#a}"', []), ("check-spdx", [gate("check-spdx.sh")])],
@@ -205,7 +219,8 @@ HAND = {
                 ("", [])],
     "s317.sh": [("llm_holders' crates/daemon/src/views", [row("crates/daemon/src/views.rs", "llm_holders")]),
                 ("fn llm_holders", [row("crates/daemon/src/sched.rs", "fn llm_holders")]),
-                ("scripts/exit/s165", [drop(SCRIPT)]), ("scripts/exit/s08", [drop(SCRIPT)]),
+                ("scripts/exit/s165", [row("scripts/exit/s165.sh", "failed on all 2 runs: alpha")]),
+                ("scripts/exit/s08", [row("scripts/exit/s08.sh", "compile_jobs 1")]),
                 ("s129", [runs("s129 (converted here)")])],
     "s318.sh": [("portable-timeout", [drop("s226.sh runs the same scripts/tests/portable-timeout.sh")])],
     "s453.sh": [("s430", [runs("s430")])],
@@ -224,7 +239,10 @@ HAND = {
                 ("owner[i]", [row("scripts/run-exit-scripts.sh", "owner[i] == si")]),
                 ("", [])],
     "s597.sh": [("Summary", [gate("check-stage-notes.sh")]), ("[ -e crates", [drop(COMPILE)]),
-                ("", [drop(SCRIPT)])],
+                ("! grep", [row("scripts/exit/s484.sh", r"--test (apns|limits)", "must_not_contain", True,
+                                "--test apns")]),
+                ("s476.sh", [drop(REMOVED)]), ("apns::", [row("scripts/exit/s484.sh", "--test it apns::")]),
+                ("limits::", [drop(REMOVED)])],
     "s599.sh": [("it_modules", [row("crates/daemon/tests/it/main.rs", "mason_it_modules::it_modules!();")]),
                 ("", [drop("replaced by exit_scripts_shrunk::every_smoke_test_target_exists")])],
     "s604.sh": [("bash -n", [parses()]),
@@ -233,22 +251,33 @@ HAND = {
     "s611.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s629.sh": [("check-exit-guards", [gate("check-exit-guards.sh")]),
                 ("real-checks", [row("docs/real-checks.md", "s469-real.sh")])],
-    "s630.sh": [("fail()", []), ("unset", [drop(SCRIPT)]), ("", [runs("s602 (sharded in CI)")])],
+    "s630.sh": [("fail()", []), ("unset", [row("scripts/exit/s602.sh", r"(?m)^unset MASON_EXIT_SHARD", regex=True)]),
+                ("", [runs("s602 (sharded in CI)")])],
     "s637.sh": CITES + S13,
-    "s640.sh": [("bash -n", [parses()]), ("", [drop(SCRIPT)])],
-    "s641.sh": [("", [drop("a script naming a test target that does not exist fails when it runs")])],
+    "s640.sh": [("bash -n", [parses()]),
+                ("median", [row("scripts/exit/s11.sh", "median")]),
+                ("bad=$(", [row("scripts/exit/s23.sh",
+                                r"(?m)^ *sleep (?:[^3\n]|3[^13\n]|3[13][^\n])[^#\n]*$",
+                                "must_not_contain", True, "sleep 5")]),
+                ('[ -z "$bad" ]', [])],
+    "s641.sh": [("grep -rnE", [drop("replaced by exit_scripts_shrunk::no_exit_script_names_a_folded_test_target")]),
+                ('lim""its', [drop(REMOVED)]), ("", [runs("s597 (converted here)")])],
     "s655.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s656.sh": CITES + S13,
     "s671.sh": [("pass=", [row(".mason/mason.toml",
                               r"pass_regex = '^test (.+) \.\.\. ok(?: <[0-9.]+s>)?$'")]),
-                ("s634", [drop(SCRIPT)]), ("", [drop("samples run against the pass_regex pinned by the row above")])],
+                ("ere=${pass//' scripts", [row("scripts/exit/s634.sh", "ere=${pass//")]),
+                ("if grep -E 'grep", [row("scripts/exit/s634.sh", r'grep -Eq? .*"\$pass"', "must_not_contain", True,
+                                          'grep -E "$pass"')]),
+                ("", [drop("samples run against the pass_regex pinned by the row above")])],
     "s679.sh": CITES + S13,
     "s696.sh": [("check-spdx", [gate("check-spdx.sh")])],
     "s697.sh": CITES + S13,
     "s714.sh": CITES + S13 + T30,
-    "s718.sh": [("unset", [drop(SCRIPT)]), ("", [runs("s668 (sharded in CI)")])],
+    "s718.sh": [("unset", [row("scripts/exit/s668.sh", r"(?m)^unset MASON_EXIT_SHARD", regex=True)]),
+                ("", [runs("s668 (sharded in CI)")])],
     "s762.sh": [("check-exit-guards", [gate("check-exit-guards.sh")]), ("ls docs", [drop(NOTE)])],
-    "s763.sh": [("", [drop("checks s592's text and reruns it; s592 is converted here")])],
+    "s763.sh": [("", [drop(REMOVED)])],
     "s745.sh": [("decisions/0738", [drop(NOTE)]),
                 ("{b} && {", [row("crates/daemon/src/suites/**", "{b} && {", "must_not_contain"),
                               row("crates/daemon/src/hostedcheck.rs", "{b} && {", "must_not_contain")]),
@@ -264,8 +293,12 @@ HAND = {
                 ("MASON_EXIT_SCRIPT_LIMIT_S", [row(CI, r"MASON_EXIT_SCRIPT_LIMIT_S.*workflow_dispatch.*3600", regex=True)]),
                 ("full-run", []), ("s636", [row("scripts/exit/weights.txt", r"(?m)^s636 (9[6-9][0-9]|[1-9][0-9]{3,})$", regex=True)]),
                 ("bad weight", [row("scripts/exit/weights.txt", r"\A(?:s[0-9]+ [0-9]+\n)+\z", regex=True)])],
-    "s901.sh": [("s592", [row("scripts/run-exit-scripts.sh", "tot[best] += wt[i]")]),
-                ("", [drop(SCRIPT)])],
+    "s901.sh": [('\\["steps"\\]', [row("scripts/exit/s09.sh", '["steps"]')]),
+                ("grep '\"name", [row("scripts/exit/s09.sh", "grep '\"name\":'", "must_not_contain")]),
+                ("hold.err", [row(f"scripts/exit/{x}.sh", n) for x in ("s748", "s750") for n in ("hold.err", "hold.rc")]),
+                ("kill -0", [row(f"scripts/exit/{x}.sh", 'kill -0 "$holder" || fail "the held slots were released"') for x in ("s748", "s750")]),
+                ("s592", [row("scripts/run-exit-scripts.sh", "tot[best] += wt[i]"), drop(REMOVED)]),
+                ("", [])],
     "s912.sh": CITES + [('"$d" ||', [drop(NOTE)])] + S13 + T30,
     "s930.sh": [("s799", [runs("s799")])],
     "s946.sh": [("if grep", [row("crates/daemon/src/landing.rs", "does not build ({first}{cause})")])],
@@ -482,8 +515,8 @@ def classify_row(kind, path, needle, regex, mutate):
     """Turn a row into a drop when one of the allowed reasons applies."""
     if path.startswith(("docs/stages/", "docs/decisions/")):
         return drop(NOTE)
-    if path.startswith("scripts/exit/") and not path.endswith("weights.txt"):
-        return drop(SCRIPT)
+    if path.startswith("scripts/exit/") and os.path.basename(path) in GONE:
+        return drop(REMOVED)
     in_tests = "/tests/" in path or "/test/" in path
     if kind == "file_exists":
         if in_tests:
@@ -502,6 +535,9 @@ def classify_row(kind, path, needle, regex, mutate):
         # The mutation test appends this; the pattern with its escapes removed matches itself.
         mutate = re.sub(r"\\(.)", r"\1", needle)
     return row(path, needle, kind, regex, mutate)
+
+
+GONE = set()  # the scripts this run removes; main fills it
 
 
 def hand_for(name, line):
@@ -605,6 +641,7 @@ def main(argv):
     base = argv[argv.index("--base") + 1] if "--base" in argv else BASE
     census = git_show(base, "docs/exit-scripts/census.tsv").split("\n")[1:]
     names = [f[0] for f in (l.split("\t") for l in census if l) if f[1] in CLASSES]
+    GONE.update(n for n in names if n not in KEEP)
     existing = git_show(base, "docs/exit-scripts/lint.toml")
     rows, order, table, failures, deleted = {}, [], [], [], []
     used = set(re.findall(r'^id = "(\w+)"', existing, re.M))

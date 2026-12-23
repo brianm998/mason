@@ -10,13 +10,13 @@ s1022.sh	7	dropped	a sharded run sets it for s249 and s782
 s1022.sh	8	dropped	only runs s249, which the runner runs anyway
 s1022.sh	9	dropped	only runs s782, which the runner runs anyway
 s1026.sh	7	dropped	wording of a stage note or decision record
-s1026.sh	8	dropped	checks the text of another exit script, not behaviour
-s1026.sh	9	dropped	checks the text of another exit script, not behaviour
+s1026.sh	8	row	s1026_only_in_compose
+s1026.sh	9	row	s1026_conformance_check_expected_root_expected_actual
 s1026.sh	11	row	s1026_settled_is_a_signal_not_a
 s1026.sh	12	row	s1026_applied_up_to
 s1026.sh	14	row	s1026_val_unmoved_model_demo
 s1026.sh	15	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
-s1039.sh	7	dropped	checks the text of another exit script, not behaviour
+s1039.sh	7	row	s1039_unset_mason_exit_shard
 s1039.sh	8	dropped	a sharded run sets it for s249 and s782
 s1039.sh	9	dropped	only runs s249, which the runner runs anyway
 s1039.sh	10	dropped	only runs s782, which the runner runs anyway
@@ -41,15 +41,15 @@ s1081.sh	8	row	s1068_demo_views_3
 s1081.sh	9	dropped	the test a_demo_wait_leaves_only_once_the_target_is_reached in crates/conformance/src/main.rs runs in its suite
 s1081.sh	10	row	s1081_did_not_reach_the_daemon_s
 s1081.sh	11	dropped	the test settle_target_needs_the_steps_seq_and_three_views in crates/conformance/src/main.rs runs in its suite
-s1086.sh	7	dropped	checks the text of another exit script, not behaviour
-s1086.sh	8	dropped	checks the text of another exit script, not behaviour
-s1100.sh	6	dropped	checks the text of another exit script, not behaviour
-s1100.sh	8	dropped	checks the text of another exit script, not behaviour
-s1100.sh	12	dropped	checks the text of another exit script, not behaviour
-s1100.sh	13	dropped	checks the text of another exit script, not behaviour
+s1086.sh	7	row	s1086_adhoc_exit_start_9960
+s1086.sh	8	row	s1086_ceiling_is_9999
+s1100.sh	6	dropped	the script it checked is removed by this change
+s1100.sh	8	dropped	the script it checked is removed by this change
+s1100.sh	12	dropped	the script it checked is removed by this change
+s1100.sh	13	dropped	the script it checked is removed by this change
 s1100.sh	14	dropped	only runs s1026 and s1068 (converted here), which the runner runs anyway
-s1102.sh	6	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
-s1102.sh	7	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
+s1102.sh	6	row	s1102_counts_1_total_40
+s1102.sh	7	row	s1102_total_source_expected
 s1102.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
 s1102.sh	9	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
 s1102.sh	10	dropped	only runs s1068 and s1026 (converted here), which the runner runs anyway
@@ -81,40 +81,45 @@ s1365.sh	6	dropped	wording of a stage note or decision record
 s1365.sh	7	dropped	the test the_floor_builds_here_while_the_switch_says_github_and_lands in crates/daemon/tests/it/landing_floor.rs runs in its suite
 s1365.sh	8	row	s1365_floor
 s1365.sh	9	row	s1365_fn_recording_github
-s1431.sh	7	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	8	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	9	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	10	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	11	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	12	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	13	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	15	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	16	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	17	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	18	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	19	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	20	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	21	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	22	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	25	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	26	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	27	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	28	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	31	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	32	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	33	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	34	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	35	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	36	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	37	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
-s1431.sh	38	dropped	checks the text of section 3 of the end-to-end s22.sh, which runs itself
+s1431.sh	7	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	8	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	9	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	10	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	11	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	12	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	13	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	15	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	16	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	17	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	18	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	19	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	20	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	21	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	22	row	s1431_grep_q_review_steps_queue_behind
+s1431.sh	22	row	s1431_grep_q_something_feels_slow_refused
+s1431.sh	22	row	s1431_grep_q_unknown_metric_refused
+s1431.sh	22	row	s1431_something_feels_slow_morale_is_low
+s1431.sh	22	row	s1431_rule_review
+s1431.sh	22	row	s1431_n_refused
+s1431.sh	25	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	26	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	27	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	28	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	31	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	32	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	33	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	34	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	35	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	36	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	37	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
+s1431.sh	38	dropped	replaced by exit_scripts_shrunk::s22_reads_the_review_only_after_it_completed
 s1466.sh	8	dropped	the windows-check suite compiles the tests for Windows
 s1466.sh	10	dropped	only runs s759, which the runner runs anyway
 s1466.sh	11	dropped	only runs s299, which the runner runs anyway
-s1482.sh	6	dropped	checks the text of another exit script, not behaviour
+s1482.sh	6	row	s1482_grep_v_mason_exit_time
 s1482.sh	7	dropped	only runs s759 (sharded in CI), which the runner runs anyway
 s1482.sh	8	dropped	only runs s759 (sharded in CI), which the runner runs anyway
-s1483.sh	7	dropped	checks the text of another exit script, not behaviour
+s1483.sh	7	row	s1483_grep_v_mason_exit_time_grep
 s1483.sh	8	dropped	only runs s759, which the runner runs anyway
 s1484.sh	7	dropped	only runs s299, which the runner runs anyway
 s1484.sh	8	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
@@ -217,9 +222,9 @@ s2203.sh	8	row	s2203_pub_fn_only_new_own_files
 s2203.sh	9	row	s2203_only_new_stage_exit_files_changed
 s2203.sh	10	dropped	the file's tests run in the cargo or client suite
 s2203.sh	11	row	s2203_mason_it_modules_it_modules
-s2209.sh	7	dropped	checks the text of another exit script, not behaviour
-s2209.sh	8	dropped	checks the text of another exit script, not behaviour
-s2209.sh	9	dropped	checks the text of another exit script, not behaviour
+s2209.sh	7	row	s2209_answer_false
+s2209.sh	8	row	s2209_would_answer
+s2209.sh	9	row	s2209_off_by_default
 s2209.sh	10	dropped	only runs s22, which the runner runs anyway
 s2272.sh	6	dropped	s2719.sh runs the same scripts/tests/ios-testflight-workflow.sh
 s2278.sh	13	row	s2278_mason_it_modules_it_modules
@@ -305,7 +310,7 @@ s2402.sh	7	row	s2402_already_hold_these_values
 s2407.sh	7	row	s2278_mason_it_modules_it_modules
 s2407.sh	8	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
 s2407.sh	13	dropped	replaced by exit_scripts_shrunk::the_daemon_has_few_top_level_test_targets
-s2407.sh	16	dropped	checks the text of another exit script, not behaviour
+s2407.sh	16	dropped	wording of a source comment
 s2408.sh	4	dropped	wording of a stage note or decision record
 s2408.sh	5	dropped	wording of a stage note or decision record
 s2408.sh	6	dropped	wording of a stage note or decision record
@@ -385,7 +390,7 @@ s2633.sh	9	row	s2633_no_profiles_for
 s2656.sh	6	row	s2656_t_n_t_7_delete_t
 s2665.sh	6	dropped	the lint suites run clippy over all targets
 s268.sh	6	dropped	actionlint only if installed; s275 does the same for release.yml
-s268.sh	12	dropped	only runs scripts/tests/release-assets.sh, as s271, s2270 and s275 do, which the runner runs anyway
+s268.sh	12	dropped	only runs scripts/tests/release-assets.sh, as s2270 and s275 do, which the runner runs anyway
 s268.sh	14	row	s268_windows_e2e
 s2719.sh	-	kept	the only run left of scripts/tests/ios-testflight-workflow.sh
 s2733.sh	6	dropped	replaced by exit_scripts_shrunk::the_pinned_keys_agree
@@ -469,8 +474,8 @@ s313.sh	6	row	s313_return_windows_free_memory_mb
 s313.sh	7	row	s313_drop_first
 s317.sh	6	row	s129_fn_llm_holders
 s317.sh	7	row	s129_llm_holders
-s317.sh	8	dropped	checks the text of another exit script, not behaviour
-s317.sh	9	dropped	checks the text of another exit script, not behaviour
+s317.sh	8	row	s317_failed_on_all_2_runs_alpha
+s317.sh	9	row	s317_compile_jobs_1
 s317.sh	10	dropped	only runs s129 (converted here), which the runner runs anyway
 s318.sh	6	dropped	s226.sh runs the same scripts/tests/portable-timeout.sh
 s450.sh	-	kept	runs real scripts with the client skips set and checks that s438 says it skipped
@@ -522,15 +527,12 @@ s592.sh	8	row	s592_failed_scripts
 s592.sh	9	row	s592_exit_fail_n
 s592.sh	10	row	s592_tot_best_wt_i
 s592.sh	11	row	s592_owner_i_si
-s597.sh	4	dropped	checks the text of another exit script, not behaviour
-s597.sh	5	dropped	checks the text of another exit script, not behaviour
 s597.sh	6	dropped	the lint suites run check-stage-notes.sh
-s597.sh	7	dropped	checks the text of another exit script, not behaviour
-s597.sh	8	dropped	checks the text of another exit script, not behaviour
-s597.sh	9	dropped	checks the text of another exit script, not behaviour
-s597.sh	10	dropped	checks the text of another exit script, not behaviour
+s597.sh	7	dropped	the script it checked is removed by this change
+s597.sh	8	row	s597_test_it_apns
+s597.sh	9	dropped	the script it checked is removed by this change
+s597.sh	10	row	s597_test_apns_limits
 s597.sh	11	dropped	the crate or the module's users do not compile without it
-s597.sh	12	dropped	checks the text of another exit script, not behaviour
 s599.sh	4	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
 s599.sh	5	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
 s599.sh	6	dropped	replaced by exit_scripts_shrunk::every_smoke_test_target_exists
@@ -560,26 +562,22 @@ s629.sh	6	dropped	the lint suites run check-exit-guards.sh
 s629.sh	7	row	s629_s469_real_sh
 s630.sh	4	dropped	only runs s602 (sharded in CI), which the runner runs anyway
 s630.sh	5	dropped	only runs s602 (sharded in CI), which the runner runs anyway
-s630.sh	7	dropped	checks the text of another exit script, not behaviour
+s630.sh	7	row	s630_unset_mason_exit_shard
 s630.sh	8	dropped	only runs s602 (sharded in CI), which the runner runs anyway
 s630.sh	9	dropped	only runs s602 (sharded in CI), which the runner runs anyway
 s630.sh	10	dropped	only runs s602 (sharded in CI), which the runner runs anyway
 s637.sh	9	dropped	wording of a stage note or decision record
 s637.sh	10	dropped	wording of a stage note or decision record
 s637.sh	11	row	s637_mason_no_gui_1_bash_scripts
-s640.sh	5	dropped	checks the text of another exit script, not behaviour
-s640.sh	6	dropped	checks the text of another exit script, not behaviour
 s640.sh	7	dropped	replaced by exit_scripts_shrunk::every_exit_script_parses (bash -n on each)
-s640.sh	8	dropped	checks the text of another exit script, not behaviour
-s640.sh	11	dropped	checks the text of another exit script, not behaviour
-s640.sh	12	dropped	checks the text of another exit script, not behaviour
-s640.sh	13	dropped	checks the text of another exit script, not behaviour
-s641.sh	4	dropped	a script naming a test target that does not exist fails when it runs
-s641.sh	5	dropped	a script naming a test target that does not exist fails when it runs
-s641.sh	6	dropped	a script naming a test target that does not exist fails when it runs
-s641.sh	7	dropped	a script naming a test target that does not exist fails when it runs
-s641.sh	8	dropped	a script naming a test target that does not exist fails when it runs
-s641.sh	9	dropped	a script naming a test target that does not exist fails when it runs
+s640.sh	8	row	s640_median
+s640.sh	11	row	s640_sleep_3_n_3_13_n
+s641.sh	4	dropped	only runs s597 (converted here), which the runner runs anyway
+s641.sh	5	dropped	only runs s597 (converted here), which the runner runs anyway
+s641.sh	6	dropped	replaced by exit_scripts_shrunk::no_exit_script_names_a_folded_test_target
+s641.sh	7	dropped	the script it checked is removed by this change
+s641.sh	8	dropped	only runs s597 (converted here), which the runner runs anyway
+s641.sh	9	dropped	only runs s597 (converted here), which the runner runs anyway
 s655.sh	6	dropped	the lint suites run check-spdx.sh
 s656.sh	9	dropped	wording of a stage note or decision record
 s656.sh	10	dropped	wording of a stage note or decision record
@@ -594,9 +592,9 @@ s671.sh	14	dropped	samples run against the pass_regex pinned by the row above
 s671.sh	15	dropped	samples run against the pass_regex pinned by the row above
 s671.sh	16	dropped	samples run against the pass_regex pinned by the row above
 s671.sh	17	dropped	samples run against the pass_regex pinned by the row above
-s671.sh	18	dropped	checks the text of another exit script, not behaviour
-s671.sh	19	dropped	checks the text of another exit script, not behaviour
-s671.sh	20	dropped	checks the text of another exit script, not behaviour
+s671.sh	18	row	s671_ere_pass
+s671.sh	19	row	s671_grep_eq_pass
+s671.sh	20	dropped	samples run against the pass_regex pinned by the row above
 s671.sh	21	dropped	samples run against the pass_regex pinned by the row above
 s671.sh	22	dropped	samples run against the pass_regex pinned by the row above
 s679.sh	9	dropped	wording of a stage note or decision record
@@ -613,7 +611,7 @@ s714.sh	11	row	s637_mason_no_gui_1_bash_scripts
 s714.sh	13	row	s714_timeout_minutes_30
 s718.sh	4	dropped	only runs s668 (sharded in CI), which the runner runs anyway
 s718.sh	5	dropped	only runs s668 (sharded in CI), which the runner runs anyway
-s718.sh	6	dropped	checks the text of another exit script, not behaviour
+s718.sh	6	row	s718_unset_mason_exit_shard
 s718.sh	7	dropped	only runs s668 (sharded in CI), which the runner runs anyway
 s718.sh	8	dropped	only runs s668 (sharded in CI), which the runner runs anyway
 s718.sh	10	dropped	only runs s668 (sharded in CI), which the runner runs anyway
@@ -635,15 +633,15 @@ s753.sh	7	dropped	the test duration_overflow_is_none_not_a_panic in crates/landi
 s753.sh	8	row	s753_checked_mul
 s762.sh	6	dropped	the lint suites run check-exit-guards.sh
 s762.sh	7	dropped	wording of a stage note or decision record
-s763.sh	4	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	5	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	6	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	7	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	8	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	9	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	10	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	11	dropped	checks s592's text and reruns it; s592 is converted here
-s763.sh	12	dropped	checks s592's text and reruns it; s592 is converted here
+s763.sh	4	dropped	the script it checked is removed by this change
+s763.sh	5	dropped	the script it checked is removed by this change
+s763.sh	6	dropped	the script it checked is removed by this change
+s763.sh	7	dropped	the script it checked is removed by this change
+s763.sh	8	dropped	the script it checked is removed by this change
+s763.sh	9	dropped	the script it checked is removed by this change
+s763.sh	10	dropped	the script it checked is removed by this change
+s763.sh	11	dropped	the script it checked is removed by this change
+s763.sh	12	dropped	the script it checked is removed by this change
 s774.sh	10	row	s774_logs_named_w_s_data_dir
 s774.sh	11	row	s774_try_wait_for_exact_what_900
 s775.sh	7	row	s775_fn_two_changes_that_merge_cleanly
@@ -669,18 +667,15 @@ s885.sh	6	row	s885_github_workflows_mason_run_yml
 s885.sh	7	dropped	the test a_floor_set_to_github_goes_there in crates/daemon/tests/it/landing_floor.rs runs in its suite
 s899.sh	8	dropped	it is the unit test a_304_changes_nothing_and_asks_for_nothing_more's own setup
 s899.sh	9	row	s899_fn_source_n_n_0_12
-s901.sh	4	dropped	checks the text of another exit script, not behaviour
-s901.sh	5	dropped	checks the text of another exit script, not behaviour
-s901.sh	6	dropped	checks the text of another exit script, not behaviour
-s901.sh	7	dropped	checks the text of another exit script, not behaviour
-s901.sh	8	dropped	checks the text of another exit script, not behaviour
-s901.sh	9	dropped	checks the text of another exit script, not behaviour
-s901.sh	10	dropped	checks the text of another exit script, not behaviour
-s901.sh	11	dropped	checks the text of another exit script, not behaviour
-s901.sh	12	dropped	checks the text of another exit script, not behaviour
+s901.sh	7	row	s901_steps
+s901.sh	10	row	s901_hold_err
+s901.sh	10	row	s901_hold_rc
+s901.sh	10	row	s901_hold_err_2
+s901.sh	10	row	s901_hold_rc_2
+s901.sh	11	row	s901_kill_0_holder_fail_the_held
+s901.sh	11	row	s901_kill_0_holder_fail_the_held_2
 s901.sh	13	row	s592_tot_best_wt_i
-s901.sh	14	dropped	checks the text of another exit script, not behaviour
-s901.sh	15	dropped	checks the text of another exit script, not behaviour
+s901.sh	13	dropped	the script it checked is removed by this change
 s912.sh	9	dropped	wording of a stage note or decision record
 s912.sh	10	dropped	wording of a stage note or decision record
 s912.sh	11	row	s637_mason_no_gui_1_bash_scripts

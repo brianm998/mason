@@ -124,6 +124,18 @@ must_contain = 'by the coverage map of'
 reason = 'from s1015.sh: crates/daemon/src/affected.rs has what that stage required'
 
 [[row]]
+id = "s1026_only_in_compose"
+glob = 'scripts/exit/s13.sh'
+must_contain = 'only in compose'
+reason = 'from s1026.sh: scripts/exit/s13.sh has what that stage required'
+
+[[row]]
+id = "s1026_conformance_check_expected_root_expected_actual"
+glob = 'scripts/exit/s13.sh'
+must_contain = 'conformance" check --expected "$root/expected" --actual "$root/compose"'
+reason = 'from s1026.sh: scripts/exit/s13.sh has what that stage required'
+
+[[row]]
 id = "s1026_settled_is_a_signal_not_a"
 glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
 must_contain = 'Settled is a signal, not a quiet window'
@@ -141,6 +153,13 @@ glob = 'clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt'
 must_contain = 'val unmoved = !model.demo &&'
 regex = true
 reason = 'from s1026.sh: clients/compose/app/src/main/kotlin/mason/monitor/Tool.kt has what that stage required'
+
+[[row]]
+id = "s1039_unset_mason_exit_shard"
+glob = 'scripts/exit/s782.sh'
+must_contain = '(?m)^unset MASON_EXIT_SHARD'
+regex = true
+reason = 'from s1039.sh: scripts/exit/s782.sh has what that stage required'
 
 [[row]]
 id = "s1053_item"
@@ -212,6 +231,30 @@ glob = 'crates/conformance/src/main.rs'
 must_contain = 'did not reach the daemon.s seq \{target\} within 60 s'
 regex = true
 reason = 'from s1081.sh: crates/conformance/src/main.rs has what that stage required'
+
+[[row]]
+id = "s1086_adhoc_exit_start_9960"
+glob = 'scripts/exit/s101.sh'
+must_contain = 'adhoc_exit_start=9960'
+reason = 'from s1086.sh: scripts/exit/s101.sh has what that stage required'
+
+[[row]]
+id = "s1086_ceiling_is_9999"
+glob = 'scripts/exit/s101.sh'
+must_contain = "'ceiling is 9999'"
+reason = 'from s1086.sh: scripts/exit/s101.sh has what that stage required'
+
+[[row]]
+id = "s1102_counts_1_total_40"
+glob = 'scripts/exit/s70.sh'
+must_contain = 'counts[-1]["total"] == 40'
+reason = 'from s1102.sh: scripts/exit/s70.sh has what that stage required'
+
+[[row]]
+id = "s1102_total_source_expected"
+glob = 'scripts/exit/s70.sh'
+must_not_contain = 'total_source"] == "expected"'
+reason = 'from s1102.sh: scripts/exit/s70.sh lacks what that stage required'
 
 [[row]]
 id = "s1104_covered_model_lastviewseq_seq"
@@ -301,6 +344,54 @@ id = "s1365_fn_recording_github"
 glob = 'crates/daemon/tests/it/landing.rs'
 must_contain = 'fn recording_github'
 reason = 'from s1365.sh: crates/daemon/tests/it/landing.rs has what that stage required'
+
+[[row]]
+id = "s1431_grep_q_review_steps_queue_behind"
+glob = 'scripts/exit/s22.sh'
+must_contain = "grep -q 'Review steps queue behind develop'"
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1431_grep_q_something_feels_slow_refused"
+glob = 'scripts/exit/s22.sh'
+must_contain = 'grep -q "Something feels slow" "$refused"'
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1431_grep_q_unknown_metric_refused"
+glob = 'scripts/exit/s22.sh'
+must_contain = 'grep -q "unknown metric" "$refused"'
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1431_something_feels_slow_morale_is_low"
+glob = 'scripts/exit/s22.sh'
+must_contain = 'Something feels slow\|Morale is low'
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1431_rule_review"
+glob = 'scripts/exit/s22.sh'
+must_contain = '"rule": "review"'
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1431_n_refused"
+glob = 'scripts/exit/s22.sh'
+must_contain = '[ -n "$refused" ]'
+reason = 'from s1431.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s1482_grep_v_mason_exit_time"
+glob = 'scripts/exit/s759.sh'
+must_contain = "grep -v '^MASON-EXIT-TIME '"
+reason = 'from s1482.sh: scripts/exit/s759.sh has what that stage required'
+
+[[row]]
+id = "s1483_grep_v_mason_exit_time_grep"
+glob = 'scripts/exit/s759.sh'
+must_contain = "grep -v '^MASON-EXIT-TIME ' | grep -v '^exit-scripts: ')\" = \"PASS s001\" ]"
+reason = 'from s1483.sh: scripts/exit/s759.sh has what that stage required'
 
 [[row]]
 id = "s1556_fn_split_not_run"
@@ -820,6 +911,24 @@ glob = 'crates/daemon/tests/it/main.rs'
 must_contain = '(?m)^mason_it_modules::it_modules!\(\);$'
 regex = true
 reason = 'from s2203.sh: crates/daemon/tests/it/main.rs has what that stage required'
+
+[[row]]
+id = "s2209_answer_false"
+glob = 'scripts/exit/s22.sh'
+must_contain = 'answer = false'
+reason = 'from s2209.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s2209_would_answer"
+glob = 'scripts/exit/s22.sh'
+must_contain = 'would answer'
+reason = 'from s2209.sh: scripts/exit/s22.sh has what that stage required'
+
+[[row]]
+id = "s2209_off_by_default"
+glob = 'scripts/exit/s22.sh'
+must_not_contain = 'off by default'
+reason = 'from s2209.sh: scripts/exit/s22.sh lacks what that stage required'
 
 [[row]]
 id = "s2278_mason_it_modules_it_modules"
@@ -1768,6 +1877,18 @@ must_not_contain = 'drop(first)'
 reason = 'from s313.sh: crates/step-host/tests/portable.rs lacks what that stage required'
 
 [[row]]
+id = "s317_failed_on_all_2_runs_alpha"
+glob = 'scripts/exit/s165.sh'
+must_contain = 'failed on all 2 runs: alpha'
+reason = 'from s317.sh: scripts/exit/s165.sh has what that stage required'
+
+[[row]]
+id = "s317_compile_jobs_1"
+glob = 'scripts/exit/s08.sh'
+must_contain = 'compile_jobs 1'
+reason = 'from s317.sh: scripts/exit/s08.sh has what that stage required'
+
+[[row]]
 id = "s470_warning"
 glob = '.github/workflows/ios-testflight.yml'
 must_contain = '::warning::'
@@ -1914,6 +2035,20 @@ must_contain = 'owner[i] == si'
 reason = 'from s592.sh: scripts/run-exit-scripts.sh has what that stage required'
 
 [[row]]
+id = "s597_test_it_apns"
+glob = 'scripts/exit/s484.sh'
+must_contain = '--test it apns::'
+reason = 'from s597.sh: scripts/exit/s484.sh has what that stage required'
+
+[[row]]
+id = "s597_test_apns_limits"
+glob = 'scripts/exit/s484.sh'
+must_not_contain = '--test (apns|limits)'
+regex = true
+mutate = '--test apns'
+reason = 'from s597.sh: scripts/exit/s484.sh lacks what that stage required'
+
+[[row]]
 id = "s604_exit_fail"
 glob = 'scripts/run-exit-scripts.sh'
 must_contain = '(?m)^exit \$fail$'
@@ -1927,10 +2062,31 @@ must_contain = 's469-real.sh'
 reason = 'from s629.sh: docs/real-checks.md has what that stage required'
 
 [[row]]
+id = "s630_unset_mason_exit_shard"
+glob = 'scripts/exit/s602.sh'
+must_contain = '(?m)^unset MASON_EXIT_SHARD'
+regex = true
+reason = 'from s630.sh: scripts/exit/s602.sh has what that stage required'
+
+[[row]]
 id = "s637_mason_no_gui_1_bash_scripts"
 glob = '.github/workflows/ci.yml'
 must_contain = 'MASON_NO_GUI=1 bash scripts/exit/s13.sh'
 reason = 'from s637.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s640_median"
+glob = 'scripts/exit/s11.sh'
+must_contain = 'median'
+reason = 'from s640.sh: scripts/exit/s11.sh has what that stage required'
+
+[[row]]
+id = "s640_sleep_3_n_3_13_n"
+glob = 'scripts/exit/s23.sh'
+must_not_contain = '(?m)^ *sleep (?:[^3\n]|3[^13\n]|3[13][^\n])[^#\n]*$'
+regex = true
+mutate = 'sleep 5'
+reason = 'from s640.sh: scripts/exit/s23.sh lacks what that stage required'
 
 [[row]]
 id = "s671_pass_regex_test_ok_0_9"
@@ -1939,10 +2095,31 @@ must_contain = "pass_regex = '^test (.+) \\.\\.\\. ok(?: <[0-9.]+s>)?$'"
 reason = 'from s671.sh: .mason/mason.toml has what that stage required'
 
 [[row]]
+id = "s671_ere_pass"
+glob = 'scripts/exit/s634.sh'
+must_contain = 'ere=${pass//'
+reason = 'from s671.sh: scripts/exit/s634.sh has what that stage required'
+
+[[row]]
+id = "s671_grep_eq_pass"
+glob = 'scripts/exit/s634.sh'
+must_not_contain = 'grep -Eq? .*"\$pass"'
+regex = true
+mutate = 'grep -E "$pass"'
+reason = 'from s671.sh: scripts/exit/s634.sh lacks what that stage required'
+
+[[row]]
 id = "s714_timeout_minutes_30"
 glob = '.github/workflows/ci.yml'
 must_contain = 'timeout-minutes: 30'
 reason = 'from s714.sh: .github/workflows/ci.yml has what that stage required'
+
+[[row]]
+id = "s718_unset_mason_exit_shard"
+glob = 'scripts/exit/s668.sh'
+must_contain = '(?m)^unset MASON_EXIT_SHARD'
+regex = true
+reason = 'from s718.sh: scripts/exit/s668.sh has what that stage required'
 
 [[row]]
 id = "s735_table_remote_runs"
@@ -2068,6 +2245,48 @@ glob = 'crates/daemon/src/remote.rs'
 must_contain = '(?m)fn source\(.*\n(?:.*\n){0,12}?.*token\(\);'
 regex = true
 reason = 'from s899.sh: crates/daemon/src/remote.rs has what that stage required'
+
+[[row]]
+id = "s901_steps"
+glob = 'scripts/exit/s09.sh'
+must_contain = '["steps"]'
+reason = 'from s901.sh: scripts/exit/s09.sh has what that stage required'
+
+[[row]]
+id = "s901_hold_err"
+glob = 'scripts/exit/s748.sh'
+must_contain = 'hold.err'
+reason = 'from s901.sh: scripts/exit/s748.sh has what that stage required'
+
+[[row]]
+id = "s901_hold_rc"
+glob = 'scripts/exit/s748.sh'
+must_contain = 'hold.rc'
+reason = 'from s901.sh: scripts/exit/s748.sh has what that stage required'
+
+[[row]]
+id = "s901_hold_err_2"
+glob = 'scripts/exit/s750.sh'
+must_contain = 'hold.err'
+reason = 'from s901.sh: scripts/exit/s750.sh has what that stage required'
+
+[[row]]
+id = "s901_hold_rc_2"
+glob = 'scripts/exit/s750.sh'
+must_contain = 'hold.rc'
+reason = 'from s901.sh: scripts/exit/s750.sh has what that stage required'
+
+[[row]]
+id = "s901_kill_0_holder_fail_the_held"
+glob = 'scripts/exit/s748.sh'
+must_contain = 'kill -0 "$holder" || fail "the held slots were released"'
+reason = 'from s901.sh: scripts/exit/s748.sh has what that stage required'
+
+[[row]]
+id = "s901_kill_0_holder_fail_the_held_2"
+glob = 'scripts/exit/s750.sh'
+must_contain = 'kill -0 "$holder" || fail "the held slots were released"'
+reason = 'from s901.sh: scripts/exit/s750.sh has what that stage required'
 
 [[row]]
 id = "s934_forget_whole_total"

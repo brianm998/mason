@@ -4,7 +4,7 @@
 //! s3729 (#3751): the exit scripts that only searched the repository's text, only called another
 //! script or gate, or checked nothing are gone. Each is in `docs/exit-scripts/converted.tsv` with a
 //! `lint.toml` row or the reason it was dropped. The further tests here are the checks of those
-//! scripts that a table row cannot express. Reads files; runs only the census and `bash -n`.
+//! scripts that a table row cannot express. Reads files; runs the census, `bash -n` and one helper of s22.sh.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -235,4 +235,70 @@ fn the_pinned_keys_agree() {
     );
     assert_eq!(sh, rs, "install.sh and release.rs pin different keys");
     assert_eq!(sh.len(), 56, "{sh}");
+}
+
+#[test]
+fn no_exit_script_names_a_folded_test_target() {
+    // `limits` and `stop` are modules of the `it` target now. s576 names them on purpose.
+    for p in files("scripts/exit", "sh") {
+        if p.ends_with("s576.sh") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&p).unwrap();
+        for m in ["limits", "stop"] {
+            assert!(
+                !text.split(&format!("--test {m}")).skip(1).any(|rest| {
+                    !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                }),
+                "{} runs --test {m}",
+                p.display()
+            );
+        }
+    }
+}
+
+/// Section 3 of s22.sh reads what the review filed. It must first wait, once, for the whole review:
+/// the first proposal appears before the refusals are written (was s1431).
+#[test]
+fn s22_reads_the_review_only_after_it_completed() {
+    let text = read("scripts/exit/s22.sh");
+    let section = text
+        .split_once("echo \"== 3.")
+        .and_then(|(_, rest)| rest.split_once("echo \"== 4."))
+        .expect("s22.sh has no section 3")
+        .0;
+    let wait = section
+        .find("wait_for 60 \"the review to complete\" review_done")
+        .expect("section 3 does not wait 60 s for the review to complete");
+    for later in ["refused=$(find", "analyst-refused.txt", "m health"] {
+        let at = section
+            .rfind(later)
+            .unwrap_or_else(|| panic!("section 3 no longer has: {later}"));
+        assert!(wait < at, "section 3 has `{later}` before the review completed");
+    }
+    assert_eq!(section.matches("wait_for ").count(), 1, "one wait");
+    assert!(!section.contains("|| true"), "section 3 hides a failure");
+    assert!(
+        !section.lines().any(|l| l.trim_start().starts_with("sleep ")),
+        "section 3 sleeps"
+    );
+
+    let done = section
+        .lines()
+        .find(|l| l.starts_with("review_done()"))
+        .expect("section 3 has no review_done");
+    let holds = |reply: &str| {
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!("m() {{ printf '%s\\n' \"$REPLY_TEXT\"; }}\n{done}\nreview_done"))
+            .env("REPLY_TEXT", reply)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    for reply in ["{}", "{\"last\": null}", "{\"last\": {\"task\": 1}}", "not json"] {
+        assert!(!holds(reply), "review_done holds for: {reply}");
+    }
+    assert!(holds("{\"last\": {\"task\": 1, \"completed\": 1700000000000}}"));
 }
