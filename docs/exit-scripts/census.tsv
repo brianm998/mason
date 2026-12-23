@@ -426,7 +426,7 @@ s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
 s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
 s2237.sh	cargo+text	-p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
-s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it landing >/dev/null 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	hand-checked
+s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it -- --exact "${beside[@]}" >"$log" 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	-
 s224.sh	e2e	-	-	n	n	-	-
 s2240.sh	e2e	-	dragLabel ;; LLM Providers	n	n	-	-
 s2241.sh	e2e	-	PageLink("LLM Providers" ;; Text("LLM Providers" ;; Top priority	n	n	-	-

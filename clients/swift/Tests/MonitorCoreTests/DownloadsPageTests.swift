@@ -66,6 +66,21 @@ final class DownloadsPageTests: XCTestCase {
         }
     }
 
+    func testHeaderLineSumsTheSuspectCountOfShownReleases() {
+        let d = Mason_V1_Downloads.with {
+            $0.hasRepo_p = true
+            $0.releases = [
+                .with { $0.class = "train"; $0.total = 40; $0.suspect = 16 },
+                .with { $0.class = "train"; $0.total = 22; $0.suspect = 8 },
+                .with { $0.class = "other"; $0.total = 5; $0.suspect = 5 },
+            ]
+        }
+        XCTAssertEqual(DownloadsRules.headerLine(d, other: false),
+                       "62 downloads · 0 last 7 days · 0 last 30 days · +24 probable scan")
+        XCTAssertEqual(DownloadsRules.headerLine(d, other: true),
+                       "67 downloads · 0 last 7 days · 0 last 30 days · +29 probable scan")
+    }
+
     func testAsOfTextUsesDeviceDate() {
         let d = Mason_V1_Downloads.with { $0.asOfMs = 1_796_369_400_000 }
         let zone = TimeZone(identifier: "America/Los_Angeles")!
