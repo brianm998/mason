@@ -464,10 +464,12 @@ fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
                 FailedJob {
                     name: "iOS App".into(),
                     infra: Some("never got a runner".into()),
+                    ..FailedJob::default()
                 },
                 FailedJob {
                     name: "Server".into(),
                     infra: None,
+                    ..FailedJob::default()
                 },
             ],
         }],
