@@ -213,7 +213,7 @@ HAND = {
                  ("suites_protected", [drop("it::suites_protected runs in cargo-workspace")])],
     "s2903.sh": [("refused=", [drop("order inside the refused-config arm of landing.rs: it::landing_config_hold "
                                     "drives it")]),
-                 ("grep -q 'landing_hold'", [drop("it::landing_config_hold shows the refused arm holds")]),
+                 ("grep -q 'landing_hold'", [drop("it::landing_config_hold shows the refused arm holds and fails no task")]),
                  ("_line", SEEN),
                  ("check_once", [row("crates/daemon/src/update_plan.rs", "check_once")])],
     "s2909.sh": [("", [drop("order of calls in selfguard.rs: it::trust_review runs the review before the wait")])],
@@ -346,10 +346,14 @@ HAND = {
     "s2848.sh": [("NeedsYouQuestions", [row("clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt",
                                             r"(?m)^fun NeedsYouQuestions.*\n(?:(?:[^}\n].*)?\n)*?.*owner_action", regex=True)]),
                  ("awk '/^\\[feature", [row("clients/features.toml", toml("feature.owner-action-needs-you", 'compose = "done"'), regex=True)])],
-    "s2924.sh": [("'HostsSection(' \"$ui/Pages.kt\"", [drop("stale: the Hosts section moved off Pages.kt (51466c6b7b); the script fails on the base")]),
+    # The first check of s2924 and of s3029 failed on the base: the row says what the code does today.
+    "s2924.sh": [("'HostsSection(' \"$ui/Pages.kt\"", [
+                     row("clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt", "HostsContent(model)"),
+                     row("clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt", "HostsSection(model)")]),
                  ("awk", [row("clients/features.toml", toml("feature.home-hosts", 'compose = "done"'), regex=True)])],
-    "s3029.sh": [("sed -n '/private", [drop("stale: each provider card has its own stepper since #2829 (e4d9688013); "
-                                             "the script fails on the base")]),
+    "s3029.sh": [("sed -n '/private", [row("clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt",
+                                           r"(?m)^private fun UsagePage.*\n(?:(?:[^}\n].*)?\n)*?.*SessionTotalLine\(",
+                                           regex=True)]),
                  ("for t in home-needs", [row("clients/features.toml", toml(f"feature.{t}", 'android = "done"'), regex=True)
                                           for t in ("home-needs-you-button", "home-landing-preview", "home-hosts")]),
                  ('sed -n "/', SEEN), ("done", [])],

@@ -906,7 +906,7 @@ s870.sh	cargo-manifest	-p mason-daemon --lib -- a_superseded_check_is_cancelled_
 s871.sh	e2e	-	-	n	n	-	-
 s872.sh	e2e	-	-	n	n	-	-
 s876.sh	e2e	-	^\[feature\.settings-placement\] ;; "/remote" ;; "/remote" ;; RemoteSettings ;; RemoteSettings	n	n	-	-
-s88.sh	e2e	-	Git work is stuck ;; held by admin.rs:	y	n	-	-
+s88.sh	e2e	-	-	y	n	-	-
 s90.sh	e2e	-	views=[1-9] ;; views=[1-9] ;; pool blocking: 64 queued of 64	y	n	-	-
 s902.sh	cargo+text	-p mason-daemon a_check_wait_is_credited	-	n	n	-	hand-checked
 s903.sh	e2e	run || { echo "red result should exit 0"; exit 1; } ;; run || { echo "green result should exit 0"; exit 1; }	code 101	n	n	-	cargo via helper function

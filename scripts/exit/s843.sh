@@ -29,7 +29,7 @@ done
 git add -A && git commit -q -m scripts
 
 export MASON_BASE=$base
-unset MASON_EXIT_SCRIPT_LIMIT_S MASON_EXIT_SHARD || true
+unset MASON_EXIT_SCRIPT_LIMIT_S MASON_EXIT_SHARD MASON_EXIT_ONLY || true
 all=$(bash "$repo/scripts/run-changed-exit-scripts.sh" | grep '^PASS ' | sort)
 [ "$(echo "$all" | wc -l | tr -d ' ')" -eq 8 ] || fail "the unsharded run did not pass the 8 scripts: $all"
 union=

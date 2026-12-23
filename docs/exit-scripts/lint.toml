@@ -1756,6 +1756,18 @@ must_contain = 'check_once'
 reason = 'from s2903.sh: crates/daemon/src/update_plan.rs has what that stage required'
 
 [[row]]
+id = "s2924_hostscontent_model"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'HostsContent(model)'
+reason = 'from s2924.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s2924_hostssection_model"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt'
+must_contain = 'HostsSection(model)'
+reason = 'from s2924.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt has what that stage required'
+
+[[row]]
 id = "s2924_taskcard"
 glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/HostsSection.kt'
 must_contain = 'TaskCard('
@@ -1810,6 +1822,13 @@ id = "s3029_active_models"
 glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
 must_not_contain = 'Active models'
 reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt lacks what that stage required'
+
+[[row]]
+id = "s3029_private_fun_usagepage_n_n_n"
+glob = 'clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt'
+must_contain = '(?m)^private fun UsagePage.*\n(?:(?:[^}\n].*)?\n)*?.*SessionTotalLine\('
+regex = true
+reason = 'from s3029.sh: clients/compose/android/src/main/kotlin/mason/android/ui/PhoneScreens.kt has what that stage required'
 
 [[row]]
 id = "s3029_feature_home_needs_you_button_n"
