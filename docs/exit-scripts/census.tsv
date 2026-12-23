@@ -183,7 +183,7 @@ s1574.sh	cargo+text	-p mason-daemon --lib a_step_pick_with_a_lib_filter 2>&1 | t
 s1575.sh	e2e	-p mason-daemon --lib a_task_with_no_own_reds_has_no_first_list 2>&1 | tail -3 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1576.sh	text-lint	-	c.network_backoff = vec!\[Duration::from_millis(TEST_NETWORK_BACKOFF_MS); 3\]; ;; network_backoff: \[10, 30, 90\] ;; pre-receive ;; Scratch::new	n	n	-	-
 s1578.sh	e2e	-	^mason-workspace-hack =  ;; ^ *Compiling ;; mason-	n	n	-	-
-s1591.sh	cargo+text	-p mason-daemon --test it base_probe_placement	who.place(suite)	n	n	-	-
+s1591.sh	cargo+text	-p mason-daemon --test it base_probe_placement	who.place(&at_base)	n	n	-	-
 s1598.sh	cargo+text	-p mason-daemon --lib downtime 2>&1 | tail -5 | grep 'test result: ok' ;; -p mason-daemon --test it downtime 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1599.sh	e2e	-	testFixtureOrderAndWaiting ;; testIdleProjectsGoToWaitingByNameAndGetNoCard	n	n	-	-
 s16.sh	e2e	-p "$1" --test "$2" -- --exact "$3" 2>&1 | tail -3 | grep 'test result: ok. 1 passed' || { echo "FAILED: $2::$3" >&2; ca ;; t mason-daemon it update::an_update_while_an_agent_session_runs_does_not_interrupt_it ;; t mason-daemon it update::a_build_that_crashes_is_rolled_back_by_itself_with_an_alert ;; t mason-daemon it update::a_build_that_fails_its_self_test_never_takes_over ;; t mason-daemon it update::the_updater_refuses_to_go_backwards_unless_told_to_roll_back ;; t mason-daemon it update::the_self_test_runs_on_a_copy_and_a_bad_database_fails_it ;; t mason-daemon it protocol::the_welcome_names_the_daemons_build_and_the_oldest_client_it_serves ;; t mason-daemon it protocol::a_client_too_old_gets_a_welcome_it_can_read_then_an_explanation_and_no_views ;; -p mason-daemon --lib update 2>&1 | grep 'test result' ;; -p mason-protocol 2>&1 | grep 'test result' | head -1	Executed [0-9]+ tests ;; ^$	n	y:900	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
@@ -332,7 +332,7 @@ s2177.sh	text-lint	-	data object Landed ;; ViewKind.LANDED ;; fun LandedPage ;; 
 s2179.sh	e2e	-	-	y	n	-	-
 s2180.sh	cargo+text	-p mason-daemon --test it newproject_steps::	include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs")); ;; daemon_mods!();	n	n	-	-
 s2181.sh	e2e	-	landedRect ;; graph:landed ;; landedCount	n	n	-	-
-s2188.sh	e2e	-	graphHoverPanel ;; needsNothing	n	n	-	-
+s2188.sh	e2e	-	func graphHoverPanel ;; graphHoverPanel(node: ;; needsNothing	n	n	-	-
 s2189.sh	text-lint	-	val SCALES = listOf(0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0) ;; verticalEdgesEndOnTheNeededCardsTopEdge ;; $t ;; graph:rotate	n	n	-	-
 s219.sh	cargo+text	-p mason-platform -p mason-step-host -p mason-adapters' .github/workflows/ci.yml || { ;; -p mason-step-host --test portable ;; -p mason-platform	-	n	n	-	hand-checked
 s2190.sh	cargo+text	-p mason-daemon --test it newproject_steps	^#!\[cfg(unix)\]	n	n	-	-
@@ -361,7 +361,7 @@ s2218.sh	e2e	-	-	y	n	-	-
 s2219.sh	e2e	run sub sub ;; run cred cred	claude_bin of project p ;; ^ran ;; ^ANTHROPIC_API_KEY=sk-from-env-file	n	n	-	cargo via helper function
 s2220.sh	e2e	-	serving: #[0-9] ;; serving: #[0-9]	y	n	-	-
 s2221.sh	e2e	-	testHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads ;; zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads ;; tileDoubleClicked(state: state) ;; model.tileDoubleClicked(state) ;; $t.*passed ;; zoneHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads	n	n	-	-
-s2222.sh	e2e	)" ]; do ;; )"	re-checking ;; develop moved ( ;; ; re-checking ;; re-checking ;; stopped moving	y	n	-	sources scripts/lib
+s2222.sh	e2e	)" ]; do ;; )" ] || fail "the record stopped saying what the run does"	stopped moving	y	n	-	sources scripts/lib
 s2225.sh	e2e	-	^[0-9]+\. prepaid  ;; waiting ;; ^[0-9]+\. prepaid	y	n	-	-
 s2226.sh	e2e	-	ForEach(card.serving) ;; a.account == b.account ;; Account:  ;; $t.*passed	n	n	-	-
 s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; SidebarCard.pieces(row, model.accountCount ;; account = ProviderServing.rowLabel(r, accounts) ;; p.account?.let { Text(it ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row)	n	n	-	-
@@ -375,7 +375,7 @@ s2233.sh	e2e	-	CFBundleURLSchemes</key><array><string>mason</string></array> ;; 
 s2234.sh	e2e	-	-	y	n	-	sources scripts/lib
 s2235.sh	e2e	-	TopBarProviders(model: model) ;; topbar-provider: ;; topBarUsageLines\|topBarUsageSplit ;; testUnknownOrEmptyLevelWordIsUnknown	n	n	-	-
 s2236.sh	e2e	-	string level_text = 42; ;; one small card per account ;; topbar-provider: ;; topbar-providers	n	n	-	-
-s2237.sh	cargo+text	-p mason-daemon --lib shard_count 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
+s2237.sh	cargo+text	-p mason-daemon --lib shard_count:: 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2239.sh	e2e	-p mason-daemon --test fold_recheck_beats --no-run ;; -p mason-daemon --test it --no-run ;; -p mason-daemon --test it -- --exact "${beside[@]}" >"$log" 2>&1 & ;; -p mason-daemon --test fold_recheck_beats	-	n	n	-	-
 s224.sh	e2e	-	-	n	n	-	-
 s2240.sh	e2e	-	dragLabel ;; LLM Providers	n	n	-	-
@@ -480,7 +480,7 @@ s2373.sh	text-lint	-	^\[feature\.$f\] ;; ^\[$t\]	n	n	-	-
 s2374.sh	e2e	-	mason lan doctor ;; --appstore ;; production ;; development	n	n	-	-
 s2375.sh	e2e	-	func $t() ;; func $t() ;; owner-action:card: ;; struct CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
 s2376.sh	text-lint	-	fun $t() ;; fun $t() ;; owner-action:card: ;; fun CodeBox ;; CodeBox( ;; CodeBox( ;; OwnerAction.taskText ;; ^\[feature.owner-action-cards\]	n	n	-	-
-s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok. 6 passed	n	n	-	-
+s2377.sh	e2e	-p mason-daemon --lib narrowing::tests 2>&1 | tee /tmp/s2377.$$ | tail -5 ;; -p mason-pipeline the_test_level_pick_reaches_both_the_words_and_the_json ;; -p mason-pipeline windows_are_read_in_days_hours_and_minutes	test result: ok\. [1-9][0-9]* passed	n	n	-	-
 s2378.sh	text-lint	-	fn $t() ;; filtercheck::resolve ;; include!(concat!(env!("OUT_DIR"), "/daemon_mods.rs")); ;; daemon_mods!(); ;; mason_it_modules::it_modules!(); ;; fn a_filter_that_names_no_test_never_starts_the_filtered_run()	n	n	-	-
 s2379.sh	cargo+text	-p mason-daemon --test it filer_storm	storm_task ;; filer_storm_limit	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s238.sh	e2e	-	compile .* 1/2 in use	y	n	-	sources scripts/lib
@@ -652,7 +652,7 @@ s2911.sh	e2e	-	Not verified ;; ^swift = "done"$ ;; fun MonitorModel.approveNewPr
 s2912.sh	e2e	-	graph.groups ;; graph:layout ;; graph:group:	n	n	-	-
 s2915.sh	e2e	-	max_other_cpu_pct = 60 (was 50) ;; max_swap_used_gb = 8 (was 4) ;; max_other_cpu_pct = 60 ;; max_swap_used_gb = 8 ;; max_other_cpu_pct 60, max_swap_used_gb 8	y	n	-	-
 s2918.sh	cargo+text	-p mason-daemon --test it -- --exact client_caches::run_workflow_restores_swiftpm_cache_keyed_by_resolved_and_sources ;; -p mason-daemon --test it -- --exact client_caches::cache_workflow_saves_swiftpm_build_from_warm_swift_job ;; -p mason-daemon --test it -- --exact client_caches::swift_suites_use_a_scratch_path ;; -p mason-daemon --test it -- --exact client_caches::gradle_caches_are_on ;; -p mason-daemon --test it -- --exact client_caches::compose_clients_runs_gradle_once ;; -p mason-daemon --test it -- --exact client_caches::ios_release_runs_only_nightly_or_on_release_paths	-	n	n	-	calls repo gate: bash scripts/tests/ios-release-paths.sh
-s2924.sh	text-lint	-	HostsSection( ;; TaskCard( ;; Hosts.cards( ;; hosts:card: ;; fun cards(	n	n	-	-
+s2924.sh	text-lint	-	HostsContent( ;; HostsSection(model) ;; TaskCard( ;; Hosts.cards( ;; hosts:card: ;; fun cards(	n	n	-	-
 s2944.sh	e2e	-p mason-adapters --test github -- --exact post_commit_status_posts_the_context_and_state_on_the_sha ;; -p mason-daemon --lib -- --exact landing::tests::lint_status_plan_posts_on_a_fast_forward_green_batch landing::tests::li	-	n	n	-	calls repo gate: bash scripts/check-workflows.sh
 s2948.sh	e2e	-	-	n	n	-	-
 s2952.sh	e2e	-p mason-daemon --test it -- --exact express_mode::a_task_reaching_landing_while_express_is_on_is_fast_tracked_until_it_	mason express on	n	n	-	-
@@ -665,7 +665,7 @@ s299-real.sh	e2e	-	-	n	n	-	-
 s299.sh	e2e	-	$name ;; echo \ ;; device-sample/ios ;; device-sample/android	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s3000.sh	e2e	-p mason-daemon --lib -- --exact suites::evidence::reuse_tests::a_task_with_no_own_reds_has_no_first_list_and_with_reds_ ;; -p mason-daemon --lib -- --exact suites::evidence::reuse_tests::the_first_list_goes_to_run_json_and_not_to_the_runners_e ;; -p mason-daemon --lib -- --exact suites::evidence::reuse_tests::a_red_round_narrows_only_when_the_pick_holds_its_reds ;; -p mason-daemon --lib -- --exact report::tests::a_round_row_with_no_first_phase_time_still_reports	-	n	n	-	-
 s3002.sh	e2e	-p mason-daemon --lib -- --exact suites::in_place_tests::a_pass_in_place_is_flaky_and_dispatches_nothing suites::in_plac	-	n	n	-	-
-s3029.sh	text-lint	-	$t ;; SessionStepper( ;; ^android = "done"	n	n	-	-
+s3029.sh	text-lint	-	$t ;; SessionTotalLine( ;; ^android = "done"	n	n	-	-
 s3065.sh	e2e	-p mason-daemon --test it -- --exact shard_build_once::the_run_job_needs_the_build_job shard_build_once::the_run_job_dow	-	n	n	-	-
 s3068.sh	text-lint	-	review(&found, &change, &head) ;; crate::trustreview::judge ;; crate::trustreview::judge	n	n	-	-
 s3070.sh	text-lint	-	graph.groups ;; graph:layout ;; graph:group:	n	n	-	-
@@ -779,7 +779,7 @@ s586.sh	e2e	-	Test Case .*${t#*/}.* passed ;; skipped	n	n	-	-
 s591.sh	e2e	-	^swift = "done" ;; error:	n	n	-	-
 s592.sh	text-lint	-	FAILED scripts: ;; tot[best] += wt[i] ;; owner[i] == si	n	n	-	-
 s594.sh	cargo+text	-p mason-daemon launch_frozen	-	n	n	-	-
-s597.sh	wrapper	-	Summary:  ;; crates/daemon/tests/it/testing.rs ;; --test it apns:: ;; --test it -- limits::	n	n	-	mentions docs/stages
+s597.sh	wrapper	-	Summary:  ;; crates/daemon/tests/it/testing.rs ;; --test it apns::	n	n	-	mentions docs/stages
 s598.sh	e2e	-	gradle.*head -5	y	n	-	-
 s599.sh	text-lint	-	mason_it_modules::it_modules!();	n	n	-	-
 s602.sh	e2e	-	FAILED	n	n	-	-
