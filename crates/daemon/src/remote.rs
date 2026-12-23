@@ -3734,6 +3734,9 @@ pub fn execute(
     }
     let mut poller = Poller::new(site.poll_s);
     let mut outage_since: Option<u64> = None;
+    // MASON's limit is judged only on a fresh view of the run: not before this process has read
+    // it, nor after a poll the quota refused, when it may have ended unseen.
+    let mut blind = true;
     let mut artifact_misses = 0u32;
     let mut live = Live::default();
     // The jobs whose runner unit has been given back (#820).
@@ -3751,7 +3754,10 @@ pub fn execute(
         let now = site.clock.now_ms();
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
-            if now >= p.saturating_add(spec.limit.as_millis() as u64) {
+            // (A run seen to have ended is only being collected. While the quota is used up the
+            // run can be neither seen nor cancelled.)
+            let past = now >= p.saturating_add(spec.limit.as_millis() as u64);
+            if past && !blind && !st.completed && github_budget::wait_s().is_none() {
                 st.cancelled_by = "limit".into();
                 st.save(&rec);
                 cancel(site, &st);
@@ -3926,7 +3932,10 @@ pub fn execute(
             );
         }
         match step {
-            Ok(Step::Wait) => outage_since = None,
+            Ok(Step::Wait) => {
+                outage_since = None;
+                blind = false;
+            }
             Ok(Step::Fail(why)) => {
                 retire(site, &mut st, &rec);
                 let _ = std::fs::remove_dir_all(&scratch);
@@ -4059,6 +4068,7 @@ pub fn execute(
                 // poller waits for the reset.
                 if matches!(e.kind, ErrorKind::RateLimited { .. }) {
                     outage_since = None;
+                    blind = true;
                     continue;
                 }
                 match ev {
@@ -8635,6 +8645,17 @@ mod tests {
         download_names: Mutex<Vec<String>>,
         /// A `build` job listed before the run jobs, with this status (a sharded run's build).
         build_status: Mutex<Option<&'static str>>,
+        /// The quota used up for a while: see [`Blackout`].
+        blackout: Mutex<Option<Blackout>>,
+    }
+
+    /// Every request is refused for the quota for `len_ms`, from the first read of the run after
+    /// `looks` of them.
+    struct Blackout {
+        clock: Arc<FakeClock>,
+        looks: u32,
+        len_ms: u64,
+        until: Option<u64>,
     }
 
     impl FakeGh {
@@ -8664,7 +8685,22 @@ mod tests {
                 download_fails: Mutex::new(0),
                 download_names: Mutex::new(vec![]),
                 build_status: Mutex::new(None),
+                blackout: Mutex::new(None),
             })
+        }
+        fn refused(&self, url: &str) -> bool {
+            let mut b = self.blackout.lock().unwrap();
+            let Some(b) = b.as_mut() else {
+                return false;
+            };
+            let now = b.clock.now_ms();
+            if b.until.is_none()
+                && url.ends_with("/actions/runs/4242")
+                && *self.looks.lock().unwrap() >= b.looks
+            {
+                b.until = Some(now + b.len_ms);
+            }
+            b.until.is_some_and(|u| now < u)
         }
         fn requests(&self) -> Vec<String> {
             self.log.lock().unwrap().clone()
@@ -8720,6 +8756,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", r.method, r.url));
+            if self.refused(&r.url) {
+                return Ok(Response {
+                    status: 429,
+                    headers: vec![("retry-after".into(), "60".into())],
+                    body: "{\"message\":\"API rate limit exceeded\"}".into(),
+                });
+            }
             if let Mode::Status(code) = self.mode {
                 return Ok(Response {
                     status: code,
@@ -10947,6 +10990,106 @@ mod tests {
         );
         assert!(!f.output.contains("never finished: holds_one, holds_two"));
         assert_eq!(gh.cancels.lock().unwrap().len(), 1);
+    }
+
+    /// A run of `mode` picked up, after which every request is refused for the quota until past
+    /// its limit of 600 s.
+    fn blacked_out(mode: Mode, id: &str) -> (Finished, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, mode);
+        let clk = clock();
+        *gh.blackout.lock().unwrap() = Some(Blackout {
+            clock: clk.clone(),
+            looks: 2,
+            len_ms: 900_000,
+            until: None,
+        });
+        let s = site(&r, gh.clone(), clk, false);
+        let logs = tempfile::tempdir().unwrap();
+        let Outcome::Done(f) =
+            execute(&s, &spec(id), logs.path(), &|| None, &Grant::test()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(gh.blackout.lock().unwrap().as_ref().unwrap().until.is_some());
+        (f, gh)
+    }
+
+    fn cancels_sent(gh: &FakeGh) -> usize {
+        let sent = gh.requests();
+        sent.iter().filter(|q| q.ends_with("/cancel")).count()
+    }
+
+    #[test]
+    fn a_run_that_ended_while_the_quota_refused_requests_is_collected_not_timed_out() {
+        let (f, gh) = blacked_out(Mode::Normal, "q1");
+        assert!(!f.timed_out && f.code == 0, "{}", f.output);
+        assert_eq!(f.output, HUNG_OUT);
+        assert_eq!(cancels_sent(&gh), 0);
+    }
+
+    #[test]
+    fn a_run_still_going_when_the_quota_is_back_past_its_limit_is_cut_off() {
+        let (f, gh) = blacked_out(Mode::Hung, "q2");
+        assert!(f.timed_out);
+        assert!(f
+            .output
+            .contains("the run was cancelled after its limit of 600 s"));
+        assert_eq!(cancels_sent(&gh), 1);
+    }
+
+    /// A run left (a detached stop) once picked up and attached to again past its limit, when
+    /// `then` has set what GitHub answers from there on.
+    fn taken_over_past_its_limit(
+        id: &str,
+        then: impl FnOnce(&Repo, &Path, Arc<FakeGh>) -> Arc<FakeGh>,
+    ) -> (Result<Outcome, Fail>, Arc<FakeGh>) {
+        token();
+        let r = repo();
+        let t = tempfile::tempdir().unwrap();
+        let zip = artifact(t.path(), HUNG_OUT, 0, None);
+        let gh = FakeGh::new(&r, &zip, Mode::Normal);
+        let clk = clock();
+        let s = site(&r, gh.clone(), clk.clone(), false);
+        let logs = tempfile::tempdir().unwrap();
+        let picked = || (*gh.looks.lock().unwrap() >= 2).then_some(StopWhy::Detached);
+        let left = execute(&s, &spec(id), logs.path(), &picked, &Grant::test()).unwrap();
+        assert!(matches!(left, Outcome::Stopped(StopWhy::Detached)));
+        clk.sleep(900_000);
+        let gh = then(&r, &zip, gh.clone());
+        let s = site(&r, gh.clone(), clk, false);
+        let got = execute(&s, &spec(id), logs.path(), &|| None, &Grant::test());
+        (got, gh)
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_ended_green_is_collected() {
+        // The second time its artifact answers late: a run seen to have ended is not cut off.
+        for (id, late) in [("q3", 0), ("q4", 1)] {
+            let (got, gh) = taken_over_past_its_limit(id, |_, _, gh| {
+                *gh.download_fails.lock().unwrap() = late;
+                gh
+            });
+            let Ok(Outcome::Done(f)) = got else {
+                panic!("not done");
+            };
+            assert!(!f.timed_out && f.code == 0, "{id}: {}", f.output);
+            assert_eq!(f.output, HUNG_OUT, "{id}");
+            assert_eq!(cancels_sent(&gh), 0, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_run_taken_over_past_its_limit_that_github_never_answers_for_ends_as_an_outage() {
+        let (got, _) =
+            taken_over_past_its_limit("q5", |r, zip, _| FakeGh::new(r, zip, Mode::Status(502)));
+        let Err(Fail::Environmental(why)) = got else {
+            panic!("not an outage");
+        };
+        assert!(why.contains("GitHub did not answer"), "{why}");
     }
 
     #[test]
