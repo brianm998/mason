@@ -1702,7 +1702,15 @@ fn file_groups(
         }
     }
 
-    let cap = ci.max_tickets.max(1);
+    // A cap of 0 files nothing, as it always did.
+    let cap = ci.max_tickets;
+    let mut left: Vec<String> = vec![];
+    if cap == 0 {
+        left.extend(
+            red.drain(..)
+                .map(|u| u.group.unwrap_or_else(|| u.names.join(", "))),
+        );
+    }
     let rest = if red.len() > cap {
         red.split_off(cap - 1)
     } else {
@@ -1857,15 +1865,11 @@ fn file_groups(
             covered.join(", ")
         ));
     }
-    if !sel.left.is_empty() {
+    left.extend(sel.left.iter().map(|g| g.group.clone()));
+    if !left.is_empty() {
         parts.push(format!(
-            "over the cap of {}, left unfiled: {}",
-            ci.max_tickets,
-            sel.left
-                .iter()
-                .map(|g| g.group.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "over the cap of {cap}, left unfiled: {}",
+            left.join(", ")
         ));
     }
     if !failed.is_empty() {
