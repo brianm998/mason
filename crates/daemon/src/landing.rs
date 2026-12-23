@@ -10629,10 +10629,14 @@ impl Runner {
             .iter()
             .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
             .collect();
-        let known = crate::knownred::excusing(
+        let mut known = crate::knownred::excusing(
             crate::knownred::known_at(&self.d.store, step, ""),
             &errors,
         );
+        // Not excused for what a member was filed to fix (s3748).
+        let members: Vec<u64> = self.member_tasks.iter().map(|t| t.0).collect();
+        let own = crate::autoquarantine::fixed_by(&self.d.store, step, &members, now_ms());
+        known.retain(|k| !own.contains(&k.test));
         if !crate::knownred::all_known(&failing, &known) {
             return false;
         }
@@ -17302,10 +17306,13 @@ impl Runner {
                             .filter(|r| &r.suite == suite)
                             .map(|r| (r.name.clone(), r.first_failure_line.clone()))
                             .collect();
-                        // A quarantine matches by name; a base entry by its error.
+                        // A quarantine matches by name; a base entry by its error. A member's
+                        // own tests are its to answer for (s3748).
+                        let own = crate::autoquarantine::fixed_by(&self.d.store, suite, &ids, now);
                         let rows: Vec<(String, String)> =
                             crate::knownred::known_at_time(&self.d.store, suite, now)
                                 .into_iter()
+                                .filter(|k| !own.contains(&k.test))
                                 .map(|k| (k.test, k.base_error.unwrap_or_default()))
                                 .collect();
                         crate::knownred::base_red_as_recorded(&rows, tests, &seen)
