@@ -16,6 +16,7 @@ pub mod deps;
 mod entities;
 mod event;
 pub mod failure_cause;
+pub mod full_causes;
 pub mod full_test;
 pub mod health;
 mod ids;

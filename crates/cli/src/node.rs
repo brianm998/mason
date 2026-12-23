@@ -10,7 +10,7 @@ use crate::client::Daemon;
 use crate::{die, finish, or_die, Args};
 use serde_json::{json, Value};
 
-pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME KEY N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
+pub const COMMANDS: &str = "node pair-code | accept on|off | status | doctor | jobs | stop-jobs | coordinators [remove NAME]  (on a node)\n       node list | load [NAME] [--hours N] | show NAME | sync NAME --project P [--base BRANCH] | add [NAME | --host H:PORT --fp FINGERPRINT] [--code C] [--name N] | remove NAME | use on|off | set NAME KEY N | update NAME|--all | export-runtime --arch ARCH --out DIR  (on the coordinator)";
 
 /// The memory readings and leftovers of a node's status, as one line.
 fn memory_line(r: &serde_json::Value) -> String {
@@ -323,6 +323,41 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
                 println!("{line}");
             }
         }
+        "load" => {
+            let hours = a.opt("--hours");
+            let name = a.pos();
+            finish(a);
+            let hours = hours.map_or(24, |h| {
+                h.parse::<u64>()
+                    .ok()
+                    .filter(|h| *h > 0)
+                    .unwrap_or_else(|| die("mason node load: --hours takes a whole number above 0"))
+            });
+            let mut path = format!("/nodes/load?hours={hours}");
+            if let Some(n) = &name {
+                // A node's name is a host name, so nothing else can name one.
+                if !n
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                {
+                    die(&format!("no paired node is called {n:?}"));
+                }
+                path.push_str(&format!("&name={n}"));
+            }
+            let r = or_die(d.call("GET", &path, None));
+            if json_out {
+                return println!("{r:#}");
+            }
+            let nodes = r["nodes"].as_array().cloned().unwrap_or_default();
+            if nodes.is_empty() {
+                println!("no node is paired (`mason node add`)");
+            }
+            for n in &nodes {
+                for line in load_lines(n) {
+                    println!("{line}");
+                }
+            }
+        }
         "show" => {
             let name = a
                 .pos()
@@ -497,6 +532,72 @@ pub fn run(a: &mut Args, d: &Daemon, json_out: bool) {
             "unknown node command {other:?}\n       {COMMANDS}"
         )),
     }
+}
+
+/// The lines of `mason node load` for one node: its name and `max_jobs` now, one line per hour,
+/// and the summary.
+fn load_lines(n: &Value) -> Vec<String> {
+    let num = |v: &Value| v.as_f64().map_or("?".to_string(), |x| format!("{x:.0}"));
+    let jobs = |v: &Value| v.as_f64().map_or("?".to_string(), |x| format!("{x:.1}"));
+    let gb = |v: &Value| {
+        v.as_f64()
+            .map_or("?".to_string(), |mb| format!("{:.1} GB", mb / 1024.0))
+    };
+    let minutes = |v: &Value| format!("{}m", (v.as_u64().unwrap_or(0) + 30) / 60);
+    let mut out = vec![format!(
+        "{}  (max_jobs now {})",
+        s(&n["name"]),
+        n["max_jobs"]
+    )];
+    for h in n["hours"].as_array().into_iter().flatten() {
+        if h["observed_s"].as_u64().unwrap_or(0) == 0 {
+            out.push(format!("{}  no data", s(&h["time"])));
+            continue;
+        }
+        let coordinator = match (h["coord_cpu_mean"].as_f64(), h["other_cpu_mean"].as_f64()) {
+            (Some(c), Some(o)) => format!(
+                " (MASON's coordinator {c:.0}%, peak {}%; the rest {:.0}%)",
+                num(&h["coord_cpu_peak"]),
+                (o - c).max(0.0)
+            ),
+            _ => String::new(),
+        };
+        let mut line = format!(
+            "{}  CPU {}/{}%  other {}/{}%{coordinator}  jobs {}/{}  pressure {}  swap {}  disk {} GB  unreachable {}  at max {}",
+            s(&h["time"]),
+            num(&h["cpu_mean"]),
+            num(&h["cpu_peak"]),
+            num(&h["other_cpu_mean"]),
+            num(&h["other_cpu_peak"]),
+            jobs(&h["jobs_mean"]),
+            num(&h["jobs_peak"]),
+            num(&h["mem_pressure_peak"]),
+            gb(&h["swap_mb_peak"]),
+            num(&h["disk_gb_low"]),
+            minutes(&h["unreachable_s"]),
+            minutes(&h["full_s"]),
+        );
+        for (why, secs) in h["refused_s"].as_object().into_iter().flatten() {
+            line.push_str(&format!("  refused ({why}) {}", minutes(secs)));
+        }
+        out.push(line);
+    }
+    let sum = &n["summary"];
+    let share = |v: &Value| {
+        v.as_f64()
+            .map_or("?".to_string(), |x| format!("{:.0}%", x * 100.0))
+    };
+    let top = sum["top_reason"]
+        .as_str()
+        .map_or(String::new(), |r| format!(" (most: {r})"));
+    out.push(format!(
+        "summary: at max_jobs {}  refusing {}{top}  unreachable {}  peak swap {}",
+        share(&sum["full_share"]),
+        share(&sum["refused_share"]),
+        share(&sum["unreachable_share"]),
+        gb(&sum["swap_mb_peak"]),
+    ));
+    out
 }
 
 /// The lines of `mason node show` for a node's mirrors: each path, then each `origin/<name>` and

@@ -14,7 +14,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 start_daemon() {
@@ -83,7 +84,6 @@ done
   exit 1
 }
 echo "daemon killed with kill -9; the agent's step host (pid $host_pid) is still running"
-sleep 1
 
 start_daemon
 echo "daemon restarted; waiting for the task to finish"
