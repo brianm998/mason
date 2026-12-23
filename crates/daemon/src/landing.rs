@@ -21102,6 +21102,10 @@ mod tests {
                     "clients/features.toml",
                     &["client-conformance", "swift-clients"],
                 ),
+                e(
+                    "clients/tokens.toml",
+                    &["client-conformance", "cargo-workspace", "swift-clients"],
+                ),
             ],
             overrides: vec![],
         };
@@ -21137,11 +21141,17 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_exit_script_features_or_a_crate_path_is_the_rust_lane() {
+    fn a_features_toml_edit_with_client_code_is_the_clients_lane() {
+        let paths = ["clients/swift/App.swift", "clients/features.toml"];
+        assert_eq!(lane(&paths, &[]), plan::Lane::Clients);
+    }
+
+    #[test]
+    fn an_edited_exit_script_tokens_or_a_crate_path_is_the_rust_lane() {
         let own = ["docs/stages/s1.md", "scripts/exit/s1.sh"];
         for extra in [
             "scripts/exit/s9.sh",
-            "clients/features.toml",
+            "clients/tokens.toml",
             "crates/core/src/a.rs",
         ] {
             let mut paths = vec!["clients/swift/App.swift", extra];
