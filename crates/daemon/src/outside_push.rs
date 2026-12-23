@@ -29,6 +29,9 @@ const MAX_TRIES: u32 = 3;
 /// The landing-page alert of a red outside push.
 pub const ALERT_KEY: &str = "outside-push-red";
 
+/// The landing-page alert of an outside push that no run could test.
+pub const UNTESTED_KEY: &str = "outside-push-untested";
+
 /// What the watch remembers of a project's base tip.
 #[derive(Clone, Default, Debug)]
 pub struct Watch {
@@ -387,16 +390,22 @@ fn watch(
     let range = vec![(0u64, first), (0u64, tip.clone())];
     let ran = crate::landing::run_outside_post_land(d, pid, &range);
     let mut w = d.landing.outside_watch(pid);
-    let Some(ran) = ran else {
-        w.tries += 1;
-        if w.tries >= MAX_TRIES {
-            tracing::warn!(project = %p.id, tip = %tip, "outside push not tested: no result");
-            w.last = tip;
-            w.noticed = None;
-            w.tries = 0;
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(why) => {
+            w.tries += 1;
+            if w.tries >= MAX_TRIES {
+                tracing::warn!(project = %p.id, tip = %tip, "outside push not tested: {why}");
+                let short = tip.get(..10).unwrap_or(&tip);
+                let text = format!("the outside push at {short} was not tested: {why}");
+                d.landing.raise(pid, UNTESTED_KEY, "landing", &text);
+                w.last = tip;
+                w.noticed = None;
+                w.tries = 0;
+            }
+            save(&w);
+            return None;
         }
-        save(&w);
-        return None;
     };
     w.tries = 0;
     if ran.unfinished {
@@ -406,6 +415,7 @@ fn watch(
     }
     w.last = tip.clone();
     w.noticed = None;
+    d.landing.clear(pid, UNTESTED_KEY);
     if ran.green {
         d.landing.clear(pid, ALERT_KEY);
         w.alert = None;

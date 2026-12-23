@@ -6469,6 +6469,11 @@ fn print_landing(landing: &serde_json::Value) {
                 min(&l["open_batch_ms"])
             );
         }
+        let r = &v["post_land"];
+        println!(
+            "  post-land runs {}: green {}, red {}, unfinished {}, no result {} (still open: {})",
+            r["runs"], r["green"], r["red"], r["unfinished"], r["no_result"], r["open"]
+        );
         let b = &v["batches"];
         println!(
             "  batches {}  steps not recorded {}  suite segments not recorded {}",
