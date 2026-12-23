@@ -809,6 +809,8 @@ fn run_hosted_resuming_unchecked(
     );
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
+    // The node's unit of a queued GitHub run that moved there (#3739).
+    let mut moved: Option<crate::remote::Reserved> = None;
     if exec.is_off_machine() {
         // The base's gate scripts travel in the snapshot (#2380).
         let env = crate::gates::remote_env(d, project, &env);
@@ -841,6 +843,7 @@ fn run_hosted_resuming_unchecked(
                     cover.giver.clone(),
                     cover.runners,
                     cover.units_held(),
+                    &mut moved,
                 )?
             }
             crate::remote::Executor::Node { nid, .. } => {
@@ -862,7 +865,7 @@ fn run_hosted_resuming_unchecked(
                     nid,
                     &mut refused,
                     place,
-                    cover.giver.clone(),
+                    cover.giver.clone().map(lent_grant),
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -876,7 +879,9 @@ fn run_hosted_resuming_unchecked(
         // GitHub gave a run back that waited too long for a runner (`favor-remote`): a node with
         // room takes it before this machine does.
         if matches!(exec, crate::remote::Executor::GitHub { .. }) {
-            if let Some(room) = crate::nodes::best_room(d, project, place.map(|(_, s)| s)) {
+            if let Some((nid, unit)) =
+                node_after_github(d, project, moved.take(), place.map(|(_, s)| s))
+            {
                 let build = place.and_then(|(_, s)| s.build.as_deref());
                 if let Some(ran) = run_on_node(
                     d,
@@ -891,10 +896,10 @@ fn run_hosted_resuming_unchecked(
                     run,
                     watch,
                     &env,
-                    &room.nid,
+                    &nid,
                     &mut refused,
                     place,
-                    None,
+                    unit,
                 )? {
                     return Ok(ran);
                 }
@@ -1072,6 +1077,7 @@ pub(super) fn off_machine_until_placed(
             return Err(rm::env_err(&why));
         }
         let exec = rm::executor_for(d, project, rm::Kind::Suite, place);
+        let mut moved = None;
         let mut ran = match &exec {
             rm::Executor::GitHub { runs_on } => run_remote(
                 d,
@@ -1091,6 +1097,7 @@ pub(super) fn off_machine_until_placed(
                 cover.giver.clone(),
                 cover.runners,
                 cover.units_held(),
+                &mut moved,
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d,
@@ -1108,7 +1115,7 @@ pub(super) fn off_machine_until_placed(
                 nid,
                 refused,
                 place,
-                cover.giver.clone(),
+                cover.giver.clone().map(lent_grant),
             )?,
             rm::Executor::Local => None,
         };
@@ -1128,10 +1135,10 @@ pub(super) fn off_machine_until_placed(
             }
         }
         if ran.is_none() && refused.is_none() {
-            if let Some(room) = crate::nodes::best_room(d, project, suite) {
+            if let Some((nid, unit)) = node_after_github(d, project, moved.take(), suite) {
                 ran = run_on_node(
-                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused, place, None,
+                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env, &nid,
+                    refused, place, unit,
                 )?;
             }
         }
@@ -1247,6 +1254,7 @@ pub(super) fn run_remote(
     giver: Option<crate::sched::Giver>,
     runners: Option<u32>,
     units_held: bool,
+    moved: &mut Option<crate::remote::Reserved>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let task = run.and_then(|r| d.world().ok().and_then(|w| w.task_of_open_run(r)));
@@ -1411,7 +1419,10 @@ pub(super) fn run_remote(
     );
     Ok(
         match rm::run_or_fallback(&site, &spec, log_dir, &stop, &grant)? {
-            None => None,
+            None => {
+                *moved = site.node_move.as_ref().and_then(rm::NodeMove::take);
+                None
+            }
             Some(rm::Outcome::Stopped(why)) => Some(Ran {
                 code: -1,
                 signal: 9,
@@ -1449,6 +1460,26 @@ pub(super) fn run_remote(
     )
 }
 
+/// The grant of a lease the step keeps, for a run that may split on a node.
+fn lent_grant(g: crate::sched::Giver) -> crate::remote::Grant {
+    let held = g.held();
+    crate::remote::Grant::borrowed(Some(g), held)
+}
+
+/// Where a run GitHub gave back goes: the node whose unit its move holds (#3739), which keeps
+/// the unit for as long as the run is there, else the node with the most room.
+fn node_after_github(
+    d: &Arc<Daemon>,
+    project: &str,
+    moved: Option<crate::remote::Reserved>,
+    suite: Option<&Suite>,
+) -> Option<(String, Option<crate::remote::Grant>)> {
+    match moved {
+        Some(r) => Some((r.nid, Some(crate::remote::Grant::of(r.lease)))),
+        None => crate::nodes::best_room(d, project, suite).map(|r| (r.nid, None)),
+    }
+}
+
 /// A suite command run on a node: the same `Ran` a step host or a GitHub run gives, so the code
 /// that judges a run never knows where it was. `Ok(None)`: no node had room (or the one chosen
 /// went away), and the caller places it again: here, with the slots a local run holds, or, where
@@ -1472,7 +1503,7 @@ pub(super) fn run_on_node(
     nid: &str,
     refused: &mut Option<String>,
     place: Option<(Option<TaskId>, &Suite)>,
-    lent: Option<crate::sched::Giver>,
+    lent: Option<crate::remote::Grant>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
@@ -1554,10 +1585,7 @@ pub(super) fn run_on_node(
             };
             // The step's own lease holds the node's unit: a split run gives it back while only
             // GitHub shards are out (#2596).
-            let grant = lent.map(|g| {
-                let held = g.held();
-                rm::Grant::borrowed(Some(g), held)
-            });
+            let grant = lent;
             crate::hostedcheck::execute_on_node(
                 d,
                 &cs,
