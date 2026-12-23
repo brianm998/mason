@@ -1591,6 +1591,10 @@ const STEPS: &[&str] = &[
     // so run time can be fitted against concurrency. Rows from before this say 0. Additive.
     "ALTER TABLE placement_times ADD COLUMN load_gha INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE placement_times ADD COLUMN load_jobs INTEGER NOT NULL DEFAULT 0;",
+    // (#3800) The reruns of jobs that never got a runner that a batch's CI wait has made, and
+    // the run attempts it asked to rerun (`run:attempt,...`). Additive.
+    "ALTER TABLE batch_ci ADD COLUMN reruns INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE batch_ci ADD COLUMN asked TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

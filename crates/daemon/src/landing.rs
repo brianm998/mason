@@ -26,6 +26,7 @@ use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
+use mason_adapters::ci_infra::{all_infra, all_never_got_a_runner};
 use mason_adapter_api::service::{
     BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
@@ -14498,15 +14499,98 @@ impl Runner {
         }
         match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
             Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
+            // Jobs that only never got a runner: the wait reruns them, or is still waiting
+            // for a rerun it asked for (#3800).
+            Ok(CiVerdict::State(CiState::Red { jobs, .. }))
+                if all_never_got_a_runner(&jobs)
+                    && ci
+                        .red_attempts(&rec.run, &rec.ref_name, rec.floor)
+                        .is_ok_and(|reds| {
+                            rec.reruns < CI_JOB_RERUNS
+                                || reds.iter().all(|r| asked_already(&rec.asked, r))
+                        }) =>
+            {
+                Some(rec)
+            }
             // A red whose every failed job is infrastructure proved nothing: run CI again.
             Ok(CiVerdict::State(CiState::Red { summary, jobs, .. }))
-                if !cancelled_summary(&summary)
-                    && (jobs.is_empty() || !jobs.iter().all(|j| j.infra.is_some())) =>
+                if !cancelled_summary(&summary) && !all_infra(&jobs) =>
             {
                 Some(rec)
             }
             _ => None,
         }
+    }
+
+    /// A finished run whose every failed job never got a runner (#3800): rerun those jobs
+    /// alone, on the same run and ref, at most [`CI_JOB_RERUNS`] times per wait. `made` and
+    /// `asked` are the wait's count and the attempts it asked to rerun, also kept with the
+    /// batch's CI record. An attempt already asked for is the old result still being read.
+    fn rerun_starved(
+        &self,
+        ci: &dyn mason_adapter_api::service::BuildSystemAdapter,
+        (run, git_ref, floor): (&str, &str, u64),
+        sha: &str,
+        jobs: &[mason_adapter_api::service::JobFailure],
+        (made, asked): (&mut u32, &mut String),
+    ) -> Result<Starved, mason_adapter_api::service::ApiError> {
+        use mason_adapter_api::service::ErrorKind;
+        let reds = match ci.red_attempts(run, git_ref, floor) {
+            Ok(reds) => reds,
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::Unavailable | ErrorKind::RateLimited { .. }
+                ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => return Ok(Starved::Red),
+        };
+        if *made > 0 && (reds.is_empty() || reds.iter().any(|r| asked_already(asked, r))) {
+            return Ok(Starved::Wait);
+        }
+        if reds.is_empty() || *made >= CI_JOB_RERUNS {
+            return Ok(Starved::Red);
+        }
+        for (i, r) in reds.iter().enumerate() {
+            if let Err(e) = ci.rerun_failed_jobs(&r.id) {
+                self.say(&format!(
+                    "CI on {git_ref}: the rerun of run {} was refused: {}",
+                    r.id, e.detail
+                ));
+                if i > 0 {
+                    self.cancel_ci(run, git_ref);
+                }
+                return Ok(Starved::Red);
+            }
+        }
+        *made += 1;
+        *asked = reds
+            .iter()
+            .map(|r| format!("{}:{}", r.id, r.attempt))
+            .collect::<Vec<_>>()
+            .join(",");
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = self.d.store.put_batch_ci_reruns(batch, sha, *made, asked);
+        self.point("ci_rerun");
+        let names: Vec<&str> = jobs.iter().map(|j| j.job.as_str()).collect();
+        let which = if names.len() == 1 {
+            "that job"
+        } else {
+            "those jobs"
+        };
+        let note = format!(
+            "CI on {git_ref}: {} never got a runner; rerunning only {which} ({made} of {CI_JOB_RERUNS})",
+            names.join(", ")
+        );
+        let _ = self.d.store.append_batch_note(batch, &note);
+        self.say(&format!("batch #{batch}: {note}"));
+        self.sub_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(note);
+        Ok(Starved::Rerun)
     }
 
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
@@ -14559,6 +14643,14 @@ impl Runner {
             known_run.as_deref().unwrap_or(""),
             now_ms(),
         );
+        // A new wait starts its own count of reruns; a reused one carries it on.
+        let (mut reruns, mut asked) = match &prior {
+            Some(rec) => (rec.reruns, rec.asked.clone()),
+            None => {
+                let _ = self.d.store.put_batch_ci_reruns(batch, &sha, 0, "");
+                (0, String::new())
+            }
+        };
         if let Some(run) = &reused_run {
             let note =
                 format!("reusing CI run {run} of the same commit (reopened after a restart)");
@@ -14569,7 +14661,8 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(note);
         }
-        let started = Instant::now();
+        // `timeout_s` and `stuck_after` count from here, and again from each rerun.
+        let mut started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
             Some(f) => self.say(&format!(
@@ -14609,6 +14702,7 @@ impl Runner {
                 .put_batch_ci(batch, &sha, &name, floor, &run, now_ms());
             // `Pending` as the answer: no job of the run got a runner, and the batch may
             // dispatch it again. The closure keeps the type of a plain verdict.
+            let reran = std::cell::Cell::new(false);
             let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
                 // Land now: stop waiting. CI is owed on the base after the merge.
                 if self.land_now() {
@@ -14644,6 +14738,33 @@ impl Runner {
                         }
                     },
                     Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
+                };
+                let state = match state {
+                    CiState::Red {
+                        failed,
+                        summary,
+                        jobs,
+                    } if all_never_got_a_runner(&jobs) => {
+                        match self.rerun_starved(
+                            ci.as_ref(),
+                            (&run, &name, floor),
+                            &sha,
+                            &jobs,
+                            (&mut reruns, &mut asked),
+                        )? {
+                            Starved::Rerun => {
+                                reran.set(true);
+                                return Ok(Some(CiState::Pending));
+                            }
+                            Starved::Wait => CiState::Pending,
+                            Starved::Red => CiState::Red {
+                                failed,
+                                summary,
+                                jobs,
+                            },
+                        }
+                    }
+                    state => state,
                 };
                 if focus.is_some() && state != CiState::Pending {
                     answered.set(true);
@@ -14693,6 +14814,16 @@ impl Runner {
                     done => Some(done),
                 })
             });
+            if reran.get() {
+                // The same run, on the same ref: wait for its new attempt.
+                known_run = Some(run);
+                started = Instant::now();
+                looks.borrow_mut().clear();
+                held_polls.set(0);
+                held_logged.set(false);
+                self.d.landing.clear(self.pid, &held_key);
+                continue;
+            }
             if !matches!(waited, Ok(CiState::Pending)) {
                 break waited;
             }
@@ -14822,7 +14953,7 @@ impl Runner {
                     .unwrap_or_default();
                 let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
                 // Nothing but infrastructure failed: the run says nothing about the change.
-                if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
+                if all_infra(&jobs) {
                     *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                         jobs.iter()
                             .map(|j| {
@@ -19784,6 +19915,27 @@ fn focus_state(
         F::Red(j) => (red(j, "red"), vec![]),
         F::NotVerified(j) => (red(j, "gave no answer"), vec![]),
     }
+}
+
+/// The most reruns of jobs that never got a runner one CI wait makes (#3800).
+const CI_JOB_RERUNS: u32 = 3;
+
+/// What became of a red whose every failed job never got a runner.
+enum Starved {
+    /// The jobs were asked to run again.
+    Rerun,
+    /// The red is an attempt already rerun, still being read: keep waiting.
+    Wait,
+    /// No rerun: the red stands.
+    Red,
+}
+
+/// Whether `asked` (`run:attempt,...`) holds this run at this attempt or a later one.
+fn asked_already(asked: &str, r: &mason_adapter_api::service::RedRun) -> bool {
+    asked.split(',').any(|a| {
+        a.split_once(':')
+            .is_some_and(|(id, n)| id == r.id && n.parse::<u32>().is_ok_and(|n| n >= r.attempt))
+    })
 }
 
 /// What a landing's CI has to show, from `[ci]`.
