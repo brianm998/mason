@@ -19,6 +19,8 @@ cleanup() {
   [ -n "$gh" ] && kill -9 "$gh" 2>/dev/null || true
   rm -rf "$root"
 }
+# The daemon wants the owner's secret on /ws and the HTTP API; the Python clients read it from here.
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
