@@ -254,7 +254,7 @@ s1669.sh	e2e	-	mason-workspace-hack	n	n	-	hand-checked
 s167.sh	e2e	-	-	y	n	-	-
 s1670.sh	cargo+text	-p mason-daemon --lib -- triageguard second_stage 2>&1 | grep 'test result: ok' || { echo "FAILED: unit tests" >&2; exit ;; -p mason-daemon --test it second_stage 2>&1 | grep 'test result: ok' || { echo "FAILED: second_stage integration tests"	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1671.sh	e2e	-	waiting for your approval ;; approve protected file changes on ;; approve protected file changes on	y	n	-	-
-s1674.sh	e2e	-	topBarMascotMinSide: CGFloat = 48 ;; TOP_BAR_MASCOT_MIN: Dp = 48.dp ;; min(illustration, bar) ;; minOf(illustration, bar) ;; ", resets " ;; ", resets " ;; ViewThatFits ;; SubcomposeLayout	n	n	-	-
+s1674.sh	e2e	-	topBarMascotMinSide: CGFloat = 48 ;; TOP_BAR_MASCOT_MIN: Dp = 48.dp ;; min(illustration, bar) ;; minOf(illustration, bar) ;; TopBarProviders(model: model) ;; ForEach(chips) ;; fun TopBarProviders(cards: List<TopBarProvider> ;; TopBarProvider.cards(	n	n	-	-
 s1675.sh	e2e	-	release create	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s1677.sh	e2e	-p mason-daemon --lib affected::tests::budget_ >"$out" 2>&1; then	4 passed	n	n	-	-
 s1679.sh	cargo-manifest	-p mason-conformance --test ci_gates workspace_is_fmt_clean	-	n	n	-	calls repo gate: cargo fmt --all --check
@@ -280,7 +280,7 @@ s1719.sh	e2e	-p mason-daemon --lib -- --exact "exitcov::tests::$t" 2>&1) || { ec
 s172.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "a step sees the directory; gone after landing" -p mason-daemon --test taskcache_own a_step_sees_the_directory_and_i ;; run "gone after cancel" -p mason-daemon --test taskcache_own the_directory_is_gone_after_cancel ;; run "the sweep removes a leftover" -p mason-daemon --test taskcache_own the_sweep_removes_a_finished_tasks_leftover ;; run "the sweep leaves a running task's" -p mason-daemon --test taskcache_own the_sweep_leaves_a_running_tasks_directory	-	n	n	-	cargo via helper function
 s1722.sh	cargo+text	-p mason-releases ;; -p mason-daemon --test it release_version ;; -p mason-pipeline --lib a_version_answer	-	n	n	-	mentions docs/stages; calls repo gate: bash scripts/check-pure.sh crates/releases/src
 s1723.sh	cargo-manifest	-p mason-daemon --test it -- "owner_actions::$t" 2>&1) || { echo "$out" >&2; echo "FAILED: $t" >&2; exit 1; }	-	n	n	-	-
-s1731.sh	cargo-manifest	-p mason-daemon --lib update_plan::	-	n	n	-	-
+s1731.sh	cargo+text	-p mason-daemon --lib update_plan::	-	n	n	-	-
 s1734.sh	text-lint	-	suite.selects_by_change && who.task.is_some()	n	n	-	-
 s1748.sh	e2e	-	page=3 ;; Issue 1	y	n	-	-
 s175.sh	e2e	-	"ref":"main" ;; "features":"" ;; scheduled CI run in flight ;; proj/nightly ;;  ci  ;; ^# ;; CI/alpha/linux ;; alpha_scenario (rerun)	y	n	-	-
@@ -421,7 +421,7 @@ s2221.sh	e2e	-	testHeadingDoubleClickLeadsWhereTheTileDoubleClickLeads ;; zoneHe
 s2222.sh	e2e	)" ]; do ;; )"	re-checking ;; develop moved ( ;; ; re-checking ;; re-checking ;; stopped moving	y	n	-	sources scripts/lib
 s2225.sh	e2e	-	^[0-9]+\. prepaid  ;; waiting ;; ^[0-9]+\. prepaid	y	n	-	-
 s2226.sh	e2e	-	ForEach(card.serving) ;; a.account == b.account ;; Account:  ;; $t.*passed	n	n	-	-
-s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; ProviderServing.rowLabel(row, model.accountCount) ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row) ;; ProviderServing.lines(p, model.daemonNow()) ;; fun $t	n	n	-	-
+s2227.sh	e2e	-	object ProviderServing ;; ServingList(model, card.name, status) ;; SidebarCard.pieces(row, model.accountCount ;; account = ProviderServing.rowLabel(r, accounts) ;; p.account?.let { Text(it ;; ProviderServing.pageLine(r) ;; ProviderServing.rowLabel(r, accounts) ;; ProviderServing.pageLine(row)	n	n	-	-
 s2228.sh	e2e	-	-	y	n	-	-
 s2229.sh	e2e	-	-	y	n	-	-
 s223.sh	e2e	-	$name.tar.gz\$	n	n	-	-
@@ -470,7 +470,7 @@ s2283.sh	e2e	-	object TaskCardGrid	n	n	-	-
 s2284.sh	e2e	-	^\[feature.landing-task-cards\] ;; ^compose = "done" ;; fun taskCardSize	n	n	-	-
 s2285.sh	e2e	-	-	n	n	-	-
 s2286.sh	cargo-manifest	-p mason-daemon --lib "$t" -- --exact 2>&1) || {	-	n	n	-	-
-s2287.sh	e2e	-p mason-daemon --lib s2287_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test suites::narrow_batch_tests::${t} \.\.\. ok$	n	n	-	-
+s2287.sh	e2e	-p mason-daemon --lib s2287_ 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test suites::narrow::narrow_batch_tests::${t} \.\.\. ok$	n	n	-	-
 s2288.sh	e2e	-p mason-daemon --lib -- owneraction_help:: ;; -p mason-daemon --test it -- owner_action_help::	owner-action ;; not an owner-action task	y	n	-	-
 s2289.sh	e2e	-	^    | ;; $want ;; mason task tick 0 SIGNING_KEY ;; services.secrets ;; 1 of 2 done ;; is closed	y	n	-	-
 s229.sh	e2e	-	gradle :core:cleanTest :core:test ;; parser = "junit"	n	n	-	-
@@ -569,10 +569,10 @@ s2415.sh	text-lint	-	pub fn pin_early_checked ;; pub fn pin_single ;; plan::pin_
 s2416.sh	text-lint	-	fn not_run_only ;; fn is_exit_runner ;; fn estimate_serial_s	n	n	-	-
 s2425.sh	e2e	-p mason-daemon --test it landing_exit_own 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2427.sh	cargo+text	-p mason-daemon --lib protect::tests ;; -p mason-landing --lib appendonly ;; -p mason-daemon --test it append_only	append_only = \["crates/store/migrations.lock"\]	n	n	-	-
-s2428.sh	e2e	-p mason-testing credit 2>&1) || { echo "$out" >&2; fail "testing crate"; } ;; -p mason-daemon --lib executed_proof_tests 2>&1) || { echo "$out" >&2; fail "daemon unit tests"; } ;; -p mason-daemon --test it selected_means_executed 2>&1) || { echo "$out" >&2; fail "selected_means_executed"; }	^NONE$	n	n	-	-
+s2428.sh	e2e	-p mason-testing credit 2>&1) || { echo "$out" >&2; fail "testing crate"; } ;; -p mason-daemon --lib executed_proof_tests 2>&1) || { echo "$out" >&2; fail "daemon unit tests"; } ;; -p mason-daemon --test it selected_means_executed 2>&1) || { echo "$out" >&2; fail "selected_means_executed"; }	^NONE$ ;; executed_proof_tests::$t \.\.\. ok	n	n	-	-
 s2436.sh	e2e	-p mason-daemon --test it releases_view_without_setup_carries_project_downloads	DownloadsSummary downloads = 5;	n	n	-	-
 s2448.sh	cargo-manifest	-p mason-daemon --lib remote::tests:: -- a_lease_whose_run_is_over a_record_held_by_a_lease a_status_names_a_stalled_hol ;; -p mason-daemon --lib sched::tests::an_adopted_out_run	-	n	n	-	-
-s2449.sh	e2e	-	^\[feature.needs-you-question-list\] ;; ^swift = "done" ;; ^platform_reason ;; struct NeedsYouList ;; case "needs_attention": ;; NeedsYouQuestions(model: model, items: attention)	n	n	-	-
+s2449.sh	e2e	-	^\[feature.needs-you-question-list\] ;; ^swift = "done" ;; ^compose = "done" ;; ^android = "done" ;; ^android_reason ;; struct NeedsYouList ;; case "needs_attention": ;; NeedsYouQuestions(model: model, items: attention)	n	n	-	-
 s2457.sh	cargo+text	-p mason-daemon --test it early_owner_gate::	-	n	n	-	-
 s2458.sh	cargo+text	-p mason-daemon --lib -- a_started_run_is_bounded_to_its_share_of_the_pool 2>&1) || { echo "$out" >&2; echo "FAILED" >&2	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s246.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the normalising and comparing of first errors" -p mason-testing --lib basered ;; run "the daemon: base-red waits, filing, clearing, and a red the base lacks" -p mason-daemon --test it base_red::	-	n	n	-	cargo via helper function
@@ -591,7 +591,7 @@ s25.sh	e2e	-	suite emu-a1 ;; suite emu-a2 ;; ios-simulator.*sim-i1.*leased by ;;
 s250.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the decision, the cap, the card and the prompt" -p mason-daemon --lib -- diagnose ;; run "the retry note is shown once" -p mason-daemon --lib -- retry_note ;; run "submit_diagnosis is validated" -p mason-adapter-api --lib -- diagnosis	-	n	n	-	cargo via helper function
 s2500.sh	e2e	-	gates ;; ^(command|dev_command|shard_command|dev_shard_command) = .*(bash|python3 -I) scripts/ ;; git rev-parse --show-toplevel	n	n	-	-
 s2502.sh	e2e	-p mason-pipeline --bin mason definition::tests::the_paths_that_ran_everything_are_now_mapped ;; -p mason-pipeline --bin mason definition::tests::no_tracked_file_but_the_definition_is_unmapped	-	n	n	-	-
-s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; no standing approval	y	n	-	-
+s2508.sh	e2e	-	waiting for your approval ;; no standing approval ;; allowed ;; ends in ;; owner ;; ends in ;; no standing approval	y	n	-	-
 s251.sh	cargo-manifest	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the round decision and the key" -p mason-daemon --lib -- last_round escalate_model ;; run "the last round is escalated, the earlier ones are not" -p mason-daemon --test it escalate::	-	n	n	-	cargo via helper function
 s2513.sh	text-lint	-	id = " ;; id = "RUSTSEC-2026-0620" ;; id = "RUSTSEC-2026-0620", *reason = "[^"]+"	n	n	-	-
 s2514.sh	e2e	-	-	n	n	-	-
@@ -634,7 +634,7 @@ s2603.sh	cargo-manifest	-p mason-adapters --lib codex::tests:: 2>&1) || { echo "
 s2604.sh	cargo-manifest	-p mason-daemon --test it provider_pause_moves 2>&1) || { echo "$out" >&2; echo "FAILED: provider_pause_moves" >&2; exit	-	n	n	-	-
 s2606.sh	e2e	-	-	y	n	-	-
 s2611.sh	e2e	-	name=iPhone 16 ;; ^IOS_TEST_UDID ?=.*xcrun simctl list devices available ;; ^IOS_TEST_DEST ?= ;; make ios-test	n	n	-	-
-s2613.sh	e2e	-	-	n	n	-	-
+s2613.sh	e2e	-	minisign -G -f -W ;; minisign -G -E -f -W	n	n	-	-
 s2615.sh	cargo-manifest	-p mason-daemon --lib -- a_holder_that_waits_for_a_node the_missing_toolchain_alert 2>&1) || { echo "$out"; exit 1; }	-	n	n	-	-
 s2616.sh	e2e	-	-	y	n	-	-
 s2620.sh	text-lint	-	pub fn prune_selection ;; quick_check ;; prune_backups ;; mason_it_modules::it_modules!(); ;; fn quick_check	n	n	-	-
@@ -686,7 +686,7 @@ s274.sh	e2e	-	^PINNED_PUBKEY="\$PUBKEY_PLACEHOLDER"$ ;; ^PINNED_PUBKEY="RW[A-Za-
 s2741.sh	e2e	-p mason-daemon --test it diagnose_stale_wait	-	n	n	-	-
 s2742.sh	e2e	-p mason-daemon --test it -- notify_sounds::the_daemon_plays_the_type_sound_before_speaking --exact	ForEach(.*("landed", "Landed").*id: ;; listOf(.*"landed" to "Landed".*\.forEach	n	n	-	-
 s2743.sh	e2e	-	\	n	n	-	-
-s2744.sh	e2e	-	TaskCard( ;; Hosts.cards( ;; hosts:card: ;; func cards( ;; struct HostsSection ;; enum Hosts ;; HostsSection(model: model ;; feature.home-hosts	n	n	-	-
+s2744.sh	e2e	-	TaskCard( ;; Hosts.cards( ;; hosts:card: ;; func cards( ;; struct HostsSection ;; enum Hosts ;; HostsContent(model: model, compact: compact) ;; HostsSection(model: model, compact: compact)	n	n	-	-
 s2745.sh	e2e	-	Executed [1-9][0-9]* tests?, with 0 failures ;; LandingScrollTests $t\]' passed\|LandingScrollTests.$t' passed	n	n	-	-
 s2746.sh	e2e	-	*.swift	n	n	-	-
 s2747.sh	e2e	-	-	n	n	-	-
@@ -704,7 +704,7 @@ s2760.sh	text-lint	-	fn base_moved_only_by_early ;; the base moved only by	n	n	-
 s2763.sh	e2e	-	fun stepsLabel ;; func stepsLabel ;; NewProjectWords.steps(	n	n	-	-
 s2764.sh	cargo+text	-p mason-core local_time ;; -p mason-core usage_text ;; -p mason-releases downloads	since {since_local} ;; to {} since {since}"	n	n	-	tests MASON_TESTS_ALREADY_RAN; hand-checked
 s2765.sh	e2e	-	fun batchSizeText ;; func batchSizeText ;; batchHeaderCountsTasksNotMembers ;; testBatchSizeAndHeadline ;; ^\[feature.landing-batch-size\]	n	n	-	-
-s2766.sh	e2e	-	^swift = "done" ;; ^compose = "done" ;; topbar:sidebar-toggle ;; topbar:sidebar-toggle ;; "sidebarHidden" ;; "sidebarHidden"	n	n	-	-
+s2766.sh	e2e	-	^swift = "done" ;; ^compose = "done" ;; accessibilityIdentifier("sidebar-toggle") ;; SidebarToggleButton(model: model) ;; SidebarToggleButton(model: model) ;; testTag("sidebar-toggle") ;; SidebarToggle(model) ;; SidebarToggle(model)	n	n	-	-
 s2767.sh	cargo+text	-p mason-landing --lib -- resolve::tests::the_same_census_key_keeps_one_row_the_tasks # guard-ok: fixed filter ;; -p mason-landing --lib -- resolve::tests::census_rows_from_two_branches_merge_under_one_header # guard-ok: fixed filter	^sorted_rows *= *\["docs/exit-scripts/census.tsv"\]	n	n	-	-
 s2768.sh	e2e	-	^NONE$	n	n	-	-
 s2769.sh	cargo+text	-p mason-daemon --test nodes "$name" -- --exact 2>&1) || {	test $name ... ok	n	n	-	-
@@ -1048,7 +1048,7 @@ s870.sh	cargo-manifest	-p mason-daemon --lib -- a_superseded_check_is_cancelled_
 s871.sh	e2e	-	-	n	n	-	-
 s872.sh	e2e	-	-	n	n	-	-
 s876.sh	e2e	-	^\[feature\.settings-placement\] ;; "/remote" ;; "/remote" ;; RemoteSettings ;; RemoteSettings	n	n	-	-
-s88.sh	e2e	-	Git work is stuck ;; held by http.rs	y	n	-	-
+s88.sh	e2e	-	Git work is stuck ;; held by admin.rs:	y	n	-	-
 s883.sh	text-lint	-	active_models_lists_only_tasks_that_hold_a_session ;; take_when_granted(&d, id, "other session")	n	n	-	-
 s885.sh	text-lint	-	.github/workflows/mason-run.yml ;; fn a_floor_set_to_github_goes_there	n	n	-	-
 s899.sh	text-lint	-	-	n	n	-	-
