@@ -110,7 +110,12 @@ struct Who {
     /// run): a failing test that belongs to them is the change's own and must pass repeated
     /// reruns, not one, to count as flaky (#2390).
     own_files: Vec<String>,
+    /// For a landing batch: where each suite's last rerun ran, for the batch's report (#3825).
+    rerun_on: RerunOn,
 }
+
+/// Per suite, when its last rerun's command ended and its `ran on` text.
+type RerunOn = Arc<Mutex<std::collections::BTreeMap<String, (u64, String)>>>;
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
 /// what is not held already (s911, decision 0904; s943, decision 0936).
@@ -1199,13 +1204,15 @@ fn run_suite_credited(
                 .max(hosted_from);
             note_phase(who, &suite.name, "wait", hosted_from, began, None);
             if who.task.is_none() {
-                crate::batch_suite::segment(
+                let facts = ran.step.as_ref();
+                crate::batch_suite::run_segments(
                     &d.store,
                     &who.id_prefix,
                     &suite.name,
-                    "run",
                     end.saturating_sub(began),
-                    Some(ran.ran_on.as_deref().unwrap_or("ran on this Mac")),
+                    facts.and_then(|s| s.run_s),
+                    facts.and_then(|s| s.total_s),
+                    ran.ran_on.as_deref().unwrap_or("ran on this Mac"),
                 );
             }
             note_phase(
