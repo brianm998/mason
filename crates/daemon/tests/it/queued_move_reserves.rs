@@ -127,8 +127,9 @@ fn repo(root: &Path) -> std::path::PathBuf {
 /// Follows one queued run for twenty minutes of the fake clock, then leaves it where it is.
 /// Returns whether it was handed back for a node, and how often it was cancelled.
 fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
-    std::env::set_var("MASON_T3739_TOKEN", "x");
     let root = tempfile::tempdir().unwrap();
+    let token = root.path().join("token");
+    std::fs::write(&token, "x").unwrap();
     let clock = Arc::new(Fake(AtomicU64::new(1_000_000)));
     let site = Site {
         cwd: repo(root.path()),
@@ -150,7 +151,7 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
             gh.clone(),
             "https://api.github.com",
             "o/r",
-            TokenRef::Env("MASON_T3739_TOKEN".into()),
+            TokenRef::File(token),
         ),
         clock: clock.clone(),
         poll_s: 10,
