@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s82 exit test: landing re-verifies a moved base outside the repository lock. A real masond with
-# the scripted agent and a landing suite that sleeps. While the batch verifies, the base moves
+# the scripted agent and a lint-tier check that sleeps (the lint tier and the build are what a
+# moved base runs again). While the batch verifies, the base moves
 # (a push). While the re-verification of the folded tree runs, a second task starts its step and
 # its worktree appears (making it takes the repository lock, which the re-verification used to
 # hold). The batch then lands with both changes.
@@ -24,7 +25,7 @@ owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 fail() { set +e; echo "FAILED: $*" >&2; cat "$root/suite.log" >&2; m task list >&2 2>&1; tail -20 "$root/masond.log" >&2; exit 1; }
 landed() { m task list --json | python3 -c "import json,sys; print(sum(1 for t in json.load(sys.stdin)['tasks'] if t.get('state')=='landed'))"; }
-# Runs of the suite in the integration worktree (the batch's), started and ended.
+# Runs of the slow check in the integration worktree (the batch's), started and ended.
 count() { { grep "^$1 .*/d/l/" "$root/suite.log" 2>/dev/null; cat /dev/null; } | wc -l | tr -d ' '; }
 batch_starts() { count start; }
 batch_ends() { count end; }
@@ -35,7 +36,7 @@ wait_until() { # what seconds command...
   until "$@"; do [ $SECONDS -lt $end ] || fail "$what"; sleep 0.1; done
 }
 
-echo "== setup: a repository with a landing suite that sleeps when the tree holds slow.unit"
+echo "== setup: a repository with a lint-tier check that sleeps when the tree holds slow.unit"
 mkdir -p "$root/c/projects" "$root/repo"
 git init -q --bare -b main "$root/origin.git"
 git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
@@ -47,6 +48,13 @@ cat > "$root/checks.sh" <<SH
 echo "start \$PWD" >> $root/suite.log
 [ -e slow.unit ] && sleep 8
 echo "end \$PWD" >> $root/suite.log
+echo 1..1
+echo "ok 1 - style"
+SH
+# A moved base is checked by the lint tier and the build; the batch's suites are not run again
+# (they are owed). So the slow, recorded check is the lint tier's, and the batch suite is quick.
+cat > "$root/unit.sh" <<SH
+#!/bin/sh
 echo 1..1
 echo "ok 1 - unit"
 SH
@@ -63,13 +71,19 @@ next = "land"
 type = "landing"
 category = "landing"
 
-[suite.unit]
+[suite.style]
 command = "sh $root/checks.sh"
 parser = "tap"
 min_tests = 1
 level = "unit"
+
+[suite.unit]
+command = "sh $root/unit.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
 TOML
-printf 'window = "1s"\n[[tier]]\nname = "batch"\nsuites = ["unit"]\n' > "$root/repo/.mason/landing.toml"
+printf 'window = "1s"\n[[tier]]\nname = "lint"\nsuites = ["style"]\n[[tier]]\nname = "batch"\nsuites = ["unit"]\n' > "$root/repo/.mason/landing.toml"
 git -C "$root/repo" add -A
 git -C "$root/repo" -c user.name=t -c user.email=t@t commit -qm init
 git -C "$root/repo" push -q origin main
