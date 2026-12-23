@@ -3183,8 +3183,8 @@ mod credit_tests {
             ..Default::default()
         });
         let j = judged(vec![Case::pass("a"), Case::pass("in_cut_shard")], "");
-        let ev = evidence_of(&suite("cargo-workspace"), &[], &cut, &j, &[], true)
-            .expect("recorded");
+        let s = regex_suite("cargo-workspace");
+        let ev = evidence_of(&s, &[], &cut, &j, &[], true).expect("recorded");
         assert_eq!(ev.greens, names(&["a"]));
         assert_eq!(ev.listing, None);
     }
