@@ -57,10 +57,14 @@ struct P {
 }
 
 fn provider(script: &str, dispatch: bool) -> P {
+    provider_of(&fixture(script), dispatch)
+}
+
+fn provider_of(script: &str, dispatch: bool) -> P {
     let d = tempfile::tempdir().unwrap();
     let tok = d.path().join("token");
     std::fs::write(&tok, "ghp_recorded_test_token\n").unwrap();
-    let http = Arc::new(Recorded::from_json(&fixture(script)).unwrap());
+    let http = Arc::new(Recorded::from_json(script).unwrap());
     let gh = GitHub::new(
         http.clone(),
         "https://api.github.com",
@@ -509,6 +513,48 @@ fn a_run_cancelled_only_for_want_of_a_runner_failed_and_says_which_jobs() {
         .collect();
     assert_eq!(posts.len(), 1);
     assert!(posts[0].url.ends_with("/runs/101/rerun-failed-jobs"));
+}
+
+/// Task 3806: the job mapped to `draft` ran and failed beside jobs no runner took. It is marked
+/// as filling the draft, unless a destination upload ran in the same run.
+#[test]
+fn a_failed_draft_job_is_marked_unless_a_destination_upload_ran() {
+    let mut script: serde_json::Value = serde_json::from_str(&fixture("runnerless.json")).unwrap();
+    for r in script.as_array_mut().unwrap() {
+        let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        else {
+            continue;
+        };
+        for j in jobs.iter_mut().filter(|j| j["id"] == 599) {
+            j["name"] = "Create draft".into();
+            j["conclusion"] = "failure".into();
+            j["steps"] = serde_json::json!(
+                [{"name": "Collect", "status": "completed", "conclusion": "failure"}]
+            );
+        }
+    }
+    let marked = |script: &serde_json::Value| {
+        let t = provider_of(&script.to_string(), false);
+        let f = t.p.failures(&run_at(0)).unwrap().unwrap();
+        let failed = &f.runs[0].failed;
+        let draft = failed.iter().find(|j| j.name == "Create draft").unwrap();
+        (draft.fills_draft, only_for_want_of_a_runner(failed))
+    };
+    // The fixture's first job uploaded to TestFlight.
+    assert_eq!(marked(&script), (false, false));
+    for r in script.as_array_mut().unwrap() {
+        if let Some(jobs) = r
+            .pointer_mut("/response/body/jobs")
+            .and_then(|j| j.as_array_mut())
+        {
+            jobs.retain(|j| j["id"] != 501);
+        }
+    }
+    assert_eq!(marked(&script), (true, true));
+    let t = provider_of(&script.to_string(), false);
+    assert_eq!(t.p.outcome(&run_at(0)).unwrap().run, RunEnd::Failed);
 }
 
 /// A job cancelled while still queued has no steps either: without GitHub saying no runner took

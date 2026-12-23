@@ -258,3 +258,26 @@ fn three_reds_on_the_same_tests_stop_the_retries_and_raise_one_line() {
     let alerts = mason_daemon::attention::alerts_now(&d);
     assert_eq!(alerts.iter().filter(|x| x.0 == "debts-stuck").count(), 1);
 }
+
+#[test]
+fn a_branch_with_no_commit_of_its_own_is_not_taken_for_the_tasks_landing() {
+    // The branch of a task that has not committed yet is at a commit of the base. Recorded as
+    // the task's landing, its debt could be paid before the task landed, and the "did the task
+    // touch the skipped test" check would read another commit's diff.
+    let (s, d) = world();
+    let p = d
+        .project(d.project_id_by_name("scratch").unwrap())
+        .unwrap()
+        .clone();
+    git::run(&s.repo, &["branch", &p.branch(101), &tip(&d)]).unwrap();
+    let id = d
+        .store
+        .add_debt(101, "scratch", "suite:checks", "skipped", "brian", false, 0)
+        .unwrap();
+    d.store
+        .put_suite_green("scratch", "checks", &tip(&d), 5, now())
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 0);
+    let r = row(&d, id);
+    assert_eq!((r.status.as_str(), r.landed.as_str()), ("open", ""));
+}

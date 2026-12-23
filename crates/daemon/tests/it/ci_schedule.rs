@@ -18,14 +18,14 @@ use support::*;
 
 /// A CI host whose runs and jobs the test edits. A rerun swaps in the second attempt's jobs.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     runs: Mutex<Vec<WorkflowRun>>,
     jobs: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     second: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
     calls: Mutex<Vec<String>>,
     refuse_rerun: Mutex<bool>,
     /// The log of a job, where a test says more than the default.
-    logs: Mutex<BTreeMap<u64, String>>,
+    pub(crate) logs: Mutex<BTreeMap<u64, String>>,
 }
 
 fn job(id: u64, name: &str, c: &str) -> ActionsJob {
@@ -43,7 +43,7 @@ fn job(id: u64, name: &str, c: &str) -> ActionsJob {
 }
 
 impl Fake {
-    fn run(&self, id: u64, status: &str, conclusion: &str, sha: &str, event: &str) {
+    pub(crate) fn run(&self, id: u64, status: &str, conclusion: &str, sha: &str, event: &str) {
         let mut runs = self.runs.lock().unwrap();
         runs.retain(|r| r.id != id);
         runs.insert(
@@ -111,7 +111,7 @@ impl Host for Fake {
     }
 }
 
-struct FakeRepo {
+pub(crate) struct FakeRepo {
     tip: String,
     changed: Option<Vec<String>>,
     paths_file: Option<String>,
@@ -132,7 +132,7 @@ impl Repo for FakeRepo {
     }
 }
 
-fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
+pub(crate) fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
     let s = Scratch::new("true", happy_script());
     // Nothing is admitted, so a filed task stays open.
     let d = s.start_with(|c| c.max_concurrent = 0);
@@ -140,7 +140,7 @@ fn start() -> (Scratch, Arc<Daemon>, ProjectId) {
     (s, d, pid)
 }
 
-fn spec(max: usize) -> CiSpec {
+pub(crate) fn spec(max: usize) -> CiSpec {
     CiSpec {
         workflow: "full.yml".into(),
         run_name: "Full".into(),
@@ -151,11 +151,11 @@ fn spec(max: usize) -> CiSpec {
     }
 }
 
-fn tasks(d: &Arc<Daemon>) -> Vec<Task> {
+pub(crate) fn tasks(d: &Arc<Daemon>) -> Vec<Task> {
     d.world().unwrap().tasks.values().cloned().collect()
 }
 
-fn row() -> ScheduleRow {
+pub(crate) fn row() -> ScheduleRow {
     ScheduleRow {
         name: "scratch/nightly".into(),
         project: "scratch".into(),
@@ -166,7 +166,7 @@ fn row() -> ScheduleRow {
 }
 
 /// The run `id` finished with these first-attempt jobs; the rerun will give `second`.
-fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) {
+pub(crate) fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) {
     f.run(id, "completed", "failure", "tipsha", "workflow_dispatch");
     let mk = |base: u64, v: &[(&str, &str)]| {
         v.iter()
@@ -181,7 +181,7 @@ fn finished(f: &Fake, id: u64, first: &[(&str, &str)], second: &[(&str, &str)]) 
         .insert(id, mk(id * 100 + 50, second));
 }
 
-fn following(id: u64, at: u64) -> String {
+pub(crate) fn following(id: u64, at: u64) -> String {
     encode(&Follow {
         run_id: id,
         phase: Phase::Await1,
@@ -563,7 +563,7 @@ fn with_no_ci_schedule_configured_the_tick_makes_no_ci_call_and_adds_no_row() {
 
 // ---- the record of full tests (s782, decision 0775) ----------------------------------------------
 
-fn repo_at(tip: &str, changed: Option<&[&str]>) -> FakeRepo {
+pub(crate) fn repo_at(tip: &str, changed: Option<&[&str]>) -> FakeRepo {
     FakeRepo {
         tip: tip.into(),
         changed: changed.map(|c| c.iter().map(|s| s.to_string()).collect()),

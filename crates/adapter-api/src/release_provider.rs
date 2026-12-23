@@ -184,11 +184,21 @@ pub fn classify(e: &RunEvidence) -> Option<Outcome> {
 pub const NEVER_GOT_A_RUNNER: &str = "never got a runner";
 
 /// A job that did not succeed or skip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FailedJob {
     pub name: String,
     /// Why it is not the build's own failure (`None`: it is).
     pub infra: Option<String>,
+    /// The train maps it to the `draft` step and no destination upload ran beside it, so it
+    /// may have failed only because another job's assets are not there (task 3806).
+    pub fills_draft: bool,
+}
+
+/// Whether the failed jobs of one run may be run again by themselves: at least one never got a
+/// runner, and each other one only fills the draft (decision 3455).
+pub fn only_for_want_of_a_runner(failed: &[FailedJob]) -> bool {
+    let runnerless = |j: &FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
+    failed.iter().any(runnerless) && failed.iter().all(|j| runnerless(j) || j.fills_draft)
 }
 
 /// One of a build's runs, at its latest attempt.

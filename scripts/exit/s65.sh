@@ -192,7 +192,7 @@ alerts_have 'mason task relink'
 alerts_have '#403'
 m task list --pending-issues | grep -q '#403' || fail "--pending-issues does not list 403"
 m alerts | grep 'relink' | sed 's/^/   /' | head -2
-new=$(m task add "Replacement for 403" --project self --proposed | sed -E 's/^Filed task #([0-9]+).*/\1/')
+new=$(m task add "Replacement for 403" --project self --proposed | sed -nE 's/^Filed task #([0-9]+).*/\1/p')
 if out=$(MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m task relink "$new" --issue 403 2>&1); then fail "a non-owner credential relinked: $out"; fi
 echo "   a non-owner credential is refused"
 if out=$(m task relink "$t403" --issue 403 2>&1); then fail "relinked to a cancelled task"; fi

@@ -11,5 +11,7 @@ grep -q 'func cards(' clients/swift/Sources/MonitorCore/Hosts.swift
 # s1174's greps still hold.
 grep -q 'struct HostsSection' "$f"
 grep -q 'enum Hosts' clients/swift/Sources/MonitorCore/Hosts.swift
-grep -q 'HostsSection(model: model' clients/swift/Sources/MonitorUI/Pages.swift
+# Home draws it through HostsContent, which the Hosts page shares (#3056).
+grep -q 'HostsContent(model: model, compact: compact)' clients/swift/Sources/MonitorUI/Pages.swift
+grep -q 'HostsSection(model: model, compact: compact)' clients/swift/Sources/MonitorUI/HostsPage.swift
 grep -q 'feature.home-hosts' clients/features.toml

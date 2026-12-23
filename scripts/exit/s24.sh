@@ -6,8 +6,8 @@
 #     refused naming daemon.toml.
 #  2. An unpaired client is refused (401) on every route and the WebSocket upgrade; x-mason-as does
 #     not open it.
-#  3. A pairing code pairs an owner and a viewer; it works once; wrong codes are refused and five
-#     lock them out. Only a trusted client issues codes.
+#  3. A pairing code pairs an owner and a viewer; it works once; wrong codes are refused and three
+#     hold their source off. Only a trusted client issues codes.
 #  4. The owner can change things; the viewer gets 200 on reads and subscribe and 403 on every POST
 #     and typed command.
 #  5. Revoking a device returns 401 at once and closes its sockets.

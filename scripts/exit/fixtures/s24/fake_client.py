@@ -163,21 +163,27 @@ check(info["txt"]["fp"] == fp and info["txt"]["proto"] and info["txt"]["version"
       and info["service"] == "_mason._tcp.local." and info["instance"].startswith("MASON on "),
       "the mDNS record carries instance, proto, fp and version; fp is the served certificate's")
 
-# 3. pairing codes
-bad_before = time.time()
-for code in ["1234", "abcdefgh", "123456789", ""]:
+# 3. pairing codes. Misses are counted per source and the third holds it off (decision 2314);
+# a right code clears the count, so the refusals here are split around the two pairings.
+def bad_code(code):
     s, _ = pair(code, "x")
     check(s == 400, f"out-of-range code {code!r} -> 400 (got {s})")
+
+
+bad_code("1234")
+bad_code("abcdefgh")
 oc = issue("owner")
 check(oc["fingerprint"] == fp and oc["url"].startswith("mason://pair?") and oc["code"] in oc["url"],
       "the pairing URL carries host, port, fingerprint and code")
 s, owner = pair(oc["code"], "owner phone", pin=fp)
 check(s == 200 and owner["role"] == "owner" and owner["token"].startswith("mt_"), "a code pairs an owner device")
-s, _ = pair(oc["code"], "again")
-check(s in (400, 429), f"a code works once (second use -> {s})")
+bad_code("123456789")
+bad_code("")
 vc = issue("viewer")
 s, viewer = pair(vc["code"], "viewer phone")
 check(s == 200 and viewer["role"] == "viewer", "a code pairs a viewer device")
+s, _ = pair(oc["code"], "again")
+check(s == 400, f"a code works once (second use -> {s})")
 
 # 4. the owner works
 ot, vt = owner["token"], viewer["token"]
@@ -232,15 +238,14 @@ check(closed, "the revoked device's open socket is closed")
 s, _ = http_req("GET", "/status", token=ot)
 check(s == 200, "another device is unaffected by the revocation")
 
-# 7. five wrong codes lock; a code issued later works again
-for i in range(5):
-    pair("00000000", "guess")
-good = issue("owner")["code"]
-s, _ = pair(good, "after")
-check(s == 200, "a freshly issued code works after a lockout")
-oc = issue("viewer")
-for i in range(5):
-    pair("%08d" % (i + 11), "guess")
-s, _ = pair(oc["code"], "late")
-check(s == 429, f"after 5 wrong tries even the right code is refused (got {s})")
+# 7. three wrong codes hold this source off: even a right code, issued before or after, is refused
+s, _ = pair(issue("owner")["code"], "reset")
+check(s == 200, "a right code pairs, clearing the earlier misses")
+good = issue("viewer")["code"]
+seen = [pair("%08d" % i, "guess")[0] for i in range(3)]
+check(seen == [400, 400, 400], f"three wrong codes -> 400 each (got {seen})")
+s, b = pair(good, "late")
+check(s == 429 and b.get("retry_after_s", 0) >= 1, f"then even the right code is refused, saying when to retry (got {s} {b})")
+s, _ = pair(issue("owner")["code"], "after")
+check(s == 429, f"a newly issued code does not lift the hold-off (got {s})")
 print("ALL PASS")

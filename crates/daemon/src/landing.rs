@@ -3319,11 +3319,6 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             };
         }
     }
-    if let Some(t) = d.world().ok().and_then(|world| world.tasks.get(&w.task).cloned()) {
-        if crate::selfguard::nightly_hold_of(d, &t, now_ms()).is_some() {
-            return "held by the red nightly".into();
-        }
-    }
     if let Some(h) = d.landing.post_land_hold(pid) {
         return match h.fix {
             Some(n) => format!("held after a red post-land run: {} (fix #{n})", h.reason),

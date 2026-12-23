@@ -106,6 +106,9 @@ These other checks are run by hand too. They are on this page so that the list i
   Swift. `bash scripts/exit/s12-real.sh`
 - **s15-real.sh:** `direct-ci` and `pr-batch` against a scratch GitHub repository: pushes branches,
   opens and merges pull requests. `MASON_REAL_REPO=owner/scratch MASON_REAL_APPROVED=yes GH_TOKEN=... bash scripts/exit/s15-real.sh`
+- **s2659-real.sh:** a masond built with `--features test-config` reads `MASON_TEST_CONFIG`, and the
+  old variables change nothing in it; no model; builds a second masond (minutes).
+  `bash scripts/exit/s2659-real.sh`
 - **s17-real.sh:** MASON lands a change to its own source in a scratch copy and updates itself;
   builds in release mode (minutes); no model. `bash scripts/exit/s17-real.sh`
 - **s1153-real.sh:** the real `claude` CLI, given a plugin directory and the settings MASON writes,

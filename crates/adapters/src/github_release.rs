@@ -393,6 +393,37 @@ impl GitHubRelease {
         )
     }
 
+    /// The jobs of a run that did not succeed or skip, as the runner judges them.
+    fn failed_of(&self, s: &Seen) -> Vec<FailedJob> {
+        let mut failed: Vec<FailedJob> = s
+            .jobs
+            .iter()
+            .filter(|j| Self::unsuccessful(j))
+            .map(|j| FailedJob {
+                name: j.name.clone(),
+                infra: self.reason_of(j),
+                fills_draft: self.train.step_of(&j.name) == Some("draft"),
+            })
+            .collect();
+        // A rerun also runs the dependants of a failed job: after a destination upload ran in
+        // this run, the draft job is not taken for a mere consequence.
+        if failed.iter().any(|j| j.fills_draft) && self.destination_ran(&s.jobs) {
+            failed.iter_mut().for_each(|j| j.fills_draft = false);
+        }
+        failed
+    }
+
+    /// A job a runner took started a destination upload.
+    fn destination_ran(&self, jobs: &[ActionJob]) -> bool {
+        jobs.iter()
+            .filter(|j| self.reason_of(j).as_deref() != Some(NEVER_GOT_A_RUNNER))
+            .any(|j| {
+                self.items(std::slice::from_ref(j))
+                    .iter()
+                    .any(|i| i.step.starts_with("destinations") && i.started)
+            })
+    }
+
     /// How a workflow's run ended. One GitHub calls `cancelled` only because no runner took its
     /// jobs did not end by anyone's cancel: it failed.
     fn end_of_seen(&self, s: &Seen) -> Option<RunEnd> {
@@ -400,9 +431,7 @@ impl GitHubRelease {
         if end != RunEnd::Cancelled {
             return Some(end);
         }
-        let mut failed = s.jobs.iter().filter(|j| Self::unsuccessful(j)).peekable();
-        let runnerless = failed.peek().is_some()
-            && failed.all(|j| self.reason_of(j).as_deref() == Some(NEVER_GOT_A_RUNNER));
+        let runnerless = only_for_want_of_a_runner(&self.failed_of(s));
         Some(if runnerless { RunEnd::Failed } else { end })
     }
 
@@ -814,17 +843,12 @@ impl ReleaseProvider for GitHubRelease {
             let Some(x) = &s.run else { continue };
             let mut failed = vec![];
             if Self::end_of(x).is_some_and(|e| e != RunEnd::Succeeded) {
-                for j in s.jobs.iter().filter(|j| Self::unsuccessful(j)) {
-                    failed.push(FailedJob {
-                        name: j.name.clone(),
-                        infra: self.reason_of(j),
-                    });
-                }
+                failed = self.failed_of(&s);
                 // A run that failed with no failed job is not one to rerun.
                 if failed.is_empty() {
                     failed.push(FailedJob {
                         name: s.wf.file.clone(),
-                        infra: None,
+                        ..FailedJob::default()
                     });
                 }
             }

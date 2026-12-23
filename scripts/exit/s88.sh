@@ -70,7 +70,7 @@ echo "   mason alerts shows: $(m alerts | grep 'Task #0 failed')"
 
 echo "== 2. the stuck alert appears and names the holder"
 wait_for 30 "the stuck alert" has_alert "Git work is stuck"
-m alerts | grep "Git work is stuck" | grep -q "held by http.rs" || fail "the holder is not named"
+m alerts | grep "Git work is stuck" | grep -q "held by admin.rs:" || fail "the holder is not named"
 echo "   $(m alerts | grep 'Git work is stuck')"
 
 echo "== 3. it clears when the lock is released"

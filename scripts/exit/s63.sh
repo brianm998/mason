@@ -21,6 +21,8 @@ kill_hosts() {
   for hd in "$root"/d/h; do target/debug/step-host-ctl reap "$hd" >/dev/null 2>&1; done
 }
 cleanup() { stop_daemon; kill_hosts; rm -rf "$root" 2>/dev/null || { sleep 1; rm -rf "$root"; }; }
+# The daemon wants the owner's secret on /ws and the HTTP API; the Python clients read it from here.
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
@@ -57,7 +59,7 @@ launches() {  # TASK: the launch rows of the task's first step run
 print(len(json.load(sys.stdin)["steps"][0]["launches"]))'; }
 home_active() {  # the home page's active-model items, from the daemon's own view
   local port; port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$root/d/daemon.json")
-  rm -rf "$root/items"; "$bin/conformance" expected --port "$port" --out "$root/items" --now >/dev/null
+  rm -rf "$root/items"; "$bin/conformance" expected --data-dir "$root/d" --port "$port" --out "$root/items" --now >/dev/null
   python3 -I -c 'import json,sys
 for i in json.load(open(sys.argv[1] + "/checkpoint-0.json")):
     if i["id"].startswith("active:"): print(i["id"], "|", i["texts"][0])' "$root/items"
@@ -137,7 +139,7 @@ cat > "$cdir/providers/claude.toml" <<'TOML'
 medium = { model = "sonnet", effort = "medium" }
 TOML
 launch_daemon() {
-  "$bin/masond" --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
+  "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$cdir" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
   daemon=$!
   until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
   m resources limit llm:claude 1 >/dev/null || { m resources >&2; exit 1; }   # one session at a time: a second step waits for it
