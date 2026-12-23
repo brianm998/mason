@@ -263,6 +263,8 @@ fn red_tests_are_tallied_by_outcome() {
                     name: (*name).into(),
                     outcome: (*outcome).into(),
                     base: (*base).into(),
+                    // "one" passed somewhere else than it failed, in both batches (#3876).
+                    rerun_system: if *name == "one" { "other".into() } else { String::new() },
                     ..Default::default()
                 };
                 let detail = serde_json::to_string(&red).unwrap();
@@ -292,7 +294,8 @@ fn red_tests_are_tallied_by_outcome() {
     assert_eq!(
         v["red_tests"],
         json!({"flaky": n(2, 2), "base_red": n(1, 1), "parked": n(2, 1),
-               "excused": n(0, 0), "unresolved": n(1, 1), "batches_with_reds": 2}),
+               "excused": n(0, 0), "unresolved": n(1, 1), "batches_with_reds": 2,
+               "passed_on_another_system": 2}),
         "{v:#}"
     );
 }

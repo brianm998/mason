@@ -6502,6 +6502,10 @@ fn print_landing(landing: &serde_json::Value) {
                 reds[key]["tests"], reds[key]["batches"]
             );
         }
+        println!(
+            "    {:<18} {}",
+            "passed on another system", reds["passed_on_another_system"]
+        );
     }
 }
 

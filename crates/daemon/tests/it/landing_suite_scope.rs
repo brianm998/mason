@@ -274,7 +274,7 @@ level = "unit"
 
     // Reruns on two hosts are a segment each, and leave the suite's own run as it was.
     for on in ["ran on node studio (arm64), 5 s", "ran on GitHub (ubuntu-latest)"] {
-        batch_suite::hosted_segment(&w.d.store, "b99-r", "cargo", "rerun", 5_000, Some(on));
+        batch_suite::hosted_segment(&w.d.store, "b99-r", "cargo", "rerun", 5_000, Some(on), None);
     }
     let two = batch_suite::read(&w.d.store, 99);
     assert_eq!(

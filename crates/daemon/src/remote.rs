@@ -146,6 +146,64 @@ pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
     Executor::of_place(crate::place::batch_place(d, project, batch))
 }
 
+/// Where a suite run of landing batch `batch` goes (#3876): the host that binds it
+/// ([`crate::place::batch_suite_place_at`]), waiting while that is full, else as
+/// [`executor_observed`] places it, saying why it left. `red`: the host of the run that failed,
+/// for a rerun. `stopped` ends the wait; the run then sees the stop for itself.
+pub(crate) fn executor_batch_suite(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+    stopped: &dyn Fn() -> bool,
+    observe: impl FnOnce(&crate::place::Place),
+) -> Executor {
+    use crate::place::BatchSuite;
+    let mut why = None;
+    if !forced_for_tests() {
+        crate::nodes::await_first_poll(d);
+        let mut full_since = None;
+        loop {
+            let at = crate::place::batch_suite_place_at(
+                d,
+                project,
+                batch,
+                suite,
+                red,
+                &mut full_since,
+                now_ms(),
+            );
+            let place = match at {
+                BatchSuite::AsNow { why: w } => {
+                    why = w;
+                    break;
+                }
+                BatchSuite::Full(p) if !stopped() && !d.is_shutting_down() => {
+                    tracing::debug!(batch, suite = %suite.name, "{}", p.text());
+                    std::thread::sleep(crate::node_exec::poll_interval());
+                    continue;
+                }
+                BatchSuite::Full(p) | BatchSuite::Go(p) => p,
+            };
+            crate::place::note(project, None, &suite.name, "suite", &place);
+            observe(&place);
+            return Executor::of_place(place);
+        }
+    }
+    let mut observed = None;
+    let exec = executor_observed(d, project, Kind::Suite, Some((None, suite)), |p| {
+        observed = Some(p.clone());
+    });
+    if let Some(mut place) = observed {
+        if let Some(why) = &why {
+            crate::place::prefix_why(&mut place, why);
+        }
+        observe(&place);
+    }
+    exec
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {

@@ -13835,6 +13835,8 @@ impl Runner {
                 reds: serde_json::from_value(v["test_report"]["reds"].clone()).unwrap_or_default(),
                 passes: serde_json::from_value(v["test_report"]["passes"].clone())
                     .unwrap_or_default(),
+                rerun_system: serde_json::from_value(v["test_report"]["rerun_system"].clone())
+                    .unwrap_or_default(),
             },
         };
         self.ev.floor_red.store(
@@ -13877,7 +13879,11 @@ impl Runner {
             test_report.passes.clear();
         }
         let detail = serde_json::json!({
-            "test_report": { "reds": test_report.reds, "passes": test_report.passes },
+            "test_report": {
+                "reds": test_report.reds,
+                "passes": test_report.passes,
+                "rerun_system": test_report.rerun_system,
+            },
             "failed": r.failed,
             "notes": r.notes,
             "failing": r.failing,

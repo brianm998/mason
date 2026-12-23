@@ -6865,6 +6865,10 @@ public nonisolated struct Mason_V1_RedTest: Sendable {
 
   public var parkedTasks: [UInt64] = []
 
+  /// The rerun against the run that showed the red: "same" or "other" host and operating system,
+  /// "" when there was no rerun.
+  public var rerunSystem: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -7174,6 +7178,9 @@ public nonisolated struct Mason_V1_BatchSuiteSegment: Sendable {
   public var durationMs: UInt64 = 0
 
   public var host: String = String()
+
+  /// For a rerun: "same" or "other" host and operating system as the run that showed the red.
+  public var system: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -21177,7 +21184,7 @@ nonisolated extension Mason_V1_SplitNode: SwiftProtobuf.Message, SwiftProtobuf._
 
 nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".RedTest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}suite\0\u{1}name\0\u{3}first_failure_line\0\u{1}location\0\u{3}first_run\0\u{3}first_run_url\0\u{1}rerun\0\u{1}base\0\u{1}suspects\0\u{3}reproduced_by\0\u{1}outcome\0\u{3}parked_tasks\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}suite\0\u{1}name\0\u{3}first_failure_line\0\u{1}location\0\u{3}first_run\0\u{3}first_run_url\0\u{1}rerun\0\u{1}base\0\u{1}suspects\0\u{3}reproduced_by\0\u{1}outcome\0\u{3}parked_tasks\0\u{3}rerun_system\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -21197,6 +21204,7 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
       case 10: try { try decoder.decodeRepeatedMessageField(value: &self.reproducedBy) }()
       case 11: try { try decoder.decodeSingularStringField(value: &self.outcome) }()
       case 12: try { try decoder.decodeRepeatedUInt64Field(value: &self.parkedTasks) }()
+      case 13: try { try decoder.decodeSingularStringField(value: &self.rerunSystem) }()
       default: break
       }
     }
@@ -21239,6 +21247,9 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
     if !self.parkedTasks.isEmpty {
       try visitor.visitPackedUInt64Field(value: self.parkedTasks, fieldNumber: 12)
     }
+    if !self.rerunSystem.isEmpty {
+      try visitor.visitSingularStringField(value: self.rerunSystem, fieldNumber: 13)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -21255,6 +21266,7 @@ nonisolated extension Mason_V1_RedTest: SwiftProtobuf.Message, SwiftProtobuf._Me
     if lhs.reproducedBy != rhs.reproducedBy {return false}
     if lhs.outcome != rhs.outcome {return false}
     if lhs.parkedTasks != rhs.parkedTasks {return false}
+    if lhs.rerunSystem != rhs.rerunSystem {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -21830,7 +21842,7 @@ nonisolated extension Mason_V1_BatchSuiteRun: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Mason_V1_BatchSuiteSegment: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".BatchSuiteSegment"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}phase\0\u{3}duration_ms\0\u{1}host\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}phase\0\u{3}duration_ms\0\u{1}host\0\u{1}system\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -21841,6 +21853,7 @@ nonisolated extension Mason_V1_BatchSuiteSegment: SwiftProtobuf.Message, SwiftPr
       case 1: try { try decoder.decodeSingularStringField(value: &self.phase) }()
       case 2: try { try decoder.decodeSingularUInt64Field(value: &self.durationMs) }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.host) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.system) }()
       default: break
       }
     }
@@ -21856,6 +21869,9 @@ nonisolated extension Mason_V1_BatchSuiteSegment: SwiftProtobuf.Message, SwiftPr
     if !self.host.isEmpty {
       try visitor.visitSingularStringField(value: self.host, fieldNumber: 3)
     }
+    if !self.system.isEmpty {
+      try visitor.visitSingularStringField(value: self.system, fieldNumber: 4)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -21863,6 +21879,7 @@ nonisolated extension Mason_V1_BatchSuiteSegment: SwiftProtobuf.Message, SwiftPr
     if lhs.phase != rhs.phase {return false}
     if lhs.durationMs != rhs.durationMs {return false}
     if lhs.host != rhs.host {return false}
+    if lhs.system != rhs.system {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
