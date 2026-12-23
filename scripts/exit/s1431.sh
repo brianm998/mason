@@ -19,7 +19,7 @@ for read in 'refused=$(find' 'analyst-refused.txt' 'm health'; do
   [ -n "$at" ] || fail "section 3 no longer has: $read"
   [ "$done_at" -lt "$at" ] || fail "section 3 has '$read' before the review completed"
 done
-for kept in "m proposals | grep -q 'Review steps queue behind develop'" '[ -n "$refused" ]' \
+for kept in "chk=\$(m proposals); grep -q 'Review steps queue behind develop' <<<\"\$chk\"" '[ -n "$refused" ]' \
   'grep -q "Something feels slow" "$refused"' 'grep -q "unknown metric" "$refused"' \
   "grep -c 'Something feels slow\\|Morale is low')\" = 0 ]" "grep -q '\"rule\": \"review\"'"; do
   [ -n "$(line_of "$kept")" ] || fail "section 3 lost the check: $kept"

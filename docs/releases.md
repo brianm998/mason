@@ -103,7 +103,10 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   and goes on at the first step not done. It never starts a build.
 - One build per train at a time; trains whose bump commits go to the same branch share a lock.
 - `push` calls the provider's `create_draft` (tag `{tag}`, title `{version} (build {build})`,
-  never latest, idempotent by tag) before it pushes the tag.
+  never latest, idempotent by tag) before it pushes the tag. A rate limit on it is waited out,
+  up to `[train.ci_wait] max_minutes`.
+- The gate waits, up to `[train.ci_wait] max_minutes`, while CI is running, being rerun or not
+  yet started, and while a rate limit or an outage keeps it from being read.
 - Cleanup: `failed-before-upload` deletes the tag and the draft and reverts the bump;
   `failed-after-upload` keeps all three and marks the draft failed. Nothing is decided while a
   run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.

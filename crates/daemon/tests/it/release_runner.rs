@@ -1129,6 +1129,53 @@ fn no_runs_for_good_gives_up_after_a_few_looks() {
     assert_eq!(*rig.stub.reads.lock().unwrap(), 7);
 }
 
+const DRAFT_LIMITED: mason_adapter_api::service::ErrorKind =
+    mason_adapter_api::service::ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+
+#[test]
+fn a_rate_limited_draft_is_waited_for_then_the_build_goes_on() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::Ready);
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.create_calls(), 3);
+    let t = texts.lock().unwrap().clone();
+    let waits = t.iter().filter(|l| l.starts_with("waiting to create the draft"));
+    assert_eq!(waits.count(), 1, "{t:?}");
+}
+
+#[test]
+fn a_draft_refused_past_the_bound_or_by_an_outage_fails() {
+    use mason_adapter_api::service::ErrorKind;
+    for (kind, calls) in [(DRAFT_LIMITED, 3), (ErrorKind::Unavailable, 1)] {
+        let mut rig = Rig::new();
+        rig.train.ci_wait.max_minutes = 2;
+        for _ in 0..5 {
+            rig.fake.fail_next_create(kind.clone());
+        }
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        expect_before_upload(&rig, &fin, "push", "the draft could not be created");
+        assert_eq!(rig.fake.create_calls(), calls);
+    }
+}
+
+#[test]
+fn an_owner_cancel_ends_the_wait_for_the_draft() {
+    let rig = Rig::new();
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    rig.runner
+        .locks
+        .ask_cancel(&build_key(PROJECT, "scratch", 1));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.fake.create_calls(), 1);
+}
+
 #[test]
 fn the_rerun_record_survives_a_restart() {
     use mason_daemon::releases::ci_read::{load_requested, save_requested};

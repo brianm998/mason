@@ -1518,6 +1518,14 @@ pub fn guard_update(d: &Arc<Daemon>, name: &str, body: impl FnOnce()) {
     d.poke();
 }
 
+/// How often the planner looks again (a test build may look sooner).
+fn planner_tick() -> std::time::Duration {
+    crate::testcfg::num("update_plan_tick_ms").map_or(
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis,
+    )
+}
+
 pub fn spawn_planner(d: &Arc<Daemon>) {
     crate::bg::spawn_loop(d, "update-plan", move |weak| {
         let Some(d) = weak.upgrade() else {
@@ -1525,7 +1533,7 @@ pub fn spawn_planner(d: &Arc<Daemon>) {
         };
         tick(&d);
         drop(d);
-        crate::bg::sleep(std::time::Duration::from_secs(30));
+        crate::bg::sleep(planner_tick());
         true
     });
 }

@@ -134,6 +134,20 @@ fn a_flaky_binary_is_confirmed_by_its_own_rerun_and_the_batch_lands() {
         .join("\n");
     assert!(note.contains("green on rerun of binaries"), "{note}");
     assert!(note.contains("-p scratch --test beta_bin"), "{note}");
+    // #3554: the triage saw it before any cause was searched for, and filed the flake once.
+    assert!(
+        note.contains("triage: 1 flaky: not this batch's"),
+        "{note}"
+    );
+    let title = mason_daemon::autoquarantine::title("cargo-workspace", "beta::flaky");
+    let filed =
+        w.d.world()
+            .unwrap()
+            .tasks
+            .values()
+            .filter(|t| t.title == title)
+            .count();
+    assert_eq!(filed, 1);
     let log = std::fs::read_to_string(&calls).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     let whole = lines
