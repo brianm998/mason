@@ -110,8 +110,8 @@ pub(super) fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)>
 }
 
 /// Record one phase of a suite in this test step's run (#1587): what the owner reads in
-/// `task show` to see where a long step went. Batches keep waits and reruns alongside their
-/// host-specific run segments.
+/// `task show` to see where a long step went. Batches keep waits, builds made apart from the
+/// run and reruns (with the host they ran on) alongside their host-specific run segments.
 pub(super) fn note_phase(
     who: &Who,
     suite: &str,
@@ -121,14 +121,27 @@ pub(super) fn note_phase(
     runners: Option<(u32, u32)>,
 ) {
     let Some((task, run)) = who.task else {
-        if matches!(phase, "wait" | "rerun") && end_ms >= start_ms {
-            crate::batch_suite::segment(
+        if matches!(phase, "wait" | "build" | "rerun") && end_ms >= start_ms {
+            let ran_on = match phase {
+                // A build made apart from the run is made here (`run_build`).
+                "build" => Some("ran on this Mac".to_string()),
+                // A rerun that started no command (it passed in place) has no host.
+                "rerun" => who
+                    .rerun_on
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(suite)
+                    .filter(|(at, _)| *at >= start_ms)
+                    .map(|(_, on)| on),
+                _ => None,
+            };
+            crate::batch_suite::hosted_segment(
                 &who.d.store,
                 &who.id_prefix,
                 suite,
                 phase,
                 end_ms - start_ms,
-                None,
+                ran_on.as_deref(),
             );
         }
         return;
@@ -2625,6 +2638,16 @@ fn rerun_tests_inner(
     if ran.stop != Stop::No {
         return Rerun::Unclear;
     }
+    if who.task.is_none() {
+        let on = ran.ran_on.clone();
+        who.rerun_on
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                suite.name.clone(),
+                (now_ms(), on.unwrap_or_else(|| "ran on this Mac".into())),
+            );
+    }
     // A test that hangs is still not green (s702): it stays on the list.
     if ran.timed_out {
         return Rerun::Ran(tests.to_vec());
@@ -2713,6 +2736,7 @@ pub fn run_alone(
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -2805,7 +2829,10 @@ pub fn run_alone(
             )
             .is_off_machine();
             if let Some(b) = suite.build.as_deref().filter(|_| !off) {
-                match run_build(who, &suite, b, 0, wt) {
+                let build_start = now_ms();
+                let built = run_build(who, &suite, b, 0, wt);
+                note_phase(who, name, "build", build_start, now_ms(), None);
+                match built {
                     Built::Ok => {}
                     Built::Gone => {
                         red(&mut out, format!("{name}: stopped"));
@@ -3373,6 +3400,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -5151,6 +5179,7 @@ pub(crate) fn run_over(
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
