@@ -2916,6 +2916,26 @@ pub fn parse_agent_with(
     })
 }
 
+/// The switch of the `[diagnose]` table of `daemon.toml`; its two limits are `diagproblem`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagnoseSwitch {
+    /// Apply a red base's recommended rerun or code fix without asking (true); a switch and not
+    /// only a default, because the owner must be able to stop automatic fixes without a new build.
+    pub apply_base_fixes: bool,
+}
+
+impl DiagnoseSwitch {
+    /// On when absent. A file or a value that cannot be read turns it off.
+    pub fn parse(text: &str) -> DiagnoseSwitch {
+        let apply_base_fixes = text.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("diagnose")
+                .and_then(|t| t.get("apply_base_fixes"))
+                .is_none_or(|v| v.as_bool() == Some(true))
+        });
+        DiagnoseSwitch { apply_base_fixes }
+    }
+}
+
 /// `[self]` of the project file (Part 13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfCfg {

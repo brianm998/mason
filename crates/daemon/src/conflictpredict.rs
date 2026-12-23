@@ -159,28 +159,31 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
     let spawned = std::thread::Builder::new()
         .name("conflict-predict".into())
         .spawn(move || {
-            let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
-            let (sem_pairs, sem_base) = semantic_pass(&repo, &tip, &waiting);
-            let todo = crate::landing::with_predict(&worker, pid, |st| {
-                st.running = false;
-                if st.tip == tip {
-                    st.rebuild(&cache, &cfg);
-                    if st.waiting == waiting {
-                        st.sem_pairs = sem_pairs;
-                        st.sem_base = sem_base;
+            let clear = || crate::landing::with_predict(&worker, pid, |st| st.running = false);
+            crate::bg::guarded(&worker, "conflict prediction", clear, || {
+                let cache = pass(&worker, &repo, &old, &tip, &cfg, &waiting);
+                let (sem_pairs, sem_base) = semantic_pass(&repo, &tip, &waiting);
+                let todo = crate::landing::with_predict(&worker, pid, |st| {
+                    st.running = false;
+                    if st.tip == tip {
+                        st.rebuild(&cache, &cfg);
+                        if st.waiting == waiting {
+                            st.sem_pairs = sem_pairs;
+                            st.sem_base = sem_base;
+                        }
+                        let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
+                        st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
+                        // Tasks predicted to conflict with the base are resolved while they wait.
+                        return waiting
+                            .iter()
+                            .filter(|(t, _)| st.base.contains_key(t))
+                            .cloned()
+                            .collect();
                     }
-                    let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
-                    st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
-                    // Tasks predicted to conflict with the base are resolved while they wait.
-                    return waiting
-                        .iter()
-                        .filter(|(t, _)| st.base.contains_key(t))
-                        .cloned()
-                        .collect();
-                }
-                vec![]
+                    vec![]
+                });
+                crate::difficult::start(&worker, pid, &cfg, &tip, todo);
             });
-            crate::difficult::start(&worker, pid, &cfg, &tip, todo);
         });
     if spawned.is_err() {
         crate::landing::with_predict(d, pid, |st| st.running = false);
