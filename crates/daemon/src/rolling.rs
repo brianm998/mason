@@ -376,6 +376,9 @@ pub fn universe(
 
 // ---- the pass -------------------------------------------------------------------------------
 
+/// How one slice ended: its group and the output of each failed test, or why it did not run.
+type SliceEnd = Result<(String, BTreeMap<String, String>), String>;
+
 /// Run a `rolling` schedule.
 pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> String {
     let Some(cfg) = spec.rolling.as_ref() else {
@@ -440,7 +443,7 @@ pub fn pass(
         .collect();
     let _ = d.store.note_tests_tried(&project.id, &tried, now);
     let dir = d.cfg.task_dir(0).join(format!("rolling-{}", project.id));
-    let results: Vec<Result<(String, BTreeMap<String, String>), String>> =
+    let results: Vec<SliceEnd> =
         std::thread::scope(|s| {
             let runs: Vec<_> = slices
                 .iter()
