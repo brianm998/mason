@@ -335,6 +335,8 @@ fn a_fully_local_project_needs_no_setup_and_one_approved_task_is_filed() {
 
     let (code, v) = post(&t, &format!("/newproject/{id}/create"), json!({}));
     assert_eq!(code, 200, "{v}");
+    let warnings = v["warnings"].to_string();
+    assert!(warnings.contains("sandbox: off"), "{v}");
     let pid = t.d.project_id_by_name("notes").expect("registered");
     assert!(t.root.path().join("notes/src/main.rs").is_file());
 

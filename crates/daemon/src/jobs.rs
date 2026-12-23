@@ -24,7 +24,7 @@ use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
     hold_note, worth_a_stronger_model, FailReason, RunnerConfig, StepEnd, StepReport, StepRunner,
 };
-use mason_adapters::sandbox::{NetworkPolicy, SandboxKind, SandboxPolicy};
+use mason_adapters::sandbox::{NetworkPolicy, SandboxPolicy};
 use mason_core::*;
 use mason_definition::graph::{after, Outcome, Transition};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
@@ -7121,6 +7121,7 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
         &c.wt,
         log,
         Some((&c.project.account, c.provider())),
+        Some(c.task.0),
     )
 }
 
@@ -7193,7 +7194,7 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, None)
+    adapter_logged(d, project, wt, log, None, None)
 }
 
 /// The same, on an account the owner chose for the chat (task 1621): that account's adapter
@@ -7210,7 +7211,7 @@ pub(crate) fn adapter_for_account(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, Some((account, provider)))
+    adapter_logged(d, project, wt, log, Some((account, provider)), None)
 }
 
 /// The adapter name and capabilities of a provider.
@@ -7240,6 +7241,7 @@ fn adapter_logged(
     wt: &std::path::Path,
     log: EgressLog,
     chosen: Option<(&str, Provider)>,
+    task: Option<u64>,
 ) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
     let account_name = chosen.map_or(project.account.as_str(), |c| c.0);
@@ -7250,18 +7252,20 @@ fn adapter_logged(
         heartbeat: d.cfg.heartbeat,
         linger: Duration::from_secs(600),
     };
-    let mut sandbox = (agent.sandbox != SandboxKind::None).then(|| {
-        let mut p = SandboxPolicy::new(agent.sandbox, wt, &d.cfg.agent_state_dir());
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            p.extra = [".claude", ".claude.json", ".codex"]
-                .iter()
-                .map(|f| home.join(f))
-                .collect();
-        }
-        // A worktree's commits are written into the main repository's `.git`.
-        p.extra.push(project.path.join(".git"));
-        p
-    });
+    let others: Vec<PathBuf> = d.projects().values().map(|p| p.path.clone()).collect();
+    let mut sandbox = crate::sandboxing::agent_policy(
+        &d.cfg,
+        project,
+        wt,
+        &crate::sandboxing::Step {
+            task,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            other_checkouts: others,
+            agent_bin: d
+                .project_id_by_name(&project.id)
+                .and_then(|pid| crate::agentbin::borrowed(d, pid, provider)),
+        },
+    );
     let acct = d.accounts.iter().find(|a| a.name == account_name);
     let local = acct
         .and_then(|a| crate::localmodel::place(d, a))
@@ -9843,7 +9847,19 @@ fn command_job(c: &Ctx) {
                 let mut exhausted_why: Option<String> = None;
                 if is_test {
                     if let Some(p) = persistent.as_ref().filter(|p| !p.is_empty()) {
-                        let known = crate::knownred::known_for(&c.d.store, &c.step.name);
+                        // A quarantine excuses by name; a base-red entry only while the test
+                        // fails as it records, and never the fix task's own test (#3566).
+                        let text = std::fs::read_to_string(&log).unwrap_or_default();
+                        let errors: Vec<(String, String)> = p
+                            .iter()
+                            .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
+                            .collect();
+                        let own = crate::basecheck::own_tests(&c.d.store, &c.step.name, c.task.0);
+                        let mut known = crate::knownred::excusing(
+                            crate::knownred::known_at(&c.d.store, &c.step.name, ""),
+                            &errors,
+                        );
+                        known.retain(|k| k.base_error.is_none() || !own.contains(&k.test));
                         let (mut rest, hit) = crate::knownred::split(p, &known);
                         not_yours.extend(crate::knownred::lines(&hit));
                         excused_names.extend(hit.iter().map(|k| k.test.clone()));
