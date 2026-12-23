@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! One ordinary, uninstrumented run of the exit scripts that exited red under measurement (task
+//! 3745): all of them in one run of the exit-script suite at the given tip, at debt priority, the
+//! way a ledger re-run is made. Nothing is excused at the base (the tip is the tree under test).
+
+use super::*;
+use std::collections::BTreeMap;
+
+/// What a confirmation run said of the scripts asked for. A script in none of the lists was not
+/// answered (not run, or the run could not tell) and is asked for again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Confirmed {
+    pub passed: Vec<String>,
+    /// Ran and failed: `(id, output tail)`.
+    pub red: Vec<(String, String)>,
+    /// Over its time limit: slow, not red.
+    pub slow: Vec<String>,
+}
+
+/// The exit-script suite of a definition that a confirmation runs.
+pub(crate) fn exit_suite(def: &Definition) -> Option<&Suite> {
+    def.testing
+        .suites
+        .iter()
+        .find(|s| runs_changed_exit_scripts(s))
+}
+
+/// Run the scripts `ids` (`s12`) of project `pid` at `tip`. Logs go under `dir`.
+pub(crate) fn confirm_scripts(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    tip: &str,
+    ids: &[String],
+    dir: &Path,
+) -> Result<Confirmed, String> {
+    let p = d.project(pid).ok_or("the project is gone")?.clone();
+    let def = d.current_def(pid);
+    let suite = exit_suite(&def).ok_or("the definition has no exit-script suite")?;
+    let debt_units =
+        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
+    let mut s = suite.clone();
+    // A separate name, so the whole suite's evidence is not taken by a run of a few scripts.
+    s.name = format!("{}~confirm", suite.name);
+    s.min_tests = 1;
+    s.shards = shared_units(s.shards, debt_units);
+    let lease = hold_for_debt(
+        d,
+        &def,
+        &p.id,
+        TaskId(0),
+        0,
+        now_ms(),
+        Some(&s),
+        shared_units(u32::MAX, debt_units),
+        "debt confirming exit scripts that failed under coverage",
+        false,
+        &|| !d.is_shutting_down(),
+        None,
+    )?;
+    let wt = dir.join("wt");
+    let logs = dir.join("logs");
+    let _ = std::fs::remove_dir_all(&logs);
+    std::fs::create_dir_all(&logs).map_err(|e| e.to_string())?;
+    let lock = d.repo_lock(pid);
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+        git::run(
+            &p.path,
+            &["worktree", "add", "--detach", &wt.to_string_lossy(), tip],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let result = (|| {
+        crate::jobs::setup_checkout(&def, &wt)?;
+        let who = Who {
+            d: d.clone(),
+            task: None,
+            step: String::new(),
+            project: p.id.clone(),
+            log_dir: logs.clone(),
+            id_prefix: format!("confirm-{}-{}", &tip[..tip.len().min(12)], now_ms()),
+            sink: None,
+            env: vec![],
+            trust_base: false,
+            fresh: true,
+            candidate: false,
+            credit: false,
+            members: Members::default(),
+            reuse: None,
+            stop: None,
+            own_files: vec![],
+            cover: Cover {
+                giver: lease.as_ref().map(|l| l.giver()),
+                runners: lease.as_ref().and_then(|l| l.granted_runners()),
+                ..Cover::default()
+            },
+        };
+        let tree = Tree {
+            tree: git::run(&wt, &["rev-parse", "HEAD^{tree}"])
+                .map_err(|e| e.to_string())?
+                .trim()
+                .to_string(),
+            base: tip.to_string(),
+        };
+        let mut out = Confirmed::default();
+        let mut remaining = ids.to_vec();
+        for round in 1..=LEDGER_CONTINUE_ROUNDS {
+            s.command = rerun_command(suite, &remaining, false);
+            let r = run_suite(&who, &p.path, &lock, &def, &s, &wt, &tree, &mut |_| {});
+            let not_run = match r {
+                SuiteRun::Done {
+                    outcome: SuiteOutcome::Proven,
+                    ..
+                } => {
+                    out.passed.append(&mut remaining);
+                    break;
+                }
+                SuiteRun::Product {
+                    failing, feedback, ..
+                } => answer(&mut out, &mut remaining, &failing, &logs, &feedback),
+                SuiteRun::Done { notes, .. } => return Err(notes.join("; ")),
+                SuiteRun::Network { line, .. } => return Err(line),
+                SuiteRun::Gone => return Err("stopped".into()),
+            };
+            // Only scripts that never started are run again, and only while a round answers some.
+            if !not_run || remaining.is_empty() || round == LEDGER_CONTINUE_ROUNDS {
+                break;
+            }
+        }
+        Ok(out)
+    })();
+    {
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        git::remove_worktree(&p.path, &wt);
+    }
+    drop(lease);
+    result
+}
+
+/// Take what one red run answered out of `remaining` into `out`. Returns whether it left scripts
+/// that never started while answering others.
+fn answer(
+    out: &mut Confirmed,
+    remaining: &mut Vec<String>,
+    failing: &[String],
+    logs: &Path,
+    feedback: &str,
+) -> bool {
+    // A red that names something other than a script (the selection itself broke), or nothing,
+    // says nothing of the scripts it does not name.
+    let only_scripts = !failing.is_empty() && failing.iter().all(|n| is_script_id(exit_id(n)));
+    let blocks = script_blocks(logs);
+    let mut not_run = false;
+    let before = remaining.len();
+    remaining.retain(|id| {
+        let Some(name) = failing.iter().find(|n| exit_id(n) == id) else {
+            if only_scripts {
+                out.passed.push(id.clone());
+            }
+            return !only_scripts;
+        };
+        if crate::basecheck::over_limit(name).is_some() {
+            out.slow.push(id.clone());
+            false
+        } else if !crate::exhausted::ran(name) {
+            not_run = true;
+            true
+        } else {
+            let log = blocks
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| tail(feedback, 30));
+            out.red.push((id.clone(), log));
+            false
+        }
+    });
+    not_run && remaining.len() < before
+}
+
+/// The output the runner kept after each `FAIL sNNN` line (indented `| `), from the logs in `dir`.
+fn script_blocks(dir: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut files = vec![];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    for f in files {
+        let Ok(bytes) = std::fs::read(&f) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines().peekable();
+        while let Some(l) = lines.next() {
+            let Some(name) = l.strip_prefix("FAIL ") else {
+                continue;
+            };
+            let mut block = vec![];
+            while let Some(b) = lines.peek().and_then(|b| b.strip_prefix("    | ")) {
+                block.push(b.to_string());
+                lines.next();
+            }
+            if !block.is_empty() {
+                out.insert(exit_id(name).to_string(), block.join("\n"));
+            }
+        }
+    }
+    out
+}
