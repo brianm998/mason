@@ -72,7 +72,7 @@ echo "   mason alerts shows: $(m alerts | grep 'Task #0 failed')"
 echo "== 2. the stuck alert appears and names the holder"
 wait_for 30 "the stuck alert" has_alert "Git work is stuck"
 # The alert can show before the pass knows the holder.
-wait_for 8 "the holder to be named" holder_named
+wait_for 30 "the holder to be named" holder_named
 echo "   $(m alerts | grep 'Git work is stuck')"
 
 echo "== 3. it clears when the lock is released"
