@@ -113,16 +113,22 @@ fn profile(
         let _ = std::fs::write(host_marker(&wt), &run_id);
     }
     let mut who = who.clone();
+    // The base holds no workflow edit of the task, so its run is not restricted for one (#3737).
+    let at_base = suite.at_base();
     // Placed as the task's own suite is (#1608): on GitHub or a node the build is the first part
     // of the run's command, and no local compile or test slot is taken.
     let off = crate::remote::executor_for(
         &who.d,
         &who.project,
         crate::remote::Kind::Suite,
-        who.place(suite),
+        who.place(&at_base),
     )
     .is_off_machine();
     let result = (|| {
+        // A run on a place the suite forbids says nothing about the base: not stored (#3737).
+        if suite.github_only && !off {
+            return None;
+        }
         if let Some(b) = suite.build.as_ref().filter(|_| !off && live.is_none()) {
             let needs = needs_of(&crate::jobs::build_uses(), None);
             who.env = held_env(c, &needs);
@@ -178,11 +184,14 @@ fn profile(
                 None,
                 who.thresholds(),
                 who.env.clone(),
-                who.place(suite),
+                who.place(&at_base),
                 &who.cover,
             )
             .ok()?;
             if ran.stop != Stop::No {
+                return None;
+            }
+            if suite.github_only && ran.host != crate::placetimes::GITHUB {
                 return None;
             }
             // A cut-off run, a missing results file or starved tests are no verdict on the
