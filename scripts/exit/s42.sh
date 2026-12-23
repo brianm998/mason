@@ -75,7 +75,7 @@ start = "develop"
 [step.develop]
 type = "command"
 category = "developing"
-command = "[ -n \"$MASON_BRANCH\" ] || exit 0; sleep 4; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
+command = "case $(git symbolic-ref -q --short HEAD) in mason/int/*|'') exit 0;; esac; sleep 4; f=$(mktemp ./f-XXXXXX) && echo work > $f && git add -A && git -c user.name=t -c user.email=t@t commit -qm work"
 next = "test"
 
 [step.test]
@@ -110,9 +110,6 @@ interval_s = 300
 import_as = "queued"
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
-# The develop command is also the worktree setup landing runs (s312): there it has no task branch
-# and does nothing. A branch this script inherited from a MASON step must not reach the daemon.
-unset MASON_BRANCH
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
