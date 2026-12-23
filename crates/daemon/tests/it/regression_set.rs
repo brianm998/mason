@@ -12,8 +12,9 @@ use std::path::Path;
 use support::lw::*;
 use support::*;
 
+/// Every test here queues two tasks: the batch is full, and forms, when the second arrives.
 fn tiers() -> String {
-    "window = \"60s\"\nmax_size = 4\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
+    "window = \"60s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
         .to_string()
 }
 
