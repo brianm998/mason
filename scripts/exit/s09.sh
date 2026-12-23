@@ -305,13 +305,7 @@ m quarantine add checks flaky_one --owner brian --days 7 --reason "flaky on CI"
 m quarantine list | grep -q 'owner brian'
 m quarantine remove checks flaky_one | head -1
 
-# The rest: the parsers (a fixture for each, with a vacuous pass for each), the
-# verdict and classification rules, the gates, the definition's testing tables,
-# and the daemon's testing tests.
+# The parser, verdict, gate, testing-table and daemon testing tests run in the
+# cargo-workspace suite (#3798, docs/exit-scripts/removed-cargo-lines.tsv).
 trap - EXIT; cleanup
-if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  cargo test -p mason-testing
-  cargo test -p mason-definition --test testing_tables
-  cargo test -p mason-daemon --test it testing::
-fi
 echo "s09 OK"
