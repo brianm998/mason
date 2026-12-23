@@ -1899,7 +1899,10 @@ fn file_groups(
     } else {
         vec![]
     };
-    let (cov, exit) = crate::nightly_suspects::load_maps(crate::daemon::now_ms() / 1000);
+    let (cov, exit) = match changes.is_empty() {
+        true => (None, None),
+        false => crate::nightly_suspects::load_maps(crate::daemon::now_ms() / 1000),
+    };
     covered.extend(sel.covered.iter().map(|g| g.group.clone()));
     for g in &sel.file {
         filings.push(Filing {
@@ -1919,15 +1922,20 @@ fn file_groups(
     let mut failed = vec![];
     for mut f in filings {
         if !f.units.is_empty() {
-            let mut sigs: Vec<String> = vec![];
-            for l in logs.iter().filter(|l| f.jobs.contains(&l.job)) {
-                sigs.extend(mason_core::full_test::red_signatures(&l.log));
-            }
-            sigs.retain(|r| !r.starts_with("shard red:"));
-            sigs.sort();
-            sigs.dedup();
+            let mut red: Vec<String> = f
+                .units
+                .iter()
+                .flat_map(|u| {
+                    u.names.iter().map(|n| match u.scripts.contains(n) {
+                        true => format!("scripts/exit/{n}.sh"),
+                        false => n.clone(),
+                    })
+                })
+                .collect();
+            red.sort();
+            red.dedup();
             let top = crate::nightly_suspects::render(&crate::nightly_suspects::suspects(
-                &sigs,
+                &red,
                 &changes,
                 cov.as_ref(),
                 exit.as_ref(),
@@ -2031,7 +2039,10 @@ fn range_debt_changes(
         let Some((hash, subject)) = line.split_once('\t') else {
             continue;
         };
-        let tasks = full::tasks_in(&[subject.to_string()]);
+        // Only the branch merged in names the task: "origin/develop into mason/p/tN" brings in
+        // other tasks' files.
+        let merged = subject.split(" into ").next().unwrap_or_default();
+        let tasks = full::tasks_in(&[merged.to_string()]);
         let Some(t) = tasks.first() else { continue };
         if !debts.iter().any(|r| r.task == *t) {
             continue;

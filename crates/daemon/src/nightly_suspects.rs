@@ -7,7 +7,7 @@
 
 use crate::covmap::CoverageMap;
 use crate::exitcov::ExitMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 /// An open debt of a task landed in the range, with the files that task changed.
@@ -48,79 +48,96 @@ enum Reach {
 
 fn is_exit(name: &str) -> bool {
     name.starts_with("scripts/exit/")
-        || (name.starts_with('s')
-            && name.len() > 1
-            && name[1..].chars().all(|c| c.is_ascii_digit()))
 }
 
-fn exit_path(name: &str) -> String {
-    if name.contains('/') {
-        name.to_string()
-    } else {
-        format!("scripts/exit/{}.sh", name.trim_end_matches(".sh"))
-    }
+/// A file the map lacks that no suite reads (a doc, a note) cannot be why a test is unknown.
+fn may_matter(file: &String) -> bool {
+    !crate::affected::reads_none(std::slice::from_ref(file))
 }
 
-fn exit_reach(m: Option<&ExitMap>, name: &str, files: &[String]) -> Reach {
-    let Some(e) = m.and_then(|m| m.scripts.get(&exit_path(name)).map(|e| (m, e))) else {
+fn exit_reach(m: Option<&ExitMap>, script: &str, files: &[String]) -> Reach {
+    let Some((m, e)) = m.and_then(|m| m.scripts.get(script).map(|e| (m, e))) else {
         return Reach::Unknown;
     };
-    let (m, e) = e;
-    let mut unknown = false;
-    for f in files {
-        if e.files.contains(f) || e.reads.contains(f) {
-            return Reach::Yes;
-        }
-        if !m.traced && !m.knows_file(f) {
-            unknown = true;
-        }
+    if files
+        .iter()
+        .any(|f| e.files.contains(f) || e.reads.contains(f))
+    {
+        return Reach::Yes;
     }
-    if unknown {
+    if !m.traced && files.iter().any(|f| may_matter(f) && !m.knows_file(f)) {
         Reach::Unknown
     } else {
         Reach::No
     }
 }
 
-fn cargo_reach(m: Option<&CoverageMap>, name: &str, files: &[String]) -> Reach {
-    let Some(m) = m else {
-        return Reach::Unknown;
-    };
-    let bins: Vec<&String> = m
-        .bins
-        .keys()
-        .filter(|b| m.tests_of_bin(b).any(|t| t == name))
-        .collect();
-    if bins.is_empty() {
-        return Reach::Unknown;
-    }
-    let set: std::collections::BTreeSet<String> = files.iter().cloned().collect();
-    let mut unknown = false;
-    for b in bins {
-        if m.tests_in_files(b, &set).contains(name) {
-            return Reach::Yes;
-        }
-        for f in files {
-            let hit = m.tests_reading(b, f).contains(name);
-            if hit {
-                return Reach::Yes;
+/// The cargo coverage map with the lookups that do not depend on the debt made once.
+struct Cargo<'a> {
+    map: &'a CoverageMap,
+    /// The binaries that hold each red test.
+    bins: BTreeMap<&'a str, Vec<&'a str>>,
+    knows: BTreeMap<String, bool>,
+}
+
+impl<'a> Cargo<'a> {
+    fn new(map: &'a CoverageMap, red: &'a [String]) -> Self {
+        let mut bins: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for b in map.bins.keys() {
+            let tests: BTreeSet<&str> = map.tests_of_bin(b).collect();
+            for t in red.iter().filter(|t| tests.contains(t.as_str())) {
+                bins.entry(t.as_str()).or_default().push(b.as_str());
             }
         }
-    }
-    for f in files {
-        // A file the map has never seen: nothing measured it.
-        if !m.knows(f) {
-            unknown = true;
+        Self {
+            map,
+            bins,
+            knows: BTreeMap::new(),
         }
     }
-    if unknown {
-        Reach::Unknown
-    } else {
-        Reach::No
+
+    /// The red tests these changed files reach, and whether the rest are all answered.
+    fn reach(&mut self, red: &[&String], files: &[String]) -> Vec<(String, Reach)> {
+        let set: BTreeSet<String> = files.iter().cloned().collect();
+        let mut hit: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        let mut unmeasured = false;
+        for f in files.iter().filter(|f| may_matter(f)) {
+            let map = self.map;
+            unmeasured |= !*self.knows.entry(f.clone()).or_insert_with(|| map.knows(f));
+        }
+        red.iter()
+            .map(|t| {
+                let r = match self.bins.get(t.as_str()) {
+                    None => Reach::Unknown,
+                    Some(bins) => {
+                        let yes = bins.iter().any(|b| {
+                            hit.entry(b)
+                                .or_insert_with(|| {
+                                    let mut s = self.map.tests_in_files(b, &set);
+                                    for f in files {
+                                        s.extend(self.map.tests_reading(b, f));
+                                    }
+                                    s
+                                })
+                                .contains(t.as_str())
+                        });
+                        if yes {
+                            Reach::Yes
+                        } else if unmeasured {
+                            Reach::Unknown
+                        } else {
+                            Reach::No
+                        }
+                    }
+                };
+                ((*t).clone(), r)
+            })
+            .collect()
     }
 }
 
-/// Rank the debts by how many of the `red` tests their changes reach.
+/// Rank the debts by how many of the `red` tests their changes reach. An exit script is named by
+/// its path, a test by its libtest name. A debt with no changed files is unknown.
 pub fn suspects(
     red: &[String],
     debts: &[DebtChange],
@@ -128,17 +145,22 @@ pub fn suspects(
     exit: Option<&ExitMap>,
 ) -> Suspects {
     let mut out = Suspects::default();
+    let (scripts, tests): (Vec<&String>, Vec<&String>) = red.iter().partition(|t| is_exit(t));
+    let mut cargo = cov.map(|m| Cargo::new(m, red));
     for d in debts {
+        let mut unknown = red.is_empty() || d.files.is_empty();
+        let mut reached: Vec<(String, Reach)> = scripts
+            .iter()
+            .map(|t| ((*t).clone(), exit_reach(exit, t, &d.files)))
+            .collect();
+        match cargo.as_mut() {
+            Some(c) => reached.extend(c.reach(&tests, &d.files)),
+            None => unknown |= !tests.is_empty(),
+        }
         let mut covers = vec![];
-        let mut unknown = red.is_empty();
-        for t in red {
-            let r = if is_exit(t) {
-                exit_reach(exit, t, &d.files)
-            } else {
-                cargo_reach(cov, t, &d.files)
-            };
+        for (t, r) in reached {
             match r {
-                Reach::Yes => covers.push(t.clone()),
+                Reach::Yes => covers.push(t),
                 Reach::Unknown => unknown = true,
                 Reach::No => {}
             }
@@ -296,6 +318,9 @@ mod tests {
             None,
         );
         assert_eq!(s.unknown.len(), 1);
+        // Changed files that could not be read.
+        let s = suspects(&["a::red".into()], &[debt(6, &[])], Some(&cov()), None);
+        assert_eq!(s.unknown.len(), 1);
         // No map.
         let s = suspects(&["a::red".into()], &[debt(5, &["src/a.rs"])], None, None);
         assert_eq!(s.unknown, [(5, 50, "suite:cargo".to_string())]);
@@ -315,6 +340,14 @@ mod tests {
         let text = render(&s);
         assert!(text.contains("2 other open debts in the range don't reach these tests."));
         assert!(!text.contains("#1 "));
+        // A doc the map never measured does not turn "doesn't reach" into unknown.
+        let s = suspects(
+            &["a::red".into()],
+            &[debt(1, &["src/b.rs", "docs/stages/s1.md"])],
+            Some(&cov()),
+            None,
+        );
+        assert_eq!(s.other, 1);
     }
 
     #[test]

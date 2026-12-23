@@ -28,14 +28,17 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-/// Merge a branch of task `t` that adds `file`.
-fn land(dir: &std::path::Path, home: &str, t: u64, file: &str) {
+/// Merge a branch of task `t`, started at `from`, that adds `file`; the branch takes `home` in
+/// first, as a task branch does.
+fn land(dir: &std::path::Path, home: &str, from: &str, t: u64, file: &str) {
     let branch = format!("mason/scratch/t{t}");
-    git(dir, &["checkout", "-q", "-b", &branch, home]);
+    git(dir, &["checkout", "-q", "-b", &branch, from]);
     std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
     std::fs::write(dir.join(file), format!("// {t}\n")).unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", &format!("task {t}")]);
+    let subject = format!("Merge remote-tracking branch 'origin/develop' into {branch}");
+    git(dir, &["merge", "-q", "--no-ff", "-m", &subject, home]);
     git(dir, &["checkout", "-q", home]);
     git(
         dir,
@@ -56,8 +59,9 @@ fn a_red_nightly_files_its_fix_task_with_the_covering_debts_on_top() {
     let dir = s.repo.clone();
     let home = git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
     let green_sha = git(&dir, &["rev-parse", "HEAD"]);
-    land(&dir, &home, 77, "src/a.rs");
-    land(&dir, &home, 78, "src/b.rs");
+    // 78 starts before 77 lands, so the merge of develop into it brings 77's file along.
+    land(&dir, &home, &green_sha, 77, "src/a.rs");
+    land(&dir, &home, &green_sha, 78, "src/b.rs");
     let tip = git(&dir, &["rev-parse", "HEAD"]);
 
     let g = d
