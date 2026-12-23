@@ -24,7 +24,7 @@ use mason_adapters::hosted::HostLaunch;
 use mason_adapters::runner::{
     hold_note, worth_a_stronger_model, FailReason, RunnerConfig, StepEnd, StepReport, StepRunner,
 };
-use mason_adapters::sandbox::{NetworkPolicy, SandboxKind, SandboxPolicy};
+use mason_adapters::sandbox::{NetworkPolicy, SandboxPolicy};
 use mason_core::*;
 use mason_definition::graph::{after, Outcome, Transition};
 use mason_definition::layers::{resolve, Resolved, RuntimeOverride};
@@ -7121,6 +7121,7 @@ pub(crate) fn adapter(c: &Ctx) -> Box<dyn AgentAdapter> {
         &c.wt,
         log,
         Some((&c.project.account, c.provider())),
+        Some(c.task.0),
     )
 }
 
@@ -7193,7 +7194,7 @@ pub(crate) fn adapter_for(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, None)
+    adapter_logged(d, project, wt, log, None, None)
 }
 
 /// The same, on an account the owner chose for the chat (task 1621): that account's adapter
@@ -7210,7 +7211,7 @@ pub(crate) fn adapter_for_account(
         step: "session",
         port_file: None,
     };
-    adapter_logged(d, project, wt, log, Some((account, provider)))
+    adapter_logged(d, project, wt, log, Some((account, provider)), None)
 }
 
 /// The adapter name and capabilities of a provider.
@@ -7240,6 +7241,7 @@ fn adapter_logged(
     wt: &std::path::Path,
     log: EgressLog,
     chosen: Option<(&str, Provider)>,
+    task: Option<u64>,
 ) -> Box<dyn AgentAdapter> {
     let agent = project.agent();
     let account_name = chosen.map_or(project.account.as_str(), |c| c.0);
@@ -7250,18 +7252,20 @@ fn adapter_logged(
         heartbeat: d.cfg.heartbeat,
         linger: Duration::from_secs(600),
     };
-    let mut sandbox = (agent.sandbox != SandboxKind::None).then(|| {
-        let mut p = SandboxPolicy::new(agent.sandbox, wt, &d.cfg.agent_state_dir());
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            p.extra = [".claude", ".claude.json", ".codex"]
-                .iter()
-                .map(|f| home.join(f))
-                .collect();
-        }
-        // A worktree's commits are written into the main repository's `.git`.
-        p.extra.push(project.path.join(".git"));
-        p
-    });
+    let others: Vec<PathBuf> = d.projects().values().map(|p| p.path.clone()).collect();
+    let mut sandbox = crate::sandboxing::agent_policy(
+        &d.cfg,
+        project,
+        wt,
+        &crate::sandboxing::Step {
+            task,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            other_checkouts: others,
+            agent_bin: d
+                .project_id_by_name(&project.id)
+                .and_then(|pid| crate::agentbin::borrowed(d, pid, provider)),
+        },
+    );
     let acct = d.accounts.iter().find(|a| a.name == account_name);
     let local = acct
         .and_then(|a| crate::localmodel::place(d, a))
@@ -10332,6 +10336,11 @@ fn started(c: &Ctx, suffix: &str, k: u32) -> bool {
     c.d.cfg.hosts_dir().join(id).join("host.kv").exists()
 }
 
+/// Stop what a step whose host died left running (only what that host recorded).
+pub(crate) fn reap_lost(dir: &Path) {
+    mason_step_host::registry::reap_leftovers(dir, mason_step_host::registry::LEFTOVER_GRACE);
+}
+
 /// One run of a step's command, `what` in what it says (`` `test` ``, or
 /// `` `test`'s build ``), told that it holds `held`.
 fn run_command_once(
@@ -10586,10 +10595,13 @@ fn run_command_on(
     let rec = match result {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => Unfinished::Lost(Box::new(rep)),
                 Err(_) => Unfinished::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => return Err(format!("cannot collect the command's result: {e}").into()),
     };
