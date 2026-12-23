@@ -475,7 +475,8 @@ fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
     rig.runner.start(&rig.job(on(2))).unwrap();
     let r = rig.records().pop().unwrap();
     let why = "the build run ended Failed: iOS App: never got a runner; Server: failed";
-    assert_eq!(alerts::failure_text(&r).1, why);
+    let step = r.steps.iter().find(|s| s.name == "build").unwrap();
+    assert_eq!(step.reason, why);
     let line = alerts::line(&rig.world(), &r);
     assert!(
         line.ends_with("failed: iOS App never got a runner, Server failed"),
