@@ -120,6 +120,10 @@ base = "main"
 remote = "origin"
 test = "false"
 step_timeout_s = 10
+# A task that timed out stays failed, so part 2 reads the note of that attempt: a recovery session
+# would send it back to develop within half a second, and the next attempt has its own note.
+auto_retry = false
+diagnose = false
 claude_bin = "$bin/fake-claude"
 
 [agent_env]
