@@ -284,6 +284,7 @@ impl BatchCover {
     /// holds that unit and no runner unit. `None`: the suite is not placed on GitHub or the batch
     /// has no owner, so there is nothing to hold. `Some(Err)`: the wait was ended (the batch's
     /// tasks left the landing step, or the suite was skipped meanwhile).
+    #[allow(clippy::too_many_arguments)]
     pub fn runner_lease(
         &self,
         d: &Arc<Daemon>,
