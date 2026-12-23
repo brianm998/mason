@@ -219,6 +219,10 @@ impl GitHost {
 }
 
 impl Host for GitHost {
+    fn now_ms(&self) -> u64 {
+        (self.now_ms)()
+    }
+
     fn ci_pause(&self) {
         std::thread::sleep(self.pause)
     }

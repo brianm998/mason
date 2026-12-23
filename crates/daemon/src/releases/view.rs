@@ -382,7 +382,7 @@ pub fn release_view_with(
                 .map_or(now, |e| e.0)
                 .saturating_sub(s.started_at.0),
             typical_ms: 0,
-            reason: s.reason.clone(),
+            reason: super::runner::step_reason(r, s),
         })
         .collect();
     let siblings: Vec<&BuildRecord> = w
