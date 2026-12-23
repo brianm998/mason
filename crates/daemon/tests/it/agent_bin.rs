@@ -113,13 +113,22 @@ fn a_launch_that_fails_to_start_is_not_retried_or_counted() {
     point_at(&s, &broken);
     let d = s.start();
     let t = file_task(&d, "The CLI will not start");
-    // The task's wait text and the alert are read by different paths: wait for both.
-    wait_for("the hold and its notice", 180, || {
+    // The launch, the task's wait text and the alert happen on different paths: each is waited
+    // for by itself, so a failure names the one that did not happen. A wait also ends when the
+    // task fails, which is then reported with its cause.
+    let held = |what: &str, done: &dyn Fn() -> bool| {
+        let report = || format!("{}\nnotice: {:?}", describe_task(&d, t), notice(&d));
+        wait_for_reporting(what, 180, || state_of(&d, t) == State::Failed || done(), report);
         let k = task_of(&d, t);
-        assert_ne!(k.state, State::Failed, "{:?}", k.failure);
-        matches!(&k.activity, Activity::Waiting(WaitReason::On(on))
+        assert_ne!(k.state, State::Failed, "{:?}\n{}", k.failure, report());
+    };
+    held("the launch", &|| launches(&d, t) >= 1);
+    held("the hold on the task", &|| {
+        matches!(&task_of(&d, t).activity, Activity::Waiting(WaitReason::On(on))
             if on.contains("failed to start"))
-            && notice(&d).is_some_and(|n| n.2.contains("failed to start"))
+    });
+    held("the notice of the hold", &|| {
+        notice(&d).is_some_and(|n| n.2.contains("failed to start"))
     });
     assert_eq!(launches(&d, t), 1, "not tried again, on any model");
     assert_eq!(step_failures(&d, t), 0);
