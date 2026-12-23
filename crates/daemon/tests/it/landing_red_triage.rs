@@ -7,7 +7,7 @@
 
 use crate::support;
 use mason_daemon::knownred::Known;
-use mason_daemon::landing_triage::{classify, file_flaky, still_red, Named};
+use mason_daemon::landing_triage::{classify, file_flaky, still_red, triage, Errors, Named};
 use support::*;
 
 fn named(rows: &[(&str, &[&str])]) -> Named {
@@ -42,10 +42,12 @@ fn a_test_red_at_the_base_does_not_make_the_batch_red() {
             Known {
                 test: "a::b".into(),
                 fix: Some("task #7".into()),
+                ..Default::default()
             },
             Known {
                 test: "c::d".into(),
                 fix: None,
+                ..Default::default()
             },
         ]
     };
@@ -64,13 +66,40 @@ fn a_test_red_at_the_base_does_not_make_the_batch_red() {
 }
 
 #[test]
+fn a_base_ledger_entry_excuses_only_the_error_it_records() {
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let now = mason_daemon::daemon::now_ms();
+    d.store
+        .ledger_seen_red_with(
+            "unit",
+            "a::b",
+            "base",
+            "oldbase",
+            now,
+            "assertion failed: left == right",
+            "scratch",
+            now + 60_000,
+        )
+        .unwrap();
+    let failing = named(&[("unit", &["a::b"])]);
+    let said = |line: &str| -> Errors {
+        [("unit".to_string(), vec![("a::b".to_string(), line.into())])].into()
+    };
+    let same = said("assertion failed: left == right");
+    assert!(!triage(&d, &failing, &failing, &same).batch_red());
+    let other = said("index out of bounds");
+    assert!(triage(&d, &failing, &failing, &other).batch_red());
+}
+
+#[test]
 fn a_reproduced_red_green_at_the_base_finds_the_cause() {
     let failing = named(&[("unit", &["a::b", "c::d", "e::f"])]);
     let still = named(&[("unit", &["a::b", "c::d"])]);
     let ledger = |_: &str| {
         vec![Known {
             test: "a::b".into(),
-            fix: None,
+            ..Default::default()
         }]
     };
     let t = classify(&failing, &still, &ledger);

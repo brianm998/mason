@@ -8,7 +8,8 @@
 //! that still failed when rerun alone, into flaky, red at the base and real; only a real one
 //! sends the batch to the cause hunt.
 //!
-//! The base verdict here is the known-red ledger. The base run is the verify run's own: it
+//! The base verdict here is the known-red ledger ([`knownred::known_at`]): a quarantine excuses by
+//! name, a base-red entry only a failure that reads as the one it records (#2387). The base run is the verify run's own: it
 //! excuses a test that also fails at the merge base before the batch's red gets here.
 //! A pass alone clears nothing by itself: landing confirms it with a rerun of the test's binary
 //! (decision 2625), and [`Triage::unconfirmed`] makes it real when that is red.
@@ -21,6 +22,9 @@ use std::sync::{Arc, Mutex};
 
 /// Tests by suite (or test step) name.
 pub type Named = BTreeMap<String, Vec<String>>;
+
+/// What failed, by suite: `(test, first failure line)`.
+pub type Errors = BTreeMap<String, Vec<(String, String)>>;
 
 /// One filing at a time: two batches that see the same flake file one task.
 static GATE: Mutex<()> = Mutex::new(());
@@ -136,9 +140,12 @@ pub fn classify(failing: &Named, still_red: &Named, known: &dyn Fn(&str) -> Vec<
     t
 }
 
-/// [`classify`] over the daemon's known-red ledger.
-pub fn triage(d: &Daemon, failing: &Named, still_red: &Named) -> Triage {
-    classify(failing, still_red, &|scope| knownred::known_for(&d.store, scope))
+/// [`classify`] over the daemon's known-red ledger, for the failures that read as `errors` says.
+pub fn triage(d: &Daemon, failing: &Named, still_red: &Named, errors: &Errors) -> Triage {
+    classify(failing, still_red, &|suite| {
+        let seen = errors.get(suite).map(Vec::as_slice).unwrap_or(&[]);
+        knownred::excusing(knownred::known_at(&d.store, suite, ""), seen)
+    })
 }
 
 /// Record each flaky test (for `task`, a member of the batch), let the quarantine rules look at

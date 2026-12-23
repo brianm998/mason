@@ -7896,7 +7896,15 @@ impl Runner {
                 // A rerun that could not say (a build failure, no names) triages nothing.
                 if r1.green || r1.failing.values().any(|t| !t.is_empty()) {
                     let still = landing_triage::still_red(&vr.failing, &r1.failed, &r1.failing);
-                    let mut t = landing_triage::triage(d, &vr.failing, &still);
+                    // How each failed, as the rerun read it; the first run's where it did not say.
+                    let mut errors = landing_triage::Errors::new();
+                    for red in r1.test_report.reds.iter().chain(&vr.test_report.reds) {
+                        let seen = errors.entry(red.suite.clone()).or_default();
+                        if seen.iter().all(|(n, _)| *n != red.name) {
+                            seen.push((red.name.clone(), red.first_failure_line.clone()));
+                        }
+                    }
+                    let mut t = landing_triage::triage(d, &vr.failing, &still, &errors);
                     let mut confirmed = None;
                     if !t.batch_red() && t.flaky_count() > 0 {
                         let rerun: Vec<String> = vr.failed.iter().cloned().collect();
