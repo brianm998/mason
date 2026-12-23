@@ -747,6 +747,13 @@ pub fn run_outside_post_land(
     r.post_land_outside(range, &def, &log_dir)
 }
 
+/// The definition and suites chosen over a checkout; `None`: they could not be worked out.
+pub(crate) type Picked = Option<(mason_definition::Definition, Vec<String>)>;
+
+/// How the untested-landing check (#3567) chooses what to run.
+pub(crate) type UntestedPick<'a> =
+    dyn Fn(&Path, &LandingConfig, &mason_definition::Definition) -> Picked + 'a;
+
 /// A run of the untested-landing check (#3567) on `commit`, ranked as the landing of `tasks`, so
 /// it is ahead of debt repay work. `pick` chooses the definition and suites over the checkout.
 /// Returns as [`Runner::run_checkout`] does.
@@ -758,11 +765,7 @@ pub(crate) fn run_untested(
     commit: &str,
     log_dir: &Path,
     label: &str,
-    pick: &dyn Fn(
-        &Path,
-        &LandingConfig,
-        &mason_definition::Definition,
-    ) -> Option<(mason_definition::Definition, Vec<String>)>,
+    pick: &UntestedPick,
 ) -> Option<Option<crate::suites::OverRun>> {
     let cfg = read_config(d, pid).ok()?;
     let p = d.project(pid)?;
@@ -18226,7 +18229,7 @@ impl Runner {
         commit: &str,
         log_dir: &Path,
         label: &str,
-        pick: &dyn Fn(&Path) -> Option<(mason_definition::Definition, Vec<String>)>,
+        pick: &dyn Fn(&Path) -> Picked,
     ) -> Option<Option<crate::suites::OverRun>> {
         let d = &self.d;
         let p = self.project().clone();

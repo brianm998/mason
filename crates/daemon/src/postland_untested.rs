@@ -263,7 +263,7 @@ fn targeted(
     wt: &Path,
     cfg: &LandingConfig,
     def: &Definition,
-) -> Option<(Definition, Vec<String>)> {
+) -> crate::landing::Picked {
     let paths = crate::definition_selection::paths_between(wt, &item.parent, &item.tip)?;
     let tier: Vec<String> = cfg.batch_suites().map(<[String]>::to_vec).unwrap_or_default();
     let cur = d.current_def(pid);
@@ -406,9 +406,7 @@ fn check(d: &Arc<Daemon>, pid: ProjectId, project: &str, item: &Item) -> Option<
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
         .join("batches")
         .join(format!("{}-untested", item.batch));
-    let run = |commit: &str,
-               label: &str,
-               pick: &dyn Fn(&Path, &LandingConfig, &Definition) -> Option<(Definition, Vec<String>)>| {
+    let run = |commit: &str, label: &str, pick: &crate::landing::UntestedPick| {
         let label = format!("b{}-untested{label}", item.batch);
         crate::landing::run_untested(d, pid, &tasks, commit, &log_dir, &label, pick)
     };
