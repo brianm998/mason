@@ -266,7 +266,7 @@ const RERUN_MARK: &str = "auto-rerun";
 /// The owner asked to cancel: the build is not rerun.
 const CANCEL_MARK: &str = "cancel-asked";
 /// The owner retried into the same run: an earlier cancel no longer counts.
-const RETRY_MARK: &str = "owner-retry";
+use super::alerts::RETRY_MARK;
 
 fn rerun_mark(run: &str, attempt: u32) -> RunRef {
     RunRef(format!("{run} attempt {attempt}"))
@@ -1007,6 +1007,19 @@ impl Runner {
         AfterRed::Runnerless(names.join(", "), runs)
     }
 
+    /// The run's failed jobs and why, as far as the provider knows: `name: reason; ...`.
+    fn failed_jobs(&self, run: &RunRef) -> Option<String> {
+        let failures = self.provider.failures(run).ok()??;
+        let mut jobs: Vec<String> = vec![];
+        for j in failures.runs.iter().flat_map(|x| &x.failed) {
+            let job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        (!jobs.is_empty()).then(|| jobs.join("; "))
+    }
+
     /// Every run a rerun was asked for is on a higher attempt than it was.
     fn rerun_seen(&self, run: &RunRef, awaiting: &[(String, u32)]) -> bool {
         let Ok(Some(f)) = self.provider.failures(run) else {
@@ -1223,6 +1236,10 @@ impl Runner {
             let mut why = format!("the build run ended {:?}", evidence.run);
             if let Some(jobs) = &runnerless {
                 why = format!("{why}: {jobs}");
+            } else if evidence.run == RunEnd::Failed {
+                if let Some(jobs) = self.failed_jobs(&run) {
+                    why = format!("{why}: {jobs}");
+                }
             }
             fail("build", &why)?;
             return Err(stop(why));
