@@ -2675,6 +2675,11 @@ fn rerun_tests_inner(
         for (name, error) in failure_errors(&j.results, &j.output, &failed) {
             if crate::exhausted::ran(&name) {
                 report
+                    .errors
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .push((reported_name(suite, &name), error.clone()));
+                report
                     .reds
                     .push(reported_red(suite, &name, id, &ran, &j.output, &error));
             }

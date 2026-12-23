@@ -23,6 +23,8 @@ use std::sync::Arc;
 pub(crate) struct Reading {
     /// Red at the base: suite to `(test, first failure line there)`.
     pub red: Errors,
+    /// The error the ledger records for each of `red`, in the verdict's own form.
+    pub recorded: Errors,
     /// Green there, or no such test there.
     pub green: Named,
 }
@@ -47,6 +49,15 @@ impl Reading {
                         .is_some_and(|n| n.iter().any(|n| same_test(test, n)))
                 };
                 if let Some(r) = red {
+                    let error = report
+                        .errors
+                        .get(suite)
+                        .and_then(|e| e.iter().find(|(n, _)| same_test(test, n)))
+                        .map_or_else(String::new, |(_, e)| e.clone());
+                    self.recorded
+                        .entry(suite.clone())
+                        .or_default()
+                        .push((test.clone(), error));
                     self.red
                         .entry(suite.clone())
                         .or_default()
@@ -182,8 +193,15 @@ pub(crate) fn settle(
             continue;
         }
         let tests: Vec<String> = same.iter().map(|(t, _)| t.clone()).collect();
-        let errors: Vec<(String, String)> = same.iter().map(|&e| e.clone()).collect();
-        let tail = errors
+        let errors: Vec<(String, String)> = reading
+            .recorded
+            .get(suite)
+            .into_iter()
+            .flatten()
+            .filter(|(t, _)| tests.contains(t))
+            .cloned()
+            .collect();
+        let tail = same
             .iter()
             .map(|(t, e)| format!("{t}: FAILED {e}"))
             .collect::<Vec<_>>()

@@ -10533,6 +10533,12 @@ impl Runner {
         } else {
             format!("{early_note}; {final_note}")
         };
+        // What the base check read stays in the note however the search ended (#3568).
+        let final_note = if base_note.is_empty() || final_note.contains(&base_note) {
+            final_note
+        } else {
+            format!("{final_note}; {base_note}")
+        };
         let final_note = if assemble_note.is_empty() || final_note.contains(&assemble_note) {
             final_note
         } else {

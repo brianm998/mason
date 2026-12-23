@@ -149,8 +149,9 @@ fn an_unexplained_red_is_run_at_the_base_before_the_cause_hunt() {
     red_batch(&f, false);
     let runs = f.runs();
     let split = runs.iter().position(|r| r == "part").expect("a split run");
+    // The verify run's own base reading, the check under test, and the search's own probe.
     let base = runs[..split].iter().filter(|r| *r == "base").count();
-    assert_eq!(base, 2, "the verify run's base reading, then the check: {runs:?}");
+    assert_eq!(base, 3, "{runs:?}");
 }
 
 #[test]

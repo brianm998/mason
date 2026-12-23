@@ -14,6 +14,9 @@ pub(crate) struct Report {
     pub passes: NamedTests,
     /// Tests a rerun asked for that the tree has none of: its filter selected nothing.
     pub absent: NamedTests,
+    /// Each red's error as the verdict compares it and the known-red ledger records it:
+    /// `(test, error)` by suite. Not the line shown in `reds`.
+    pub errors: BTreeMap<String, Vec<(String, String)>>,
 }
 
 pub(crate) fn observed(
