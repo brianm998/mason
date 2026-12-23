@@ -2010,6 +2010,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::testing_pause::alerts(d));
     out.extend(crate::testing_pause_suggest::alerts(d));
     out.extend(crate::ci_schedule::cut_off_alerts(d));
+    out.extend(crate::ci_rerun::alerts(d));
     out.extend(crate::command_schedule::alerts(d));
     out.extend(crate::introspect::alerts(d));
     out.extend(silent_alerts(d));

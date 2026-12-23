@@ -368,7 +368,7 @@ impl GitHubRelease {
         let Some(text) = self.gh.job_annotations(job) else {
             return false;
         };
-        let is = text.to_lowercase().contains("not acquired by runner");
+        let is = crate::ci_infra::not_acquired(&text);
         if let Ok(mut c) = self.unacquired.lock() {
             c.insert(job, is);
         }

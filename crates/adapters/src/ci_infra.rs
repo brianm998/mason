@@ -10,6 +10,14 @@ use mason_adapter_api::service::JobFailure;
 /// The reason for a job cancelled before any step of it ran.
 pub const NEVER_GOT_A_RUNNER: &str = "never got a runner";
 
+/// Whether a job's annotations hold GitHub's own word that no runner took it. A job cancelled
+/// by a concurrency group has no steps either, so the missing steps alone do not say it.
+pub fn not_acquired(annotations: &str) -> bool {
+    annotations
+        .to_lowercase()
+        .contains("not acquired by runner")
+}
+
 /// A red whose every failed job is infrastructure: it says nothing about the change.
 pub fn all_infra(jobs: &[JobFailure]) -> bool {
     !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some())
