@@ -1049,7 +1049,7 @@ s870.sh	cargo-manifest	-p mason-daemon --lib -- a_superseded_check_is_cancelled_
 s871.sh	e2e	-	-	n	n	-	-
 s872.sh	e2e	-	-	n	n	-	-
 s876.sh	e2e	-	^\[feature\.settings-placement\] ;; "/remote" ;; "/remote" ;; RemoteSettings ;; RemoteSettings	n	n	-	-
-s88.sh	e2e	-	Git work is stuck ;; held by http.rs	y	n	-	-
+s88.sh	e2e	-	Git work is stuck ;; held by admin.rs:	y	n	-	-
 s883.sh	text-lint	-	active_models_lists_only_tasks_that_hold_a_session ;; take_when_granted(&d, id, "other session")	n	n	-	-
 s885.sh	text-lint	-	.github/workflows/mason-run.yml ;; fn a_floor_set_to_github_goes_there	n	n	-	-
 s899.sh	text-lint	-	-	n	n	-	-
