@@ -11,8 +11,7 @@ fail=0
 members=$(awk '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^name *=/{gsub(/.*= *"|"$/,""); print}' crates/*/Cargo.toml)
 lead='(^|[(&;|`]|\$\()[[:space:]]*'
 # The runners read `# mason:` marks as whole lines (#1281, #3879): a misspelled one would be ignored.
-bad=$(grep -HnE '^[[:space:]]*#[[:space:]]*mason[[:space:]]*:' scripts/exit/*.sh \
-  | grep -vE '^[^:]+:[0-9]+:# mason: (cargo-only|alone)$' || true)
+bad=$(awk '/^[[:space:]]*#[[:space:]]*mason[[:space:]]*:/ && $0 != "# mason: cargo-only" && $0 != "# mason: alone" { print FILENAME ":" FNR ":" $0 }' scripts/exit/*.sh)
 if [ -n "$bad" ]; then
   printf '%s\n' "$bad" | sed 's/$/  <- unknown mark: write exactly `# mason: cargo-only` or `# mason: alone`/' >&2
   fail=1

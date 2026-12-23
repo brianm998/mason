@@ -221,7 +221,7 @@ settle() {
   if [ "$rc" -eq 0 ]; then
     echo "PASS $id"
     passed=$((passed + 1))
-    if [ -n "$ckey" ]; then : > "$ckey" 2>/dev/null || true; fi
+    if [ -n "$ckey" ]; then : > "$ckey" 2>/dev/null; fi
     if [ -n "$rkey" ]; then echo "MASON-EXIT-KEY $rkey"; fi
     return
   fi
