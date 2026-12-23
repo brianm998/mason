@@ -675,8 +675,8 @@ fn the_last_poll_is_recorded_and_a_stop_keeps_the_counts_and_the_reason() {
 // ---- Stage 65: imports start proposed, refusals are visible, hand-filed tasks are adopted ----
 
 /// The open issues of a recorded GitHub listing (`tests/fixtures/github_issues.json`), as
-/// the GitHub adapter reads them. `OWNER` in the recording is this machine's owner.
-fn recorded(d: &Arc<Daemon>) -> Vec<Item> {
+/// the GitHub adapter reads them. `OWNER` in the recording is the owner's login.
+fn recorded() -> Vec<Item> {
     let text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_issues.json"),
     )
@@ -712,7 +712,7 @@ fn state_of(d: &Arc<Daemon>, task: TaskId) -> State {
 #[test]
 fn a_new_issue_becomes_a_proposed_task_that_waits_for_approval() {
     let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
-    let items = recorded(&d);
+    let items = recorded();
     let sum = sync_items(&d, pid, "mason", &items);
     assert_eq!(sum.imported, 6, "{sum:?}");
     let t = task_for(&d, 21).unwrap();
@@ -748,7 +748,7 @@ fn a_new_issue_becomes_a_proposed_task_that_waits_for_approval() {
 #[test]
 fn import_as_queued_still_queues() {
     let (_s, d, pid) = world();
-    sync_items(&d, pid, "mason", &recorded(&d));
+    sync_items(&d, pid, "mason", &recorded());
     assert_eq!(task_for(&d, 22).unwrap().state, State::Queued);
 }
 
@@ -760,7 +760,7 @@ fn proposed_imports_are_never_refused_by_a_limit_and_leave_no_alert() {
     ));
     // The owner's own queued task fills max_open.
     file_task_as(&d, "mine", "x", false, TrustSource::Owner, false);
-    let sum = sync_items(&d, pid, "mason", &recorded(&d));
+    let sum = sync_items(&d, pid, "mason", &recorded());
     assert_eq!((sum.imported, sum.refused), (6, 0), "{sum:?}");
     assert!(not_imported(&d).is_empty());
     assert!(d.tracker_pending(pid).is_empty());
@@ -772,7 +772,7 @@ fn a_limit_refusal_raises_an_alert_naming_the_issues_and_clears_when_they_import
         "{}[self]\nmax_open = 3\n",
         tracker_section("queued", "")
     ));
-    let mut items = recorded(&d);
+    let mut items = recorded();
     // Issues by an owner name are never refused for a count; outside issues the owner
     // labeled are, so make these outside ones.
     for it in items.iter_mut() {
@@ -837,7 +837,7 @@ fn an_open_task_titled_with_the_issue_is_adopted_not_duplicated() {
     })
     .unwrap();
     let before = d.world().unwrap().tasks.len();
-    let sum = sync_items(&d, pid, "mason", &recorded(&d));
+    let sum = sync_items(&d, pid, "mason", &recorded());
     assert_eq!(sum.adopted, 1, "{sum:?}");
     assert_eq!(
         task_for(&d, 21).unwrap().id,
@@ -856,13 +856,13 @@ fn an_open_task_titled_with_the_issue_is_adopted_not_duplicated() {
         "six issues, one adopted"
     );
     // And it stays one task on the next pass.
-    assert_eq!(sync_items(&d, pid, "mason", &recorded(&d)).imported, 0);
+    assert_eq!(sync_items(&d, pid, "mason", &recorded()).imported, 0);
 }
 
 #[test]
 fn an_issue_linked_to_a_canceled_task_raises_the_relink_alert_and_relink_clears_it() {
     let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
-    let items = recorded(&d);
+    let items = recorded();
     sync_items(&d, pid, "mason", &items);
     let t21 = task_for(&d, 21).unwrap().id;
     d.emit(EventKind::Canceled {
@@ -909,7 +909,7 @@ fn an_issue_linked_to_a_canceled_task_raises_the_relink_alert_and_relink_clears_
 #[test]
 fn relink_over_http_is_for_the_owner_only() {
     let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
-    let items = recorded(&d);
+    let items = recorded();
     sync_items(&d, pid, "mason", &items);
     let t21 = task_for(&d, 21).unwrap().id;
     d.emit(EventKind::Canceled {
@@ -952,7 +952,7 @@ fn relink_over_http_is_for_the_owner_only() {
 #[test]
 fn closing_an_issue_cancels_its_proposed_task() {
     let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
-    let mut items = recorded(&d);
+    let mut items = recorded();
     sync_items(&d, pid, "mason", &items);
     assert_eq!(task_for(&d, 23).unwrap().state, State::Proposed);
     items.iter_mut().find(|i| i.number == 23).unwrap().open = false;
