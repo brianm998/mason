@@ -15,8 +15,8 @@
 //! the version; a pushed tag is never moved.
 
 use mason_adapter_api::release_provider::{
-    classify, DeleteBy, DestinationState, Outcome, ReleaseProvider, ReleaseRef, RunEnd,
-    RunEvidence, RunRef, Visibility, NEVER_GOT_A_RUNNER,
+    classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
+    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunRef, Visibility, NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::{ApiError, ErrorKind};
 use mason_core::*;
@@ -1070,10 +1070,11 @@ impl Runner {
         let mut names: Vec<&str> = vec![];
         let mut runs = vec![];
         for x in failures.runs.iter().filter(|x| !x.failed.is_empty()) {
-            for j in &x.failed {
-                if j.infra.as_deref() != Some(NEVER_GOT_A_RUNNER) {
-                    return AfterRed::Stands;
-                }
+            if !only_for_want_of_a_runner(&x.failed) {
+                return AfterRed::Stands;
+            }
+            let runnerless = |j: &&FailedJob| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER);
+            for j in x.failed.iter().filter(runnerless) {
                 if !names.contains(&j.name.as_str()) {
                     names.push(&j.name);
                 }

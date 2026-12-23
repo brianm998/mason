@@ -26,6 +26,8 @@ kill_hosts() {
 }
 # A reaped host may still be writing its registry entry as it exits: try the removal again.
 cleanup() { stop_daemon; kill_hosts; rm -rf "$root" 2>/dev/null || { sleep 1; rm -rf "$root"; }; }
+# The daemon wants the owner's secret on /ws and the HTTP API; the Python clients read it from here.
+export MASON_OWNER_SECRET_FILE="$root/d/owner.secret"
 trap cleanup EXIT
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug

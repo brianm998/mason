@@ -146,6 +146,22 @@ impl Service {
     }
 }
 
+/// The workflow files of the project's release trains (`.mason/release.toml` at the base):
+/// their runs are never the branch's CI. Empty when there is no readable configuration.
+pub fn release_workflows(p: &crate::config::ProjectCfg) -> Vec<String> {
+    let Ok(cfg) = config_in(&Repo::from(p)) else {
+        return vec![];
+    };
+    cfg.trains
+        .iter()
+        .filter_map(|t| match &t.provider {
+            mason_releases::Provider::Github(g) => Some(g),
+            _ => None,
+        })
+        .flat_map(|g| g.workflows.iter().map(|w| w.file.clone()))
+        .collect()
+}
+
 /// MASON's own judgements for a project's runner.
 pub struct DaemonJudge {
     pub d: Arc<Daemon>,
@@ -186,15 +202,7 @@ impl Judge for DaemonJudge {
                 }
             }
         }
-        if let Ok(cfg) = config_in(&Repo::from(p)) {
-            for t in &cfg.trains {
-                if let mason_releases::Provider::Github(g) = &t.provider {
-                    which
-                        .never
-                        .extend(g.workflows.iter().map(|w| w.file.clone()));
-                }
-            }
-        }
+        which.never = release_workflows(p);
         let adapter = match crate::services::ci(p) {
             Ok(a) => a,
             Err(e) => {

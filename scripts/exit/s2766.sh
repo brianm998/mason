@@ -6,8 +6,15 @@ cd "$(dirname "$0")/../.."
 awk '/^\[feature.sidebar-toggle\]/{f=1;next} /^\[/{f=0} f' clients/features.toml > /tmp/s2766.$$
 grep -q '^swift = "done"' /tmp/s2766.$$ && grep -q '^compose = "done"' /tmp/s2766.$$ || { rm -f /tmp/s2766.$$; echo "FAIL feature table"; exit 1; }
 rm -f /tmp/s2766.$$
-grep -q 'topbar:sidebar-toggle' clients/swift/Sources/MonitorUI/TopBar.swift
-grep -q 'topbar:sidebar-toggle' clients/compose/app/src/main/kotlin/mason/monitor/ui/TopBar.kt
+# Decision 2832 moved the button from the top bar to its panel, and over the main view while hidden.
+sw=clients/swift/Sources/MonitorUI
+kt=clients/compose/app/src/main/kotlin/mason/monitor/ui
+grep -q 'accessibilityIdentifier("sidebar-toggle")' $sw/Sidebar.swift
+grep -q 'SidebarToggleButton(model: model)' $sw/Sidebar.swift
+grep -q 'SidebarToggleButton(model: model)' $sw/Pages.swift
+grep -q 'testTag("sidebar-toggle")' $kt/TopBar.kt
+grep -q 'SidebarToggle(model)' $kt/Sidebar.kt
+grep -q 'SidebarToggle(model)' $kt/Pages.kt
 grep -q '"sidebarHidden"' clients/swift/Sources/MonitorCore/Model.swift
 grep -q '"sidebarHidden"' clients/compose/core/src/main/kotlin/mason/monitor/Model.kt
 if [ -n "${MASON_SKIP_SWIFT:-}" ]; then

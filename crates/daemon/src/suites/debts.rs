@@ -398,7 +398,9 @@ pub(super) fn merged_branch_commit(
 
 /// The commit a debt's task landed, when the base branch `tip` contains it. Recorded on the
 /// debt the first time it is seen; `None` when the task's branch is gone or never landed, so a
-/// debt without proof of landing is never closed.
+/// debt without proof of landing is never closed. A branch head on the base proves nothing by
+/// itself: before the task's first commit it is a commit of the base. It counts once the task
+/// has landed, or when a merge on the base names it.
 pub(super) fn debt_landed(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
@@ -411,7 +413,20 @@ pub(super) fn debt_landed(
             &p.path,
             &["rev-parse", "--verify", &format!("{branch}^{{commit}}")],
         ) {
-            Ok(c) => c.trim().to_string(),
+            Ok(c) => {
+                let head = c.trim().to_string();
+                let has_landed = d
+                    .world()
+                    .ok()
+                    .and_then(|w| w.tasks.get(&TaskId(row.task)).map(|t| t.state))
+                    == Some(State::Landed);
+                if !has_landed
+                    && merged_branch_commit(&p.path, &branch, tip).as_deref() != Some(&head)
+                {
+                    return None;
+                }
+                head
+            }
             // The branch is deleted once its task lands; the merge on the base names it still.
             Err(_) => merged_branch_commit(&p.path, &branch, tip)?,
         }
@@ -902,7 +917,18 @@ pub(super) fn moot_reason(
         return None;
     }
     let tip = base_tip(p)?;
-    if debt_landed(d, p, row, tip.trim()).is_some() {
+    // A canceled task whose branch is on the base keeps its debts too, though such a head is not
+    // recorded as its landing (`debt_landed`): it may be a commit of the base.
+    let branch_on_base = git::run(
+        &p.path,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", p.branch(row.task)),
+        ],
+    )
+    .is_ok_and(|head| is_anc(&p.path, head.trim(), tip.trim()));
+    if branch_on_base || debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
     Some(format!(
@@ -2546,6 +2572,7 @@ fn pay_inner(
         reuse: None,
         stop: Some(yield_flag.clone()),
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover {
             giver: lease.as_ref().map(|l| l.giver()),
             runners: lease.as_ref().and_then(|l| l.granted_runners()),

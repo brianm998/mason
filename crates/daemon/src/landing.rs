@@ -3319,11 +3319,6 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
             };
         }
     }
-    if let Some(t) = d.world().ok().and_then(|world| world.tasks.get(&w.task).cloned()) {
-        if crate::selfguard::nightly_hold_of(d, &t, now_ms()).is_some() {
-            return "held by the red nightly".into();
-        }
-    }
     if let Some(h) = d.landing.post_land_hold(pid) {
         return match h.fix {
             Some(n) => format!("held after a red post-land run: {} (fix #{n})", h.reason),
@@ -14248,20 +14243,60 @@ impl Runner {
 
     /// A read of the CI service, tried again after each wait while the network fails. When the
     /// waits are used up and it is still the network, the batch is held (no failure charged)
-    /// and it resumes when the network is back; any other error is returned as it is.
+    /// and it resumes when the network is back.
+    ///
+    /// A rate limit is waited out as [`Runner::ask`] does it (#3801): for as long as the
+    /// service says, else backing off, with the batch's `service` alert up. The wait ends on
+    /// shutdown, on a superseded batch and `timeout_s` after `started`, and then the rate
+    /// limit is returned. Any other error is returned as it is.
     fn ci_read<T>(
         &self,
-        op: impl FnMut() -> Result<T, mason_adapter_api::service::ApiError>,
+        started: Instant,
+        timeout_s: u64,
+        poll_s: u64,
+        mut op: impl FnMut() -> Result<T, mason_adapter_api::service::ApiError>,
     ) -> Result<T, mason_adapter_api::service::ApiError> {
-        let r = crate::net::retry(
-            self.backoff(),
-            std::thread::sleep,
-            |e| {
-                self.d.net.note(now_ms(), 0);
-                self.say(&format!("waiting for the network: {e}"));
-            },
-            op,
-        );
+        use mason_adapter_api::service::ErrorKind;
+        let mut poller = Poller::new(poll_s);
+        let key = self.alert_key("service");
+        let mut waited = false;
+        let r = loop {
+            let r = crate::net::retry(
+                self.backoff(),
+                std::thread::sleep,
+                |e| {
+                    self.d.net.note(now_ms(), 0);
+                    self.say(&format!("waiting for the network: {e}"));
+                },
+                &mut op,
+            );
+            let e = match r {
+                Err(e) if matches!(e.kind, ErrorKind::RateLimited { .. }) => e,
+                other => break other,
+            };
+            let now = started.elapsed().as_secs();
+            if self.d.is_shutting_down() || now > timeout_s || self.superseded().is_some() {
+                break Err(e);
+            }
+            let PollEvent::Backoff { until, why } = self.observe_failed(&mut poller, now, e.clone())
+            else {
+                break Err(e);
+            };
+            // Never asleep much past the time the wait gives up.
+            let wait = until.saturating_sub(now).min(timeout_s - now + 1);
+            let text = format!(
+                "{}: CI runs read: {why}; trying again",
+                self.project().id
+            );
+            self.d.landing.raise(self.pid, &key, "landing", &text);
+            self.d.poke();
+            waited = true;
+            self.alive(wait);
+            self.nap(wait);
+        };
+        if waited {
+            self.d.landing.clear(self.pid, &key);
+        }
         if let Err(e) = &r {
             if crate::net::is_network(&e.detail) {
                 self.go_offline(e.detail.clone(), self.d.cfg.network_probe);
@@ -14706,7 +14741,9 @@ impl Runner {
                 rec.floor
             }
             None => self
-                .ci_read(|| ci.runs_floor(&name))
+                .ci_read(Instant::now(), cfg.timeout_s, cfg.poll_s, || {
+                    ci.runs_floor(&name)
+                })
                 .map_err(|e| format!("CI: could not read the runs on {name}: {}", e.detail))?,
         };
         let unverified_key = self.alert_key("ci-unverified");
@@ -14908,9 +14945,17 @@ impl Runner {
             ci.disown(&run, &name);
             reused_run = None;
             let next = next_name();
-            floor = match self.ci_read(|| ci.runs_floor(&next)) {
+            let read = self.ci_read(started, cfg.timeout_s, cfg.poll_s, || ci.runs_floor(&next));
+            floor = match read {
                 Ok(f) => f,
-                Err(e) if crate::net::is_network(&e.detail) => {
+                // Only a refused read goes on without a floor.
+                Err(e)
+                    if crate::net::is_network(&e.detail)
+                        || matches!(
+                            e.kind,
+                            mason_adapter_api::service::ErrorKind::RateLimited { .. }
+                        ) =>
+                {
                     break Err(format!(
                         "CI: could not read the runs on {next}: {}",
                         e.detail
