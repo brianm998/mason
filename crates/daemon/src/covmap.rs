@@ -974,15 +974,23 @@ fn v0_fn_name(sym: &str) -> Option<String> {
 }
 
 /// What one `llvm-cov export` (JSON) says a run executed: the `path::fn` keys of every function
-/// with a nonzero count in a Rust file under `root` (not under `target/`), and those files.
-pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+/// with a nonzero count in a Rust file under `root` (not under `target/`), and those files. An
+/// export that does not parse, or lacks its `data` or a `functions` list, is an error and never an
+/// empty answer: that would record a test as reaching nothing, and selection would leave it out.
+pub fn covered_functions(
+    json: &str,
+    root: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
     let mut fns = BTreeSet::new();
     let mut files = BTreeSet::new();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return (fns, files);
-    };
-    for d in v["data"].as_array().into_iter().flatten() {
-        for f in d["functions"].as_array().into_iter().flatten() {
+    let v: serde_json::Value = serde_json::from_str(json)
+        .map_err(|e| format!("cannot read the llvm-cov export: {e}"))?;
+    let data = v["data"].as_array().ok_or("llvm-cov export: no `data`")?;
+    for d in data {
+        let functions = d["functions"]
+            .as_array()
+            .ok_or("llvm-cov export: no `functions`")?;
+        for f in functions {
             if f["count"].as_u64().unwrap_or(0) == 0 {
                 continue;
             }
@@ -1000,7 +1008,20 @@ pub fn covered_functions(json: &str, root: &Path) -> (BTreeSet<String>, BTreeSet
             }
         }
     }
-    (fns, files)
+    Ok((fns, files))
+}
+
+/// Run an `llvm-cov export` and read what it printed. A child that fails is an error whatever it
+/// printed.
+fn run_export(
+    cmd: &mut Command,
+    root: &Path,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), String> {
+    let out = cmd.output().map_err(|e| format!("llvm-cov: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("llvm-cov export failed ({})", out.status));
+    }
+    covered_functions(&String::from_utf8_lossy(&out.stdout), root)
 }
 
 /// Full test names from `<test exe> --list` output (`mod::test_name: test`).
@@ -1339,6 +1360,126 @@ pub struct Ran {
     pub reads: BTreeSet<String>,
 }
 
+/// Below this much available memory or free disk (MiB) the job says so at once.
+const LOW_ROOM_MB: u64 = 3 * 1024;
+
+/// What is left must get this far above [`LOW_ROOM_MB`] before a new fall is news, so a value
+/// that wavers around the mark does not fill the log.
+const ROOM_BACK_MB: u64 = LOW_ROOM_MB + 512;
+
+/// `MemAvailable` in the text of `/proc/meminfo`, in MiB.
+fn mem_available_mb(meminfo: &str) -> Option<u64> {
+    let rest = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+/// The command name and resident memory (MiB) in the text of `/proc/<pid>/status`; `None` for a
+/// process without any (a kernel thread, a zombie).
+fn status_rss(status: &str) -> Option<(String, u64)> {
+    let field = |k: &str| status.lines().find_map(|l| l.strip_prefix(k));
+    let name = field("Name:")?.trim().to_string();
+    let kb: u64 = field("VmRSS:")?.split_whitespace().next()?.parse().ok()?;
+    Some((name, kb / 1024))
+}
+
+/// Warn now, with `left` MiB left and `last` what was left at the last warning (`None`: none since
+/// there was room)? Gives the answer and the `last` to keep. It warns on falling under
+/// [`LOW_ROOM_MB`], then each time what is left has halved.
+fn low_room(left: u64, last: Option<u64>) -> (bool, Option<u64>) {
+    match last {
+        _ if left >= ROOM_BACK_MB => (false, None),
+        None if left < LOW_ROOM_MB => (true, Some(left)),
+        Some(l) if left < l && left <= l / 2 => (true, Some(left)),
+        _ => (false, last),
+    }
+}
+
+/// Available memory, where `/proc` says.
+fn mem_left_mb() -> Option<u64> {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|t| mem_available_mb(&t))
+}
+
+/// Free disk where the job runs (its checkout and target directory).
+fn disk_left_mb() -> Option<u64> {
+    mason_platform::disk::available_bytes(Path::new(".")).map(|b| (b / (1024 * 1024)) as u64)
+}
+
+/// What this machine has left, in words. What cannot be read is left out.
+fn room_note(mem: Option<u64>, disk: Option<u64>) -> String {
+    let mem = mem.map(|m| format!(", {m} MiB memory available"));
+    let disk = disk.map(|d| format!(", {d} MiB disk free"));
+    mem.into_iter().chain(disk).collect()
+}
+
+/// The `n` processes with the most resident memory, as "pid name MiB". None where there is no
+/// `/proc`.
+fn largest_processes(n: usize) -> Vec<String> {
+    let mut all: Vec<(u64, u32, String)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+            let (name, mb) = status_rss(&status)?;
+            Some((mb, pid, name))
+        })
+        .collect();
+    all.sort_by(|a, b| b.cmp(a));
+    all.into_iter()
+        .take(n)
+        .map(|(mb, pid, name)| format!("{pid} {name} {mb} MiB"))
+        .collect()
+}
+
+/// Look about once a second, until every sender of `done` is gone, whether memory or disk is
+/// running out, and say at once what is left, which tests are running and what holds the memory:
+/// a runner that is killed for it says nothing more.
+fn watch_room(
+    done: &std::sync::mpsc::Receiver<()>,
+    running: &std::sync::Mutex<BTreeSet<String>>,
+    say: &(dyn Fn(&str) + Sync),
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (mut mem_said, mut disk_said) = (None, None);
+    loop {
+        let (mem, disk) = (mem_left_mb(), disk_left_mb());
+        let mut low = false;
+        for (left, said) in [(mem, &mut mem_said), (disk, &mut disk_said)] {
+            if let Some(left) = left {
+                let (warn, keep) = low_room(left, *said);
+                *said = keep;
+                low |= warn;
+            }
+        }
+        if low {
+            let tests = running
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let largest = largest_processes(5).join(", ");
+            say(&format!(
+                "running low{}; running: {tests}; largest: {largest}",
+                room_note(mem, disk)
+            ));
+        }
+        // Ends at once when the last worker does.
+        if done.recv_timeout(std::time::Duration::from_secs(1))
+            != Err(RecvTimeoutError::Timeout)
+        {
+            return;
+        }
+    }
+}
+
 /// Run `one` for every test on `workers` threads, until all are done, `go_on` says stop, or all
 /// that remain fail. A test whose `one` fails is left out (it stays pending) and the first reason
 /// is kept. `say` gets a progress line every few tests and at the end.
@@ -1360,15 +1501,26 @@ pub fn collect(
         workers
     }
     .min(tests.len().max(1));
+    let running = std::sync::Mutex::new(BTreeSet::new());
+    // Each worker holds a sender: the watcher ends when the last of them does.
+    let (alive, gone) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|sc| {
+        let running = &running;
+        sc.spawn(move || watch_room(&gone, running, say));
         for _ in 0..workers {
-            sc.spawn(|| loop {
+            let alive = alive.clone();
+            let (next, finished, out) = (&next, &finished, &out);
+            sc.spawn(move || loop {
+                let _alive = &alive;
                 if !go_on() {
                     return;
                 }
                 let n = next.fetch_add(1, Ordering::SeqCst);
                 let Some(t) = tests.get(n) else { return };
+                let locked = || running.lock().unwrap_or_else(|e| e.into_inner());
+                locked().insert(t.clone());
                 let r = one(n, t);
+                locked().remove(t);
                 let done = finished.fetch_add(1, Ordering::SeqCst) + 1;
                 {
                     let mut g = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -1383,13 +1535,15 @@ pub fn collect(
                 }
                 if done.is_multiple_of(25) {
                     say(&format!(
-                        "{done}/{} tests, {} s",
+                        "{done}/{} tests, {} s{}",
                         tests.len(),
-                        started.elapsed().as_secs()
+                        started.elapsed().as_secs(),
+                        room_note(mem_left_mb(), disk_left_mb())
                     ));
                 }
             });
         }
+        drop(alive);
     });
     let (done, err) = out.into_inner().unwrap_or_else(|e| e.into_inner());
     say(&format!(
@@ -1982,13 +2136,10 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         for o in objects.iter().filter(|o| **o != exe.as_str()) {
             c.arg(format!("-object={o}"));
         }
-        let out = c.output().map_err(|e| format!("llvm-cov: {e}"))?;
+        let ran = run_export(&mut c, &root);
         // The profiles are large: keep none past their test.
         let _ = std::fs::remove_dir_all(&dir);
-        if !out.status.success() {
-            return Err("llvm-cov export failed".into());
-        }
-        let (fns, files) = covered_functions(&String::from_utf8_lossy(&out.stdout), &root);
+        let (fns, files) = ran?;
         Ok(Ran { fns, files, reads })
     };
     let mut map = measure(
@@ -2372,7 +2523,11 @@ pub fn job_main() -> i32 {
         prior: prior.as_ref(),
         changed: &changed,
         shard: (shard, shards),
-        say: &|l| eprintln!("covmap-job: {l}"),
+        // Unbuffered, and one write a line: what is said before a kill is in the pipe.
+        say: &|l| {
+            use std::io::Write;
+            let _ = std::io::stderr().write_all(format!("covmap-job: {l}\n").as_bytes());
+        },
     });
     let code = match r {
         Ok(m) => match std::fs::write(cwd.join(results_name(shard)), m.encode()) {
@@ -2506,6 +2661,8 @@ fn covmap_spec(
         spec.shards = want.shards;
         spec.shard_lists = vec![vec![]; want.shards as usize];
         spec.partial_lists = true;
+        // A lost shard's tests stay pending; running it again only delays the map by hours.
+        spec.keep_delivered = true;
     }
     spec
 }
@@ -4840,7 +4997,7 @@ mod tests {
             {"name":"_ZN1c1b3baz17h0123456789abcdefE","count":1,"filenames":["/w/crates/c/tests/b.rs"]},
             {"name":"_ZN1c1b3qux17h0123456789abcdefE","count":1,"filenames":["/w/target/debug/build/x/out.rs"]},
             {"name":"_ZN1c1b3out17h0123456789abcdefE","count":1,"filenames":["/home/u/.cargo/registry/src/dep.rs"]}]}]}"#;
-        let (fns, files) = covered_functions(json, Path::new("/w"));
+        let (fns, files) = covered_functions(json, Path::new("/w")).unwrap();
         assert_eq!(
             fns,
             set(&["crates/c/src/a.rs::foo", "crates/c/tests/b.rs::baz"])
@@ -4856,7 +5013,7 @@ mod tests {
             {"name":"_RNCNvCs2I9osUIdZl7_3lib12closure_user0B3_","count":1,"filenames":["/w/crates/c/src/b.rs"]},
             {"name":"_RNvCs2I9osUIdZl7_3lib4gone","count":0,"filenames":["/w/crates/c/src/b.rs"]},
             {"name":"_RNvCs2I9osUIdZl7_3lib12closure_us","count":1,"filenames":["/w/crates/c/src/b.rs"]}]}]}"#;
-        let (fns, _) = covered_functions(json, Path::new("/w"));
+        let (fns, _) = covered_functions(json, Path::new("/w")).unwrap();
         assert_eq!(
             fns,
             set(&[
@@ -4866,6 +5023,101 @@ mod tests {
                 "crates/c/src/b.rs::_RNvCs2I9osUIdZl7_3lib12closure_us",
             ])
         );
+    }
+
+    /// An export as llvm-cov writes it: regions, more than one `data` entry, members nobody
+    /// reads, and functions that never ran.
+    const EXPORT: &str = r#"{"data":[
+        {"files":[{"filename":"/w/src/a.rs","segments":[[1,2,3,true,true,false]]}],
+         "functions":[
+            {"branches":[],"count":2,"filenames":["/w/src/a.rs","/w/src/macro.rs"],
+             "name":"_ZN1c1a3foo17h0123456789abcdefE","regions":[[1,1,3,2,2,0,0,0]]},
+            {"count":0,"filenames":["/w/src/a.rs"],"name":"_ZN1c1a3bar17h0123456789abcdefE",
+             "regions":[[4,1,6,2,0,0,0,0]]}],
+         "totals":{"functions":{"count":2,"covered":1}}},
+        {"functions":[
+            {"count":7,"filenames":["/w/src/b.rs"],"name":"_ZN1c1b3baz17h0123456789abcdefE",
+             "regions":[[1,1,2,2,7,0,0,0]]},
+            {"count":0,"filenames":["/w/src/c.rs"],"name":"_ZN1c1c3qux17h0123456789abcdefE",
+             "regions":[]}]}],
+        "type":"llvm.coverage.json.export","version":"3.1.0"}"#;
+
+    #[test]
+    fn an_export_is_read_across_its_data_entries_and_a_broken_one_is_an_error() {
+        let (fns, files) = covered_functions(EXPORT, Path::new("/w")).unwrap();
+        assert_eq!(fns, set(&["src/a.rs::foo", "src/b.rs::baz"]));
+        assert_eq!(files, set(&["src/a.rs", "src/b.rs"]));
+        // Cut off anywhere, and anything that is not an export: never "ran nothing".
+        for bad in [
+            &EXPORT[..EXPORT.len() - 1],
+            &EXPORT[..EXPORT.len() / 2],
+            "",
+            "{}",
+            r#"{"data":[{}]}"#,
+            "no export",
+        ] {
+            assert!(covered_functions(bad, Path::new("/w")).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_that_fails_or_is_cut_off_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("export.json");
+        std::fs::write(&file, EXPORT).unwrap();
+        let run = |script: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", script, "sh"]).arg(&file);
+            run_export(&mut c, Path::new("/w"))
+        };
+        assert_eq!(
+            run(r#"cat "$1""#).unwrap().0,
+            set(&["src/a.rs::foo", "src/b.rs::baz"])
+        );
+        // A whole export and a bad exit, a cut one and a good exit.
+        assert!(run(r#"cat "$1"; exit 1"#).is_err());
+        assert!(run(r#"head -c 100 "$1""#).is_err());
+    }
+
+    #[test]
+    fn meminfo_gives_the_available_memory() {
+        let t = "MemTotal:       16374512 kB\nMemFree:          210000 kB\nMemAvailable:    3145728 kB\n";
+        assert_eq!(mem_available_mb(t), Some(3072));
+        assert_eq!(mem_available_mb("MemTotal: 1 kB\n"), None);
+        assert_eq!(mem_available_mb("MemAvailable: many kB\n"), None);
+    }
+
+    #[test]
+    fn a_process_status_gives_its_name_and_resident_memory() {
+        let t = "Name:\tllvm-cov\nUmask:\t0022\nVmPeak:\t 9999999 kB\nVmRSS:\t 2097152 kB\n";
+        assert_eq!(status_rss(t), Some(("llvm-cov".to_string(), 2048)));
+        // A kernel thread has no VmRSS.
+        assert_eq!(status_rss("Name:\tkworker\nThreads:\t1\n"), None);
+    }
+
+    #[test]
+    fn low_room_is_said_on_falling_under_the_mark_and_again_only_when_it_has_halved() {
+        let mut last = None;
+        // What is left, and whether that is said.
+        for (left, said) in [
+            (8000, false),
+            (LOW_ROOM_MB, false),
+            (3000, true),
+            (2999, false),
+            (1501, false),
+            (1500, true),
+            (LOW_ROOM_MB + 1, false),
+            (2900, false),
+            (ROOM_BACK_MB, false),
+            (2900, true),
+            (0, true),
+            (0, false),
+        ] {
+            let (warn, keep) = low_room(left, last);
+            assert_eq!(warn, said, "{left} after {last:?}");
+            last = keep;
+        }
     }
 
     #[test]
@@ -5050,6 +5302,7 @@ mod tests {
         );
         assert_eq!(spec.results_file.as_deref(), Some(RESULTS_GLOB));
         assert_eq!((spec.shards, spec.shard_lists.len()), (4, 4));
+        assert!(spec.keep_delivered, "a lost shard does not lose the delivered ones");
         assert_eq!(results_name(3), "covmap-shard-3.kv");
         // A node runs the whole of it.
         let node = covmap_spec(&want, "p", std::time::Duration::from_secs(60), "node");
