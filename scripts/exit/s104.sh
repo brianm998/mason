@@ -6,7 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(mktemp -d /tmp/mason-s104.XXXXXX)
 trap 'rm -rf "$root"' EXIT
-cargo build -q --workspace --bins
+# The same build as the other end-to-end scripts, so it is not made again beside them (#3798);
+# s00 builds the workspace without features.
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 d=$root/d; c=$root/c; mkdir -p "$c" "$d"
 # With an empty data dir doctor only warns, so it must exit 0; any other status fails the script.
