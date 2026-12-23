@@ -33,6 +33,11 @@ pub struct Needs {
     /// number of every pool, and while it waits it sets aside only 1 unit of each, so it never
     /// withholds units a later request could use. The other amounts are fixed.
     pub flex: bool,
+    /// The fewest units of each runner pool a flexible request is worth being granted: a
+    /// sharded run on fewer cannot finish inside its limit, so it waits for this many (and
+    /// sets them aside while it waits) instead of holding a grant it cannot use. 0 or 1: any
+    /// one unit. Never more than the request asks for or than a pool's limit.
+    pub floor: u32,
 }
 
 impl Needs {
@@ -44,8 +49,14 @@ impl Needs {
                 .filter(|(_, n)| *n > 0)
                 .map(|(r, n)| (r.to_string(), *n))
                 .collect(),
-            flex: false,
+            ..Default::default()
         }
+    }
+
+    /// `self`, not granted fewer than `floor` units of a runner pool (see [`Needs::floor`]).
+    pub fn at_least(mut self, floor: u32) -> Needs {
+        self.floor = floor;
+        self
     }
 
     /// `self` with its runner pool amounts flexible (see [`Needs::flex`]).
@@ -54,14 +65,15 @@ impl Needs {
         self
     }
 
-    /// The least a flexible request can be granted: one unit of each runner pool it names.
+    /// The least a flexible request can be granted: [`Needs::floor`] units (at least one) of
+    /// each runner pool it names.
     /// Any other request: itself.
     pub fn least(&self) -> Needs {
         let mut n = self.clone();
         if n.flex {
             for (r, a) in n.amounts.iter_mut() {
                 if is_gha_pool(r) || r == GHA_WORK {
-                    *a = 1;
+                    *a = self.floor.clamp(1, (*a).max(1));
                 }
             }
         }
@@ -72,7 +84,7 @@ impl Needs {
         Needs {
             exclusive: true,
             amounts: BTreeMap::new(),
-            flex: false,
+            ..Default::default()
         }
     }
 
@@ -656,7 +668,7 @@ fn debt_budget(
             continue;
         }
         let room = allowed.saturating_sub(task_held);
-        if needs.flex && room >= 1 && (is_gha_pool(&res) || res == GHA_WORK) {
+        if needs.flex && room >= needs.floor.max(1) && (is_gha_pool(&res) || res == GHA_WORK) {
             needs.amounts.insert(res, room);
             continue;
         }
@@ -671,7 +683,8 @@ fn debt_budget(
 
 /// What a request is granted if it fits now: itself, or for a flexible one its runner pool
 /// amounts cut to the fewest units free in any of its pools once earlier waiters' reservations
-/// are set aside (never below 1, never above what it asked).
+/// are set aside (never below its floor or 1, never above what it asked). Fewer free than the
+/// floor: the floor, which then does not fit, so the request waits.
 fn flexed(
     capacity: &BTreeMap<String, Capacity>,
     usage: &Usage,
@@ -696,7 +709,16 @@ fn flexed(
         .min()
         .unwrap_or(1)
         .max(1);
-    let free = free_all.min(share.cap(free_all)).max(1);
+    // A floor above a pool's limit could never be granted: the limit is what there is.
+    let limit = n
+        .amounts
+        .keys()
+        .filter(|r| is_gha_pool(r) || *r == GHA_WORK)
+        .filter_map(|r| capacity.get(r).map(|c| c.units))
+        .min()
+        .unwrap_or(1);
+    let floor = n.floor.min(limit).max(1);
+    let free = free_all.min(share.cap(free_all)).max(floor);
     for (r, a) in out.amounts.iter_mut() {
         if is_gha_pool(r) || r == GHA_WORK {
             *a = (*a).min(free);
@@ -1084,8 +1106,11 @@ pub fn plan(world: &World, waiting: &[Request]) -> Plan {
                     Some(m) if m > 0 => Some(waited / m),
                     _ => None,
                 };
-                let runner_wait =
-                    matches!(fitted, Fit::Full(_)) && is_runner_request(&r.needs) && !r.needs.flex;
+                // A flexible request with a floor sets units aside like a fixed one, so
+                // its reservation lapses like one.
+                let runner_wait = matches!(fitted, Fit::Full(_))
+                    && is_runner_request(&r.needs)
+                    && (!r.needs.flex || r.needs.floor > 1);
                 let reserve_lapsed = runner_wait && periods.is_some_and(|p| p % 2 == 1);
                 if runner_wait && periods.is_some_and(|p| p >= 2 && p % 2 == 0) {
                     wait.reserve_again_ms = Some(waited);

@@ -1,5 +1,5 @@
 How to work in this repository (the same as every earlier stage):
-- Write docs/stages notes and a decision record in docs/decisions/ using the numbers MASON gives you. State plainly what you did not verify.
+- Write a docs/stages note using the number MASON gives you, and state plainly what you did not verify. Write a decision record in docs/decisions/ as well only when the change makes a decision someone may later need to look up (a rule, a default, a format, a trade-off); otherwise the stage note or commit message is enough. A change the **Tests** rule below exempts from new tests needs no stage note and no decision record: its commit message says what changed.
 - Every source file starts with an SPDX line: `// SPDX-License-Identifier: GPL-3.0-or-later` (`#` in TOML, shell and Python); scripts/check-spdx.sh checks it.
 - Commit with `git commit -s` (a DCO sign-off is required); never commit secrets or credentials.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` must pass, and so must `bash scripts/run-exit-scripts.sh`. Keep core, engine and scheduler free of I/O (scripts/check-pure.sh).

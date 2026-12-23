@@ -14,6 +14,8 @@ use mason_adapters::github::{ActionsJob, GitHub, WorkflowRun};
 use mason_core::ci_schedule::{
     self as rules, Failed, Follow, Group, Kind, Phase, Second, Seen, Step,
 };
+use crate::full_causes::Owner;
+use mason_core::full_causes::{self, JobLog, Unit};
 use mason_core::full_test as full;
 use mason_core::*;
 use mason_store::{FullTestRow, ScheduleRow};
@@ -902,6 +904,14 @@ pub fn dispatch_as(
     asked: &Go,
 ) -> String {
     let mut go = || -> Result<String, String> {
+        // Before anything is read from GitHub, and past `max_defer` too: a run dispatched now
+        // would queue ahead of that task and be cancelled again (#3714).
+        if let Some(waited) = tasks_overdue(d, now).filter(|_| !asked.force) {
+            return Ok(format!(
+                "{DEFERRED}a task request has waited {} for GitHub runner units",
+                span_text(waited)
+            ));
+        }
         let branch = branch_of(d, pid, ci)?;
         repo.fetch()?;
         let tip = repo.tip()?;
@@ -1063,7 +1073,9 @@ pub fn cut_off_cards(
 ) -> Vec<(String, String, String)> {
     let rows: Vec<&mason_store::FullTestRow> = rows
         .iter()
-        .filter(|r| r.finished_ms != 0 && !r.note.starts_with("cancelled"))
+        .filter(|r| {
+            r.finished_ms != 0 && !r.note.starts_with("cancelled") && !r.note.contains(YIELDED)
+        })
         .collect();
     let Some(last) = rows.first() else {
         return vec![];
@@ -1120,6 +1132,79 @@ fn red_priority(d: &Daemon, pid: ProjectId) -> Priority {
     }
 }
 
+/// How long a task's request for GitHub runner units may wait before a full-CI run that no runner
+/// has picked up is cancelled to let it pass, and no other is started (#3714).
+pub const YIELD_AFTER_MS: u64 = 3_600_000;
+
+/// What the row of a full test cancelled for waiting task work says; not a cut-off to raise.
+const YIELDED: &str = "cancelled: it had no runner and a task request had waited";
+
+/// Why task work is held back so long that no full-CI run should stand in its way, if it is.
+fn tasks_overdue(d: &Daemon, now: u64) -> Option<u64> {
+    let waited = d.broker.gha_task_oldest_wait_ms(now);
+    (waited >= YIELD_AFTER_MS).then_some(waited)
+}
+
+/// Has no runner taken any job of this run? A run that lost no work by being cancelled: GitHub
+/// has it waiting, and its jobs are all unstarted (or were skipped, which runs nothing).
+fn no_runner_yet(status: &str, jobs: &[ActionsJob]) -> bool {
+    matches!(status, "queued" | "pending" | "waiting" | "requested")
+        && jobs.iter().all(|j| {
+            j.status != "in_progress"
+                && (j.status != "completed" || j.conclusion.as_deref() == Some("skipped"))
+        })
+}
+
+/// Leave the schedule due, so the ticks ask again for the run that was cancelled.
+fn due_again(ci: &CiSpec, row: &mut ScheduleRow, now: u64) {
+    row.last_run = match ci.at {
+        Some(at) => {
+            let t = mason_core::ci_schedule::latest_start(now, at, local_offset_min());
+            (t.max(1) as u64) - 1
+        }
+        None => now.saturating_sub(row.every_ms),
+    };
+}
+
+/// Cancel the followed run when task work has waited [`YIELD_AFTER_MS`] for the runners and
+/// GitHub has given the run none yet (#3714). Only a first attempt of a run the schedule started
+/// itself: a rerun's cancel would lose the first attempt's failures, and a run somebody asked
+/// for could not be asked for again. Says what it did.
+#[allow(clippy::too_many_arguments)]
+fn yield_to_tasks(
+    d: &Daemon,
+    pid: ProjectId,
+    ci: &CiSpec,
+    name: &str,
+    host: &dyn Host,
+    run: &WorkflowRun,
+    row: &mut ScheduleRow,
+    now: u64,
+) -> Option<String> {
+    let waited = tasks_overdue(d, now)?;
+    let asked_for = d
+        .store
+        .full_tests(&project_name(d, pid), name)
+        .unwrap_or_default()
+        .iter()
+        .find(|r| r.finished_ms == 0)
+        .is_some_and(|r| r.trigger == full::MANUAL || r.trigger == full::TESTING_PAUSE);
+    if asked_for || !no_runner_yet(&run.status, &host.jobs(run.id).ok()?) {
+        return None;
+    }
+    host.cancel_run(run.id).ok()?;
+    let why = format!("{YIELDED} {}", span_text(waited));
+    finish_full_of(d, pid, name, &run.sha, full::CUT_OFF, "", &why);
+    row.follow.clear();
+    due_again(ci, row, now);
+    Some(format!(
+        "cancelled run {}: no runner had taken it and a task request had waited {}; it is dispatched again when none has waited {}",
+        run.id,
+        span_text(waited),
+        span_text(YIELD_AFTER_MS)
+    ))
+}
+
 /// Move the followed run one step. Nothing here waits: the next tick looks again.
 #[allow(clippy::too_many_arguments)]
 pub fn follow(
@@ -1163,7 +1248,12 @@ pub fn follow(
         attempt: r.attempt,
     });
     let say = match (rules::step(&f, seen, now), run) {
-        (Step::Wait, _) => {
+        (Step::Wait, waiting) => {
+            if let Some(r) = waiting.filter(|_| f.phase == Phase::Await1) {
+                if let Some(say) = yield_to_tasks(d, pid, ci, name, host, r, row, now) {
+                    return say;
+                }
+            }
             row.follow = encode(&f);
             return match f.phase {
                 Phase::Locate => "waiting for the dispatched run to appear".into(),
@@ -1199,12 +1289,16 @@ pub fn follow(
                     red,
                     jobs,
                     grouped,
+                    logs,
+                    never,
                 }) => {
                     // Not rerun, but the run did find these jobs red at its own commit: that
                     // is a finished red full test (#1719), and its reds get their tasks (named
                     // jobs are skipped like on every other path) so the hold has a fix to wait on.
                     record_red(d, pid, name, &r.sha, &red);
-                    let parts = file_groups(d, pid, ci, name, r, &jobs, &grouped, &branch, false);
+                    let mut parts =
+                        file_groups(d, pid, ci, name, r, &jobs, &grouped, &logs, &branch, false);
+                    parts.extend(note_never_run(d, pid, never));
                     finish_full_of(
                         d,
                         pid,
@@ -1216,7 +1310,11 @@ pub fn follow(
                     );
                     format!("{say}; {}", parts.join("; "))
                 }
-                Ok(Checked::Cut(say)) => {
+                Ok(Checked::Cut { say, never }) => {
+                    let say = match note_never_run(d, pid, never) {
+                        Some(n) => format!("{say}; {n}"),
+                        None => say,
+                    };
                     // Only cancelled or timed-out jobs: nothing failed, so nothing is red.
                     finish_full_of(
                         d,
@@ -1310,16 +1408,26 @@ fn check(
             .iter()
             .partition(|j| j.conclusion.as_deref().is_some_and(is_cut));
         if real.is_empty() {
-            return Ok(Checked::Cut(format!(
-                "run {}: {} job(s) cancelled or timed out, none failed; cut off, not rerun, nothing filed",
-                f.run_id,
-                cut.len()
-            )));
+            return Ok(Checked::Cut {
+                say: format!(
+                    "run {}: {} job(s) cancelled or timed out, none failed; cut off, not rerun, nothing filed",
+                    f.run_id,
+                    cut.len()
+                ),
+                never: never_run(host, &cut),
+            });
         }
         let mut red_jobs = vec![];
         let mut judged = vec![];
+        let mut logs = vec![];
+        let never = never_run(host, &red);
         for j in &real {
             let log = host.log_long(j.id).unwrap_or_default();
+            logs.push(JobLog {
+                job: j.name.clone(),
+                group: group_by.split(&j.name).1,
+                log: log.clone(),
+            });
             red_jobs.push(full::RedJob {
                 workflow: workflow.to_string(),
                 job: j.name.clone(),
@@ -1351,6 +1459,8 @@ fn check(
             red: red_jobs,
             jobs,
             grouped,
+            logs,
+            never,
         });
     }
     f.failures = red
@@ -1390,9 +1500,13 @@ enum Checked {
         red: Vec<full::RedJob>,
         jobs: Vec<ActionsJob>,
         grouped: rules::Grouped,
+        /// The whole logs of the red jobs.
+        logs: Vec<JobLog>,
+        /// The exit scripts no job ran.
+        never: Vec<String>,
     },
     /// Nothing failed: every non-green job was cancelled or timed out.
-    Cut(String),
+    Cut { say: String, never: Vec<String> },
 }
 
 fn fence(s: &str) -> String {
@@ -1521,6 +1635,7 @@ fn classify_and_file(
     let judged = rules::classify(&f.failures, &second);
     let grouped = rules::group(&judged, &ci.group_by);
     let workflow = run.workflow.as_str();
+    let mut logs: Vec<JobLog> = vec![];
     let red_jobs: Vec<full::RedJob> = grouped
         .groups
         .iter()
@@ -1532,6 +1647,11 @@ fn classify_and_file(
                 .find(|j| j.name == l.job)
                 .and_then(|j| host.log_long(j.id))
                 .unwrap_or_default();
+            logs.push(JobLog {
+                job: l.job.clone(),
+                group: g.group.clone(),
+                log: log.clone(),
+            });
             full::RedJob {
                 workflow: workflow.to_string(),
                 job: l.job.clone(),
@@ -1541,7 +1661,7 @@ fn classify_and_file(
             }
         })
         .collect();
-    let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, base, true);
+    let mut parts = file_groups(d, pid, ci, name, run, &jobs, &grouped, &logs, base, true);
     if grouped.infra + grouped.unfinished > 0 {
         parts.push(format!(
             "{} job(s) cancelled, infrastructure or unfinished, not filed",
@@ -1555,30 +1675,59 @@ fn classify_and_file(
     } else {
         full::GREEN
     };
-    if verdict == full::CUT_OFF {
-        // No verdict: say which exit scripts never ran, for the card (#2898).
-        let mut never: Vec<String> = vec![];
-        for j in jobs
-            .iter()
-            .filter(|j| j.conclusion.as_deref().is_some_and(is_cut))
-        {
-            never.extend(not_run_scripts(&host.log_long(j.id).unwrap_or_default()));
-        }
-        never.sort();
-        never.dedup();
-        if !never.is_empty() {
-            parts.push(format!(
-                "{} exit script(s) never ran: {}",
-                never.len(),
-                never.join(", ")
-            ));
-        }
-    }
+    // A job GitHub stopped gives no verdict on its scripts, whatever the run's (#2898).
+    let unfinished: Vec<&ActionsJob> = jobs
+        .iter()
+        .filter(|j| j.conclusion.as_deref().is_some_and(|c| !is_green(c)))
+        .collect();
+    parts.extend(note_never_run(d, pid, never_run(host, &unfinished)));
     Ok((parts.join("; "), verdict, red_jobs))
 }
 
-/// File the tasks for the red and flaky groups of a run (the ones no open task names yet, up to
-/// the cap) and say what happened, one part per line of the schedule's status.
+/// The exit scripts the logs of `jobs` say never ran.
+fn never_run(host: &dyn Host, jobs: &[&ActionsJob]) -> Vec<String> {
+    let mut never: Vec<String> = jobs
+        .iter()
+        .flat_map(|j| not_run_scripts(&host.log_long(j.id).unwrap_or_default()))
+        .collect();
+    never.sort();
+    never.dedup();
+    never
+}
+
+/// Keep the scripts that never ran, for the next coverage pass to run first, and name them.
+fn note_never_run(d: &Daemon, pid: ProjectId, never: Vec<String>) -> Option<String> {
+    if never.is_empty() {
+        return None;
+    }
+    crate::exitcov_reds::note_never_run(d, &project_name(d, pid), &never);
+    Some(format!(
+        "{} exit script(s) never ran: {}",
+        never.len(),
+        never.join(", ")
+    ))
+}
+
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// One task to file for a red or a flake.
+struct Filing {
+    title: String,
+    body: String,
+    priority: Priority,
+    /// The units it owns (none for a flake).
+    units: Vec<Unit>,
+    jobs: Vec<String>,
+    /// What the status says of it.
+    says: String,
+}
+
+/// File the tasks of a run and say what happened, one part per line of the schedule's status:
+/// reds by cause (largest first, the causes over the cap in one last task), then flaky job
+/// groups while the cap allows. What an open task already names is not filed again. Reds that
+/// failed twice (`rerun`) enter the known-red ledger with their task.
 #[allow(clippy::too_many_arguments)]
 fn file_groups(
     d: &Arc<Daemon>,
@@ -1588,10 +1737,141 @@ fn file_groups(
     run: &WorkflowRun,
     jobs: &[ActionsJob],
     grouped: &rules::Grouped,
+    logs: &[JobLog],
     base: &str,
     rerun: bool,
 ) -> Vec<String> {
     let workflow = run.workflow.as_str();
+    let project = project_name(d, pid);
+    let range = range_note(d, pid, name, &run.sha);
+    let cause_run = crate::full_causes::Run {
+        workflow,
+        url: &run.url,
+        sha: &run.sha,
+        base,
+        schedule: name,
+        rerun,
+    };
+    let green = d
+        .store
+        .full_tests(&project, name)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r.verdict == full::GREEN && r.commit != run.sha)
+        .map(|r| r.commit)
+        .unwrap_or_default();
+    let ledger = |u: &Unit, n: &str, t: u64| {
+        if rerun {
+            crate::full_causes::enter(d, pid, &project, u, n, t, &run.sha);
+        }
+    };
+
+    let mut covered = vec![];
+    let mut red = vec![];
+    for u in full_causes::units(logs) {
+        let called = u
+            .group
+            .clone()
+            .unwrap_or_else(|| u.names.first().cloned().unwrap_or_default());
+        let whole = u.clone();
+        match crate::full_causes::owner(d, pid, &project, workflow, u) {
+            Owner::Covered(owned) => {
+                for (n, t) in &owned {
+                    ledger(&whole, n, *t);
+                }
+                covered.push(called);
+            }
+            Owner::Open(rest, owned) => {
+                for (n, t) in &owned {
+                    ledger(&whole, n, *t);
+                }
+                red.push(rest);
+            }
+        }
+    }
+
+    // A cap of 0 files nothing, as it always did.
+    let cap = ci.max_tickets;
+    let mut left: Vec<String> = vec![];
+    if cap == 0 {
+        left.extend(
+            red.drain(..)
+                .map(|u| u.group.unwrap_or_else(|| u.names.join(", "))),
+        );
+    }
+    let rest = if red.len() > cap {
+        red.split_off(cap - 1)
+    } else {
+        vec![]
+    };
+    let priority = red_priority(d, pid);
+    let mut filings = vec![];
+    for u in red {
+        let (title, body) = match &u.group {
+            // A job that names no test: the task it always got.
+            Some(g) => {
+                let legs = grouped
+                    .groups
+                    .iter()
+                    .filter(|x| x.kind == Kind::Red && &x.group == g)
+                    .flat_map(|x| &x.legs)
+                    .filter(|l| u.jobs.contains(&l.job))
+                    .cloned()
+                    .collect();
+                let group = Group {
+                    kind: Kind::Red,
+                    group: g.clone(),
+                    legs,
+                };
+                (
+                    title_of(workflow, &group, base, rerun),
+                    format!(
+                        "{}\n\n{range}\n\n{}",
+                        body_of(name, workflow, &group, run, base, rerun),
+                        crate::full_causes::marker(&u)
+                    ),
+                )
+            }
+            None => cause_run.cause(&u, &range),
+        };
+        let line = crate::full_causes::harness_line(
+            d,
+            pid,
+            std::slice::from_ref(&u),
+            &run.sha,
+            &green,
+        );
+        let says = match &u.group {
+            Some(g) => format!("red {g}: 1 cause, no test named"),
+            None => format!("red: 1 cause, {}", counted(u.names.len(), "test")),
+        };
+        filings.push(Filing {
+            title,
+            body: format!("{line}{body}"),
+            priority,
+            jobs: u.jobs.clone(),
+            units: vec![u],
+            says,
+        });
+    }
+    if !rest.is_empty() {
+        let (title, body) = cause_run.rest(&rest, &range);
+        let line = crate::full_causes::harness_line(d, pid, &rest, &run.sha, &green);
+        let tests = rest.iter().map(|u| u.names.len()).sum();
+        filings.push(Filing {
+            title,
+            body: format!("{line}{body}"),
+            priority,
+            jobs: rest.iter().flat_map(|u| u.jobs.clone()).collect(),
+            says: format!(
+                "red: {}, {}",
+                counted(rest.len(), "cause"),
+                counted(tests, "test")
+            ),
+            units: rest,
+        });
+    }
+
     let keys_of = |g: &Group| -> Vec<String> {
         let mut k: Vec<String> = g
             .legs
@@ -1601,53 +1881,60 @@ fn file_groups(
         k.push(mason_core::ci_watch::key(workflow, &g.group));
         k
     };
-    let all: Vec<String> = grouped.groups.iter().flat_map(keys_of).collect();
+    let flaky: Vec<Group> = grouped
+        .groups
+        .iter()
+        .filter(|g| g.kind == Kind::Flaky)
+        .cloned()
+        .collect();
+    let all: Vec<String> = flaky.iter().flat_map(keys_of).collect();
     let named = named_keys(d, pid, &all);
-    let sel = rules::select(grouped.groups.clone(), ci.max_tickets, &|g| {
+    let sel = rules::select(flaky, ci.max_tickets.saturating_sub(filings.len()), &|g| {
         keys_of(g).iter().any(|k| named.contains_key(k))
     });
-    let range = range_note(d, pid, name, &run.sha);
-    let mut filed = vec![];
-    let mut failed = vec![];
+    covered.extend(sel.covered.iter().map(|g| g.group.clone()));
     for g in &sel.file {
-        let priority = match g.kind {
-            Kind::Red => red_priority(d, pid),
-            Kind::Flaky => Priority::Low,
-        };
-        match emit_task(
-            d,
-            pid,
-            title_of(workflow, g, base, rerun),
-            format!(
+        filings.push(Filing {
+            title: title_of(workflow, g, base, rerun),
+            body: format!(
                 "{}\n\n{range}",
                 body_of(name, workflow, g, run, base, rerun)
             ),
-            priority,
-            false,
-        ) {
+            priority: Priority::Low,
+            units: vec![],
+            jobs: g.legs.iter().map(|l| l.job.clone()).collect(),
+            says: format!("flaky {}", g.group),
+        });
+    }
+
+    let mut filed = vec![];
+    let mut failed = vec![];
+    for f in filings {
+        match emit_task(d, pid, f.title, f.body, f.priority, false) {
             Ok(Some(t)) => {
                 // A red's task starts with the failed jobs' whole logs (task 1466).
-                if g.kind == Kind::Red {
-                    let red: Vec<(String, u64, u64)> = g
-                        .legs
+                if !f.units.is_empty() {
+                    let logs: Vec<(String, u64, u64)> = f
+                        .jobs
                         .iter()
-                        .filter_map(|l| {
-                            let j = jobs.iter().find(|j| j.name == l.job)?;
-                            Some((format!("{workflow}/{}", l.job), run.id, j.id))
+                        .filter_map(|x| {
+                            let j = jobs.iter().find(|j| &j.name == x)?;
+                            Some((format!("{workflow}/{x}"), run.id, j.id))
                         })
                         .collect();
-                    save_logs(d, pid, Some(t), &red);
+                    save_logs(d, pid, Some(t), &logs);
                 }
-                filed.push(format!(
-                    "#{t} ({} {})",
-                    if g.kind == Kind::Red { "red" } else { "flaky" },
-                    g.group
-                ))
+                for u in &f.units {
+                    for n in &u.names {
+                        ledger(u, n, t);
+                    }
+                }
+                filed.push(format!("#{t} ({})", f.says))
             }
-            Ok(None) => failed.push(g.group.clone()),
+            Ok(None) => failed.push(f.says),
             Err(e) => {
                 tracing::warn!(schedule = name, %e, "could not file a task for a scheduled CI run");
-                failed.push(g.group.clone());
+                failed.push(f.says);
             }
         }
     }
@@ -1660,25 +1947,17 @@ fn file_groups(
             format!("filed {}", filed.join(", "))
         }
     )];
-    if !sel.covered.is_empty() {
+    if !covered.is_empty() {
         parts.push(format!(
             "already named by an open task or issue: {}",
-            sel.covered
-                .iter()
-                .map(|g| g.group.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            covered.join(", ")
         ));
     }
-    if !sel.left.is_empty() {
+    left.extend(sel.left.iter().map(|g| g.group.clone()));
+    if !left.is_empty() {
         parts.push(format!(
-            "over the cap of {}, left unfiled: {}",
-            ci.max_tickets,
-            sel.left
-                .iter()
-                .map(|g| g.group.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            "over the cap of {cap}, left unfiled: {}",
+            left.join(", ")
         ));
     }
     if !failed.is_empty() {

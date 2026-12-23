@@ -6,11 +6,11 @@ s03.sh	e2e	-p mason-store	^ACK [0-9]+$	y	n	-	-
 s04.sh	e2e	-p mason-step-host	^code=9$ ;; ^code=9$	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s05.sh	e2e	-p mason-adapter-api -p mason-adapters 2>&1 | tee "$tmp/out" | grep -E 'test result|FAILED|panicked' || true	$tmp/out ;; ^test ${t} \.\.\. ok$	n	n	-	-
 s06-real.sh	e2e	-	"loggedIn": true ;; ^warn	y	n	-	-
-s06.sh	e2e	-	^warn	y	y:900	-	-
-s07.sh	e2e	-p mason-definition --test properties ;; -p mason-daemon --test it -- --exact definitions::a_flagged_task_skips_exploring_and_a_vague_one_explores ;; -p mason-daemon --test it -- --exact definitions::an_invalid_definition_edit_is_refused_and_the_old_one_keeps_running ;; -p mason-daemon --test it -- --exact definitions::two_different_definitions_run_through_the_same_daemon	mason.toml|FAIL ;; skipped exploring: filed as already explored ;; explored first ;; Applied|Nothing changed ;; Refused; the current definition keeps running ;; did you mean `start` ;; Nothing changed|Applied	y	n	-	tests MASON_TESTS_ALREADY_RAN
-s08.sh	e2e	-p mason-scheduler -p mason-resources ;; -p mason-daemon --test scheduling	llm:claude|Waiting ;; held by interactive holder ;; interactive latecomer ;; interactive latecomer ;; ^  compile  ;;  0/1 in use	y	n	-	tests MASON_TESTS_ALREADY_RAN
-s09.sh	e2e	-p mason-testing ;; -p mason-definition --test testing_tables ;; -p mason-daemon --test it testing::	mason.toml|FAIL ;; tests  ;; tests  ;; tests     verified: checks: green, with proof ;; $v/.*first=1 mode=vacuous ;; /$v first=1 mode=vacuous ;; tests     verified ;; tests	y	n	-	tests MASON_TESTS_ALREADY_RAN
-s10.sh	e2e	-p mason-adapter-api card ;; -p mason-daemon --test it attention::	^t${1}r[0-9]*-u-slow$ ;; QUESTION  Why does the build fail?$ ;; this card was fallback because the agent.s did not fit ;; ask: .* characters, the limit is 200 ;; exactly one must be recommended ;; (recommended) ;; ^    |  ;; did not fit the decision-card shape	y	n	-	tests MASON_TESTS_ALREADY_RAN
+s06.sh	e2e	-	^warn	y	y:900	-	sources scripts/lib
+s07.sh	e2e	-	mason.toml|FAIL ;; skipped exploring: filed as already explored ;; explored first ;; Applied|Nothing changed ;; Refused; the current definition keeps running ;; did you mean `start` ;; Nothing changed|Applied	y	n	-	-
+s08.sh	e2e	-	llm:claude|Waiting ;; interactive latecomer ;; ^  compile  ;;  0/1 in use	y	n	-	-
+s09.sh	e2e	-	mason.toml|FAIL ;; tests  ;; tests  ;; tests     verified: checks: green, with proof ;; $v/.*first=1 mode=vacuous ;; /$v first=1 mode=vacuous ;; tests     verified ;; tests	y	n	-	-
+s10.sh	e2e	-	^t${1}r[0-9]*-u-slow$ ;; QUESTION  Why does the build fail?$ ;; this card was fallback because the agent.s did not fit ;; ask: .* characters, the limit is 200 ;; exactly one must be recommended ;; (recommended) ;; ^    |  ;; did not fit the decision-card shape	y	n	-	-
 s1000.sh	cargo+text	"$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $what" >&2; exit 1; } ;; run "the spec, precedence and effort check" -p mason-daemon --lib -- tiermap::tests::diagnose_	println!("    diagnosis: {r}") ;; println!("  diagnosis: {r}") ;; diagnose_text(&entry, from)	n	n	-	cargo via helper function
 s1001.sh	text-lint	-	pub fn summary_sentence ;; fn fold_for_speech ;; summarize_from	n	n	-	-
 s1007.sh	e2e	-	step:review ;; step:test	y	n	-	-
@@ -24,11 +24,10 @@ s1023.sh	e2e	-	^platform_reason = "	n	n	-	-
 s1026.sh	text-lint	-	only in compose ;; conformance" check --expected "$root/expected" --actual "$root/compose" ;; Settled is a signal, not a quiet window ;; applied up to  ;; val unmoved = !model.demo &&	n	n	-	calls repo gate: bash -n scripts/exit/s13.sh
 s1027.sh	e2e	-	MasonMonitorPackageTests.xctest ;; with 0 failures	n	n	-	-
 s103.sh	e2e	-	-	y	n	-	calls repo gate: bash scripts/tests/watchdog.sh >/dev/null
-s1032.sh	e2e	-p mason-daemon --test it a_demo_client_gets_all_three_views	-	n	n	-	hand-checked
 s1035.sh	e2e	' docs/exit-scripts/deleted-cargo-only.tsv	^s$n  ;; panicked at|FAILED|timed out	n	n	-	-
 s1038.sh	e2e	-	-ge 2 ] || { echo  ;;  -eq 1 ] || { echo	n	n	-	-
 s1039.sh	wrapper	-	^unset MASON_EXIT_SHARD	n	n	-	-
-s104.sh	e2e	-	-	n	n	-	-
+s104.sh	e2e	-	-	n	n	-	sources scripts/lib
 s1040.sh	e2e	-	-	n	n	-	-
 s1042.sh	cargo+text	-p mason-daemon --test it a_recovered_develop_step_keeps_its_tree_when_the_base_moved	prepared-r	n	n	-	-
 s1044.sh	e2e	-	-	n	n	-	-

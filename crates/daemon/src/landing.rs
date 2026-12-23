@@ -26,6 +26,7 @@ use crate::definition_selection::{self, Impact};
 use crate::jobs::Ctx;
 use crate::newtests::Added;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
+use mason_adapters::ci_infra::{all_infra, all_never_got_a_runner};
 use mason_adapter_api::service::{
     BuildSystemAdapter, CheckCounts, Checks, CiHeld, CiJobCounts, CiRunJobs, CiState, CiVerdict,
     GitHostAdapter, Observed, PollEvent, Poller, PrState, Review,
@@ -745,6 +746,52 @@ pub fn run_outside_post_land(
         .join("batches")
         .join(format!("outside-{}", tip.get(..10).unwrap_or(&tip)));
     r.post_land_outside(range, &def, &log_dir)
+}
+
+/// The definition and suites chosen over a checkout; `None`: they could not be worked out.
+pub(crate) type Picked = Option<(mason_definition::Definition, Vec<String>)>;
+
+/// How the untested-landing check (#3567) chooses what to run.
+pub(crate) type UntestedPick<'a> =
+    dyn Fn(&Path, &LandingConfig, &mason_definition::Definition) -> Picked + 'a;
+
+/// A run of the untested-landing check (#3567) on `commit`, ranked as the landing of `tasks`, so
+/// it is ahead of debt repay work. `pick` chooses the definition and suites over the checkout.
+/// Returns as [`Runner::run_checkout`] does.
+#[allow(clippy::type_complexity)]
+pub(crate) fn run_untested(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    tasks: &[TaskId],
+    commit: &str,
+    log_dir: &Path,
+    label: &str,
+    pick: &UntestedPick,
+) -> Option<Option<crate::suites::OverRun>> {
+    let cfg = read_config(d, pid).ok()?;
+    let p = d.project(pid)?;
+    let (ci, host) = (|| -> Result<_, String> {
+        Ok((crate::services::ci(p)?, crate::services::host(p)?))
+    })()
+    .ok()?;
+    let def = d.current_def(pid);
+    let link = Arc::new(Link::default());
+    let mut r = Runner::new(d.clone(), pid, 0, vec![], cfg.clone(), "postland".into(), link, ci, host);
+    r.member_tasks = tasks.to_vec();
+    r.run_checkout("untested", &def, commit, log_dir, label, &|wt| {
+        pick(wt, &cfg, &def)
+    })
+}
+
+/// The exit scripts the untested-landing check runs: the change's own, then the coverage map's
+/// picks while the landing budget (20 min by the weights) allows.
+pub(crate) fn untested_exit_list(
+    wt: &Path,
+    base: &str,
+    paths: &[String],
+    own: &[String],
+) -> Vec<String> {
+    Runner::fit_exit(wt, base, paths, own, &[], true, &mut vec![]).run
 }
 
 impl State {
@@ -6804,6 +6851,8 @@ impl Runner {
         let p = self.project().clone();
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
         let listed = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+        // The base before anything of this batch lands (#3567).
+        let started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
         let mut reopen = d.landing.take_reopened(&ids);
         let added = match &reopen {
             Some(o) => d
@@ -10311,6 +10360,24 @@ impl Runner {
                 format!("{n}; {m}")
             }
         });
+        // What the owner let past its tests is run on the new tip (#3567). A solo landing's
+        // post-land run below runs what it owes.
+        let unchecked = if self.kind != "solo"
+            && (outcome.is_ok() || !early_ids.is_empty())
+            && !commit.is_empty()
+        {
+            crate::postland_untested::untested(d, &landed)
+        } else {
+            vec![]
+        };
+        let final_note = if unchecked.is_empty() {
+            final_note
+        } else {
+            format!(
+                "{final_note}; {}",
+                crate::postland_untested::queued_note(&unchecked)
+            )
+        };
         self.record(
             batch_id,
             phase,
@@ -10459,6 +10526,16 @@ impl Runner {
             &commit,
             true,
         );
+        if !unchecked.is_empty() {
+            // The parent is the base as the batch found it; a batch taken up again after its
+            // push finds its own commit there.
+            let parent = if started_tip.is_empty() || started_tip == commit {
+                format!("{commit}^1")
+            } else {
+                started_tip
+            };
+            crate::postland_untested::enqueue(d, self.pid, batch_id, &parent, &commit, unchecked);
+        }
         // What landed early is on the base however the rest of the batch ended (#1396).
         if (was_ok || !early_ids.is_empty()) && !commit.is_empty() {
             // One call: a landing may leave the coverage map stale; it asks for a refresh then.
@@ -10625,7 +10702,14 @@ impl Runner {
             return false;
         };
         let failing = crate::rerun::failing_names(&text);
-        let known = crate::knownred::known_for(&self.d.store, step);
+        let errors: Vec<(String, String)> = failing
+            .iter()
+            .map(|t| (t.clone(), crate::suites::libtest_error(&text, t)))
+            .collect();
+        let known = crate::knownred::excusing(
+            crate::knownred::known_at(&self.d.store, step, ""),
+            &errors,
+        );
         if !crate::knownred::all_known(&failing, &known) {
             return false;
         }
@@ -14491,15 +14575,98 @@ impl Runner {
         }
         match ci.verdict(&rec.run, &rec.ref_name, rec.floor, rule) {
             Ok(CiVerdict::State(CiState::Green | CiState::Pending)) => Some(rec),
+            // Jobs that only never got a runner: the wait reruns them, or is still waiting
+            // for a rerun it asked for (#3800).
+            Ok(CiVerdict::State(CiState::Red { jobs, .. }))
+                if all_never_got_a_runner(&jobs)
+                    && ci
+                        .red_attempts(&rec.run, &rec.ref_name, rec.floor)
+                        .is_ok_and(|reds| {
+                            rec.reruns < CI_JOB_RERUNS
+                                || reds.iter().all(|r| asked_already(&rec.asked, r))
+                        }) =>
+            {
+                Some(rec)
+            }
             // A red whose every failed job is infrastructure proved nothing: run CI again.
             Ok(CiVerdict::State(CiState::Red { summary, jobs, .. }))
-                if !cancelled_summary(&summary)
-                    && (jobs.is_empty() || !jobs.iter().all(|j| j.infra.is_some())) =>
+                if !cancelled_summary(&summary) && !all_infra(&jobs) =>
             {
                 Some(rec)
             }
             _ => None,
         }
+    }
+
+    /// A finished run whose every failed job never got a runner (#3800): rerun those jobs
+    /// alone, on the same run and ref, at most [`CI_JOB_RERUNS`] times per wait. `made` and
+    /// `asked` are the wait's count and the attempts it asked to rerun, also kept with the
+    /// batch's CI record. An attempt already asked for is the old result still being read.
+    fn rerun_starved(
+        &self,
+        ci: &dyn mason_adapter_api::service::BuildSystemAdapter,
+        (run, git_ref, floor): (&str, &str, u64),
+        sha: &str,
+        jobs: &[mason_adapter_api::service::JobFailure],
+        (made, asked): (&mut u32, &mut String),
+    ) -> Result<Starved, mason_adapter_api::service::ApiError> {
+        use mason_adapter_api::service::ErrorKind;
+        let reds = match ci.red_attempts(run, git_ref, floor) {
+            Ok(reds) => reds,
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::Unavailable | ErrorKind::RateLimited { .. }
+                ) =>
+            {
+                return Err(e)
+            }
+            Err(_) => return Ok(Starved::Red),
+        };
+        if *made > 0 && (reds.is_empty() || reds.iter().any(|r| asked_already(asked, r))) {
+            return Ok(Starved::Wait);
+        }
+        if reds.is_empty() || *made >= CI_JOB_RERUNS {
+            return Ok(Starved::Red);
+        }
+        for (i, r) in reds.iter().enumerate() {
+            if let Err(e) = ci.rerun_failed_jobs(&r.id) {
+                self.say(&format!(
+                    "CI on {git_ref}: the rerun of run {} was refused: {}",
+                    r.id, e.detail
+                ));
+                if i > 0 {
+                    self.cancel_ci(run, git_ref);
+                }
+                return Ok(Starved::Red);
+            }
+        }
+        *made += 1;
+        *asked = reds
+            .iter()
+            .map(|r| format!("{}:{}", r.id, r.attempt))
+            .collect::<Vec<_>>()
+            .join(",");
+        let batch = self.batch_id.load(std::sync::atomic::Ordering::SeqCst);
+        let _ = self.d.store.put_batch_ci_reruns(batch, sha, *made, asked);
+        self.point("ci_rerun");
+        let names: Vec<&str> = jobs.iter().map(|j| j.job.as_str()).collect();
+        let which = if names.len() == 1 {
+            "that job"
+        } else {
+            "those jobs"
+        };
+        let note = format!(
+            "CI on {git_ref}: {} never got a runner; rerunning only {which} ({made} of {CI_JOB_RERUNS})",
+            names.join(", ")
+        );
+        let _ = self.d.store.append_batch_note(batch, &note);
+        self.say(&format!("batch #{batch}: {note}"));
+        self.sub_notes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(note);
+        Ok(Starved::Rerun)
     }
 
     fn ci_verify(&self, wt: &Path, head: &str) -> Result<(bool, Vec<String>, Vec<String>), String> {
@@ -14552,6 +14719,14 @@ impl Runner {
             known_run.as_deref().unwrap_or(""),
             now_ms(),
         );
+        // A new wait starts its own count of reruns; a reused one carries it on.
+        let (mut reruns, mut asked) = match &prior {
+            Some(rec) => (rec.reruns, rec.asked.clone()),
+            None => {
+                let _ = self.d.store.put_batch_ci_reruns(batch, &sha, 0, "");
+                (0, String::new())
+            }
+        };
         if let Some(run) = &reused_run {
             let note =
                 format!("reusing CI run {run} of the same commit (reopened after a restart)");
@@ -14562,7 +14737,8 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(note);
         }
-        let started = Instant::now();
+        // `timeout_s` and `stuck_after` count from here, and again from each rerun.
+        let mut started = Instant::now();
         self.d.landing.ci.start(batch, &name, now_ms());
         match &focus {
             Some(f) => self.say(&format!(
@@ -14602,6 +14778,7 @@ impl Runner {
                 .put_batch_ci(batch, &sha, &name, floor, &run, now_ms());
             // `Pending` as the answer: no job of the run got a runner, and the batch may
             // dispatch it again. The closure keeps the type of a plain verdict.
+            let reran = std::cell::Cell::new(false);
             let waited = self.ask("CI", started, cfg.timeout_s, cfg.poll_s, || {
                 // Land now: stop waiting. CI is owed on the base after the merge.
                 if self.land_now() {
@@ -14637,6 +14814,33 @@ impl Runner {
                         }
                     },
                     Some(f) => focus_state(ci.focus_verdict(&run, &name, f)?, f),
+                };
+                let state = match state {
+                    CiState::Red {
+                        failed,
+                        summary,
+                        jobs,
+                    } if all_never_got_a_runner(&jobs) => {
+                        match self.rerun_starved(
+                            ci.as_ref(),
+                            (&run, &name, floor),
+                            &sha,
+                            &jobs,
+                            (&mut reruns, &mut asked),
+                        )? {
+                            Starved::Rerun => {
+                                reran.set(true);
+                                return Ok(Some(CiState::Pending));
+                            }
+                            Starved::Wait => CiState::Pending,
+                            Starved::Red => CiState::Red {
+                                failed,
+                                summary,
+                                jobs,
+                            },
+                        }
+                    }
+                    state => state,
                 };
                 if focus.is_some() && state != CiState::Pending {
                     answered.set(true);
@@ -14686,6 +14890,16 @@ impl Runner {
                     done => Some(done),
                 })
             });
+            if reran.get() {
+                // The same run, on the same ref: wait for its new attempt.
+                known_run = Some(run);
+                started = Instant::now();
+                looks.borrow_mut().clear();
+                held_polls.set(0);
+                held_logged.set(false);
+                self.d.landing.clear(self.pid, &held_key);
+                continue;
+            }
             if !matches!(waited, Ok(CiState::Pending)) {
                 break waited;
             }
@@ -14815,7 +15029,7 @@ impl Runner {
                     .unwrap_or_default();
                 let mut notes = vec![format!("CI on {name}: {summary}{reuse}")];
                 // Nothing but infrastructure failed: the run says nothing about the change.
-                if !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some()) {
+                if all_infra(&jobs) {
                     *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = Some(
                         jobs.iter()
                             .map(|j| {
@@ -17295,9 +17509,13 @@ impl Runner {
                             .filter(|r| &r.suite == suite)
                             .map(|r| (r.name.clone(), r.first_failure_line.clone()))
                             .collect();
-                        self.d.store.ledger_base_reds(suite, now).is_ok_and(|rows| {
-                            crate::knownred::base_red_as_recorded(&rows, tests, &seen)
-                        })
+                        // A quarantine matches by name; a base entry by its error.
+                        let rows: Vec<(String, String)> =
+                            crate::knownred::known_at_time(&self.d.store, suite, now)
+                                .into_iter()
+                                .map(|k| (k.test, k.base_error.unwrap_or_default()))
+                                .collect();
+                        crate::knownred::base_red_as_recorded(&rows, tests, &seen)
                     });
                     if all {
                         plan::BaseKnown::Red
@@ -18129,9 +18347,24 @@ impl Runner {
         log_dir: &Path,
         label: &str,
     ) -> Option<crate::suites::OverRun> {
+        let pick = |_: &Path| Some((def.clone(), suites.to_vec()));
+        self.run_checkout("postland", def, commit, log_dir, label, &pick)?
+    }
+
+    /// Run what `pick` chooses in a checkout of `commit` of its own (`<project>-<dir>`).
+    /// `None`: it could not be run at all. `Some(None)`: `pick` found no suite to run.
+    fn run_checkout(
+        &self,
+        dir: &str,
+        def: &mason_definition::Definition,
+        commit: &str,
+        log_dir: &Path,
+        label: &str,
+        pick: &dyn Fn(&Path) -> Picked,
+    ) -> Option<Option<crate::suites::OverRun>> {
         let d = &self.d;
         let p = self.project().clone();
-        let wt = self.int_wt().with_file_name(format!("{}-postland", p.id));
+        let wt = self.int_wt().with_file_name(format!("{}-{dir}", p.id));
         let lock = d.repo_lock(self.pid);
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -18150,6 +18383,15 @@ impl Runner {
             tracing::warn!("post-land suites not run: {e}");
             cleanup();
             return None;
+        }
+        let Some((def, suites)) = pick(&wt) else {
+            cleanup();
+            return None;
+        };
+        let (def, suites) = (&def, suites.as_slice());
+        if suites.is_empty() {
+            cleanup();
+            return Some(None);
         }
         let Ok((_lease, cover)) = self.hold_suites(def, suites, false) else {
             cleanup();
@@ -18173,7 +18415,7 @@ impl Runner {
             None,
         );
         cleanup();
-        Some(r)
+        Some(Some(r))
     }
 
     /// The post-land run of a push landing did not make (#3172); see [`run_outside_post_land`].
@@ -19773,6 +20015,27 @@ fn focus_state(
         F::Red(j) => (red(j, "red"), vec![]),
         F::NotVerified(j) => (red(j, "gave no answer"), vec![]),
     }
+}
+
+/// The most reruns of jobs that never got a runner one CI wait makes (#3800).
+const CI_JOB_RERUNS: u32 = 3;
+
+/// What became of a red whose every failed job never got a runner.
+enum Starved {
+    /// The jobs were asked to run again.
+    Rerun,
+    /// The red is an attempt already rerun, still being read: keep waiting.
+    Wait,
+    /// No rerun: the red stands.
+    Red,
+}
+
+/// Whether `asked` (`run:attempt,...`) holds this run at this attempt or a later one.
+fn asked_already(asked: &str, r: &mason_adapter_api::service::RedRun) -> bool {
+    asked.split(',').any(|a| {
+        a.split_once(':')
+            .is_some_and(|(id, n)| id == r.id && n.parse::<u32>().is_ok_and(|n| n >= r.attempt))
+    })
 }
 
 /// What a landing's CI has to show, from `[ci]`.

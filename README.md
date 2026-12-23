@@ -18,8 +18,10 @@ from the [download page](https://brianm998.github.io/mason/); see
 - **What works:** everything under [What it does](#what-it-does). MASON runs as
   its own pipeline (see [docs/self-hosting.md](docs/self-hosting.md)).
 - **What is missing:** the phone clients are not published (see
-  [docs/ios-testflight.md](docs/ios-testflight.md)). There has been no security
-  review. The App Store licence permission is still waiting for legal review.
+  [docs/ios-testflight.md](docs/ios-testflight.md)). An internal
+  [security review](docs/security-review.md) on 2026-12-22, by an automated agent and not an
+  outside audit, lists what is still open. The App Store licence permission is still waiting
+  for legal review.
 - **What to expect:** configuration, the protocol and the stored data can still
   change without a migration path. Breaking changes are not announced.
 
@@ -53,7 +55,7 @@ and on macOS, Linux and Windows (Compose).
   limits per provider account. GitHub Issues, pull requests and Actions, Jenkins
   or any generic build system, and plain git over ssh. Device adapters for the
   iOS simulator and devices (`simctl`, `devicectl`) and Android (`adb`).
-  Optional `sandbox-exec` or `bubblewrap` sandboxing.
+  Optional `sandbox-exec` or `bubblewrap` sandboxing, off by default.
 - **Extending without forking.** Script steps, prompt packs, and process plugins
   in `.mason/extensions/` that speak versioned JSON-RPC in any language (see
   [docs/plugin-protocol.md](docs/plugin-protocol.md)). A plugin runs only after
