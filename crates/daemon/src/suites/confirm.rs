@@ -174,10 +174,18 @@ fn at_tip<T>(
     result
 }
 
+/// What one slice of the rolling full test said.
+#[derive(Debug, Default)]
+pub(crate) struct SliceRun {
+    /// The end of the output of each failed test.
+    pub reds: BTreeMap<String, String>,
+    /// Every failure passed on the immediate rerun.
+    pub flaky: bool,
+}
+
 /// One slice of the rolling full test (#3750): the tests `names` of the suite `suite` at `tip`,
 /// on macOS when `macos`, else the suite's own system, on one runner for at most `limit`. What
-/// passed and failed is kept by the run itself (`rolling::record_run`); the answer is, for each
-/// failed name, the end of its output.
+/// passed and failed is kept by the run itself (`rolling::record_run`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_slice(
     d: &Arc<Daemon>,
@@ -188,7 +196,7 @@ pub(crate) fn run_slice(
     names: &[String],
     limit: Duration,
     dir: &Path,
-) -> Result<BTreeMap<String, String>, String> {
+) -> Result<SliceRun, String> {
     let p = d.project(pid).ok_or("the project is gone")?.clone();
     let def = d.current_def(pid);
     let whole = def
@@ -218,7 +226,7 @@ pub(crate) fn run_slice(
                 failing, feedback, ..
             } => {
                 let blocks = script_blocks(logs);
-                Ok(failing
+                let reds = failing
                     .iter()
                     .map(|n| {
                         let id = exit_id(n).to_string();
@@ -228,9 +236,13 @@ pub(crate) fn run_slice(
                             .unwrap_or_else(|| tail(&feedback, 30));
                         (id, log)
                     })
-                    .collect())
+                    .collect();
+                Ok(SliceRun { reds, flaky: false })
             }
-            SuiteRun::Done { .. } => Ok(BTreeMap::new()),
+            SuiteRun::Done { outcome, .. } => Ok(SliceRun {
+                reds: BTreeMap::new(),
+                flaky: matches!(outcome, SuiteOutcome::Flaky),
+            }),
             SuiteRun::Network { line, .. } => Err(line),
             SuiteRun::Gone => Err("stopped".into()),
         }

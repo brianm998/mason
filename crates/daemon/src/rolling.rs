@@ -357,10 +357,15 @@ pub fn universe(
         }
         // Tests whose runs are timed age out when they stop running; a suite that times none
         // keeps every name it has shown.
-        let timed = d
-            .store
-            .tests_timed_since(&project.id, &suite.name, now.saturating_sub(KNOWN_FOR_MS))
-            .unwrap_or_default();
+        let since = now.saturating_sub(KNOWN_FOR_MS);
+        let timed: BTreeSet<String> = [suite.name.clone(), format!("{}~rolling", suite.name)]
+            .iter()
+            .flat_map(|n| {
+                d.store
+                    .tests_timed_since(&project.id, n, since)
+                    .unwrap_or_default()
+            })
+            .collect();
         if timed.is_empty() {
             out.extend(records.keys().filter(|i| i.group == grp).cloned());
         } else {
@@ -376,8 +381,8 @@ pub fn universe(
 
 // ---- the pass -------------------------------------------------------------------------------
 
-/// How one slice ended: its group and the output of each failed test, or why it did not run.
-type SliceEnd = Result<(String, BTreeMap<String, String>), String>;
+/// How one slice ended: its group, its tests and what the run said, or why it did not run.
+type SliceEnd = Result<(String, Vec<Id>, crate::suites::SliceRun), String>;
 
 /// Run a `rolling` schedule.
 pub fn run(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> String {
@@ -454,6 +459,7 @@ pub fn pass(
                     let macos = slice[0].system == "macos";
                     let names: Vec<String> = slice.iter().map(|i| i.name.clone()).collect();
                     let (dir, tip) = (dir.join(n.to_string()), &tip);
+                    let ids = slice.clone();
                     Some(s.spawn(move || {
                         crate::suites::run_slice(
                             d,
@@ -465,7 +471,7 @@ pub fn pass(
                             Duration::from_millis(rules::SLICE_MS),
                             &dir,
                         )
-                        .map(|logs| (grp, logs))
+                        .map(|run| (grp, ids, run))
                     }))
                 })
                 .collect();
@@ -480,7 +486,17 @@ pub fn pass(
     let mut lost = vec![];
     for r in results {
         match r {
-            Ok((grp, l)) => logs.extend(l.into_iter().map(|(n, log)| ((grp.clone(), n), log))),
+            Ok((grp, ids, run)) => {
+                if run.flaky {
+                    // Red, then green on the rerun: its latest verdict is the pass.
+                    passed_on_rerun(d, &project.id, &ids, &tip);
+                }
+                logs.extend(
+                    run.reds
+                        .into_iter()
+                        .map(|(n, log)| ((grp.clone(), n), log)),
+                );
+            }
             Err(e) => lost.push(e),
         }
     }
@@ -490,7 +506,9 @@ pub fn pass(
         .iter()
         .filter(|i| {
             after.get(i).is_some_and(|r| {
-                r.red_sha == tip && before.get(i).map_or(0, |b| b.red_ms) != r.red_ms
+                !r.passing()
+                    && r.red_sha == tip
+                    && before.get(i).map_or(0, |b| b.red_ms) != r.red_ms
             })
         })
         .map(|i| {
@@ -517,6 +535,29 @@ pub fn pass(
         said += &format!("; {} slice(s) not run: {}", lost.len(), lost.join("; "));
     }
     said
+}
+
+/// Keep a pass for those of `ids` whose latest record is a red of `tip` (a flake).
+fn passed_on_rerun(d: &Daemon, project: &str, ids: &[Id], tip: &str) {
+    let records = d.store.test_history(project).unwrap_or_default();
+    for i in ids {
+        if records
+            .get(i)
+            .is_some_and(|r| !r.passing() && r.red_sha == tip)
+        {
+            let pass = [(i.name.clone(), 0)];
+            // After the red's own millisecond.
+            let _ = d.store.record_test_history(
+                project,
+                &i.group,
+                &i.system,
+                tip,
+                &pass,
+                &[],
+                now_ms() + 1,
+            );
+        }
+    }
 }
 
 fn note_tested(
