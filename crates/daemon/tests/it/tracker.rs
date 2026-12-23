@@ -1009,7 +1009,7 @@ fn a_release_is_not_undone_by_the_next_poll_and_lapses_when_github_changes_the_r
     );
     assert_eq!(task_for(&d, 3).unwrap().blockers.len(), 2);
     let msg =
-        mason_daemon::blockers::release(&d, &o, t3, mason_daemon::blockers::Which::From(vec![t1]))
+        mason_daemon::blockers::release(&d, &d.cfg.owner_names[0], t3, mason_daemon::blockers::Which::From(vec![t1]))
             .unwrap();
     assert!(msg.contains("still held by #"), "{msg}");
     // Two more polls with the same recorded answer: the release stands.
@@ -1043,7 +1043,7 @@ fn an_owner_addition_survives_edits_on_github() {
         task_for(&d, 2).unwrap().id,
         task_for(&d, 3).unwrap().id,
     );
-    mason_daemon::blockers::block(&d, &o, t3, &[t1]).unwrap();
+    mason_daemon::blockers::block(&d, &d.cfg.owner_names[0], t3, &[t1]).unwrap();
     // GitHub drops its own blocker, then lists the one the owner added too and drops it again.
     for deps in [&[][..], &[(1, true)][..], &[][..]] {
         let nat = native(&[(1, &[]), (2, &[]), (3, deps)]);
@@ -1066,7 +1066,7 @@ fn blockers_say_where_they_came_from() {
     let nat = native(&[(1, &[]), (2, &[]), (3, &[(2, true)])]);
     sync_with_deps(&d, pid, "mason", "o/r", &items, Some(&nat));
     let (t1, t3) = (task_for(&d, 1).unwrap().id, task_for(&d, 3).unwrap().id);
-    mason_daemon::blockers::block(&d, &o, t3, &[t1]).unwrap();
+    mason_daemon::blockers::block(&d, &d.cfg.owner_names[0], t3, &[t1]).unwrap();
     let w = d.world().unwrap();
     let links = mason_daemon::blockers::links(&d, &w, &w.tasks[&t3]);
     let origin = |n: u64| {
