@@ -51,17 +51,16 @@ fn landing(s: &Store, lands: &[(u64, Option<u64>)]) -> Value {
         at: Timestamp(at * MIN),
         kind,
     };
-    let mut c = Collector::new(0, NOW);
-    c.feed(&ev(
+    let mut events = vec![ev(
         0,
         EventKind::ProjectRegistered {
             project: ProjectId(1),
             name: "p".into(),
         },
-    ));
+    )];
     for (task, (from, to)) in lands.iter().enumerate() {
         let task = TaskId(task as u64);
-        c.feed(&ev(
+        events.push(ev(
             0,
             EventKind::TaskFiled {
                 project: ProjectId(1),
@@ -75,7 +74,7 @@ fn landing(s: &Store, lands: &[(u64, Option<u64>)]) -> Value {
                 not_before: None,
             },
         ));
-        c.feed(&ev(
+        events.push(ev(
             *from,
             EventKind::Admitted {
                 task,
@@ -88,7 +87,7 @@ fn landing(s: &Store, lands: &[(u64, Option<u64>)]) -> Value {
             },
         ));
         if let Some(to) = to {
-            c.feed(&ev(
+            events.push(ev(
                 *to,
                 EventKind::StepSucceeded {
                     task,
@@ -99,6 +98,12 @@ fn landing(s: &Store, lands: &[(u64, Option<u64>)]) -> Value {
                 },
             ));
         }
+    }
+    // The reducer's clock only goes forward: feed them in time order.
+    events.sort_by_key(|e| e.at.0);
+    let mut c = Collector::new(0, NOW);
+    for e in &events {
+        c.feed(e);
     }
     let rows = Rows {
         landing: report_landing::read(s, None, 0, NOW),
