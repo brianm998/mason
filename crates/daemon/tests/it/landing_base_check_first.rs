@@ -201,19 +201,14 @@ fn green_at_the_base_starts_the_cause_hunt() {
         "{:?}",
         f.reported()
     );
-    let notes: Vec<String> = f
-        .w
-        .d
-        .store
-        .batches(Some("scratch"), 10)
-        .unwrap()
-        .into_iter()
-        .map(|b| b.note)
-        .collect();
-    assert!(
-        notes.iter().any(|n| n.contains("base: green for known_red")),
-        "{notes:?}"
-    );
+    // The member is told before the batch writes its closing note.
+    wait_for("the batch note to say the base was green", 240, || {
+        f.w.d.store
+            .batches(Some("scratch"), 10)
+            .unwrap()
+            .iter()
+            .any(|b| b.note.contains("base: green for known_red"))
+    });
     assert!(f.w.d.store.ledger().unwrap().is_empty());
     assert_eq!(f.fix_tasks(), 0);
 }
