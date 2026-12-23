@@ -21,9 +21,11 @@ billing = "subscription"
 TOML
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 plan='{"call":{"tool":"submit_plan","args":{"summary":"Add the thing","files":["src/lib.rs"],"approach":"Write it","acceptance_criteria":["it works"]}}}'
-script() { printf '{"turns":[[%s]]}\n' "$1" > "$root/$2.json"; }
+# `provider test` runs one session per configured effort (task 2793). A "steps" script counts per
+# scratch directory, so each effort's session plays the first turn.
+script() { printf '{"steps":{"explore":[[%s]]}}\n' "$1" > "$root/$2.json"; }
 script "$plan" ok
-script "$plan" okx   # one script per run: a stand-in counts its invocations per script file
+script "$plan" okx
 script '{"say":"I have no tools"}' nomcp
 script "{\"replay\":\"$PWD/crates/adapters/fixtures/claude/synthetic_not_logged_in.jsonl\"}" loggedout
 base="ANTHROPIC_BASE_URL=http://127.0.0.1:9"
@@ -37,6 +39,9 @@ expect() {  # LABEL WANT-STATUS OUT-FILE PATTERN
 echo "== claude account"
 rc=0; m provider test fc --bin "$PWD/$bin/fake-claude" --env "$base" --env "FAKE_CLAUDE_SCRIPT=$root/ok.json" >"$root/o1" 2>&1 || rc=$?
 expect "success" 0 "$root/o1" "result: PASS"
+efforts=$(grep -c '^--- effort ' "$root/o1") || true
+passes=$(grep -c '^result: PASS' "$root/o1") || true
+[ "$efforts" -ge 2 ] && [ "$passes" = "$efforts" ] || { cat "$root/o1" >&2; echo "FAILED: $passes passes for $efforts efforts" >&2; exit 1; }
 rc=0; m provider test fc --bin "$PWD/$bin/fake-claude" --env "$base" --env "FAKE_CLAUDE_SCRIPT=$root/loggedout.json" >"$root/o2" 2>&1 || rc=$?
 expect "not logged in" 1 "$root/o2" "log the claude CLI in"
 rc=0; m provider test fc --bin "$PWD/$bin/fake-claude" --env "$base" --env "FAKE_CLAUDE_SCRIPT=$root/nomcp.json" >"$root/o3" 2>&1 || rc=$?

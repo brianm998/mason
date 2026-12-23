@@ -21,6 +21,12 @@ fn the_ci_record_and_the_held_back_members_round_trip_and_are_pruned() {
         (r.ref_name.as_str(), r.floor, r.run.as_str()),
         ("mason/ci/p-b1-1", 7, "42")
     );
+    // The rerun count stays when the run is named again, and is set only on a record (#3800).
+    s.put_batch_ci_reruns(a, "abc", 2, "42:3").unwrap();
+    s.put_batch_ci(a, "abc", "mason/ci/p-b1-1", 7, "42", 7)
+        .unwrap();
+    let r = s.batch_ci(a, "abc").unwrap().unwrap();
+    assert_eq!((r.reruns, r.asked.as_str()), (2, "42:3"));
     // Another commit has no record.
     assert!(s.batch_ci(a, "def").unwrap().is_none());
     let rows = vec![
