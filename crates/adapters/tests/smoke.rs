@@ -257,6 +257,7 @@ fn nested_cargo_env_removals_list_only_the_test_variables() {
         "CARGO_PRIMARY_PACKAGE",
         "CARGO_TARGET_TMPDIR",
         "RUSTC_BOOTSTRAP",
+        "OUT_DIR",
     ];
     let mut names = dropped.to_vec();
     names.extend(["CARGO", "CARGO_HOME", "CARGO_TARGET_DIR", "PATH"]);
