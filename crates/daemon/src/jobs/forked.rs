@@ -193,6 +193,13 @@ pub(super) fn alt_lease(c: &Ctx, wanted: &dyn Fn() -> bool) -> bool {
     }
     let needs = crate::sched::needs_of(&c.step.uses, Some(&c.project.account));
     match acquire_needs_while(c, needs, wanted) {
+        // The slot the first attempt gave back as it ended is granted to a waiting request
+        // before the wait looks again: it is not wanted by then.
+        Ok(l) if !wanted() => {
+            drop(l);
+            c.d.admit();
+            false
+        }
         Ok(l) => {
             *c.lease.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
             true
