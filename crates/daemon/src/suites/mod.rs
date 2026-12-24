@@ -992,6 +992,13 @@ fn run_suite_credited(
     let mut starved_reruns = 0usize;
     let mut waiting = false;
     let mut wait_since: Option<u64> = None;
+    // How this run ended, for leaving out a host whose first runs are red (#3877).
+    let mut end_note = crate::placetimes::EndNote::new(
+        d,
+        &who.project,
+        crate::nodes::refusal_key(&orig_suite.name, &orig_suite.command),
+        !who.candidate && crate::placetimes::is_first_run(&who.id_prefix),
+    );
     // The lease whose runner units a run gives back when GitHub fails it, and asks for again at
     // its place in line (#822). It holds what was asked again until this function returns.
     let mut own = who.clone();
@@ -1311,6 +1318,17 @@ fn run_suite_credited(
                 tail(&j.output, 40)
             )
         };
+        {
+            use crate::placetimes::End;
+            match &j.verdict {
+                Verdict::Green if !in_place_marks(&j.output).0.is_empty() => {
+                    end_note.judged(&ran.host, End::Rerun)
+                }
+                Verdict::Green => end_note.judged(&ran.host, End::Green),
+                Verdict::Red { .. } => end_note.judged(&ran.host, End::Red),
+                Verdict::Vacuous { .. } => {}
+            }
+        }
         let result = match &j.verdict {
             Verdict::Green if skipped_cmd.is_some() => {
                 // Not the whole suite's green: no proof is recorded for the tree, and no
@@ -1469,6 +1487,7 @@ fn run_suite_credited(
                 // holds when scripts are named failing (an exit-scripts run that could not
                 // start them) and for results handed in after the outage (decision 2461).
                 if let Some(line) = network_failed_run(&ran, &j.output) {
+                    end_note.void();
                     env_down(who, def, suite, cwd, dev.as_ref());
                     if network_again(who, &suite.name, &mut network_reds, &line) {
                         attempt += 1;
@@ -1485,6 +1504,7 @@ fn run_suite_credited(
                 // Every failure is the missing-helper panic: the prebuilt pack was incomplete, so
                 // no test ran for real. No rerun, no base check, not charged to the task (#3327).
                 if all_failures_missing_helper(&j.output, failures) {
+                    end_note.void();
                     env_down(who, def, suite, cwd, dev.as_ref());
                     return infra_run(
                         "the prebuilt pack lacks a helper binary",
@@ -1948,6 +1968,7 @@ fn run_suite_credited(
                 });
                 match class {
                     RedClass::Environmental { signature, advice } => {
+                        end_note.void();
                         env_down(who, def, suite, cwd, dev.as_ref());
                         environmental(format!("matches `{signature}`"), advice, on_wait);
                         waiting = true;
@@ -1956,6 +1977,7 @@ fn run_suite_credited(
                         continue;
                     }
                     RedClass::Flaky { tests } => {
+                        end_note.rerun_passed();
                         // A script that never started (`not run: out of time`) is not a flake:
                         // it ran once, in the rerun. Keep it out of the flake log and the
                         // auto-quarantine inputs (#1499).
@@ -2058,6 +2080,7 @@ fn run_suite_credited(
                         // No test failed and the log says the network was not there: nothing
                         // was proven about the change (#1185).
                         if let Some(line) = network_red(failures, &j.results, &ran, &j.output) {
+                            end_note.void();
                             env_down(who, def, suite, cwd, dev.as_ref());
                             if network_again(who, &suite.name, &mut network_reds, &line) {
                                 attempt += 1;

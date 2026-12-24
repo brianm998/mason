@@ -597,6 +597,13 @@ fn load_lines(n: &Value) -> Vec<String> {
         share(&sum["unreachable_share"]),
         gb(&sum["swap_mb_peak"]),
     ));
+    out.extend(
+        n["first_runs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(mason_daemon::placement_audit::first_run_line),
+    );
     out
 }
 
