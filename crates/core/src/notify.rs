@@ -101,6 +101,9 @@ pub const CONDITIONS: &[&str] = &[
     "stalled",
     "review",
     "project_ready",
+    "release",
+    "daemon_bug",
+    "numbers",
 ];
 
 /// Every alert kind the daemon raises. Add a new kind here when it is raised, and give it a route
@@ -133,12 +136,49 @@ pub const ALERT_KINDS: &[&str] = &[
     "stalled",
     "review",
     "project_ready",
+    "release",
+    "daemon_bug",
+    "numbers",
+    "covmap",
+    "downtime",
+    "exitcov",
+    "git_stuck",
+    "keychain-locked",
+    "known_red",
+    "landing-config-refused",
+    "landing-config-unread",
+    "long_wait",
+    "never_fits",
+    "node",
+    "provider_extra_billing",
+    "provider_warning",
+    "weakening",
 ];
 
 /// Kinds that are deliberately shown on the monitor and nothing else: the owner did these
-/// themselves (`paused`, `provider_hold` set by hand) or they stop nothing (`debt`: a skipped
-/// check still owed). Every other kind in `ALERT_KINDS` has a route that makes noise.
-pub const MONITOR_ONLY: &[&str] = &["paused", "debt", "provider_hold", "notice"];
+/// themselves (`paused`, `provider_hold` set by hand), they stop nothing (`debt`: a skipped
+/// check still owed), or nobody has given them a route yet (from `covmap` on; task 3753 listed
+/// them as they were). Every other kind in `ALERT_KINDS` has a route that makes noise.
+pub const MONITOR_ONLY: &[&str] = &[
+    "paused",
+    "debt",
+    "provider_hold",
+    "notice",
+    "covmap",
+    "downtime",
+    "exitcov",
+    "git_stuck",
+    "keychain-locked",
+    "known_red",
+    "landing-config-refused",
+    "landing-config-unread",
+    "long_wait",
+    "never_fits",
+    "node",
+    "provider_extra_billing",
+    "provider_warning",
+    "weakening",
+];
 
 /// Kinds that mean the whole pipeline has stopped: their reminder repeats every
 /// `Routing::repeat_ms` until the alert is acknowledged or clears. Every other kind is
@@ -251,6 +291,8 @@ impl Routing {
         let mut phone = broke.clone();
         phone.push(rule(Apns, 0));
         put("failed", phone.clone());
+        // A release build that failed: the same as a failed task.
+        put("release", phone.clone());
         // Conditions that stop work, or the pipeline: the same as `failed`.
         for k in [
             "disk",
@@ -517,6 +559,7 @@ pub const DECISION_KINDS: &[&str] = &["needs_you", "diagnosis", "recovery_handof
 /// The kinds that make the "broke" sound.
 pub const BROKE_KINDS: &[&str] = &[
     "failed",
+    "release",
     "daemon_bug",
     "landing",
     "landing_frozen",
@@ -598,6 +641,7 @@ pub const KIND_PLACES: &[(&str, Place)] = &[
     ("numbers", Place::Header),
     ("review", Place::Header),
     ("project_ready", Place::Header),
+    ("release", Place::Header),
     ("debt", Place::Header),
     ("known_red", Place::Header),
     ("never_fits", Place::Header),
@@ -746,7 +790,7 @@ pub fn summary_sentence(items: &[(String, String)]) -> String {
         [] => "0 tasks need a look; come have a look".to_string(),
         [k] => format!(
             "{} {}; come have a look",
-            summary_projects(&k.projects, true),
+            summary_projects(&k.projects, k.name != "release"),
             summary_verb(k.name, k.count, false)
         ),
         _ => {
@@ -810,6 +854,8 @@ fn summary_verb(kind: &str, count: usize, short: bool) -> &'static str {
         ("failed", true, false) => "has failed",
         ("needs_you" | "diagnosis" | "recovery_handoff", false, _) => "need a decision",
         ("needs_you" | "diagnosis" | "recovery_handoff", true, _) => "needs a decision",
+        ("release", true, _) => "release failed",
+        ("release", false, _) => "releases failed",
         ("approval" | "proposal" | "proposed", _, true) => "waiting for approval",
         ("approval" | "proposal" | "proposed", false, false) => "are waiting for your approval",
         ("approval" | "proposal" | "proposed", true, false) => "is waiting for your approval",
@@ -836,7 +882,12 @@ pub fn sentence(kind: &str, subject: &str, detail: &str, reminder: bool) -> Stri
         return format!("{}.", text.trim_end_matches('.'));
     }
     let subject = one_line(subject, 80);
-    let detail = one_line(detail, if kind == "landing_frozen" { 400 } else { 100 });
+    let long = match kind {
+        "landing_frozen" => 400,
+        "release" => 200,
+        _ => 100,
+    };
+    let detail = one_line(detail, long);
     let text = match kind {
         "landing_frozen" => format!("Landing is frozen and nothing is lifting it: {detail}"),
         "needs_you" if detail.is_empty() => {
@@ -857,6 +908,8 @@ pub fn sentence(kind: &str, subject: &str, detail: &str, reminder: bool) -> Stri
         "landed" => format!("{subject}, has landed"),
         // The subject is the whole line: "<project>: Milestone N is done and ready for you to test".
         "project_ready" => subject,
+        // The line is the whole sentence: "<project> <version> build <n> failed: <reason>".
+        "release" if !detail.is_empty() => detail,
         // The line is already a sentence: "Pipeline review: 4 proposed, ...".
         "review" if !detail.is_empty() => detail,
         "daemon_down" => "MASON has lost its daemon; check that mason D is running".into(),

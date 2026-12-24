@@ -19,7 +19,7 @@
 -p mason-definition --test testing_tables -- masons_own_impact_map_selects_suites_by_path
 -p mason-engine --test matrix -- every_state_and_event_pair
 -p mason-landing --lib -- git::deadline_tests::a_hung_git_is_killed_at_its_deadline
--p mason-pipeline --bins -- definition::tests::no_tracked_file_but_the_definition_is_unmapped definition::tests::every_file_a_cargo_test_reads_maps_to_cargo_workspace remote::tests::a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names
+-p mason-pipeline --bins -- definition::tests::no_tracked_file_but_the_definition_is_unmapped definition::tests::every_file_a_cargo_test_reads_maps_to_cargo_workspace remote::tests::a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names doctor::tests::a_github_remote_without_a_tracker_is_a_note_not_a_failure doctor::tests::the_tracker_line_carries_the_intake_counts_and_a_shared_tracker_warns doctor::tests::the_tracker_line_names_the_import_rule_in_force
 -p mason-pipeline --test init -- each_refusal_says_what_to_do_and_writes_nothing
 -p mason-pipeline --test remote_dispatch -- bogus_remote_command_names_all_four
 -p mason-scheduler --test properties -- a_request_behind_a_paused_one_names_it_and_the_reason_not_a_holder
@@ -43,6 +43,7 @@
 -p mason-daemon --test it -- landing_env_wait::lint_exhaustion_holds_the_same_batch_and_keeps_earlier_results
 -p mason-daemon --test it -- landing_crash::killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_repeats_nothing
 -p mason-engine --test dependency_rule
+-p mason-daemon --test it -- tracker::an_owner_issue_is_imported_past_a_self_cap_that_refuses_an_outside_one
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
 -p mason-daemon --test it -- test_timers::every_daemon_timer_field_is_classified
@@ -58,3 +59,5 @@
 -p mason-daemon --test it -- append_only::an_edit_to_a_gate_script_waits_for_the_owner_when_holds_is_owner
 -p mason-core --lib -- access::tests::every_route_has_exactly_one_row_and_no_row_is_stale
 -p mason-daemon --test it -- s3829_install_sh::a_pinned_key_release_installs_nothing_when_its_signature_does_not_verify s3829_install_sh::a_pinned_key_release_installs_when_its_signature_verifies
+-p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
+-p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner

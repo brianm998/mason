@@ -22,9 +22,9 @@ use std::sync::Arc;
 
 /// What a fake node saw.
 #[derive(Default)]
-struct Seen {
+pub(crate) struct Seen {
     /// Jobs it was asked to start.
-    asked: AtomicU32,
+    pub(crate) asked: AtomicU32,
     /// Jobs it took.
     took: AtomicU32,
 }
@@ -52,6 +52,48 @@ async fn fake_node(State(f): State<Fake>, req: Request) -> axum::response::Respo
         "the fake node is broken"
     };
     (status, Json(json!({"error": why}))).into_response()
+}
+
+/// Serve a fake node and seed it as paired, accepting, with a slot free. `answer` says how the
+/// `n`th start of a job (from 1) is answered. Keep the directory while the node is used.
+pub(crate) fn serve_node(
+    d: &Arc<Daemon>,
+    rt: &tokio::runtime::Runtime,
+    nid: &str,
+    answer: impl Fn(u32) -> StatusCode + Send + Sync + 'static,
+) -> (Arc<Seen>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = lan::load_or_create_identity(dir.path()).unwrap();
+    let fp = lan::sha256_hex(&identity.0);
+    let acceptor =
+        tokio_rustls::TlsAcceptor::from(node_serve::server_config(identity.0, identity.1).unwrap());
+    let fake = Fake {
+        seen: Arc::new(Seen::default()),
+        answer: Arc::new(answer),
+    };
+    let seen = fake.seen.clone();
+    let port = rt.block_on(async {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = l.local_addr().unwrap().port();
+        let app = Router::new().fallback(any(fake_node)).with_state(fake);
+        tokio::spawn(node_serve::serve(l, acceptor, app));
+        port
+    });
+    d.nodes.seed_at(
+        nid,
+        nid,
+        port,
+        &fp,
+        json!({
+            "accepting": true,
+            "jobs": {"max": 3, "running": 0},
+            "toolchains": {"rust": ["1.96.0"], "xcode": []},
+            "needs": {},
+        }),
+    );
+    (seen, dir)
 }
 
 struct World {
@@ -85,38 +127,7 @@ impl World {
         nid: &str,
         answer: impl Fn(u32) -> StatusCode + Send + Sync + 'static,
     ) -> Arc<Seen> {
-        let dir = tempfile::tempdir().unwrap();
-        let identity = lan::load_or_create_identity(dir.path()).unwrap();
-        let fp = lan::sha256_hex(&identity.0);
-        let acceptor = tokio_rustls::TlsAcceptor::from(
-            node_serve::server_config(identity.0, identity.1).unwrap(),
-        );
-        let fake = Fake {
-            seen: Arc::new(Seen::default()),
-            answer: Arc::new(answer),
-        };
-        let seen = fake.seen.clone();
-        let port = self.rt.block_on(async {
-            let l = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let port = l.local_addr().unwrap().port();
-            let app = Router::new().fallback(any(fake_node)).with_state(fake);
-            tokio::spawn(node_serve::serve(l, acceptor, app));
-            port
-        });
-        self.d.nodes.seed_at(
-            nid,
-            nid,
-            port,
-            &fp,
-            json!({
-                "accepting": true,
-                "jobs": {"max": 3, "running": 0},
-                "toolchains": {"rust": ["1.96.0"], "xcode": []},
-                "needs": {},
-            }),
-        );
+        let (seen, dir) = serve_node(&self.d, &self.rt, nid, answer);
         self._dirs.push(dir);
         seen
     }

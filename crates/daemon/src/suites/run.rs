@@ -2675,6 +2675,13 @@ fn rerun_tests_inner(
         // It ran nothing, so it proved nothing: not flaky. When it finished cleanly, the filter
         // selected nothing: the names cannot be rerun, which is an answer of its own.
         return if ran_clean(&ran) && suite.rerun.is_some() {
+            if let Some(report) = report {
+                report
+                    .absent
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .extend(tests.iter().cloned());
+            }
             Rerun::NoneSelected
         } else {
             Rerun::Unclear
@@ -2685,6 +2692,11 @@ fn rerun_tests_inner(
         let failed = j.results.failed_names();
         for (name, error) in failure_errors(&j.results, &j.output, &failed) {
             if crate::exhausted::ran(&name) {
+                report
+                    .errors
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .push((reported_name(suite, &name), error.clone()));
                 report
                     .reds
                     .push(reported_red(suite, &name, id, &ran, &j.output, &error));

@@ -10,11 +10,15 @@
 //! rejections are red outcomes of steps other than `explore`, `develop`, `test` and `land`;
 //! red checks are red outcomes of `test`. Cost is the figure the stream reported, which on a
 //! plan is notional (decision 0043). The computation is pure; [`view`] reads the store.
+//!
+//! Task 3794: [`breakdown`] measures (project, account, model, effort) groups. A task belongs
+//! to the group of its first develop session. The groups are not a controlled comparison: the
+//! stronger models get the last rounds and the harder tasks.
 
 use crate::daemon::Daemon;
 use mason_core::introspect::Attempt;
-use mason_protocol::{ProviderMeasured, ProviderStats};
-use mason_store::UsageRun;
+use mason_protocol::{ProviderGroup, ProviderMeasured, ProviderStats};
+use mason_store::{LaunchRow, UsageRun};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The window when none is asked for.
@@ -132,6 +136,154 @@ pub fn compute(
     out
 }
 
+/// `model` as it may be recorded for a session of `adapter`: a Codex session never carries a
+/// Claude model name, which its adapter drops before the CLI sees it (task 3794).
+pub(crate) fn own_model<'a>(adapter: &str, model: Option<&'a str>) -> Option<&'a str> {
+    model.filter(|m| adapter != "codex" || mason_adapter_api::foreign_model(adapter, m).is_none())
+}
+
+/// The step run an attempt's key names (`t<task>r<run>...`).
+fn run_of(attempt: &str) -> Option<u64> {
+    let (_, rest) = attempt.strip_prefix('t')?.split_once('r')?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// The group of a task's first develop session: (project, account, model, effort). `first` is
+/// its usage row, `launches` the task's launch rows.
+fn group_of(first: &UsageRun, launches: &[&LaunchRow]) -> [String; 4] {
+    let mut develop: Vec<&&LaunchRow> = launches.iter().filter(|l| l.step == DEVELOP).collect();
+    develop.sort_by_key(|l| (l.run, l.seq));
+    let launch = run_of(&first.attempt)
+        .and_then(|run| develop.iter().find(|l| l.run == run))
+        .or(develop.first());
+    let (model, effort) = match launch {
+        Some(l) => {
+            // A later row of the same session (a resume) may be the one that was told.
+            let reported = develop
+                .iter()
+                .filter(|x| x.run == l.run && x.model == l.model && x.effort == l.effort)
+                .map(|x| x.reported_model.as_str())
+                .find(|m| !m.is_empty());
+            let asked = own_model(&l.provider, Some(&l.model)).unwrap_or_default();
+            (reported.unwrap_or(asked).to_string(), l.effort.clone())
+        }
+        // No launch row: what the attempt itself kept.
+        None => (
+            own_model(&first.adapter, first.model.as_deref())
+                .unwrap_or_default()
+                .to_string(),
+            String::new(),
+        ),
+    };
+    let or = |s: String, d: &str| if s.is_empty() { d.to_string() } else { s };
+    [
+        first.project.clone(),
+        first.account.clone(),
+        or(model, "unknown"),
+        or(effort, "default"),
+    ]
+}
+
+/// The groups of the tasks with a develop session at or after `since`, most tasks first.
+/// `runs` and `launches` are all of them, not only the window's: a task's first develop session
+/// and its whole cost may be older.
+pub fn breakdown(
+    runs: &[UsageRun],
+    launches: &[LaunchRow],
+    attempts: &[Attempt],
+    landed: &BTreeSet<u64>,
+    since: u64,
+) -> Vec<ProviderGroup> {
+    let mut mine: BTreeMap<u64, Vec<&UsageRun>> = BTreeMap::new();
+    for r in runs {
+        mine.entry(r.task).or_default().push(r);
+    }
+    let mut rows: BTreeMap<u64, Vec<&LaunchRow>> = BTreeMap::new();
+    for l in launches {
+        rows.entry(l.task).or_default().push(l);
+    }
+    let mut outcomes: BTreeMap<u64, Vec<&Attempt>> = BTreeMap::new();
+    for a in attempts {
+        outcomes.entry(a.task).or_default().push(a);
+    }
+    #[derive(Default)]
+    struct Sum {
+        g: ProviderGroup,
+        ms: (u64, u64),
+        tokens: u64,
+        cost: f64,
+    }
+    let mut groups: BTreeMap<[String; 4], Sum> = BTreeMap::new();
+    for (task, usage) in &mine {
+        let develop = || usage.iter().filter(|r| r.step == DEVELOP);
+        if !develop().any(|r| r.at >= since) {
+            continue;
+        }
+        let Some(first) = develop().min_by_key(|r| (run_of(&r.attempt), r.at)) else {
+            continue;
+        };
+        let key = group_of(first, rows.get(task).map_or(&[], Vec::as_slice));
+        let s = groups.entry(key).or_default();
+        s.g.tasks += 1;
+        let ms: u64 = develop().map(|r| r.duration_ms).sum();
+        if ms > 0 {
+            s.ms.0 += ms;
+            s.ms.1 += 1;
+        }
+        let mut seen: Vec<&Attempt> = outcomes.get(task).cloned().unwrap_or_default();
+        seen.sort_by_key(|a| a.at);
+        let first_test = seen
+            .iter()
+            .find(|a| a.step == CHECK && (a.outcome == "green" || a.outcome == "red"));
+        s.g.first_test_green += u32::from(first_test.is_some_and(|a| a.outcome == "green"));
+        let reds = || seen.iter().filter(|a| a.outcome == "red");
+        s.g.red_checks += reds().filter(|a| a.step == CHECK).count() as u32;
+        s.g.review_rejections += reds()
+            .filter(|a| !NOT_REVIEW.contains(&a.step.as_str()))
+            .count() as u32;
+        if landed.contains(task) {
+            s.g.landed += 1;
+            let retried = seen.iter().any(|a| a.step == DEVELOP && a.retry_n > 1);
+            s.g.first_try += u32::from(reds().next().is_none() && !retried);
+            s.tokens += usage
+                .iter()
+                .map(|r| r.input.unwrap_or(0) + r.output.unwrap_or(0))
+                .sum::<u64>();
+            s.cost += usage.iter().filter_map(|r| r.cost_usd).sum::<f64>();
+        }
+    }
+    let mut out: Vec<ProviderGroup> = groups
+        .into_iter()
+        .map(|([project, account, model, effort], s)| {
+            let landed = u64::from(s.g.landed);
+            let per_landed = s.tokens.checked_div(landed).filter(|_| s.tokens > 0);
+            ProviderGroup {
+                project,
+                account,
+                model,
+                effort,
+                has_mean_develop: s.ms.1 > 0,
+                mean_develop_ms: s.ms.0.checked_div(s.ms.1).unwrap_or(0),
+                has_tokens_per_landed: per_landed.is_some(),
+                tokens_per_landed: per_landed.unwrap_or(0),
+                has_cost_per_landed: landed > 0 && s.cost > 0.0,
+                cost_per_landed_usd: if landed > 0 {
+                    s.cost / landed as f64
+                } else {
+                    0.0
+                },
+                ..s.g
+            }
+        })
+        .collect();
+    // Stable: equal counts stay in name order.
+    out.sort_by_key(|g| std::cmp::Reverse(g.tasks));
+    out
+}
+
 fn proto(account: &str, days: u32, m: &Measured) -> ProviderMeasured {
     ProviderMeasured {
         account: account.into(),
@@ -159,13 +311,7 @@ pub fn view(d: &Daemon, now_s: u64, days: u32) -> Option<ProviderStats> {
     let since = now_s.saturating_sub(u64::from(days) * 86_400);
     let runs = d.store.usage_runs_since(since).ok()?;
     let attempts = d.store.attempts_between(None, 0, u64::MAX).ok()?;
-    let world = d.world().ok()?;
-    let landed: BTreeSet<u64> = world
-        .tasks
-        .values()
-        .filter(|t| t.landed == Some(mason_core::LandedOutcome::Merged))
-        .map(|t| t.id.0)
-        .collect();
+    let landed = landed_tasks(d)?;
     let by = compute(&runs, &attempts, &landed);
     let mut providers = vec![];
     for a in d.accounts.iter() {
@@ -176,7 +322,40 @@ pub fn view(d: &Daemon, now_s: u64, days: u32) -> Option<ProviderStats> {
         p.speed_tps = a.speed_tps.unwrap_or(0.0);
         providers.push(p);
     }
-    Some(ProviderStats { days, providers })
+    Some(ProviderStats {
+        days,
+        providers,
+        groups: vec![],
+    })
+}
+
+/// The [`breakdown`] over the last `days` days (at `now_s`). Read apart from [`view`], which the
+/// monitors poll. `None` when the store cannot be read.
+pub fn groups(d: &Daemon, now_s: u64, days: u32) -> Option<Vec<ProviderGroup>> {
+    let since = now_s.saturating_sub(u64::from(days) * 86_400);
+    let runs = d.store.usage_runs_since(0).ok()?;
+    let launches = d.store.launches_since(0).ok()?;
+    let attempts = d.store.attempts_between(None, 0, u64::MAX).ok()?;
+    // An internal session's row (kind `internal`) is no develop session: its step is its own name.
+    Some(breakdown(
+        &runs,
+        &launches,
+        &attempts,
+        &landed_tasks(d)?,
+        since,
+    ))
+}
+
+fn landed_tasks(d: &Daemon) -> Option<BTreeSet<u64>> {
+    Some(
+        d.world()
+            .ok()?
+            .tasks
+            .values()
+            .filter(|t| t.landed == Some(mason_core::LandedOutcome::Merged))
+            .map(|t| t.id.0)
+            .collect(),
+    )
 }
 
 /// The measured figures for one account, for [`ProviderStatus`](mason_protocol::ProviderStatus).
@@ -251,6 +430,81 @@ mod tests {
         assert_eq!(b.mean_duration_ms, Some(6000));
         assert_eq!(b.cost_per_landed_usd, None);
         assert_eq!(b.models, ["m"]);
+    }
+
+    #[test]
+    fn each_model_on_one_account_gets_its_own_group() {
+        let usage = |task: u64, run_id: u64, model: &str, adapter: &str| UsageRun {
+            attempt: format!("t{task}r{run_id}"),
+            project: "p".into(),
+            model: Some(model.into()).filter(|m: &String| !m.is_empty()),
+            adapter: adapter.into(),
+            ..run(task, "develop", "a", 1000, 90, Some(1.0))
+        };
+        let launch = |task: u64, run_id: u64, model: &str, said: &str, provider: &str| LaunchRow {
+            task,
+            run: run_id,
+            seq: 1,
+            step: "develop".into(),
+            model: model.into(),
+            reported_model: said.into(),
+            provider: provider.into(),
+            ..Default::default()
+        };
+        let runs = vec![
+            // Task 1 starts on sonnet and is escalated to opus for its last round.
+            usage(1, 10, "claude-sonnet-5-6", "claude"),
+            usage(1, 12, "opus", "claude"),
+            usage(2, 20, "claude-sonnet-5-6", "claude"),
+            usage(3, 30, "opus", "claude"),
+            usage(4, 40, "sonnet", "codex"),
+        ];
+        let launches = vec![
+            launch(1, 12, "opus", "", "claude"),
+            launch(1, 10, "sonnet", "claude-sonnet-5-6", "claude"),
+            launch(2, 20, "claude-sonnet-5-6", "", "claude"),
+            LaunchRow {
+                effort: "high".into(),
+                ..launch(3, 30, "opus", "", "claude")
+            },
+            launch(4, 40, "sonnet", "", "codex"),
+        ];
+        let at = |task: u64, step: &str, outcome: &str, at: u64| Attempt {
+            at,
+            ..att(task, step, outcome, 1)
+        };
+        let attempts = vec![
+            // Red first, then green: not "first test green".
+            at(1, "test", "green", 3),
+            at(1, "test", "red", 2),
+            // A `fail` is skipped.
+            at(2, "test", "fail", 1),
+            at(2, "test", "green", 2),
+            at(3, "review", "red", 1),
+        ];
+        let g = breakdown(&runs, &launches, &attempts, &[1, 2].into(), 0);
+        let names: Vec<(&str, &str, u32)> = g
+            .iter()
+            .map(|g| (g.model.as_str(), g.effort.as_str(), g.tasks))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("claude-sonnet-5-6", "default", 2),
+                ("opus", "high", 1),
+                ("unknown", "default", 1),
+            ]
+        );
+        let s = &g[0];
+        assert_eq!((s.project.as_str(), s.account.as_str()), ("p", "a"));
+        assert_eq!((s.landed, s.first_try, s.first_test_green), (2, 1, 1));
+        assert_eq!((s.red_checks, s.review_rejections), (1, 0));
+        // Task 1's two sessions and task 2's one.
+        assert_eq!((s.mean_develop_ms, s.tokens_per_landed), (1500, 150));
+        assert_eq!(s.cost_per_landed_usd, 1.5);
+        assert_eq!(g[1].review_rejections, 1);
+        assert!(!g[1].has_cost_per_landed);
+        assert!(breakdown(&runs, &launches, &attempts, &BTreeSet::new(), 101).is_empty());
     }
 
     #[test]

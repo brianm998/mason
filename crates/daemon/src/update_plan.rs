@@ -5,8 +5,9 @@
 //! channel drive the tests); the thin glue that reads the mirror, the store and the scheduler
 //! is at the end.
 //!
-//! - **urgent**: a landed urgent task, a fix of a base red or a landing freeze, an unreadable
-//!   base config, or a task the owner marked with `mason task update-priority`. A commit
+//! - **urgent**: a landed urgent task or a fix of a base red or a landing freeze whose own
+//!   merge changes code the daemon runs (#3880), an unreadable base config, or a task the
+//!   owner marked with `mason task update-priority`. A commit
 //!   message never makes an update urgent (agent commits land in the range, #2417).
 //!   Goes as soon as running landing batches finish.
 //! - **normal**: code the daemon runs changed. Waits for a cheap moment, at most
@@ -53,8 +54,8 @@ pub const DEFAULT_COST_MAX: u32 = 0;
 pub const DEFAULT_SETTLE_S: u64 = 900;
 pub const DEFAULT_OFFPEAK: &str = "01:00-06:00";
 
-/// Paths that decide a change's weight; entries are `dir/` prefixes, `*suffix` endings or
-/// exact paths.
+/// Paths that decide a change's weight; entries are `dir/` prefixes (where a `*` segment
+/// stands for any one directory), `*suffix` endings or exact paths.
 pub fn default_none() -> Vec<String> {
     [
         "docs/",
@@ -71,9 +72,17 @@ pub fn default_none() -> Vec<String> {
 }
 
 pub fn default_low() -> Vec<String> {
-    ["crates/cli/", "tests/", "examples/", "scripts/", ".mason/"]
-        .map(String::from)
-        .to_vec()
+    [
+        "crates/cli/",
+        // A crate's integration tests are not built into the daemon.
+        "crates/*/tests/",
+        "tests/",
+        "examples/",
+        "scripts/",
+        ".mason/",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// `[auto]` of `update.toml`.
@@ -215,8 +224,11 @@ fn matches(pat: &str, path: &str) -> bool {
     if let Some(suffix) = pat.strip_prefix('*') {
         // `*.md` is a file of the top level; deeper ones need a `dir/` rule of their own.
         !path.contains('/') && path.ends_with(suffix)
-    } else if pat.ends_with('/') {
-        path.starts_with(pat)
+    } else if let Some(dirs) = pat.strip_suffix('/') {
+        let mut parts = path.split('/');
+        dirs.split('/')
+            .all(|d| parts.next().is_some_and(|s| d == "*" || d == s))
+            && parts.next().is_some()
     } else {
         path == pat
     }
@@ -249,8 +261,34 @@ pub struct Urgency {
     pub fix_tasks: BTreeSet<u64>,
     /// Tasks the owner marked with `mason task update-priority`.
     pub marked: BTreeSet<u64>,
+    /// For each task with a merge in the range: a file its merge changes that the daemon is
+    /// built from or reads, or `None` when it changes none. A task not listed has no merge to
+    /// judge by, and counts as changing the daemon.
+    pub runtime: BTreeMap<u64, Option<String>>,
     /// The running build cannot read the base's landing configuration (#1735): why.
     pub config_refused: Option<String>,
+}
+
+/// What [`Urgency::runtime`] holds, from the range's task merges and the files of each.
+pub fn runtime_files(
+    merges: &[(u64, Vec<String>)],
+    rules: &Rules,
+) -> BTreeMap<u64, Option<String>> {
+    let mut out: BTreeMap<u64, Option<String>> = BTreeMap::new();
+    for (t, files) in merges {
+        let e = out.entry(*t).or_default();
+        if e.is_none() {
+            *e = deciding_file(files, Priority::Normal, rules).cloned();
+        }
+    }
+    out
+}
+
+/// The first of `files` that alone weighs `p`.
+fn deciding_file<'a>(files: &'a [String], p: Priority, rules: &Rules) -> Option<&'a String> {
+    files
+        .iter()
+        .find(|f| classify_paths(std::slice::from_ref(*f), rules) == p)
 }
 
 /// Why the range is urgent, if it is.
@@ -262,10 +300,21 @@ pub fn urgent_reason(u: &Urgency) -> Option<String> {
     if let Some(t) = pick(&u.marked) {
         return Some(format!("the owner marked #{t} urgent for updates"));
     }
-    if let Some(t) = pick(&u.fix_tasks) {
-        return Some(format!("#{t} fixes a red base or a landing freeze"));
+    // A fix or an urgent task that changes nothing the daemon runs can wait (#3880).
+    let pick_running = |set: &BTreeSet<u64>| {
+        u.landed
+            .iter()
+            .filter(|t| set.contains(t))
+            .find_map(|t| match u.runtime.get(t) {
+                Some(None) => None,
+                Some(Some(f)) => Some((*t, format!(" and changes {f}"))),
+                None => Some((*t, String::new())),
+            })
+    };
+    if let Some((t, file)) = pick_running(&u.fix_tasks) {
+        return Some(format!("#{t} fixes a red base or a landing freeze{file}"));
     }
-    pick(&u.urgent_tasks).map(|t| format!("urgent task #{t} landed"))
+    pick_running(&u.urgent_tasks).map(|(t, file)| format!("urgent task #{t} landed{file}"))
 }
 
 /// The reason an update is urgent when the running build refuses the base's landing file.
@@ -940,7 +989,9 @@ pub fn assess_range(
     let by_paths = classify_paths(&files, &rules);
     let log = git::run(mirror, &["log", "--format=%s%n%b", &range]).unwrap_or_default();
     let landed = task_ids_in(&log);
+    let merges = parse_landed(&merge_log(mirror, &range));
     let mut u = Urgency {
+        runtime: runtime_files(&merges, &rules),
         marked: marked_tasks(&d.cfg.data_dir),
         config_refused: refused_base_config(d),
         landed: landed.clone(),
@@ -979,10 +1030,17 @@ pub fn assess_range(
                 .join(", ")
         )
     };
+    // The file that gave the range its weight, and the task whose merge brought it.
+    let decided = deciding_file(&files, by_paths, &rules).map_or(String::new(), |f| {
+        match merges.iter().find(|(_, fs)| fs.contains(f)) {
+            Some((t, _)) => format!(" ({f} from #{t})"),
+            None => format!(" ({f}, from no task's merge)"),
+        }
+    });
     let why = match by_paths {
         Priority::None => "nothing the daemon or the CLI runs changed".to_string(),
-        Priority::OffPeak => format!("only low-impact parts changed{tasks}"),
-        _ => format!("daemon code changed{tasks}"),
+        Priority::OffPeak => format!("only low-impact parts changed{tasks}{decided}"),
+        _ => format!("daemon code changed{tasks}{decided}"),
     };
     Ok((by_paths, vec![why]))
 }
@@ -1005,15 +1063,32 @@ pub struct RangeFacts {
     pub error: Option<String>,
 }
 
-/// The merge commits of `git log --first-parent -m --name-only --format=@@%s`: for each task
-/// branch merged, the files the merge changed.
+/// The log [`parse_landed`] reads: every commit of the range, a merge with the files it changed
+/// against its first parent. Not `--first-parent`: a batch's sync with the base puts earlier
+/// landings' task merges on a second parent.
+fn merge_log(mirror: &Path, range: &str) -> String {
+    git::run(
+        mirror,
+        &[
+            "log",
+            "--diff-merges=first-parent",
+            "--name-only",
+            "--format=@@%s",
+            range,
+        ],
+    )
+    .unwrap_or_default()
+}
+
+/// The merge commits of [`merge_log`]: for each task branch merged, the files the merge changed.
 pub fn parse_landed(log: &str) -> Vec<(u64, Vec<String>)> {
     let mut out: Vec<(u64, Vec<String>)> = vec![];
     let mut cur: Option<usize> = None;
     for l in log.lines() {
         if let Some(subject) = l.strip_prefix("@@") {
             cur = None;
-            if subject.starts_with("Merge branch '") {
+            // Not `Merge branch 'develop' into mason/..`: its files are not the task's.
+            if subject.starts_with("Merge branch 'mason/") {
                 if let Some(t) = task_ids_in(subject).first() {
                     out.push((*t, vec![]));
                     cur = Some(out.len() - 1);
@@ -1066,18 +1141,7 @@ pub fn gather_range(
     )
     .ok();
     let rules = Rules::resolve(&cfg.auto, repo_file.as_deref());
-    let log = git::run(
-        mirror,
-        &[
-            "log",
-            "--first-parent",
-            "-m",
-            "--name-only",
-            "--format=@@%s",
-            &range,
-        ],
-    )
-    .unwrap_or_default();
+    let log = merge_log(mirror, &range);
     let world = d.world().ok();
     for (t, files) in parse_landed(&log) {
         if classify_paths(&files, &rules) == Priority::None
@@ -1853,6 +1917,66 @@ mod tests {
         assert_eq!(urgent_reason(&u4), None);
     }
 
+    /// A range of merged tasks #5 (a fix) and #6 (urgent), each with the files of its merge.
+    fn landed_merges(fix: &[&str], urgent: &[&str]) -> Urgency {
+        let merges = [(5, files(fix)), (6, files(urgent))];
+        Urgency {
+            landed: vec![5, 6],
+            fix_tasks: [5].into(),
+            urgent_tasks: [6].into(),
+            runtime: runtime_files(&merges, &rules()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_test_only_fix_does_not_make_the_range_urgent() {
+        let u = landed_merges(
+            &["crates/daemon/tests/it/a.rs", "scripts/exit/s1.sh"],
+            &["docs/a.md", "crates/cli/src/main.rs"],
+        );
+        assert_eq!(urgent_reason(&u), None);
+    }
+
+    #[test]
+    fn a_fix_that_changes_daemon_source_makes_the_range_urgent() {
+        let u = landed_merges(
+            &["crates/daemon/tests/it/a.rs", "crates/daemon/src/b.rs"],
+            &["docs/a.md"],
+        );
+        let why = urgent_reason(&u).unwrap();
+        assert_eq!(
+            why,
+            "#5 fixes a red base or a landing freeze and changes crates/daemon/src/b.rs"
+        );
+        // An urgent task by its own merge, not by the fix beside it.
+        let u = landed_merges(&["docs/a.md"], &["Cargo.lock"]);
+        assert_eq!(
+            urgent_reason(&u).unwrap(),
+            "urgent task #6 landed and changes Cargo.lock"
+        );
+    }
+
+    #[test]
+    fn an_owner_mark_and_a_refused_configuration_stay_urgent() {
+        let mut u = landed_merges(&["docs/a.md"], &["docs/b.md"]);
+        u.marked = [5].into();
+        assert!(urgent_reason(&u).unwrap().contains("owner marked #5"));
+        u.config_refused = Some("unknown key".into());
+        assert_eq!(urgent_reason(&u).unwrap(), config_reason("unknown key"));
+    }
+
+    #[test]
+    fn the_default_rules_weigh_tests_and_exit_scripts_below_normal() {
+        let r = rules();
+        let w = |p: &str| classify_paths(&files(&[p]), &r);
+        assert_eq!(w("crates/daemon/tests/it/a.rs"), Priority::OffPeak);
+        assert_eq!(w("crates/store/tests/migration_lock.rs"), Priority::OffPeak);
+        assert_eq!(w("scripts/exit/s1.sh"), Priority::None);
+        assert_eq!(w("docs/stages/s1.md"), Priority::None);
+        assert_eq!(w("crates/daemon/src/tests/a.rs"), Priority::Normal);
+    }
+
     #[test]
     fn a_refused_base_config_with_a_newer_build_holds_and_is_urgent() {
         let f = HoldFacts {
@@ -2317,7 +2441,7 @@ mod tests {
 
     #[test]
     fn landed_tasks_come_from_merge_commits_with_their_files() {
-        let log = "@@Merge branch 'mason/mason/t1499'\n\ncrates/daemon/src/a.rs\n@@Merge remote-tracking branch 'origin/develop' into mason/mason/t1499\n\nx.rs\n@@Fix a thing\n\ndocs/b.md\n";
+        let log = "@@Merge branch 'develop' into mason/mason/t7\n\ny.rs\n@@Merge branch 'mason/mason/t1499'\n\ncrates/daemon/src/a.rs\n@@Merge remote-tracking branch 'origin/develop' into mason/mason/t1499\n\nx.rs\n@@Fix a thing\n\ndocs/b.md\n";
         assert_eq!(
             parse_landed(log),
             vec![(1499, vec!["crates/daemon/src/a.rs".to_string()])]

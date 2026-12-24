@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Alerts for release failures (task 1705, decision 1825). A failed, unconfirmed or cancelled
-//! build raises one alert, keyed `release:<build id>`, kind `release`, through the same
-//! attention table the landing alerts use, so it reaches the monitor, sound, speech and push
-//! by `attention::alerts_now` without a line in that protected file. `sync` raises what is
-//! true now and clears what is not: it keeps no memory, so a restart or a repeat changes nothing.
+//! Alerts for release failures (task 1705, decision 1825; task 3753). Each train has at most
+//! one, for its newest failed or unconfirmed build, keyed `release:<build id>`, kind `release`,
+//! through the same attention table the landing alerts use, so it reaches the monitor by
+//! `attention::alerts_now` without a line in that protected file; the routing of kind `release`
+//! (`mason_core::notify`) takes it to sound, speech and the phone. `sync` raises what is true
+//! now and clears what is not.
 
 use crate::landing::Landing;
 use mason_core::*;
@@ -13,6 +14,12 @@ use mason_releases::failure::{classify, FailureClass};
 use mason_releases::release_run::Ended;
 
 pub const KIND: &str = "release";
+
+/// The run record the runner adds when it runs a build's failed jobs again.
+pub const RETRY_MARK: &str = "owner-retry";
+
+/// How the reason of a build whose provider run failed begins.
+pub const RUN_FAILED: &str = "the build run ended Failed";
 
 /// The alert key of a build.
 pub fn key(r: &BuildRecord) -> String {
@@ -52,49 +59,138 @@ pub fn class_of(r: &BuildRecord) -> Option<FailureClass> {
     classify(ended_of(r)?, step, &reason)
 }
 
-/// The build is still the train's latest word: no later build is going or ready, and the
-/// owner has not discarded it.
-fn current(w: &World, r: &BuildRecord) -> bool {
-    r.visibility != ReleaseVisibility::Discarded
-        && !w.releases.values().any(|x| {
-            x.project == r.project
-                && x.train == r.train
-                && x.build > r.build
-                && (!x.finished() || x.outcome == Some(ReleaseOutcome::Ready))
-        })
+/// The build failed or could not be confirmed (a cancelled or ready one has not).
+fn failed(r: &BuildRecord) -> bool {
+    matches!(
+        r.outcome,
+        Some(
+            ReleaseOutcome::FailedBeforeUpload
+                | ReleaseOutcome::FailedAfterUpload
+                | ReleaseOutcome::Unconfirmed
+        )
+    )
 }
 
-/// The owner's text of the alert.
-pub fn text_of(w: &World, r: &BuildRecord, c: FailureClass) -> String {
+/// A build that had ended badly and is being run again into the same tag (or is between a
+/// failed step and its recorded outcome).
+fn retrying(r: &BuildRecord) -> bool {
+    !r.finished()
+        && (r.runs.iter().any(|x| x.step == RETRY_MARK)
+            || r.steps.iter().any(|s| s.state == ReleaseStepState::Failed))
+}
+
+/// The build that speaks for its train: the newest that ended ready, failed or unconfirmed, or
+/// is being retried. A new build that is running, and a cancelled one, say nothing yet.
+fn head<'a>(w: &'a World, project: ProjectId, train: &str) -> Option<&'a BuildRecord> {
+    w.releases
+        .values()
+        .filter(|r| r.project == project && r.train == train)
+        .filter(|r| {
+            failed(r)
+                || r.outcome == Some(ReleaseOutcome::Ready)
+                || retrying(r)
+                || r.runs.iter().any(|x| x.step == RETRY_MARK)
+        })
+        .max_by_key(|r| r.build)
+}
+
+/// The failure a train has open now, which the owner has not discarded.
+pub fn open_failure<'a>(w: &'a World, project: ProjectId, train: &str) -> Option<&'a BuildRecord> {
+    head(w, project, train).filter(|r| failed(r) && r.visibility != ReleaseVisibility::Discarded)
+}
+
+/// The words of a failure, shared by the alert, the project card and the Releases card:
+/// project, train (unless it is the project's name), version, build, outcome and reason.
+pub fn line(w: &World, r: &BuildRecord) -> String {
     let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
-    let outcome = r.outcome.map_or("", |o| o.name());
+    let train = if r.train == name {
+        String::new()
+    } else {
+        format!(" {}", r.train)
+    };
+    let outcome = match r.outcome {
+        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
+        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
+        Some(ReleaseOutcome::Cancelled) => "cancelled",
+        _ => "failed",
+    };
+    let reason = r
+        .steps
+        .iter()
+        .find(|s| s.state == ReleaseStepState::Failed)
+        .map(|s| s.reason.as_str())
+        .or_else(|| r.errors.first().map(String::as_str))
+        .unwrap_or("");
+    let reason = match reason.strip_prefix(RUN_FAILED) {
+        // "iOS App: never got a runner; Server: failed" reads as a phrase.
+        Some(jobs) => jobs
+            .trim_start_matches(": ")
+            .replace(": ", " ")
+            .replace("; ", ", "),
+        None => reason.to_string(),
+    };
+    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = format!("{name}{train} {} build {} {outcome}", r.version, r.build);
+    if !reason.is_empty() {
+        out = format!("{out}: {reason}");
+    }
+    out
+}
+
+/// The project id in an alert key `landing:<project>:release[-fix]:<build id>`.
+pub fn project_of_key(key: &str) -> Option<u64> {
+    release_key_of(key).map(|k| k.0)
+}
+
+/// The page of the build an alert is about.
+pub fn target_of_key(key: &str) -> Option<String> {
+    release_key_of(key).map(|k| format!("mason://release/{}", k.1))
+}
+
+fn release_key_of(key: &str) -> Option<(u64, u64)> {
+    let mut parts = key.strip_prefix("landing:")?.split(':');
+    let project = parts.next()?.parse().ok()?;
+    matches!(parts.next()?, "release" | "release-fix").then_some(())?;
+    Some((project, parts.next()?.parse().ok()?))
+}
+
+/// The alert's text: the shared line, then what to do about it (the banner's detail).
+pub fn text_of(w: &World, r: &BuildRecord, c: FailureClass) -> String {
     format!(
-        "Release {name} {} build {} ({outcome}, {}): {} Safe next: {}.",
-        r.train,
-        r.build,
+        "{}\n{}: {} Safe next: {}.",
+        line(w, r),
         c.name(),
         c.sentence(),
         c.actions().join("; ")
     )
 }
 
-/// Raise the alert of every build that is a current failure and clear the others.
+/// Raise the alert of each train's open failure and clear the others. A build being retried
+/// keeps the alert it has, so the same failure is not announced again.
 pub fn sync(w: &World, landing: &Landing) {
     for r in w.releases.values() {
-        match class_of(r).filter(|_| current(w, r)) {
+        let speaks = head(w, r.project, &r.train).is_some_and(|h| h.id == r.id);
+        if speaks && retrying(r) {
+            continue;
+        }
+        let open = open_failure(w, r.project, &r.train).is_some_and(|h| h.id == r.id);
+        match class_of(r).filter(|_| open) {
             Some(c) => landing.raise(r.project, &key(r), KIND, &text_of(w, r, c)),
             None => {
                 landing.clear(r.project, &key(r));
-                if class_of(r).is_none() || !current(w, r) {
-                    landing.clear(r.project, &stop_key(r));
-                }
+                landing.clear(r.project, &stop_key(r));
             }
         }
     }
 }
 
-/// Keep the alerts true: look every few seconds.
+/// Keep the alerts true: look now, so that a restart raises what stood before the first pass
+/// over the alert table (which would otherwise clear it and announce it again), then every few
+/// seconds.
 pub fn spawn(d: &std::sync::Arc<crate::Daemon>) {
+    if let Ok(w) = d.world() {
+        sync(&w, d.landing());
+    }
     crate::bg::spawn_loop(d, "release-alerts", move |weak| {
         crate::bg::sleep(std::time::Duration::from_secs(5));
         let Some(d) = weak.upgrade() else {

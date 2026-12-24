@@ -9,8 +9,8 @@
 //! sends the batch to the cause hunt.
 //!
 //! The base verdict here is the known-red ledger ([`knownred::known_at`]): a quarantine excuses by
-//! name, a base-red entry only a failure that reads as the one it records (#2387). The base run is the verify run's own: it
-//! excuses a test that also fails at the merge base before the batch's red gets here.
+//! name, a base-red entry only a failure that reads as the one it records (#2387). What is left
+//! is then run at the base before the cause hunt ([`crate::landing_base_first`], #3568).
 //! A pass alone clears nothing by itself: landing confirms it with a rerun of the test's binary
 //! (decision 2625), and [`Triage::unconfirmed`] makes it real when that is red.
 
@@ -59,6 +59,22 @@ impl Triage {
 
     pub fn base_count(&self) -> usize {
         self.at_base.values().map(Vec::len).sum()
+    }
+
+    /// The base check found these red at the base too (#3568): they are not the batch's.
+    pub fn excuse(&mut self, at_base: &BTreeMap<String, Vec<(String, Option<String>)>>) {
+        for (suite, found) in at_base {
+            if let Some(real) = self.real.get_mut(suite) {
+                real.retain(|t| !found.iter().any(|(f, _)| f == t));
+                if real.is_empty() {
+                    self.real.remove(suite);
+                }
+            }
+            self.at_base
+                .entry(suite.clone())
+                .or_default()
+                .extend(found.iter().cloned());
+        }
     }
 
     /// The tests that passed alone were red again with their binary: they are real.

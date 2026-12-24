@@ -922,8 +922,17 @@ pub struct NodesCfg {
     /// node's median run time is at most this many times what GitHub would take (its median
     /// plus the wait for a runner). 0 turns the comparison off (#2029).
     pub slower_max_pct: u32,
-    /// `stale_hold_grace = 180`: how long a node has fewer running jobs than the units the
-    /// broker holds for it before the surplus units are released as held by no job (#2523).
+    /// `red_window = 8`: a node is left out for a suite when this many of its latest first runs
+    /// of it were all red, and no host is judged on fewer. 0 leaves no node out (#3877).
+    pub red_window: usize,
+    /// `red_share = 0.5` (stored as a percentage, 50): and another usable host was red on at
+    /// most this share of its own latest `red_window` first runs.
+    pub red_share_pct: u32,
+    /// `red_retry = 21600`: a node left out is tried with one run this many seconds after its
+    /// last first run (or after a green of the suite there).
+    pub red_retry_s: u64,
+    /// `stale_hold_grace = 180`: how long a holder of a node unit has no job on the node before
+    /// its unit is released (#2523, #3887).
     pub stale_hold_grace_s: u64,
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
@@ -953,6 +962,12 @@ pub const QUEUED_MOVE_AFTER_S: u64 = 120;
 /// The default of [`NodesCfg::home_wait_s`].
 pub const HOME_WAIT_S: u64 = 300;
 
+/// The defaults of [`NodesCfg::red_window`], [`NodesCfg::red_share_pct`] and
+/// [`NodesCfg::red_retry_s`].
+pub const RED_WINDOW: usize = 8;
+pub const RED_SHARE_PCT: u32 = 50;
+pub const RED_RETRY_S: u64 = 6 * 3600;
+
 /// The default of [`NodesCfg::slower_max_pct`].
 pub const SLOWER_MAX_PCT: u32 = 150;
 
@@ -973,6 +988,9 @@ impl Default for NodesCfg {
             reconnect: std::collections::BTreeMap::new(),
             coordinator_only: false,
             slower_max_pct: SLOWER_MAX_PCT,
+            red_window: RED_WINDOW,
+            red_share_pct: RED_SHARE_PCT,
+            red_retry_s: RED_RETRY_S,
             stale_hold_grace_s: STALE_HOLD_GRACE_S,
             queued_move_after_s: QUEUED_MOVE_AFTER_S,
             node_prefer_pct: NODE_PREFER_PCT,
@@ -1149,6 +1167,26 @@ pub fn parse_nodes(text: &str) -> Result<NodesCfg, String> {
                     .filter(|x| (0.0..=1000.0).contains(x))
                     .ok_or(bad)?;
                 cfg.slower_max_pct = (x * 100.0).round() as u32;
+            }
+            "red_window" => {
+                cfg.red_window = v
+                    .as_integer()
+                    .filter(|n| (0..=mason_store::FIRST_RUNS_KEPT).contains(n))
+                    .ok_or("daemon.toml: nodes.red_window must be a whole number from 0 to 50 (0: leave no node out)")?
+                    as usize
+            }
+            "red_share" => {
+                let x = v
+                    .as_float()
+                    .or_else(|| v.as_integer().map(|i| i as f64))
+                    .filter(|x| (0.0..=1.0).contains(x))
+                    .ok_or("daemon.toml: nodes.red_share must be a number from 0 to 1")?;
+                cfg.red_share_pct = (x * 100.0).round() as u32;
+            }
+            "red_retry" => {
+                cfg.red_retry_s = v.as_integer().filter(|n| (0..=2_592_000).contains(n)).ok_or(
+                    "daemon.toml: nodes.red_retry must be a whole number of seconds from 0 to 2592000",
+                )? as u64
             }
             "stale_hold_grace" => {
                 cfg.stale_hold_grace_s = v.as_integer().filter(|n| (0..=86_400).contains(n)).ok_or(
@@ -5461,6 +5499,21 @@ mod tests {
         let p = parse_project("p", f).unwrap();
         assert_eq!(p.remote.as_deref(), Some("origin"));
         assert_eq!(p.services.remote.unwrap().repo, "o/r");
+    }
+
+    #[test]
+    fn the_red_rate_settings_are_read_with_their_defaults() {
+        let c = parse_nodes("").unwrap();
+        assert_eq!(
+            (c.red_window, c.red_share_pct, c.red_retry_s),
+            (8, 50, 6 * 3600)
+        );
+        let c = parse_nodes("[nodes]\nred_window = 4\nred_share = 0.25\nred_retry = 60\n").unwrap();
+        assert_eq!((c.red_window, c.red_share_pct, c.red_retry_s), (4, 25, 60));
+        for bad in ["red_window = 51", "red_share = 2", "red_retry = -1"] {
+            let e = parse_nodes(&format!("[nodes]\n{bad}\n")).unwrap_err();
+            assert!(e.contains("nodes.red_"), "{e}");
+        }
     }
 
     #[test]

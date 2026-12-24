@@ -449,7 +449,9 @@ pub fn remove_now(d: &Daemon, p: &ProjectCfg, task: u64) -> bool {
     }
 }
 
-/// Removals queued or running, by thread name (`task-cache-7`, `own-cache-7`).
+/// Removals queued or running, by thread name, which ends in the directory to be removed
+/// (`own-cache-<path>`). A task number alone would not do: two daemons in one process (the tests)
+/// both have a task 0, and one removal would be dropped as a repeat of the other.
 static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Held by the removal that is running, so they run one at a time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -492,8 +494,13 @@ pub fn remove_in_background(d: &Arc<Daemon>, p: &ProjectCfg, task: u64) {
     if p.task_cache.is_none() {
         return;
     }
+    // No path (none, or refused): `remove_now` removes nothing and logs why.
+    let name = match target(d, p, task) {
+        Some(Ok(path)) => format!("task-cache-{}", path.display()),
+        _ => format!("task-cache-refused-{task}"),
+    };
     let (d, p) = (d.clone(), p.clone());
-    in_background(format!("task-cache-{task}"), move || {
+    in_background(name, move || {
         remove_now(&d, &p, task);
     });
 }
@@ -535,8 +542,9 @@ pub fn remove_own_now(d: &Daemon, task: u64) -> bool {
 
 /// Remove it in the background (see [`in_background`]).
 pub fn remove_own_in_background(d: &Arc<Daemon>, task: u64) {
+    let name = format!("own-cache-{}", d.cfg.task_cache_dir(task).display());
     let d = d.clone();
-    in_background(format!("own-cache-{task}"), move || {
+    in_background(name, move || {
         remove_own_now(&d, task);
     });
 }
@@ -1253,6 +1261,47 @@ mod tests {
         end_rx.recv().unwrap();
         assert_eq!(RAN.load(Ordering::SeqCst), 2);
         assert_eq!(MOST.load(Ordering::SeqCst), 1);
+    }
+
+    /// The tests of one binary run many daemons in one process, and each one's first task has
+    /// the same number: each daemon's directory must still go. Ordered by channels, not by time.
+    #[test]
+    fn two_daemons_with_the_same_task_number_both_remove_their_directory() {
+        use std::sync::mpsc::channel;
+        let daemon = |root: &Path| {
+            Daemon::start(crate::config::DaemonConfig::new(
+                root.join("d"),
+                root.join("c"),
+                PathBuf::from("/usr/bin/false"),
+                PathBuf::from("/usr/bin/false"),
+            ))
+            .unwrap()
+        };
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (daemon(a.path()), daemon(b.path()));
+        let (dir_a, dir_b) = (own_dir(&a, 0), own_dir(&b, 0));
+        // Hold the lane, so neither removal can finish before the other is asked for.
+        let (go_tx, go_rx) = channel::<()>();
+        let (started_tx, started_rx) = channel::<()>();
+        in_background("test-hold-own".into(), move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        });
+        started_rx.recv().unwrap();
+        remove_own_in_background(&a, 0);
+        remove_own_in_background(&b, 0);
+        go_tx.send(()).unwrap();
+        // A removal leaves `BUSY` when it is done, so none left means all that were taken ran.
+        while BUSY
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| n.starts_with("own-cache-"))
+        {
+            std::thread::yield_now();
+        }
+        let left = (Path::new(&dir_a).exists(), Path::new(&dir_b).exists());
+        assert_eq!(left, (false, false), "a removal was dropped as a repeat");
     }
 
     fn repo() -> PathBuf {

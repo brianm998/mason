@@ -766,6 +766,23 @@ fn proposed_imports_are_never_refused_by_a_limit_and_leave_no_alert() {
 }
 
 #[test]
+fn an_owner_issue_is_imported_past_a_self_cap_that_refuses_an_outside_one() {
+    let (_s, d, pid) = world_with(&format!(
+        "{}[self]\nmax_open = 50\nper_week = 1\n",
+        tracker_section("queued", "")
+    ));
+    let items = [
+        item(32, "outside", "stranger", &["mason"]),
+        item(33, "second outside", "stranger", &["mason"]),
+        item(31, "owner issue", LOGIN, &[]),
+    ];
+    let sum = sync_items(&d, pid, "mason", &items);
+    assert_eq!((sum.imported, sum.refused), (2, 1), "{sum:?}");
+    assert_eq!(task_for(&d, 31).unwrap().trust, TrustSource::Owner);
+    assert!(task_for(&d, 33).is_none());
+}
+
+#[test]
 fn a_limit_refusal_raises_an_alert_naming_the_issues_and_clears_when_they_import() {
     let (_s, d, pid) = world_with(&format!(
         "{}[self]\nmax_open = 3\n",

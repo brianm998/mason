@@ -1595,6 +1595,30 @@ const STEPS: &[&str] = &[
     // the run attempts it asked to rerun (`run:attempt,...`). Additive.
     "ALTER TABLE batch_ci ADD COLUMN reruns INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE batch_ci ADD COLUMN asked TEXT NOT NULL DEFAULT '';",
+    // (#3878) How each post-land run ended: its batches (ids, comma separated; empty for an
+    // outside push), the tip, the kind of run and the outcome with its reason. Additive.
+    "CREATE TABLE postland_runs (
+         project TEXT NOT NULL,
+         batches TEXT NOT NULL,
+         tip     TEXT NOT NULL,
+         kind    TEXT NOT NULL,
+         outcome TEXT NOT NULL,
+         detail  TEXT NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX postland_runs_at ON postland_runs(at_ms);",
+    // (#3877) How runs of a suite ended on each host, so placement can leave out a host whose
+    // first runs are red: `outcome` 0 green, 1 red then passed on rerun, 2 red; `first` 0 for a
+    // rerun, bisect half or base run (only their greens are kept). Additive.
+    "CREATE TABLE first_runs (
+         project TEXT NOT NULL,
+         suite   TEXT NOT NULL,
+         host    TEXT NOT NULL,
+         outcome INTEGER NOT NULL,
+         first   INTEGER NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX first_runs_key ON first_runs(project, suite, host, at_ms);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

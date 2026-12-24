@@ -16,7 +16,8 @@
 
 use mason_adapter_api::release_provider::{
     classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
-    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunRef, Visibility, NEVER_GOT_A_RUNNER,
+    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunRef, RunState, Visibility,
+    NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
@@ -27,6 +28,7 @@ use mason_releases::{BranchModel, Plan, Train};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use super::alerts::RETRY_MARK;
 
 /// Where the events go and where the runner reads its state back from.
 pub trait Ledger: Send + Sync {
@@ -68,9 +70,13 @@ pub trait Host: Send + Sync {
     fn ci_pause(&self) {
         std::thread::sleep(Duration::from_secs(60));
     }
-    /// Before the second automatic rerun of jobs that never got a runner. Tests override it.
-    fn rerun_pause(&self) -> Duration {
-        Duration::from_secs(300)
+    /// The wall clock the wait for a GitHub runner is measured on, in ms. Tests override it.
+    fn now_ms(&self) -> u64 {
+        crate::daemon::now_ms()
+    }
+    /// One tick of a pause between reruns of jobs that never got a runner. Tests override it.
+    fn rest(&self, tick: Duration) {
+        std::thread::sleep(tick);
     }
     /// The first secret the train lists that is missing (#1694's check), as text.
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
@@ -258,19 +264,71 @@ pub struct Runner {
 
 /// Polls of "no CI runs on it" (a sha just landed) before the wait gives up on runs appearing.
 const NO_RUNS_POLLS: u32 = 5;
-/// Reruns of jobs that never got a runner the runner asks for by itself, per provider run
-/// (task 3734). Counted by the run's attempt number, so a restart neither repeats nor forgets one.
-const AUTO_RERUNS: u32 = 2;
+/// Minutes before each rerun of jobs that never got a runner (task 3822): the first is asked
+/// for at once, and every one past the end of the list waits as long as the last.
+const RERUN_PAUSES_MIN: [u64; 5] = [0, 5, 10, 20, 30];
+const MINUTE_MS: u64 = 60_000;
 // Entries of a build's run list that outlive a restart (its notes keep only the last line).
 /// An automatic rerun was asked for: `<run id> attempt <n>`.
 const RERUN_MARK: &str = "auto-rerun";
 /// The owner asked to cancel: the build is not rerun.
 const CANCEL_MARK: &str = "cancel-asked";
-/// The owner retried into the same run: an earlier cancel no longer counts.
-const RETRY_MARK: &str = "owner-retry";
+/// When the window for a runner opened, in ms. An owner retry opens a new one.
+const WINDOW_MARK: &str = "runner-wait-since";
+/// When the rerun for an attempt is due: `<attempt> <ms>`.
+const DUE_MARK: &str = "runner-wait-next";
+/// What the build says while it waits for a runner; empty once it no longer does.
+const WAITING_MARK: &str = "runner-waiting";
 
 fn rerun_mark(run: &str, attempt: u32) -> RunRef {
     RunRef(format!("{run} attempt {attempt}"))
+}
+
+/// The open window for a runner: its place in the run list and when it opened.
+fn window_of(r: &BuildRecord) -> Option<(usize, u64)> {
+    let last = |step| r.runs.iter().rposition(|x| x.step == step);
+    let at = last(WINDOW_MARK).filter(|at| Some(*at) > last(RETRY_MARK))?;
+    Some((at, r.runs[at].run_id.parse().ok()?))
+}
+
+/// The reruns asked for since the run list's entry `from`: the most of any one provider run.
+fn reruns_since(r: &BuildRecord, from: usize) -> usize {
+    let ids: Vec<&str> = r.runs[from..]
+        .iter()
+        .filter(|x| x.step == RERUN_MARK)
+        .filter_map(|x| x.run_id.split_once(" attempt ").map(|(id, _)| id))
+        .collect();
+    ids.iter()
+        .map(|id| ids.iter().filter(|x| *x == id).count())
+        .max()
+        .unwrap_or(0)
+}
+
+/// `Waiting for a GitHub runner: …`, while the build does.
+pub fn waiting_for_runner(r: &BuildRecord) -> Option<&str> {
+    if r.finished() {
+        return None;
+    }
+    let last = |step| r.runs.iter().rposition(|x| x.step == step);
+    let at = last(WAITING_MARK).filter(|at| Some(*at) > last(RETRY_MARK))?;
+    Some(r.runs[at].run_id.as_str()).filter(|s| !s.is_empty())
+}
+
+/// The reason a step shows: its own, or, for the running `build` step, what it waits for.
+pub(super) fn step_reason(r: &BuildRecord, s: &ReleaseStep) -> String {
+    match waiting_for_runner(r) {
+        Some(w) if s.name == "build" && s.state == ReleaseStepState::Started => w.to_string(),
+        _ => s.reason.clone(),
+    }
+}
+
+/// `12 h`, `90 min` as `1 h 30 min`, `45 min`.
+fn span_of(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
 }
 
 fn cancel_on_record(r: &BuildRecord) -> bool {
@@ -286,6 +344,15 @@ enum AfterRed {
     Unread,
     /// Every failed job never got a runner: their names, and the runs with their attempts.
     Runnerless(String, Vec<(String, u32)>),
+}
+
+/// What [`Runner::runner_wait`] calls for.
+enum Next {
+    GiveUp(String),
+    /// Pause until then, on the host's clock.
+    Rest(u64),
+    /// Ask now, then say this.
+    Rerun(String),
 }
 
 /// A reading worth asking again: runs still going or being rerun, none yet, or a question a
@@ -1037,6 +1104,112 @@ impl Runner {
         AfterRed::Runnerless(names.join(", "), runs)
     }
 
+    /// What the window for a runner calls for now that attempt `attempt` of the jobs `names`
+    /// ended with none: a rerun, a pause (recorded, and said) or the end (task 3822).
+    fn runner_wait(
+        &self,
+        job: &Job,
+        build: u64,
+        r: &BuildRecord,
+        names: &str,
+        attempt: u32,
+    ) -> Result<Next, RunError> {
+        let max = job.train.runner_wait.max_minutes;
+        if max == 0 {
+            return Ok(Next::GiveUp(format!(
+                "{names} {NEVER_GOT_A_RUNNER}, on attempt {attempt}"
+            )));
+        }
+        let now = self.host.now_ms();
+        let (from, since) = match window_of(r) {
+            Some(w) => w,
+            None => {
+                self.attach(r, WINDOW_MARK, &RunRef(now.to_string()))?;
+                (r.runs.len(), now)
+            }
+        };
+        let asked_before = reruns_since(r, from);
+        let end = since + u64::from(max) * MINUTE_MS;
+        let next = attempt + 1;
+        // A pause begun before a restart ends when it would have.
+        let recorded = r.runs[from..]
+            .iter()
+            .filter(|x| x.step == DUE_MARK)
+            .filter_map(|x| x.run_id.split_once(' '))
+            .find(|(n, _)| n.parse() == Ok(next))
+            .and_then(|(_, ms)| ms.parse::<u64>().ok());
+        let pause = RERUN_PAUSES_MIN[asked_before.min(RERUN_PAUSES_MIN.len() - 1)];
+        let due = recorded.unwrap_or(now + pause * MINUTE_MS);
+        // No rerun is asked for after the window.
+        let closed = due.max(now) > end;
+        if closed && now >= end {
+            return Ok(Next::GiveUp(format!(
+                "{names} {NEVER_GOT_A_RUNNER} in {}, {} attempts",
+                span_of(max),
+                asked_before + 1
+            )));
+        }
+        let until = mason_core::local_time::hm(end, crate::localtime::offset_min_at(end));
+        let waiting =
+            format!("Waiting for a GitHub runner: {names} (attempt {next}, until {until})");
+        if !closed && due <= now {
+            return Ok(Next::Rerun(waiting));
+        }
+        if !closed && recorded.is_none() {
+            self.attach(r, DUE_MARK, &RunRef(format!("{next} {due}")))?;
+        }
+        self.say_waiting(job, build, &waiting)?;
+        Ok(Next::Rest(if closed { end } else { due }))
+    }
+
+    /// Record what the build says while it waits for a runner, when that changes; `""` ends it.
+    fn say_waiting(&self, job: &Job, build: u64, text: &str) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        if waiting_for_runner(&r).unwrap_or("") == text {
+            return Ok(());
+        }
+        self.attach(&r, WAITING_MARK, &RunRef(text.into()))?;
+        if !text.is_empty() {
+            self.note(&r, &[text.to_string()])
+                .map_err(|s| infra(s.reason))?;
+        }
+        Ok(())
+    }
+
+    /// End the wait when every job it names is past `Pending`.
+    fn stop_waiting(&self, job: &Job, build: u64, run: &RunRef) -> Result<(), RunError> {
+        let r = self.record(job, build)?;
+        let Some(said) = waiting_for_runner(&r) else {
+            return Ok(());
+        };
+        let Ok(seen) = self.provider.poll(run) else {
+            return Ok(());
+        };
+        // A job is `<workflow> / <name>`.
+        let mut named = seen
+            .jobs
+            .iter()
+            .filter(|j| said.contains(j.name.split_once(" / ").map_or(&*j.name, |x| x.1)))
+            .peekable();
+        if named.peek().is_some() && named.all(|j| j.state != RunState::Pending) {
+            self.say_waiting(job, build, "")?;
+        }
+        Ok(())
+    }
+
+    /// The run's failed jobs and why, as far as the provider knows: `name: reason; ...`.
+    fn failed_jobs(&self, run: &RunRef) -> Option<String> {
+        let failures = self.provider.failures(run).ok()??;
+        let mut jobs: Vec<String> = vec![];
+        for j in failures.runs.iter().flat_map(|x| &x.failed) {
+            let job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        (!jobs.is_empty()).then(|| jobs.join("; "))
+    }
+
     /// Every run a rerun was asked for is on a higher attempt than it was.
     fn rerun_seen(&self, run: &RunRef, awaiting: &[(String, u32)]) -> bool {
         let Ok(Some(f)) = self.provider.failures(run) else {
@@ -1124,10 +1297,22 @@ impl Runner {
         // The runs a rerun was asked for, with the attempt each was on: until the provider
         // shows a higher one, the ended state it reports is the old attempt's.
         let mut awaiting: Vec<(String, u32)> = vec![];
-        let mut paused: Option<Instant> = None;
+        // In a pause between reruns: when it ends, on the host's clock.
+        let mut rest_until: Option<u64> = None;
         // The jobs that never got a runner and were not rerun, for the recorded reason.
         let mut runnerless: Option<String> = None;
         let evidence = loop {
+            // Nothing is asked of the provider during a pause; a cancel ends it at once.
+            if let Some(until) = rest_until {
+                if !self.locks.cancel_asked(&key) && self.host.now_ms() < until {
+                    // A pause is not time the build had to end in.
+                    started = Instant::now();
+                    (self.hook)("resting");
+                    self.host.rest(self.poll);
+                    continue;
+                }
+                rest_until = None;
+            }
             (self.hook)("polling");
             if !cancel_sent && self.locks.cancel_asked(&key) {
                 let sent = self.provider.cancel(&run);
@@ -1164,19 +1349,22 @@ impl Runner {
                                 if runs.iter().all(asked) {
                                     // Asked before a restart, and not yet shown.
                                     awaiting = runs;
-                                } else if attempt > AUTO_RERUNS {
-                                    runnerless = Some(format!(
-                                        "{names} {NEVER_GOT_A_RUNNER}, on attempt {attempt}"
-                                    ));
-                                    e.run = RunEnd::Failed;
-                                    break e;
-                                } else if attempt > 1
-                                    && paused.get_or_insert_with(Instant::now).elapsed()
-                                        < self.host.rerun_pause()
-                                {
-                                    std::thread::sleep(self.poll);
-                                    continue;
                                 } else {
+                                    let next = self
+                                        .runner_wait(job, build, &now, &names, attempt)
+                                        .map_err(|e| unconfirmed(e.to_string()))?;
+                                    let waiting = match next {
+                                        Next::GiveUp(why) => {
+                                            runnerless = Some(why);
+                                            e.run = RunEnd::Failed;
+                                            break e;
+                                        }
+                                        Next::Rest(until) => {
+                                            rest_until = Some(until);
+                                            continue;
+                                        }
+                                        Next::Rerun(waiting) => waiting,
+                                    };
                                     match self.provider.rerun_failed(&run) {
                                         Ok(new) => {
                                             for (id, was) in &runs {
@@ -1201,8 +1389,9 @@ impl Runner {
                                                     .map_err(|e| unconfirmed(e.to_string()))?;
                                                 run = new;
                                             }
+                                            self.say_waiting(job, build, &waiting)
+                                                .map_err(|e| unconfirmed(e.to_string()))?;
                                             awaiting = runs;
-                                            paused = None;
                                             started = Instant::now();
                                         }
                                         Err(err) => {
@@ -1218,7 +1407,10 @@ impl Runner {
                             }
                         }
                     }
-                    Ok(_) => {}
+                    // The attempt is going: once its jobs have a runner it no longer waits.
+                    Ok(_) => self
+                        .stop_waiting(job, build, &run)
+                        .map_err(|e| unconfirmed(e.to_string()))?,
                     Err(e) if e.kind == ErrorKind::NotFound => {
                         let why = format!("the provider no longer knows the run: {e}");
                         fail("build", &why)?;
@@ -1253,6 +1445,10 @@ impl Runner {
             let mut why = format!("the build run ended {:?}", evidence.run);
             if let Some(jobs) = &runnerless {
                 why = format!("{why}: {jobs}");
+            } else if evidence.run == RunEnd::Failed {
+                if let Some(jobs) = self.failed_jobs(&run) {
+                    why = format!("{why}: {jobs}");
+                }
             }
             fail("build", &why)?;
             return Err(stop(why));

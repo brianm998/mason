@@ -2914,6 +2914,29 @@ message ProviderMeasured {
 message ProviderStats {
   uint32 days = 1;
   repeated ProviderMeasured providers = 2;
+  repeated ProviderGroup groups = 3; // by project, account, model and effort; /provider/stats only
+}
+
+// Task 3794: one (project, account, model, effort) group. A task counts for the group of its
+// first develop session, so a later escalation takes no credit and no blame. Not a controlled
+// comparison: the stronger models get the last rounds and the harder tasks.
+message ProviderGroup {
+  string project = 1;
+  string account = 2;
+  string model = 3;   // the reported name, else the asked one; "unknown" when neither is known
+  string effort = 4;  // "default": the CLI's own
+  uint32 tasks = 5;
+  uint32 landed = 6;
+  uint32 first_test_green = 7; // of tasks, the first green-or-red test outcome was green
+  uint32 first_try = 8;
+  uint32 red_checks = 9;
+  uint32 review_rejections = 10;
+  bool has_mean_develop = 11;
+  uint64 mean_develop_ms = 12;  // develop session time per task, all its rounds
+  bool has_tokens_per_landed = 13;
+  uint64 tokens_per_landed = 14; // input + output of the landed tasks' steps / landed
+  bool has_cost_per_landed = 15;
+  double cost_per_landed_usd = 16;
 }
 
 // One limit window. A window reported without a percentage has
