@@ -100,13 +100,11 @@ fn agent(edit: &str) -> Value {
 }
 
 /// The batch of two is red in lint only when both halves are there. The first fix attempt is
-/// refused by the gate (it deletes a test) and leaves the second error behind. The search then
-/// splits the batch: the clean half lands, and the other, run again on top of it (the base moved
-/// since its probe), is red and goes back to its task. The lint red of that half is not tried a
-/// second time, because nothing is left of the batch to repair (the signature itself, a
+/// refused by the gate (it deletes a test), which ends the hunt (#3555): no member alone is named
+/// by the lint files, so both go back, and no second attempt is made (the signature itself, a
 /// different error being a different red, is pinned by the `fixagent` unit tests).
 #[test]
-fn a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_without_a_second_attempt() {
+fn a_refused_fix_of_a_lint_red_sends_both_suspects_back_without_a_second_attempt() {
     let marker = std::env::temp_dir().join(format!("lint-sig-{}", std::process::id()));
     let _ = std::fs::remove_file(&marker);
     let turns = vec![
@@ -134,11 +132,11 @@ fn a_refused_fix_of_a_lint_red_lands_the_clean_half_and_sends_the_other_back_wit
             .any(|e| matches!(&e.event.kind, EventKind::SentBack { task, .. } if *task == t))
     };
     wait_for("the first fix attempt", 120, || !runs().is_empty());
-    wait_for("the clean half to land", 240, || w.landed(a));
-    wait_for("the other half to be sent back", 240, || sent_back(b));
+    wait_for("both suspects to be sent back", 240, || sent_back(a) && sent_back(b));
     let runs = runs();
-    assert_eq!(runs.len(), 1, "one attempt, none for the half sent back: {runs:?}");
+    assert_eq!(runs.len(), 1, "one attempt, none after the refusal: {runs:?}");
     assert_eq!(runs[0]["outcome"], "refused by gate", "{runs:?}");
-    assert!(!w.landed(b), "the half that breaks lint on top of the other stays out");
+    assert!(!w.landed(a), "a suspect stays out");
+    assert!(!w.landed(b), "a suspect stays out");
     let _ = std::fs::remove_file(&marker);
 }

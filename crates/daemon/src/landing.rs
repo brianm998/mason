@@ -982,6 +982,8 @@ impl State {
 /// The landing queues of every project.
 #[derive(Default)]
 pub struct Landing {
+    /// Added to the clock a batch's cause hunt is timed on (tests only move it).
+    cause_skew_ms: std::sync::atomic::AtomicU64,
     m: Mutex<State>,
     cv: Condvar,
     /// Each batch's live CI, for the landing view (records only).
@@ -1400,6 +1402,32 @@ impl Landing {
 
     pub fn running_batches(&self, p: ProjectId) -> usize {
         self.lock().running.get(&p).map_or(0, Vec::len)
+    }
+
+    /// The running batches that went red and left the line (#3022): nothing waits behind them.
+    pub(crate) fn red_batches(&self, p: ProjectId) -> Vec<u64> {
+        let g = self.lock();
+        g.running.get(&p).map_or_else(Vec::new, |r| {
+            r.iter()
+                .filter(|r| g.searching.contains(&(Arc::as_ptr(&r.link) as usize)))
+                .map(|r| r.link.batch.load(std::sync::atomic::Ordering::SeqCst))
+                .collect()
+        })
+    }
+
+    fn cause_now_ms(&self, d: &Daemon) -> u64 {
+        d.started.elapsed().as_millis() as u64
+            + self
+                .cause_skew_ms
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test seam: move the clock `on_red.cause_cap` is measured on forward by `by`.
+    pub fn advance_cause_clock(&self, by: Duration) {
+        self.cause_skew_ms.fetch_add(
+            by.as_millis() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     /// The project's speculative window and its recent outcomes, with the cap `max`.
@@ -3516,8 +3544,23 @@ fn queue_wait_text(d: &Daemon, pid: ProjectId, w: &Wait) -> String {
         .filter(|b| b.finished_at.is_none())
         .map(|b| (b.id, b.phase))
         .collect();
-    match blocking_batch(&open) {
-        Some((id, phase)) => format!("behind batch #{id} ({phase})"),
+    wait_text(&open, &d.landing.red_batches(pid))
+}
+
+/// The wait of a queued task, given the unfinished batches and those of them that are red.
+fn wait_text(open: &[(u64, String)], red: &[u64]) -> String {
+    let holding: Vec<(u64, String)> = open
+        .iter()
+        .filter(|(id, _)| !red.contains(id))
+        .cloned()
+        .collect();
+    if let Some((id, phase)) = blocking_batch(&holding) {
+        return format!("behind batch #{id} ({phase})");
+    }
+    match red.iter().filter(|id| **id != 0).min() {
+        Some(id) => {
+            format!("waiting for the batch window (red batch #{id} is searched beside it)")
+        }
         None => "waiting for the batch window".into(),
     }
 }
@@ -3967,12 +4010,15 @@ fn difficult_of(
                     || p.semantic_pairs()
                         .iter()
                         .any(|(a, b, _)| *a == task || *b == task),
-                p.apart_of(task).len(),
+                p.apart_of(task)
+                    .iter()
+                    .map(|o| p.base_conflict(*o).is_some())
+                    .collect::<Vec<_>>(),
             ),
-            None => (None, false, 0),
+            None => (None, false, vec![]),
         }
     };
-    plan::difficult_reason(base.as_deref(), semantic, conflicting, files, &cfg.hotspots)
+    plan::difficult_reason(base.as_deref(), semantic, &conflicting, files, &cfg.hotspots)
 }
 
 /// Say on each difficult waiting task why it is, and whether its conflict with the base is
@@ -6026,6 +6072,49 @@ fn start(
 /// How often a stacked batch looks at the batch ahead of it.
 const STACK_POLL: Duration = Duration::from_millis(100);
 
+/// The time a batch's cause hunt has had (`on_red.cause_cap`, decision 3594).
+#[derive(Default)]
+struct CauseHunt {
+    /// When the batch first went red, on the cause clock ([`Landing::cause_now_ms`]).
+    since_ms: Mutex<Option<u64>>,
+    /// The batch is in its red ladder: past the cap, what it runs stops.
+    hunting: std::sync::atomic::AtomicBool,
+}
+
+impl CauseHunt {
+    fn start(&self, d: &Daemon) {
+        self.since_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| d.landing.cause_now_ms(d));
+        self.hunting
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn pause(&self) {
+        self.hunting
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn over(&self, d: &Daemon, cap: Duration) -> bool {
+        self.hunting.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .since_ms
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|t| {
+                    u128::from(d.landing.cause_now_ms(d).saturating_sub(t)) >= cap.as_millis()
+                })
+    }
+}
+
+fn cap_why(cap: Duration) -> String {
+    format!(
+        "the cause of the red was not found within {} s (on_red.cause_cap)",
+        cap.as_secs()
+    )
+}
+
 /// Clears a batch's slot in `running` when its thread ends, however it ends.
 struct SlotGuard {
     d: Arc<Daemon>,
@@ -6308,6 +6397,8 @@ impl Runner {
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
+                    hunt: Default::default(),
+                    gate_refused: Default::default(),
                     lint_clean_at: Mutex::new(None),
                     windows_clean_at: Mutex::new(None),
                     host,
@@ -6454,6 +6545,10 @@ struct Runner {
     /// A split stopped before it had an answer because an update is waiting (it is read and
     /// cleared by [`Runner::pin_cut`]); an answer it did reach is settled first (#2014).
     pin_cut: std::sync::atomic::AtomicBool,
+    /// The clock of the cause hunt (`on_red.cause_cap`).
+    hunt: Arc<CauseHunt>,
+    /// The fix-forward's commit was refused by a gate: the hunt ends.
+    gate_refused: std::sync::atomic::AtomicBool,
     /// The commit the lint tier last ran clean on, every suite of it run to the end (R9): what
     /// `mason/lint` may be posted for.
     lint_clean_at: Mutex<Option<String>>,
@@ -7440,6 +7535,8 @@ impl Runner {
         let mut fix_attempts = 0;
         // What a resolver edited outside its conflict (task 2393) stays in the closing note.
         let mut outside_note = String::new();
+        // A gate refused the fix-forward: nothing more is run to find the cause.
+        let mut hunt_over: Option<String> = None;
         // What the round that split a red batch leaves for the next one (#2262).
         let mut carry: Option<SplitCarry> = None;
         // What the last such round's re-check ran, or why it ran the whole pick, for the note.
@@ -7538,6 +7635,7 @@ impl Runner {
             {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
+            self.hunt.pause();
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
             if rounds == 1 {
@@ -8403,6 +8501,7 @@ impl Runner {
                 };
             }
             if !vr.green {
+                self.hunt.start(d);
                 self.step(StepId::FindingCause);
                 self.point("batch_red");
                 self.record(
@@ -8429,6 +8528,64 @@ impl Runner {
                 );
                 // The red ladder.
                 let mut resolved = false;
+                // What the ladder's blame has narrowed the red to, while it is not proven.
+                let mut suspects: Option<Vec<u64>> = None;
+                // The hunt is over with no proven culprit (#3555): the suspects go back with
+                // the evidence, the batch ends, and the others land in the next one.
+                macro_rules! end_hunt {
+                    ($l:lifetime, $why:expr) => {{
+                        let why: String = $why;
+                        self.hunt.pause();
+                        self.yielded
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        let mut mine: Vec<u64> = active
+                            .iter()
+                            .map(|t| t.id)
+                            .filter(|t| suspects.as_ref().is_none_or(|s| s.contains(t)))
+                            .collect();
+                        if mine.is_empty() {
+                            mine = active.iter().map(|t| t.id).collect();
+                        }
+                        let failing = vr
+                            .failing
+                            .iter()
+                            .flat_map(|(s, t)| t.iter().map(move |t| format!("{s}: {t}")))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let before = parked.len();
+                        self.park(&mut parked, &mut active, &mine, batch_id, &vr);
+                        for p in &mut parked[before..] {
+                            p.reason.push_str(&format!("; {why}"));
+                            p.feedback.push_str(&format!(
+                                "\n\nWhy you were sent back: {why}. You were among the suspects.\n{failing}"
+                            ));
+                        }
+                        let named = |ids: &[u64]| {
+                            ids.iter()
+                                .map(|t| format!("#{t}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        note = format!("{why}: {} sent back", named(&mine));
+                        let rest: Vec<u64> = active.iter().map(|t| t.id).collect();
+                        if !rest.is_empty() {
+                            note = format!("{note}; {} land in the next batch", named(&rest));
+                        }
+                        for id in rest {
+                            deferred.push(id);
+                            deferred_why.insert(id, why.clone());
+                        }
+                        self.say(&format!("batch #{batch_id}: {note}"));
+                        break $l Ok(());
+                    }};
+                }
+                macro_rules! capped {
+                    ($l:lifetime) => {
+                        if self.cap_hit() {
+                            end_hunt!($l, cap_why(self.cfg.cause_cap));
+                        }
+                    };
+                }
                 // A red own test names its task: that one goes back, before any other rung
                 // (decision 3472).
                 let own = std::mem::take(
@@ -8475,7 +8632,7 @@ impl Runner {
                 let floor = self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst);
                 if floor {
                     let failed: Vec<String> = vr.failed.iter().cloned().collect();
-                    match self.base_builds(
+                    let base = self.base_builds(
                         &def,
                         &failed,
                         &int_wt,
@@ -8483,7 +8640,9 @@ impl Runner {
                         &asm.head,
                         &log_dir,
                         &format!("b{batch_id}-r{rounds}-base"),
-                    ) {
+                    );
+                    capped!('outer);
+                    match base {
                         Ok(Some(why)) => {
                             let why = format!("batch #{batch_id}: {why}");
                             self.d.landing.raise(
@@ -8646,11 +8805,18 @@ impl Runner {
                 ladder.insert(shortcut, None);
                 for step in ladder {
                     race_win!('outer);
+                    capped!('outer);
+                    // After a refused repair only the blame that runs nothing is left.
+                    if hunt_over.is_some() && step.is_some() {
+                        break;
+                    }
                     let Some(rung) = step else {
                         // s213: a red confined to CI jobs that map to local suites is searched for
                         // locally. CI still has the last word: the next round verifies the remaining
                         // union through it once.
-                        if !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst) {
+                        if hunt_over.is_none()
+                            && !self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             if let Some(mapped) = self.local_suites(&def, &vr.failed) {
                                 let jobs: Vec<String> = vr.failed.iter().cloned().collect();
                                 let jobs_list = jobs.join(", ");
@@ -8683,6 +8849,7 @@ impl Runner {
                                     &whole.test_report,
                                     TestRun::Round,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -8721,6 +8888,7 @@ impl Runner {
                                     None,
                                     None,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -8771,6 +8939,7 @@ impl Runner {
                             &format!("b{batch_id}-r{rounds}-lintblame"),
                             floor,
                         ) {
+                            capped!('outer);
                             let text = self.ev.lint_text
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -8906,6 +9075,7 @@ impl Runner {
                         let at_base = self.red_at_base_alone(
                             &def, &batch, &lock, &failed, &log_dir, batch_id, rounds,
                         );
+                        capped!('outer);
                         if let Some(e) = self.take_service_error() {
                             break 'outer Err(e);
                         }
@@ -9023,6 +9193,7 @@ impl Runner {
                                 &log_dir,
                                 &format!("b{batch_id}-r{rounds}x"),
                             );
+                            capped!('outer);
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
@@ -9132,6 +9303,7 @@ impl Runner {
                                 None,
                                 None,
                             );
+                            capped!('outer);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -9190,6 +9362,7 @@ impl Runner {
                             else {
                                 continue;
                             };
+                            capped!('outer);
                             let blamed: Vec<u64> = authors.keys().copied().collect();
                             for (task, found) in &authors {
                                 let mut mine = BTreeMap::<String, Vec<String>>::new();
@@ -9305,6 +9478,7 @@ impl Runner {
                                     &r1.test_report,
                                     TestRun::Rerun,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -9328,6 +9502,7 @@ impl Runner {
                                 &format!("b{batch_id}-r{rounds}"),
                                 &run_key,
                             );
+                            capped!('outer);
                             red_tests::record(&d.store, batch_id, &r2.test_report, TestRun::Rerun);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
@@ -9437,6 +9612,7 @@ impl Runner {
                                     &r.test_report,
                                     TestRun::Rerun,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -9534,6 +9710,7 @@ impl Runner {
                                     batch_id,
                                     rounds,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -9681,12 +9858,22 @@ impl Runner {
                                 // Failure of the verification service is handled by the original
                                 // ladder using the original red and its own service results.
                                 let _ = self.take_service_error();
+                                capped!('outer);
                                 if self.yield_now() {
                                     yield_batch!('outer);
                                 }
                             }
                             if resolved {
                                 break;
+                            }
+                            if self
+                                .gate_refused
+                                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                hunt_over = Some(
+                                    "the fix-forward was refused by a gate, which ends the search for the cause"
+                                        .to_string(),
+                                );
                             }
                         }
                         Rung::BlameByImpact => {
@@ -9732,6 +9919,7 @@ impl Runner {
                             // A subset that is green alone, or red on the base, leaves the
                             // search to the next rung over every task.
                             if !blamed.is_empty() && blamed.len() < active.len() {
+                                suspects = Some(blamed.clone());
                                 let sub: Vec<BatchTask> = active
                                     .iter()
                                     .filter(|t| blamed.contains(&t.id))
@@ -9762,6 +9950,7 @@ impl Runner {
                                     None,
                                     None,
                                 );
+                                capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
@@ -9895,6 +10084,7 @@ impl Runner {
                                 }),
                             );
                             active.retain(|t| !early_ids.contains(&t.id));
+                            capped!('outer);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
@@ -9990,6 +10180,12 @@ impl Runner {
                             }
                         }
                         Rung::Ask => break,
+                    }
+                }
+                if !resolved {
+                    capped!('outer);
+                    if let Some(why) = hunt_over.clone() {
+                        end_hunt!('outer, why);
                     }
                 }
                 if !resolved {
@@ -10677,6 +10873,7 @@ impl Runner {
             outcome = Ok(());
         }
 
+        self.hunt.pause();
         // A refused push is not the change's fault: hold landing, charge no failure.
         let refused = match &outcome {
             Err(why) => crate::ssh_keys::hold_if_refused(d, &p.id, why),
@@ -12399,9 +12596,12 @@ impl Runner {
             .filter(|w| self.member_tasks.contains(&w.task))
             .map(|w| (w.task, w.run))
             .collect();
+        let hunt = self.hunt.clone();
+        let cap = self.cfg.cause_cap;
         m.superseded = Some(Arc::new(move || {
             link.abandoned()
                 .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| hunt.over(&d, cap).then(|| cap_why(cap)))
                 .or_else(|| stack.as_ref().and_then(|s| s.lost()))
                 .or_else(|| {
                     let live: Vec<(TaskId, StepRunId)> = {
@@ -12488,6 +12688,11 @@ impl Runner {
         }
     }
 
+    /// Has the cause hunt of this batch had its time (`on_red.cause_cap`)?
+    fn cap_hit(&self) -> bool {
+        self.hunt.over(&self.d, self.cfg.cause_cap)
+    }
+
     /// Is a member forced while this batch is not a `force` one? Force does not spread: the
     /// batch stops where it is and queues its members again, and the forced one then lands
     /// alone in a batch of its own (#2391).
@@ -12497,8 +12702,10 @@ impl Runner {
 
     /// As [`Runner::forced`], without a member's departure.
     fn forced_other(&self) -> bool {
-        // An abandoned batch stops the same way, whatever its kind.
+        // An abandoned batch stops the same way, whatever its kind, and so does one whose
+        // cause hunt is out of time: nothing it runs from here counts.
         self.link.abandoned().is_some()
+            || self.cap_hit()
             || (self.kind != "force"
                 && (!self.forced_members().is_empty() || !self.land_now_split().is_empty()))
     }
@@ -14305,6 +14512,8 @@ impl Runner {
     fn stopped_check(&self) -> crate::hostedcheck::CheckOutcome {
         let why = if self.link.abandoned().is_some() {
             "abandoned by the owner: requeue"
+        } else if self.cap_hit() {
+            "the cause hunt is out of time (on_red.cause_cap)"
         } else if self.departed() {
             "a member left the batch (canceled or retried): the rest verify again"
         } else if !self.land_now_split().is_empty() {
@@ -17142,7 +17351,7 @@ impl Runner {
                 )),
             }
         };
-        let check = || -> Result<String, Failure> {
+        let gated = || -> Result<String, Failure> {
             let head = gate(
                 self.project(),
                 wt,
@@ -17160,6 +17369,14 @@ impl Runner {
                 return Err(Failure::Refused(format!("append-only path {path}: {why}")));
             }
             Ok(head)
+        };
+        let check = || {
+            gated().inspect_err(|f| {
+                if matches!(f, Failure::Refused(_)) {
+                    self.gate_refused
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
         };
         let timeout = self.cfg.fix_timeout;
         // The floor's base probe leaves HEAD detached. Attach it to this batch's own branch.
@@ -17202,6 +17419,7 @@ impl Runner {
             self.link
                 .abandoned()
                 .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| self.cap_hit().then(|| cap_why(self.cfg.cause_cap)))
                 .or_else(|| {
                     (self.forced() || self.land_now())
                         .then(|| "stopped by the owner (Force or Land now on a member)".to_string())
@@ -18096,6 +18314,7 @@ impl Runner {
         // The search must stop: an update is waiting, or the CI gave no answer.
         let halt = || {
             self.race_fix_won()
+                || self.cap_hit()
                 || self.pin_cut.load(std::sync::atomic::Ordering::SeqCst)
                 || self.ev.service_error
                     .lock()
@@ -18303,7 +18522,8 @@ impl Runner {
                     prefix: format!("{prefix}-r"),
                     wt: int_wt.to_path_buf(),
                 };
-                !execute(&job).green
+                // A run the cap stopped proves nothing.
+                !execute(&job).green || self.cap_hit()
             };
             let red_again: Option<&dyn Fn(&str) -> bool> =
                 (!lint_only).then_some(&rerun_r as &dyn Fn(&str) -> bool);
@@ -23401,6 +23621,20 @@ mod red_lane_plan_tests {
         let l = landing_with(running, &[]);
         l.seed_speculation(p, 2, &[]);
         assert!(l.stackable(p, 2, &Default::default()).is_none());
+    }
+
+    #[test]
+    fn the_wait_text_names_a_red_batch_as_searched_beside_the_queue() {
+        let open = vec![(7, "fixing".to_string()), (9, "verifying".to_string())];
+        assert_eq!(
+            super::wait_text(&open, &[7]),
+            "behind batch #9 (verifying)"
+        );
+        assert_eq!(
+            super::wait_text(&open[..1], &[7]),
+            "waiting for the batch window (red batch #7 is searched beside it)"
+        );
+        assert_eq!(super::wait_text(&[], &[]), "waiting for the batch window");
     }
 
     #[test]

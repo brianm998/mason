@@ -1658,12 +1658,167 @@ pub fn queued_move(
     let key = format!("{project} task {task:?} suite {}", suite.name);
     let record = move_record(d, &key);
     let (d, project) = (d.clone(), project.to_string());
-    Some(crate::remote::NodeMove::new(
+    let (why, ask) = (
+        why_no_unit(&d, &project, task, &suite),
+        landing_ask(&d, &project, &suite),
+    );
+    let mut m = crate::remote::NodeMove::new(
         key,
         Duration::from_secs(cfg.queued_move_after_s),
         record,
         Arc::new(move || reserve_node(&d, &project, task, &suite)),
-    ))
+    );
+    m.why = Some(why);
+    // A task's run keeps the rank of its task.
+    m.landing = task.is_none().then_some(ask);
+    Some(m)
+}
+
+/// Why [`reserve_node`] gives no unit now.
+fn why_no_unit(
+    d: &Arc<Daemon>,
+    project: &str,
+    task: Option<u64>,
+    suite: &mason_testing::Suite,
+) -> Arc<dyn Fn() -> String + Send + Sync> {
+    let (d, project, suite) = (d.clone(), project.to_string(), suite.clone());
+    Arc::new(
+        move || match crate::place::node_room_or_why(&d, &project, task, &suite) {
+            Ok(n) => format!("the unit of node {} was taken first", n.name),
+            Err(why) => why,
+        },
+    )
+}
+
+/// The task and rank a landing batch's run `id` asks as: its first task's, in the landing band
+/// (#3885). `None`: not a batch's run, or its post-land run, which keeps the rank it has.
+fn landing_rank(d: &Daemon, id: &str) -> Option<(mason_core::TaskId, mason_scheduler::Rank)> {
+    let batch = crate::sweep::parse_batch_host_id(id)?;
+    if id.split_once('-')?.1.starts_with("post") {
+        return None;
+    }
+    let first = d.store.batch(batch).ok().flatten().and_then(|b| {
+        let t = b.tasks.split(',').next()?.trim().parse().ok()?;
+        Some(mason_core::TaskId(t))
+    });
+    let ranked = first.and_then(|first| {
+        let t = d.world().ok()?.tasks.get(&first).cloned()?;
+        let def = d.current_def(t.project);
+        let step = def
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Landing)
+            .map_or_else(String::new, |s| s.name.clone());
+        Some((first, d.rank_for(&t, &def, &step).landing()))
+    });
+    Some(ranked.unwrap_or_else(|| {
+        let now = crate::daemon::now_ms();
+        (
+            mason_core::TaskId(0),
+            mason_scheduler::Rank::new(false, 0, 0, now, 0, false).landing(),
+        )
+    }))
+}
+
+fn landing_ask(
+    d: &Arc<Daemon>,
+    project: &str,
+    suite: &mason_testing::Suite,
+) -> crate::remote::LandingFn {
+    let (d, project, suite) = (d.clone(), project.to_string(), suite.clone());
+    Arc::new(move |run: &str| {
+        let (task, rank) = landing_rank(&d, run)?;
+        let run = run.to_string();
+        let free = {
+            let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
+            Box::new(move || {
+                crate::place::node_room_for(&d, &project, None, &suite).map(|n| n.nid)
+            })
+        };
+        let queue = {
+            let (d, project, suite) = (d.clone(), project.clone(), suite.clone());
+            Box::new(move || {
+                let room = crate::place::node_line_room(&d, &project, &suite)?;
+                crate::batch_suite::also_waits(&d.store, &run, &suite.name, &room.name);
+                tracing::info!(%run, node = %room.name, "queued on GitHub: also waiting for a unit of the node");
+                Ok(NodeLine::join(&d, &run, &suite.name, task, rank, room))
+            })
+        };
+        Some(crate::remote::LandingAsk { free, queue })
+    })
+}
+
+/// One request waiting for a node's unit on its own thread, so that the wait for GitHub goes on
+/// beside it (#3885). Dropping it takes the request out of the line, or gives the unit back.
+pub struct NodeLine {
+    pub nid: String,
+    name: String,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    got: Arc<std::sync::Mutex<Option<crate::sched::Lease>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NodeLine {
+    fn join(
+        d: &Arc<Daemon>,
+        run: &str,
+        suite: &str,
+        task: mason_core::TaskId,
+        rank: mason_scheduler::Rank,
+        room: crate::place::NodeRoom,
+    ) -> NodeLine {
+        let gone: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let got: Arc<std::sync::Mutex<Option<crate::sched::Lease>>> = Default::default();
+        let needs = crate::sched::needs_of(&crate::remote::node_units_of(&room.nid), None);
+        // "batch": the broker counts the unit as a landing's work.
+        let batch = run.split('-').next().unwrap_or(run);
+        let label = format!("batch {batch}: {suite} (queued on GitHub, waiting for a node)");
+        let thread = {
+            let (d, gone, got) = (d.clone(), gone.clone(), got.clone());
+            std::thread::spawn(move || {
+                let alive = || !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down();
+                if let Ok(lease) =
+                    d.broker
+                        .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
+                {
+                    *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                }
+            })
+        };
+        NodeLine {
+            nid: room.nid,
+            name: room.name,
+            gone,
+            got,
+            thread: Some(thread),
+        }
+    }
+
+    /// The unit, once granted.
+    pub fn take(&self) -> Option<crate::remote::Reserved> {
+        let lease = self.got.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(crate::remote::Reserved {
+            nid: self.nid.clone(),
+            name: self.name.clone(),
+            lease,
+            on_move: None,
+        })
+    }
+
+    /// The wait is over and there is no unit to take.
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+            && self.got.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+}
+
+impl Drop for NodeLine {
+    fn drop(&mut self) {
+        self.gone.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// The nodes that are up (paired, polled, not lost or incompatible), whatever a suite needs.
@@ -1774,6 +1929,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         alerts_for(&g.paired, &g.views, cfg.lost_after_polls)
     };
     out.extend(crate::node_fleet::alerts(d));
+    out.extend(red_alerts(d, &cfg));
     out
 }
 
@@ -2023,6 +2179,33 @@ fn rooms_inner(
             })
         })
         .collect();
+    let rooms = match key.as_deref() {
+        Some(k) if cfg.red_window > 0 => {
+            let github = remote.is_some() && suite.is_some_and(|x| x.github);
+            // Every usable node that covers the suite counts as another host, room or not.
+            let usable: Vec<(String, String)> = rows
+                .iter()
+                .filter(|r| {
+                    views.get(&r.nid).is_some_and(|v| {
+                        state_of(v, cfg.lost_after_polls).usable()
+                            && v.status.as_ref().is_some_and(|s| covers(s, suite))
+                    }) && !d.nodes.refused(&r.nid, project, k, now_ms())
+                })
+                .map(|r| (r.nid.clone(), r.name.clone()))
+                .collect();
+            rooms
+                .into_iter()
+                .filter(|r| match red_out(d, &cfg, project, k, &r.nid, &usable, github) {
+                    Some(out) if !red_tried(d, &cfg, project, k, &r.nid, &r.name) => {
+                        notes.push(crate::placetimes::red_text(k, &r.name, &out));
+                        false
+                    }
+                    _ => true,
+                })
+                .collect()
+        }
+        _ => rooms,
+    };
     let rooms = match (key.as_deref(), github_runs.as_ref()) {
         (Some(k), Some(gh)) => {
             // A busy GitHub pool queues a request for its units: that wait is GitHub's too.
@@ -2058,6 +2241,116 @@ fn rooms_inner(
         prefer_github,
         notes,
     }
+}
+
+/// [`crate::placetimes::red_verdict`] for `nid` from the store: `usable` are the usable nodes
+/// covering the suite as `(nid, name)`, `github` whether it may run there.
+fn red_out(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    usable: &[(String, String)],
+    github: bool,
+) -> Option<crate::placetimes::RedOut> {
+    let others: Vec<(String, Vec<crate::placetimes::FirstRun>)> = usable
+        .iter()
+        .filter(|(n, _)| n != nid)
+        .map(|(n, name)| (n.as_str(), name.as_str()))
+        .chain(github.then_some((crate::placetimes::GITHUB, "GitHub")))
+        .map(|(host, name)| {
+            (
+                name.to_string(),
+                crate::placetimes::first_runs(d, project, key, host),
+            )
+        })
+        .collect();
+    crate::placetimes::red_verdict(
+        &crate::placetimes::first_runs(d, project, key, nid),
+        &others,
+        red_rule(cfg),
+    )
+}
+
+pub(crate) fn red_rule(cfg: &crate::config::NodesCfg) -> crate::placetimes::RedRule {
+    crate::placetimes::RedRule {
+        window: cfg.red_window,
+        share_pct: cfg.red_share_pct,
+        retry_ms: cfg.red_retry_s.saturating_mul(1000),
+    }
+}
+
+/// May a node left out for red first runs take its one run now: the retry is due and no run of
+/// the suite is already on it.
+fn red_tried(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    name: &str,
+) -> bool {
+    let runs = crate::placetimes::first_runs(d, project, key, nid);
+    crate::placetimes::red_retry_due(&runs, now_ms(), red_rule(cfg))
+        && !crate::running::registered(&d.cfg.hosts_dir())
+            .iter()
+            .any(|r| {
+                r.project == project
+                    && r.name == key
+                    && matches!(&r.host, crate::running::Host::Node(n) if n == name)
+            })
+}
+
+/// One alert per node and suite whose red first runs keep it off the suite, as
+/// `(key, kind, text)`.
+fn red_alerts(d: &Daemon, cfg: &crate::config::NodesCfg) -> Vec<(String, String, String)> {
+    let (rows, views) = {
+        let g = d.nodes.lock();
+        (g.paired.clone(), g.views.clone())
+    };
+    let mut out = Vec::new();
+    for (project, key, host) in d.store.first_run_keys().unwrap_or_default() {
+        let Some(row) = rows.iter().find(|r| r.nid == host) else {
+            continue;
+        };
+        let Some(pid) = d.project_id_by_name(&project) else {
+            continue;
+        };
+        let def = d.current_def(pid);
+        let suite = def
+            .testing
+            .suites
+            .iter()
+            .find(|s| refusal_key(&s.name, &s.command) == key);
+        let Some(suite) = suite.filter(|_| cfg.allows(&project)) else {
+            continue;
+        };
+        let github = suite.github
+            && d.project(pid)
+                .is_some_and(|p| p.services.remote.is_some());
+        let usable: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| {
+                views.get(&r.nid).is_some_and(|v| {
+                    state_of(v, cfg.lost_after_polls).usable()
+                        && v.status.as_ref().is_some_and(|s| covers(s, Some(suite)))
+                })
+            })
+            .map(|r| (r.nid.clone(), r.name.clone()))
+            .collect();
+        if let Some(o) = red_out(d, cfg, &project, &key, &host, &usable, github) {
+            out.push((
+                format!("node:{host}:red:{project}:{key}"),
+                "node".to_string(),
+                format!(
+                    "{project}: {}",
+                    crate::placetimes::red_text(&key, &row.name, &o)
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// Every paired node as a [`crate::nodewait::Cand`] for a run of `suite_name` / `command`, with

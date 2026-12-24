@@ -108,7 +108,7 @@ token = "env:FAKE_GITHUB_TOKEN"
 interval_s = 300
 # Imports start proposed by default (since b14ad6a); this chain is meant to run.
 import_as = "queued"
-# The fixture's issues are written as this login; only a listed login is the owner's (decision 3579).
+# Without this the fixtures' issues count as an outsider's since SR-12 (decision 3579).
 owner_logins = ["$owner"]
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token

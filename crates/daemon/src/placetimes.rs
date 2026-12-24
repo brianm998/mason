@@ -218,6 +218,198 @@ pub fn without_slow_waiting(
     (kept, said)
 }
 
+/// How a run of a suite on a host ended (#3877).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Green,
+    /// Red, then green on the rerun: counts as red.
+    Rerun,
+    Red,
+}
+
+/// One run of a suite on a host; lists are newest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstRun {
+    pub end: End,
+    /// False for a rerun, bisect half or base run: only its green counts.
+    pub first: bool,
+    pub at_ms: u64,
+}
+
+/// The `[nodes] red_*` settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RedRule {
+    /// First runs a host is judged on; 0 leaves no host out.
+    pub window: usize,
+    /// The most red first runs, in percent, of a host another may be left out for.
+    pub share_pct: u32,
+    pub retry_ms: u64,
+}
+
+/// Red first runs out of those looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reds {
+    pub red: usize,
+    pub n: usize,
+}
+
+/// The red count of the newest `window` first runs (all of them when there are fewer). Pure.
+pub fn reds(runs: &[FirstRun], window: usize) -> Reds {
+    let last: Vec<&FirstRun> = runs.iter().filter(|r| r.first).take(window).collect();
+    Reds {
+        red: last.iter().filter(|r| r.end != End::Green).count(),
+        n: last.len(),
+    }
+}
+
+/// Why a node is left out for its red first runs: both figures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedOut {
+    pub node: Reds,
+    pub other: String,
+    pub other_reds: Reds,
+}
+
+/// Are the node's last `window` first runs all red while another usable host (`others`, by
+/// name) is red in at most the share of its last `window`? No host is judged on fewer runs, and
+/// with no other such host nothing is left out. Pure.
+pub fn red_verdict(
+    node: &[FirstRun],
+    others: &[(String, Vec<FirstRun>)],
+    rule: RedRule,
+) -> Option<RedOut> {
+    let full = |r: Reds| rule.window > 0 && r.n >= rule.window;
+    let mine = reds(node, rule.window);
+    if !full(mine) || mine.red < mine.n {
+        return None;
+    }
+    others
+        .iter()
+        .map(|(name, runs)| (name, reds(runs, rule.window)))
+        .filter(|(_, r)| full(*r) && r.red * 100 <= r.n * rule.share_pct as usize)
+        .min_by_key(|(_, r)| r.red)
+        .map(|(name, r)| RedOut {
+            node: mine,
+            other: name.clone(),
+            other_reds: r,
+        })
+}
+
+/// May a node that [`red_verdict`] names be tried with a run now: it has had a green of the
+/// suite since its newest first run, or that run is `retry_ms` old. Pure.
+pub fn red_retry_due(node: &[FirstRun], now: u64, rule: RedRule) -> bool {
+    let Some(newest) = node.iter().position(|r| r.first) else {
+        return true;
+    };
+    node[..newest].iter().any(|r| r.end == End::Green)
+        || now.saturating_sub(node[newest].at_ms) >= rule.retry_ms
+}
+
+/// The `where` line of a node left out for its red first runs.
+pub fn red_text(key: &str, node: &str, o: &RedOut) -> String {
+    format!(
+        "{key} was red on the first run in {} of the last {} runs on {node} ({} of {} on {}): kept off it",
+        o.node.red, o.node.n, o.other_reds.red, o.other_reds.n, o.other
+    )
+}
+
+/// Is `id_prefix` the id of a first run: a task's test step (`t<task>r<run>`) or a landing
+/// batch's round (`b<batch>-r<round>-<n>`)? Reruns, bisect halves, base runs and the other
+/// runs carry a further mark. Pure.
+pub fn is_first_run(id_prefix: &str) -> bool {
+    let num = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = id_prefix.strip_prefix('t') {
+        return rest.split_once('r').is_some_and(|(t, r)| num(t) && num(r));
+    }
+    let Some(rest) = id_prefix.strip_prefix('b') else {
+        return false;
+    };
+    let mut p = rest.split('-');
+    matches!(
+        (p.next(), p.next(), p.next(), p.next()),
+        (Some(b), Some(r), Some(n), None)
+            if num(b) && r.strip_prefix('r').is_some_and(num) && num(n)
+    )
+}
+
+/// The kept runs of `key` of `project` on `host`, newest first.
+pub fn first_runs(d: &Daemon, project: &str, key: &str, host: &str) -> Vec<FirstRun> {
+    d.store
+        .first_runs(project, key, host)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(o, first, at_ms)| FirstRun {
+            end: match o {
+                0 => End::Green,
+                1 => End::Rerun,
+                _ => End::Red,
+            },
+            first,
+            at_ms,
+        })
+        .collect()
+}
+
+/// Record how a run on `host` ended. A run that is no first run keeps only a green.
+pub fn record_end(d: &Daemon, project: &str, key: &str, host: &str, first: bool, end: End) {
+    if key.is_empty() || host == "local" || (!first && end != End::Green) {
+        return;
+    }
+    let outcome = match end {
+        End::Green => 0,
+        End::Rerun => 1,
+        End::Red => 2,
+    };
+    let _ = d
+        .store
+        .record_first_run(project, key, host, outcome, first, now_ms());
+}
+
+/// How a run of a suite ended, written when it goes out of scope. The first verdict counts;
+/// [`EndNote::rerun_passed`] and [`EndNote::void`] amend it.
+pub struct EndNote<'a> {
+    d: &'a Daemon,
+    project: String,
+    key: String,
+    first: bool,
+    got: Option<(String, End)>,
+}
+
+impl<'a> EndNote<'a> {
+    pub fn new(d: &'a Daemon, project: &str, key: &str, first: bool) -> Self {
+        EndNote {
+            d,
+            project: project.to_string(),
+            key: key.to_string(),
+            first,
+            got: None,
+        }
+    }
+
+    pub fn judged(&mut self, host: &str, end: End) {
+        self.got.get_or_insert_with(|| (host.to_string(), end));
+    }
+
+    pub fn rerun_passed(&mut self) {
+        if let Some((_, end @ End::Red)) = &mut self.got {
+            *end = End::Rerun;
+        }
+    }
+
+    /// The run said nothing of the host or the change (the machine or the network).
+    pub fn void(&mut self) {
+        self.got = None;
+    }
+}
+
+impl Drop for EndNote<'_> {
+    fn drop(&mut self) {
+        if let Some((host, end)) = self.got.take() {
+            record_end(self.d, &self.project, &self.key, &host, self.first, end);
+        }
+    }
+}
+
 /// How far a waiting run's expected finish must move before it is placed again, in percent of
 /// the finish it was placed on (#3143).
 pub const REPLACE_MARGIN_PCT: u64 = 25;
@@ -721,6 +913,90 @@ mod tests {
         assert_eq!(pool_wait_live_ms(false, &[], 0), 0);
         // A busy pool whose longest ended wait is longer than the open one keeps the median.
         assert_eq!(pool_wait_live_ms(true, &[10 * MIN; 3], MIN), 10 * MIN);
+    }
+
+    const RULE: RedRule = RedRule {
+        window: 8,
+        share_pct: 50,
+        retry_ms: 6 * 60 * MIN,
+    };
+
+    fn runs(ends: &[End]) -> Vec<FirstRun> {
+        ends.iter()
+            .enumerate()
+            .map(|(i, end)| FirstRun {
+                end: *end,
+                first: true,
+                at_ms: 1_000 * MIN - i as u64 * MIN,
+            })
+            .collect()
+    }
+
+    fn github(red: usize) -> Vec<(String, Vec<FirstRun>)> {
+        let mut e = vec![End::Red; red];
+        e.resize(8, End::Green);
+        vec![("GitHub".to_string(), runs(&e))]
+    }
+
+    #[test]
+    fn a_node_whose_first_runs_are_all_red_is_left_out_for_that_suite() {
+        let mut ends = vec![End::Red; 7];
+        ends.push(End::Rerun);
+        let node = runs(&ends);
+        let out = red_verdict(&node, &github(4), RULE).expect("left out");
+        assert_eq!(
+            red_text("cargo-workspace", "marmot", &out),
+            "cargo-workspace was red on the first run in 8 of the last 8 runs on marmot (4 of 8 on GitHub): kept off it"
+        );
+        assert!(!red_retry_due(&node, 1_001 * MIN, RULE));
+        // A host that is red as often says the fault is not the node's.
+        assert_eq!(red_verdict(&node, &github(5), RULE), None);
+        // After the retry time the node is tried again.
+        assert!(red_retry_due(&node, 1_000 * MIN + RULE.retry_ms, RULE));
+        for id in ["t12r3", "b7-r1-4"] {
+            assert!(is_first_run(id), "{id}");
+        }
+        for id in ["t12r3p1", "t12r3c1", "b7-r1tr-4", "b7-r1-bis2-4", "b7-r1-base-4", "ledger3"] {
+            assert!(!is_first_run(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_green_run_brings_the_node_back() {
+        // A green first run breaks the streak.
+        let mut ends = vec![End::Green];
+        ends.extend([End::Red; 8]);
+        assert_eq!(red_verdict(&runs(&ends), &github(0), RULE), None);
+        // A green of a run that is no first run lets the node be tried.
+        let mut node = runs(&[End::Red; 8]);
+        node.insert(
+            0,
+            FirstRun {
+                end: End::Green,
+                first: false,
+                at_ms: 1_001 * MIN,
+            },
+        );
+        assert!(red_verdict(&node, &github(0), RULE).is_some());
+        assert!(red_retry_due(&node, 1_002 * MIN, RULE));
+    }
+
+    #[test]
+    fn the_only_host_for_a_suite_is_never_left_out() {
+        let node = runs(&[End::Red; 8]);
+        assert_eq!(red_verdict(&node, &[], RULE), None);
+        let also_red = vec![("studio".to_string(), runs(&[End::Red; 8]))];
+        assert_eq!(red_verdict(&node, &also_red, RULE), None);
+    }
+
+    #[test]
+    fn fewer_runs_than_the_window_decide_nothing() {
+        let few = runs(&[End::Red; 7]);
+        assert_eq!(red_verdict(&few, &github(0), RULE), None);
+        let other = vec![("GitHub".to_string(), runs(&[End::Green; 7]))];
+        assert_eq!(red_verdict(&runs(&[End::Red; 8]), &other, RULE), None);
+        let off = RedRule { window: 0, ..RULE };
+        assert_eq!(red_verdict(&runs(&[End::Red; 8]), &github(0), off), None);
     }
 
     #[test]
