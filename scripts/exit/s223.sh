@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # s223 exit test: build the host's tarball, checksum it, install it with scripts/install.sh from
 # a file:// release and check `mason --version`; check the .deb with dpkg-deb when available.
+# install.sh pins the owner's minisign key, so the fake release carries a placeholder signature
+# and a stand-in `minisign` accepts it; the real signature check is s274 (real minisign).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -33,17 +35,10 @@ bash scripts/package/checksums.sh "$rel"
 grep -q "  $name.tar.gz\$" "$rel/SHA256SUMS" || { echo "FAILED: SHA256SUMS has no $name.tar.gz" >&2; exit 1; }
 if grep -q '/' "$rel/SHA256SUMS"; then echo "FAILED: SHA256SUMS holds paths" >&2; exit 1; fi
 
-echo "== install.sh refuses the unsigned release while a key is pinned"
-if bash scripts/install.sh --version "$ver" --base-url "file://$rel" --prefix "$tmp/refused" >/dev/null 2>&1; then
-  echo "FAILED: install.sh installed an unsigned release with a pinned key" >&2; exit 1
-fi
-[ ! -e "$tmp/refused/bin/mason" ] || { echo "FAILED: the refused install copied a binary" >&2; exit 1; }
-
 echo "== install.sh from the fake release"
-# The fake release has no signature, so this copy has no key pinned; the checksum path is unchanged.
-sed 's/^PINNED_PUBKEY=.*/PINNED_PUBKEY="$PUBKEY_PLACEHOLDER"/' scripts/install.sh > "$tmp/install.sh"
-grep -qx 'PINNED_PUBKEY="$PUBKEY_PLACEHOLDER"' "$tmp/install.sh" || { echo "FAILED: could not unpin the key" >&2; exit 1; }
-bash "$tmp/install.sh" --version "$ver" --base-url "file://$rel" --prefix "$tmp/prefix"
+mkdir -p "$tmp/shim"; echo placeholder > "$rel/SHA256SUMS.minisig"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/shim/minisign"; chmod 755 "$tmp/shim/minisign"
+PATH="$tmp/shim:$PATH" bash scripts/install.sh --version "$ver" --base-url "file://$rel" --prefix "$tmp/prefix"
 got=$("$tmp/prefix/bin/mason" --version)
 case "$got" in "mason $ver "*) echo "$got" ;; *) echo "FAILED: mason --version said '$got', want 'mason $ver ...'" >&2; exit 1 ;; esac
 

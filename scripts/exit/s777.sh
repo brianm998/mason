@@ -114,12 +114,15 @@ step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "run_check", "args": {
 cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step, $step, $step, $step]}}
 JSON
+# The agent edits CI files and run.json, which a project without [self] holds for the owner
+# (decision 2343). Here the remote overlay keeps those edits off the runner, so the hold is off.
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "false"
 claude_bin = "$bin/fake-claude"
+protect_minimal = false
 
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
@@ -144,7 +147,6 @@ echo "== 0. unit tests"
 echo "== 1. remote on: one run carries build and command"
 start_daemon 1
 m task add "Remote check" --project alpha --body "x" > /dev/null
-e2e_approve_gated 0
 wait_state 0 landed 180
 folded=0
 while read -r _ new _; do

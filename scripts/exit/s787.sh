@@ -119,6 +119,8 @@ step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "run_check", "args": {
 cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step, $step, $step, $step]}}
 JSON
+# The agent edits CI files and run.json, which a project without [self] holds for the owner
+# (decision 2343). Here the remote overlay keeps those edits off the runner, so the hold is off.
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
 base = "main"
@@ -126,6 +128,10 @@ remote = "origin"
 test = "false"
 step_timeout_s = 10
 claude_bin = "$bin/fake-claude"
+protect_minimal = false
+# No recovery session: it would retry task 1 from develop, and the timeout note step 2 reads
+# would be gone with the failure.
+diagnose = false
 
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$root/script.json"
@@ -158,7 +164,6 @@ sleep 20 # negative check: twice the 10 s budget must pass while the run is stil
 m task show 0 | grep -qi 'waiting on GitHub' || fail "task show does not name the GitHub wait"
 m task show 0 | grep -qi 'ran out of time' && fail "the step was stopped for time while it waited on GitHub"
 rm "$root/gh/run-hold"
-e2e_approve_gated 0
 wait_state 0 landed 180
 
 echo "== 2. a step that times out after a daemon restart counts from its launch"

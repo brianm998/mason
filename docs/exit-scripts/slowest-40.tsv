@@ -5,7 +5,7 @@ script	seconds	proves	outcome	replacement or reason
 s11	1498	client resume, both latency targets, CLI over the socket, parity tooling	kept	real daemon and timing medians; cargo test cannot (no timing assertions). Its cargo part is already guarded
 s99	724	the self-update tests stay green repeatedly	kept	the repetition is the check; one cargo run does not make it
 s1035	607	s22 is weighted and has no timing assertion; s22 passes	trimmed	no longer runs s22 a second time; s22 is its own shard entry
-s223	462	release tarball, checksums, install.sh, .deb	kept, fixed	nothing else installs a built tarball. Was red: the pinned signing key refuses an unsigned release. Now also asserts that refusal
+s223	462	release tarball, checksums, install.sh, .deb	kept, fixed	nothing else installs a built tarball. Was red; the base's fix (from develop, while this task was open) is kept
 s81	360	git and shell deadlines	kept	cargo-only mark: answered from the cargo run's log at no cost; the only sample s1336 and s696 use
 s432	328	healthy daemon has no findings; stuck-task flow	trimmed	cargo lines skipped beside the cargo suite; the health CLI check stays
 s64	327	usage recorded and shown; monitors match the demo	trimmed	cargo lines skipped beside the cargo suite
@@ -13,7 +13,7 @@ s40	312	answers and approvals; owner sees buttons, stranger none	trimmed	cargo l
 s1719	296	masond exitcov-select, step and check selections	trimmed	cargo lines skipped beside the cargo suite; the CLI checks stay
 s1773	295	masond exitcov-merge keeps measured entries	trimmed	cargo lines skipped beside the cargo suite; the CLI checks stay
 s1153	274	agent skills come from the base commit	deleted	it::skills::, mason-daemon --lib skills:: and user_skills_load_unless_the_agent_table_turns_them_off, mason-adapters --lib skill, mason-pipeline --bin mason the_skill_hook
-s787	264	GitHub wait credited; timeout counts from launch	kept, fixed	real daemon and restart. Was red: landing waits for approval of the fixture's gated edits
+s787	264	GitHub wait credited; timeout counts from launch	kept, fixed	real daemon and restart. Was red; the base's fix (from develop, while this task was open) is kept
 s97	259	history section capped with the true count	deleted	it::history_cap::a_history_section_is_capped_with_the_true_count_and_the_newest_kept and mason-daemon --lib views::
 s23	254	notifications, sound and speech	kept	real daemon with fake receivers and monitors; its sleeps are negative checks and the 30 s takeover
 s1752	252	extension notices	deleted	it::extension_notices:: ; decision file check now it::test_targets
@@ -26,8 +26,8 @@ s1287	208	an agent CLI that cannot start holds the project	deleted	it::agent_bin
 s475	197	daemon tests are merged and none lost	cargo test	it::test_targets::the_daemon_has_few_test_executables_and_has_kept_its_tests
 s2295	197	speed regression detector on a real daemon	trimmed	cargo lines skipped beside the cargo suite
 s2288	192	owner-action help chat prompt	trimmed	cargo lines skipped beside the cargo suite
-s777	188	one GitHub run builds and tests	kept, fixed	real daemon and fake GitHub. Was red: gated-edit approval
-s748	188	a remote check takes no local slot	kept, fixed	same setup as s777 but other slots and holds, so not merged. Was red: gated-edit approval
+s777	188	one GitHub run builds and tests	kept, fixed	real daemon and fake GitHub. Was red; the base's fix (from develop, while this task was open) is kept
+s748	188	a remote check takes no local slot	kept, fixed	same setup as s777 but other slots and holds, so not merged. Was red; the base's fix (from develop, while this task was open) is kept
 s665	188	a file outside src/ runs its binaries whole	cargo test	mason-daemon --lib scope::tests::a_file_outside_src_runs_the_binaries_it_can_reach_whole
 s1772	188	a test step runs only the task's own exit scripts	trimmed	cargo lines skipped beside the cargo suite; the real runner checks stay
 s706	187	a suite runs on GitHub end to end	kept	already fixed on the base by #3724
