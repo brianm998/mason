@@ -325,6 +325,7 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason provider stats --by model [--project P]   per project, account, model and effort of a task's first develop session; not a controlled comparison: Opus gets the last rounds and the harder tasks
   mason llm routing [preferred-always|preferred-normally|preferred|balanced]   show or set how new tasks are spread over accounts
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
@@ -2421,12 +2422,22 @@ fn main() {
                 Ok(n) if n > 0 => n,
                 _ => die("--days wants a positive number"),
             });
+            let by_model = match a.opt("--by").as_deref() {
+                None => false,
+                Some("model") => true,
+                Some(_) => die("--by takes model"),
+            };
+            let project = if by_model { a.opt("--project") } else { None };
             finish(&a);
             let r = or_die(d.call("GET", &format!("/provider/stats?days={days}"), None));
             if json_out {
                 return println!("{r:#}");
             }
-            print!("{}", provider_stats_text(&r));
+            if by_model {
+                print!("{}", provider_groups_text(&r, project.as_deref()));
+            } else {
+                print!("{}", provider_stats_text(&r));
+            }
         }
         "provider"
             if matches!(
@@ -7205,6 +7216,53 @@ fn provider_stats_text(r: &Value) -> String {
         });
     }
     out.push_str(&challenge_line(&r["challenges"]));
+    out
+}
+
+/// `mason provider stats --by model`: one line per (project, account, model, effort), most tasks
+/// first as the daemon sends them.
+fn provider_groups_text(r: &Value, project: Option<&str>) -> String {
+    let mut out = String::new();
+    for g in r["groups"].as_array().into_iter().flatten() {
+        let s = |k: &str| g[k].as_str().unwrap_or("?");
+        if project.is_some_and(|p| p != s("project")) {
+            continue;
+        }
+        let n = |k: &str| mason_pipeline::uint(&g[k]).unwrap_or(0);
+        let on = |k: &str| g[k].as_bool() == Some(true);
+        let mean = if on("hasMeanDevelop") {
+            format!("{:.1}", n("meanDevelopMs") as f64 / 60_000.0)
+        } else {
+            "n/a".into()
+        };
+        let tokens = if on("hasTokensPerLanded") {
+            n("tokensPerLanded").to_string()
+        } else {
+            "n/a".into()
+        };
+        let cost = if on("hasCostPerLanded") {
+            format!("${:.2}", g["costPerLandedUsd"].as_f64().unwrap_or(0.0))
+        } else {
+            "n/a".into()
+        };
+        let few = if n("tasks") < 20 { " (few tasks)" } else { "" };
+        out.push_str(&format!(
+            "{} {} {} effort {}: {} tasks, {} landed, {} first test green, {} first try, {} red checks, {} review rejections, {mean} develop min per task, {tokens} tokens and {cost} per landed task{few}\n",
+            s("project"),
+            s("account"),
+            s("model"),
+            s("effort"),
+            n("tasks"),
+            n("landed"),
+            n("firstTestGreen"),
+            n("firstTry"),
+            n("redChecks"),
+            n("reviewRejections"),
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("No developed task in the window.\n");
+    }
     out
 }
 

@@ -98,7 +98,9 @@ pub fn record(
         kind: INTERNAL.into(),
         tier: t.tier.name().into(),
         level: t.level.name().into(),
-        model: model.clone().unwrap_or_default(),
+        model: crate::provider_stats::own_model(provider, model.as_deref())
+            .unwrap_or_default()
+            .into(),
         effort: effort.clone().unwrap_or_default(),
         provider: provider.into(),
         model_from: "the provider mapping".into(),

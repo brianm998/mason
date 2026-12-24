@@ -129,6 +129,27 @@ pub fn placed(d: &Daemon, project: &str, round: &str, suite: &str, place: &Place
     edit(&d.store, round, suite, move |r| r.placed = text);
 }
 
+/// Says of the batch's suite that the run `id`, queued on GitHub, also waits for `node` (#3885).
+pub(crate) fn also_waits(store: &Store, id: &str, suite: &str, node: &str) {
+    let Some(batch) = crate::sweep::parse_batch_host_id(id) else {
+        return;
+    };
+    // The run's id begins with its round's.
+    let Some(round) = read(store, batch)
+        .into_iter()
+        .filter(|r| r.suite == suite && id.starts_with(&format!("{}-", r.round)))
+        .map(|r| r.round)
+        .max_by_key(String::len)
+    else {
+        return;
+    };
+    let said = format!("also waiting for node {node}");
+    edit(store, &round, suite, move |r| {
+        let kept = r.placed.split("; also waiting for node ").next();
+        r.placed = format!("{}; {said}", kept.unwrap_or_default());
+    });
+}
+
 pub fn segment(
     store: &Store,
     round: &str,
