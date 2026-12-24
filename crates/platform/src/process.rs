@@ -595,6 +595,33 @@ pub fn read_table() -> Vec<ProcEntry> {
     }
 }
 
+/// The pids in the output of `ps -Eww -axo pid=,command=` (macOS: `-E` appends each process's
+/// environment to its command) that have a word starting with `want`, such as `NAME=prefix`.
+/// Unreadable lines are skipped.
+pub fn pids_with_env_text(ps_text: &str, want: &str) -> Vec<u32> {
+    ps_text
+        .lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            w.any(|word| word.starts_with(want)).then_some(pid)
+        })
+        .collect()
+}
+
+/// The processes whose environment has an entry starting with `want`, this one's parent or not.
+/// Empty if `ps` cannot be run. Macs only: Linux callers read `/proc`.
+#[cfg(target_os = "macos")]
+pub fn pids_with_env(want: &str) -> Vec<u32> {
+    Command::new("/bin/ps")
+        .args(["-Eww", "-axo", "pid=,command="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| pids_with_env_text(&String::from_utf8_lossy(&o.stdout), want))
+        .unwrap_or_default()
+}
+
 /// Everything under `root` by parent pid, plus the members of the process group
 /// of `root` and of every descendant that leads one. Walks to a fixed point, so
 /// a grandchild that moved to its own group is found by its parent, and that
@@ -750,6 +777,22 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t[1].ppid, 12);
         assert_eq!(t[1].start, "Fri Nov 13 10:00:01 2026");
+    }
+
+    #[test]
+    fn pids_with_env_finds_the_tag_word_and_not_a_longer_job_number() {
+        let text = "  10 python3 -c x HOME=/h MASON_COVMAP_TAG=77-3 A=b\n\
+                    11 sleep 600 MASON_COVMAP_TAG=77-4\n\
+                    12 sleep 600 MASON_COVMAP_TAG=770-3\n\
+                    13 sleep 600 HOME=/h\n\
+                    14 sleep 600 OLD_MASON_COVMAP_TAG=77-3\n\
+                    bad MASON_COVMAP_TAG=77-3\n";
+        assert_eq!(
+            pids_with_env_text(text, "MASON_COVMAP_TAG=77-"),
+            vec![10, 11]
+        );
+        assert_eq!(pids_with_env_text(text, "MASON_COVMAP_TAG=770-"), vec![12]);
+        assert!(pids_with_env_text(text, "MASON_COVMAP_TAG=7-").is_empty());
     }
 
     #[test]

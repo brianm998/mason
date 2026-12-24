@@ -2387,8 +2387,18 @@ const TAG_VAR: &str = "MASON_COVMAP_TAG";
 /// The group leaders of the tests that are running now, so the job can end them before it exits.
 static LIVE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
-/// Pids of processes (Linux: `/proc`) whose environment carries `MASON_COVMAP_TAG` starting with
-/// `prefix`: what a test left running even after it moved a child to a new session and exited.
+/// Pids of processes (Linux: `/proc`; macOS: `ps -E`) whose environment carries
+/// `MASON_COVMAP_TAG` starting with `prefix`: what a test left running even after it moved a child
+/// to a new session and exited.
+#[cfg(target_os = "macos")]
+fn tagged_pids(prefix: &str) -> Vec<u32> {
+    let me = std::process::id();
+    let mut pids = mason_platform::process::pids_with_env(&format!("{TAG_VAR}={prefix}"));
+    pids.retain(|pid| *pid != me);
+    pids
+}
+
+#[cfg(not(target_os = "macos"))]
 fn tagged_pids(prefix: &str) -> Vec<u32> {
     let Ok(rd) = std::fs::read_dir("/proc") else {
         return vec![];
