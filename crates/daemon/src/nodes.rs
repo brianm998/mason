@@ -1776,12 +1776,18 @@ impl NodeLine {
         let thread = {
             let (d, gone, got) = (d.clone(), gone.clone(), got.clone());
             std::thread::spawn(move || {
-                let alive = || !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down();
-                if let Ok(lease) =
-                    d.broker
-                        .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
-                {
-                    *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                if let Err(p) = guarded(|| {
+                    let alive = || {
+                        !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down()
+                    };
+                    if let Ok(lease) =
+                        d.broker
+                            .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
+                    {
+                        *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                    }
+                }) {
+                    crate::bg::report(&d, "nodes-line", p.as_ref());
                 }
             })
         };
