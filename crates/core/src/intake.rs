@@ -9,7 +9,7 @@
 pub struct Facts<'a> {
     pub author: &'a str,
     pub labels: &'a [String],
-    /// Filed by one of the owner's names.
+    /// Filed by the owner ([`tracker_owner`]).
     pub by_owner: bool,
 }
 
@@ -65,6 +65,15 @@ pub fn glob_match(glob: &str, text: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether a tracker login is the owner's: one of the logins stated for that tracker, or the
+/// tracker token's own account. Never a name from another name space. With neither known,
+/// nobody is.
+pub fn tracker_owner(author: &str, owner_logins: &[String], own_login: Option<&str>) -> bool {
+    !author.is_empty()
+        && (owner_logins.iter().any(|l| same(l, author))
+            || own_login.is_some_and(|o| same(o, author)))
 }
 
 /// The admission rule: the owner's issue or a labelled one, or with `require_label` only a
@@ -135,6 +144,16 @@ mod tests {
         assert!(!glob_match("a*c*e", "abde"));
         assert!(glob_match("bug", "Bug"));
         assert!(!glob_match("bug", "bugs"));
+    }
+
+    #[test]
+    fn only_a_stated_login_or_the_token_account_is_the_owner() {
+        let l = labels(&["Octo"]);
+        assert!(tracker_owner("octo", &l, None));
+        assert!(tracker_owner("Bot-User", &[], Some("bot-user")));
+        assert!(!tracker_owner("someone", &l, Some("bot-user")));
+        assert!(!tracker_owner("someone", &[], None));
+        assert!(!tracker_owner("", &labels(&[""]), Some("")));
     }
 
     #[test]

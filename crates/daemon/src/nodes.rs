@@ -13,6 +13,7 @@ use crate::config::{load_nodes, NodesCfg};
 use crate::daemon::{now_ms, Daemon};
 use crate::node_client::{ClientError, NodeClient};
 use crate::node_serve::NODE_PROTO;
+use crate::sched::ResourceHolder;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -401,7 +402,7 @@ struct Inner {
     refused: BTreeMap<(String, String, String), Refusal>,
     /// Since when a node has run fewer jobs than the broker holds units for it, by node id
     /// (#2523); gone when the two agree.
-    surplus_since: BTreeMap<String, u64>,
+    surplus_since: BTreeMap<(String, u64), u64>,
     /// For how many polls in a row a node has run more jobs than the broker holds units for, by
     /// node id (#2771); gone when the two agree.
     gap_polls: BTreeMap<String, u32>,
@@ -1409,11 +1410,13 @@ pub fn surplus_due(since: &mut Option<u64>, surplus: u32, now: u64, grace_ms: u6
     }
 }
 
-/// Release the broker units of each usable node that no job of the node accounts for, once the
-/// surplus has lasted the grace bound (`[nodes] stale_hold_grace`, #2523). The node reports how
-/// many jobs run, not whose they are, so the holders given up first are those whose task has a
-/// run on GitHub (their step runs there), then the longest-held. Each is logged with its holder
-/// and why, and kept for `mason resources`. Returns what was released.
+/// Release the broker units of each usable node that no job of the node accounts for. Each holder
+/// is judged by itself (#3887): one with no job on the node, matched as
+/// [`crate::node_jobs::classify_jobs`] matches them (a job being sent counts), is released once it
+/// has had none for the grace bound (`[nodes] stale_hold_grace`, #2523), whatever other jobs run
+/// there. Jobs a node counts but does not list cover holders, those whose task has a run on
+/// GitHub and the longest-held last. Each release is logged with its holder and why, and kept for
+/// `mason resources`. Returns what was released.
 pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     let cfg = d.nodes.cfg(&d.cfg.config_dir);
     let (rows, views) = {
@@ -1424,73 +1427,87 @@ pub fn release_stale_holds(d: &Daemon, now: u64) -> Vec<ReleasedHold> {
     let mut out = vec![];
     for r in rows {
         let Some(v) = views.get(&r.nid) else { continue };
-        let Some((running, _)) = v
+        let Some(status) = v
             .status
             .as_ref()
             .filter(|_| state_of(v, cfg.lost_after_polls).usable())
-            .and_then(node_jobs)
         else {
+            continue;
+        };
+        let Some((running, _)) = node_jobs(status) else {
             continue;
         };
         let name = resource(&r.nid);
         let holders = d.broker.resource_holders(&name);
         let held: u32 = holders.iter().map(|h| h.units).sum();
         note_gap(d, &r.nid, &r.name, running, held);
-        let mut since = d.nodes.lock().surplus_since.get(&r.nid).copied();
-        let due = surplus_due(
-            &mut since,
-            surplus_units(held, running),
-            now,
-            cfg.stale_hold_grace_s * 1000,
-        );
-        {
-            let mut g = d.nodes.lock();
-            match since {
-                Some(s) => g.surplus_since.insert(r.nid.clone(), s),
-                None => g.surplus_since.remove(&r.nid),
-            };
-        }
-        if due == 0 {
-            continue;
-        }
-        let gh = github.get_or_insert_with(|| crate::remote::github_run_tasks(d));
-        let mut order = holders;
-        order.sort_by_key(|h| (!h.task.is_some_and(|t| gh.contains(&t.0)), h.since_ms, h.id));
-        let mut left = due;
-        for h in order {
-            if left == 0 {
-                break;
+        let mut reported = status["jobs"]["list"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        // Jobs the node counts and does not name (all of them, on one that lists none).
+        let mut unnamed = surplus_units(running, reported.len() as u32);
+        for job in crate::node_exec::sending_to(d, &r.nid) {
+            if !reported.iter().any(|j| j["id"] == job.as_str()) {
+                reported.push(serde_json::json!({"id": job, "mine": true}));
             }
-            let n = h.units.min(left);
-            let on_github = h.task.is_some_and(|t| gh.contains(&t.0));
+        }
+        let mut loose = crate::node_jobs::uncovered(&reported, &holders);
+        let gh = github.get_or_insert_with(|| crate::remote::github_run_tasks(d));
+        let on_github = |h: &ResourceHolder| h.task.is_some_and(|t| gh.contains(&t.0));
+        // The order they are given up in; unnamed jobs cover from the other end.
+        let mut order: Vec<usize> = (0..holders.len()).collect();
+        order.sort_by_key(|&i| (!on_github(&holders[i]), holders[i].since_ms, holders[i].id));
+        for &i in order.iter().rev() {
+            let n = loose[i].min(unnamed);
+            loose[i] -= n;
+            unnamed -= n;
+        }
+        // The clocks of holders that are gone go with them.
+        d.nodes
+            .lock()
+            .surplus_since
+            .retain(|(nid, id), _| *nid != r.nid || holders.iter().any(|h| h.id == *id));
+        for i in order {
+            let h = &holders[i];
+            let key = (r.nid.clone(), h.id);
+            let mut since = d.nodes.lock().surplus_since.get(&key).copied();
+            let due = surplus_due(&mut since, loose[i], now, cfg.stale_hold_grace_s * 1000);
+            {
+                let mut g = d.nodes.lock();
+                match since {
+                    Some(s) => g.surplus_since.insert(key.clone(), s),
+                    None => g.surplus_since.remove(&key),
+                };
+            }
+            if due == 0 {
+                continue;
+            }
             let why = format!(
-                "the broker held {held} unit(s) of {} but the node runs {running} job(s) and {}; \
+                "the broker held {held} unit(s) of {} and the node runs {running} job(s); {}; \
                  no job on the node for it for over {} s",
                 r.name,
-                if on_github {
+                if on_github(h) {
                     "this holder's task has its run on GitHub"
                 } else {
                     "this holder has no job there"
                 },
                 cfg.stale_hold_grace_s
             );
-            let give = BTreeMap::from([(name.clone(), n)]);
+            let give = BTreeMap::from([(name.clone(), due)]);
             if d.broker.shrink(h.id, &give) {
-                tracing::warn!(holder = %h.label, node = %r.name, units = n, "released a node unit: {why}");
+                tracing::warn!(holder = %h.label, node = %r.name, units = due, "released a node unit: {why}");
                 out.push(ReleasedHold {
                     nid: r.nid.clone(),
                     holder: h.label.clone(),
                     task: h.task.map(|t| t.0),
-                    units: n,
+                    units: due,
                     why,
                     at_ms: now,
                 });
-                left -= n;
+                // What it still holds starts its own grace.
+                d.nodes.lock().surplus_since.remove(&key);
             }
-        }
-        if left < due {
-            // What was freed is not a surplus any more; a new one starts its own grace.
-            d.nodes.lock().surplus_since.remove(&r.nid);
         }
     }
     if !out.is_empty() {
