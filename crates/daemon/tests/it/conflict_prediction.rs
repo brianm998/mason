@@ -37,3 +37,33 @@ fn a_predicted_conflict_keeps_the_pair_out_of_one_batch_and_no_resolver_runs() {
         rows[0].note
     );
 }
+
+#[test]
+fn a_stale_task_does_not_keep_clean_tasks_out_of_one_batch() {
+    // The batch is full at four, so it forms as soon as all four wait, without the window. A
+    // stale task counted as conflicting with the others would lead the first batch alone.
+    let w = world(
+        "window = \"600s\"\nmax_size = 4\nresolver = \"sh resolve.sh\"\n[plan]\ndifficult_max = 4\n",
+        &[("resolve.sh", "exit 1\n")],
+    );
+    let stale = w.task("stale edits shared", &[("shared.txt", "from the task\n")]);
+    w.s.push_files(&[("shared.txt", "from develop\n")], "develop moves");
+    let clean: Vec<String> = (1..=3)
+        .map(|i| {
+            let file = format!("c/{i}.txt");
+            w.task(&format!("clean {i}"), &[(&file, "c\n")]).0.to_string()
+        })
+        .collect();
+    wait_for("the first batch to form", 300, || {
+        !w.d.store.batches(Some("scratch"), 20).unwrap().is_empty()
+    });
+    let mut rows = w.d.store.batches(Some("scratch"), 20).unwrap();
+    rows.sort_by_key(|r| r.id);
+    let first: Vec<String> = rows[0].tasks.split(',').map(String::from).collect();
+    assert!(clean.iter().all(|c| first.contains(c)), "{first:?}");
+    // The base is what the stale task is held against, not another task.
+    let pid = w.d.project_id_by_name("scratch").unwrap();
+    mason_daemon::landing::with_predict(&w.d, pid, |p| {
+        assert!(p.pairs().iter().all(|(a, b, _)| *a != stale.0 && *b != stale.0));
+    });
+}
