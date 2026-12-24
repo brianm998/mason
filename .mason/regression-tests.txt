@@ -60,3 +60,4 @@
 -p mason-core --lib -- access::tests::every_route_has_exactly_one_row_and_no_row_is_stale
 -p mason-daemon --test it -- s3829_install_sh::a_pinned_key_release_installs_nothing_when_its_signature_does_not_verify s3829_install_sh::a_pinned_key_release_installs_when_its_signature_verifies
 -p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
+-p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner
