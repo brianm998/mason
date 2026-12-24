@@ -8758,7 +8758,9 @@ impl LaunchRec<'_> {
             level: l.level.name().to_string(),
             req_model: l.mapped.model.clone().unwrap_or_default(),
             req_effort: l.mapped.effort.clone().unwrap_or_default(),
-            model: spec.model.clone().unwrap_or_default(),
+            model: crate::provider_stats::own_model(self.provider, spec.model.as_deref())
+                .unwrap_or_default()
+                .into(),
             effort: spec.effort.clone().unwrap_or_default(),
             provider: self.provider.into(),
             model_from: if retried {
@@ -8797,13 +8799,15 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         crate::attention::sync_alerts(&c.d);
     }
     if let Some(key) = &spec.run_key {
-        // The model as the stream reported it, else the one asked for.
-        let reported =
+        // The model as this session reported it, else as the run's launch row has it, else the
+        // one asked for.
+        let reported = report.model.clone().or_else(|| {
             c.d.store
                 .launches(c.run.0)
                 .ok()
                 .and_then(|l| l.last().map(|r| r.reported_model.clone()))
-                .filter(|m| !m.is_empty());
+                .filter(|m| !m.is_empty())
+        });
         let adapter =
             c.d.accounts
                 .iter()

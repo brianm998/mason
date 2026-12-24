@@ -397,7 +397,8 @@ pub enum AgentEvent {
     },
     /// Final figures for this invocation, as reported by the stream.
     Tokens(TokenReport),
-    /// The model the CLI says it is really using (Claude's `system/init`).
+    /// The model the session is really using: what the CLI says (Claude's `system/init`), or
+    /// what the adapter passed or read for a CLI that does not say (Codex).
     Model(String),
     /// The provider's limits as the stream last told them.
     Usage(UsageSnapshot),

@@ -269,6 +269,8 @@ pub struct StepReport {
     pub effort_retries: Vec<(String, String, String)>,
     /// Notes the adapter made about its launch, e.g. a dropped foreign model name (task 2961).
     pub warnings: Vec<String>,
+    /// The model the session last reported running, when it did (task 3794).
+    pub model: Option<String>,
 }
 
 impl StepReport {
@@ -300,6 +302,7 @@ impl StepReport {
             runs: vec![],
             effort_retries: vec![],
             warnings: vec![],
+            model: None,
         }
     }
 }
@@ -452,6 +455,7 @@ impl<'a> StepRunner<'a> {
                         if let Some(f) = &spec.on_model {
                             f(&m);
                         }
+                        r.model = Some(m);
                     }
                     Some(AgentEvent::Usage(mut u)) => {
                         u.observed_at = std::time::SystemTime::now()

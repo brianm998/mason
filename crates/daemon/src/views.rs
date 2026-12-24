@@ -3017,6 +3017,9 @@ impl<'a> Ctx<'a> {
                 }
             }
             let mut position = 0;
+            // A red batch left the line: no queued task is behind it.
+            let red = self.d.landing().red_batches(*pid);
+            let holding: Vec<_> = live.iter().filter(|b| !red.contains(&b.id)).collect();
             let waits = crate::landing::queue_waits(self.d, *pid);
             let graph = crate::landing::conflict_graph(self.d, *pid, cfg.as_ref(), true);
             for id in self.d.landing().queued(*pid) {
@@ -3043,10 +3046,10 @@ impl<'a> Ctx<'a> {
                                 queued_why(
                                     frozen,
                                     false,
-                                    live.len(),
+                                    holding.len(),
                                     cfg.as_ref().map(|c| (c.parallel, c.window.as_secs())),
                                 ),
-                                live.last().and_then(|b| self.ahead_why(b)),
+                                holding.last().and_then(|b| self.ahead_why(b)),
                             ),
                             frozen.is_some(),
                             position,
