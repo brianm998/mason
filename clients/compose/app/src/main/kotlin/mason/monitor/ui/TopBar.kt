@@ -482,7 +482,8 @@ fun BannersView(model: MonitorModel) {
                     model.open(b.target)
                 }
             } else {
-                banner(model, b.text, "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail)
+                val open: (() -> Unit)? = if (b.target.isEmpty()) null else ({ model.open(b.target) })
+                banner(model, b.text, "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, open = open)
             }
         }
         model.spokenNotificationRows().forEach { SpokenRowView(model, it, theme, sep) }
@@ -659,7 +660,7 @@ private fun BannerImage(id: String?, theme: Theme) {
 }
 
 @Composable
-private fun banner(model: MonitorModel, text: String, tag: String, theme: Theme, icon: String? = null, sep: @Composable () -> Unit = {}, detail: String = "") {
+private fun banner(model: MonitorModel, text: String, tag: String, theme: Theme, icon: String? = null, sep: @Composable () -> Unit = {}, detail: String = "", open: (() -> Unit)? = null) {
     sep()
     val one = NoticeText.oneLine(text, detail)
     Row(
@@ -671,6 +672,8 @@ private fun banner(model: MonitorModel, text: String, tag: String, theme: Theme,
         Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
         DetailsButton(model, one, tag, null)
+        // A banner that says where it leads has an Open button, as the SwiftUI client's does.
+        if (open != null) Button(onClick = open, modifier = Modifier.testTag("$tag-open")) { Text("Open") }
     }
 }
 
