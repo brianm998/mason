@@ -115,12 +115,21 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   the same version with the next build number. A pushed tag is never moved.
 - Jobs that never got a GitHub runner (task 3734): when a run ends and every job that did not
   succeed or skip was never taken by a runner (no steps, and GitHub's annotation says it was
-  not acquired), MASON runs the failed jobs again, at most twice per run (GitHub's attempt
-  number), five minutes before the second. The job `[release.steps]` maps to `draft` (by job
-  name) may have failed beside them, since it lacks their assets: it is rerun with them
+  not acquired), MASON runs the failed jobs again. The job `[release.steps]` maps to `draft` (by
+  job name) may have failed beside them, since it lacks their assets: it is rerun with them
   (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
-  is not rerun by itself, nor is a build the owner cancelled. When the reruns are used up the reason names the jobs, and no
-  release-fix task is filed.
+  is not rerun by itself, nor is a build the owner cancelled.
+- It keeps asking for `[train.runner_wait] max_minutes` from the first such end (task 3822;
+  default 720, range 0 to 1440, 0 asks for no rerun): at once, then after pauses of 5, 10, 20
+  and then 30 minutes each. No rerun is asked for when its pause would end after the window; an
+  attempt asked for inside it is followed to its end. An owner retry starts a new window, a
+  daemon restart does not, and an owner cancel takes effect during a pause. While it waits the
+  build is running, and its note, its `build` step and `mason release show` read
+  `Waiting for a GitHub runner: iOS App (attempt 4, until 14:10)`. It holds its release lock, so
+  another build of the train (or of a train bumping the same branch) is refused with "build in
+  progress"; landings are not held. When the window closes the reason reads
+  `iOS App never got a runner in 12 h, 9 attempts`, and no release-fix task is filed. A rerun
+  GitHub refuses ends the build with that reason.
 
 ### Assets, the visibility watcher and cleanup (task 1696)
 
