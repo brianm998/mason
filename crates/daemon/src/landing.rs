@@ -8237,10 +8237,23 @@ impl Runner {
                             seen.push((red.name.clone(), red.first_failure_line.clone()));
                         }
                     }
-                    let mut t = landing_triage::triage(d, &vr.failing, &still, &errors);
-                    let unexplained = landing_base_first::unexplained(&t.real, &still);
+                    let members: Vec<u64> = active.iter().map(|a| a.id).collect();
+                    let mut t =
+                        landing_triage::triage(d, &members, &vr.failing, &still, &errors);
+                    let mut unexplained = landing_base_first::unexplained(&t.real, &still);
+                    // What a member was filed to fix is the batch's, whatever the base
+                    // says: it is not run there, or it would be ledgered and excused (s3748).
+                    unexplained.retain(|suite, tests| {
+                        let own = crate::autoquarantine::fixed_by(
+                            &d.store,
+                            suite,
+                            &members,
+                            now_ms(),
+                        );
+                        tests.retain(|t| !own.contains(t));
+                        !tests.is_empty()
+                    });
                     if !unexplained.is_empty() {
-                        let members: Vec<u64> = active.iter().map(|a| a.id).collect();
                         let found = self.base_first(
                             &def,
                             &unexplained,

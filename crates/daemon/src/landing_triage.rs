@@ -157,10 +157,20 @@ pub fn classify(failing: &Named, still_red: &Named, known: &dyn Fn(&str) -> Vec<
 }
 
 /// [`classify`] over the daemon's known-red ledger, for the failures that read as `errors` says.
-pub fn triage(d: &Daemon, failing: &Named, still_red: &Named, errors: &Errors) -> Triage {
+/// Nothing excuses a test one of the batch's `members` was filed to fix (s3748).
+pub fn triage(
+    d: &Daemon,
+    members: &[u64],
+    failing: &Named,
+    still_red: &Named,
+    errors: &Errors,
+) -> Triage {
     classify(failing, still_red, &|suite| {
         let seen = errors.get(suite).map(Vec::as_slice).unwrap_or(&[]);
-        knownred::excusing(knownred::known_at(&d.store, suite, ""), seen)
+        let own = crate::autoquarantine::fixed_by(&d.store, suite, members, now_ms());
+        let mut known = knownred::excusing(knownred::known_at(&d.store, suite, ""), seen);
+        known.retain(|k| !own.contains(&k.test));
+        known
     })
 }
 
