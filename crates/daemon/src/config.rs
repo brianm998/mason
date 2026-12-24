@@ -922,8 +922,8 @@ pub struct NodesCfg {
     /// node's median run time is at most this many times what GitHub would take (its median
     /// plus the wait for a runner). 0 turns the comparison off (#2029).
     pub slower_max_pct: u32,
-    /// `stale_hold_grace = 180`: how long a node has fewer running jobs than the units the
-    /// broker holds for it before the surplus units are released as held by no job (#2523).
+    /// `stale_hold_grace = 180`: how long a holder of a node unit has no job on the node before
+    /// its unit is released (#2523, #3887).
     pub stale_hold_grace_s: u64,
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.

@@ -1483,6 +1483,20 @@ fn run_suite_credited(
                     failing: vec![],
                 }
             }
+            // A split run cut between shards with nothing failed is no result, never the
+            // task's red (#3848).
+            Verdict::Red { failures, why }
+                if why == RAN_OUT_OF_TIME
+                    && failures.is_empty()
+                    && crate::node_split::only_time_ran_out(&j.output) =>
+            {
+                SuiteRun::Network {
+                    line: format!(
+                        "{INFRA_MARK}the time ran out between shards before any test failed"
+                    ),
+                    feedback: out(""),
+                }
+            }
             Verdict::Red { failures, why } => {
                 // The network was not there: whatever "failed" says nothing about the change or
                 // the base, so nothing is rerun, excused, recorded as known red or filed. This

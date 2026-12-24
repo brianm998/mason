@@ -5236,6 +5236,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// A node unit taken for a later move to a node, after the lease gave its own back (#3887).
+    node_unit: Option<crate::sched::Lease>,
     /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
     origin: &'static str,
 }
@@ -5260,6 +5262,7 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                node_unit: None,
                 origin: "lease",
             })),
         }
@@ -5357,9 +5360,61 @@ impl Grant {
     pub fn giver(&self) -> Option<crate::sched::Giver> {
         self.lock().giver.clone()
     }
-    /// The node whose unit the lease behind this grant holds, if any: the run goes there.
+    /// The node whose unit the grant holds in its own right, if any: the run goes there. A unit
+    /// given back ([`Grant::give_node`], or the stale-hold release) no longer counts.
     pub fn node(&self) -> Option<String> {
-        self.lock().owned.as_ref().and_then(|l| l.node())
+        let g = self.lock();
+        let held = |l: &crate::sched::Lease| {
+            l.node()
+                .filter(|n| l.giver().holds_node_unit(&crate::nodes::resource(n)))
+        };
+        g.node_unit
+            .as_ref()
+            .and_then(held)
+            .or_else(|| g.owned.as_ref().and_then(held))
+    }
+    /// Does the grant, or the lease behind it, hold a unit of node resource `res`?
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        let g = self.lock();
+        g.node_unit
+            .as_ref()
+            .is_some_and(|l| l.giver().holds_node_unit(res))
+            || g.giver.as_ref().is_some_and(|gv| gv.holds_node_unit(res))
+    }
+    /// Keep a node unit taken for this run until the grant is dropped or gives it back.
+    pub fn add_node_unit(&self, lease: crate::sched::Lease) {
+        self.lock().node_unit = Some(lease);
+    }
+    /// Give back the node unit the grant holds: the run has no job there and is not waiting on
+    /// the node (#3887). The lease keeps its place in line for what it asks next. Returns
+    /// whether it held one.
+    pub fn give_node(&self) -> bool {
+        let mut g = self.lock();
+        let taken = g.node_unit.take().is_some();
+        let lent = g
+            .giver
+            .as_ref()
+            .is_some_and(|gv| !gv.give_back_node_units().is_empty());
+        taken || lent
+    }
+    /// Wait in line, at the grant's rank, for the node units `units` (#3887): for a split check
+    /// that gave its own back while only GitHub shards were out. `false`: told to stop first, or
+    /// the grant has no lease to ask with.
+    pub fn take_node(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(giver) = self.giver() else {
+            return false;
+        };
+        match giver.ask_again(units, &|| !stop(), &mut |_| {}) {
+            Ok(lease) => {
+                self.add_node_unit(lease);
+                true
+            }
+            Err(_) => false,
+        }
     }
     /// The runner units this grant holds.
     pub fn units(&self) -> std::collections::BTreeMap<String, u32> {

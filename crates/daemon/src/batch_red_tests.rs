@@ -14,6 +14,11 @@ pub(crate) struct Report {
     pub passes: NamedTests,
     /// By suite: the rerun's host and OS against the first red's, "same" or "other" (#3876).
     pub rerun_system: BTreeMap<String, String>,
+    /// Tests a rerun asked for that the tree has none of: its filter selected nothing.
+    pub absent: NamedTests,
+    /// Each red's error as the verdict compares it and the known-red ledger records it:
+    /// `(test, error)` by suite. Not the line shown in `reds`.
+    pub errors: BTreeMap<String, Vec<(String, String)>>,
 }
 
 pub(crate) fn observed(
@@ -175,6 +180,23 @@ fn contains(names: &NamedTests, test: &RedTest) -> bool {
                     && crate::suites::exit_id(n) == test.name)
         })
     })
+}
+
+/// Record what the base check before the cause hunt read for `names`: `base` is "green",
+/// "red" (excused: not the batch's) or "red_different".
+pub(crate) fn based(store: &Store, batch: u64, names: &NamedTests, base: &'static str) {
+    if names.is_empty() {
+        return;
+    }
+    let names = names.clone();
+    edit(store, batch, move |tests| {
+        for test in tests.iter_mut().filter(|t| contains(&names, t)) {
+            test.base = base.into();
+            if base == "red" {
+                test.outcome = "excused".into();
+            }
+        }
+    });
 }
 
 /// Keep the actual candidates named by a rung, with the evidence that named them.

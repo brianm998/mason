@@ -97,6 +97,8 @@ pub(super) struct StepFacts {
     pub(super) cut: bool,
     /// The OS (and architecture) the runner said it ran on: `Linux/X64`, `macOS` for a node.
     pub(super) platform: Option<String>,
+    /// Of a cut split run: the output of the shards that passed by themselves.
+    pub(super) finished_output: String,
 }
 
 /// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
@@ -1767,7 +1769,22 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
             _ => 1,
         };
         (f.code, f.signal, f.output) = crate::shards::merge_judged(&f.parts, &count);
+        // The parts' outputs do not name the shards that never started: say them again.
+        let missing = f.missing.clone();
+        if f.timed_out {
+            crate::node_split::mark_not_run(&mut f, &missing);
+        }
     }
+    // The outputs of the shards of a cut run that passed by themselves (#3848).
+    let finished_output = if f.timed_out {
+        f.parts
+            .iter()
+            .filter(|p| p.code == 0 && p.signal == 0)
+            .map(|p| format!("{}\n", p.output))
+            .collect()
+    } else {
+        String::new()
+    };
     let step = StepFacts {
         has_result: !f.timed_out && f.parts.is_empty() && f.ran_ms.is_some(),
         phase: f.phase.clone(),
@@ -1776,6 +1793,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         timeout_min: f.timeout_min,
         cut: f.timed_out,
         platform: f.platform.clone(),
+        finished_output,
     };
     Ran {
         code: f.code,
@@ -2762,6 +2780,13 @@ fn rerun_tests_inner(
         // It ran nothing, so it proved nothing: not flaky. When it finished cleanly, the filter
         // selected nothing: the names cannot be rerun, which is an answer of its own.
         return if ran_clean(&ran) && suite.rerun.is_some() {
+            if let Some(report) = report {
+                report
+                    .absent
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .extend(tests.iter().cloned());
+            }
             Rerun::NoneSelected
         } else {
             Rerun::Unclear
@@ -2777,6 +2802,11 @@ fn rerun_tests_inner(
         let failed = j.results.failed_names();
         for (name, error) in failure_errors(&j.results, &j.output, &failed) {
             if crate::exhausted::ran(&name) {
+                report
+                    .errors
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .push((reported_name(suite, &name), error.clone()));
                 report
                     .reds
                     .push(reported_red(suite, &name, id, &ran, &j.output, &error));
