@@ -871,6 +871,44 @@ fn full_unasked(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec, tried: &[Ca
         })
 }
 
+/// Jobs being sent or synced to a node, which the node does not list yet: data dir, node, job.
+type InSend = std::collections::BTreeMap<u64, (PathBuf, String, String)>;
+static SENDING: Mutex<InSend> = Mutex::new(InSend::new());
+static SEND_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, job `job` counts as on node `nid` ([`sending_to`]).
+pub struct Sending(u64);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Note that `job` is being sent to node `nid`, until the guard drops (#3887).
+pub fn sending(d: &Daemon, nid: &str, job: &str) -> Sending {
+    let n = SEND_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        n,
+        (d.cfg.data_dir.clone(), nid.to_string(), job.to_string()),
+    );
+    Sending(n)
+}
+
+/// The jobs of this daemon being sent to node `nid` now.
+pub fn sending_to(d: &Daemon, nid: &str) -> Vec<String> {
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|(dir, n, _)| *dir == d.cfg.data_dir && n == nid)
+        .map(|(_, _, job)| job.clone())
+        .collect()
+}
+
 /// Send `spec` to a node and have the job started there, leaving the record that a restart finds
 /// it by. `want`: the node the placement chose (tried first). `cwd`: the worktree the command
 /// would run in, which a snapshot is taken of. A node with no room is not a failure: the next is
@@ -897,6 +935,7 @@ pub fn start(
         }
         return Err(Fail::Environmental("no node is taking work".into()));
     }
+    let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
