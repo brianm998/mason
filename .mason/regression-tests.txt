@@ -43,6 +43,7 @@
 -p mason-daemon --test it -- landing_env_wait::lint_exhaustion_holds_the_same_batch_and_keeps_earlier_results
 -p mason-daemon --test it -- landing_crash::killing_the_daemon_at_each_landing_phase_of_a_batch_with_a_culprit_loses_and_repeats_nothing
 -p mason-engine --test dependency_rule
+-p mason-daemon --test it -- tracker::an_owner_issue_is_imported_past_a_self_cap_that_refuses_an_outside_one
 -p mason-daemon --test it -- module_list::every_file_in_tests_it_is_a_module_of_the_it_binary
 -p mason-daemon --test it -- downloads_view::goldens_match_and_round_trip
 -p mason-daemon --test it -- test_timers::every_daemon_timer_field_is_classified
@@ -58,3 +59,5 @@
 -p mason-daemon --test it -- append_only::an_edit_to_a_gate_script_waits_for_the_owner_when_holds_is_owner
 -p mason-core --lib -- access::tests::every_route_has_exactly_one_row_and_no_row_is_stale
 -p mason-daemon --test it -- s3829_install_sh::a_pinned_key_release_installs_nothing_when_its_signature_does_not_verify s3829_install_sh::a_pinned_key_release_installs_when_its_signature_verifies
+-p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
+-p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner
