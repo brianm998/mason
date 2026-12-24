@@ -86,6 +86,7 @@ kind = "github"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
+owner_logins = ["$owner"]
 interval_s = 300
 label = "mason"
 require_label = true
@@ -101,6 +102,7 @@ kind = "github"
 api = "http://127.0.0.1:$port2"
 repo = "o/r2"
 token = "env:FAKE_GITHUB_TOKEN"
+owner_logins = ["$owner"]
 interval_s = 300
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token

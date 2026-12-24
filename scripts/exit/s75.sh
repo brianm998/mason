@@ -108,6 +108,7 @@ refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
+owner_logins = ["$owner"]
 interval_s = 300
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token

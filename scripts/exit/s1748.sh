@@ -85,6 +85,7 @@ kind = "github"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
+owner_logins = ["$owner"]
 interval_s = 300
 # Imports start proposed by default (since b14ad6a); the cap is on work taken in.
 import_as = "queued"
