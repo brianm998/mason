@@ -5233,7 +5233,8 @@ pub(super) enum End {
     Ran {
         res: SuiteRun,
         full: bool,
-        report: crate::batch_red_tests::Report,
+        /// Boxed to keep the enum's variants near one size.
+        report: Box<crate::batch_red_tests::Report>,
     },
 }
 
@@ -5499,7 +5500,11 @@ pub(crate) fn run_over(
         drop(runners);
         Prepared {
             notes,
-            end: End::Ran { res, full, report },
+            end: End::Ran {
+                res,
+                full,
+                report: Box::new(report),
+            },
         }
     };
     // Two suites side by side would both read the batch's runner units as held and run on the
@@ -5548,6 +5553,7 @@ pub(crate) fn run_over(
                 continue;
             }
             End::Ran { res, full, report } => {
+                let report = *report;
                 out.test_report.reds.extend(report.reds);
                 out.test_report.passes.extend(report.passes);
                 out.test_report.rerun_system.extend(report.rerun_system);
