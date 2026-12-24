@@ -2330,6 +2330,174 @@ pub fn batch_place_at(d: &Daemon, project: &str, batch: u64, now: u64) -> Place 
     p
 }
 
+/// Where a suite run of a landing batch goes when the batch has a host for it (#3876).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchSuite {
+    /// Place it as any suite run, saying `why` when it left a host.
+    AsNow { why: Option<String> },
+    /// The host is full but within `[nodes] home_wait`: ask again.
+    Full(Place),
+    /// It goes there.
+    Go(Place),
+}
+
+/// The host a suite run of batch `batch` is bound to: the one that showed the red for a rerun
+/// (`red`), else the batch's home node. Where the node holds the suite's runner and needs.
+/// `None`: nothing binds it (no home, or the suite's own rules keep it off a node).
+fn batch_suite_target(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+) -> Option<(Option<String>, String)> {
+    use crate::batch_suite::RedKind;
+    let red = red.filter(|r| r.kind != RedKind::Mac);
+    if red.is_some_and(|r| r.kind == RedKind::Github) {
+        return Some((None, "GitHub".into()));
+    }
+    let f = facts_for(d, project, None, suite);
+    if shared_stay(&f).is_some() || f.suite_github_only {
+        return None;
+    }
+    match red {
+        Some(r) => {
+            let nid = crate::nodes::nid_of_name(d, &r.name).unwrap_or_default();
+            Some((Some(nid), r.name.clone()))
+        }
+        None => crate::batch_home::get(&d.cfg.data_dir, project, batch)
+            .filter(|h| !h.nid.is_empty())
+            .map(|h| (Some(h.nid), h.name)),
+    }
+}
+
+/// Does a suite run of the batch go to a node that is bound for it, so it needs no runner unit?
+pub fn batch_suite_on_node(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+) -> bool {
+    match batch_suite_target(d, project, batch, suite, red) {
+        Some((Some(nid), _)) => {
+            let (rooms, _) = crate::nodes::rooms_for(d, project, Some(suite));
+            let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+            rooms.iter().chain(&full).any(|n| n.nid == nid)
+        }
+        _ => false,
+    }
+}
+
+/// [`BatchSuite`] for a suite run of landing batch `batch`, at the given time. A first run goes
+/// to the batch's home node as its checks do ([`batch_place`]); a rerun of failed tests goes to
+/// the host of the run that failed. Either leaves it only as a batch leaves its home: full past
+/// `[nodes] home_wait`, unusable, or not taking this suite (a home keeps the batch then).
+/// `full_since` is kept by the caller between asks, for a host that is not the home.
+pub fn batch_suite_place_at(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+    full_since: &mut Option<u64>,
+    now: u64,
+) -> BatchSuite {
+    use crate::batch_home as bh;
+    let as_now = BatchSuite::AsNow { why: None };
+    let rerun = red.is_some();
+    let Some((nid, name)) = batch_suite_target(d, project, batch, suite, red) else {
+        return as_now;
+    };
+    let Some(nid) = nid else {
+        let runs_on = suite
+            .runs_on
+            .clone()
+            .or_else(|| facts_for(d, project, None, suite).project_runs_on);
+        return match runs_on.filter(|_| suite.github) {
+            Some(runs_on) => BatchSuite::Go(Place::GitHub {
+                runs_on,
+                from: Source::Global,
+                why: "rerun where the red came from: GitHub".into(),
+            }),
+            None => BatchSuite::AsNow {
+                why: Some("rerun left GitHub: it does not take this suite".into()),
+            },
+        };
+    };
+    let data = d.cfg.data_dir.clone();
+    let home = bh::get(&data, project, batch).filter(|h| h.nid == nid);
+    let is_home = home.is_some();
+    let h = home.unwrap_or_else(|| bh::Home {
+        full_since: *full_since,
+        ..bh::Home::new(&nid, &name, now, vec![])
+    });
+    let (rooms, _) = crate::nodes::rooms_for(d, project, Some(suite));
+    let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    let usable = crate::nodes::usable_nids(d);
+    // Up, but not for this suite (its OS, needs or a refusal): the home stays the batch's.
+    let takes = rooms.iter().chain(&full).any(|n| n.nid == nid);
+    if !takes && usable.contains(&nid) {
+        return BatchSuite::AsNow {
+            why: rerun.then(|| format!("rerun left node {name}: it does not take this suite")),
+        };
+    }
+    let f = facts_for(d, project, None, suite);
+    let wait = d
+        .nodes
+        .cfg(&d.cfg.config_dir)
+        .home_wait_s
+        .saturating_mul(1000);
+    let step = bh::decide(&h, &rooms, &full, &usable, now, wait);
+    if is_home {
+        bh::apply(&data, project, batch, &h, &step, now);
+    }
+    match step {
+        bh::Step::Stay {
+            full_since: since,
+            why,
+        } => {
+            *full_since = since;
+            // As a suite run is placed: one that must not come back here waits for a node.
+            let bound = f.coordinator_only || f.effective().0 == Mode::Remote;
+            let place = Place::Node {
+                nid: if bound { wait_nid(&nid) } else { nid },
+                name,
+                from: Source::Global,
+                why: if rerun {
+                    format!("rerun where the red came from; {why}")
+                } else {
+                    why
+                },
+            };
+            if since.is_some() {
+                BatchSuite::Full(place)
+            } else {
+                BatchSuite::Go(place)
+            }
+        }
+        bh::Step::Leave { why } => BatchSuite::AsNow {
+            why: Some(format!(
+                "{} left its host: {why}",
+                if rerun { "rerun" } else { "batch" }
+            )),
+        },
+    }
+}
+
+/// `text` before the reason of `p`.
+pub(crate) fn prefix_why(p: &mut Place, text: &str) {
+    match p {
+        Place::Node { why, .. } | Place::GitHub { why, .. } | Place::Local { why, .. } => {
+            *why = if why.is_empty() {
+                text.to_string()
+            } else {
+                format!("{text}; {why}")
+            }
+        }
+    }
+}
+
 pub fn global_place(d: &Daemon, project: &str) -> Place {
     let p = plain_place(d, project, None);
     note(project, None, "landing", "check", &p);

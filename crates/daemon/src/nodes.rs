@@ -2353,6 +2353,23 @@ fn red_alerts(d: &Daemon, cfg: &crate::config::NodesCfg) -> Vec<(String, String,
     out
 }
 
+/// The stable id of the paired node the owner calls `name`.
+pub fn nid_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| r.nid.clone())
+}
+
+/// The OS the node the owner calls `name` reports ("Macos", "Linux" or "Windows").
+pub fn os_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let nid = nid_of_name(d, name)?;
+    let g = d.nodes.lock();
+    let status = g.views.get(&nid)?.status.as_ref()?;
+    Some(format!("{:?}", os_of_status(status)))
+}
+
 /// Every paired node as a [`crate::nodewait::Cand`] for a run of `suite_name` / `command`, with
 /// whether `[nodes]` is on and the project may use nodes: what [`crate::nodewait::diagnose`] and
 /// [`crate::nodewait::pick`] decide from. A node's `free` is what it says it has free (its `max`
