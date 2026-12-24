@@ -44,12 +44,25 @@ gh_issues() {  # DIR then issue objects
   for i in "$@"; do out="$out$sep$i"; sep=","; done
   printf '%s]\n' "$out" > "$dir/issues.json.tmp"; mv "$dir/issues.json.tmp" "$dir/issues.json"
 }
-state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
+state_of() { m task show "$1" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p' || true; }
 wait_state() { local end=$((SECONDS + $3)); until [ "$(state_of "$1")" = "$2" ]; do [ $SECONDS -lt $end ] || fail "timed out waiting for task $1 to be $2 (is $(state_of "$1"))"; sleep 0.2; done; }
-id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/'; }
+id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/' || true; }
 count_of() { m task list | awk -v p="$1" '/^#/ && index($0, p) { n++ } END { print n + 0 }'; }
 alerts_have() { m alerts | grep -q "$1" || { m alerts >&2; fail "no alert saying: $1"; }; }
 alerts_lack() { ! m alerts | grep -q "$1" || { m alerts >&2; fail "an alert still says: $1"; }; }
+has_task() { [ -n "$(id_of "$1")" ]; }
+is_state() { [ "$(state_of "$1")" = "$2" ]; }
+says() { m alerts | grep -q "$1"; }
+silent() { ! says "$1"; }
+# The daemon reads the tracker in the background: ask again until the condition holds.
+wait_for() {  # WHAT TASK-TO-REFRESH CONDITION...
+  local what=$1 t=$2 end=$((SECONDS + 60)); shift 2
+  until "$@"; do
+    [ $SECONDS -lt $end ] || fail "$what (after 60 s)"
+    m task refresh "$t" >/dev/null; sleep 0.5
+  done
+}
+task_for() { wait_for "no task for $1" "$2" has_task "$1"; }  # ISSUE-TITLE TASK-TO-REFRESH
 
 echo "== setup: two repositories, two projects, two fake GitHubs"
 mkdir -p "$root/gh" "$root/gh2" "$root/c/projects"
@@ -110,6 +123,7 @@ refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
 token = "env:FAKE_GITHUB_TOKEN"
+owner_logins = ["$owner"]
 interval_s = 300
 TOML
 cat > "$root/c/projects/queued.toml" <<TOML
@@ -143,12 +157,10 @@ out=$(m task add "queued one" --project self --explored 2>&1) || fail "the owner
 out=$(m task add "a proposal" --project self --proposed 2>&1) || fail "--proposed was refused at max_open: $out"
 m self | grep '^self:' | grep -q '0/1 open' || fail "the owner's tasks were counted: $(m self)"
 echo "   the owner's queued and proposed filings are accepted at max_open, and not counted"
-refresh() { m task refresh "$1" >/dev/null; sleep 1; }
 G=$root/gh
 gh_issues $G "$(issue 401 open)" "$(issue 402 open)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)"
-refresh 0
 for n in 401 402 403 404 405; do
-  t=$(id_of "Issue $n"); [ -n "$t" ] || fail "issue $n has no task"
+  task_for "Issue $n" 0; t=$(id_of "Issue $n")
   [ "$(state_of "$t")" = proposed ] || fail "issue $n's task #$t is $(state_of "$t"), not proposed"
 done
 echo "   five issues, five proposed tasks"
@@ -165,30 +177,29 @@ for n in 403 404 405; do [ "$(state_of "$(id_of "Issue $n")")" = proposed ] || f
 
 echo "== 2. closing an issue on the host cancels its proposed task"
 gh_issues $G "$(issue 401 open)" "$(issue 402 closed)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)"
-refresh 0
-wait_state "$(id_of 'Issue 402')" canceled 30
+wait_for "issue 402's task was not canceled" 0 is_state "$(id_of 'Issue 402')" canceled
 echo "   issue 402 closed, its task canceled"
 
 echo "== 3. a hand-filed task titled (GitHub #N) is adopted"
 before=$(m task list | grep -c '^#')
 m task add "Hand filed (GitHub #406)" --project self --proposed >/dev/null
-gh_issues $G "$(issue 401 open)" "$(issue 402 closed)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)" "$(issue 406 open)"
-refresh 0
-after=$(m task list | grep -c '^#')
-[ "$after" = $((before + 1)) ] || fail "issue 406 was imported again: $before tasks before, $after after"
-[ "$(count_of '406')" = 1 ] || fail "two tasks mention 406"
+# Issue 407 is listed after 406: once it has a task, the same pass has dealt with 406.
+gh_issues $G "$(issue 401 open)" "$(issue 402 closed)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)" "$(issue 406 open)" "$(issue 407 open)"
+task_for "Issue 407" 0
 hand=$(id_of 'Hand filed')
-gh_issues $G "$(issue 401 open)" "$(issue 402 closed)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)" "$(issue 406 closed)"
-refresh 0
-wait_state "$hand" canceled 30
+gh_issues $G "$(issue 401 open)" "$(issue 402 closed)" "$(issue 403 open)" "$(issue 404 open)" "$(issue 405 open)" "$(issue 406 closed)" "$(issue 407 open)"
+wait_for "the hand-filed task #$hand was not canceled" 0 is_state "$hand" canceled
+# The hand-filed task and 407's: none of its own for 406.
+after=$(m task list | grep -c '^#')
+[ "$after" = $((before + 2)) ] || fail "issue 406 was imported again: $before tasks before, $after after"
+[ "$(count_of '406')" = 1 ] || fail "two tasks mention 406"
 echo "   task #$hand was linked to issue 406 (closing the issue cancelled it); no duplicate"
 
 echo "== 4. a cancelled linked task raises the relink alert; relink clears it"
 t403=$(id_of 'Issue 403')
 m task cancel "$t403" >/dev/null
 wait_state "$t403" canceled 30
-refresh 0
-alerts_have 'mason task relink'
+wait_for "no relink alert" 0 says 'mason task relink'
 alerts_have '#403'
 m task list --pending-issues | grep -q '#403' || fail "--pending-issues does not list 403"
 m alerts | grep 'relink' | sed 's/^/   /' | head -2
@@ -197,8 +208,7 @@ if out=$(MASON_RUN_TOKEN=r999999.00 MASON_AS="$USER" m task relink "$new" --issu
 echo "   a non-owner credential is refused"
 if out=$(m task relink "$t403" --issue 403 2>&1); then fail "relinked to a cancelled task"; fi
 m task relink "$new" --issue 403 >/dev/null || fail "the owner's relink failed"
-refresh 0
-alerts_lack 'mason task relink'
+wait_for "the relink alert did not clear" 0 silent 'mason task relink'
 m task list --pending-issues | grep -q 'no issues waiting' || fail "--pending-issues still lists something"
 echo "   relinked task #$new to issue 403; alert and list cleared"
 
@@ -208,12 +218,11 @@ m task add "seed2" --project queued --explored >/dev/null || fail "the second se
 s2=$(id_of seed2); wait_state "$s2" developing 60
 Q=$root/gh2
 gh_issues $Q "$(outside 500)"
-refresh "$s2"
-t500=$(id_of 'Issue 500'); [ -n "$t500" ] || fail "the first outside issue was not imported"
+task_for 'Issue 500' "$s2"
+t500=$(id_of 'Issue 500')
 wait_state "$t500" developing 60
 gh_issues $Q "$(outside 500)" "$(outside 501)" "$(outside 502)"
-refresh "$s2"
-alerts_have '2 issues not imported (#501, #502)'
+wait_for "no alert for the refused imports" "$s2" says '2 issues not imported (#501, #502)'
 alerts_have 'limit is 1'
 m alerts | grep 'not imported' | sed 's/^/   /' | head -1
 m task list --pending-issues | grep -q '#501' || fail "--pending-issues does not list 501"
