@@ -202,6 +202,44 @@ fn commit_instruction(name: &str) -> String {
     )
 }
 
+/// A session preceded by the model MASON knows it runs: `codex exec --json` never names it,
+/// so the adapter does (task 3794).
+struct Named {
+    inner: Box<dyn SessionHandle>,
+    first: Option<String>,
+}
+
+impl Named {
+    /// `inner`, or `inner` preceded by its model when that is known.
+    fn wrap(inner: Box<dyn SessionHandle>, model: Option<String>) -> Box<dyn SessionHandle> {
+        match model {
+            None => inner,
+            Some(m) => Box::new(Named {
+                inner,
+                first: Some(m),
+            }),
+        }
+    }
+}
+
+impl SessionHandle for Named {
+    fn session_id(&self) -> Option<mason_adapter_api::SessionId> {
+        self.inner.session_id()
+    }
+    fn next_event(&mut self) -> Option<AgentEvent> {
+        match self.first.take() {
+            Some(m) => Some(AgentEvent::Model(m)),
+            None => self.inner.next_event(),
+        }
+    }
+    fn canceller(&self) -> mason_adapter_api::Canceller {
+        self.inner.canceller()
+    }
+    fn invocation_id(&self) -> Option<String> {
+        self.inner.invocation_id()
+    }
+}
+
 /// What a retry of a refused session repeats.
 enum Again {
     Start,
@@ -711,11 +749,15 @@ impl AgentAdapter for CodexAdapter {
         let (spec, moved) = self.settle_effort(spec);
         let cmd = self.build_command(&spec, None)?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
+        let runs = self.models_of(&spec, None).1;
         let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
         let note = self.foreign_note(&spec);
-        Ok(mason_adapter_api::Warned::wrap(
-            EffortRetry::wrap(self, &spec, Again::Start, h, moved),
-            note,
+        Ok(Named::wrap(
+            mason_adapter_api::Warned::wrap(
+                EffortRetry::wrap(self, &spec, Again::Start, h, moved),
+                note,
+            ),
+            runs,
         ))
     }
 
@@ -728,15 +770,16 @@ impl AgentAdapter for CodexAdapter {
         let (spec, moved) = self.settle_effort(spec);
         let cmd = self.build_command(&spec, Some((id, &note)))?;
         let cmd = crate::sandbox::apply(cmd, self.sandbox.as_ref())?;
+        let runs = self.models_of(&spec, Some(id)).1;
         let h = launch_process(self.host.as_ref(), cmd, &spec, Dialect::Codex)?;
         let again = Again::Resume {
             id: id.to_string(),
             note,
         };
         let note = self.foreign_note(&spec);
-        Ok(mason_adapter_api::Warned::wrap(
-            EffortRetry::wrap(self, &spec, again, h, moved),
-            note,
+        Ok(Named::wrap(
+            mason_adapter_api::Warned::wrap(EffortRetry::wrap(self, &spec, again, h, moved), note),
+            runs,
         ))
     }
 
