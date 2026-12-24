@@ -8675,6 +8675,38 @@ impl Store {
         })
     }
 
+    /// Replace a wrong landed commit `old` of a debt by `commit` (empty: not known). With
+    /// `reopen`, a paid debt that was not closed as moot is opened again in the same write, with
+    /// that text as its `last_result`. `false`: the debt no longer holds `old`.
+    pub fn correct_debt_landed(
+        &self,
+        id: u64,
+        old: &str,
+        commit: &str,
+        reopen: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let (old, commit) = (old.to_string(), commit.to_string());
+        let why = reopen.map(str::to_string);
+        let changed = self.write(move |c| {
+            let n = c.execute(
+                "UPDATE debts SET landed = ?3 WHERE id = ?1 AND landed = ?2",
+                params![id as i64, old, commit],
+            )?;
+            if let Some(why) = why.filter(|_| n > 0) {
+                c.execute(
+                    "UPDATE debts SET status = 'open', paid_at = 0, how = '', last_result = ?2
+                     WHERE id = ?1 AND status = 'paid' AND last_result != 'moot'",
+                    params![id as i64, why],
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if changed && reopen.is_some() {
+            self.debts_changed();
+        }
+        Ok(changed)
+    }
+
     /// A run tried an open debt and its suite was red.
     pub fn debt_tried(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
         self.write(move |c| {
