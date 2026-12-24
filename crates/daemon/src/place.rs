@@ -1266,6 +1266,39 @@ pub fn node_room_or_why(
     }
 }
 
+/// The node whose line a landing batch's queued run joins (#3885): one with a unit free, else
+/// one that covers the suite and has all its units held by the broker, so one will free. The
+/// stay rules, `prefer = "github"` and the Xcode requirement hold as for a free node.
+pub fn node_line_room(
+    d: &Daemon,
+    project: &str,
+    suite: &mason_testing::Suite,
+) -> Result<NodeRoom, String> {
+    let why = match node_room_or_why(d, project, None, suite) {
+        Ok(n) => return Ok(n),
+        Err(why) => why,
+    };
+    let f = facts_for(d, project, None, suite);
+    let holds_for_github = crate::placetimes::holds_for_github(
+        if f.prefer_github {
+            crate::config::Prefer::Github
+        } else {
+            crate::config::Prefer::Nodes
+        },
+        f.project_runs_on.is_some(),
+    );
+    if shared_stay(&f).is_some() || holds_for_github {
+        return Err(why);
+    }
+    let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
+    let mut full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    full.retain(|n| {
+        d.broker.used(&crate::nodes::resource(&n.nid)) > 0
+            && (!macos || crate::nodes::has_xcode(d, &n.nid))
+    });
+    best_node(&full).cloned().ok_or(why)
+}
+
 /// Does a node with `free` units have one for a check that is not yet in its line, with
 /// `waiting` requests already queued for the node's units? Pure.
 pub fn unspoken_for(free: u32, waiting: u32) -> bool {

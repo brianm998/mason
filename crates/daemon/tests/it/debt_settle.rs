@@ -5,6 +5,7 @@
 //! suite runs; nothing here waits for time to pass.
 
 use crate::support;
+use mason_core::*;
 use mason_daemon::suites;
 use mason_daemon::Daemon;
 use mason_landing::git;
@@ -280,4 +281,96 @@ fn a_branch_with_no_commit_of_its_own_is_not_taken_for_the_tasks_landing() {
     assert_eq!(suites::settle_debts(&d), 0);
     let r = row(&d, id);
     assert_eq!((r.status.as_str(), r.landed.as_str()), ("open", ""));
+}
+
+/// Commit a file on `branch`, merge it into the base and push; the branch's commit.
+fn merge_branch(s: &Scratch, branch: &str, file: &str) -> String {
+    let dir = s.repo.parent().unwrap().join("pusher");
+    sh(&dir, &["checkout", "-q", "-b", branch]);
+    std::fs::write(dir.join(file), "work\n").unwrap();
+    sh(&dir, &["add", file]);
+    sh(&dir, &["commit", "-q", "-m", "work"]);
+    let head = sh(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+    sh(&dir, &["checkout", "-q", "main"]);
+    let subject = format!("Merge branch '{branch}'");
+    sh(&dir, &["merge", "-q", "--no-ff", "-m", &subject, branch]);
+    sh(&dir, &["push", "-q", "origin", "main"]);
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    head
+}
+
+#[test]
+fn a_wrong_landed_commit_is_corrected_from_the_merge_and_a_proof_without_it_is_reopened() {
+    let (s, d) = world();
+    let p = d
+        .project(d.project_id_by_name("scratch").unwrap())
+        .unwrap()
+        .clone();
+    // A task that landed with no merge: its commit is on the base's first-parent line.
+    let filed = d
+        .emit(EventKind::TaskFiled {
+            project: d.project_id_by_name("scratch").unwrap(),
+            title: "t".into(),
+            body: "b".into(),
+            priority: Priority::Normal,
+            trust: TrustSource::Owner,
+            explored: false,
+            proposed: false,
+            blockers: vec![],
+            not_before: None,
+        })
+        .unwrap();
+    let fast = filed
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::TaskCreated { task } => Some(*task),
+            _ => None,
+        })
+        .unwrap();
+    d.emit(EventKind::ClosedNoChange {
+        task: fast,
+        reason: "landed".into(),
+    })
+    .unwrap();
+    let base = tip(&d);
+    let first = merge_branch(&s, &p.branch(201), "one");
+    let second = merge_branch(&s, &p.branch(202), "two");
+    let now_tip = tip(&d);
+    let paid = |task: u64, landed: &str, green: &str| {
+        let id = d
+            .store
+            .add_debt(task, "scratch", "suite:checks", "skipped", "brian", false, 0)
+            .unwrap();
+        d.store.set_debt_landed(id, landed).unwrap();
+        let how = format!("checks green on main at {} since", &green[..10]);
+        assert!(d.store.pay_debt(id, now(), &how).unwrap());
+        id
+    };
+    let unproven = paid(201, &base, &base);
+    let proven = paid(202, &base, &now_tip);
+    let forwarded = paid(fast.0, &base, &base);
+    let kept = row(&d, forwarded);
+
+    suites::repair_debt_landed(&d);
+    let r = row(&d, unproven);
+    assert_eq!((r.status.as_str(), r.landed.as_str()), ("open", &*first));
+    assert!(r.last_result.starts_with("reopened:"), "{}", r.last_result);
+    assert_eq!((r.how.as_str(), r.paid_at), ("", 0));
+    let r = row(&d, proven);
+    assert_eq!((r.status.as_str(), r.landed.as_str()), ("paid", &*second));
+    assert_eq!(row(&d, forwarded), kept);
+
+    let after = [row(&d, unproven), row(&d, proven), row(&d, forwarded)];
+    assert_eq!(suites::repair_debt_landed(&d), Default::default());
+    assert_eq!(
+        [row(&d, unproven), row(&d, proven), row(&d, forwarded)],
+        after
+    );
+    // The reopened debt settles from a later green in the normal way.
+    d.store
+        .put_suite_green("scratch", "checks", &now_tip, 5, now())
+        .unwrap();
+    assert_eq!(suites::settle_debts(&d), 1);
+    assert_eq!(row(&d, unproven).status, "paid");
 }
