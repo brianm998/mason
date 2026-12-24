@@ -82,6 +82,7 @@ HAND = {
     PREFIX + "TESTING_PAUSE_SUGGEST_QUEUE": ("budget", "overrides the queue length at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
     PREFIX + "TESTING_PAUSE_SUGGEST_BATCH_S": ("budget", "overrides the batch age in seconds at which a testing pause is suggested (testing_pause_suggest.rs thresholds); checked by hand", "keep"),
     PREFIX + "CARGO_SHIM_LOG": ("path", "the exit-script runners' copy of MASON_CARGO_RUN_LOG that the cargo shim in cargo-only.sh answers `cargo test` calls from (#2867); checked by hand", "keep"),
+    PREFIX + "CARGO_SHIM_DEPTH": ("guard", "how many cargo shims of cargo-only.sh are nested around this call; a shim run inside 8 others exits 127 instead of looping; set only by the shim (#3896)", "keep"),
     PREFIX + "CARGO_SHIM_COUNT": ("test hook", "file the cargo shim in cargo-only.sh appends a line to for each call it answered from the run log, so a test can count them (#2867); checked by hand", "keep"),
 }
 HAND_PREFIX = {
