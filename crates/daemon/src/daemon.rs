@@ -646,6 +646,8 @@ impl Daemon {
                 crate::diskhistory::spawn(&d, history_disk);
             }
             crate::usage::spawn_probe(&d);
+            // Before the watcher: its first pass over the alert table must see these.
+            crate::releases::alerts::spawn(&d);
             d.spawn_watcher();
             crate::tracker::spawn(&d);
             crate::ci_watch::spawn(&d);
@@ -659,7 +661,6 @@ impl Daemon {
             crate::remote::spawn_other_workflows(&d);
             crate::release_downloads::spawn(&d);
             crate::releases::visibility::spawn(&d);
-            crate::releases::alerts::spawn(&d);
             crate::releases::plans::spawn(&d);
             // Builds a restart cut off are followed to their end (task 3733).
             crate::releases::commands::spawn_resume(&d);
