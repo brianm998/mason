@@ -2,7 +2,7 @@
 
 //! The upgrade promise for stored data (docs/compatibility.md): a database written by each
 //! published release opens on this build, migrates, verifies, and reads the same. The
-//! fixtures are made by scripts/fixtures/make-release-fixture.sh, one directory per release
+//! fixtures are made by crates/store/tests/fixtures/make-release-fixture.sh, one directory per release
 //! under fixtures/releases/.
 
 use mason_core::TaskId;

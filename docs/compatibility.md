@@ -57,7 +57,7 @@ Everything recorded since the update is lost. If `masond` does not start, restor
 
 Each published release has a fixture in `crates/store/tests/fixtures/releases/`: a database
 and configuration written by that release's own binaries, made by
-`scripts/fixtures/make-release-fixture.sh`. Every build's tests open each fixture, read its
+`crates/store/tests/fixtures/make-release-fixture.sh`. Every build's tests open each fixture, read its
 tasks and load its configuration files. So the promise is checked for the settings and records
 the fixtures hold, not for every setting a release ever accepted. Run the script for each new
 release and commit its directory.

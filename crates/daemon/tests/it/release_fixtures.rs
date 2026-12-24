@@ -3,7 +3,7 @@
 //! The upgrade promise for stored data and configuration (docs/compatibility.md): this
 //! build's `masond`, started on a published release's whole fixture (the store and every
 //! configuration file that release's user had), lists its tasks and accepts each file.
-//! The fixtures: crates/store/tests/fixtures/releases/ (see scripts/fixtures/).
+//! The fixtures: crates/store/tests/fixtures/releases/ (see crates/store/tests/fixtures/make-release-fixture.sh).
 
 #![cfg(unix)]
 

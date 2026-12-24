@@ -6,7 +6,7 @@
 # crates/store/tests/release_fixtures.rs and crates/daemon/tests/it/release_fixtures.rs
 # open every directory it has made under crates/store/tests/fixtures/releases/.
 #
-#   scripts/fixtures/make-release-fixture.sh TAG [--bins DIR]
+#   crates/store/tests/fixtures/make-release-fixture.sh TAG [--bins DIR]
 #
 # Without --bins the tag is built from `git archive` in an empty directory, never from
 # the worktree. With --bins DIR the binaries are those in DIR, e.g. an unpacked
@@ -21,7 +21,7 @@ bins=""
 if [ "${2:-}" = "--bins" ]; then
   bins="$(cd "${3:?--bins needs a directory}" && pwd)"
 fi
-repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
+repo_root="$(cd "$(dirname "$0")/../../../.." && pwd)"
 out="$repo_root/crates/store/tests/fixtures/releases/$tag"
 root=/tmp/mason-fixture
 names="mason masond step-host mason-mcp fake-claude"
@@ -278,7 +278,7 @@ tasks, out, tag, sha = sys.argv[1:]
 rows = json.load(open(tasks))
 rows = rows["tasks"] if isinstance(rows, dict) else rows
 with open(out, "w") as f:
-    f.write(f"# Made by scripts/fixtures/make-release-fixture.sh; one task per line: id, state, title.\n")
+    f.write(f"# Made by crates/store/tests/fixtures/make-release-fixture.sh; one task per line: id, state, title.\n")
     f.write(f"tag {tag}\ncommit {sha}\nroot /tmp/mason-fixture\n")
     for t in sorted(rows, key=lambda t: t["id"]):
         f.write(f"task {t['id']} {t['state']} {t['title']}\n")
