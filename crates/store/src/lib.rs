@@ -179,6 +179,10 @@ pub struct BaseRedWait {
     pub at_ms: u64,
 }
 
+/// The most runs [`Store::record_first_run`] keeps of each kind, and so the largest
+/// `[nodes] red_window`.
+pub const FIRST_RUNS_KEPT: i64 = 50;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredEvent {
     pub seq: u64,
@@ -2695,6 +2699,72 @@ impl Store {
                 params![p, s, h],
             )?;
             Ok(())
+        })
+    }
+
+    /// How one run of `suite` on `host` ended (#3877): `outcome` 0 green, 1 red then passed on
+    /// rerun, 2 red. `first` is false for a rerun, bisect half or base run. The newest
+    /// [`FIRST_RUNS_KEPT`] of each kind are kept per project, suite and host.
+    pub fn record_first_run(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        outcome: u8,
+        first: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO first_runs(project, suite, host, outcome, first, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![p, s, h, i64::from(outcome), i64::from(first), now_ms as i64],
+            )?;
+            c.execute(
+                "DELETE FROM first_runs WHERE project = ?1 AND suite = ?2 AND host = ?3 \
+                 AND first = ?4 AND rowid NOT IN (SELECT rowid FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND first = ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT ?5)",
+                params![p, s, h, i64::from(first), FIRST_RUNS_KEPT],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The kept runs of `suite` on `host` as `(outcome, first, at_ms)`, newest first (#3877).
+    pub fn first_runs(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+    ) -> Result<Vec<(u8, bool, u64)>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT outcome, first, at_ms FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 ORDER BY at_ms DESC, rowid DESC",
+            )?;
+            let rows = st.query_map(params![p, s, h], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.clamp(0, 2) as u8,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The `(project, suite, host)` of every first run kept (#3877).
+    pub fn first_run_keys(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT project, suite, host FROM first_runs WHERE first = 1 \
+                 ORDER BY project, suite, host",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
         })
     }
 
