@@ -217,11 +217,24 @@ fn release_card(
     if let Some(r) = latest_finished {
         latest_id = r.id.0;
         out.failed = v.trains.iter().any(|t| t.phase == "failed");
-        out.latest = if out.failed {
-            format!("{} build {} failed", r.version, r.build)
-        } else {
-            format!("{} build {}", r.version, r.build)
-        };
+        out.latest = format!("{} build {}", r.version, r.build);
+        if out.failed {
+            // The alert's words, for the newest open failure of any train.
+            let open = v
+                .trains
+                .iter()
+                .filter_map(|t| {
+                    crate::releases::alerts::open_failure(ctx.w, pid?, &t.name)
+                })
+                .max_by_key(|r| r.id);
+            match open {
+                Some(f) => {
+                    latest_id = f.id.0;
+                    out.latest = crate::releases::alerts::line(ctx.w, f);
+                }
+                None => out.latest.push_str(" failed"),
+            }
+        }
     }
     (out, latest_id)
 }

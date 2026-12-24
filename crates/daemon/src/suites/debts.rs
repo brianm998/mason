@@ -452,6 +452,157 @@ pub fn debt_landed_at_ms(d: &Arc<Daemon>, row: &mason_store::DebtRow) -> Option<
     t.trim().parse::<u64>().ok().map(|s| s * 1000)
 }
 
+/// What one [`repair_debt_landed`] pass changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LandedRepair {
+    /// Recorded commits set to the second parent of the merge that names the task's branch.
+    pub merged: usize,
+    /// Recorded commits emptied: no merge names the branch and the task never landed.
+    pub cleared: usize,
+    /// Paid debts opened again: a green their proof cites lacks the task's commit.
+    pub reopened: usize,
+}
+
+/// What a repair reads of one project's base, in two git calls.
+struct BaseHistory {
+    first_parent: std::collections::HashSet<String>,
+    /// Branch name to the second parent of the oldest merge that names it.
+    merges: std::collections::HashMap<String, String>,
+}
+
+fn base_history(path: &std::path::Path, tip: &str) -> Option<BaseHistory> {
+    let line = git::run(path, &["rev-list", "--first-parent", tip]).ok()?;
+    let log = git::run(path, &["log", "--merges", "--format=%P%x09%s", tip]).ok()?;
+    let merges = log
+        .lines()
+        .filter_map(|l| {
+            let (parents, subject) = l.split_once('\t')?;
+            let branch = subject.strip_prefix("Merge branch '")?.split_once('\'')?.0;
+            Some((branch.to_string(), parents.split(' ').nth(1)?.to_string()))
+        })
+        // Newest first, so the oldest merge of a branch is the one kept.
+        .collect();
+    Some(BaseHistory {
+        first_parent: line.lines().map(|l| l.trim().to_string()).collect(),
+        merges,
+    })
+}
+
+/// The commits of the greens a proof cites as `green on <base> at <sha>`.
+fn cited_greens<'a>(how: &'a str, base: &str) -> Vec<&'a str> {
+    let marker = format!("green on {base} at ");
+    how.split(marker.as_str())
+        .skip(1)
+        .map(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_hexdigit());
+            &rest[..end.unwrap_or(rest.len())]
+        })
+        .collect()
+}
+
+/// Why a debt paid by greens has no proof for `commit` (empty: the task landed nothing).
+/// `Err` when git cannot tell, so the row is left alone.
+fn unproven(
+    p: &crate::config::ProjectCfg,
+    row: &mason_store::DebtRow,
+    commit: &str,
+) -> Result<Option<String>, ()> {
+    if row.status != "paid" || row.last_result == "moot" {
+        return Ok(None);
+    }
+    let mut lacking = vec![];
+    for green in cited_greens(&row.how, &p.base) {
+        let full = git::run(
+            &p.path,
+            &["rev-parse", "--verify", &format!("{green}^{{commit}}")],
+        )
+        .map_err(|_| ())?;
+        if commit.is_empty() || !is_anc(&p.path, commit, full.trim()) {
+            lacking.push(green);
+        }
+    }
+    if lacking.is_empty() {
+        return Ok(None);
+    }
+    let what = if commit.is_empty() {
+        "the task landed no commit".to_string()
+    } else {
+        format!("the task's commit {}", &commit[..commit.len().min(10)])
+    };
+    Ok(Some(format!(
+        "reopened: the green at {} does not cover {what}",
+        lacking.join(", ")
+    )))
+}
+
+/// Correct the `landed` commits recorded before 9575634c2d took only a real landing: a commit
+/// of the base's first-parent line that a merge of the task's branch contradicts, or that no
+/// merge names while the task is not `Landed` (a `Landed` task with no merge was
+/// fast-forwarded). A debt paid by greens that lack the corrected commit is opened again. A row
+/// git or the world cannot answer for is left alone. A second pass changes nothing.
+pub fn repair_debt_landed(d: &Arc<Daemon>) -> LandedRepair {
+    let mut done = LandedRepair::default();
+    let (Ok(rows), Ok(w)) = (d.store.debts(None, false), d.world()) else {
+        return done;
+    };
+    let mut histories = std::collections::HashMap::new();
+    for row in rows.iter().filter(|r| !r.landed.is_empty()) {
+        let Some(p) = d
+            .project_id_by_name(&row.project)
+            .and_then(|pid| d.project(pid).cloned())
+        else {
+            continue;
+        };
+        let history = histories
+            .entry(row.project.clone())
+            .or_insert_with(|| base_history(&p.path, &base_tip(&p)?));
+        let Some(history) = history else {
+            continue;
+        };
+        if !history.first_parent.contains(&row.landed) {
+            continue;
+        }
+        let commit = match history.merges.get(&p.branch(row.task)) {
+            Some(second) if *second != row.landed => second.clone(),
+            Some(_) => continue,
+            None => match w.tasks.get(&TaskId(row.task)) {
+                Some(t) if t.state != State::Landed => String::new(),
+                _ => continue,
+            },
+        };
+        let Ok(reopen) = unproven(&p, row, &commit) else {
+            continue;
+        };
+        if !d
+            .store
+            .correct_debt_landed(row.id, &row.landed, &commit, reopen.as_deref())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        tracing::info!(
+            debt = row.id,
+            old = %row.landed,
+            new = %commit,
+            reopened = reopen.as_deref().unwrap_or(""),
+            "debt landed commit corrected"
+        );
+        if commit.is_empty() {
+            done.cleared += 1;
+        } else {
+            done.merged += 1;
+        }
+        done.reopened += usize::from(reopen.is_some());
+    }
+    tracing::info!(
+        merged = done.merged,
+        cleared = done.cleared,
+        reopened = done.reopened,
+        "debt landed repair done"
+    );
+    done
+}
+
 /// The part of a test's name that appears in source: the last `::` or `.` segment.
 pub(super) fn test_leaf(test: &str) -> &str {
     let t = test.rsplit("::").next().unwrap_or(test);
@@ -883,6 +1034,42 @@ fn narrow_to_live(suites: &mut Vec<Suite>, live: &LiveOwed) {
     }
 }
 
+/// Whether `head`, the branch head of `task`, is the base commit the branch was cut from: on
+/// the base's first-parent line, named by no merge of the branch, and committed before the task
+/// was filed. `false` when git cannot tell, so the debt stays.
+fn never_left_base(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    task: u64,
+    head: &str,
+    tip: &str,
+) -> bool {
+    let Some(filed_ms) = d.world().ok().and_then(|w| {
+        let t = w.tasks.get(&TaskId(task))?;
+        Some(t.state_log.first().map_or(t.enqueued_at, |m| m.at).0)
+    }) else {
+        return false;
+    };
+    // Whole seconds, and strictly earlier: a commit of the filing second may be the task's.
+    let older = git::run(&p.path, &["show", "-s", "--format=%ct", head])
+        .ok()
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .is_some_and(|secs| secs < filed_ms / 1000);
+    if !older {
+        return false;
+    }
+    let on_line = memo(
+        format!("bare\0{}\0{head}\0{tip}", p.path.display()),
+        &[head, tip],
+        || {
+            let line = git::run(&p.path, &["rev-list", "--first-parent", tip]).ok()?;
+            line.lines().any(|l| l.trim() == head).then(String::new)
+        },
+    )
+    .is_some();
+    on_line && merged_branch_commit(&p.path, &p.branch(task), tip).is_none()
+}
+
 /// Why an open debt can never matter, or `None` (s1619). Nothing is proven by it: the debt is
 /// closed with a `how` that starts `moot:`, apart from the proofs `settle_debts` writes.
 /// - A `step:` skip of a step other than the Test step has no effect (`skip_has_no_effect`).
@@ -890,7 +1077,8 @@ fn narrow_to_live(suites: &mut Vec<Suite>, live: &LiveOwed) {
 /// - The task was canceled and its commit was never seen on the base (`landed` empty, and the
 ///   branch is neither an ancestor of the base tip nor named by a merge on it). A revived task
 ///   is not canceled, so it is not moot; a skip acts only while its debt is open, so once this
-///   closes the debt a revived task is tested in full. A debt ever proven landed stays.
+///   closes the debt a revived task is tested in full. A debt ever proven landed stays. A branch
+///   that never left the base ([`never_left_base`]) is not on it in this sense.
 pub(super) fn moot_reason(
     d: &Arc<Daemon>,
     p: &crate::config::ProjectCfg,
@@ -927,7 +1115,10 @@ pub(super) fn moot_reason(
             &format!("{}^{{commit}}", p.branch(row.task)),
         ],
     )
-    .is_ok_and(|head| is_anc(&p.path, head.trim(), tip.trim()));
+    .is_ok_and(|head| {
+        is_anc(&p.path, head.trim(), tip.trim())
+            && !never_left_base(d, p, row.task, head.trim(), tip.trim())
+    });
     if branch_on_base || debt_landed(d, p, row, tip.trim()).is_some() {
         return None;
     }
@@ -1493,6 +1684,11 @@ pub fn spawn_debt_settle(d: &Arc<Daemon>) {
             return false;
         };
         if !std::mem::replace(&mut triaged, true) {
+            // Before the first settling, which would read a wrong commit. Not with the idle
+            // pass off: a test that sets up debts by hand also repairs them by hand.
+            if !d.cfg.debt_interval.is_zero() {
+                repair_debt_landed(&d);
+            }
             let t = triage_backlog(&d);
             tracing::info!(
                 settled = t.settled,

@@ -1243,6 +1243,11 @@ impl Giver {
         units
     }
 
+    /// Whether the lease still holds a unit of node resource `res`.
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        self.b.lease_node_units(self.id).contains_key(res)
+    }
+
     /// Whether the lease still holds anything.
     pub fn is_held(&self) -> bool {
         self.b.lease_holds(self.id)
@@ -5606,6 +5611,8 @@ impl Broker {
     /// units and when it was granted (#2523).
     pub fn resource_holders(&self, resource: &str) -> Vec<ResourceHolder> {
         let st = lock(&self.st);
+        // A task's own lease is kept by task, any other in `lease_tasks`.
+        let own: HashMap<u64, TaskId> = st.by_task.iter().map(|(t, id)| (*id, *t)).collect();
         let mut v: Vec<ResourceHolder> = st
             .ledger
             .snapshot()
@@ -5615,7 +5622,7 @@ impl Broker {
                 let units = h.needs.amounts.get(resource).copied().filter(|n| *n > 0)?;
                 Some(ResourceHolder {
                     id: h.id,
-                    task: st.lease_tasks.get(&h.id).copied(),
+                    task: st.lease_tasks.get(&h.id).or_else(|| own.get(&h.id)).copied(),
                     label: h.label.clone(),
                     units,
                     since_ms: h.since,

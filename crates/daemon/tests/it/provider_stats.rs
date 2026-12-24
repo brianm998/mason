@@ -133,6 +133,17 @@ fn two_accounts_show_their_own_measured_figures() {
 
     // The landed task now also has a step on the second account and a red `test` outcome, both
     // written to the store. `view` reads the outcome, so the task is not first try.
+    // The developing account is the newest develop run's. `at` is whole seconds and a tie goes
+    // to the later attempt key ("t…" sorts after "other-…"), so this one must be strictly later.
+    let landed_develop = d
+        .store
+        .usage_runs_of_task(t.0)
+        .unwrap()
+        .iter()
+        .filter(|r| r.account == "prepaid" && r.step == "develop")
+        .map(|r| r.at)
+        .max()
+        .unwrap();
     d.store
         .record_usage_run(UsageRun {
             attempt: "other-landed".into(),
@@ -140,7 +151,7 @@ fn two_accounts_show_their_own_measured_figures() {
             project: "scratch".into(),
             step: "develop".into(),
             account: "other".into(),
-            at: now_s(),
+            at: now_s().max(landed_develop + 1),
             adapter: "claude".into(),
             ..Default::default()
         })

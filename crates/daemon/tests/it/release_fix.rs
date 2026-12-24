@@ -6,7 +6,9 @@
 //! test is run by scripts/exit/s2050.sh.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
-use mason_adapter_api::release_provider::ReleaseProvider;
+use mason_adapter_api::release_provider::{
+    AttemptedRun, FailedJob, ReleaseProvider, RunFailures,
+};
 use mason_core::*;
 use mason_daemon::landing::Landing;
 use mason_daemon::releases::alerts;
@@ -362,11 +364,16 @@ fn each_failure_class_raises_an_alert_and_clearing_removes_it() {
         ),
         (FailureClass::Cancelled, None, None, Some("owner cancelled")),
     ];
+    // A cancelled build is the owner's own doing: it has a class and no alert.
     for (i, (class, failing, outcome, cancel)) in cases.into_iter().enumerate() {
         let rig = Rig::new();
         let r = rig.inject(1, failing, outcome, cancel);
         assert_eq!(alerts::class_of(&r), Some(class), "case {i}");
         alerts::sync(&rig.world(), &rig.landing);
+        if class == FailureClass::Cancelled {
+            assert!(rig.alerts().is_empty(), "{:?}", rig.alerts());
+            continue;
+        }
         let want = format!("landing:1:release:{}", r.id.0);
         let got = rig.alerts();
         let a = got
@@ -406,6 +413,78 @@ fn a_ready_build_has_no_alert_and_a_later_ready_one_clears_it() {
     rig.inject(2, None, Some(ReleaseOutcome::Ready), None);
     alerts::sync(&rig.world(), &rig.landing);
     assert!(rig.alerts().is_empty());
+}
+
+#[test]
+fn nine_failed_builds_leave_one_alert_and_only_a_ready_one_or_a_discard_clears_it() {
+    let rig = Rig::new();
+    let red = Some(("build", "the build run ended Failed: iOS App: never got a runner"));
+    let mut last = None;
+    for build in 1..=9 {
+        last = Some(rig.inject(build, red, Some(ReleaseOutcome::FailedBeforeUpload), None));
+        alerts::sync(&rig.world(), &rig.landing);
+    }
+    let last = last.unwrap();
+    let got = rig.alerts();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("landing:1:release:{}", last.id.0));
+    let line = got[0].2.lines().next().unwrap().to_string();
+    assert!(
+        line.ends_with("build 9 failed: iOS App never got a runner"),
+        "{line}"
+    );
+    // A build that is running, and one that is cancelled, leave it as it is.
+    rig.inject(10, None, None, None);
+    alerts::sync(&rig.world(), &rig.landing);
+    assert_eq!(rig.alerts(), got);
+    rig.inject(11, None, None, Some("owner cancelled"));
+    alerts::sync(&rig.world(), &rig.landing);
+    assert_eq!(rig.alerts(), got);
+    // Discarding the failed build clears it and raises no older one.
+    rig.emit(EventKind::ReleaseVisibilityChanged {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 9,
+        visibility: ReleaseVisibility::Discarded,
+        observed: "discarded".into(),
+    });
+    alerts::sync(&rig.world(), &rig.landing);
+    assert!(rig.alerts().is_empty(), "{:?}", rig.alerts());
+}
+
+#[test]
+fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt: 1,
+            failed: vec![
+                FailedJob {
+                    name: "iOS App".into(),
+                    infra: Some("never got a runner".into()),
+                    ..FailedJob::default()
+                },
+                FailedJob {
+                    name: "Server".into(),
+                    infra: None,
+                    ..FailedJob::default()
+                },
+            ],
+        }],
+    });
+    rig.runner.start(&rig.job(on(2))).unwrap();
+    let r = rig.records().pop().unwrap();
+    let why = "the build run ended Failed: iOS App: never got a runner; Server: failed";
+    let step = r.steps.iter().find(|s| s.name == "build").unwrap();
+    assert_eq!(step.reason, why);
+    let line = alerts::line(&rig.world(), &r);
+    assert!(
+        line.ends_with("failed: iOS App never got a runner, Server failed"),
+        "{line}"
+    );
+    assert_eq!(rig.pass(on(2)).filed.len(), 1);
 }
 
 #[test]
