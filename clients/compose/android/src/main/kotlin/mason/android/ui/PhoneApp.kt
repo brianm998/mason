@@ -2,6 +2,7 @@
 package mason.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
@@ -76,14 +77,16 @@ private fun TopBar(model: MonitorModel, nav: PhoneNav, onBack: () -> Unit, onSet
 
 @Composable
 private fun Banners(model: MonitorModel) {
-    val texts = buildList {
-        if (!model.connected) add(if (model.reconnecting) "Connection lost. Reconnecting…" else "Connecting…")
+    // Each row's text and the page it opens (empty: none).
+    val rows = buildList {
+        if (!model.connected) add((if (model.reconnecting) "Connection lost. Reconnecting…" else "Connecting…") to "")
         else {
-            model.header?.banners?.filter { it.level != "info" }?.forEach { add(it.text) }
+            model.header?.banners?.filter { it.level != "info" }?.forEach { add(it.text to it.target) }
         }
     }
-    for (t in texts) {
-        Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
+    for ((t, target) in rows) {
+        val open = if (target.isEmpty()) Modifier else Modifier.clickable { model.open(target) }
+        Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth().then(open)) {
             Text(t, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
         }
     }
