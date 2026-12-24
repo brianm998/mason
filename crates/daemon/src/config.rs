@@ -931,8 +931,8 @@ pub struct NodesCfg {
     /// `red_retry = 21600`: a node left out is tried with one run this many seconds after its
     /// last first run (or after a green of the suite there).
     pub red_retry_s: u64,
-    /// `stale_hold_grace = 180`: how long a node has fewer running jobs than the units the
-    /// broker holds for it before the surplus units are released as held by no job (#2523).
+    /// `stale_hold_grace = 180`: how long a holder of a node unit has no job on the node before
+    /// its unit is released (#2523, #3887).
     pub stale_hold_grace_s: u64,
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
