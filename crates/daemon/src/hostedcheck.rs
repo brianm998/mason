@@ -1656,7 +1656,8 @@ pub(crate) fn execute_on_node(
         }
         (Some((jobs, width, sc)), None) => {
             let feed = std::cell::RefCell::new(live);
-            crate::node_split::run_node_share(
+            crate::node_split::run_node_alone(
+                &format!("node {nid}"),
                 jobs,
                 *width,
                 jobs.len() as u32,
