@@ -62,6 +62,11 @@ fn world() -> (Scratch, Arc<Daemon>, TaskId) {
         c.debt_red_backoff = std::time::Duration::from_secs(3600);
     });
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let t = file(&d);
+    (s, d, t)
+}
+
+fn file(d: &Arc<Daemon>) -> TaskId {
     let pid = d.project_id_by_name("scratch").unwrap();
     let a = d
         .emit(EventKind::TaskFiled {
@@ -76,15 +81,29 @@ fn world() -> (Scratch, Arc<Daemon>, TaskId) {
             not_before: None,
         })
         .unwrap();
-    let t = a
-        .effects
+    a.effects
         .iter()
         .find_map(|e| match e {
             Effect::TaskCreated { task } => Some(*task),
             _ => None,
         })
-        .unwrap();
-    (s, d, t)
+        .unwrap()
+}
+
+/// Commit on the base as of `date`, push it, and return it.
+fn base_commit(s: &Scratch, date: Option<&str>) -> String {
+    let dir = s.repo.parent().unwrap().join("pusher");
+    let mut c = std::process::Command::new("git");
+    c.current_dir(&dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["commit", "-q", "--allow-empty", "-m", "on the base"]);
+    if let Some(date) = date {
+        c.env("GIT_COMMITTER_DATE", date);
+    }
+    assert!(c.status().unwrap().success());
+    sh(&dir, &["push", "-q", "origin", "main"]);
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    sh(&dir, &["rev-parse", "HEAD"]).trim().to_string()
 }
 
 fn tip(d: &Arc<Daemon>) -> String {
@@ -161,8 +180,9 @@ fn canceling_an_unlanded_task_closes_its_debts_as_moot_and_a_revive_leaves_no_sk
 fn a_canceled_task_whose_commit_is_on_the_base_keeps_its_debts() {
     let (_s, d, t) = world();
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    // Its branch is (still) there and the base holds its commit: it did merge.
-    git::run(&p.path, &["branch", &p.branch(t.0), &tip(&d)]).unwrap();
+    // Its branch is (still) there and the base holds its own commit: it did land.
+    let own = base_commit(&_s, None);
+    git::run(&p.path, &["branch", &p.branch(t.0), &own]).unwrap();
     let a = debt(&d, t, "suite:checks");
     cancel(&d, t);
     suites::settle_debts(&d);
@@ -173,6 +193,32 @@ fn a_canceled_task_whose_commit_is_on_the_base_keeps_its_debts() {
     let b = debt(&d, t2, ALL_TESTS);
     d.store.set_debt_landed(b, &tip(&d)).unwrap();
     suites::settle_debts(&d);
+    assert_eq!(row(&d, b).status, "open");
+}
+
+#[test]
+fn a_canceled_task_whose_branch_never_left_the_base_is_moot() {
+    let (s, d, _) = world();
+    let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
+    let cut = base_commit(&s, Some("2020-01-01T00:00:00Z"));
+    // One task whose branch is still at that commit, recorded as its landing before the fix.
+    let bare = file(&d);
+    git::run(&p.path, &["branch", &p.branch(bare.0), &cut]).unwrap();
+    let a = debt(&d, bare, "suite:checks");
+    d.store.set_debt_landed(a, &cut).unwrap();
+    // Another with a commit of its own, made after it was filed.
+    let worked = file(&d);
+    let own = base_commit(&s, None);
+    git::run(&p.path, &["branch", &p.branch(worked.0), &own]).unwrap();
+    let b = debt(&d, worked, "suite:checks");
+    cancel(&d, bare);
+    cancel(&d, worked);
+
+    suites::repair_debt_landed(&d);
+    assert_eq!(row(&d, a).landed, "");
+    suites::settle_debts(&d);
+    let r = row(&d, a);
+    assert_eq!((r.status.as_str(), r.last_result.as_str()), ("paid", "moot"));
     assert_eq!(row(&d, b).status, "open");
 }
 

@@ -185,7 +185,7 @@ mason: command-line client for the MASON pipeline
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason landing lift-post-land --project P --reason R   owner only: end the post-land hold on admissions, in memory and in the store
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
-  mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] [--batch] [--skip-own-tests-and-regression --reason R] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
@@ -5273,6 +5273,21 @@ fn main() {
                     for l in t["send_backs"].as_array().into_iter().flatten() {
                         println!("  send-backs {}", l.as_str().unwrap_or(""));
                     }
+                    let second = &t["second_attempt"];
+                    if second.is_object() {
+                        let secs = |k: &str| second[k].as_u64().unwrap_or(0) / 1000;
+                        let silent = match second["silent_ms"].as_u64() {
+                            Some(_) => format!(", silent for {} s", secs("silent_ms")),
+                            None => String::new(),
+                        };
+                        println!(
+                            "  second attempt (run {}): {}, {} s, {} tokens{silent}",
+                            second["run"],
+                            second["state"].as_str().unwrap_or("?"),
+                            secs("elapsed_ms"),
+                            second["tokens"].as_u64().unwrap_or(0),
+                        );
+                    }
                     for n in t["owner_notes"].as_array().into_iter().flatten() {
                         println!(
                             "  owner note ({}) {}",
@@ -5740,6 +5755,8 @@ fn main() {
                     let reason = a.opt("--reason").unwrap_or_default();
                     let off = sub == "land-now" && a.flag("--off");
                     let whole = sub == "land-now" && a.flag("--batch");
+                    // Passes the landing minimum; the daemon wants a reason with it.
+                    let bare = sub == "land-now" && a.flag("--skip-own-tests-and-regression");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
                     if off {
@@ -5753,7 +5770,7 @@ fn main() {
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/{sub}"),
-                            Some(&json!({"reason": reason, "batch": whole})),
+                            Some(&json!({"reason": reason, "batch": whole, "skip_minimum": bare})),
                         ));
                         println!(
                             "Debt #{} recorded. {}",
@@ -6452,6 +6469,11 @@ fn print_landing(landing: &serde_json::Value) {
                 min(&l["open_batch_ms"])
             );
         }
+        let r = &v["post_land"];
+        println!(
+            "  post-land runs {}: green {}, red {}, unfinished {}, no result {} (still open: {})",
+            r["runs"], r["green"], r["red"], r["unfinished"], r["no_result"], r["open"]
+        );
         let b = &v["batches"];
         println!(
             "  batches {}  steps not recorded {}  suite segments not recorded {}",

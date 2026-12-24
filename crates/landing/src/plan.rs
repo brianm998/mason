@@ -28,14 +28,14 @@ impl Lane {
     }
 }
 
-/// The suites that run cargo: a task selecting none of them is client-only.
-pub const CARGO_SUITES: [&str; 6] = [
+/// The suites that prove Rust code: a task selecting none of them is client-only. Not every
+/// suite started through cargo is one: `client-conformance` only checks the client files (#3802).
+pub const CARGO_SUITES: [&str; 5] = [
     "cargo-workspace",
     "cargo-build",
     "cargo-unit",
     "clippy",
     "fmt",
-    "client-conformance",
 ];
 
 /// The lane of a task: `Clients` when it changes something outside its own new files, and each
@@ -2136,6 +2136,15 @@ mod tests {
         );
         assert_eq!(lane_of([Some(sw.as_slice()), None]), Lane::Rust);
         assert_eq!(lane_of(std::iter::empty()), Lane::Rust);
+        let conformance = vec!["client-conformance".to_string()];
+        assert_eq!(
+            lane_of([Some(sw.as_slice()), Some(conformance.as_slice())]),
+            Lane::Clients
+        );
+        assert_eq!(
+            lane_of([Some(conformance.as_slice()), Some(cargo.as_slice())]),
+            Lane::Rust
+        );
     }
 
     #[test]

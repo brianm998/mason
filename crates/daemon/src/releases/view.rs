@@ -193,6 +193,13 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         .values()
         .find(|p| p.name == project)
         .map(|p| p.id);
+    // A train with an open failure says so on its card, in the alert's words.
+    let outlook = |t: &mut pb::TrainReleases| {
+        let open = pid.and_then(|p| super::alerts::open_failure(w, p, &t.name));
+        if let Some(r) = open {
+            t.outlook = super::alerts::line(w, r);
+        }
+    };
     let downloads = snap.as_ref().and_then(|s| s.downloads.clone());
     // No snapshot yet: the state is not read, which is not the same as "no release.toml".
     let Some(snap) = snap else {
@@ -221,7 +228,9 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
                 .values()
                 .filter(|r| Some(r.project) == pid && &r.train == name)
                 .collect();
-            train_view(name, Some(s), &records, &problem, snap.downloads.as_ref())
+            let mut t = train_view(name, Some(s), &records, &problem, snap.downloads.as_ref());
+            outlook(&mut t);
+            t
         })
         .collect();
     pb::ReleasesView {
@@ -382,7 +391,7 @@ pub fn release_view_with(
                 .map_or(now, |e| e.0)
                 .saturating_sub(s.started_at.0),
             typical_ms: 0,
-            reason: s.reason.clone(),
+            reason: super::runner::step_reason(r, s),
         })
         .collect();
     let siblings: Vec<&BuildRecord> = w

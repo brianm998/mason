@@ -19,13 +19,13 @@ It is a waiting reason on the current step, so "suites, waiting for a node" read
 | 4 | `lint` | lint | The lint tier (`lint_checks`). |
 | 5 | `build` | build floor | The build floor (`build_floor`). |
 | 6 | `suites` | suites | The local batch, clients and exit tiers (`run_local`). |
-| 7 | `fast` | fast tier | The fast tier, the new-tests tier and the Land-now owed tiers (`fast_tests`, `new_tests`). |
+| 7 | `fast` | fast tier | The fast tier and the own tests of the landing minimum (`fast_tests`, `own_tests`). |
 | 8 | `ci` | CI | CI on a candidate ref (`ci_verify`) or the pull request's checks (`pr_verify`). |
 | 9 | `finding_cause` | finding the cause | The batch is red: the base-builds check, pinning a CI red, the red ladder (`cfg.ladder`) and the split search (`pin_red`) until `settle_pin`. A new verification round re-enters steps 3 to 8 with the round plus one. Entered where the red is recorded. |
 | 10 | `fixing` | fixing (fix-forward) | The fix-forward attempt (`fix_round`), entered where `record("fixing")` is written and left when the attempt ends; the batch goes back to `finding_cause` or into a new round. |
 | 11 | `waiting_ahead` | waiting for the batch ahead | Verified, waiting for the batch it stacks on to land (`wait_for_ahead`). |
 | 12 | `promoting` | promoting | Merging the base in, re-checking after the base moved, pushing (`finish_with`). In PR mode it also covers review and the merge queue (`finish_pr`). Entered where `record("promoting")` is written. |
-| 13 | `post_land` | post-land tier | The post-land tier after landing (`post_land`, solo `post_land_after`). The batch row is finished by then, but the batch holds the integration slot, so it counts as live. |
+| 13 | `post_land` | post-land tier | The post-land tier after landing (`post_land`, solo `post_land_after`). The batch row is finished by then, but the batch holds the integration slot, so it counts as live. Its outcome is how the run ended: `green`, `red`, `unfinished` or `no_result`. |
 | 14 | `ended` | ended | The outcome: `landed`, `parked`, `failed`, `yielded` or `abandoned`. Written when the runner is done, after the post-land tier. A batch the daemon abandoned at a restart gets it from `abandon_batch`. |
 
 ## Planned steps

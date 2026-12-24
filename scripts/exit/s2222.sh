@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# s2222 exit test: a landing batch re-checking on GitHub after develop moved does not look stalled
-# (#2183). A real masond whose `[remote_runs]` points at a fake GitHub that keeps a run in progress
-# at step 4 of 7 while the text in `run-running` is part of its branch, `[stall] after = "60s"`:
+# s2222 exit test: a landing batch waiting on GitHub does not look stalled (#2183). A real masond
+# whose `[remote_runs]` points at a fake GitHub that keeps a run in progress at step 4 of 7 while
+# the text in `run-running` is part of its branch, `[stall] after = "60s"`:
 #  1. round 1 of the batch's suite is out on GitHub: the task's record says what the run does;
-#  2. develop moves, round 1 finishes, and the batch folds the move in and re-checks on GitHub:
-#     `mason task show` says `re-checking` with the run's step, `mason landing` prints the
-#     `develop moved (...); re-checking` line under the batch;
-#  3. while the fold's run stays out past `[stall] after`, each answered poll refreshes the
-#     record and no `stalled` alert is raised;
-#  4. when the run finishes the task lands with develop's move in.
+#  2. while that run stays out past `[stall] after`, each answered poll refreshes the record and
+#     no `stalled` alert is raised;
+#  3. develop moves and the run finishes: the batch folds the move in, checked by lint and build
+#     only (#2583, the suites are owed), and the task lands with develop's move in.
 set -euo pipefail
 trap 'rc=$?; [ "$rc" -eq 0 ] || echo "FAILED (exit $rc) at line $LINENO: $BASH_COMMAND" >&2' ERR
 cd "$(git rev-parse --show-toplevel)"
@@ -28,13 +26,14 @@ owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
 jq_state() { sed -n 's/^  "state": "\(.*\)",$/\1/p'; }
 fail() { echo "FAILED: $*" >&2; set +e; m task show 0 >&2 2>&1; m landing >&2 2>&1; m alerts --all >&2 2>&1; tail -20 "$root/gh/requests.log" >&2 2>/dev/null; tail -30 "$root/masond.log" >&2; cat "$root/pushes.log" >&2 2>/dev/null; exit 1; }
-# The batch's line on task 0's record: "MESSAGE<TAB>UPDATED_AT_MS".
+# The batch's line on task 0's record: "MESSAGE<TAB>ALIVE_MS". An answered poll leaves
+# updated_at_ms alone and widens stale_after_ms by the time since (#2611), so their sum moves.
 rec() {
   m task show 0 --json 2>/dev/null | python3 -I -c '
 import json, sys
 j = json.load(sys.stdin)
 r = [x for x in j.get("progress", {}).get("runs", []) if (x.get("message") or "").startswith("batch:")]
-print(r[-1]["message"] + "\t" + str(r[-1]["updated_at_ms"]) if r else "\t0")' 2>/dev/null || printf '\t0\n'
+print(r[-1]["message"] + "\t" + str(r[-1]["updated_at_ms"] + r[-1]["stale_after_ms"]) if r else "\t0")' 2>/dev/null || printf '\t0\n'
 }
 landed() {  # TASK
   local end=$((SECONDS + 240))
@@ -63,7 +62,7 @@ z = zipfile.ZipFile(d + "/run-artifact.zip", "w")
 z.writestr("output.log", "1..1\nok 1 - plain\n")
 z.writestr("result.json", '{"code": 0, "signal": 0, "build_s": 1, "run_s": 2}')
 z.close()
-# The same bytes: each commit's run gets its own id, so round 1 and the fold are two runs.
+# The same bytes under a second name, so each commit's run gets its own id.
 shutil.copy(d + "/run-artifact.zip", d + "/run-artifact-red.zip")
 PY
 "$bin/fake-github" "$root/gh" "$root/gh.port" 2>"$root/gh.log" & gh=$!
@@ -150,36 +149,23 @@ until [ "$(rec | cut -f1)" = "batch: plain on GitHub: step 4 of 7 (cargo test)" 
   sleep 0.3
 done
 
-echo "== 2. develop moves; the batch folds it in and re-checks on GitHub"
-git clone -q "$root/origin.git" "$root/pusher" 2>/dev/null
-echo o > "$root/pusher/other.txt"
-git -C "$root/pusher" add -A
-git -C "$root/pusher" -c user.name=t -c user.email=t@t commit -qm "develop moves"
-git -C "$root/pusher" push -q origin HEAD:main
-echo "-fold-" > "$root/gh/run-running"
-want="re-checking: plain on GitHub: step 4 of 7 (cargo test)"
-end=$((SECONDS + 240))
-until msg=$(rec | cut -f1); case "$msg" in "batch: develop moved ("*"$want") true ;; *) false ;; esac; do
-  [ $SECONDS -lt $end ] || fail "the fold's re-check never showed on the task (last: $msg)"
-  sleep 0.3
-done
-first=$(rec | cut -f2)
-m task show 0 | grep -q "re-checking" || fail "mason task show does not say re-checking"
-m landing | grep -q "develop moved (" || fail "mason landing has no develop moved line"
-m landing | grep -q "; re-checking" || fail "mason landing does not say re-checking"
-
-echo "== 3. each answered poll refreshes the record, and no stalled alert past [stall] after"
-start=$SECONDS; last=$first; fresh=0
+echo "== 2. each answered poll refreshes the record, and no stalled alert past [stall] after"
+start=$SECONDS; last=$(rec | cut -f2); fresh=0
 until [ $((SECONDS - start)) -ge 80 ] && [ "$fresh" -ge 2 ]; do
-  [ $((SECONDS - start)) -lt 300 ] || fail "the fold's polls stopped refreshing the record ($fresh)"
+  [ $((SECONDS - start)) -lt 300 ] || fail "the run's polls stopped refreshing the record ($fresh)"
   if m alerts --all | grep -q "stopped moving"; then fail "a stalled alert was raised while GitHub answered"; fi
   now=$(rec | cut -f2)
   if [ "$now" -gt "$last" ]; then fresh=$((fresh + 1)); last=$now; fi
   sleep 1
 done
-rec | cut -f1 | grep -q "re-checking" || fail "the record stopped saying re-checking"
+[ "$(rec | cut -f1)" = "batch: plain on GitHub: step 4 of 7 (cargo test)" ] || fail "the record stopped saying what the run does"
 
-echo "== 4. the run finishes and the task lands with develop's move"
+echo "== 3. develop moves, the run finishes and the task lands with develop's move"
+git clone -q "$root/origin.git" "$root/pusher" 2>/dev/null
+echo o > "$root/pusher/other.txt"
+git -C "$root/pusher" add -A
+git -C "$root/pusher" -c user.name=t -c user.email=t@t commit -qm "develop moves"
+git -C "$root/pusher" push -q origin HEAD:main
 rm -f "$root/gh/run-running"
 landed 0
 git -C "$root/origin.git" cat-file -e main:other.txt || fail "develop's move is not on main"
