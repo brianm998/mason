@@ -511,6 +511,18 @@ pub struct Reserved {
 /// Polled by the wait loop: it must be cheap and never wait.
 pub type ReserveFn = Arc<dyn Fn() -> Option<Reserved> + Send + Sync>;
 
+/// What a landing batch's queued run asks of the nodes besides [`NodeMove::reserve`] (#3885): it
+/// waits in a node's line at the batch's rank while the GitHub run stays queued.
+pub struct LandingAsk {
+    /// The node with a free unit for the run now, if any.
+    pub free: Box<dyn Fn() -> Option<String> + Send>,
+    /// Queues one request for a node's unit, or says why no node can take the run.
+    pub queue: Box<dyn Fn() -> Result<crate::nodes::NodeLine, String> + Send>,
+}
+
+/// The [`LandingAsk`] of the run with this id; `None` when it is not a landing batch's run.
+pub type LandingFn = Arc<dyn Fn(&str) -> Option<LandingAsk> + Send + Sync>;
+
 /// [`Site::node_move`]: the bound, the unit to take and where the moves are counted.
 #[derive(Clone)]
 pub struct NodeMove {
@@ -518,6 +530,10 @@ pub struct NodeMove {
     pub key: String,
     pub after: Duration,
     pub reserve: ReserveFn,
+    /// A landing batch's runs queue for a node's unit instead of only trying for one (#3885).
+    pub landing: Option<LandingFn>,
+    /// Why no unit can be had now, for the log.
+    pub why: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// The record of the step's moves, kept so a restart does not reset [`MAX_MOVES`].
     pub record: PathBuf,
     /// The unit of the move made, until the caller that places the run takes it.
@@ -530,6 +546,8 @@ impl NodeMove {
             key,
             after,
             reserve,
+            landing: None,
+            why: None,
             record,
             held: Default::default(),
         }
@@ -836,6 +854,64 @@ impl MoveRoomCache {
         let unit = (m.reserve)();
         self.refused = unit.is_none().then_some(now);
         unit
+    }
+}
+
+/// A landing run's place in a node's line, kept across looks at the run (#3885).
+struct LandingWait {
+    ask: LandingAsk,
+    line: Option<crate::nodes::NodeLine>,
+    looked: Option<u64>,
+    /// A refused request has been logged: once per run.
+    said: bool,
+}
+
+impl LandingWait {
+    fn new(ask: LandingAsk) -> LandingWait {
+        LandingWait {
+            ask,
+            line: None,
+            looked: None,
+            said: false,
+        }
+    }
+
+    /// The unit the line was granted, if it was. Else makes sure a request is in a line: a node
+    /// that has a unit free is asked rather than the one waited for.
+    fn unit(&mut self, run: &str, now: u64) -> Option<Reserved> {
+        if let Some(unit) = self.line.as_ref().and_then(|l| l.take()) {
+            self.withdraw(now);
+            return Some(unit);
+        }
+        if self
+            .looked
+            .is_some_and(|a| now.saturating_sub(a) < ROOM_EVERY_MS)
+        {
+            return None;
+        }
+        self.looked = Some(now);
+        if let Some(l) = &self.line {
+            if l.ended() || (self.ask.free)().is_some_and(|nid| nid != l.nid) {
+                self.line = None;
+            }
+        }
+        if self.line.is_none() {
+            match (self.ask.queue)() {
+                Ok(l) => self.line = Some(l),
+                Err(why) if !self.said => {
+                    self.said = true;
+                    tracing::info!(%run, "no node unit to wait for: {why}");
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Takes the request out of the line, or gives its unit back; asked again after a while.
+    fn withdraw(&mut self, now: u64) {
+        self.line = None;
+        self.looked = Some(now);
     }
 }
 
@@ -3748,6 +3824,11 @@ pub fn execute(
     let per_job = units_for(&spec.runs_on, 1);
     let mut room = RoomCache::default();
     let mut room_node = MoveRoomCache::default();
+    let mut landing = live_move(site, &st.tree_key)
+        .and_then(|m| m.landing.as_ref())
+        .and_then(|f| f(&spec.id))
+        .map(LandingWait::new);
+    let mut refused_said = false;
     let mut held_back = false;
     let scratch = dir.join(format!("{}.remote-artifact", spec.id));
     loop {
@@ -3756,6 +3837,13 @@ pub fn execute(
             return Ok(Outcome::Stopped(why));
         }
         let now = site.clock.now_ms();
+        // A run that a runner has, or that cannot be seen, waits in no node's line: a unit is
+        // never held while waiting for GitHub (#3885).
+        if st.picked_ms.is_some() || work_started(&live.jobs) || github_budget::wait_s().is_some() {
+            if let Some(l) = landing.as_mut() {
+                l.withdraw(now);
+            }
+        }
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
             // (A run seen to have ended is only being collected. While the quota is used up the
@@ -3800,11 +3888,21 @@ pub fn execute(
             // it is cancelled and the caller places it on the node. The node's unit is taken
             // first (#3739): without one the run keeps its place in GitHub's queue.
             if let Some(m) = live_move(site, &st.tree_key) {
-                if waited >= m.after.as_millis() as u64
-                    && !timed_out
-                    && !work_started(&live.jobs)
-                {
-                    if let Some(unit) = room_node.reserve(m, now) {
+                if waited >= m.after.as_millis() as u64 && !work_started(&live.jobs) {
+                    let unit = match landing.as_mut() {
+                        Some(l) => l.unit(&spec.id, now),
+                        None if timed_out => None,
+                        None => {
+                            let unit = room_node.reserve(m, now);
+                            if unit.is_none() && !refused_said {
+                                refused_said = true;
+                                let why = m.why.as_ref().map(|f| f()).unwrap_or_default();
+                                tracing::info!(run = %spec.id, "no node unit to move the queued run to: {why}");
+                            }
+                            unit
+                        }
+                    };
+                    if let Some(unit) = unit {
                         // The jobs may be old: read them as they are now, so a run that has
                         // started is not cancelled. Dropping `unit` gives it back.
                         let fresh = match st.run_id {
