@@ -346,6 +346,11 @@ fn check_tracker(p: &ProjectCfg, status: Option<&serde_json::Value>, out: &mut V
         }
         return;
     };
+    if t.owner_logins.is_empty() {
+        out.push(note(format!(
+            "project {name}: no `owner_logins` under [tracker], so only issues by the tracker token's own account count as yours and every other author is an outsider; if you file issues under another login, add `owner_logins = [\"your-login\"]` to the project file and run `mason project reload --project {name}`"
+        )));
+    }
     let Some(s) = status else {
         out.push(ok(format!(
             "project {name}: tracker {} configured, {}; the poll state is unknown while masond is not running",
@@ -1755,7 +1760,7 @@ mod tests {
             "project p: issues on me/thing are not imported; see docs/self-hosting.md"
         );
         // With a tracker the note is gone and the counts come from the daemon.
-        let tr = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\n";
+        let tr = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nowner_logins = [\"me\"]\n";
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 3, "ignored": 2, "unchanged": 1, "waiting_slot": 4}]});
         let mut out = vec![];
@@ -1779,7 +1784,7 @@ mod tests {
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 0, "ignored": 0, "unchanged": 0, "waiting_slot": 0,
             "candidates": 4, "filtered": 7, "dismissed": 2}]});
-        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\n";
+        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nowner_logins = [\"me\"]\n";
         let run = |extra: &str| {
             let mut out = vec![];
             check_tracker(
@@ -1812,7 +1817,7 @@ mod tests {
         let d = repo_with(&[("README", "x")]);
         let st = serde_json::json!({"trackers": [{"project": "p", "state": "polling",
             "last_poll_ms": 1, "imported": 0, "ignored": 0, "unchanged": 0, "waiting_slot": 0}]});
-        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nlabel = \"mason\"\n";
+        let head = "[tracker]\nkind = \"github\"\nrepo = \"me/thing\"\ntoken = \"env:T\"\nlabel = \"mason\"\nowner_logins = [\"me\"]\n";
         let text = |extra: &str| {
             let mut out = vec![];
             check_tracker(

@@ -77,3 +77,31 @@ fn the_gap_is_a_notice_only_once_it_outlasts_one_poll_cycle() {
     assert_eq!(v["gap_notice"], false);
     assert!(v["gap"].is_null());
 }
+
+#[test]
+fn a_holder_with_no_job_is_released_though_jobs_without_a_unit_fill_the_node() {
+    let (_s, d) = world(ON);
+    let res = nodes::resource(NID);
+    d.broker.set_pool_units(&res, 10);
+    // Two units held and two jobs running: #2650's own, and one of another coordinator.
+    d.nodes.seed(
+        NID,
+        "marmot",
+        status_with(&[("t2650r1", 0, true), ("t77r1", 0, false)]),
+    );
+    let _running = hold(&d, &res, 2650);
+    let _idle = hold(&d, &res, 3647);
+    assert!(nodes::release_stale_holds(&d, 0).is_empty(), "grace begins");
+    assert!(nodes::release_stale_holds(&d, 179_999).is_empty());
+    let out = nodes::release_stale_holds(&d, 180_000);
+    assert_eq!(
+        out.iter().map(|r| (r.task, r.units)).collect::<Vec<_>>(),
+        [(Some(3647), 1)],
+        "{out:?}"
+    );
+    assert_eq!(d.broker.used(&res), 1);
+    assert_eq!(
+        nodes::count_views(&d)[0]["released"].as_array().unwrap().len(),
+        1
+    );
+}
