@@ -1839,6 +1839,102 @@ impl BuildSystemAdapter for GitHub {
         self.status_read(run, true)
     }
 
+    /// Every job of the runs `verdict` judges that did not pass. A `skipped` job passes only in
+    /// a run where no job failed or was cancelled: the list of jobs does not say whether it was
+    /// its own condition or a job it needs that skipped it. A run that did not finish may hold
+    /// jobs that were never listed, so it is named itself.
+    fn unproven_jobs(
+        &self,
+        run: &str,
+        git_ref: &str,
+        floor: u64,
+        rule: &CiRule,
+    ) -> Result<Vec<String>, ApiError> {
+        let branch = git_ref.strip_prefix("refs/heads/").unwrap_or(git_ref);
+        let all = self.paged(
+            &format!("/actions/runs?head_sha={run}&per_page=100"),
+            "workflow_runs",
+        )?;
+        let runs: Vec<Value> = self
+            .owned(run, all)
+            .into_iter()
+            .filter(|r| r["head_branch"].as_str() == Some(branch) && self.counts(branch, r, floor))
+            .collect();
+        if runs.is_empty() {
+            return Err(ApiError::new(
+                ErrorKind::Unavailable,
+                "no run of the commit is listed",
+            ));
+        }
+        let mut out = std::collections::BTreeSet::new();
+        // `(workflow name, workflow file, job name, conclusion)`
+        let mut jobs: Vec<(String, String, String, String)> = vec![];
+        for r in &runs {
+            let id = r["id"]
+                .as_u64()
+                .ok_or_else(|| ApiError::new(ErrorKind::Unavailable, "a run without an id"))?;
+            let wf = self.workflow_name(r);
+            let file = r["path"]
+                .as_str()
+                .map(|p| p.split('@').next().unwrap_or(p).to_string())
+                .unwrap_or_default();
+            let read = self.paged(
+                &format!("/actions/runs/{id}/jobs?filter=latest&per_page=100"),
+                "jobs",
+            )?;
+            let ran_to_end = r["status"] == "completed"
+                && matches!(
+                    r["conclusion"].as_str(),
+                    Some("success" | "neutral" | "skipped" | "failure")
+                );
+            let all_well = ran_to_end
+                && read.iter().all(|j| {
+                    matches!(
+                        j["conclusion"].as_str(),
+                        Some("success" | "neutral" | "skipped")
+                    )
+                });
+            if !ran_to_end || (read.is_empty() && r["conclusion"] == "failure") {
+                out.insert(format!("{wf} (the run did not finish)"));
+            }
+            for j in &read {
+                let name = j["name"].as_str().unwrap_or("?").to_string();
+                let conclusion = j["conclusion"].as_str().unwrap_or_default().to_string();
+                let passed = match conclusion.as_str() {
+                    "success" | "neutral" => true,
+                    "skipped" => all_well,
+                    _ => false,
+                };
+                if !passed {
+                    out.insert(name.clone());
+                }
+                jobs.push((wf.clone(), file.clone(), name, conclusion));
+            }
+        }
+        if let Some(w) = rule.workflow.as_deref() {
+            if !runs.iter().any(|r| is_workflow(r, w)) {
+                out.insert(format!("{w} (no run)"));
+            }
+        }
+        let status = self.commit_status(run)?;
+        for want in &rule.required {
+            let hit: Vec<_> = jobs
+                .iter()
+                .filter(|j| names_job(want, &j.0, &j.1, &j.2))
+                .collect();
+            if hit.iter().any(|j| j.3 == "success") || status.succeeded(want) {
+                continue;
+            }
+            if hit.is_empty() {
+                out.insert(want.clone());
+            } else {
+                out.extend(hit.iter().map(|j| j.2.clone()));
+            }
+        }
+        out.extend(status.failed());
+        Ok(out.into_iter().collect())
+    }
+
     /// The named jobs of the runs of this commit on this branch (decision 1329). Red as soon
     /// as one has failed, green when all of them have passed or the runs are over, else
     /// pending. Names are compared whole, as the failed-job names of a landing CI are.
@@ -2058,6 +2154,15 @@ impl BuildSystemAdapter for GitHub {
     }
 }
 
+/// Does the required check `want` name the job `job` of the workflow `wf` (file `file`)?
+fn names_job(want: &str, wf: &str, file: &str, job: &str) -> bool {
+    want == job
+        || want == format!("{wf}/{job}")
+        || (!file.is_empty()
+            && (want == format!("{file}/{job}")
+                || want == format!("{}/{job}", file.rsplit('/').next().unwrap_or(file))))
+}
+
 /// What `verdict_held` says of the run that is over: its conclusion, id and page.
 fn held_of(r: &Value, why: String) -> CiHeld {
     CiHeld {
@@ -2218,16 +2323,11 @@ impl GitHub {
                 ));
             }
         }
-        let names = |j: &(String, String, String, String, bool), want: &str| {
-            want == j.2
-                || want == format!("{}/{}", j.0, j.2)
-                || (!j.1.is_empty()
-                    && (want == format!("{}/{}", j.1, j.2)
-                        || want == format!("{}/{}", j.1.rsplit('/').next().unwrap_or(&j.1), j.2)))
-        };
         for want in &rule.required {
-            let hit: Vec<&(String, String, String, String, bool)> =
-                jobs.iter().filter(|j| names(j, want)).collect();
+            let hit: Vec<&(String, String, String, String, bool)> = jobs
+                .iter()
+                .filter(|j| names_job(want, &j.0, &j.1, &j.2))
+                .collect();
             if hit.iter().any(|j| j.3 == "success") || status.succeeded(want) {
                 continue;
             }

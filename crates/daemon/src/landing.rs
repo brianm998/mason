@@ -2649,9 +2649,11 @@ struct Ledger {
     green: BTreeSet<String>,
     /// Red suites whose tests other than the red ones all ran green.
     except_r: BTreeSet<String>,
-    /// The red was in CI jobs alone (the local suites and lint were green), so CI's other jobs
-    /// are proven too.
+    /// The red was in CI jobs alone (the local suites and lint were green) and every other job
+    /// of that run is proven green, so the sub-batch needs no CI run of its own.
     ci: bool,
+    /// When the red was in CI jobs alone and `ci` is false: what was not proven, for the note.
+    ci_why: Option<String>,
 }
 
 impl Ledger {
@@ -2670,6 +2672,9 @@ impl Ledger {
         (left, proven)
     }
 }
+
+/// How a sub-batch's note starts what it says of the CI jobs the red round did not prove.
+const NOT_PROVEN: &str = "CI of the red round did not prove";
 
 /// The red round a split follows, as `pin_red` needs it to build its [`Ledger`].
 struct RedRound<'a> {
@@ -6392,6 +6397,7 @@ impl Runner {
                     sub_notes: Default::default(),
                     exit_left: Default::default(),
                     ci_red_first: Default::default(),
+                    ci_unproven_first: Default::default(),
                     redispatched: Mutex::new(None),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
@@ -6439,6 +6445,9 @@ struct Evidence {
     ci_infra: Mutex<Option<String>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
     probe_runs: Mutex<Vec<BaseRun>>,
+    /// The jobs of the last full CI verdict's red run that are not proven green, red ones
+    /// included (#3919). `None`: not red, not asked, or the CI could not say: nothing proven.
+    ci_unproven: Mutex<Option<Vec<String>>>,
     /// The last CI red's failed jobs that have a page (task 1466).
     ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
     /// Set when the last verification's red came from the build floor.
@@ -6527,6 +6536,8 @@ struct Runner {
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
+    /// [`Evidence::ci_unproven`] of that same verification.
+    ci_unproven_first: Mutex<Option<Vec<String>>>,
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
@@ -8218,6 +8229,16 @@ impl Runner {
             if !force {
                 vr.notes.extend(self.clients_not_selected(&suites));
             }
+            *self
+                .ci_unproven_first
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self
+                .ev
+                .ci_unproven
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|_| !vr.green);
             *self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner()) = if vr.green {
                 vec![]
             } else {
@@ -12750,6 +12771,11 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .ev
+            .ci_unproven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.own_red.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.own_owed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Force lands past verification, CI included.
@@ -12768,9 +12794,9 @@ impl Runner {
         let head0 = git::rev_parse(wt, "HEAD").ok();
         // The lint tier runs first (s691): it takes seconds and names the files, where a red
         // found after the batch suite cost 15-25 min and then a bisect of the whole suite.
-        // A half of a split of a CI red is judged by the CI jobs that were red, and nothing else:
-        // the lint and the local suites were green over the whole batch, and the next round
-        // verifies what remains in full before anything lands.
+        // A probe of a split of a CI red is judged by the CI jobs that were red, and nothing else:
+        // the lint and the local suites were green over the whole batch. A probe lands nothing:
+        // a sub-batch's finish lifts the focus, and the next round verifies what remains.
         let focused = self.cfg.mode.uses_candidate_ref()
             && self
                 .ci_focus
@@ -14731,6 +14757,14 @@ impl Runner {
             std::sync::atomic::Ordering::SeqCst,
         );
         *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) = strs(&v["lint"]);
+        // A record without the field (an older daemon's, or a run judged by some jobs alone)
+        // proves no job.
+        *self
+            .ev
+            .ci_unproven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            serde_json::from_value(v["ci_unproven"].clone()).unwrap_or_default();
         self.reused
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(r)
@@ -14770,6 +14804,7 @@ impl Runner {
             "floor": self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst),
             "real_ci": self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
             "lint": *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
+            "ci_unproven": *self.ev.ci_unproven.lock().unwrap_or_else(|e| e.into_inner()),
         })
         .to_string();
         let _ = self.d.store.put_batch_run(
@@ -16093,6 +16128,20 @@ impl Runner {
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
                 }
+                // A run judged by some jobs alone says nothing about the others.
+                if focus.is_none() {
+                    let unproven = ci
+                        .unproven_jobs(&run_id, &name, floor, &rule)
+                        .map_err(|e| {
+                            tracing::info!(batch, "CI on {name}: jobs not read: {}", e.detail);
+                        })
+                        .ok();
+                    *self
+                        .ev
+                        .ci_unproven
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = unproven;
+                }
                 let (more, excused) = self.red_notes(&jobs, true);
                 notes.extend(more);
                 if excused {
@@ -16697,7 +16746,14 @@ impl Runner {
                 result
             }};
         }
-        preserve!(ci_red_jobs, ci_red_pages, ci_infra, lint_files, lint_where)
+        preserve!(
+            ci_red_jobs,
+            ci_red_pages,
+            ci_unproven,
+            ci_infra,
+            lint_files,
+            lint_where
+        )
     }
 
     /// True once the fix leg of a race has its repair verified green: the search stops at its
@@ -17776,10 +17832,10 @@ impl Runner {
     ) -> (plan::Pin, Vec<SplitRun>) {
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
         // A red that came from CI jobs alone (the local suites and lint were green over the whole
-        // batch) is searched by those jobs alone: each half's CI run is judged by them and cut
-        // short once they have answered, and nothing local runs. What remains after the culprit is
-        // parked is verified in full by the next round before it lands, so nothing lands on a
-        // half's narrow green.
+        // batch) is searched by those jobs alone: each half's probe of CI is judged by them and
+        // cut short once they have answered, and nothing local runs. A half that is green on
+        // them may land at once (independent sub-batches): unless every other job of the red
+        // round's run is proven green, its finish is a full CI run of its own tree (#3919).
         let ci_red = self
             .ci_red_first
             .lock()
@@ -17805,10 +17861,11 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // What an earlier search of the batch found unproven stays in the batch's note (#3919).
         self.sub_notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|n| n.contains(NOT_PROVEN));
         let runs: Vec<SplitRun> = vec![];
         // A batch red only on the lint tier splits with lint alone (#2039): the cheap check names
         // the culprit in minutes.
@@ -17824,7 +17881,22 @@ impl Runner {
             if r.delta || lint_only || self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
                 return l;
             }
-            l.ci = focus.is_some();
+            if let Some(f) = &focus {
+                match self
+                    .ci_unproven_first
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    Some(names) => {
+                        let left: Vec<String> =
+                            names.into_iter().filter(|n| !f.contains(n)).collect();
+                        l.ci = left.is_empty();
+                        l.ci_why = (!l.ci).then(|| left.join(", "));
+                    }
+                    None => l.ci_why = Some("any other job: they could not be read".into()),
+                }
+            }
             l.green = r
                 .suites
                 .iter()
@@ -18406,6 +18478,11 @@ impl Runner {
             };
             let outside = self.cfg.mode.uses_candidate_ref();
             let ci_proven = ledger.as_ref().is_some_and(|l| l.ci);
+            let unproven_note = ledger
+                .as_ref()
+                .and_then(|l| l.ci_why.as_ref())
+                .map(|w| format!("; {NOT_PROVEN} {w}"))
+                .unwrap_or_default();
             let n = finishes.get() + 1;
             finishes.set(n);
             let prefix = format!("b{batch_id}-r{rounds}-fin{n}");
@@ -18437,7 +18514,7 @@ impl Runner {
                 r
             } else {
                 note(format!(
-                    "green on the red test(s); finishing with {}{proven_note}",
+                    "green on the red test(s); finishing with {}{proven_note}{unproven_note}",
                     if remaining.is_empty() {
                         "CI".to_string()
                     } else {
