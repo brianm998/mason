@@ -26,6 +26,7 @@
             "sincePublic": 1,
             "sinceBuild": 1
           },
+          "outlook": "app scratch 1.1.0 build 2 failed after upload: the ios job failed after its upload",
           "phase": "failed",
           "plan": {},
           "releaseNow": {

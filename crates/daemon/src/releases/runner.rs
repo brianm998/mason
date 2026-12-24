@@ -28,6 +28,7 @@ use mason_releases::{BranchModel, Plan, Train};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use super::alerts::RETRY_MARK;
 
 /// Where the events go and where the runner reads its state back from.
 pub trait Ledger: Send + Sync {
@@ -272,8 +273,6 @@ const MINUTE_MS: u64 = 60_000;
 const RERUN_MARK: &str = "auto-rerun";
 /// The owner asked to cancel: the build is not rerun.
 const CANCEL_MARK: &str = "cancel-asked";
-/// The owner retried into the same run: an earlier cancel no longer counts.
-const RETRY_MARK: &str = "owner-retry";
 /// When the window for a runner opened, in ms. An owner retry opens a new one.
 const WINDOW_MARK: &str = "runner-wait-since";
 /// When the rerun for an attempt is due: `<attempt> <ms>`.
@@ -1198,6 +1197,19 @@ impl Runner {
         Ok(())
     }
 
+    /// The run's failed jobs and why, as far as the provider knows: `name: reason; ...`.
+    fn failed_jobs(&self, run: &RunRef) -> Option<String> {
+        let failures = self.provider.failures(run).ok()??;
+        let mut jobs: Vec<String> = vec![];
+        for j in failures.runs.iter().flat_map(|x| &x.failed) {
+            let job = format!("{}: {}", j.name, j.infra.as_deref().unwrap_or("failed"));
+            if !jobs.contains(&job) {
+                jobs.push(job);
+            }
+        }
+        (!jobs.is_empty()).then(|| jobs.join("; "))
+    }
+
     /// Every run a rerun was asked for is on a higher attempt than it was.
     fn rerun_seen(&self, run: &RunRef, awaiting: &[(String, u32)]) -> bool {
         let Ok(Some(f)) = self.provider.failures(run) else {
@@ -1433,6 +1445,10 @@ impl Runner {
             let mut why = format!("the build run ended {:?}", evidence.run);
             if let Some(jobs) = &runnerless {
                 why = format!("{why}: {jobs}");
+            } else if evidence.run == RunEnd::Failed {
+                if let Some(jobs) = self.failed_jobs(&run) {
+                    why = format!("{why}: {jobs}");
+                }
             }
             fail("build", &why)?;
             return Err(stop(why));
