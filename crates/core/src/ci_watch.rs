@@ -233,6 +233,26 @@ fn compiler_error_line(l: &str) -> Option<String> {
     error_sig(path, &l[i + ": error: ".len()..])
 }
 
+/// A failed XCTest assertion, `path:line: error: Class.test : ...` (Linux) or
+/// `path:line: error: -[Module.Class test] : ...` (macOS), also behind GitHub's `##[error]`:
+/// the test's name as `other_test_failure` gives it. A compiler puts a column after the line.
+fn xctest_assertion_line(l: &str) -> Option<String> {
+    let l = l.trim();
+    let l = l.strip_prefix("##[error]").unwrap_or(l);
+    let (head, rest) = l.split_once(": error: ")?;
+    let (path, line) = head.rsplit_once(':')?;
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !number(line) || path.rsplit_once(':').is_some_and(|(_, n)| number(n)) {
+        return None;
+    }
+    let (name, _) = rest.split_once(" : ")?;
+    if let Some(n) = name.strip_prefix("-[").and_then(|n| n.strip_suffix(']')) {
+        return n.contains(' ').then(|| n.replace(' ', "."));
+    }
+    let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_');
+    (name.contains('.') && name.split('.').all(ident)).then(|| name.to_string())
+}
+
 /// The location line that follows a rustc error: `--> path:line:col`.
 fn rustc_location(l: &str) -> Option<&str> {
     let rest = l.trim().strip_prefix("--> ")?;
@@ -310,7 +330,7 @@ pub fn signatures(log: &str) -> Vec<String> {
                     v.insert(a.to_string());
                 }
             }
-        } else if let Some(s) = other_test_failure(l) {
+        } else if let Some(s) = other_test_failure(l).or_else(|| xctest_assertion_line(l)) {
             v.insert(s);
         } else if let Some((code, msg)) = rustc_head(l) {
             let at = lines[n + 1..]
@@ -609,6 +629,67 @@ pub fn needs_jobs(state: &State, rules: &Rules, runs: &[RunRec]) -> Vec<u64> {
     out
 }
 
+/// While a gate job holds the freeze, the newest unfinished run of its workflow, when that run
+/// is newer than the job's last red: its jobs are read too, so a job that is already green
+/// there lifts the freeze. At most one run per workflow, as `(run, frozen job names)`.
+pub fn unfinished_needs_jobs(
+    state: &State,
+    rules: &Rules,
+    runs: &[RunRec],
+) -> Vec<(u64, Vec<String>)> {
+    let mut out = vec![];
+    for (w, ws) in &state.workflows {
+        if !rules.watches(w) {
+            continue;
+        }
+        let Some(r) = runs
+            .iter()
+            .filter(|r| r.workflow == *w && r.conclusion.is_none())
+            .max_by_key(|r| (r.created_ms, r.id))
+        else {
+            continue;
+        };
+        let jobs: Vec<String> = ws
+            .jobs
+            .iter()
+            .filter(|(name, js)| {
+                holds_landing(js) && rules.is_gate(w, name) && r.id > js.last_red.run
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !jobs.is_empty() {
+            out.push((r.id, jobs));
+        }
+    }
+    out
+}
+
+/// Clear the red and the freeze of a gate job that succeeded in a run still going. Nothing else
+/// is taken from such a run: it is not seen, so it is processed whole when it finishes.
+fn lift_from_unfinished(state: &mut State, runs: &[RunRec], rules: &Rules) {
+    for (id, names) in unfinished_needs_jobs(state, rules, runs) {
+        let Some(r) = runs.iter().find(|r| r.id == id) else {
+            continue;
+        };
+        let Some(ws) = state.workflows.get_mut(&r.workflow) else {
+            continue;
+        };
+        for name in names {
+            let green = r
+                .jobs
+                .iter()
+                .any(|j| j.name == name && j.conclusion.as_deref() == Some("success"));
+            if let Some(js) = ws.jobs.get_mut(&name).filter(|_| green) {
+                *js = JobState {
+                    full: r.full,
+                    green_sha: r.sha.clone(),
+                    ..JobState::default()
+                };
+            }
+        }
+    }
+}
+
 /// Finished success/failure runs of each watched workflow, oldest first.
 fn by_workflow<'a>(rules: &Rules, runs: &'a [RunRec]) -> BTreeMap<String, Vec<&'a RunRec>> {
     let mut m: BTreeMap<String, Vec<&RunRec>> = BTreeMap::new();
@@ -771,6 +852,7 @@ fn release_dead_tickets(
                 .iter()
                 .filter(|r| {
                     r.workflow == *w
+                        && r.conclusion.is_some()
                         && r.id > ws.last_run
                         && r.jobs
                             .iter()
@@ -1272,6 +1354,8 @@ pub fn step(state: &mut State, runs: &[RunRec], ctx: &Ctx) -> Vec<File> {
         }
     }
 
+    lift_from_unfinished(state, runs, rules);
+
     // A ticket that landed with a change: remember when.
     for ws in state.workflows.values_mut() {
         for js in ws.jobs.values_mut() {
@@ -1577,14 +1661,18 @@ pub fn names_tests(js: &JobState) -> bool {
     !js.signatures.is_empty() && !js.signatures.iter().any(|s| s.starts_with(ERROR_SIG))
 }
 
+/// A red that holds landing: a frozen job whose red does not name its failing tests (one
+/// that does is judged by landing, excused where a candidate fails the same test).
+fn holds_landing(js: &JobState) -> bool {
+    js.red && js.freeze && !names_tests(js)
+}
+
 /// The jobs whose red holds the freeze: `workflow/job` and the task that fixes it.
 pub fn freezing(state: &State) -> Vec<(String, Option<u64>)> {
     let mut v = vec![];
     for (w, ws) in &state.workflows {
         for (j, js) in &ws.jobs {
-            // A red that names its failing tests is judged by landing (excused where a
-            // candidate fails the same test); only one that names none holds landing.
-            if js.red && js.freeze && !names_tests(js) {
+            if holds_landing(js) {
                 v.push((key(w, j), js.ticket));
             }
         }
@@ -1796,6 +1884,147 @@ mod tests {
         assert_eq!(
             landing_continues(&s),
             vec![("CI/pr-gate".to_string(), Some(7))]
+        );
+    }
+
+    #[test]
+    fn a_gate_red_of_one_xctest_does_not_freeze_landing() {
+        let mut s = State::default();
+        go(
+            &mut s,
+            &[run(1, "CI", "success", &[("pr-gate", "success")])],
+            5000,
+            &none(),
+            0,
+        );
+        let mut red = run(2, "CI", "failure", &[("pr-gate", "failure")]);
+        red.jobs[0].signatures = signatures(
+            "/home/runner/work/star/star/Tests/A/VideoTests.swift:42: error: VideoTests.testStop : XCTAssertTrue failed - x\n\
+             Test Case 'VideoTests.testStop' failed (0.1 seconds)\n",
+        );
+        let f = go(&mut s, &[red], 6000, &none(), 0);
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        assert!(freezing(&s).is_empty());
+        assert_eq!(landing_continues(&s).len(), 1);
+    }
+
+    fn unfinished(id: u64, jobs: &[(&str, &str)]) -> RunRec {
+        let mut r = run(id, "CI", "success", jobs);
+        r.conclusion = None;
+        r
+    }
+
+    /// `pr-gate` green in run 1 and red, with no test named, in run 2.
+    fn frozen() -> State {
+        let mut s = State::default();
+        let jobs = |c| [("pr-gate", c), ("lint", "success")];
+        go(
+            &mut s,
+            &[run(1, "CI", "success", &jobs("success"))],
+            5000,
+            &none(),
+            0,
+        );
+        let f = go(
+            &mut s,
+            &[run(2, "CI", "failure", &jobs("failure"))],
+            6000,
+            &none(),
+            0,
+        );
+        filed(&mut s, &f[0], Some(7), 6000, "u");
+        assert_eq!(freezing(&s).len(), 1);
+        s
+    }
+
+    #[test]
+    fn a_green_gate_job_in_an_unfinished_run_lifts_the_freeze() {
+        let mut s = frozen();
+        // Anything but a success changes nothing.
+        for c in ["failure", "cancelled", "skipped"] {
+            go(
+                &mut s,
+                &[unfinished(3, &[("pr-gate", c)])],
+                7000,
+                &none(),
+                1,
+            );
+            assert_eq!(freezing(&s).len(), 1, "{c}");
+        }
+        let mut running = unfinished(3, &[("pr-gate", "success")]);
+        running.jobs[0].conclusion = None;
+        go(&mut s, &[running], 7000, &none(), 1);
+        assert_eq!(freezing(&s).len(), 1);
+        // An older run than the red proves nothing.
+        go(
+            &mut s,
+            &[unfinished(1, &[("pr-gate", "success")])],
+            7000,
+            &none(),
+            1,
+        );
+        assert_eq!(freezing(&s).len(), 1);
+        let green = unfinished(3, &[("pr-gate", "success")]);
+        assert_eq!(
+            unfinished_needs_jobs(&s, &rules(), std::slice::from_ref(&green)),
+            vec![(3, vec!["pr-gate".to_string()])]
+        );
+        go(&mut s, std::slice::from_ref(&green), 8000, &none(), 1);
+        assert!(freezing(&s).is_empty());
+        assert!(!s.workflows["CI"].jobs["pr-gate"].red);
+        // Nothing more is asked once lifted.
+        assert!(unfinished_needs_jobs(&s, &rules(), &[green]).is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_run_files_nothing_and_is_read_again_when_it_finishes() {
+        let mut s = frozen();
+        let jobs = [("pr-gate", "success"), ("lint", "failure")];
+        let f = go(&mut s, &[unfinished(3, &jobs)], 7000, &none(), 1);
+        assert!(f.is_empty());
+        assert_eq!(s.workflows["CI"].last_run, 2);
+        assert!(!s.workflows["CI"].jobs["lint"].red);
+        let done = run(3, "CI", "failure", &jobs);
+        assert_eq!(
+            needs_jobs(&s, &rules(), std::slice::from_ref(&done)),
+            vec![3]
+        );
+        go(&mut s, &[done], 8000, &none(), 1);
+        assert_eq!(s.workflows["CI"].last_run, 3);
+        assert!(s.workflows["CI"].jobs["lint"].red);
+        // A rerun that leaves the gate red freezes again, as for any new red.
+        go(
+            &mut s,
+            &[run(4, "CI", "failure", &[("pr-gate", "failure")])],
+            9000,
+            &none(),
+            1,
+        );
+        assert_eq!(freezing(&s).len(), 1);
+    }
+
+    #[test]
+    fn an_xctest_assertion_line_names_the_test_and_is_no_compile_error() {
+        let linux = "/home/runner/work/star/star/Tests/A/VideoTests.swift:42: error: VideoTests.testStop : XCTAssertTrue failed - x";
+        let mac = "/Users/runner/work/star/star/Tests/A/VideoTests.swift:42: error: -[StarTests.VideoTests testStop] : XCTAssertEqual failed: (\"1\")";
+        for prefix in ["", "##[error]", "2026-12-23T13:50:00.0000000Z ##[error]"] {
+            assert_eq!(
+                signatures(&format!("{prefix}{linux}\n")),
+                vec!["VideoTests.testStop".to_string()]
+            );
+            assert_eq!(
+                signatures(&format!("{prefix}{mac}\n")),
+                vec!["StarTests.VideoTests.testStop".to_string()]
+            );
+        }
+        let compile =
+            "/home/runner/work/star/star/Sources/A/a.swift:3:7: error: cannot find 'x' in scope";
+        assert_eq!(
+            signatures(&format!("{linux}\n{compile}\n")),
+            vec![
+                "VideoTests.testStop".to_string(),
+                "error: Sources/A/a.swift: cannot find 'x' in scope".to_string(),
+            ]
         );
     }
 
