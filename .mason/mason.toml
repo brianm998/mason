@@ -158,9 +158,11 @@ uses = { test-suite = 1 }
 # and cargo-unit: level "check" is bound to nothing, so no test step or landing runs them.
 [suite.swift-build]
 check = "build"
-command = 'cd clients/swift && swift build --build-tests --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift"'
-parser = "xctest"
-min_tests = 0
+command = 'cd clients/swift && swift build --build-tests --scratch-path "${MASON_SWIFT_SCRATCH:-$HOME/.cache/mason-swift}/clients-swift" && echo "test build_clean ... ok"'
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
 level = "check"
 runs_on = "macos-latest"
 uses = { compile = 1 }
@@ -176,9 +178,11 @@ uses = { test-suite = 1 }
 
 [suite.compose-build]
 check = "build"
-command = 'export GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; cd clients/compose && gradle testClasses --console=plain'
-parser = "junit"
-min_tests = 0
+command = 'export GRADLE_USER_HOME="${MASON_GRADLE_HOME:-$HOME/.cache/mason-gradle}"; cd clients/compose && gradle testClasses --console=plain && echo "test build_clean ... ok"'
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+fail_regex = '^test (.+) \.\.\. FAILED$'
+min_tests = 1
 level = "check"
 uses = { compile = 1 }
 

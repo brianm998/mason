@@ -868,6 +868,11 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
     };
     match exec {
         rm::Executor::GitHub { .. } => "on GitHub Actions".to_string(),
+        rm::Executor::Node { nid, .. }
+            if crate::place::wait_for(&nid) == Some(crate::place::AWAITS_APPROVAL) =>
+        {
+            crate::place::WAITS_FOR_WORKFLOW_APPROVAL.to_string()
+        }
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
         rm::Executor::Node { nid, name } => {
             // A `build` or `unit` check says whether its node already held the project (#1677).
@@ -1422,6 +1427,9 @@ fn node_check(
         Err(rm::Fail::Environmental(why)) => {
             // Jobs of it still out are cancelled: the check is run somewhere else.
             crate::node_exec::drop_jobs(d, &spec.log_dir, id);
+            if grant.give_node() {
+                tracing::info!(check = %id, node = %nid, "the node did not take the check: its unit goes back");
+            }
             if crate::place::coordinator_only(d) {
                 tracing::warn!(check = %id, "{why}; waiting for a node or GitHub: {}", crate::place::COORDINATES);
             } else {
@@ -1507,21 +1515,40 @@ pub(crate) fn execute_on_node(
 ) -> (Result<crate::remote::Outcome, crate::remote::Fail>, u32) {
     use crate::remote as rm;
     let id = rs.id.as_str();
+    // Before the split: its shards must reach neither a node nor GitHub (#3737).
+    if let Err(e) = crate::node_exec::allowed_on_a_node(d, Some(nid), rs) {
+        return (Err(e), 1);
+    }
     let split = node_split_plan(d, spec, project, rs, nid);
     // The check holds one unit of the node, and every shard it runs there is a job of the node:
     // it holds a unit for each shard that runs at once, as many as the broker has free (the
     // others wait their turn on the node).
     let res = crate::nodes::resource(nid);
-    // The grant owns a lease of this node's unit (`Grant::units` lists runner units only).
-    let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
+    let owner = spec
+        .place
+        .as_ref()
+        .and_then(|(t, _)| *t)
+        .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
+    // A run that reaches a node after its grant gave a unit back (a node refused it, GitHub gave
+    // it back) takes a new one (#3887).
+    if let Some(g) = grant.filter(|g| !g.holds_node_unit(&res)) {
+        if let Some(l) = crate::remote::take_node_units_up_to(
+            d,
+            project,
+            owner,
+            &res,
+            1,
+            &format!("{} (on the node)", spec.label),
+        ) {
+            g.add_node_unit(l);
+        }
+    }
+    // The grant holds this node's unit, itself or through the step's lease (`Grant::units`
+    // lists runner units only).
+    let holds_node = grant.is_some_and(|g| g.holds_node_unit(&res));
     let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
     let split = match (split, holds_node) {
         (Some((jobs, width, sc)), true) => {
-            let owner = spec
-                .place
-                .as_ref()
-                .and_then(|(t, _)| *t)
-                .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
             if let Some(l) = crate::remote::take_node_units_up_to(
                 d,
                 project,
@@ -1567,19 +1594,16 @@ pub(crate) fn execute_on_node(
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
             // The check's node unit lasts as long as its node shards run (#2596).
-            let manages = grant.is_some_and(|g| g.units().contains_key(&res));
             let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
             let release = || {
                 // The units the shards held go back with the check's own.
                 extra.borrow_mut().clear();
-                if let (true, Some(g)) = (manages, grant) {
-                    g.give(&one);
+                if let (true, Some(g)) = (holds_node, grant) {
+                    g.give_node();
                 }
             };
-            let regain = |give_up: &dyn Fn() -> bool| match (manages, grant) {
-                (true, Some(g)) => {
-                    g.ask_again(one.clone(), &|| give_up().then_some(rm::StopWhy::Skipped))
-                }
+            let regain = |give_up: &dyn Fn() -> bool| match (holds_node, grant) {
+                (true, Some(g)) => g.take_node(one.clone(), give_up),
                 _ => true,
             };
             let room = || {
@@ -1647,7 +1671,8 @@ pub(crate) fn execute_on_node(
         }
         (Some((jobs, width, sc)), None) => {
             let feed = std::cell::RefCell::new(live);
-            crate::node_split::run_node_share(
+            crate::node_split::run_node_alone(
+                &format!("node {nid}"),
                 jobs,
                 *width,
                 jobs.len() as u32,
@@ -1686,6 +1711,16 @@ pub(crate) fn execute_on_node(
             live,
         ),
     };
+    // The node refused the run or gave it back: its unit goes back before the run waits for
+    // anything else (#3887). Not while a job of it may still be out there; a caller that drops
+    // the jobs gives the unit back after.
+    if matches!(outcome, Err(rm::Fail::Environmental(_)))
+        && crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_none()
+    {
+        if let Some(g) = grant {
+            g.give_node();
+        }
+    }
     // How long the build took here, for the allowance of the next run.
     if let Some(took) = budget.build_elapsed().filter(|_| builds_once) {
         record_build(d, project, &rs.suite, nid, took);

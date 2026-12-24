@@ -440,6 +440,21 @@ pub struct HeldBackRow {
     pub mates: String,
 }
 
+/// How one post-land run ended (#3878).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostlandRun {
+    pub project: String,
+    /// The ids of the batches it ran for, comma separated; empty for an outside push.
+    pub batches: String,
+    pub tip: String,
+    /// `range`, `owed`, `tier` or `outside`.
+    pub kind: String,
+    /// `green`, `red`, `unfinished` or `no_result`.
+    pub outcome: String,
+    pub detail: String,
+    pub at_ms: u64,
+}
+
 /// One entry of a batch into a landing step (`mason_core::landing_step`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchStepRow {
@@ -450,7 +465,8 @@ pub struct BatchStepRow {
     pub entered_at: u64,
     /// `None` while the step is open.
     pub left_at: Option<u64>,
-    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    /// `done`, `failed`, `interrupted`, `skipped`; for `post_land`, how the run ended
+    /// (`green`, `red`, `unfinished`, `no_result`); for `ended`, how the batch ended.
     pub outcome: String,
 }
 
@@ -4300,6 +4316,19 @@ impl Store {
         })
     }
 
+    /// Forget every base profile of `suite` that is not green, and give how many went. Green
+    /// rows and the partial rows of ordinary runs stay.
+    pub fn drop_red_baseline_profiles(&self, suite: &str) -> Result<usize, StoreError> {
+        let s = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM baselines WHERE suite = ?1 AND complete = 1
+                 AND (red != 0 OR vacuous != 0 OR build_error != '')",
+                params![s],
+            )
+        })
+    }
+
     /// The profile of a suite at a base commit, if one was recorded with every field.
     pub fn baseline_profile(
         &self,
@@ -4366,6 +4395,58 @@ impl Store {
                     r.get(1)?,
                     r.get::<_, Option<i64>>(2)?.map(|f| f as u64),
                 ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record how one post-land run ended (#3878).
+    pub fn add_postland_run(&self, run: &PostlandRun) -> Result<(), StoreError> {
+        let r = run.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    r.project,
+                    r.batches,
+                    r.tip,
+                    r.kind,
+                    r.outcome,
+                    r.detail,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The post-land runs recorded in `[from, to)`, of one project or all, oldest first.
+    pub fn postland_runs(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<PostlandRun>, StoreError> {
+        let p = project.map(String::from);
+        let clamp = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+        let (from, to) = (clamp(from), clamp(to));
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT project, batches, tip, kind, outcome, detail, at_ms FROM postland_runs
+                 WHERE (?1 IS NULL OR project = ?1) AND at_ms >= ?2 AND at_ms < ?3
+                 ORDER BY rowid",
+            )?;
+            let rows = q.query_map(params![p, from, to], |r| {
+                Ok(PostlandRun {
+                    project: r.get(0)?,
+                    batches: r.get(1)?,
+                    tip: r.get(2)?,
+                    kind: r.get(3)?,
+                    outcome: r.get(4)?,
+                    detail: r.get(5)?,
+                    at_ms: r.get::<_, i64>(6)? as u64,
+                })
             })?;
             rows.collect()
         })

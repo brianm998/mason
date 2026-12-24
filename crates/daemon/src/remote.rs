@@ -329,6 +329,10 @@ pub struct RunSpec {
     /// The lists name tests of the whole suite, not only of this narrowed run (#873): a shard
     /// that ran none of them is then no defect, so no shard is counted as listing any.
     pub partial_lists: bool,
+    /// Whatever shards delivered are the answer: a shard with no result is left out and not run
+    /// again, and the run fails only when none delivered. Only the coverage map's run sets it (its
+    /// lost tests stay pending); a suite with a missing shard must never pass.
+    pub keep_delivered: bool,
     /// How many shards the suite asked for, when this run was split for a grant of fewer
     /// runner units ([`split_for_grant`]); 0 when it was not sized by a grant.
     pub shards_wanted: u32,
@@ -4316,7 +4320,8 @@ fn poll(
     }
     if run.status != "completed" {
         // A shard that never got a runner while the others are done would hold the run until its
-        // limit: end the run, and its missing artifact has that shard alone run again (#701).
+        // limit: end the run, and its missing artifact has that shard alone run again (#701; not
+        // a `keep_delivered` run, which goes without it).
         if let (false, Some(p)) = (st.shards.is_empty(), st.picked_ms) {
             if now >= p.saturating_add(site.pickup_timeout.as_millis() as u64) {
                 let of = |s: &str| {
@@ -4733,8 +4738,10 @@ fn with_kept(kept: &[Part], mut f: Finished) -> Finished {
 }
 
 /// [`execute`] for a run split into shards (#701). The shards that got a result are kept; a
-/// shard that never got a runner or was cancelled before it ran is made again by itself, up to
-/// twice, and the merged result is returned. A run that is not sharded is just [`execute`].
+/// shard that got none is made again by itself, up to twice, and the merged result is returned.
+/// A [`RunSpec::keep_delivered`] run returns what was delivered and makes no shard again: why a
+/// shard sent nothing (no runner, or a runner lost part way) is not told apart here. A run that
+/// is not sharded is just [`execute`].
 pub fn execute_sharded(
     site: &Site,
     spec: &RunSpec,
@@ -4798,9 +4805,16 @@ pub fn execute_sharded(
                     return Ok(Outcome::Stopped(stop().unwrap_or(StopWhy::Gone)));
                 }
             }
-            let f = match execute(site, &ws, dir, stop, grant)? {
-                Outcome::Done(f) => f,
-                stopped => return Ok(stopped),
+            let f = match execute(site, &ws, dir, stop, grant) {
+                Ok(Outcome::Done(f)) => f,
+                Ok(stopped) => return Ok(stopped),
+                // A later wave that lost every shard leaves what the earlier ones delivered.
+                Err(Fail::Environmental(e)) if spec.keep_delivered && !kept.is_empty() => {
+                    tracing::warn!(run = %ws.id, "a wave delivered nothing: {e}");
+                    missing.extend(wave.iter().copied());
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
             if f.timed_out {
                 return Ok(Outcome::Done(with_kept(&kept, f)));
@@ -4812,16 +4826,8 @@ pub fn execute_sharded(
         }
         let f = last.expect("a bounded split has waves");
         kept.sort_by_key(|p| p.shard);
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4853,16 +4859,9 @@ pub fn execute_sharded(
         }
         kept.retain(|k| !f.parts.iter().any(|p| p.shard == k.shard));
         kept.extend(f.parts.iter().cloned());
-        if missing.is_empty() {
-            let (code, signal, output) = crate::shards::merge(&kept);
-            return Ok(Outcome::Done(Finished {
-                code,
-                signal,
-                output,
-                parts: kept,
-                missing: vec![],
-                ..f
-            }));
+        // `execute` fails a run that delivered no shard at all, so `kept` is not empty here.
+        if missing.is_empty() || spec.keep_delivered {
+            return Ok(delivered(spec, f, kept, &missing));
         }
         tracing::warn!(run = %spec.id, ?missing, "shards without a result: running only those again");
         attempt_spec.only = missing;
@@ -4871,6 +4870,24 @@ pub fn execute_sharded(
         "shards {:?} of {} got no result after {SHARD_RERUNS} reruns",
         attempt_spec.only, spec.id
     )))
+}
+
+/// The answer of a sharded run made of `kept`, the shards that delivered. `lost` is empty except
+/// for a [`RunSpec::keep_delivered`] run.
+fn delivered(spec: &RunSpec, f: Finished, mut kept: Vec<Part>, lost: &[u32]) -> Outcome {
+    if !lost.is_empty() {
+        tracing::warn!(run = %spec.id, ?lost, "shards without a result: left out, not run again");
+    }
+    kept.sort_by_key(|p| p.shard);
+    let (code, signal, output) = crate::shards::merge(&kept);
+    Outcome::Done(Finished {
+        code,
+        signal,
+        output,
+        parts: kept,
+        missing: vec![],
+        ..f
+    })
 }
 
 /// The shards the suite asked for: what it was split for, or its shards when it was not sized
@@ -4956,7 +4973,7 @@ pub fn jobs_of(suite: Option<&mason_testing::Suite>, cmd: &str) -> u32 {
 /// executor, not for a slot here).
 pub fn node_units_of(nid: &str) -> std::collections::BTreeMap<String, u32> {
     let real = crate::place::wait_for(nid).unwrap_or(nid);
-    if real.is_empty() {
+    if real.is_empty() || real == crate::place::AWAITS_APPROVAL {
         Default::default()
     } else {
         std::collections::BTreeMap::from([(crate::nodes::resource(real), 1)])
@@ -5161,6 +5178,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// A node unit taken for a later move to a node, after the lease gave its own back (#3887).
+    node_unit: Option<crate::sched::Lease>,
     /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
     origin: &'static str,
 }
@@ -5185,6 +5204,7 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                node_unit: None,
                 origin: "lease",
             })),
         }
@@ -5282,9 +5302,61 @@ impl Grant {
     pub fn giver(&self) -> Option<crate::sched::Giver> {
         self.lock().giver.clone()
     }
-    /// The node whose unit the lease behind this grant holds, if any: the run goes there.
+    /// The node whose unit the grant holds in its own right, if any: the run goes there. A unit
+    /// given back ([`Grant::give_node`], or the stale-hold release) no longer counts.
     pub fn node(&self) -> Option<String> {
-        self.lock().owned.as_ref().and_then(|l| l.node())
+        let g = self.lock();
+        let held = |l: &crate::sched::Lease| {
+            l.node()
+                .filter(|n| l.giver().holds_node_unit(&crate::nodes::resource(n)))
+        };
+        g.node_unit
+            .as_ref()
+            .and_then(held)
+            .or_else(|| g.owned.as_ref().and_then(held))
+    }
+    /// Does the grant, or the lease behind it, hold a unit of node resource `res`?
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        let g = self.lock();
+        g.node_unit
+            .as_ref()
+            .is_some_and(|l| l.giver().holds_node_unit(res))
+            || g.giver.as_ref().is_some_and(|gv| gv.holds_node_unit(res))
+    }
+    /// Keep a node unit taken for this run until the grant is dropped or gives it back.
+    pub fn add_node_unit(&self, lease: crate::sched::Lease) {
+        self.lock().node_unit = Some(lease);
+    }
+    /// Give back the node unit the grant holds: the run has no job there and is not waiting on
+    /// the node (#3887). The lease keeps its place in line for what it asks next. Returns
+    /// whether it held one.
+    pub fn give_node(&self) -> bool {
+        let mut g = self.lock();
+        let taken = g.node_unit.take().is_some();
+        let lent = g
+            .giver
+            .as_ref()
+            .is_some_and(|gv| !gv.give_back_node_units().is_empty());
+        taken || lent
+    }
+    /// Wait in line, at the grant's rank, for the node units `units` (#3887): for a split check
+    /// that gave its own back while only GitHub shards were out. `false`: told to stop first, or
+    /// the grant has no lease to ask with.
+    pub fn take_node(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(giver) = self.giver() else {
+            return false;
+        };
+        match giver.ask_again(units, &|| !stop(), &mut |_| {}) {
+            Ok(lease) => {
+                self.add_node_unit(lease);
+                true
+            }
+            Err(_) => false,
+        }
     }
     /// The runner units this grant holds.
     pub fn units(&self) -> std::collections::BTreeMap<String, u32> {
@@ -5529,6 +5601,21 @@ pub struct BatchOwner {
     pub watch: bool,
     /// The project's name, to read its freeze for Land now.
     pub project: String,
+    /// Whether this wait is for part of the landing minimum, which Land now does not end.
+    pub kept: Kept,
+}
+
+/// Which waits of a batch Land now leaves alone (decision 3472). Force, a split and a dropped
+/// batch end every wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kept {
+    /// Not part of the minimum: Land now ends the wait.
+    #[default]
+    No,
+    /// Lint and the build floor: Land now never ends the wait.
+    Always,
+    /// The regression set and the own tests: only the owner passing the minimum ends the wait.
+    UntilBypass,
 }
 
 /// The error a batch's broker wait returns when the owner pressed Land now or Force on a
@@ -5547,7 +5634,12 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some() || m.forced(d).is_some()
+        let ends_on_land_now = match self.kept {
+            Kept::No => true,
+            Kept::Always => false,
+            Kept::UntilBypass => m.minimum_bypassed(d),
+        };
+        (ends_on_land_now && m.land_now(d).is_some()) || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?
@@ -7706,6 +7798,7 @@ pub fn spec_for(
         skip: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 0,
         width: 0,
     }
@@ -8575,6 +8668,7 @@ mod tests {
             skip: vec![],
             shard_command: None,
             partial_lists: false,
+            keep_delivered: false,
             shards_wanted: 0,
             width: 0,
         }
@@ -13774,6 +13868,71 @@ mod tests {
         .unwrap();
         assert_eq!(second["matrix"], serde_json::json!([2]));
         assert_eq!(second["shards"], 3);
+    }
+
+    /// A 3-way map run against `lost`: each shard's artifact carries its result file, and a lost
+    /// shard sends nothing in the first run. Returns the answer, the fake and the checkout.
+    fn run_map_shards(lost: Vec<u32>) -> (Result<Outcome, Fail>, Arc<ShardGh>, Repo) {
+        let r = repo();
+        token();
+        let mut zips = std::collections::BTreeMap::new();
+        for k in 1..=3u32 {
+            let d = r._t.path().join(format!("shard{k}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let file = format!("covmap-shard-{k}.kv");
+            zips.insert(k, artifact(&d, "measured\n", 0, Some((&file, "map\n"))));
+        }
+        let gh = Arc::new(ShardGh {
+            bare: r.bare.clone(),
+            zips,
+            lost,
+            shas: Mutex::new(vec![]),
+            hang_wave: None,
+            cancels: Mutex::new(0),
+            cut_zips: Default::default(),
+            at_limit: false,
+        });
+        let mut s = site(
+            &r,
+            FakeGh::new(&r, &artifact(r._t.path(), GREEN, 0, None), Mode::Normal),
+            clock(),
+            false,
+        );
+        s.gh = GitHub::new(
+            gh.clone(),
+            "https://api.github.com",
+            "o/r",
+            TokenRef::Env("MASON_TEST_REMOTE_TOKEN".into()),
+        );
+        let mut sp = sharded_spec("cm1", &[&[], &[], &[]]);
+        sp.partial_lists = true;
+        sp.keep_delivered = true;
+        sp.results_file = Some("covmap-shard-*.kv".into());
+        let dir = r._t.path().join("runs");
+        let out = execute_sharded(&s, &sp, &dir, &|| None, &Grant::test());
+        (out, gh, r)
+    }
+
+    #[test]
+    fn a_map_run_with_a_dead_shard_keeps_the_others_and_dispatches_once() {
+        let (out, gh, r) = run_map_shards(vec![2]);
+        let Ok(Outcome::Done(f)) = out else {
+            panic!("the delivered shards are the answer: {out:?}");
+        };
+        assert_eq!((f.code, f.missing.len()), (0, 0));
+        assert_eq!(f.parts.iter().map(|p| p.shard).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(gh.shas.lock().unwrap().len(), 1, "no shard is run again");
+        for (k, there) in [(1, true), (2, false), (3, true)] {
+            let file = r.wt.join(format!("covmap-shard-{k}.kv"));
+            assert_eq!(file.exists(), there, "shard {k}");
+        }
+    }
+
+    #[test]
+    fn a_map_run_where_every_shard_died_is_an_error() {
+        let (out, gh, _r) = run_map_shards(vec![1, 2, 3]);
+        assert!(matches!(out, Err(Fail::Environmental(_))), "{out:?}");
+        assert_eq!(gh.shas.lock().unwrap().len(), 1);
     }
 
     #[test]

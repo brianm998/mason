@@ -16,8 +16,15 @@ use std::time::Duration;
 /// A daemon whose `gha` pool has 8 units besides whatever the daemon itself holds; that is the
 /// last number, so the tests count from it.
 fn world() -> (Scratch, Arc<Daemon>, u32) {
+    world_with_resources("")
+}
+
+fn world_with_resources(resources: &str) -> (Scratch, Arc<Daemon>, u32) {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");
+    if !resources.is_empty() {
+        std::fs::write(s.config_dir.join("resources.toml"), resources).unwrap();
+    }
     let d = s.start();
     // No units are kept for landing, so work may take the whole pool.
     d.broker.set_landing_units(0);
@@ -110,7 +117,10 @@ fn a_grant_below_the_minimum_gives_its_unit_back_while_it_waits() {
 
 #[test]
 fn landing_width_counts_only_units_held_below_landing() {
-    let (_s, d, _own) = world();
+    // The waiting request keeps free units set aside for `pool_reserve_max_s`, ten minutes by
+    // default, and the batch's own two below wait until it lapses. A second is enough: nothing
+    // here reads the reservation.
+    let (_s, d, _own) = world_with_resources("[order]\npool_reserve_max_s = 1\n");
     // Six units are held by a check and a request waits for more: the width still sees the
     // two free, where it used to see none because someone waited.
     let _check = take(&d, 900, "#900 check", 6, false);

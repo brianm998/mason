@@ -119,6 +119,78 @@ pub const INTERRUPTED: &str = "interrupted";
 /// The outcome of an entry recorded for a step this batch does not run.
 pub const SKIPPED: &str = "skipped";
 
+/// How a post-land run ended (#3878): the `outcome` of its `post_land` step and of its stored
+/// row. The text says what a red led to, what an unfinished run still owes, or why there was no
+/// result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostLandEnd {
+    Green(String),
+    Red(String),
+    Unfinished(String),
+    NoResult(String),
+}
+
+impl PostLandEnd {
+    /// The outcome words, in the order they are reported.
+    pub const WORDS: [&'static str; 4] = ["green", "red", "unfinished", "no_result"];
+
+    pub fn word(&self) -> &'static str {
+        match self {
+            PostLandEnd::Green(_) => "green",
+            PostLandEnd::Red(_) => "red",
+            PostLandEnd::Unfinished(_) => "unfinished",
+            PostLandEnd::NoResult(_) => "no_result",
+        }
+    }
+
+    pub fn detail(&self) -> &str {
+        match self {
+            PostLandEnd::Green(d)
+            | PostLandEnd::Red(d)
+            | PostLandEnd::Unfinished(d)
+            | PostLandEnd::NoResult(d) => d,
+        }
+    }
+
+    /// Red before no result, before unfinished, before green.
+    fn rank(&self) -> u8 {
+        match self {
+            PostLandEnd::Green(_) => 0,
+            PostLandEnd::Unfinished(_) => 1,
+            PostLandEnd::NoResult(_) => 2,
+            PostLandEnd::Red(_) => 3,
+        }
+    }
+
+    /// The one outcome of a run made of two parts: the worse word, with what both had to say.
+    pub fn and(self, other: PostLandEnd) -> PostLandEnd {
+        let (mut worst, rest) = if other.rank() > self.rank() {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        if !rest.detail().is_empty() {
+            let (PostLandEnd::Green(d)
+            | PostLandEnd::Red(d)
+            | PostLandEnd::Unfinished(d)
+            | PostLandEnd::NoResult(d)) = &mut worst;
+            if !d.is_empty() {
+                d.push_str(". Also: ");
+            }
+            d.push_str(rest.detail());
+        }
+        worst
+    }
+
+    /// The line written on each batch of the run.
+    pub fn note(&self) -> String {
+        match self.detail() {
+            "" => format!("post-land run: {}", self.word()),
+            d => format!("post-land run: {}: {d}", self.word()),
+        }
+    }
+}
+
 /// One recorded entry into a step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -127,7 +199,8 @@ pub struct Entry {
     pub entered_ms: u64,
     /// `None` while the step is open.
     pub left_ms: Option<u64>,
-    /// `done`, `failed`, `interrupted`, `skipped`, or for `ended` the batch's outcome.
+    /// `done`, `failed`, `interrupted`, `skipped`, for `post_land` a [`PostLandEnd::word`], or for
+    /// `ended` the batch's outcome.
     pub outcome: String,
 }
 
@@ -326,6 +399,19 @@ mod tests {
         assert!(v
             .iter()
             .any(|x| x.step == StepId::Fixing && x.state == StepState::Current));
+    }
+
+    #[test]
+    fn two_parts_of_a_post_land_run_end_as_the_worse_one() {
+        let green = PostLandEnd::Green(String::new());
+        let red = PostLandEnd::Red("held".into());
+        let none = PostLandEnd::NoResult("network".into());
+        assert_eq!(green.clone().and(red.clone()), red);
+        assert_eq!(
+            none.and(red).note(),
+            "post-land run: red: held. Also: network"
+        );
+        assert_eq!(green.note(), "post-land run: green");
     }
 
     #[test]

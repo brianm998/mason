@@ -155,7 +155,7 @@ android = "difference"
 android_phone = "phone.agent-sessions"
 
 [feature.instructions-dialog]
-description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect, a Done / Skipped / I changed it choice per step with a note, and one multi-line answer box below (placeholder \"Paste what the steps printed, or tell the agent what went wrong\", about four lines high, growing to a cap and then scrolling; Return adds a line, Command-Return sends; the draft is kept with the ticks); steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Send (once every step is settled or the box has text) sends the answer with steps_run, the box text as its context and unticked steps as pending, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
+description = "An option of a decision card whose steps the owner must run on a machine is marked (\"needs you on marmot\"), shows an \"Open instructions: N step(s) on <hosts> ›\" line with a one-line preview of the first command and a tooltip saying it does not send an answer, and opens an Instructions dialog instead of answering: the card's question and the chosen option, one section per step with its machine as a badge, the directory, the command in monospace (each line cut with an ellipsis at the text column, never under the copy icon, full text in the hover hint) with Copy and Copy as one line (cd <dir> && ...), why and what to expect (a step by hand, with no command, shows what to do as plain text with nothing to copy and a prominent Chat with an agent about this step button, Send then not prominent, and its text is the row preview), a Done / Skipped / I changed it choice per step with a note, and one multi-line answer box below (placeholder \"Paste what the steps printed, or tell the agent what went wrong\", about four lines high, growing to a cap and then scrolling; Return adds a line, Command-Return sends; the draft is kept with the ticks); steps revised by the agent replace the list with a revised marker and a way to see the previous version, ticks staying for steps whose command did not change; Send (once every step is settled or the box has text) sends the answer with steps_run, the box text as its context and unticked steps as pending, Answer without doing them asks first, Close keeps the ticks for this card while the monitor runs"
 platform_reason = "The phone and iPad apps have no agent sessions"
 swift = "done"
 compose = "done"
@@ -1496,6 +1496,15 @@ swift = "done"
 compose = "done"
 ios = "done"
 android = "todo"
+android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
+
+[feature.release-downloads-suspect]
+description = "The downloads line names the probable-scan downloads left out of the last 7 and 30 days, on the Releases card and the Downloads page totals (suspect)"
+swift = "done"
+compose = "done"
+ios = "done"
+android = "todo"
+platform_reason = "iOS shares the Swift MonitorCore and MonitorUI code; the Android phone app has no downloads screens yet"
 android_reason = "Drawn by the release-downloads series (D5-D7) first; the Android phone app follows (release series, #1682)"
 
 [feature.release-downloads-page]

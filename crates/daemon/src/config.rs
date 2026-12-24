@@ -128,6 +128,9 @@ pub struct DaemonConfig {
     pub network_rerun: Duration,
     /// How often a batch held because a push met no network looks whether a fetch works.
     pub network_probe: Duration,
+    /// The first wait before a landing pushes again to a remote it could not reach at all; the
+    /// later waits keep their proportion to it.
+    pub outage_step: Duration,
     /// How long a batch held because a suite could not reach the network waits before it looks:
     /// a fetch of the base may work while the host the suite needs does not.
     pub network_suite_hold: Duration,
@@ -919,8 +922,8 @@ pub struct NodesCfg {
     /// node's median run time is at most this many times what GitHub would take (its median
     /// plus the wait for a runner). 0 turns the comparison off (#2029).
     pub slower_max_pct: u32,
-    /// `stale_hold_grace = 180`: how long a node has fewer running jobs than the units the
-    /// broker holds for it before the surplus units are released as held by no job (#2523).
+    /// `stale_hold_grace = 180`: how long a holder of a node unit has no job on the node before
+    /// its unit is released (#2523, #3887).
     pub stale_hold_grace_s: u64,
     /// `queued_move_after = 120`: a run queued on GitHub that no runner has picked up for this
     /// long moves to a node that has room for it (#2523). 0 turns the move off.
@@ -2123,6 +2126,7 @@ impl DaemonConfig {
             network_backoff: [10, 30, 90].map(Duration::from_secs).to_vec(),
             network_rerun: Duration::from_secs(30),
             network_probe: Duration::from_secs(15),
+            outage_step: Duration::from_secs(30),
             network_suite_hold: Duration::from_secs(600),
             network_agent_hold: Duration::from_secs(1800),
             landing_window_always: false,
@@ -2916,6 +2920,26 @@ pub fn parse_agent_with(
     })
 }
 
+/// The switch of the `[diagnose]` table of `daemon.toml`; its two limits are `diagproblem`'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagnoseSwitch {
+    /// Apply a red base's recommended rerun or code fix without asking (true); a switch and not
+    /// only a default, because the owner must be able to stop automatic fixes without a new build.
+    pub apply_base_fixes: bool,
+}
+
+impl DiagnoseSwitch {
+    /// On when absent. A file or a value that cannot be read turns it off.
+    pub fn parse(text: &str) -> DiagnoseSwitch {
+        let apply_base_fixes = text.parse::<toml_edit::DocumentMut>().is_ok_and(|doc| {
+            doc.get("diagnose")
+                .and_then(|t| t.get("apply_base_fixes"))
+                .is_none_or(|v| v.as_bool() == Some(true))
+        });
+        DiagnoseSwitch { apply_base_fixes }
+    }
+}
+
 /// `[self]` of the project file (Part 13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfCfg {
@@ -3264,6 +3288,9 @@ pub struct TrackerCfg {
     pub ignore_labels: Vec<String>,
     /// Authors whose unadmitted issues are filtered the same way. Default empty.
     pub ignore_authors: Vec<String>,
+    /// The owner's logins on this tracker. An issue or reply by one of them, or by the
+    /// token's own account, is the owner's; anyone else's is an outsider's. Default empty.
+    pub owner_logins: Vec<String>,
     /// `auto` (default) or `off`: whether a task that enters `Proposed` from the tracker is
     /// refined by a read-only session (#1749).
     pub refine: RefineMode,
@@ -3299,6 +3326,7 @@ impl Default for TrackerCfg {
             require_label: false,
             ignore_labels: vec![],
             ignore_authors: vec![],
+            owner_logins: vec![],
             refine: RefineMode::Auto,
             refine_max: 3,
             refine_quiet_s: 300,
@@ -3802,6 +3830,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
         };
         let ignore_labels = list("ignore_labels")?;
         let ignore_authors = list("ignore_authors")?;
+        let owner_logins = list("owner_logins")?;
         let refine = match get(t, "refine").as_deref() {
             None | Some("auto") => RefineMode::Auto,
             Some("off") => RefineMode::Off,
@@ -3846,6 +3875,7 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             require_label,
             ignore_labels,
             ignore_authors,
+            owner_logins,
             refine,
             refine_max,
             refine_quiet_s,

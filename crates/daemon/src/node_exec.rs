@@ -871,6 +871,44 @@ fn full_unasked(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec, tried: &[Ca
         })
 }
 
+/// Jobs being sent or synced to a node, which the node does not list yet: data dir, node, job.
+type InSend = std::collections::BTreeMap<u64, (PathBuf, String, String)>;
+static SENDING: Mutex<InSend> = Mutex::new(InSend::new());
+static SEND_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, job `job` counts as on node `nid` ([`sending_to`]).
+pub struct Sending(u64);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Note that `job` is being sent to node `nid`, until the guard drops (#3887).
+pub fn sending(d: &Daemon, nid: &str, job: &str) -> Sending {
+    let n = SEND_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        n,
+        (d.cfg.data_dir.clone(), nid.to_string(), job.to_string()),
+    );
+    Sending(n)
+}
+
+/// The jobs of this daemon being sent to node `nid` now.
+pub fn sending_to(d: &Daemon, nid: &str) -> Vec<String> {
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|(dir, n, _)| *dir == d.cfg.data_dir && n == nid)
+        .map(|(_, _, job)| job.clone())
+        .collect()
+}
+
 /// Send `spec` to a node and have the job started there, leaving the record that a restart finds
 /// it by. `want`: the node the placement chose (tried first). `cwd`: the worktree the command
 /// would run in, which a snapshot is taken of. A node with no room is not a failure: the next is
@@ -884,6 +922,7 @@ pub fn start(
     base_ref: &str,
     dir: &Path,
 ) -> Result<Record, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _ = std::fs::create_dir_all(dir);
     let rec_path = record_path(dir, &spec.id);
     let jid = NodeJobId::for_run(&spec.id);
@@ -896,6 +935,7 @@ pub fn start(
         }
         return Err(Fail::Environmental("no node is taking work".into()));
     }
+    let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
@@ -980,6 +1020,33 @@ pub fn start(
     Err(Fail::Environmental(format!("{head}: {}", why.join("; "))))
 }
 
+/// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
+/// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
+/// places the run again later, when the owner may have approved the workflow edit.
+pub fn allowed_on_a_node(
+    d: &Daemon,
+    want: Option<&str>,
+    spec: &RunSpec,
+) -> Result<(), Fail> {
+    let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
+        d.current_def(p)
+            .testing
+            .suite(&spec.suite)
+            .is_some_and(|s| s.github_only)
+    });
+    if !github_only {
+        return Ok(());
+    }
+    let mut why = format!(
+        "`{}` runs only on GitHub (github_only), so no node is sent it",
+        spec.suite
+    );
+    if want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL) {
+        why = format!("{why}; it {}", crate::place::WAITS_FOR_WORKFLOW_APPROVAL);
+    }
+    Err(Fail::Error(crate::remote::env_err(&why)))
+}
+
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
 /// the job its record names), then [`follow`] it. `live` is told each piece of output as it
 /// arrives.
@@ -1001,6 +1068,7 @@ pub fn execute(
     stop: &dyn Fn() -> Option<StopWhy>,
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _run = crate::nodewait::register(&spec.id, &spec.project, &spec.suite, now_ms());
     let Some(chosen) = want.and_then(crate::place::wait_for) else {
         return attempt(d, want, spec, cwd, base_ref, dir, stop, live);
@@ -1644,7 +1712,12 @@ pub fn follow(
             node_stop,
             &finished.output,
         );
-    let cut_off = !bound && (killed || is_no_result(finished.timed_out, &finished.output));
+    // A share job that finished a shard before its cut is not thrown away: its shards are kept
+    // and the rest given back (#3848).
+    let cut_share = finished.timed_out
+        && !crate::node_split::finished_shards(&finished.output).is_empty();
+    let cut_off =
+        !bound && !cut_share && (killed || is_no_result(finished.timed_out, &finished.output));
     // The end of a red run, kept beside the placement note: the node forgets the job once acked.
     if finished.code != 0 || finished.signal != 0 {
         let end = format!(
