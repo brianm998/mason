@@ -241,6 +241,13 @@ impl Http for Conditional {
 pub trait Source {
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String>;
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String>;
+    /// The base branch's runs that have not finished, asked only while a gate freeze is held.
+    /// `runs` may or may not list them.
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        let mut runs = self.runs(branch)?;
+        runs.retain(|r| r.conclusion.is_none());
+        Ok(runs)
+    }
     fn log_tail(&self, job: u64) -> Option<String>;
     /// The annotation messages of a job (where GitHub says it hit its time limit).
     fn annotations(&self, _job: u64) -> Option<String> {
@@ -272,6 +279,9 @@ impl Source for GitHub {
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
         self.base_runs(branch).map_err(|e| e.to_string())
     }
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        self.base_unfinished_runs(branch).map_err(|e| e.to_string())
+    }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
         self.run_jobs(run).map_err(|e| e.to_string())
     }
@@ -302,6 +312,9 @@ struct OnceLog<'a> {
 impl Source for OnceLog<'_> {
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
         self.inner.runs(branch)
+    }
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        self.inner.unfinished_runs(branch)
     }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
         self.inner.jobs(run)
@@ -1036,20 +1049,7 @@ pub fn pass(
     if let Some(card) = read_card(src, r, &release, &runs, now) {
         saved.card = Some(card);
     }
-    let mut recs: Vec<RunRec> = runs
-        .iter()
-        .map(|a| RunRec {
-            id: a.id,
-            workflow: a.workflow.clone(),
-            sha: a.sha.clone(),
-            url: a.url.clone(),
-            created_ms: a.created_ms,
-            conclusion: a.conclusion.clone(),
-            // A dispatched run is the full one (s800): push runs lack its jobs.
-            full: a.event == "workflow_dispatch",
-            jobs: vec![],
-        })
-        .collect();
+    let mut recs: Vec<RunRec> = runs.iter().map(run_rec).collect();
     for id in rules::needs_jobs(&saved.state, r, &recs) {
         let jobs = src.jobs(id)?;
         if let Some(rec) = recs.iter_mut().find(|x| x.id == id) {
@@ -1072,6 +1072,30 @@ pub fn pass(
                     name: j.name,
                 })
                 .collect();
+        }
+    }
+    // A held freeze also looks at the run still going: its gate job may be green already.
+    if r.freeze_on_gate && !rules::freezing(&saved.state).is_empty() {
+        for a in src.unfinished_runs(&p.base)? {
+            if !recs.iter().any(|x| x.id == a.id) {
+                recs.push(run_rec(&a));
+            }
+        }
+        for (id, frozen) in rules::unfinished_needs_jobs(&saved.state, r, &recs) {
+            let jobs = src.jobs(id)?;
+            if let Some(rec) = recs.iter_mut().find(|x| x.id == id) {
+                // Only the frozen jobs: nothing else is judged from an unfinished run.
+                rec.jobs = jobs
+                    .into_iter()
+                    .filter(|j| frozen.contains(&j.name))
+                    .map(|j| JobRec {
+                        id: j.id,
+                        name: j.name,
+                        conclusion: j.conclusion,
+                        signatures: vec![],
+                    })
+                    .collect();
+            }
         }
     }
     let (named, open_auto, open_approved) = who_names(d, pid, &saved, &recs);
@@ -1149,6 +1173,20 @@ pub fn pass(
     saved.checked_at = now;
     save(d, &p.id, &saved);
     Ok(())
+}
+
+fn run_rec(a: &ActionsRun) -> RunRec {
+    RunRec {
+        id: a.id,
+        workflow: a.workflow.clone(),
+        sha: a.sha.clone(),
+        url: a.url.clone(),
+        created_ms: a.created_ms,
+        conclusion: a.conclusion.clone(),
+        // A dispatched run is the full one (s800): push runs lack its jobs.
+        full: a.event == "workflow_dispatch",
+        jobs: vec![],
+    }
 }
 
 /// Tasks of the project that landed or closed within the lookback, and when those that landed
