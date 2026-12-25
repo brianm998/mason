@@ -100,6 +100,7 @@ const NOT_LANDING: &str = "Not a landing-timing test: the landing file only has 
 
 /// Test files with a landing window over 5 s, and why each stays.
 const LONG_WINDOWS: &[(&str, &str)] = &[
+    ("ahead_without_resolver.rs", OTHER_SETTINGS),
     ("card_rows.rs", LAND_NOW),
     ("ci_held.rs", BATCHING),
     ("ci_infra.rs", BATCHING),
