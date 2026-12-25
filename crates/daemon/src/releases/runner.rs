@@ -941,16 +941,17 @@ impl Runner {
                 Err(stop) => {
                     // `settle` marks its own steps failed; the others are marked here.
                     let r = self.record(job, build)?;
-                    let marked = r
+                    // A cancel can stop a step before it was entered: nothing to mark then.
+                    let open = r
                         .steps
                         .iter()
-                        .any(|s| s.state == ReleaseStepState::Failed && s.name == at);
+                        .any(|s| s.state == ReleaseStepState::Started && s.name == at);
                     let step = if matches!(at, "build" | "destinations" | "draft") {
                         None
                     } else {
                         Some(at)
                     };
-                    if let (Some(step), false) = (step, marked) {
+                    if let (Some(step), true) = (step, open) {
                         self.fail(job, build, step, &stop.reason)?;
                     }
                     return self
