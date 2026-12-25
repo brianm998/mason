@@ -48,10 +48,15 @@ impl Harness for CodexHarness {
             env!("CARGO_BIN_EXE_mason-mcp"),
             self.dir.path().join("state"),
         );
-        a.parent_env = Some(vec![(
-            "PATH".into(),
-            std::env::var("PATH").unwrap_or_default(),
-        )]);
+        // Its own CLI home: without one the adapter reads the machine's `~/.codex` catalogue,
+        // which settles an effort before the stand-in can refuse it.
+        a.parent_env = Some(vec![
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            (
+                "CODEX_HOME".into(),
+                self.dir.path().join("codex-home").display().to_string(),
+            ),
+        ]);
         if self.hosted {
             a = a.with_host(HostLaunch {
                 host_bin: common::step_host_bin(),
