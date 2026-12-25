@@ -81,7 +81,7 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             .join(format!("{}-t{task}", p.id));
         match ahead::resolve(&p.path, &dir, *task, head, tip, &cfg.json_union, &cfg.resolve, agent) {
             Ok(Ahead::Resolved(c)) => {
-                if !cfg.agent_resolver && !passes_gates(&p, cfg, *task, head, tip, &c) {
+                if !cfg.agent_resolver && !passes_gates(p, cfg, *task, head, tip, &c) {
                     let kept = mason_landing::batch::ahead_ref(*task, head);
                     let _ = mason_landing::git::run(&p.path, &["update-ref", "-d", &kept]);
                     continue;
