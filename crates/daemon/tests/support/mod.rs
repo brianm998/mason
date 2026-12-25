@@ -313,6 +313,7 @@ pub const TASK_SCRIPT_COMMIT: &str = "echo hello > hello.txt && echo task > uniq
 pub const UNIQUE_COMMIT: &str = TASK_SCRIPT_COMMIT;
 
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
+    git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
 }
 
