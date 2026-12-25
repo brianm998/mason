@@ -59,5 +59,6 @@
 -p mason-daemon --test it -- append_only::an_edit_to_a_gate_script_waits_for_the_owner_when_holds_is_owner
 -p mason-core --lib -- access::tests::every_route_has_exactly_one_row_and_no_row_is_stale
 -p mason-daemon --test it -- s3829_install_sh::a_pinned_key_release_installs_nothing_when_its_signature_does_not_verify s3829_install_sh::a_pinned_key_release_installs_when_its_signature_verifies
+-p mason-daemon --test it -- update_release::a_release_signed_with_the_pinned_key_is_accepted update_release::an_unsigned_or_badly_signed_release_is_refused_once_a_key_is_pinned
 -p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
 -p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner
