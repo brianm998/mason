@@ -831,6 +831,39 @@ impl ReleaseProvider for GitHubRelease {
         Ok(out)
     }
 
+    fn check_step_names(&self, workflows: &[(String, String)]) -> Option<NameCheck> {
+        Some(crate::workflow_names::check(&self.train, workflows))
+    }
+
+    fn draft_unseen(&self, run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        let seen = self.seen(&Run::parse(run)?)?;
+        let is_draft = |i: &Item| i.step == "draft";
+        if seen
+            .iter()
+            .filter(|s| s.wf.required)
+            .any(|s| self.items(&s.jobs).iter().any(is_draft))
+        {
+            return Ok(None);
+        }
+        let mapped = self
+            .train
+            .steps
+            .iter()
+            .filter(|(_, v)| v == "draft")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let jobs = seen
+            .iter()
+            .flat_map(|s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+                    .map(|j| format!("{} / {}", s.wf.file, j.name))
+            })
+            .collect();
+        Ok(Some(DraftUnseen { mapped, jobs }))
+    }
+
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
         let r = Run::parse(run)?;
         Ok(self.evidence_of(&self.seen(&r)?))
@@ -862,15 +895,34 @@ impl ReleaseProvider for GitHubRelease {
     }
 
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
+        let done = self.rerun_reporting(run)?;
+        match done.refused.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(done.run),
+        }
+    }
+
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
         let r = Run::parse(run)?;
+        let mut accepted = false;
+        let mut refused = vec![];
         for s in self.seen(&r)? {
-            if self.end_of_seen(&s) == Some(RunEnd::Failed) {
-                if let Some(x) = &s.run {
-                    self.gh.rerun_failed(x.id)?;
-                }
+            if self.end_of_seen(&s) != Some(RunEnd::Failed) {
+                continue;
+            }
+            let Some(x) = &s.run else { continue };
+            match self.gh.rerun_failed(x.id) {
+                Ok(()) => accepted = true,
+                // One is running already: the others are still asked for, and this is told.
+                Err(e) if accepted => refused.push((s.wf.file.clone(), e)),
+                Err(e) => return Err(e),
             }
         }
-        Ok(run.clone())
+        Ok(Rerun {
+            run: run.clone(),
+            accepted,
+            refused,
+        })
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {

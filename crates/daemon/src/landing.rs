@@ -2649,9 +2649,11 @@ struct Ledger {
     green: BTreeSet<String>,
     /// Red suites whose tests other than the red ones all ran green.
     except_r: BTreeSet<String>,
-    /// The red was in CI jobs alone (the local suites and lint were green), so CI's other jobs
-    /// are proven too.
+    /// The red was in CI jobs alone (the local suites and lint were green) and every other job
+    /// of that run is proven green, so the sub-batch needs no CI run of its own.
     ci: bool,
+    /// When the red was in CI jobs alone and `ci` is false: what was not proven, for the note.
+    ci_why: Option<String>,
 }
 
 impl Ledger {
@@ -2670,6 +2672,9 @@ impl Ledger {
         (left, proven)
     }
 }
+
+/// How a sub-batch's note starts what it says of the CI jobs the red round did not prove.
+const NOT_PROVEN: &str = "CI of the red round did not prove";
 
 /// The red round a split follows, as `pin_red` needs it to build its [`Ledger`].
 struct RedRound<'a> {
@@ -5405,12 +5410,10 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
-                // A member the batch held back is never one of its members, whatever the record
-                // of its heads says (#2616).
+                // A member the batch held back, landed or parked is not in `o.tasks`.
                 let members: Vec<Wait> = o
                     .tasks
                     .iter()
-                    .filter(|(t, _)| !o.held_back.iter().any(|h| h.task == *t))
                     .filter_map(|(t, _)| waiting.iter().find(|w| w.task.0 == *t).cloned())
                     .collect();
                 // The deferred ones wait in the queue for a later batch: say so again.
@@ -6392,7 +6395,9 @@ impl Runner {
                     sub_notes: Default::default(),
                     exit_left: Default::default(),
                     ci_red_first: Default::default(),
+                    ci_unproven_first: Default::default(),
                     redispatched: Mutex::new(None),
+                    prior_note: Mutex::new(None),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
@@ -6439,6 +6444,9 @@ struct Evidence {
     ci_infra: Mutex<Option<String>>,
     /// The runs the search in hand made, oldest first ([`base_proof`] reads them).
     probe_runs: Mutex<Vec<BaseRun>>,
+    /// The jobs of the last full CI verdict's red run that are not proven green, red ones
+    /// included (#3919). `None`: not red, not asked, or the CI could not say: nothing proven.
+    ci_unproven: Mutex<Option<Vec<String>>>,
     /// The last CI red's failed jobs that have a page (task 1466).
     ci_red_pages: Mutex<Vec<crate::cifiles::RedJob>>,
     /// Set when the last verification's red came from the build floor.
@@ -6527,6 +6535,8 @@ struct Runner {
     /// The CI jobs the batch's full verification was red in, kept before any rerun overwrites
     /// `ci_red_jobs` (a rerun may run a local suite of the same name and be red in that).
     ci_red_first: Mutex<Vec<String>>,
+    /// [`Evidence::ci_unproven`] of that same verification.
+    ci_unproven_first: Mutex<Option<Vec<String>>>,
     /// The batch being verified had every task's testing skipped: `verify` runs the suites' fast
     /// unit tier after the build floor (s509).
     fast_tier: std::sync::atomic::AtomicBool,
@@ -6567,6 +6577,9 @@ struct Runner {
     /// The batch's one CI re-dispatch for want of a runner (s1470): what the batch's note says
     /// of it. Kept in every note the batch records from then on.
     redispatched: Mutex<Option<String>>,
+    /// The note a reopened batch had when it had already landed or parked members (#3898): every
+    /// later note keeps it.
+    prior_note: Mutex<Option<String>>,
     /// What Land now stopped in this batch's verification (`suite:NAME`, `ci:NAME`): the
     /// members owe it as deferred debts once they land.
     stopped: Arc<Mutex<BTreeSet<String>>>,
@@ -7171,6 +7184,11 @@ impl Runner {
             Some(r) if !note.contains(r.as_str()) => format!("{r}; {note}"),
             _ => note.to_string(),
         };
+        let note = match &*self.prior_note.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(prior) if note.is_empty() => prior.clone(),
+            Some(prior) if !note.contains(prior.as_str()) => format!("{prior}; {note}"),
+            _ => note,
+        };
         let _ = self
             .d
             .store
@@ -7224,7 +7242,7 @@ impl Runner {
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
         let listed = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         // The base before anything of this batch lands (#3567).
-        let started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
+        let mut started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
         let mut reopen = d.landing.take_reopened(&ids);
         let added = match &reopen {
             Some(o) => d
@@ -7553,6 +7571,50 @@ impl Runner {
         let force = self.kind == "force";
         // How long to wait before assembling again when the remote cannot be fetched.
         let mut fetch_wait = Duration::from_secs(1);
+        // A reopened batch remembers what it had landed and parked before the restart (#3898):
+        // those are never merged, landed, reported or sent back again.
+        if let Some(o) = reopen
+            .as_ref()
+            .filter(|o| !o.landed.is_empty() || !o.parked.is_empty())
+        {
+            let prior = o
+                .note
+                .trim_end_matches("; the rest is still being searched");
+            let again = "reopened after a restart";
+            *self.prior_note.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(if prior.is_empty() {
+                    again.to_string()
+                } else {
+                    format!("{prior}; {again}")
+                });
+            for t in &o.parked {
+                delivered.insert(*t);
+                parked.push(Parked {
+                    task: *t,
+                    reason: "parked before a restart".into(),
+                    feedback: String::new(),
+                    conflict: false,
+                });
+            }
+            limit += o.landed.len() + o.parked.len();
+            if !o.landed.is_empty() {
+                landed.clone_from(&o.landed);
+                early_ids.clone_from(&o.landed);
+                went_red = true;
+                // The landed commit: the row's head if it is on the base, else the base's tip.
+                let tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
+                commit = if !o.head.is_empty() && git::is_ancestor(&p.path, &o.head, &tip) {
+                    o.head.clone()
+                } else {
+                    tip
+                };
+                started_tip = if o.onto.is_empty() {
+                    o.base.clone()
+                } else {
+                    o.onto.clone()
+                };
+            }
+        }
 
         // An update is waiting to take over and the batch is between runs: it stops here,
         // its results kept, and its tasks wait in the queue to land again (s705).
@@ -7726,7 +7788,8 @@ impl Runner {
                             !tip.is_empty() && git::is_ancestor(&p.path, &o.head, &tip),
                         ) == crate::reopen::PromotePlan::Finish
                     };
-                    let there = o.stacked_on.is_none()
+                    let there = !o.tree_stale
+                        && o.stacked_on.is_none()
                         && stack.is_none()
                         && promotable
                         && git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
@@ -7745,7 +7808,10 @@ impl Runner {
                         d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
                         let _ = d.store.append_batch_note(
                             batch_id,
-                            if o.stacked_on.is_some() {
+                            if o.tree_stale {
+                                "members landed or left it before the restart; the rest are \
+                                 assembled again"
+                            } else if o.stacked_on.is_some() {
                                 "it was stacked on another batch; its tree is assembled again"
                             } else if o.promoting {
                                 "it was promoting and its head is no longer a fast-forward of the \
@@ -8218,6 +8284,16 @@ impl Runner {
             if !force {
                 vr.notes.extend(self.clients_not_selected(&suites));
             }
+            *self
+                .ci_unproven_first
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = self
+                .ev
+                .ci_unproven
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .filter(|_| !vr.green);
             *self.ci_red_first.lock().unwrap_or_else(|e| e.into_inner()) = if vr.green {
                 vec![]
             } else {
@@ -8351,6 +8427,36 @@ impl Runner {
                         tests.retain(|t| !own.contains(t));
                         !tests.is_empty()
                     });
+                    // The same red in a batch with no task in common is neither batch's: the
+                    // base is not asked again (#3569).
+                    if !unexplained.is_empty() {
+                        let formed: Vec<u64> = ids.iter().chain(&members).copied().collect();
+                        let found = crate::cross_batch_red::settle(
+                            d,
+                            &crate::cross_batch_red::Batch {
+                                project: self.pid,
+                                project_name: &self.project().id,
+                                id: batch_id,
+                                base: &asm.base_tip,
+                                members: &formed,
+                                repo: &int_wt,
+                            },
+                            &unexplained,
+                            &errors,
+                            &r1.test_report.errors,
+                        );
+                        t.excuse(&found.excused);
+                        unexplained.retain(|suite, tests| {
+                            if let Some(done) = found.excused.get(suite) {
+                                tests.retain(|t| !done.iter().any(|(d, _)| d == t));
+                            }
+                            !tests.is_empty()
+                        });
+                        if !found.notes.is_empty() {
+                            base_note = found.notes.join("; ");
+                            self.say(&format!("batch #{batch_id}: {base_note}"));
+                        }
+                    }
                     if !unexplained.is_empty() {
                         let found = self.base_first(
                             &def,
@@ -8369,8 +8475,14 @@ impl Runner {
                         }
                         if let Some(found) = found {
                             t.excuse(&found.excused);
-                            base_note = found.note();
-                            self.say(&format!("batch #{batch_id}: {base_note}"));
+                            let line = found.note();
+                            self.say(&format!("batch #{batch_id}: {line}"));
+                            // What the other batches said stays in the note beside it.
+                            base_note = match base_note.starts_with("cross-batch:") {
+                                true if !line.is_empty() => format!("{base_note}; {line}"),
+                                true => base_note,
+                                false => line,
+                            };
                         }
                     }
                     let mut confirmed = None;
@@ -8817,6 +8929,15 @@ impl Runner {
                     .map_or(0, |i| i + 1);
                 ladder.insert(shortcut, None);
                 for step in ladder {
+                    // A later batch has shown the whole red is not this one's (#3569): verify
+                    // again, where the ledger now excuses it.
+                    if crate::cross_batch_red::take(d, &self.project().id, batch_id, &vr.failing) {
+                        self.say(&format!(
+                            "batch #{batch_id}: its red is also in a batch with no task in common; verifying again"
+                        ));
+                        limit += 1;
+                        continue 'outer;
+                    }
                     race_win!('outer);
                     capped!('outer);
                     // After a refused repair only the blame that runs nothing is left.
@@ -10075,6 +10196,8 @@ impl Runner {
                                         deliver(d, TaskId(*id), Verdict::Landed);
                                     }
                                 }
+                                // A restart from here must not wait for these (#3898).
+                                self.point("batch_landed_early");
                             };
                             let (found, runs) = self.pin_red(
                                 &def,
@@ -12767,6 +12890,11 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         *self.ev.ci_infra.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .ev
+            .ci_unproven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.own_red.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.own_owed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // Force lands past verification, CI included.
@@ -12785,9 +12913,9 @@ impl Runner {
         let head0 = git::rev_parse(wt, "HEAD").ok();
         // The lint tier runs first (s691): it takes seconds and names the files, where a red
         // found after the batch suite cost 15-25 min and then a bisect of the whole suite.
-        // A half of a split of a CI red is judged by the CI jobs that were red, and nothing else:
-        // the lint and the local suites were green over the whole batch, and the next round
-        // verifies what remains in full before anything lands.
+        // A probe of a split of a CI red is judged by the CI jobs that were red, and nothing else:
+        // the lint and the local suites were green over the whole batch. A probe lands nothing:
+        // a sub-batch's finish lifts the focus, and the next round verifies what remains.
         let focused = self.cfg.mode.uses_candidate_ref()
             && self
                 .ci_focus
@@ -14750,6 +14878,14 @@ impl Runner {
             std::sync::atomic::Ordering::SeqCst,
         );
         *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) = strs(&v["lint"]);
+        // A record without the field (an older daemon's, or a run judged by some jobs alone)
+        // proves no job.
+        *self
+            .ev
+            .ci_unproven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            serde_json::from_value(v["ci_unproven"].clone()).unwrap_or_default();
         self.reused
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(r)
@@ -14793,6 +14929,7 @@ impl Runner {
             "floor": self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst),
             "real_ci": self.ev.real_ci_red.load(std::sync::atomic::Ordering::SeqCst),
             "lint": *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()),
+            "ci_unproven": *self.ev.ci_unproven.lock().unwrap_or_else(|e| e.into_inner()),
         })
         .to_string();
         let _ = self.d.store.put_batch_run(
@@ -16116,6 +16253,20 @@ impl Runner {
                 if judges(&cfg) {
                     notes.extend(self.judge_notes(&jobs));
                 }
+                // A run judged by some jobs alone says nothing about the others.
+                if focus.is_none() {
+                    let unproven = ci
+                        .unproven_jobs(&run_id, &name, floor, &rule)
+                        .map_err(|e| {
+                            tracing::info!(batch, "CI on {name}: jobs not read: {}", e.detail);
+                        })
+                        .ok();
+                    *self
+                        .ev
+                        .ci_unproven
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = unproven;
+                }
                 let (more, excused) = self.red_notes(&jobs, true);
                 notes.extend(more);
                 if excused {
@@ -16720,7 +16871,14 @@ impl Runner {
                 result
             }};
         }
-        preserve!(ci_red_jobs, ci_red_pages, ci_infra, lint_files, lint_where)
+        preserve!(
+            ci_red_jobs,
+            ci_red_pages,
+            ci_unproven,
+            ci_infra,
+            lint_files,
+            lint_where
+        )
     }
 
     /// True once the fix leg of a race has its repair verified green: the search stops at its
@@ -17799,10 +17957,10 @@ impl Runner {
     ) -> (plan::Pin, Vec<SplitRun>) {
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
         // A red that came from CI jobs alone (the local suites and lint were green over the whole
-        // batch) is searched by those jobs alone: each half's CI run is judged by them and cut
-        // short once they have answered, and nothing local runs. What remains after the culprit is
-        // parked is verified in full by the next round before it lands, so nothing lands on a
-        // half's narrow green.
+        // batch) is searched by those jobs alone: each half's probe of CI is judged by them and
+        // cut short once they have answered, and nothing local runs. A half that is green on
+        // them may land at once (independent sub-batches): unless every other job of the red
+        // round's run is proven green, its finish is a full CI run of its own tree (#3919).
         let ci_red = self
             .ci_red_first
             .lock()
@@ -17828,10 +17986,11 @@ impl Runner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // What an earlier search of the batch found unproven stays in the batch's note (#3919).
         self.sub_notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .retain(|n| n.contains(NOT_PROVEN));
         let runs: Vec<SplitRun> = vec![];
         // A batch red only on the lint tier splits with lint alone (#2039): the cheap check names
         // the culprit in minutes.
@@ -17847,7 +18006,22 @@ impl Runner {
             if r.delta || lint_only || self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
                 return l;
             }
-            l.ci = focus.is_some();
+            if let Some(f) = &focus {
+                match self
+                    .ci_unproven_first
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                {
+                    Some(names) => {
+                        let left: Vec<String> =
+                            names.into_iter().filter(|n| !f.contains(n)).collect();
+                        l.ci = left.is_empty();
+                        l.ci_why = (!l.ci).then(|| left.join(", "));
+                    }
+                    None => l.ci_why = Some("any other job: they could not be read".into()),
+                }
+            }
             l.green = r
                 .suites
                 .iter()
@@ -18429,6 +18603,11 @@ impl Runner {
             };
             let outside = self.cfg.mode.uses_candidate_ref();
             let ci_proven = ledger.as_ref().is_some_and(|l| l.ci);
+            let unproven_note = ledger
+                .as_ref()
+                .and_then(|l| l.ci_why.as_ref())
+                .map(|w| format!("; {NOT_PROVEN} {w}"))
+                .unwrap_or_default();
             let n = finishes.get() + 1;
             finishes.set(n);
             let prefix = format!("b{batch_id}-r{rounds}-fin{n}");
@@ -18460,7 +18639,7 @@ impl Runner {
                 r
             } else {
                 note(format!(
-                    "green on the red test(s); finishing with {}{proven_note}",
+                    "green on the red test(s); finishing with {}{proven_note}{unproven_note}",
                     if remaining.is_empty() {
                         "CI".to_string()
                     } else {

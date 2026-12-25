@@ -310,7 +310,7 @@ pub fn restore(d: &Daemon, task: TaskId) -> Result<(), String> {
     let (wt, branch) = (p.worktree(&d.cfg, task.0), p.branch(task.0));
     let lock = d.repo_lock(t.project);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if wt.join(".git").exists() || !git::branch_exists(&p.path, &branch) {
+    if git::worktree_intact(&wt) || !git::branch_exists(&p.path, &branch) {
         return Ok(());
     }
     write_mark(&marker(d, task, RESTORED_MARK), crate::daemon::now_ms());

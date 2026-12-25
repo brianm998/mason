@@ -6,7 +6,8 @@
 //! review, red at a check after develop. The owner-given `tier` and `speed_tps` stay next to
 //! the figures, which are marked as measured.
 //!
-//! A task counts for the account that ran its `develop` step (its last attempt of it). Review
+//! A task counts for the account that ran its `develop` step (its last attempt of it; of a
+//! round of two attempts, the one kept). Review
 //! rejections are red outcomes of steps other than `explore`, `develop`, `test` and `land`;
 //! red checks are red outcomes of `test`. Cost is the figure the stream reported, which on a
 //! plan is notional (decision 0043). The computation is pure; [`view`] reads the store.
@@ -45,16 +46,27 @@ pub struct Measured {
     pub models: Vec<String>,
 }
 
+/// Is this usage row a second develop attempt's (`t<task>r<run>...-alt...`)?
+fn second_attempt(attempt: &str) -> bool {
+    attempt.contains("-alt")
+}
+
 /// Per account: `runs` are the attempts in the window, `attempts` every recorded step outcome,
-/// `landed` the tasks that landed.
+/// `landed` the tasks that landed, `kept_second` the (task, step run) pairs whose second
+/// develop attempt was kept.
 pub fn compute(
     runs: &[UsageRun],
     attempts: &[Attempt],
     landed: &BTreeSet<u64>,
+    kept_second: &BTreeSet<(u64, u64)>,
 ) -> BTreeMap<String, Measured> {
-    // The developing account of each task: the newest develop attempt's.
+    // The developing account of each task: the newest develop attempt's that was kept.
     let mut developer: BTreeMap<u64, (&str, u64)> = BTreeMap::new();
-    for r in runs.iter().filter(|r| r.step == DEVELOP) {
+    let kept = |r: &&UsageRun| {
+        let second = run_of(&r.attempt).is_some_and(|run| kept_second.contains(&(r.task, run)));
+        second_attempt(&r.attempt) == second
+    };
+    for r in runs.iter().filter(|r| r.step == DEVELOP).filter(kept) {
         let e = developer.entry(r.task).or_insert((&r.account, r.at));
         if r.at >= e.1 {
             *e = (&r.account, r.at);
@@ -312,7 +324,7 @@ pub fn view(d: &Daemon, now_s: u64, days: u32) -> Option<ProviderStats> {
     let runs = d.store.usage_runs_since(since).ok()?;
     let attempts = d.store.attempts_between(None, 0, u64::MAX).ok()?;
     let landed = landed_tasks(d)?;
-    let by = compute(&runs, &attempts, &landed);
+    let by = compute(&runs, &attempts, &landed, &kept_second(d, &runs));
     let mut providers = vec![];
     for a in d.accounts.iter() {
         let m = by.get(&a.name).cloned().unwrap_or_default();
@@ -327,6 +339,24 @@ pub fn view(d: &Daemon, now_s: u64, days: u32) -> Option<ProviderStats> {
         providers,
         groups: vec![],
     })
+}
+
+/// The runs whose kept attempt was the second one, of the tasks that have a second attempt's
+/// row in `runs`.
+fn kept_second(d: &Daemon, runs: &[UsageRun]) -> BTreeSet<(u64, u64)> {
+    let tasks: BTreeSet<u64> = runs
+        .iter()
+        .filter(|r| second_attempt(&r.attempt))
+        .map(|r| r.task)
+        .collect();
+    tasks
+        .into_iter()
+        .flat_map(|t| {
+            crate::attempts::kept_second(&d.task_dir(mason_core::TaskId(t)))
+                .into_iter()
+                .map(move |run| (t, run))
+        })
+        .collect()
 }
 
 /// The [`breakdown`] over the last `days` days (at `now_s`). Read apart from [`view`], which the
@@ -418,7 +448,7 @@ mod tests {
             att(3, "develop", "green", 1),
         ];
         let landed: BTreeSet<u64> = [1, 2].into();
-        let m = compute(&runs, &attempts, &landed);
+        let m = compute(&runs, &attempts, &landed, &BTreeSet::new());
         let (a, b) = (&m["a"], &m["b"]);
         assert_eq!((a.steps, a.tasks, a.landed, a.first_try), (2, 1, 1, 1));
         assert_eq!((a.review_rejections, a.red_checks), (0, 0));
@@ -430,6 +460,29 @@ mod tests {
         assert_eq!(b.mean_duration_ms, Some(6000));
         assert_eq!(b.cost_per_landed_usd, None);
         assert_eq!(b.models, ["m"]);
+    }
+
+    #[test]
+    fn a_task_with_two_attempts_counts_for_the_kept_one() {
+        let row = |key: &str, task: u64, acct: &str, at: u64| UsageRun {
+            attempt: key.into(),
+            at,
+            ..run(task, "develop", acct, 1000, 90, None)
+        };
+        // The discarded attempt ends last in both tasks.
+        let runs = vec![
+            row("t1r5-alt", 1, "b", 100),
+            row("t1r5", 1, "a", 200),
+            row("t2r7", 2, "a", 100),
+            row("t2r7-altu1", 2, "b", 200),
+        ];
+        let kept: BTreeSet<(u64, u64)> = [(1, 5)].into();
+        let m = compute(&runs, &[], &BTreeSet::new(), &kept);
+        assert_eq!((m["a"].tasks, m["b"].tasks), (1, 1));
+        // Task 1 is b's, task 2 a's; each account keeps both rows' steps and tokens.
+        assert_eq!((m["a"].steps, m["b"].steps), (2, 2));
+        let m = compute(&runs, &[], &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!((m["a"].tasks, m["b"].tasks), (2, 0));
     }
 
     #[test]
@@ -515,7 +568,7 @@ mod tests {
             account: "a".into(),
             ..Default::default()
         }];
-        let m = compute(&runs, &[], &BTreeSet::new());
+        let m = compute(&runs, &[], &BTreeSet::new(), &BTreeSet::new());
         assert_eq!(m["a"].mean_duration_ms, None);
         assert_eq!(m["a"].tokens_per_step, None);
     }

@@ -10,6 +10,7 @@ use mason_adapter_api::release_provider::{
     AttemptedRun, FailedJob, ReleaseProvider, ReleaseRef, RunFailures, Visibility,
     NEVER_GOT_A_RUNNER,
 };
+use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
@@ -133,7 +134,13 @@ impl Host for Spy {
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.inner.ci_reading(sha)
     }
-    fn ci_pause(&self) {}
+    fn ci_pause(&self, _cancelled: &dyn Fn() -> bool) {}
+    fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
+        self.inner.workflow_files(sha)
+    }
+    fn registration_file(&self) -> String {
+        "projects/scratch.toml".into()
+    }
     fn now_ms(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
     }
@@ -168,6 +175,9 @@ impl Host for Spy {
             self.fake.create_calls()
         ));
         self.inner.push_tag(tag, sha)
+    }
+    fn tag_out(&self, tag: &str) -> Result<bool, String> {
+        self.inner.tag_out(tag)
     }
     fn delete_tag(&self, tag: &str) -> Result<(), String> {
         self.inner.delete_tag(tag)
@@ -685,8 +695,46 @@ fn a_retry_the_provider_cannot_rerun_takes_the_next_build_number() {
     // The first build's tag is where it was: a pushed tag is never moved.
     assert_eq!(rig.tags(), ["v3.0.4-1", "v3.0.4-2"]);
     let recs = rig.records();
+    assert_eq!(
+        recs[1].trigger,
+        "retry: fake cannot rerun build 1: this provider cannot run failed jobs again"
+    );
     assert_eq!(recs[0].outcome, Some(ReleaseOutcome::FailedAfterUpload));
     assert_eq!(recs[0].visibility, ReleaseVisibility::Failed);
+}
+
+#[test]
+fn a_retry_refused_for_a_passing_reason_changes_nothing_and_works_later() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    let before = rig.records();
+    let creates = rig.fake.create_calls();
+    let limited = ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+    for (kind, say) in [
+        (limited, "rate limited, try again in 21 min"),
+        (ErrorKind::Unavailable, "unavailable (no answer)"),
+        (ErrorKind::Auth, "not authorised (no answer)"),
+    ] {
+        rig.fake.fail_next_rerun(kind, "no answer");
+        let e = rig.runner.retry(&rig.job(), 1).unwrap_err();
+        let RunError::Refused(why) = e else {
+            panic!("{e:?}")
+        };
+        assert!(why.starts_with("fake refused the rerun: "), "{why}");
+        assert!(why.contains(say), "{why}");
+        assert_eq!(rig.records(), before, "nothing was recorded");
+    }
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert_eq!(rig.fake.create_calls(), creates, "no draft");
+    // The provider answers again: the same build, tag and draft.
+    rig.fake.script_after_rerun(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.tag.as_str()), (1, "v3.0.4-1"));
+    assert_eq!((rig.records().len(), rig.fake.reruns()), (1, 1));
 }
 
 #[test]
@@ -1164,16 +1212,92 @@ fn a_draft_refused_past_the_bound_or_by_an_outage_fails() {
     }
 }
 
+/// The rig's runner asks for the cancel of build 1 when it reaches `point`.
+fn cancel_at(rig: &Rig, point: &'static str) -> Runner {
+    let locks = rig.runner.locks.clone();
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == point {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    runner
+}
+
+/// Cancelled with nothing tagged, drafted or left bumped.
+fn expect_cancelled_untagged(rig: &Rig, fin: &Finished) {
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert!(rig.tags().is_empty(), "{:?}", rig.tags());
+    assert!(rig.local_tags().is_empty());
+    assert!(rig.fake.drafts_created().is_empty());
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+}
+
 #[test]
 fn an_owner_cancel_ends_the_wait_for_the_draft() {
     let rig = Rig::new();
     rig.fake.fail_next_create(DRAFT_LIMITED);
-    rig.runner
-        .locks
-        .ask_cancel(&build_key(PROJECT, "scratch", 1));
-    let fin = rig.runner.start(&rig.job()).unwrap();
-    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    let fin = cancel_at(&rig, "step:push").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
     assert_eq!(rig.fake.create_calls(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn an_owner_cancel_ends_the_gates_wait() {
+    let rig = Rig::new();
+    script(&rig, (0..10).map(|_| going()).collect());
+    let fin = cancel_at(&rig, "gate:waiting").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    assert!(
+        gate.reason.contains("while the gate waited for CI"),
+        "{}",
+        gate.reason
+    );
+}
+
+#[test]
+fn a_cancel_before_the_bump_stops_the_build() {
+    let rig = Rig::new();
+    script(&rig, vec![going()]);
+    let locks = rig.runner.locks.clone();
+    *rig.stub.on_ci.lock().unwrap() = Some(Box::new(move || {
+        locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+    }));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 2);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn a_cancel_on_record_stops_a_resumed_gate() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated { base_sha, .. } = &mut start {
+        *base_sha = sha;
+    }
+    let step = |step: &str| EventKind::ReleaseStepStarted {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: step.into(),
+    };
+    for kind in [start, step("gate"), marker("cancel-asked", "owner")] {
+        rig.runner.ledger.emit(kind).unwrap();
+    }
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 0);
 }
 
 #[test]
@@ -1726,4 +1850,153 @@ fn an_owner_cancel_is_never_followed_by_a_rerun() {
     let fin = out.into_iter().next().unwrap().unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 0);
+}
+
+/// The rig's base holds `release.yml` with these job names; the fake maps `mapped` to `draft`.
+fn mapped_rig(workflow: &str, mapped: &str) -> Rig {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.repo.join(".github/workflows")).unwrap();
+    std::fs::write(rig.repo.join(".github/workflows/release.yml"), workflow).unwrap();
+    gi(&rig.repo, &["add", "."]);
+    gi(&rig.repo, &["commit", "-q", "-m", "workflow"]);
+    gi(&rig.repo, &["push", "-q", "origin", "main"]);
+    rig.fake.set_mapping(&[(mapped, "draft")]);
+    rig.fake.set_jobs(&["Upload installers"]);
+    rig.fake.script(Scenario::Ready);
+    rig
+}
+
+const WORKFLOW: &str = "jobs:\n  upload:\n    name: Upload installers\n    steps:\n      - name: Attach\n";
+
+#[test]
+fn a_draft_name_no_workflow_has_refuses_before_the_tag() {
+    let rig = mapped_rig(WORKFLOW, "Publish Release (draft)");
+    let head = gi(&rig.origin, &["rev-parse", "main"]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "releasable", "Publish Release (draft)");
+    let reason = &fin.errors[0];
+    for want in ["`[release.steps]`", "projects/scratch.toml", "Upload installers"] {
+        assert!(reason.contains(want), "{reason}");
+    }
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]), head, "no bump");
+    assert_eq!(rig.fake.create_calls(), 0);
+}
+
+#[test]
+fn an_unreadable_workflow_does_not_refuse() {
+    let rig = mapped_rig("jobs: {}\n", "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    // Read, the same stale name is told in the notes and refuses nothing.
+    let rig = mapped_rig(WORKFLOW, "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let notes = rig.records().pop().unwrap().notes;
+    assert!(notes.contains("\"Gone\""), "{notes}");
+}
+
+/// A build whose workflows are green and whose mapping names no job that ran. The workflow is
+/// not understood, so the build is not refused before it starts.
+fn draft_unseen_rig() -> (Rig, Finished) {
+    let rig = mapped_rig("jobs: {}\n", "Publish Release (draft)");
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    (rig, fin)
+}
+
+#[test]
+fn a_green_run_without_the_draft_job_says_which_names_matched_nothing() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "draft"), Some(ReleaseStepState::Failed));
+    let reason = &r.steps.iter().find(|s| s.name == "draft").unwrap().reason;
+    for want in [
+        "\"Publish Release (draft)\"",
+        "Upload installers",
+        "projects/scratch.toml",
+        &format!("mason release retry {}", r.id.0),
+    ] {
+        assert!(reason.contains(want), "{reason}");
+    }
+}
+
+#[test]
+fn a_retry_after_the_mapping_is_corrected_is_ready_without_a_new_run() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    rig.fake.set_mapping(&[("Upload installers", "draft")]);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, rig.records().len()), (1, 1));
+    assert_eq!((rig.fake.runs_started(), rig.fake.reruns()), (1, 0));
+}
+
+#[test]
+fn a_cancel_after_an_unrecorded_tag_push_is_left_to_the_run() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    let mut tag = String::new();
+    if let EventKind::ReleaseBuildCreated {
+        base_sha, tag: t, ..
+    } = &mut start
+    {
+        *base_sha = sha.clone();
+        tag = t.clone();
+    }
+    rig.runner.ledger.emit(start).unwrap();
+    for (step, done) in [
+        ("releasable", true),
+        ("gate", true),
+        ("version", true),
+        ("bump", true),
+        ("push", false),
+    ] {
+        let (project, train, step) = (PROJECT, "scratch".to_string(), step.to_string());
+        rig.runner
+            .ledger
+            .emit(EventKind::ReleaseStepStarted {
+                project,
+                train: train.clone(),
+                build: 1,
+                step: step.clone(),
+            })
+            .unwrap();
+        if done {
+            rig.runner
+                .ledger
+                .emit(EventKind::ReleaseStepDone {
+                    project,
+                    train,
+                    build: 1,
+                    step,
+                })
+                .unwrap();
+        }
+    }
+    rig.runner
+        .ledger
+        .emit(marker("cancel-asked", "owner"))
+        .unwrap();
+    // The restart came after the tag went out and before it was recorded.
+    gi(&rig.repo, &["tag", &tag, &sha]);
+    gi(&rig.repo, &["push", "-q", "origin", &tag]);
+    rig.fake
+        .create_draft(&ReleaseRef {
+            version: "3.0.4".into(),
+            build: 1,
+            sha,
+            tag: tag.clone(),
+        })
+        .unwrap();
+    rig.fake.script(Scenario::Ready);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.tags(), [tag]);
 }

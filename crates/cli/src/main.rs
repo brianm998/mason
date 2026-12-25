@@ -333,6 +333,11 @@ mason: command-line client for the MASON pipeline
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
+  mason release start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run]   build a release into a draft
+  mason release cancel <id|tag>       stop a running build
+  mason release retry <id|tag> [--ci-override REASON]   rerun the failed jobs into the kept draft, or build the version again
+  mason release watch <id|tag> [--json]   follow a build
+  mason release clear-failed <project> [--train T]   discard a failed build (after upload: its draft is deleted); tags stay
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)

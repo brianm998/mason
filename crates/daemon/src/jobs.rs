@@ -217,6 +217,11 @@ pub struct Ctx {
     pub(crate) spent: AtomicU64,
     /// The second attempt's session was found again after a daemon restart.
     pub(crate) found_again: AtomicBool,
+    /// The model and effort named for a second develop attempt (task 3796).
+    pub(crate) own_model: Option<String>,
+    pub(crate) own_effort: Option<String>,
+    /// What this attempt of a two-attempt round launched.
+    pub(crate) ran: Arc<std::sync::Mutex<crate::attempts::Ran>>,
 }
 
 impl Ctx {
@@ -796,6 +801,9 @@ pub fn ctx(d: &Arc<Daemon>, task: TaskId, run: StepRunId) -> Result<Ctx, String>
         alt: false,
         spent: Default::default(),
         found_again: Default::default(),
+        own_model: None,
+        own_effort: None,
+        ran: Default::default(),
     })
 }
 
@@ -1717,6 +1725,35 @@ pub(crate) fn small_lane(
     }
     if let Some(n) = uses.remove("test-suite") {
         uses.insert(TEST_SMALL.to_string(), n);
+    }
+    uses
+}
+
+/// What one suite of a `run_check` asks for, from the test step's `uses` and the suite's own.
+/// A suite whose definition writes `uses` without `test-suite` (also `uses = {}`) asks for its
+/// own, not the step's `test-suite` and `compile`: a lint does not queue behind a full test run,
+/// and one that compiles says so (as in the test step, `suites::run_needs`). Any other suite
+/// asks for the step's and its own; `built` (its build held the `compile` slot) drops the
+/// step's `compile`.
+pub(crate) fn check_uses(
+    test_uses: &std::collections::BTreeMap<String, u32>,
+    suite: &mason_testing::Suite,
+    built: bool,
+) -> std::collections::BTreeMap<String, u32> {
+    let own_only = suite.uses_declared && !suite.uses.contains_key("test-suite");
+    let mut uses = if built || own_only {
+        tests_uses(test_uses)
+    } else {
+        test_uses.clone()
+    };
+    if own_only {
+        uses.remove("test-suite");
+    }
+    for (k, v) in &suite.uses {
+        if !k.starts_with("device:") && !k.starts_with("llm:") {
+            let have = uses.entry(k.clone()).or_insert(0);
+            *have = (*have).max(*v);
+        }
     }
     uses
 }
@@ -4187,17 +4224,7 @@ impl TestChecks {
                     suite.command =
                         crate::suites::with_cargo_only_for(&suite.command, only.as_deref());
                 }
-                let mut uses = if suite.build.is_some() {
-                    tests_uses(&self.slots.test_uses)
-                } else {
-                    self.slots.test_uses.clone()
-                };
-                for (k, v) in &suite.uses {
-                    if !k.starts_with("device:") && !k.starts_with("llm:") {
-                        let have = uses.entry(k.clone()).or_insert(0);
-                        *have = (*have).max(*v);
-                    }
-                }
+                let mut uses = check_uses(&self.slots.test_uses, &suite, suite.build.is_some());
                 // A run filtered to named tests is short: it takes the small lane when the definition
                 // declares one, so it does not queue behind a full run.
                 if (small && suite.command != before) || kind.is_some() {
@@ -7814,21 +7841,6 @@ fn agent_job(c: &Ctx) {
         prompt
     };
 
-    // An adapter whose CLI reads neither the project's instruction file nor its skills gets
-    // them in the prompt (decision 1617).
-    let prompt = if matches!(
-        kind,
-        StepKind::Develop | StepKind::Review | StepKind::Explore
-    ) || mason_adapters::claude::reads_user_settings_only(kind)
-    {
-        match foreign_block(&c.project, c.provider(), kind, &dir.join("skills")) {
-            Some(b) => format!("{prompt}\n\n{b}"),
-            None => prompt,
-        }
-    } else {
-        prompt
-    };
-
     // With the task's checks on GitHub, the agent's own shell refuses test runs (#704).
     // The shims are POSIX sh scripts: never on Windows (#704, #743).
     // With `[nodes] coordinator_only`, every such agent's shell refuses builds as well.
@@ -7838,22 +7850,36 @@ fn agent_job(c: &Ctx) {
     let coordinator_only = shims_on && c.d.nodes.cfg(&c.d.cfg.config_dir).coordinator_only;
     let remote_shims = coordinator_only
         || (shims_on && crate::place::task_checks_on_github(&c.d, &c.project.id, c.task.0));
-    // How to wait for a command of its own (decision 1485).
-    let prompt = if kind == StepKind::Develop && !review_task {
-        format!("{prompt}\n\n{}", crate::ownwait::PROMPT_LINE)
-    } else {
-        prompt
+    // The end of the prompt depends on the provider: a second develop attempt may run on
+    // another one (task 3796).
+    let finish_prompt = |provider: Provider| {
+        // An adapter whose CLI reads neither the project's instruction file nor its skills
+        // gets them in the prompt (decision 1617).
+        let mut out = prompt.clone();
+        if matches!(
+            kind,
+            StepKind::Develop | StepKind::Review | StepKind::Explore
+        ) || mason_adapters::claude::reads_user_settings_only(kind)
+        {
+            if let Some(b) = foreign_block(&c.project, provider, kind, &dir.join("skills")) {
+                out = format!("{out}\n\n{b}");
+            }
+        }
+        // How to wait for a command of its own (decision 1485).
+        if kind == StepKind::Develop && !review_task {
+            out = format!("{out}\n\n{}", crate::ownwait::PROMPT_LINE);
+        }
+        if remote_shims && kind == StepKind::Develop {
+            let line = if coordinator_only {
+                crate::agentshim::PROMPT_LINE_COORDINATOR
+            } else {
+                crate::agentshim::PROMPT_LINE
+            };
+            out = format!("{out}\n\n{line}");
+        }
+        out
     };
-    let prompt = if remote_shims && kind == StepKind::Develop {
-        let line = if coordinator_only {
-            crate::agentshim::PROMPT_LINE_COORDINATOR
-        } else {
-            crate::agentshim::PROMPT_LINE
-        };
-        format!("{prompt}\n\n{line}")
-    } else {
-        prompt
-    };
+    let own_prompt = finish_prompt(c.provider());
 
     // Ends what the step's sessions and their checks left, whichever way the step ends.
     struct StopCrediting<'a>(&'a Ctx);
@@ -7871,7 +7897,7 @@ fn agent_job(c: &Ctx) {
     let _credit = StopCrediting(c);
     let input = SessionInput {
         kind,
-        prompt: &prompt,
+        prompt: &own_prompt,
         escalate_to: escalate_to.as_deref(),
         review_task,
         plan: plan.as_ref(),
@@ -7895,7 +7921,8 @@ fn agent_job(c: &Ctx) {
                 return;
             }
             if let Some(alt) = forked::open(c) {
-                return forked::run(c, alt, &input, resumed);
+                let prompt_b = finish_prompt(alt.provider());
+                return forked::run(c, alt, &input, &prompt_b, resumed);
             }
         }
     }
@@ -8276,6 +8303,17 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         tracing::warn!(task = c.task.0, "{n}");
         launched.model_from = n;
     }
+    // What the project names for a second develop attempt wins (task 3796).
+    if let Some(m) = &c.own_model {
+        launched.model = Some(m.clone());
+        launched.model_from = "attempt_b_model".into();
+    }
+    if let Some(e) = &c.own_effort {
+        launched.effort = Some(e.clone());
+        launched.effort_from = "attempt_b_effort".into();
+    }
+    // One of two attempts of a round keeps what it launched apart from the other's.
+    let attempt = forked::started(c).then_some(if c.alt { "b" } else { "a" });
     if review_task {
         crate::review::pin_effort(&c.d, c.task, &c.step.name, &mut launched);
     }
@@ -8286,12 +8324,13 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         tries: std::cell::Cell::new(0),
         moved_from: std::cell::RefCell::new(String::new()),
         escalated: std::cell::Cell::new(false),
+        attempt,
     };
     spec.model = launched.model.clone();
     // The account's own model and endpoint (task 1631): the model unless something
     // (a step, the project, the task) names one outright.
     if let Some(a) = c.d.accounts.iter().find(|a| a.name == c.project.account) {
-        if res.model.is_none() {
+        if res.model.is_none() && c.own_model.is_none() {
             if let Some(m) = &a.model {
                 spec.model = Some(m.clone());
             } else if a.is_node_model() {
@@ -8307,8 +8346,12 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         c.d.accounts.iter().any(|a| {
             a.name == c.project.account && (a.local_model().is_some() || a.is_node_model())
         });
+    // The escalation names a model of the project's provider, and a model named for the
+    // second attempt wins over it.
     if let Some(m) = escalate_to
         .filter(|_| !local_account)
+        .filter(|_| c.own_model.is_none())
+        .filter(|_| !c.alt || step_provider == c.project.agent().provider)
         .filter(|m| spec.model.as_deref() != Some(*m))
     {
         *rec.moved_from.borrow_mut() = spec.model.clone().unwrap_or_default();
@@ -8316,7 +8359,18 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
         spec.model = Some(m.to_string());
     }
     spec.effort = launched.effort.clone();
-    if !c.alt {
+    if let Some(name) = attempt {
+        // The other attempt's launch row is in the same run: update this one's only.
+        let (d, run, ran, dir) = (c.d.clone(), c.run.0, c.ran.clone(), c.task_dir());
+        spec.on_model = Some(Arc::new(move |m| {
+            let mut r = ran.lock().unwrap_or_else(|e| e.into_inner());
+            r.reported = m.to_string();
+            crate::attempts::save_ran(&dir, run, name, &r);
+            let _ = d
+                .store
+                .set_reported_model_of(run, &r.provider, &r.asked, &r.effort, m);
+        }));
+    } else {
         let (d, run) = (c.d.clone(), c.run.0);
         spec.on_model = Some(Arc::new(move |m| {
             let _ = d.store.set_reported_model(run, m);
@@ -8598,12 +8652,19 @@ fn run_session(c: &Ctx, input: &SessionInput, dir: &Path) -> Option<Session> {
             // with, whatever the provider file says now; one reattach row is
             // written only when this run has no record at all.
             let before = c.d.store.launches(c.run.0).unwrap_or_default();
-            match before.iter().rev().find(|r| r.kind != "retry") {
-                Some(r) => {
-                    spec.model = Some(r.model.clone()).filter(|m| !m.is_empty());
-                    spec.effort = Some(r.effort.clone()).filter(|m| !m.is_empty());
+            let kept = attempt.and_then(|n| crate::attempts::ran(&c.task_dir(), c.run.0, n));
+            if let Some(r) = kept {
+                spec.model = Some(r.asked.clone()).filter(|m| !m.is_empty());
+                spec.effort = Some(r.effort.clone()).filter(|m| !m.is_empty());
+                *c.ran.lock().unwrap_or_else(|e| e.into_inner()) = r;
+            } else {
+                match before.iter().rev().find(|r| r.kind != "retry") {
+                    Some(r) => {
+                        spec.model = Some(r.model.clone()).filter(|m| !m.is_empty());
+                        spec.effort = Some(r.effort.clone()).filter(|m| !m.is_empty());
+                    }
+                    None => rec.write(c, "reattach", &spec),
                 }
-                None => rec.write(c, "reattach", &spec),
             }
             if !c.alt {
                 crate::takeover_cost::recovered(&c.d, c.task.0, c.run.0, socket_up_ms);
@@ -8812,6 +8873,8 @@ struct LaunchRec<'a> {
     moved_from: std::cell::RefCell<String>,
     /// The model was raised for the task's last test round (s251).
     escalated: std::cell::Cell<bool>,
+    /// `a` or `b` in a round of two develop attempts.
+    attempt: Option<&'static str>,
 }
 
 impl LaunchRec<'_> {
@@ -8848,6 +8911,17 @@ impl LaunchRec<'_> {
             at_ms: now_ms(),
             ..Default::default()
         };
+        if let Some(name) = self.attempt {
+            let mut ran = c.ran.lock().unwrap_or_else(|e| e.into_inner());
+            *ran = crate::attempts::Ran {
+                account: c.project.account.clone(),
+                provider: row.provider.clone(),
+                asked: row.model.clone(),
+                reported: String::new(),
+                effort: row.effort.clone(),
+            };
+            crate::attempts::save_ran(&c.task_dir(), c.run.0, name, &ran);
+        }
         if let Err(e) = c.d.store.record_launch(row) {
             tracing::warn!(task = c.task.0, "cannot record the launch: {e}");
         }
@@ -8872,6 +8946,11 @@ pub(crate) fn record_usage(c: &Ctx, spec: &SessionSpec, report: &StepReport) {
         // The model as this session reported it, else as the run's launch row has it, else the
         // one asked for.
         let reported = report.model.clone().or_else(|| {
+            // The run's last launch row may be the other attempt's.
+            if forked::started(c) {
+                let ran = c.ran.lock().unwrap_or_else(|e| e.into_inner());
+                return Some(ran.reported.clone()).filter(|m| !m.is_empty());
+            }
             c.d.store
                 .launches(c.run.0)
                 .ok()
@@ -11573,6 +11652,50 @@ mod tests {
         let def = def_with("[resource.test-suite]\ncount = 2\n");
         let u = small_lane(&def, uses_of(&[("test-suite", 1)]));
         assert_eq!(u, uses_of(&[("test-suite", 1)]));
+    }
+
+    fn check_suite(uses: Option<&[(&str, u32)]>) -> mason_testing::Suite {
+        let mut s = mason_testing::Suite::new("s", "x", mason_testing::ParserKind::Tap);
+        if let Some(u) = uses {
+            s.uses = uses_of(u);
+            s.uses_declared = true;
+        }
+        s
+    }
+
+    #[test]
+    fn a_checks_suite_asks_for_what_it_declares() {
+        let step = uses_of(&[("compile", 1), ("test-suite", 1), ("disk", 1)]);
+        let ask = |u, built| check_uses(&step, &check_suite(u), built);
+        // Declared empty or compile-only: neither the step's test-suite nor its compile.
+        assert_eq!(ask(Some(&[]), false), uses_of(&[("disk", 1)]));
+        assert_eq!(
+            ask(Some(&[("compile", 1)]), false),
+            uses_of(&[("compile", 1), ("disk", 1)])
+        );
+        // A test-suite declarer is as before, with and without a build of its own.
+        assert_eq!(ask(Some(&[("test-suite", 1)]), false), step);
+        assert_eq!(
+            ask(Some(&[("test-suite", 1)]), true),
+            uses_of(&[("test-suite", 1), ("disk", 1)])
+        );
+        // Undeclared falls back to the step's.
+        assert_eq!(ask(None, false), step);
+        assert_eq!(ask(None, true), uses_of(&[("test-suite", 1), ("disk", 1)]));
+    }
+
+    #[test]
+    fn an_explicit_empty_uses_is_declared_and_a_missing_one_is_not() {
+        let def = def_with(
+            "[suite.empty]\ncommand = \"x\"\nparser = \"tap\"\nuses = {}\n\
+             [suite.silent]\ncommand = \"x\"\nparser = \"tap\"\n",
+        );
+        let declared = |n: &str| {
+            let s = def.testing.suites.iter().find(|s| s.name == n);
+            s.unwrap_or_else(|| panic!("no suite {n}")).uses_declared
+        };
+        assert!(declared("empty"));
+        assert!(!declared("silent"));
     }
 
     #[test]

@@ -16,6 +16,10 @@
 //! split are in the store (`batch_runs`), so the search replays over them and runs only what had
 //! no verdict, attaching to the runs still out.
 //!
+//! Members that landed early or were parked before the restart never rejoin the queue, so they
+//! are not waited for (#3898): the offer carries them apart, the reopened batch remembers them,
+//! and a recorded tree that held them is assembled again from the remaining members.
+//!
 //! This module holds the pure decisions; `landing.rs` acts on them.
 
 use crate::daemon::now_ms;
@@ -32,8 +36,20 @@ pub const REJOIN_GRACE_MS: u64 = 180_000;
 pub struct Offer {
     pub batch: u64,
     pub project: String,
-    /// The members and the head each had when the batch was verified, in landing order.
+    /// The members still to be verified and the head each had when the batch was verified, in
+    /// landing order. The only ones waited for.
     pub tasks: Vec<(u64, String)>,
+    /// The members that had landed before the restart (#3898).
+    pub landed: Vec<u64>,
+    /// The members that had been parked before the restart (#3898).
+    pub parked: Vec<u64>,
+    /// The batch row's note at the restart, which the reopened batch keeps.
+    pub note: String,
+    /// The base the batch's first push went onto, or empty.
+    pub onto: String,
+    /// The recorded tree held a member that is not in `tasks`: it is not the tree of the
+    /// remaining ones, so they are assembled again.
+    pub tree_stale: bool,
     /// The integration head that was verified.
     pub head: String,
     /// The base tip the batch was built on.
@@ -53,6 +69,22 @@ pub struct Offer {
     pub stacked_on: Option<u64>,
     /// It was pushing to the base when the daemon died (#3346): see [`promote_plan`].
     pub promoting: bool,
+}
+
+impl Offer {
+    /// Take the members the batch held back out of the ones waited for (#2616, #3898).
+    pub fn hold_back(&mut self, rows: Vec<HeldBackRow>) {
+        let before = self.tasks.len();
+        self.tasks
+            .retain(|(t, _)| !rows.iter().any(|h| h.task == *t));
+        self.tree_stale |= self.tasks.len() != before;
+        self.held_back = rows;
+    }
+
+    /// Has the batch any member left to verify? One with none is finished, not offered.
+    pub fn has_work(&self) -> bool {
+        !self.tasks.is_empty()
+    }
 }
 
 /// What a reopened batch that was promoting does (#3346).
@@ -209,8 +241,17 @@ pub fn classify(b: &BatchRow, resume: Option<&ResumeRow>, now_ms: u64) -> Result
     let r = resume.ok_or(
         "it has no resume record (none was written by this or an older daemon, or it was pruned)",
     )?;
-    let tasks = parse_heads(&r.heads).ok_or("its resume record could not be read")?;
+    let mut tasks = parse_heads(&r.heads).ok_or("its resume record could not be read")?;
+    let ids = |s: &str| -> Vec<u64> { s.split(',').filter_map(|x| x.parse().ok()).collect() };
+    let (landed, parked) = (ids(&b.landed), ids(&b.parked));
+    let recorded = tasks.len();
+    tasks.retain(|(t, _)| !landed.contains(t) && !parked.contains(t));
     Ok(Offer {
+        tree_stale: tasks.len() != recorded,
+        landed,
+        parked,
+        note: b.note.clone(),
+        onto: b.base_tip.clone(),
         stacked_on: split_stacked(&r.heads).0,
         promoting: b.phase == "promoting",
         batch: b.id,
@@ -280,8 +321,12 @@ pub fn on_start(d: &Arc<Daemon>, pid: ProjectId, project: &str) {
         let resume = d.store.batch_resume(b.id).ok().flatten();
         match classify(&b, resume.as_ref(), now) {
             Ok(mut o) => {
-                o.held_back = d.store.batch_held_back(b.id).unwrap_or_default();
-                offers.push(o)
+                o.hold_back(d.store.batch_held_back(b.id).unwrap_or_default());
+                if o.has_work() {
+                    offers.push(o)
+                } else {
+                    finish_one(d, &b, now);
+                }
             }
             Err(why) => abandon_one(d, &b, &why, now),
         }
@@ -296,6 +341,34 @@ fn abandon_one(d: &Arc<Daemon>, b: &BatchRow, why: &str, now: u64) {
         b.id,
         &format!("the daemon restarted; {why}; its tasks were queued again"),
         now,
+    );
+    d.stop_hosts(&format!("b{}-", b.id));
+}
+
+/// A batch with nothing left to verify is over: every member landed or had left it (#3898).
+fn finish_one(d: &Arc<Daemon>, b: &BatchRow, now: u64) {
+    let phase = if b.landed.is_empty() {
+        "parked"
+    } else {
+        "landed"
+    };
+    let note = "the daemon restarted; every member had landed or left the batch";
+    let note = if b.note.is_empty() {
+        note.to_string()
+    } else {
+        format!("{}; {note}", b.note)
+    };
+    crate::takeover_cost::batch(d, b.id, "finished", "no member was left to verify");
+    let _ = d.store.end_batch_step(b.id, "done", now);
+    let _ = d.store.add_batch_step(
+        b.id,
+        mason_core::landing_step::StepId::Ended.id(),
+        b.round,
+        now,
+    );
+    let _ = d.store.end_batch_step(b.id, phase, now);
+    let _ = d.store.set_batch(
+        b.id, phase, &b.landed, &b.parked, &note, &b.head, true, now,
     );
     d.stop_hosts(&format!("b{}-", b.id));
 }
@@ -380,7 +453,54 @@ mod tests {
             held_back: vec![],
             stacked_on: None,
             promoting: false,
+            landed: vec![],
+            parked: vec![],
+            note: String::new(),
+            onto: String::new(),
+            tree_stale: false,
         }
+    }
+
+    fn landed_row(landed: &str) -> (BatchRow, ResumeRow) {
+        let mut b = row("red", 2);
+        b.landed = landed.into();
+        let r = ResumeRow {
+            heads: "1:aa,2:bb".into(),
+            base: "b".into(),
+            slot: 1,
+        };
+        (b, r)
+    }
+
+    #[test]
+    fn a_member_that_landed_early_is_not_waited_for() {
+        let (b, r) = landed_row("1");
+        let o = classify(&b, Some(&r), 1_000).unwrap();
+        assert_eq!(o.tasks, vec![(2, "bb".to_string())]);
+        assert_eq!(o.landed, vec![1]);
+        assert!(o.tree_stale, "the recorded tree held the landed task");
+        let q = vec![(2, "bb".to_string())];
+        assert_eq!(decide(&o, &q, 1_001), Decision::Reopen);
+    }
+
+    #[test]
+    fn a_remaining_member_that_is_missing_still_drops_the_batch() {
+        let (b, r) = landed_row("1");
+        let o = classify(&b, Some(&r), 1_000).unwrap();
+        assert_eq!(decide(&o, &[], 1_001), Decision::Wait);
+        match decide(&o, &[], 1_000 + REJOIN_GRACE_MS) {
+            Decision::Drop(w) => assert!(w.starts_with("#2 did not rejoin"), "{w}"),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    #[test]
+    fn a_batch_with_every_member_landed_is_not_offered() {
+        let (b, r) = landed_row("1,2");
+        let o = classify(&b, Some(&r), 1_000).unwrap();
+        assert!(!o.has_work());
+        assert_eq!(o.landed, vec![1, 2]);
+        assert!(survives_restart(&b, Some(&r)), "it is finished, not abandoned");
     }
 
     fn row(phase: &str, round: u64) -> BatchRow {

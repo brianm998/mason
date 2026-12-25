@@ -146,7 +146,28 @@ static GLOBAL_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(
 /// The global git config every MASON git call reads instead of the owner's `~/.gitconfig`
 /// (`GIT_CONFIG_GLOBAL`). Set once per process by the daemon; none leaves git's own lookup.
 pub fn set_global_config(path: Option<PathBuf>) {
-    *GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    let mut current = GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    *current = match (path, KEPT_CONFIG.get()) {
+        // Copied under the lock, so two daemons never share the temporary file.
+        (Some(p), Some(kept)) => {
+            let tmp = kept.with_extension("tmp");
+            let copied = std::fs::copy(&p, &tmp).and_then(|_| std::fs::rename(&tmp, kept));
+            Some(if copied.is_ok() { kept.clone() } else { p })
+        }
+        (p, _) => p,
+    };
+}
+
+static KEPT_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// For test processes, which start many daemons whose data directories are deleted as tests
+/// end: from now on [`set_global_config`] copies the file it is given to one path that stays,
+/// and git is pointed there. Call it before the process starts its first daemon. The live
+/// daemon has one lasting data directory and never calls this.
+pub fn keep_global_config() {
+    KEPT_CONFIG.get_or_init(|| {
+        std::env::temp_dir().join(format!("mason-test-gitconfig-{}", std::process::id()))
+    });
 }
 
 /// Write the daemon-owned global git config: the identity, no fsmonitor,
@@ -986,12 +1007,53 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError>
     Ok(v)
 }
 
+/// True when `wt/.git` exists and, if it is a file, the git directory it names exists too.
+pub fn worktree_intact(wt: &Path) -> bool {
+    let dot = wt.join(".git");
+    if !dot.exists() {
+        return false;
+    }
+    if dot.is_dir() {
+        return true;
+    }
+    let Ok(t) = std::fs::read_to_string(&dot) else {
+        return false;
+    };
+    match t.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+        Some(d) => wt.join(d.trim()).is_dir(),
+        None => false,
+    }
+}
+
 /// Create (or find again, after a restart) a worktree on `branch`, starting
 /// from `start` when the branch doesn't exist yet. Idempotent.
 #[track_caller]
 pub fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, start: &str) -> Result<(), GitError> {
-    if wt.join(".git").exists() {
+    if worktree_intact(wt) {
         return Ok(());
+    }
+    if wt.join(".git").exists() {
+        // The `.git` file names a git directory that is gone: set the directory aside
+        // (it may hold uncommitted work) and make the worktree again.
+        let name = wt
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let aside = (0u32..)
+            .map(|i| wt.with_file_name(format!("{name}.broken-{i}")))
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .expect("a free name");
+        std::fs::rename(wt, &aside).map_err(|e| GitError {
+            args: vec!["rename".into(), wt.display().to_string()],
+            code: None,
+            stderr: format!("moving the broken worktree aside: {e}"),
+            timed_out: false,
+        })?;
+        eprintln!(
+            "worktree {} lost its git directory; moved it to {}",
+            wt.display(),
+            aside.display()
+        );
     }
     let _ = run(repo, &["worktree", "prune"]);
     if let Some(parent) = wt.parent() {

@@ -94,6 +94,26 @@ class ReleasesPageTest {
         onNodeWithTag(ReleaseDownloads.trackingId("app")).assertDoesNotExist()
     }
 
+    /** #3758: the failed build is named with what shipped, a click opens it, and it is no draft. */
+    @Test
+    fun aFailedBuildIsNamedAndOpensAndIsNotOfferedAsADraft() = runComposeUiTest {
+        val m = model("idle-train")
+        val view = m.releases!!
+        val failure = mason.v1.ReleaseFailure(
+            build = mason.v1.ReleaseRef(id = 7L, version = "0.1.0", build = 16L), outcome = "failed-after-upload",
+            line = "djukebox 0.1.0 build 16 failed after upload", uploaded = listOf("Mac App Store"),
+            not_uploaded = listOf("iOS app", ".dmg", "Server"),
+        )
+        m.releases = view.copy(trains = listOf(view.trains[0].copy(failure = failure, drafts = mason.v1.DraftsSummary())))
+        assertEquals(Releases.Dot.Failed, Releases.statusDot(m.releases!!.trains[0]))
+        assertEquals("Uploaded: Mac App Store. Not uploaded: iOS app, .dmg, Server.", Releases.shippedText(failure))
+        show(m)
+        onNodeWithTag("releases:drafts:app").assertDoesNotExist()
+        onNodeWithTag(Releases.failureId("app")).assertExists()
+        onNodeWithTag(Releases.failureId("app")).performClick()
+        assertEquals(Page.Release(7L), m.page)
+    }
+
     @Test
     fun theSidebarRowIsTaggedPerProject() {
         val rows = model("idle-train").sidebarEntries().filterIsInstance<SidebarEntry.ReleasesRow>()
