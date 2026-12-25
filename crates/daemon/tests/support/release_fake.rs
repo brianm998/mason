@@ -170,6 +170,13 @@ impl FakeRelease {
         s.visibility = before.1;
     }
 
+    /// The destinations the scripted run reports, in place of the scenario's own.
+    pub fn set_destinations(&self, list: &[(&str, DestinationState)]) {
+        let mut s = self.s.lock().unwrap();
+        let e = s.evidence.as_mut().expect("script a scenario first");
+        e.destinations = list.iter().map(|(n, st)| dest(n, *st)).collect();
+    }
+
     /// What `failures` reports now.
     pub fn set_failures(&self, f: RunFailures) {
         self.s.lock().unwrap().failures = Some(f);

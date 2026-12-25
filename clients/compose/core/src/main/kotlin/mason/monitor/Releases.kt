@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.ReleaseCounts
+import mason.v1.ReleaseFailure
 import mason.v1.ReleaseRef
 import mason.v1.ReleasesView
 import mason.v1.SetupState
@@ -13,7 +14,7 @@ import mason.v1.TrainReleases
  * re-derives a pipeline rule. The Swift core has the same rules in `Releases.swift`.
  */
 object Releases {
-    enum class Dot { Idle, Running, Failed, Unconfigured }
+    enum class Dot { Idle, Running, Failed, Unconfirmed, Unconfigured }
 
     data class Gear(val enabled: Boolean, val label: String)
     data class ReleaseNowState(val enabled: Boolean, val reason: String)
@@ -119,12 +120,28 @@ object Releases {
 
     fun statusDot(t: TrainReleases): Dot {
         if (t.setup != SetupState.SETUP_CONFIGURED) return Dot.Unconfigured
+        // An open failure shows while a newer build runs (#3758).
+        t.failure?.let { return if (isWarning(it)) Dot.Unconfirmed else Dot.Failed }
         return when (t.phase) {
             "running" -> Dot.Running
             "failed" -> Dot.Failed
             else -> Dot.Idle
         }
     }
+
+    /** An unconfirmed build is drawn in the warning colour, a failed one in the error colour. */
+    fun isWarning(f: ReleaseFailure): Boolean = f.outcome == "unconfirmed"
+
+    /** What the failed build shipped. Only a destination job that succeeded is called uploaded. */
+    fun shippedText(f: ReleaseFailure): String {
+        val parts = listOf("Uploaded" to f.uploaded, "Not uploaded" to f.not_uploaded, "Not known" to f.not_known)
+            .filter { it.second.isNotEmpty() }
+            .map { "${it.first}: ${it.second.joinToString(", ")}." }
+        if (parts.isNotEmpty()) return parts.joinToString(" ")
+        return if (f.outcome == "failed-before-upload") "Nothing was uploaded." else "What was uploaded is not known."
+    }
+
+    fun failureId(project: String) = "releases:failure:$project"
 
     /**
      * The gear: on a configured project it opens the Pipeline editor, on one with no releases it asks whether to

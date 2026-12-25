@@ -8805,6 +8805,48 @@ public nonisolated struct Mason_V1_PlanProgress: Sendable {
   public init() {}
 }
 
+/// A train's newest build that ended failed or unconfirmed, by the rule of its alert (task 3758).
+public nonisolated struct Mason_V1_ReleaseFailure: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var build: Mason_V1_ReleaseRef {
+    get {_build ?? Mason_V1_ReleaseRef()}
+    set {_build = newValue}
+  }
+  /// Returns true if `build` has been explicitly set.
+  public var hasBuild: Bool {self._build != nil}
+  /// Clears the value of `build`. Subsequent reads from it will return its default value.
+  public mutating func clearBuild() {self._build = nil}
+
+  /// `failed-before-upload`, `failed-after-upload` or `unconfirmed`.
+  public var outcome: String = String()
+
+  /// The wording of the alert and the project card: project, version, build, outcome, reason.
+  public var line: String = String()
+
+  public var reason: String = String()
+
+  /// When the last recorded step ended (ms since the epoch); 0 when unknown.
+  public var endedMs: UInt64 = 0
+
+  /// Destination jobs that succeeded. Nothing else is said to be uploaded.
+  public var uploaded: [String] = []
+
+  /// Jobs and destinations that did not finish.
+  public var notUploaded: [String] = []
+
+  /// Destinations whose upload could not be told either way.
+  public var notKnown: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _build: Mason_V1_ReleaseRef? = nil
+}
+
 public nonisolated struct Mason_V1_TrainReleases: @unchecked Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -8912,6 +8954,16 @@ public nonisolated struct Mason_V1_TrainReleases: @unchecked Sendable {
   public var hasDownloads: Bool {_storage._downloads != nil}
   /// Clears the value of `downloads`. Subsequent reads from it will return its default value.
   public mutating func clearDownloads() {_uniqueStorage()._downloads = nil}
+
+  /// Unset when the train has no open failure. It stays while a newer build runs.
+  public var failure: Mason_V1_ReleaseFailure {
+    get {_storage._failure ?? Mason_V1_ReleaseFailure()}
+    set {_uniqueStorage()._failure = newValue}
+  }
+  /// Returns true if `failure` has been explicitly set.
+  public var hasFailure: Bool {_storage._failure != nil}
+  /// Clears the value of `failure`. Subsequent reads from it will return its default value.
+  public mutating func clearFailure() {_uniqueStorage()._failure = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -24844,9 +24896,78 @@ nonisolated extension Mason_V1_PlanProgress: SwiftProtobuf.Message, SwiftProtobu
   }
 }
 
+nonisolated extension Mason_V1_ReleaseFailure: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ReleaseFailure"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}build\0\u{1}outcome\0\u{1}line\0\u{1}reason\0\u{3}ended_ms\0\u{1}uploaded\0\u{3}not_uploaded\0\u{3}not_known\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._build) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.outcome) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.line) }()
+      case 4: try { try decoder.decodeSingularStringField(value: &self.reason) }()
+      case 5: try { try decoder.decodeSingularUInt64Field(value: &self.endedMs) }()
+      case 6: try { try decoder.decodeRepeatedStringField(value: &self.uploaded) }()
+      case 7: try { try decoder.decodeRepeatedStringField(value: &self.notUploaded) }()
+      case 8: try { try decoder.decodeRepeatedStringField(value: &self.notKnown) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._build {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if !self.outcome.isEmpty {
+      try visitor.visitSingularStringField(value: self.outcome, fieldNumber: 2)
+    }
+    if !self.line.isEmpty {
+      try visitor.visitSingularStringField(value: self.line, fieldNumber: 3)
+    }
+    if !self.reason.isEmpty {
+      try visitor.visitSingularStringField(value: self.reason, fieldNumber: 4)
+    }
+    if self.endedMs != 0 {
+      try visitor.visitSingularUInt64Field(value: self.endedMs, fieldNumber: 5)
+    }
+    if !self.uploaded.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.uploaded, fieldNumber: 6)
+    }
+    if !self.notUploaded.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.notUploaded, fieldNumber: 7)
+    }
+    if !self.notKnown.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.notKnown, fieldNumber: 8)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Mason_V1_ReleaseFailure, rhs: Mason_V1_ReleaseFailure) -> Bool {
+    if lhs._build != rhs._build {return false}
+    if lhs.outcome != rhs.outcome {return false}
+    if lhs.line != rhs.line {return false}
+    if lhs.reason != rhs.reason {return false}
+    if lhs.endedMs != rhs.endedMs {return false}
+    if lhs.uploaded != rhs.uploaded {return false}
+    if lhs.notUploaded != rhs.notUploaded {return false}
+    if lhs.notKnown != rhs.notKnown {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
 nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".TrainReleases"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}setup\0\u{3}last_public\0\u{1}drafts\0\u{1}superseded\0\u{1}next\0\u{1}counts\0\u{1}phase\0\u{1}outlook\0\u{1}triggers\0\u{1}plan\0\u{3}release_now\0\u{1}problem\0\u{1}downloads\0\u{1}failure\0")
 
   fileprivate class _StorageClass {
     var _name: String = String()
@@ -24863,6 +24984,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
     var _releaseNow: Mason_V1_ReleaseNow? = nil
     var _problem: String = String()
     var _downloads: Mason_V1_DownloadsSummary? = nil
+    var _failure: Mason_V1_ReleaseFailure? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -24887,6 +25009,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
       _releaseNow = source._releaseNow
       _problem = source._problem
       _downloads = source._downloads
+      _failure = source._failure
     }
   }
 
@@ -24919,6 +25042,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
         case 12: try { try decoder.decodeSingularMessageField(value: &_storage._releaseNow) }()
         case 13: try { try decoder.decodeSingularStringField(value: &_storage._problem) }()
         case 14: try { try decoder.decodeSingularMessageField(value: &_storage._downloads) }()
+        case 15: try { try decoder.decodeSingularMessageField(value: &_storage._failure) }()
         default: break
         }
       }
@@ -24973,6 +25097,9 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
       try { if let v = _storage._downloads {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
       } }()
+      try { if let v = _storage._failure {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 15)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -24996,6 +25123,7 @@ nonisolated extension Mason_V1_TrainReleases: SwiftProtobuf.Message, SwiftProtob
         if _storage._releaseNow != rhs_storage._releaseNow {return false}
         if _storage._problem != rhs_storage._problem {return false}
         if _storage._downloads != rhs_storage._downloads {return false}
+        if _storage._failure != rhs_storage._failure {return false}
         return true
       }
       if !storagesAreEqual {return false}

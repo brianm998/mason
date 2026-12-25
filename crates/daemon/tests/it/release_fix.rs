@@ -7,13 +7,15 @@
 
 use crate::support::release_fake::{FakeRelease, Scenario};
 use mason_adapter_api::release_provider::{
-    AttemptedRun, FailedJob, ReleaseProvider, RunFailures,
+    AttemptedRun, DestinationState, FailedJob, ReleaseProvider, RunFailures,
 };
 use mason_core::*;
 use mason_daemon::landing::Landing;
+use mason_daemon::releases::accounting::{ProjectSnap, Snap};
 use mason_daemon::releases::alerts;
 use mason_daemon::releases::fix;
 use mason_daemon::releases::runner::*;
+use mason_daemon::releases::view::releases_view;
 use mason_engine::World;
 use mason_releases::failure::FailureClass;
 use mason_releases::release_run::Ci;
@@ -485,6 +487,86 @@ fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
         "{line}"
     );
     assert_eq!(rig.pass(on(2)).filed.len(), 1);
+}
+
+/// The Releases card of the rig's one train.
+fn card(w: &World) -> mason_protocol::TrainReleases {
+    let mut snap = ProjectSnap::default();
+    snap.trains.insert(
+        "scratch".into(),
+        Snap {
+            public_tag: None,
+            build_tag: None,
+            account: Default::default(),
+            plan: None,
+        },
+    );
+    releases_view(w, "scratch", Some(snap)).trains.remove(0)
+}
+
+/// Task 3758, the shape of djukebox build 16: one upload finished, the other jobs did not.
+#[test]
+fn the_card_says_what_a_failed_build_shipped_until_a_retry_is_ready() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake
+        .set_destinations(&[("Mac App Store", DestinationState::Confirmed)]);
+    let job = |name: &str, infra: Option<&str>| FailedJob {
+        name: name.into(),
+        infra: infra.map(String::from),
+        ..FailedJob::default()
+    };
+    let failed = |attempt, failed| RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt,
+            failed,
+        }],
+    };
+    rig.fake.set_failures(failed(
+        1,
+        vec![
+            job("iOS App", Some("never got a runner")),
+            job(".dmg", None),
+            job("Server", Some("never got a runner")),
+        ],
+    ));
+    rig.runner.start(&rig.job(FixConfig::default())).unwrap();
+    let build = rig.records().pop().unwrap();
+    let t = card(&rig.world());
+    let f = t.failure.expect("a failure");
+    assert_eq!(f.build.as_ref().unwrap().id, build.id.0);
+    assert_eq!(f.outcome, "failed-after-upload");
+    assert!(f.line.contains("build 1 failed after upload"), "{}", f.line);
+    assert_eq!(f.uploaded, ["Mac App Store"]);
+    assert_eq!(f.not_uploaded, ["iOS App", ".dmg", "Server"]);
+    assert!(f.not_known.is_empty(), "{:?}", f.not_known);
+    assert!(f.ended_ms > 0);
+    assert_eq!(t.drafts.unwrap().count, 0);
+
+    // A newer build that is running leaves the line.
+    rig.inject(2, None, None, None);
+    let t = card(&rig.world());
+    assert_eq!(t.phase, "running");
+    assert_eq!(t.failure.unwrap().build.unwrap().build, 1);
+    rig.emit(EventKind::ReleaseCancelled {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 2,
+        reason: "owner".into(),
+    });
+
+    // The failed jobs run again and succeed: nothing is left unfinished on record.
+    rig.fake.script_attempt(Scenario::Ready, failed(2, vec![]));
+    rig.runner
+        .retry(&rig.job(FixConfig::default()), 1)
+        .unwrap();
+    let r = rig.records().remove(0);
+    assert_eq!(r.outcome, Some(ReleaseOutcome::Ready), "{r:?}");
+    for s in r.steps.iter().filter(|s| s.name.starts_with("job:")) {
+        assert_eq!(s.state, ReleaseStepState::Done, "{}", s.name);
+    }
+    assert!(card(&rig.world()).failure.is_none());
 }
 
 #[test]
