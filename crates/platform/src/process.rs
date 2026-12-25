@@ -669,6 +669,25 @@ pub fn still_running(snapshot: &[ProcEntry], now: &[ProcEntry]) -> Vec<ProcEntry
         .collect()
 }
 
+/// What is left of the tree of `root` once `root` has exited and been reaped: the members of the
+/// process group it led, and everything under them. A pid cannot be given out again while a group
+/// still bears it, so these are the step's own. A `root` that is in the table is another process
+/// that got the pid, so nothing is returned.
+pub fn survivors(table: &[ProcEntry], root: u32, exclude: &[u32]) -> Vec<ProcEntry> {
+    if root <= 1 || table.iter().any(|p| p.pid == root) {
+        return Vec::new();
+    }
+    let mut found: Vec<ProcEntry> = Vec::new();
+    for member in table.iter().filter(|p| p.pgid == root) {
+        for e in descendants(table, member.pid, exclude) {
+            if !found.iter().any(|f| f.pid == e.pid) {
+                found.push(e);
+            }
+        }
+    }
+    found
+}
+
 /// A tree of processes noted before it was signalled, so it can still be found
 /// after its parent dies and the rest are reparented to init.
 #[derive(Clone, Debug, Default)]
@@ -682,9 +701,14 @@ impl TreeSnapshot {
     /// Note `root` and all its descendants now. `exclude` pids (and this
     /// process) are never part of it.
     pub fn take(root: u32, exclude: &[u32]) -> Self {
+        Self::take_from(&read_table(), root, exclude)
+    }
+
+    /// [`take`](Self::take) from a table already read.
+    pub fn take_from(table: &[ProcEntry], root: u32, exclude: &[u32]) -> Self {
         let mut exclude = exclude.to_vec();
         exclude.push(std::process::id());
-        let entries = descendants(&read_table(), root, &exclude);
+        let entries = descendants(table, root, &exclude);
         TreeSnapshot {
             entries,
             exclude,
@@ -709,13 +733,28 @@ impl TreeSnapshot {
     /// Add whatever has appeared under the root since the last look, and forget what has ended
     /// (it would never be signalled), so a long-watched tree that forks often stays small.
     pub fn refresh(&mut self) {
-        let table = read_table();
+        self.refresh_from(&read_table());
+    }
+
+    /// [`refresh`](Self::refresh) from a table already read.
+    pub fn refresh_from(&mut self, table: &[ProcEntry]) {
+        let new = descendants(table, self.root, &self.exclude);
+        self.merge(table, new);
+    }
+
+    /// The last look, after the root has exited: forget what has ended and add its [`survivors`].
+    pub fn finish_from(&mut self, table: &[ProcEntry]) {
+        let new = survivors(table, self.root, &self.exclude);
+        self.merge(table, new);
+    }
+
+    fn merge(&mut self, table: &[ProcEntry], new: Vec<ProcEntry>) {
         // An unreadable table says nothing about who has ended.
         if table.is_empty() {
             return;
         }
-        self.entries = still_running(&self.entries, &table);
-        for e in descendants(&table, self.root, &self.exclude) {
+        self.entries = still_running(&self.entries, table);
+        for e in new {
             if !self
                 .entries
                 .iter()
