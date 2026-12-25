@@ -1132,7 +1132,9 @@ fn decide_here_or_off(f: &Facts) -> Place {
     // (`remote = false`, a device, `exclusive`) is not a Linux suite because the project's default
     // runner is: only a runner the suite names itself says what it needs.
     let stays = shared_stay(f).is_some();
-    let runner = if stays {
+    // Under `favor-local` the project's default runner says where a run goes once this machine is
+    // full, not what it needs, so it does not send the run off before this machine is asked.
+    let runner = if stays || mode == Mode::FavorLocal {
         f.suite_runs_on.as_deref()
     } else {
         f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref())
@@ -3306,6 +3308,35 @@ mod tests {
                 ..test_plain(Mode::Remote)
             };
             assert_eq!(decide(&f), gh("macos-latest", Source::Global), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn favor_local_asks_this_machine_before_the_projects_default_linux_runner() {
+        use crate::nodes::Os;
+        // No node can take it (none is given), and this Mac has room: it runs here.
+        let mac = || Facts {
+            host_os: Os::Macos,
+            ..test_plain(Mode::FavorLocal)
+        };
+        assert!(
+            matches!(decide(&mac()), Place::Local { .. }),
+            "{:?}",
+            decide(&mac())
+        );
+        // A suite that names a Linux runner itself still needs one.
+        let own = Facts {
+            suite_runs_on: Some("ubuntu-latest".into()),
+            ..mac()
+        };
+        assert!(decide(&own).is_github(), "{:?}", decide(&own));
+        // The other modes keep the default runner.
+        for m in [Mode::Remote, Mode::FavorRemote] {
+            let f = Facts {
+                host_os: Os::Macos,
+                ..test_plain(m)
+            };
+            assert!(decide(&f).is_github(), "{:?}", decide(&f));
         }
     }
 
