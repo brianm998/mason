@@ -831,6 +831,39 @@ impl ReleaseProvider for GitHubRelease {
         Ok(out)
     }
 
+    fn check_step_names(&self, workflows: &[(String, String)]) -> Option<NameCheck> {
+        Some(crate::workflow_names::check(&self.train, workflows))
+    }
+
+    fn draft_unseen(&self, run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        let seen = self.seen(&Run::parse(run)?)?;
+        let is_draft = |i: &Item| i.step == "draft";
+        if seen
+            .iter()
+            .filter(|s| s.wf.required)
+            .any(|s| self.items(&s.jobs).iter().any(is_draft))
+        {
+            return Ok(None);
+        }
+        let mapped = self
+            .train
+            .steps
+            .iter()
+            .filter(|(_, v)| v == "draft")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let jobs = seen
+            .iter()
+            .flat_map(|s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+                    .map(|j| format!("{} / {}", s.wf.file, j.name))
+            })
+            .collect();
+        Ok(Some(DraftUnseen { mapped, jobs }))
+    }
+
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
         let r = Run::parse(run)?;
         Ok(self.evidence_of(&self.seen(&r)?))
