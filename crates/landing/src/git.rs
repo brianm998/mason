@@ -165,8 +165,30 @@ static KEPT_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// and git is pointed there. Call it before the process starts its first daemon. The live
 /// daemon has one lasting data directory and never calls this.
 pub fn keep_global_config() {
+    quiet_test_repos();
     KEPT_CONFIG.get_or_init(|| {
         std::env::temp_dir().join(format!("mason-test-gitconfig-{}", std::process::id()))
+    });
+}
+
+/// For test processes: no automatic maintenance in repositories git creates from now on, by
+/// this process or a child of it (`GIT_TEMPLATE_DIR` puts the setting in each new repository's
+/// own config). The receiving side of a local push reads that; it gets neither `-c` nor
+/// `GIT_CONFIG_COUNT`. The live daemon never calls this: real repositories have no other gc.
+pub fn quiet_test_repos() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let tmp = std::env::temp_dir();
+        let dir = tmp.join("mason-test-git-template");
+        // Written beside the template, not in it: a concurrent `git init` copies all it finds.
+        let new = tmp.join(format!("mason-test-git-config-{}", std::process::id()));
+        let written = std::fs::create_dir_all(dir.join("hooks"))
+            .and_then(|()| std::fs::create_dir_all(dir.join("info")))
+            .and_then(|()| std::fs::write(&new, "[maintenance]\n\tauto = false\n"))
+            .and_then(|()| std::fs::rename(&new, dir.join("config")));
+        if written.is_ok() {
+            std::env::set_var("GIT_TEMPLATE_DIR", &dir);
+        }
     });
 }
 
@@ -1007,12 +1029,53 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError>
     Ok(v)
 }
 
+/// True when `wt/.git` exists and, if it is a file, the git directory it names exists too.
+pub fn worktree_intact(wt: &Path) -> bool {
+    let dot = wt.join(".git");
+    if !dot.exists() {
+        return false;
+    }
+    if dot.is_dir() {
+        return true;
+    }
+    let Ok(t) = std::fs::read_to_string(&dot) else {
+        return false;
+    };
+    match t.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+        Some(d) => wt.join(d.trim()).is_dir(),
+        None => false,
+    }
+}
+
 /// Create (or find again, after a restart) a worktree on `branch`, starting
 /// from `start` when the branch doesn't exist yet. Idempotent.
 #[track_caller]
 pub fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, start: &str) -> Result<(), GitError> {
-    if wt.join(".git").exists() {
+    if worktree_intact(wt) {
         return Ok(());
+    }
+    if wt.join(".git").exists() {
+        // The `.git` file names a git directory that is gone: set the directory aside
+        // (it may hold uncommitted work) and make the worktree again.
+        let name = wt
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let aside = (0u32..)
+            .map(|i| wt.with_file_name(format!("{name}.broken-{i}")))
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .expect("a free name");
+        std::fs::rename(wt, &aside).map_err(|e| GitError {
+            args: vec!["rename".into(), wt.display().to_string()],
+            code: None,
+            stderr: format!("moving the broken worktree aside: {e}"),
+            timed_out: false,
+        })?;
+        eprintln!(
+            "worktree {} lost its git directory; moved it to {}",
+            wt.display(),
+            aside.display()
+        );
     }
     let _ = run(repo, &["worktree", "prune"]);
     if let Some(parent) = wt.parent() {
