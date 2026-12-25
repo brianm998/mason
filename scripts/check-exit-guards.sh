@@ -5,6 +5,8 @@
 # monitor clients have jobs of their own (decision 0443). A script marked `# mason: cargo-only` must
 # hold only cargo test lines (#1281). Only commands count: a comment, or
 # a name inside a grep or sed pattern, does not.
+# Nothing is piped into `grep -q`: it exits at its first match, and under pipefail the SIGPIPEd
+# writer turned that match into "no match" now and then (s3856). Here-strings have no writer.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 fail=0
@@ -28,17 +30,17 @@ for f in scripts/exit/*.sh; do
   while IFS= read -r hit; do
     [ -n "$hit" ] || continue
     name=${hit##* }
-    printf '%s\n' "$members" | grep -qx -- "$name" \
+    grep -qx -- "$name" <<<"$members" \
       || { echo "$f: cargo -p $name is not a package under crates/" >&2; fail=1; }
   done <<EOF
 $(printf '%s\n' "$code" | grep -E '(^|[^[:alnum:]_])cargo ' | grep -v 'guard-ok' | grep -oE '(-p|--package)[ =][A-Za-z0-9_-]+' | sed 's/=/ /')
 EOF
-  if printf '%s\n' "$code" | grep -qE "${lead}swift (test|build)"; then
-    printf '%s\n' "$code" | grep -q 'MASON_SKIP_SWIFT' \
+  if grep -qE "${lead}swift (test|build)" <<<"$code"; then
+    grep -q 'MASON_SKIP_SWIFT' <<<"$code" \
       || { echo "$f: runs swift without testing MASON_SKIP_SWIFT" >&2; fail=1; }
   fi
-  if printf '%s\n' "$code" | grep -qE "${lead}gradle "; then
-    printf '%s\n' "$code" | grep -q 'MASON_SKIP_COMPOSE' \
+  if grep -qE "${lead}gradle " <<<"$code"; then
+    grep -q 'MASON_SKIP_COMPOSE' <<<"$code" \
       || { echo "$f: runs gradle without testing MASON_SKIP_COMPOSE" >&2; fail=1; }
   fi
 done
