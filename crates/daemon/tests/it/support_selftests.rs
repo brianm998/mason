@@ -114,6 +114,37 @@ fn a_wait_that_succeeds_late_still_succeeds() {
     assert_eq!(polls, 40);
 }
 
+/// A wait for a daemon's death (an injected crash) is not failed by that death: it may come
+/// between the look at the condition and the look for a dead daemon (#3941).
+#[cfg(unix)]
+#[test]
+fn a_wait_for_a_daemons_exit_is_not_failed_by_the_exit() {
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .unwrap();
+    DAEMONS.with(|d| d.borrow_mut().push(child.id()));
+    while daemon_gone().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The look before the 20th poll's `daemon_gone` still says the daemon runs.
+    let mut polls = 0;
+    let done = try_wait("the crash", 900, 1, || {
+        polls += 1;
+        if polls <= 20 {
+            Poll::Pending
+        } else {
+            Poll::Done
+        }
+    });
+    // A wait for something else still fails at once.
+    let gone = try_wait("a thing", 900, 1, || Poll::Pending);
+    DAEMONS.with(|d| d.borrow_mut().clear());
+    let _ = child.wait();
+    assert_eq!(done, Ok(()));
+    assert!(gone.unwrap_err().contains("exited"));
+}
+
 #[test]
 fn a_daemon_that_exited_is_named() {
     let mut child = Command::new("/bin/sh")

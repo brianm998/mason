@@ -1254,7 +1254,12 @@ pub fn try_wait(
                 // One `ps` per second at most, not one per poll.
                 if polls.is_multiple_of(20) {
                     if let Some(why) = daemon_gone() {
-                        return Poll::Never(why);
+                        // It may have exited since `p` looked, and its exit may be what the
+                        // wait is for (an injected crash): look once more before giving up.
+                        return match p() {
+                            Poll::Pending => Poll::Never(why),
+                            other => other,
+                        };
                     }
                 }
                 Poll::Pending
