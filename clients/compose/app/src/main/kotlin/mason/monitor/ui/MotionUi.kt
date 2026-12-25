@@ -3,13 +3,9 @@ package mason.monitor.ui
 
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector2D
-import androidx.compose.animation.core.EaseInOut
-import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.VectorConverter
-import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -37,16 +33,6 @@ internal val LocalMotion = compositionLocalOf { Motion() }
 internal fun MotionEnabled(content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalMotion provides Motion(enabled = true, reduced = LocalReduceMotion.current), content = content)
 }
-
-internal fun <T> Motion.fastSpec(): FiniteAnimationSpec<T> = timed(fast)
-
-internal fun <T> Motion.normalSpec(): FiniteAnimationSpec<T> = timed(normal)
-
-/** For [count] items changing place at once. */
-internal fun <T> Motion.moveSpec(count: Int = 1): FiniteAnimationSpec<T> = timed(move(count))
-
-private fun <T> timed(milliseconds: Int): FiniteAnimationSpec<T> =
-    if (milliseconds > 0) tween(milliseconds, easing = EaseInOut) else snap()
 
 /**
  * Moves the element to each new place in its parent with a spring instead of a jump. When [enabled]

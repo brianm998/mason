@@ -21,6 +21,7 @@ struct Fixture {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     let o = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)

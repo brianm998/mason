@@ -475,6 +475,27 @@ pub fn polled_stale_of(
         .collect()
 }
 
+/// The ids of the stale runs ([`polled_stale_of`]) of `task` whose step (the same owner and
+/// kind of run) has another run polled within [`POLL_STALE_MS`]: a newer one replaced them.
+pub fn replaced_polls_of(scope: &Path, task: u64, now: u64) -> Vec<String> {
+    let scope = scope.display().to_string();
+    let reg = reg();
+    let mine = || reg.iter().filter(|e| e.scope == scope && e.task == task);
+    let fresh = |old: &Entry| {
+        mine().any(|e| {
+            e.id != old.id
+                && e.owner == old.owner
+                && e.kind == old.kind
+                && e.polled_ms
+                    .is_some_and(|p| now.saturating_sub(p) < POLL_STALE_MS)
+        })
+    };
+    mine()
+        .filter(|e| e.finished_ms.is_none() && poll_is_stale(e, now) && fresh(e))
+        .map(|e| e.id.clone())
+        .collect()
+}
+
 /// A poll of the run at `record` failed at `now` with `msg`.
 pub fn poll_failed(record: &Path, msg: &str, now: u64) {
     for e in reg()
@@ -820,6 +841,25 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].0, "t7r1-u");
         assert_eq!(stale[0].2, POLL_STALE_MS);
+        // Replaced only by a polled run of the same step.
+        assert!(replaced_polls_of(&scope, 7, now).is_empty());
+        for (id, kind) in [("t7r2-c", "check"), ("t7r2-u", "test_step")] {
+            let newer = record.with_file_name(format!("{id}.remote"));
+            started(
+                &scope,
+                id,
+                "task 7",
+                kind,
+                "unit",
+                "ubuntu-latest",
+                1,
+                &newer,
+                60 * MIN,
+            );
+            polled(&newer, Some(PICKED), now);
+            let want: &[&str] = if kind == "check" { &[] } else { &["t7r1-u"] };
+            assert_eq!(replaced_polls_of(&scope, 7, now), want);
+        }
     }
 
     #[test]
