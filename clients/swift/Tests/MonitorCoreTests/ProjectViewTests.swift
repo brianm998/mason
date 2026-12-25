@@ -182,6 +182,11 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(c.fullLink?.absoluteString, "https://github.com/o/r/actions/runs/9")
         XCTAssertTrue(c.fullTone.redBackground)
         XCTAssertEqual(CiCardContent(ci("green")).fullLine, "")
+        // A settled run is worded by the daemon and is neither red nor green.
+        s.fullState = "settled"; s.fullLine = "Full run on a1ad6d7 was red"
+        let settled = CiCardContent(s)
+        XCTAssertEqual(settled.fullLine, "Full run on a1ad6d7 was red")
+        XCTAssertEqual(settled.fullTone, .unknown)
     }
 
     func testCiCardAgeAndCardWithoutCiField() {

@@ -81,6 +81,7 @@ data class CiCardContent(
         }
 
         private fun fullLine(c: mason.v1.CiStatus?, nowMs: Long): String {
+            if (c != null && c.full_line.isNotEmpty()) return c.full_line
             if (c == null || c.full_state.isEmpty()) return ""
             var t = "Full CI: ${c.full_state} ${c.full_sha.take(7)}"
             if (c.full_since_ms != 0L) t += " " + ago((nowMs - c.full_since_ms) / 1000)

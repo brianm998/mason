@@ -81,7 +81,9 @@ public struct CiCardContent: Equatable, Sendable {
         link = tone == .none || c.url.isEmpty ? nil : URL(string: c.url)
         fullTone = CiCardTone.of(state: c.fullState)
         fullLink = c.fullURL.isEmpty ? nil : URL(string: c.fullURL)
-        if c.fullState.isEmpty {
+        if !c.fullLine.isEmpty {
+            fullLine = c.fullLine
+        } else if c.fullState.isEmpty {
             fullLine = ""
         } else {
             var t = "Full CI: \(c.fullState) \(c.fullSha.prefix(7))"

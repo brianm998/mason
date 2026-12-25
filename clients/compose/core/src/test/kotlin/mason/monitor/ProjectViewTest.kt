@@ -158,6 +158,10 @@ class ProjectViewTest {
         assertEquals("https://github.com/o/r/actions/runs/9", c.fullLink)
         assertTrue(c.fullTone.redBackground)
         assertEquals("", CiCardContent.of(ci("green")).fullLine)
+        // A settled run is worded by the daemon and is neither red nor green.
+        val settled = CiCardContent.of(s.copy(full_state = "settled", full_line = "Full run on a1ad6d7 was red"))
+        assertEquals("Full run on a1ad6d7 was red", settled.fullLine)
+        assertEquals(CiCardTone.UNKNOWN, settled.fullTone)
     }
 
     @Test fun ciCardAgeAndCardWithoutCiField() {

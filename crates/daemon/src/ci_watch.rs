@@ -471,6 +471,8 @@ pub struct Saved {
     pub reruns: Vec<crate::ci_rerun::Record>,
     /// What the push runs are red from, kept across polls (task 3816).
     pub red: Option<mason_core::project_health::RedCause>,
+    /// Which failures of the newest red full run have passed since (task 3818).
+    pub settled: Option<crate::full_settled::Progress>,
 }
 
 /// The newest CI run on the base branch: shown on a freeze as what may lift it.
@@ -539,11 +541,12 @@ pub fn encode(s: &Saved) -> String {
                "since_ms": c.since_ms, "read_ms": c.read_ms, "push_state": c.push_state,
                "full": c.full.as_ref().map(|f| json!({"state": f.state, "sha": f.sha,
                    "url": f.url, "since_ms": f.since_ms, "behind": f.behind,
-                   "running": f.running, "workflow": f.workflow}))})
+                   "running": f.running, "workflow": f.workflow, "line": f.line}))})
     });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
            "latest": latest, "card": card, "reruns": crate::ci_rerun::encode(&s.reruns),
-           "red": s.red.as_ref().map(crate::basecause::encode)})
+           "red": s.red.as_ref().map(crate::basecause::encode),
+           "settled": s.settled.as_ref().map(crate::full_settled::Progress::encode)})
     .to_string()
 }
 
@@ -574,11 +577,13 @@ pub fn decode(text: &str) -> Saved {
                 behind: u(&v["card"]["full"]["behind"]) as u32,
                 running: v["card"]["full"]["running"].as_bool().unwrap_or(false),
                 workflow: v["card"]["full"]["workflow"].as_str().unwrap_or_default().to_string(),
+                line: v["card"]["full"]["line"].as_str().unwrap_or_default().to_string(),
             }),
             push_state: v["card"]["push_state"].as_str().unwrap_or_default().to_string(),
         }),
         reruns: crate::ci_rerun::decode(&v["reruns"]),
         red: crate::basecause::decode(&v["red"]),
+        settled: crate::full_settled::Progress::decode(&v["settled"]),
         ..Saved::default()
     };
     for (w, wv) in v["workflows"].as_object().into_iter().flatten() {
@@ -883,6 +888,7 @@ fn read_card(
     release: &[String],
     runs: &[ActionsRun],
     reruns: &mut Vec<crate::ci_rerun::Record>,
+    judge: &mut dyn FnMut(&mut crate::ci_card::FullRun),
     now: u64,
 ) -> Option<crate::ci_card::Reading> {
     let listed = runs
@@ -908,7 +914,7 @@ fn read_card(
             read_ms: now,
             ..Default::default()
         };
-        return Some(with_full_run(src, release, runs, reruns, card, false, now));
+        return Some(with_full_run(src, release, runs, reruns, judge, card, false, now));
     };
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
@@ -985,7 +991,9 @@ fn read_card(
     if !left_out.is_empty() {
         card.line = format!("{} (left out, {})", card.line, left_out.join("; "));
     }
-    Some(with_full_run(src, release, runs, reruns, card, gave_up, now))
+    Some(with_full_run(
+        src, release, runs, reruns, judge, card, gave_up, now,
+    ))
 }
 
 /// Rerun the commit's runs whose jobs never got a runner, and put the wait on the card unless
@@ -1069,18 +1077,24 @@ fn runnerless_push(
 }
 
 /// Put the newest full run on the push reading, rerunning it when its jobs never got a runner.
-/// `gave_up`: the push reading already says so.
+/// `gave_up`: the push reading already says so. `judge` looks at what a red full run's failures
+/// did since.
+#[allow(clippy::too_many_arguments)]
 fn with_full_run(
     src: &dyn Source,
     release: &[String],
     runs: &[ActionsRun],
     reruns: &mut Vec<crate::ci_rerun::Record>,
+    judge: &mut dyn FnMut(&mut crate::ci_card::FullRun),
     card: crate::ci_card::Reading,
     gave_up: bool,
     now: u64,
 ) -> crate::ci_card::Reading {
     let mut full = read_card_full(src, runs);
     let wait = runnerless_full(src, release, runs, reruns, &mut full, now);
+    if let Some(f) = full.as_mut().filter(|f| f.state == "red") {
+        judge(f);
+    }
     let mut card = crate::ci_card::with_full(card, full);
     if let Some(w) = wait {
         let shows = match card.state.as_str() {
@@ -1137,6 +1151,7 @@ fn runnerless_full(
                 since_ms: w.created_ms,
                 running: false,
                 workflow: c.workflow,
+                line: String::new(),
             });
             return Some(wait);
         }
@@ -1306,7 +1321,13 @@ pub fn pass(
     let release = crate::releases::commands::release_workflows(p);
     let mut reruns = saved.reruns.clone();
     reruns.iter_mut().for_each(|w| w.given_up = false);
-    if let Some(card) = read_card(src, r, &release, &runs, &mut reruns, now) {
+    let mut settled = saved.settled.clone();
+    let mut judge = |f: &mut crate::ci_card::FullRun| {
+        crate::full_settled::judge(d, pid, src, &runs, f, &mut settled, now)
+    };
+    let read = read_card(src, r, &release, &runs, &mut reruns, &mut judge, now);
+    saved.settled = settled;
+    if let Some(card) = read {
         saved.card = Some(card);
         if reruns != saved.reruns {
             saved.reruns = reruns;
@@ -2580,7 +2601,7 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &[], &runs, &mut vec![], 500).unwrap()
+        read_card(&src, &r, &[], &runs, &mut vec![], &mut |_| {}, 500).unwrap()
     }
 
     #[test]

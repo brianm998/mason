@@ -36,7 +36,8 @@ pub struct Reading {
 /// The newest finished full run (`workflow_dispatch`) of the base branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FullRun {
-    /// `green` or `red`; `rerunning` or `unknown` for one whose jobs never got a runner.
+    /// `green` or `red`; `settled` for a red one whose failures all passed later;
+    /// `rerunning` or `unknown` for one whose jobs never got a runner.
     pub state: String,
     pub sha: String,
     pub url: String,
@@ -46,6 +47,9 @@ pub struct FullRun {
     /// A newer full run has not finished.
     pub running: bool,
     pub workflow: String,
+    /// What `full_settled` found: for a red run, the card's line (how many failures are left);
+    /// for a settled one, the full run's line. Empty when nothing was found.
+    pub line: String,
 }
 
 /// One run of the base branch as `read_full` needs it.
@@ -97,17 +101,23 @@ pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> 
             behind,
             running,
             workflow: r.workflow.clone(),
+            line: String::new(),
         });
     }
     None
 }
 
-/// Put the full run on a push reading: a red full run makes the card red.
+/// Put the full run on a push reading: a red full run makes the card red. A `settled` one
+/// does not: the card shows the push runs' state.
 pub fn with_full(mut card: Reading, full: Option<FullRun>) -> Reading {
     card.push_state.clone_from(&card.state);
     if let Some(f) = &full {
         if f.state == "red" && card.state != "red" {
-            card.line = format!("CI red: full run on {} failed", short(&f.sha));
+            card.line = if f.line.is_empty() {
+                format!("CI red: full run on {} failed", short(&f.sha))
+            } else {
+                f.line.clone()
+            };
             card.state = "red".into();
             card.url = f.url.clone();
         }
