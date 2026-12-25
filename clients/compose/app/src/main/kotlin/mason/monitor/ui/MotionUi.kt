@@ -51,11 +51,15 @@ private fun <T> timed(milliseconds: Int): FiniteAnimationSpec<T> =
 /**
  * Moves the element to each new place in its parent with a spring instead of a jump. When [enabled]
  * is false (the dragged card, which follows the pointer) it goes straight there, and slides from
- * its last place once enabled again.
+ * its last place once enabled again. [spec] is how it moves.
  */
-internal fun Modifier.animatePlacement(enabled: Boolean): Modifier = composed {
+internal fun Modifier.animatePlacement(
+    enabled: Boolean,
+    spec: FiniteAnimationSpec<IntOffset> = spring(stiffness = Spring.StiffnessMediumLow),
+): Modifier = composed {
     val scope = rememberCoroutineScope()
     val on by rememberUpdatedState(enabled)
+    val how by rememberUpdatedState(spec)
     val holder = remember { PlacementAnimation() }
     onPlaced { holder.target = it.positionInParent().let { p -> IntOffset(p.x.roundToInt(), p.y.roundToInt()) } }
         .offset {
@@ -66,7 +70,7 @@ internal fun Modifier.animatePlacement(enabled: Boolean): Modifier = composed {
                 return@offset IntOffset.Zero
             }
             val a = holder.anim ?: Animatable(holder.last ?: t, IntOffset.VectorConverter).also { holder.anim = it }
-            if (a.targetValue != t) scope.launch { a.animateTo(t, spring(stiffness = Spring.StiffnessMediumLow)) }
+            if (a.targetValue != t) scope.launch { a.animateTo(t, how) }
             a.value - t
         }
 }

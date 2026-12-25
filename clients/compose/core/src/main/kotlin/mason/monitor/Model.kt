@@ -44,6 +44,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var taskGraphFrom by mutableStateOf(0)
         private set
     var viewsFrom by mutableStateOf(0)
+    /** As [viewsFrom], for the sidebar and Home alone: another view after a reconnect does not count. */
+    var sidebarFrom by mutableStateOf(0)
+    var homeFrom by mutableStateOf(0)
         private set
     private var connections = 0
 
@@ -2129,8 +2132,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { sidebarFrom = connections; moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
+            homeFrom = connections
             home = it
             if (it.cpu != cpu) {
                 cpu = it.cpu

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.updateTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -15,6 +23,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.key.Key
@@ -119,13 +137,18 @@ internal fun Section(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val theme = LocalTheme.current
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
+    // A foldable section's content brings its own gap, so that the gap folds with it.
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(if (expanded == null) theme.spacing else 0.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             modifier = if (trailing != null) Modifier.fillMaxWidth() else Modifier) {
             if (expanded != null && onToggle != null && state != null) {
-                Text(if (expanded) "▾" else "▸", style = theme.title(color = theme.muted),
+                val motion = LocalMotion.current
+                val angle = if (expanded) 90f else 0f
+                val turned = if (motion.normal == 0) angle else animateFloatAsState(angle, motion.normalSpec(), label = "chevron").value
+                Text("▸", style = theme.title(color = theme.muted),
                     modifier = Modifier.clickable(onClick = onToggle).testTag("home:stage:$state:toggle")
-                        .semantics { contentDescription = "$title, ${if (expanded) "expanded" else "collapsed"}"; stateDescription = if (expanded) "expanded" else "collapsed" })
+                        .semantics { contentDescription = "$title, ${if (expanded) "expanded" else "collapsed"}"; stateDescription = if (expanded) "expanded" else "collapsed" }
+                        .rotate(turned))
             }
             // The title and the '>' next to it both open the section's page.
             Text(title, style = theme.title(),
@@ -141,6 +164,29 @@ internal fun Section(
             if (trailing != null) { Spacer(Modifier.weight(1f)); trailing() }
         }
         content()
+    }
+}
+
+/**
+ * A foldable section's content, [gap] below its header. It grows and shrinks with the fold, and once
+ * folded it is not composed. With motion off it is there or gone at once.
+ */
+@Composable
+private fun FoldingContent(open: Boolean, gap: Dp, content: @Composable () -> Unit) {
+    val motion = LocalMotion.current
+    val body: @Composable () -> Unit = { Column(Modifier.padding(top = gap)) { content() } }
+    if (motion.normal == 0) {
+        if (open) body()
+        return
+    }
+    val fold = updateTransition(open, label = "fold")
+    // Clipped only while it moves: at rest a card's badge reaches past the grid.
+    Box(Modifier.graphicsLayer { clip = fold.currentState != fold.targetState }) {
+        fold.AnimatedVisibility(
+            visible = { it },
+            enter = expandVertically(motion.normalSpec(), expandFrom = Alignment.Top, clip = false) + fadeIn(motion.normalSpec()),
+            exit = shrinkVertically(motion.normalSpec(), shrinkTowards = Alignment.Top, clip = false) + fadeOut(motion.normalSpec()),
+        ) { body() }
     }
 }
 
@@ -252,20 +298,25 @@ fun HomePage(model: MonitorModel) {
         }
         if (model.standingApprovals.isNotEmpty()) StandingNotice(model, rememberDaemonNow(model))
         val openLists = max(1, h?.stages?.count { model.isHomeSectionExpanded(it.state) } ?: 0)
-        h?.stages?.forEach { st ->
+        h?.stages?.forEach { st -> key(st.state) {
             val open = model.isHomeSectionExpanded(st.state)
             val view = TaskCardGrid.homeView(st.state)
+            // A list that is folding away keeps the share it had, so that its cards keep their size.
+            var share by remember { mutableStateOf(openLists) }
+            if (open) share = openLists
             Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
                 trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT, autoDefault = true) } } else null,
                 expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
                 modifier = Modifier.testTag("home:stage:${st.state}")) {
-                if (open) StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = openLists, minRows = 2) { r, size ->
-                    Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
-                        TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
+                FoldingContent(open, gap = if (st.rows.isEmpty()) 0.dp else theme.spacing) {
+                    StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = share, minRows = 2) { r, size ->
+                        Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
+                            TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
+                        }
                     }
                 }
             }
-        }
+        } }
         Section("Task graph", open = { model.go(Page.Graph) }) { MiniTaskGraph(model) }
         h?.queue_hold?.let { QueueHoldBanner(model, it) }
         Section("Landing", open = { model.go(Page.Landing) }) {
@@ -1476,21 +1527,78 @@ private fun StageRows(model: MonitorModel, name: String) {
 /** Task #2990: the visible height of the main pane in dp, for the card lists that size themselves (0 when unknown). */
 internal val LocalCardPageHeight = compositionLocalOf { 0.0 }
 
+/** What a card grid showed last, to tell a change that moves cards from a new picture. */
+private class CardGridTrack {
+    private var epoch: Any? = null
+    /** Null while the grid was empty: there were no places to keep. */
+    private var shape: Any? = null
+    private var places: Map<Long, Int> = emptyMap()
+
+    /** [same]: the cards may move and fade from the last picture. */
+    class Step(val same: Boolean, val moved: Int, val fresh: Set<Long>)
+
+    fun step(epoch: Any, shape: Any?, ids: List<Long>): Step {
+        val same = epoch == this.epoch && (this.shape == null || shape == this.shape)
+        val now = ids.withIndex().associate { it.value to it.index }
+        val step = Step(
+            same,
+            moved = now.count { (id, at) -> places[id].let { it != null && it != at } },
+            fresh = if (same) now.keys - places.keys else emptySet(),
+        )
+        this.epoch = epoch
+        this.shape = shape
+        places = now
+        return step
+    }
+
+    fun forget() {
+        epoch = null
+    }
+}
+
+/**
+ * One card of a grid: it slides to a new place and fades in when it is [fresh]. One node per card, so
+ * that a card keeps its state when it changes row.
+ */
+@Composable
+private fun CardSlot(fresh: Boolean, slide: Boolean, moved: Int, card: @Composable () -> Unit) {
+    val motion = LocalMotion.current
+    val alpha = remember { Animatable(if (fresh && motion.normal > 0) 0f else 1f) }
+    LaunchedEffect(alpha) { if (alpha.value < 1f) alpha.animateTo(1f, motion.normalSpec()) }
+    Box(
+        Modifier.animatePlacement(slide, motion.moveSpec(moved))
+            // Without a layer of its own size, which would cut off the badge.
+            .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha },
+    ) { card() }
+}
+
 /**
  * Rows of [TaskCardGrid.columns] cards, a 12 dp gap both ways, from the top left. The size is the view's fixed
  * size, or when it is on Auto (the default) the one [TaskCardGrid.autoSize] picks from this width, the page's
  * height (an equal share of it among [share] lists, less Home's fixed sections, when [minRows] > 1) and the count.
+ *
+ * With motion on, cards slide to their new places and new cards fade in (decision 3712). A new width or card
+ * size, another project and the first view after a reconnect are placed at once.
  */
 @Composable
 internal fun StageCardGrid(
     rows: List<TaskRow>, model: MonitorModel, view: String, fallback: TaskCardSize,
     share: Int = 1, minRows: Int = 1, card: @Composable (TaskRow, TaskCardSize) -> Unit,
 ) {
-    if (rows.isEmpty()) return
     val gap = TaskCardGrid.GAP.dp
     val theme = LocalTheme.current
+    val motion = LocalMotion.current
     val pageHeight = LocalCardPageHeight.current
     val hold = remember(view) { TaskCardAutoHold() }
+    val track = remember(view) { CardGridTrack() }
+    val home = view.startsWith("home.")
+    val epoch = listOf(model.project, if (home) model.homeFrom else model.sidebarFrom)
+    // With no view yet there is nothing to move from.
+    if (if (home) model.home == null else model.sidebar == null) track.forget()
+    if (rows.isEmpty()) {
+        remember(track, epoch) { track.step(epoch, null, emptyList()) }
+        return
+    }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val width = maxWidth.value.toDouble()
         val size = if (model.taskCardIsAuto(view, autoDefault = true)) {
@@ -1498,11 +1606,36 @@ internal fun StageCardGrid(
             hold.update(TaskCardGrid.autoSize(rows.size, width, room, minRows, theme.scale), rows.size).also { model.reportTaskCardAutoSize(view, it) }
         } else model.taskCardSize(view, fallback = fallback)
         val cols = TaskCardGrid.columns(width, size, theme.scale)
-        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
-            rows.chunked(cols).forEach { line ->
-                Row(horizontalArrangement = Arrangement.spacedBy(gap), verticalAlignment = Alignment.Top) {
-                    line.forEach { key(it.id) { card(it, size) } }
+        val shape = listOf(width, size, theme.scale)
+        val ids = rows.map { it.id }
+        val step = remember(track, epoch, shape, ids) { track.step(epoch, shape, ids) }
+        val slide = step.same && motion.move(step.moved) > 0
+        // One layout for all the cards, not a Row per line: a card that changes line stays the same node.
+        Layout(content = {
+            rows.forEach { r -> key(r.id) { CardSlot(r.id in step.fresh, slide, step.moved) { card(r, size) } } }
+        }) { cards, constraints ->
+            // Measured and placed as a Column of Rows: top aligned, each line as tall as its tallest card.
+            val space = gap.roundToPx()
+            fun left(max: Int, used: Int) = if (max == Constraints.Infinity) max else (max - used).coerceAtLeast(0)
+            var y = 0
+            var widest = 0
+            val places = mutableListOf<Pair<Placeable, IntOffset>>()
+            cards.chunked(cols).forEachIndexed { i, line ->
+                if (i > 0) y += space
+                var x = 0
+                var tallest = 0
+                line.forEachIndexed { j, c ->
+                    if (j > 0) x += space
+                    val p = c.measure(Constraints(maxWidth = left(constraints.maxWidth, x), maxHeight = left(constraints.maxHeight, y)))
+                    places += p to IntOffset(x, y)
+                    x += p.width
+                    tallest = max(tallest, p.height)
                 }
+                widest = max(widest, x)
+                y += tallest
+            }
+            layout(constraints.constrainWidth(widest), constraints.constrainHeight(y)) {
+                places.forEach { (p, at) -> p.placeRelative(at) }
             }
         }
     }
