@@ -26,6 +26,7 @@ import mason.monitor.PhoneScreen
 import mason.monitor.ShownRows
 import mason.monitor.bannerKey
 import mason.monitor.distinctRows
+import mason.monitor.ui.normalSpec
 
 /** The app: the pairing screen until a daemon is paired, then the phone monitor. */
 @Composable
