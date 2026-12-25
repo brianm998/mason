@@ -11,7 +11,7 @@ for m in base_red_group circling disk_history fetch_deadline landing_new_tests l
   if grep -rn -- "--test $m\b" scripts .github .mason 2>/dev/null; then echo "FAIL: a script runs $m as its own target"; exit 1; fi
 done
 n=$(ls crates/daemon/tests/*.rs | wc -l | tr -d ' ')
-# lib, bin and `it` are three more executables; s475 holds the total to 24.
+# lib, bin and `it` are three more executables; it::test_targets holds the total to 24.
 [ $((n + 3)) -le 24 ] || { echo "FAIL: $n top-level daemon test files"; exit 1; }
-grep -q "decision 1656" scripts/exit/s665.sh
+grep -q "decision 1656" crates/daemon/src/scope.rs
 echo "s2407 OK"

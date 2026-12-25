@@ -1007,12 +1007,53 @@ pub fn worktrees(cwd: &Path) -> Result<Vec<(PathBuf, Option<String>)>, GitError>
     Ok(v)
 }
 
+/// True when `wt/.git` exists and, if it is a file, the git directory it names exists too.
+pub fn worktree_intact(wt: &Path) -> bool {
+    let dot = wt.join(".git");
+    if !dot.exists() {
+        return false;
+    }
+    if dot.is_dir() {
+        return true;
+    }
+    let Ok(t) = std::fs::read_to_string(&dot) else {
+        return false;
+    };
+    match t.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+        Some(d) => wt.join(d.trim()).is_dir(),
+        None => false,
+    }
+}
+
 /// Create (or find again, after a restart) a worktree on `branch`, starting
 /// from `start` when the branch doesn't exist yet. Idempotent.
 #[track_caller]
 pub fn ensure_worktree(repo: &Path, wt: &Path, branch: &str, start: &str) -> Result<(), GitError> {
-    if wt.join(".git").exists() {
+    if worktree_intact(wt) {
         return Ok(());
+    }
+    if wt.join(".git").exists() {
+        // The `.git` file names a git directory that is gone: set the directory aside
+        // (it may hold uncommitted work) and make the worktree again.
+        let name = wt
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let aside = (0u32..)
+            .map(|i| wt.with_file_name(format!("{name}.broken-{i}")))
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .expect("a free name");
+        std::fs::rename(wt, &aside).map_err(|e| GitError {
+            args: vec!["rename".into(), wt.display().to_string()],
+            code: None,
+            stderr: format!("moving the broken worktree aside: {e}"),
+            timed_out: false,
+        })?;
+        eprintln!(
+            "worktree {} lost its git directory; moved it to {}",
+            wt.display(),
+            aside.display()
+        );
     }
     let _ = run(repo, &["worktree", "prune"]);
     if let Some(parent) = wt.parent() {
