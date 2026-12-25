@@ -218,6 +218,17 @@ pub struct RunFailures {
     pub runs: Vec<AttemptedRun>,
 }
 
+/// What the provider did when asked to run a build's failed jobs again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rerun {
+    /// The run to follow afterwards.
+    pub run: RunRef,
+    /// It accepted at least one rerun. False: nothing had a failed job to run again.
+    pub accepted: bool,
+    /// What it refused after accepting another: the workflow and why.
+    pub refused: Vec<(String, ApiError)>,
+}
+
 /// A way of building a release. Every method takes `&self`; errors are [`ApiError`].
 pub trait ReleaseProvider: Send + Sync {
     fn name(&self) -> &'static str;
@@ -244,6 +255,16 @@ pub trait ReleaseProvider: Send + Sync {
     }
     /// Run the failed jobs again; the run to follow afterwards.
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError>;
+    /// [`ReleaseProvider::rerun_failed`] saying what was done (the owner's retry). An error
+    /// means nothing was accepted. A provider that asks for one rerun per run lists here the
+    /// ones refused after another was accepted.
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
+        Ok(Rerun {
+            run: self.rerun_failed(run)?,
+            accepted: true,
+            refused: vec![],
+        })
+    }
     /// Stop the run. False when it was already over.
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError>;
     /// Find the run of `tag` again after a restart.
