@@ -27,6 +27,19 @@
             "sinceBuild": 1
           },
           "outlook": "app scratch 1.1.0 build 2 failed: the base is red",
+          "failure": {
+            "build": {
+              "version": "1.1.0",
+              "build": "2",
+              "tag": "v1.1.0-2",
+              "atMs": "30000",
+              "id": "2"
+            },
+            "outcome": "failed-before-upload",
+            "line": "app scratch 1.1.0 build 2 failed: the base is red",
+            "reason": "the base is red",
+            "endedMs": "32000"
+          },
           "phase": "failed",
           "plan": {},
           "releaseNow": {
