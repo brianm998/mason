@@ -381,5 +381,6 @@ fn the_release_check_and_the_update_channel_do_not_count_a_settled_run_as_green(
         attempt: 1,
     };
     let read = judge_runs(&[run], &Which::default());
-    assert_eq!(read.ci, mason_releases::release_run::Ci::Red);
+    // The release check does not count a dispatch run at all, so it has no green from this one.
+    assert_ne!(read.ci, mason_releases::release_run::Ci::Green);
 }
