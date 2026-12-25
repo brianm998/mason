@@ -91,7 +91,7 @@ fn every_removed_script_names_its_replacement_or_reason() {
             removed += 1;
         }
     }
-    assert_eq!(removed, 153, "a removed script has lost its lines in the table");
+    assert_eq!(removed, 155, "a removed script has lost its lines in the table");
 }
 
 #[test]

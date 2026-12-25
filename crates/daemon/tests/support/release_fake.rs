@@ -43,6 +43,8 @@ struct State {
     lagging: Option<(RunEvidence, Option<Visibility>, Option<RunFailures>)>,
     cancels: u32,
     no_rerun: bool,
+    /// The errors the next `rerun_failed` calls answer, first first.
+    rerun_errors: VecDeque<ApiError>,
     reruns: u32,
     /// Earlier tags this fake has seen, with what the forge says of each (one build's tag is
     /// current at a time; a new tag moves the old one here).
@@ -193,6 +195,12 @@ impl FakeRelease {
     /// The provider cannot run failed jobs again.
     pub fn refuse_rerun(&self) {
         self.s.lock().unwrap().no_rerun = true;
+    }
+
+    /// The next `rerun_failed` fails with an error of `kind`; later ones are answered.
+    pub fn fail_next_rerun(&self, kind: ErrorKind, detail: &str) {
+        let e = ApiError::new(kind, detail);
+        self.s.lock().unwrap().rerun_errors.push_back(e);
     }
 
     pub fn reruns(&self) -> u32 {
@@ -399,6 +407,9 @@ impl ReleaseProvider for FakeRelease {
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
         self.known(run)?;
         let mut s = self.s.lock().unwrap();
+        if let Some(e) = s.rerun_errors.pop_front() {
+            return Err(e);
+        }
         if s.no_rerun {
             return Err(invalid("this provider cannot run failed jobs again"));
         }

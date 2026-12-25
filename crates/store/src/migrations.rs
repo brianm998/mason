@@ -1607,6 +1607,18 @@ const STEPS: &[&str] = &[
          at_ms   INTEGER NOT NULL
      );
      CREATE INDEX postland_runs_at ON postland_runs(at_ms);",
+    // (#3877) How runs of a suite ended on each host, so placement can leave out a host whose
+    // first runs are red: `outcome` 0 green, 1 red then passed on rerun, 2 red; `first` 0 for a
+    // rerun, bisect half or base run (only their greens are kept). Additive.
+    "CREATE TABLE first_runs (
+         project TEXT NOT NULL,
+         suite   TEXT NOT NULL,
+         host    TEXT NOT NULL,
+         outcome INTEGER NOT NULL,
+         first   INTEGER NOT NULL,
+         at_ms   INTEGER NOT NULL
+     );
+     CREATE INDEX first_runs_key ON first_runs(project, suite, host, at_ms);",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

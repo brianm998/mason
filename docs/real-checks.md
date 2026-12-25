@@ -120,14 +120,10 @@ These other checks are run by hand too. They are on this page so that the list i
   Needs macOS and Swift. `bash scripts/exit/s40-real.sh`
 - **s1410-real.sh:** a real daemon with the scripted agent reports a flaky new test in its test
   step; nothing real. `bash scripts/exit/s1410-real.sh`
-- **s1411-real.sh:** real git and a real daemon revert a landed batch that turned the base red; the
-  base's CI is scripted; no real service. `bash scripts/exit/s1411-real.sh`
 - **s1413-real.sh:** the network confinement under the machine's own `sandbox-exec` (macOS); skips
   where it is not installed. `bash scripts/exit/s1413-real.sh`
 - **s1416-real.sh:** two Xcode builds share a compilation cache store. Needs a Mac with Xcode 26 or
   later; builds only, runs no tests. `bash scripts/exit/s1416-real.sh`
-- **s1456-real.sh:** a red first batch re-parents the second, with real git fetches and pushes to a
-  bare remote on this disk; no hosted remote. `bash scripts/exit/s1456-real.sh`
 - **s1417-real.sh:** a real daemon with the scripted agent exports one task's trace to a local
   OTLP/HTTP sink; nothing leaves the machine. `bash scripts/exit/s1417-real.sh`
 - **s1418-real.sh:** a real daemon files one proposed task for a new crash issue from a fake Sentry

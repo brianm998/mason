@@ -3,7 +3,7 @@
 //! Release failures (task 1705, decision 1825): each failure class raises one alert and clears
 //! it, and the opt-in release-fix loop files one task for a red build, follows it to landing and
 //! starts exactly one new build with the same version and the next build number. The `exit_`
-//! test is run by scripts/exit/s2050.sh.
+//! test is the one scripts/exit/s2050.sh ran before #3790 deleted it.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
 use mason_adapter_api::release_provider::{
@@ -525,7 +525,7 @@ fn a_red_build_files_one_task_and_a_second_pass_files_none() {
     assert_eq!(rig.records().len(), 1);
 }
 
-/// The whole loop; also what scripts/exit/s2050.sh runs.
+/// The whole loop.
 #[test]
 fn exit_the_filed_task_lands_and_one_new_build_starts_with_the_next_number() {
     let rig = Rig::new();

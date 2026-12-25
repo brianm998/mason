@@ -2640,6 +2640,9 @@ message RedTest {
   // "parked" | "excused" | "flaky" | "unresolved"
   string outcome = 11;
   repeated uint64 parked_tasks = 12;
+  // The rerun against the run that showed the red: "same" or "other" host and operating system,
+  // "" when there was no rerun.
+  string rerun_system = 13;
 }
 
 message RedTestSuspect {
@@ -2756,6 +2759,8 @@ message BatchSuiteSegment {
   string phase = 1;
   uint64 duration_ms = 2;
   string host = 3;
+  // For a rerun: "same" or "other" host and operating system as the run that showed the red.
+  string system = 4;
 }
 
 message BatchMemberDetail {

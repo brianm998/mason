@@ -32,7 +32,12 @@ die() { echo "$1" >&2; tail -20 "$root/masond.log" >&2; exit 1; }
 wait_state() {  # TASK STATE SECONDS
   local end=$((SECONDS + $3))
   until [ "$(m task show "$1" --json 2>/dev/null | pyget state)" = "$2" ]; do
-    [ $SECONDS -lt $end ] || { m task show "$1" >&2; die "timed out waiting for task $1 to be $2"; }
+    [ $SECONDS -lt $end ] || {
+      m task show "$1" >&2
+      # What its test runs printed, and the daemon's log without the mDNS noise of a macOS runner.
+      for f in "$root"/d/t/"$1"/*.log "$root"/d/h/t"$1"r*-test*/journal; do [ -f "$f" ] && { echo "-- $f" >&2; tail -c 2000 "$f" >&2; }; done
+      grep -v mdns_sd "$root/masond.log" | grep -E "WARN|ERROR|host|task=$1" | tail -60 >&2
+      die "timed out waiting for task $1 to be $2"; }
     sleep 0.3
   done
 }

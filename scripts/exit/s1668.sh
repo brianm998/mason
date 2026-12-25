@@ -83,7 +83,7 @@ echo more >> docs/a.md
 printf '#!/usr/bin/env bash\necho new\n' > scripts/exit/s4.sh
 printf '#!/usr/bin/env bash\necho changed\n' > scripts/exit/s2.sh
 g add -A; g commit -qm several
-[ "$(sel)" = "scripts/exit/s1.sh scripts/exit/s2.sh scripts/exit/s4.sh" ] || fail "several edits selected: $(sel)"
+[ "$(sel)" = "scripts/exit/s2.sh scripts/exit/s4.sh scripts/exit/s1.sh" ] || fail "several edits selected: $(sel)"
 
 echo "== no map: every script, saying so"
 out=$("$masond" exitcov-select --map "$tmp.none.kv" "$base" HEAD)

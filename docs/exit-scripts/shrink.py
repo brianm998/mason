@@ -39,6 +39,10 @@ KEEP = {
 }
 
 
+# Read by hand by #3790 as `text-lint` or `wrapper`; the census at BASE still calls them cargo-manifest.
+ALSO = ["s435.sh", "s580.sh"]
+
+
 def row(path, needle, kind="must_contain", regex=False, mutate=None):
     return ("row", kind, path, needle, regex, mutate)
 
@@ -294,7 +298,7 @@ HAND = {
     "s849.sh": [("t=$(", [row(CI, r"(?m)^  exit-scripts:\n(?:(?:    .*)?\n)*?\s*timeout-minutes:", regex=True)]),
                 ('[ -n "$t" ]', []), ("from 60 to 90", [drop(NOTE)]),
                 ("MASON_EXIT_SCRIPT_LIMIT_S", [row(CI, r"MASON_EXIT_SCRIPT_LIMIT_S.*workflow_dispatch.*3600", regex=True)]),
-                ("full-run", []), ("s636", [row("scripts/exit/weights.txt", r"(?m)^s636 (9[6-9][0-9]|[1-9][0-9]{3,})$", regex=True)]),
+                ("full-run", []), ("s636", [drop("#3790 deleted s636, so it has no weight left")]),
                 ("bad weight", [row("scripts/exit/weights.txt", r"\A(?:s[0-9]+ [0-9]+\n)+\z", regex=True)])],
     "s901.sh": [('\\["steps"\\]', [row("scripts/exit/s09.sh", '["steps"]')]),
                 ("grep '\"name", [row("scripts/exit/s09.sh", "grep '\"name\":'", "must_not_contain")]),
@@ -548,6 +552,25 @@ def classify_row(kind, path, needle, regex, mutate):
 GONE = set()  # the scripts this run removes; main fills it
 
 
+# s435: each `need FILE 'TEXT'` line is one row.
+_SW, _KT = "clients/swift/", "clients/compose/"
+_MC, _APP = _KT + "core/src/", _KT + "app/src/main/kotlin/mason/monitor/ui/"
+HAND["s435.sh"] = [("need()", SEEN)] + [
+    (f"{path} '{text}'", [row(path, text)]) for path, text in [
+        (_SW + "Sources/MonitorCore/Navigation.swift", "mason://section/"),
+        (_MC + "main/kotlin/mason/monitor/Navigation.kt", "mason://section/"),
+        (_SW + "Sources/MonitorCore/Model.swift", "tileDoubleClicked"),
+        (_MC + "main/kotlin/mason/monitor/Model.kt", "tileDoubleClicked"),
+        (_SW + "Sources/MonitorUI/Pages.swift", "chevron.right"),
+        (_SW + "Sources/MonitorUI/Sidebar.swift", "section-open:"),
+        (_APP + "Pages.kt", "section-open:"),
+        (_APP + "Sidebar.kt", "section-open:"),
+        (_SW + "Tests/MonitorCoreTests/MonitorCoreTests.swift", "testSectionUrlsRoundTripToTheirPages"),
+        (_MC + "test/kotlin/mason/monitor/MonitorCoreTest.kt", "sectionUrlsRoundTripToTheirPages")]]
+_S580 = drop("the lint suites run clippy --all-targets, which builds what --no-run did; "
+             "its Windows cross-check could not fail the script")
+
+
 def hand_for(name, line):
     for text, outcomes in HAND.get(name, []):
         if text in line:
@@ -654,12 +677,16 @@ def passes(kind, path, needle, regex):
 def main(argv):
     base = argv[argv.index("--base") + 1] if "--base" in argv else BASE
     census = git_show(base, "docs/exit-scripts/census.tsv").split("\n")[1:]
-    names = [f[0] for f in (l.split("\t") for l in census if l) if f[1] in CLASSES]
+    names = [f[0] for f in (l.split("\t") for l in census if l) if f[1] in CLASSES] + ALSO
     GONE.update(n for n in names if n not in KEEP)
     existing = git_show(base, "docs/exit-scripts/lint.toml")
     rows, order, table, failures, deleted = {}, [], [], [], []
     used = set(re.findall(r'^id = "(\w+)"', existing, re.M))
     for name in names:
+        if name == "s580.sh":
+            deleted.append(name)
+            table.append((name, "-", "dropped", _S580[1]))
+            continue
         if name in KEEP:
             table.append((name, "-", "kept", KEEP[name]))
             continue

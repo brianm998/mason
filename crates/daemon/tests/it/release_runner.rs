@@ -10,6 +10,7 @@ use mason_adapter_api::release_provider::{
     AttemptedRun, FailedJob, ReleaseProvider, ReleaseRef, RunFailures, Visibility,
     NEVER_GOT_A_RUNNER,
 };
+use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
@@ -685,8 +686,46 @@ fn a_retry_the_provider_cannot_rerun_takes_the_next_build_number() {
     // The first build's tag is where it was: a pushed tag is never moved.
     assert_eq!(rig.tags(), ["v3.0.4-1", "v3.0.4-2"]);
     let recs = rig.records();
+    assert_eq!(
+        recs[1].trigger,
+        "retry: fake cannot rerun build 1: this provider cannot run failed jobs again"
+    );
     assert_eq!(recs[0].outcome, Some(ReleaseOutcome::FailedAfterUpload));
     assert_eq!(recs[0].visibility, ReleaseVisibility::Failed);
+}
+
+#[test]
+fn a_retry_refused_for_a_passing_reason_changes_nothing_and_works_later() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    let before = rig.records();
+    let creates = rig.fake.create_calls();
+    let limited = ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+    for (kind, say) in [
+        (limited, "rate limited, try again in 21 min"),
+        (ErrorKind::Unavailable, "unavailable (no answer)"),
+        (ErrorKind::Auth, "not authorised (no answer)"),
+    ] {
+        rig.fake.fail_next_rerun(kind, "no answer");
+        let e = rig.runner.retry(&rig.job(), 1).unwrap_err();
+        let RunError::Refused(why) = e else {
+            panic!("{e:?}")
+        };
+        assert!(why.starts_with("fake refused the rerun: "), "{why}");
+        assert!(why.contains(say), "{why}");
+        assert_eq!(rig.records(), before, "nothing was recorded");
+    }
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert_eq!(rig.fake.create_calls(), creates, "no draft");
+    // The provider answers again: the same build, tag and draft.
+    rig.fake.script_after_rerun(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.tag.as_str()), (1, "v3.0.4-1"));
+    assert_eq!((rig.records().len(), rig.fake.reruns()), (1, 1));
 }
 
 #[test]

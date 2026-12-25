@@ -928,6 +928,7 @@ impl Scratch {
         self.prefetch();
         let mut c = self.config();
         f(&mut c);
+        git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
@@ -1044,6 +1045,8 @@ const STEP_ENV: &[&str] = &[
     "MASON_EXIT_PASSES",
     "MASON_EXIT_REPEAT",
     "MASON_EXIT_SHARD",
+    "MASON_EXIT_JOBS",
+    "MASON_EXIT_ONLY",
     "MASON_EXIT_SCRIPT_LIMIT_S",
     "MASON_RUN_BUDGET_S",
     "MASON_RUN_BUDGET_MARGIN_S",

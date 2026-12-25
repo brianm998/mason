@@ -34,7 +34,7 @@ pub struct Reading {
 /// The newest finished full run (`workflow_dispatch`) of the base branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FullRun {
-    /// `green` or `red`.
+    /// `green` or `red`; `rerunning` or `unknown` for one whose jobs never got a runner.
     pub state: String,
     pub sha: String,
     pub url: String,

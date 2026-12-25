@@ -1776,12 +1776,18 @@ impl NodeLine {
         let thread = {
             let (d, gone, got) = (d.clone(), gone.clone(), got.clone());
             std::thread::spawn(move || {
-                let alive = || !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down();
-                if let Ok(lease) =
-                    d.broker
-                        .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
-                {
-                    *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                if let Err(p) = guarded(|| {
+                    let alive = || {
+                        !gone.load(std::sync::atomic::Ordering::SeqCst) && !d.is_shutting_down()
+                    };
+                    if let Ok(lease) =
+                        d.broker
+                            .acquire_beside(task, &label, rank, needs, &alive, &mut |_| {})
+                    {
+                        *got.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                    }
+                }) {
+                    crate::bg::report(&d, "nodes-line", p.as_ref());
                 }
             })
         };
@@ -1929,6 +1935,7 @@ pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
         alerts_for(&g.paired, &g.views, cfg.lost_after_polls)
     };
     out.extend(crate::node_fleet::alerts(d));
+    out.extend(red_alerts(d, &cfg));
     out
 }
 
@@ -2178,6 +2185,33 @@ fn rooms_inner(
             })
         })
         .collect();
+    let rooms = match key.as_deref() {
+        Some(k) if cfg.red_window > 0 => {
+            let github = remote.is_some() && suite.is_some_and(|x| x.github);
+            // Every usable node that covers the suite counts as another host, room or not.
+            let usable: Vec<(String, String)> = rows
+                .iter()
+                .filter(|r| {
+                    views.get(&r.nid).is_some_and(|v| {
+                        state_of(v, cfg.lost_after_polls).usable()
+                            && v.status.as_ref().is_some_and(|s| covers(s, suite))
+                    }) && !d.nodes.refused(&r.nid, project, k, now_ms())
+                })
+                .map(|r| (r.nid.clone(), r.name.clone()))
+                .collect();
+            rooms
+                .into_iter()
+                .filter(|r| match red_out(d, &cfg, project, k, &r.nid, &usable, github) {
+                    Some(out) if !red_tried(d, &cfg, project, k, &r.nid, &r.name) => {
+                        notes.push(crate::placetimes::red_text(k, &r.name, &out));
+                        false
+                    }
+                    _ => true,
+                })
+                .collect()
+        }
+        _ => rooms,
+    };
     let rooms = match (key.as_deref(), github_runs.as_ref()) {
         (Some(k), Some(gh)) => {
             // A busy GitHub pool queues a request for its units: that wait is GitHub's too.
@@ -2213,6 +2247,133 @@ fn rooms_inner(
         prefer_github,
         notes,
     }
+}
+
+/// [`crate::placetimes::red_verdict`] for `nid` from the store: `usable` are the usable nodes
+/// covering the suite as `(nid, name)`, `github` whether it may run there.
+fn red_out(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    usable: &[(String, String)],
+    github: bool,
+) -> Option<crate::placetimes::RedOut> {
+    let others: Vec<(String, Vec<crate::placetimes::FirstRun>)> = usable
+        .iter()
+        .filter(|(n, _)| n != nid)
+        .map(|(n, name)| (n.as_str(), name.as_str()))
+        .chain(github.then_some((crate::placetimes::GITHUB, "GitHub")))
+        .map(|(host, name)| {
+            (
+                name.to_string(),
+                crate::placetimes::first_runs(d, project, key, host),
+            )
+        })
+        .collect();
+    crate::placetimes::red_verdict(
+        &crate::placetimes::first_runs(d, project, key, nid),
+        &others,
+        red_rule(cfg),
+    )
+}
+
+pub(crate) fn red_rule(cfg: &crate::config::NodesCfg) -> crate::placetimes::RedRule {
+    crate::placetimes::RedRule {
+        window: cfg.red_window,
+        share_pct: cfg.red_share_pct,
+        retry_ms: cfg.red_retry_s.saturating_mul(1000),
+    }
+}
+
+/// May a node left out for red first runs take its one run now: the retry is due and no run of
+/// the suite is already on it.
+fn red_tried(
+    d: &Daemon,
+    cfg: &crate::config::NodesCfg,
+    project: &str,
+    key: &str,
+    nid: &str,
+    name: &str,
+) -> bool {
+    let runs = crate::placetimes::first_runs(d, project, key, nid);
+    crate::placetimes::red_retry_due(&runs, now_ms(), red_rule(cfg))
+        && !crate::running::registered(&d.cfg.hosts_dir())
+            .iter()
+            .any(|r| {
+                r.project == project
+                    && r.name == key
+                    && matches!(&r.host, crate::running::Host::Node(n) if n == name)
+            })
+}
+
+/// One alert per node and suite whose red first runs keep it off the suite, as
+/// `(key, kind, text)`.
+fn red_alerts(d: &Daemon, cfg: &crate::config::NodesCfg) -> Vec<(String, String, String)> {
+    let (rows, views) = {
+        let g = d.nodes.lock();
+        (g.paired.clone(), g.views.clone())
+    };
+    let mut out = Vec::new();
+    for (project, key, host) in d.store.first_run_keys().unwrap_or_default() {
+        let Some(row) = rows.iter().find(|r| r.nid == host) else {
+            continue;
+        };
+        let Some(pid) = d.project_id_by_name(&project) else {
+            continue;
+        };
+        let def = d.current_def(pid);
+        let suite = def
+            .testing
+            .suites
+            .iter()
+            .find(|s| refusal_key(&s.name, &s.command) == key);
+        let Some(suite) = suite.filter(|_| cfg.allows(&project)) else {
+            continue;
+        };
+        let github = suite.github
+            && d.project(pid)
+                .is_some_and(|p| p.services.remote.is_some());
+        let usable: Vec<(String, String)> = rows
+            .iter()
+            .filter(|r| {
+                views.get(&r.nid).is_some_and(|v| {
+                    state_of(v, cfg.lost_after_polls).usable()
+                        && v.status.as_ref().is_some_and(|s| covers(s, Some(suite)))
+                })
+            })
+            .map(|r| (r.nid.clone(), r.name.clone()))
+            .collect();
+        if let Some(o) = red_out(d, cfg, &project, &key, &host, &usable, github) {
+            out.push((
+                format!("node:{host}:red:{project}:{key}"),
+                "node".to_string(),
+                format!(
+                    "{project}: {}",
+                    crate::placetimes::red_text(&key, &row.name, &o)
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// The stable id of the paired node the owner calls `name`.
+pub fn nid_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let g = d.nodes.lock();
+    g.paired
+        .iter()
+        .find(|r| r.name == name)
+        .map(|r| r.nid.clone())
+}
+
+/// The OS the node the owner calls `name` reports ("Macos", "Linux" or "Windows").
+pub fn os_of_name(d: &Daemon, name: &str) -> Option<String> {
+    let nid = nid_of_name(d, name)?;
+    let g = d.nodes.lock();
+    let status = g.views.get(&nid)?.status.as_ref()?;
+    Some(format!("{:?}", os_of_status(status)))
 }
 
 /// Every paired node as a [`crate::nodewait::Cand`] for a run of `suite_name` / `command`, with

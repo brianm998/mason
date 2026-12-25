@@ -2244,13 +2244,6 @@ regex = true
 reason = 'from s849.sh: .github/workflows/ci.yml has what that stage required'
 
 [[row]]
-id = "s849_s636_9_6_9_0_9"
-glob = 'scripts/exit/weights.txt'
-must_contain = '(?m)^s636 (9[6-9][0-9]|[1-9][0-9]{3,})$'
-regex = true
-reason = 'from s849.sh: scripts/exit/weights.txt has what that stage required'
-
-[[row]]
 id = "s849_s_0_9_0_9_n"
 glob = 'scripts/exit/weights.txt'
 must_contain = '\A(?:s[0-9]+ [0-9]+\n)+\z'
@@ -2361,3 +2354,63 @@ id = "s989_take_red_notes"
 glob = 'crates/daemon/src/jobs.rs'
 must_contain = 'take_red_notes'
 reason = 'from s989.sh: crates/daemon/src/jobs.rs has what that stage required'
+
+[[row]]
+id = "s435_mason_section"
+glob = 'clients/swift/Sources/MonitorCore/Navigation.swift'
+must_contain = 'mason://section/'
+reason = 'from s435.sh: clients/swift/Sources/MonitorCore/Navigation.swift has what that stage required'
+
+[[row]]
+id = "s435_mason_section_2"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Navigation.kt'
+must_contain = 'mason://section/'
+reason = 'from s435.sh: clients/compose/core/src/main/kotlin/mason/monitor/Navigation.kt has what that stage required'
+
+[[row]]
+id = "s435_tiledoubleclicked"
+glob = 'clients/swift/Sources/MonitorCore/Model.swift'
+must_contain = 'tileDoubleClicked'
+reason = 'from s435.sh: clients/swift/Sources/MonitorCore/Model.swift has what that stage required'
+
+[[row]]
+id = "s435_tiledoubleclicked_2"
+glob = 'clients/compose/core/src/main/kotlin/mason/monitor/Model.kt'
+must_contain = 'tileDoubleClicked'
+reason = 'from s435.sh: clients/compose/core/src/main/kotlin/mason/monitor/Model.kt has what that stage required'
+
+[[row]]
+id = "s435_chevron_right"
+glob = 'clients/swift/Sources/MonitorUI/Pages.swift'
+must_contain = 'chevron.right'
+reason = 'from s435.sh: clients/swift/Sources/MonitorUI/Pages.swift has what that stage required'
+
+[[row]]
+id = "s435_section_open"
+glob = 'clients/swift/Sources/MonitorUI/Sidebar.swift'
+must_contain = 'section-open:'
+reason = 'from s435.sh: clients/swift/Sources/MonitorUI/Sidebar.swift has what that stage required'
+
+[[row]]
+id = "s435_section_open_2"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt'
+must_contain = 'section-open:'
+reason = 'from s435.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Pages.kt has what that stage required'
+
+[[row]]
+id = "s435_section_open_3"
+glob = 'clients/compose/app/src/main/kotlin/mason/monitor/ui/Sidebar.kt'
+must_contain = 'section-open:'
+reason = 'from s435.sh: clients/compose/app/src/main/kotlin/mason/monitor/ui/Sidebar.kt has what that stage required'
+
+[[row]]
+id = "s435_testsectionurlsroundtriptotheirpages"
+glob = 'clients/swift/Tests/MonitorCoreTests/MonitorCoreTests.swift'
+must_contain = 'testSectionUrlsRoundTripToTheirPages'
+reason = 'from s435.sh: clients/swift/Tests/MonitorCoreTests/MonitorCoreTests.swift has what that stage required'
+
+[[row]]
+id = "s435_sectionurlsroundtriptotheirpages"
+glob = 'clients/compose/core/src/test/kotlin/mason/monitor/MonitorCoreTest.kt'
+must_contain = 'sectionUrlsRoundTripToTheirPages'
+reason = 'from s435.sh: clients/compose/core/src/test/kotlin/mason/monitor/MonitorCoreTest.kt has what that stage required'

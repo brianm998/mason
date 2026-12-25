@@ -22,8 +22,9 @@ from the [download page](https://brianm998.github.io/mason/); see
   [security review](docs/security-review.md) on 2026-12-22, by an automated agent and not an
   outside audit, lists what is still open. The App Store licence permission is still waiting
   for legal review.
-- **What to expect:** configuration, the protocol and the stored data can still
-  change without a migration path. Breaking changes are not announced.
+- **What to expect:** from the first beta on, an update from any published release
+  keeps your tasks, history and configuration. See
+  [docs/compatibility.md](docs/compatibility.md) for what is and is not promised.
 
 The daemon targets macOS and Linux. On Windows the monitor works; the daemon is a
 preview that cannot run pipeline steps yet. The monitors run on macOS (SwiftUI)

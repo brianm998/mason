@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+channel = "release"
+check_interval_s = 0
+min_gap_s = 7200
+takeover_wait_s = 3600
+
+[backups]
+keep = 5

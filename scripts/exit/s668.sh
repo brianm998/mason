@@ -51,7 +51,10 @@ expect() { # script calls
   got=$(wc -l < "$tmp/calls" | tr -d ' ')
   [ "$got" = "$2" ] || die "$1 ran cargo $got times, expected $2"
 }
-expect s80 1; expect s99 1; expect s169 2; expect s170 4; expect s482 1; expect s497 1
+expect s99 1; expect s169 2
+for n in s80 s170 s482 s497; do
+    grep -q "^$n\.sh	cargo test " docs/exit-scripts/deleted-cargo-only.tsv || die "$n is not recorded as deleted"
+done
 
 # 4. the workflow
 job=$(awk '/^  exit-scripts:/{f=1;next} f&&/^  [a-z]/{exit} f' .github/workflows/ci.yml)

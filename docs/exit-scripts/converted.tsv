@@ -662,7 +662,7 @@ s802.sh	11	row	s802_floor_where
 s849.sh	8	row	s849_exit_scripts_n_n_s_timeout
 s849.sh	10	dropped	wording of a stage note or decision record
 s849.sh	11	row	s849_mason_exit_script_limit_s_workflow
-s849.sh	13	row	s849_s636_9_6_9_0_9
+s849.sh	13	dropped	#3790 deleted s636, so it has no weight left
 s849.sh	14	row	s849_s_0_9_0_9_n
 s883.sh	7	dropped	the test active_models_lists_only_tasks_that_hold_a_session in crates/daemon/tests/scheduling.rs runs in its suite
 s883.sh	8	row	s883_take_when_granted_d_id_other
@@ -693,3 +693,14 @@ s950.sh	6	dropped	wording of a stage note or decision record
 s989.sh	11	row	s989_spawn_red_watch
 s989.sh	12	row	s989_redwatch_alerts
 s989.sh	13	row	s989_take_red_notes
+s435.sh	9	row	s435_mason_section
+s435.sh	10	row	s435_mason_section_2
+s435.sh	11	row	s435_tiledoubleclicked
+s435.sh	12	row	s435_tiledoubleclicked_2
+s435.sh	13	row	s435_chevron_right
+s435.sh	14	row	s435_section_open
+s435.sh	15	row	s435_section_open_2
+s435.sh	16	row	s435_section_open_3
+s435.sh	17	row	s435_testsectionurlsroundtriptotheirpages
+s435.sh	18	row	s435_sectionurlsroundtriptotheirpages
+s580.sh	-	dropped	the lint suites run clippy --all-targets, which builds what --no-run did; its Windows cross-check could not fail the script

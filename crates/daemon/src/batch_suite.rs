@@ -95,6 +95,139 @@ pub(crate) fn plan(
     });
 }
 
+/// Where a run that showed a batch's red ran (#3876): a rerun goes there first, and a pass
+/// somewhere else is recorded as such.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedHost {
+    pub kind: RedKind,
+    /// The node's name, "GitHub" or "this Mac".
+    pub name: String,
+    /// "macOS", "Linux", "Windows", or empty when the run did not say.
+    pub os: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedKind {
+    Node,
+    Github,
+    Mac,
+}
+
+impl RedHost {
+    /// Where a run ran, from its `ran on` text and the OS it reported.
+    pub fn of(ran_on: Option<&str>, platform: Option<&str>, node_os: Option<&str>) -> RedHost {
+        let text = ran_on.unwrap_or("ran on this Mac");
+        let name = host_of(text);
+        let kind = if text.contains("ran on node ") {
+            RedKind::Node
+        } else if name == "GitHub" {
+            RedKind::Github
+        } else {
+            RedKind::Mac
+        };
+        let os = match kind {
+            RedKind::Node => node_os.or(platform),
+            RedKind::Github => platform.or_else(|| {
+                let label = runner_of(text);
+                ["windows", "ubuntu", "linux", "macos"]
+                    .into_iter()
+                    .find(|p| label.starts_with(p))
+            }),
+            RedKind::Mac => Some("macOS"),
+        };
+        let os = os.unwrap_or_default().to_ascii_lowercase();
+        let os = if os.starts_with("windows") {
+            "Windows"
+        } else if os.starts_with("ubuntu") || os.starts_with("linux") {
+            "Linux"
+        } else if os.starts_with("mac") {
+            "macOS"
+        } else {
+            ""
+        };
+        RedHost {
+            kind,
+            name,
+            os: os.into(),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let kind = match self.kind {
+            RedKind::Node => "node",
+            RedKind::Github => "github",
+            RedKind::Mac => "mac",
+        };
+        serde_json::json!({"kind": kind, "name": self.name, "os": self.os}).to_string()
+    }
+
+    fn from_json(text: &str) -> Option<RedHost> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(RedHost {
+            kind: match v["kind"].as_str()? {
+                "node" => RedKind::Node,
+                "github" => RedKind::Github,
+                "mac" => RedKind::Mac,
+                _ => return None,
+            },
+            name: v["name"].as_str()?.to_string(),
+            os: v["os"].as_str()?.to_string(),
+        })
+    }
+
+    /// "same" when `again` ran on this host and OS, else "other".
+    pub fn compare(&self, again: &RedHost) -> &'static str {
+        let os = self.os.is_empty() || again.os.is_empty() || self.os == again.os;
+        if self.kind == again.kind && self.name == again.name && os {
+            "same"
+        } else {
+            "other"
+        }
+    }
+}
+
+fn red_key(batch: u64, suite: &str) -> String {
+    format!("batch_red_host:{batch}:{suite}")
+}
+
+/// The host of the latest run of `suite` that showed batch `batch` a red.
+pub fn red_host(store: &Store, batch: u64, suite: &str) -> Option<RedHost> {
+    store
+        .read(|c| {
+            c.query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [red_key(batch, suite)],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .ok()
+        .and_then(|v| RedHost::from_json(&v))
+}
+
+pub fn set_red_host(store: &Store, batch: u64, suite: &str, host: &RedHost) {
+    let key = red_key(batch, suite);
+    let value = host.to_json();
+    if let Err(error) = store.write(move |c| {
+        c.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES (?1,?2)",
+            [key, value],
+        )?;
+        Ok(())
+    }) {
+        tracing::warn!(batch,%error,"could not save the host of a batch's red");
+    }
+}
+
+/// Where a suite's rerun was placed, and why, on its round's row.
+pub fn rerun_placed(store: &Store, round: &str, suite: &str, text: String) {
+    edit(store, round, suite, move |r| {
+        if !r.placed.is_empty() {
+            r.placed.push('\n');
+        }
+        r.placed.push_str(&format!("rerun: {text}"));
+    });
+}
+
 pub fn placed(d: &Daemon, project: &str, round: &str, suite: &str, place: &Place) {
     if crate::sweep::parse_batch_host_id(round).is_none() {
         return;
@@ -206,10 +339,17 @@ pub fn hosted_segment(
     phase: &str,
     ms: u64,
     ran_on: Option<&str>,
+    system: Option<&str>,
 ) {
     let phase = phase.to_owned();
     let host = ran_on.map(host_of).unwrap_or_default();
-    edit(store, round, suite, move |r| push(r, phase, ms, host));
+    let system = system.unwrap_or_default().to_string();
+    edit(store, round, suite, move |r| {
+        push(r, phase, ms, host);
+        if let Some(s) = r.segments.last_mut() {
+            s.system = system;
+        }
+    });
 }
 
 /// Sets what the report says of the suite's run, and returns its host.
@@ -232,6 +372,7 @@ fn push(r: &mut BatchSuiteRun, phase: String, ms: u64, host: String) {
             phase,
             duration_ms: ms,
             host,
+            system: String::new(),
         });
     }
 }

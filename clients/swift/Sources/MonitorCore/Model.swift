@@ -89,6 +89,10 @@ public final class MonitorModel {
     public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
+    /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
+    /// reconnect, which the graph places without motion.
+    public private(set) var taskGraphEpoch: UInt64 = 0
+    @ObservationIgnored private var welcomes: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -115,6 +119,8 @@ public final class MonitorModel {
     public var releaseCleanupList: [String]?
     /// What the last cleanup said.
     public var releaseCleanupResult: String?
+    /// The daemon's answer to the last retry of a release build, by build id.
+    public var releaseRetryReplies: [UInt64: String] = [:]
     public var usage: UsageView? {
         didSet {
             // Task 2180: kept apart so rows redraw on a change of count, not on every usage update.
@@ -2110,6 +2116,7 @@ public final class MonitorModel {
             noteRestarting(r)
         case .welcome(let w)?:
             // Serving again: a restart announced before is over.
+            welcomes &+= 1
             clearRestarting()
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
@@ -2235,7 +2242,9 @@ public final class MonitorModel {
             settleProblems(x)
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
-        case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
+        case .taskGraph(let x)?:
+            if taskGraphEpoch != welcomes { taskGraphEpoch = welcomes }
+            if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.
@@ -2276,6 +2285,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("prov-models:") || r.id.hasPrefix("act:set_tier_model:") || r.id.hasPrefix("act:set_provider_label:") { handleProviderModels(r) }
         if r.id.hasPrefix("standing-") { handleStanding(r) }
         handleReleaseCleanup(result: r)
+        handleReleaseRetry(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {

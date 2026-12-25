@@ -372,6 +372,13 @@ pub(super) fn merged_branch_commit(
     branch: &str,
     tip: &str,
 ) -> Option<String> {
+    let merge = branch_merge(path, branch, tip)?;
+    let second = git::run(path, &["rev-parse", &format!("{merge}^2")]).ok()?;
+    Some(second.trim().to_string())
+}
+
+/// The oldest merge of `branch` in `tip`'s history.
+pub(super) fn branch_merge(path: &std::path::Path, branch: &str, tip: &str) -> Option<String> {
     let subject = format!("Merge branch '{branch}'");
     let out = git::run(
         path,
@@ -385,15 +392,12 @@ pub(super) fn merged_branch_commit(
         ],
     )
     .ok()?;
-    let merge = out
-        .lines()
+    out.lines()
         .filter_map(|l| l.split_once('\t'))
         // The closing quote keeps `t96` from matching `t966`.
         .filter(|(_, s)| s.starts_with(&subject))
         .map(|(h, _)| h.trim().to_string())
-        .next_back()?;
-    let second = git::run(path, &["rev-parse", &format!("{merge}^2")]).ok()?;
-    Some(second.trim().to_string())
+        .next_back()
 }
 
 /// The commit a debt's task landed, when the base branch `tip` contains it. Recorded on the

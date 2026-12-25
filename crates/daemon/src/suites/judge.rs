@@ -636,6 +636,67 @@ pub(super) fn failing_at_base(
     AtBase::Unknown
 }
 
+/// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
+/// `base` contains are run alone at `base`; each that fails there too is the fix's regression
+/// ([`crate::autoquarantine::regressed`]). The run at the base tells a fix that broke the test
+/// from a change under test that did.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probation_at_base(
+    who: &Who,
+    c_repo: &Path,
+    def: &Definition,
+    suite: &Suite,
+    base: &str,
+    lock: &crate::daemon::RepoLock,
+    dev: Option<&Dev>,
+    template: &str,
+    held: &[String],
+) {
+    let Some(pid) = who.d.project_id_by_name(&who.project) else {
+        return;
+    };
+    let Some(p) = who.d.project(pid) else { return };
+    let fixed: Vec<(String, u64, String)> = held
+        .iter()
+        .filter_map(|t| {
+            let fix = crate::autoquarantine::fix_on_probation(
+                &who.d.store,
+                &suite.name,
+                t,
+                now_ms(),
+            )?;
+            let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
+            Some((t.clone(), fix, merge))
+        })
+        .collect();
+    if fixed.is_empty() {
+        return;
+    }
+    let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
+    let AtBase::Failing(failing) = failing_at_base(
+        who, c_repo, def, suite, base, lock, dev, template, &names,
+    ) else {
+        return;
+    };
+    for (test, fix, merge) in &fixed {
+        let Some((_, error)) = failing.iter().find(|f| &f.0 == test) else {
+            continue;
+        };
+        crate::autoquarantine::regressed(
+            &who.d,
+            pid,
+            &crate::autoquarantine::Regression {
+                suite: &suite.name,
+                test,
+                base,
+                fix: *fix,
+                merge,
+                error,
+            },
+        );
+    }
+}
+
 /// The base check's command for named tests: the template with every crash boundary visited, so
 /// a sampled boundary is run, not skipped (#3283).
 pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {

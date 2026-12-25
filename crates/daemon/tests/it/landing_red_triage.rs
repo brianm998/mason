@@ -87,9 +87,9 @@ fn a_base_ledger_entry_excuses_only_the_error_it_records() {
         [("unit".to_string(), vec![("a::b".to_string(), line.into())])].into()
     };
     let same = said("assertion failed: left == right");
-    assert!(!triage(&d, &failing, &failing, &same).batch_red());
+    assert!(!triage(&d, &[], &failing, &failing, &same).batch_red());
     let other = said("index out of bounds");
-    assert!(triage(&d, &failing, &failing, &other).batch_red());
+    assert!(triage(&d, &[], &failing, &failing, &other).batch_red());
 }
 
 #[test]

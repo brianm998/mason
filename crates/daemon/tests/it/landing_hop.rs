@@ -122,6 +122,7 @@ fn suite_lease(d: &Arc<Daemon>, suite: Arc<mason_testing::Suite>) -> Asked {
                 &suite,
                 &Members::default(),
                 "batch b1236-test",
+                false,
             )
             .map(|r| r.expect("the wait was not ended"));
         let _ = tx.send(got);
@@ -220,6 +221,7 @@ fn a_batch_without_an_owner_asks_for_nothing() {
         &named("ls-none"),
         &Members::default(),
         "batch b1236-test",
+        false,
     );
     assert!(got.is_none());
 }

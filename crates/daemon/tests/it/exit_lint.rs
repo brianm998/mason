@@ -555,7 +555,6 @@ rows!(
     s802_floor_where,
     s849_exit_scripts_n_n_s_timeout,
     s849_mason_exit_script_limit_s_workflow,
-    s849_s636_9_6_9_0_9,
     s849_s_0_9_0_9_n,
     s883_take_when_granted_d_id_other,
     s885_github_workflows_mason_run_yml,
@@ -574,6 +573,16 @@ rows!(
     s989_spawn_red_watch,
     s989_redwatch_alerts,
     s989_take_red_notes,
+    s435_mason_section,
+    s435_mason_section_2,
+    s435_tiledoubleclicked,
+    s435_tiledoubleclicked_2,
+    s435_chevron_right,
+    s435_section_open,
+    s435_section_open_2,
+    s435_section_open_3,
+    s435_testsectionurlsroundtriptotheirpages,
+    s435_sectionurlsroundtriptotheirpages,
 );
 
 #[test]

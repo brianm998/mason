@@ -186,6 +186,31 @@ fn seeding_files_nothing_then_a_gate_red_files_urgent_and_freezes_until_green() 
 }
 
 #[test]
+fn the_gate_freeze_lifts_while_another_job_of_the_run_still_waits() {
+    let (_s, d, pid) = start();
+    let (b, r) = (Base::default(), rules());
+    let jobs = |gate| [("pr-gate", gate), ("macos", "success")];
+    b.run(1, "CI", "success", &jobs("success"));
+    pass(&d, pid, &r, &b, 10_000).unwrap();
+    b.run(2, "CI", "failure", &jobs("failure"));
+    // A log that names no test: the red holds landing.
+    b.logs.lock().unwrap().insert(20, "boom".into());
+    pass(&d, pid, &r, &b, 20_000).unwrap();
+    assert_eq!(freezes(&d).len(), 1);
+    b.run(3, "CI", "success", &jobs("success"));
+    b.runs.lock().unwrap()[0].conclusion = None;
+    {
+        let mut all = b.jobs.lock().unwrap();
+        let macos = &mut all.get_mut(&3).unwrap()[1];
+        macos.conclusion = None;
+        macos.status = "queued".into();
+    }
+    pass(&d, pid, &r, &b, 30_000).unwrap();
+    assert!(freezes(&d).is_empty());
+    assert_eq!(tasks(&d).len(), 1);
+}
+
+#[test]
 fn a_gate_red_with_the_freeze_off_files_and_does_not_freeze() {
     let (_s, d, pid) = start();
     let (b, mut r) = (Base::default(), rules());
