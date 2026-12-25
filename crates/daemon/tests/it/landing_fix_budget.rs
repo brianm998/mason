@@ -268,7 +268,8 @@ fn fix_failures_caps_failed_attempts_in_a_batch() {
 }
 
 /// With no host left to run the red suite, no fix session starts and no budget is used. The
-/// suite makes this Mac coordinator-only, with no node and no GitHub, as it goes red.
+/// suite makes this Mac coordinator-only, with no node and no GitHub, as it goes red. It is the
+/// lint tier, so that verification ends at the red with nothing more to run.
 #[test]
 fn no_host_for_tests_starts_no_fix_and_charges_none() {
     let scratch = Scratch::new("true", json!({"turns": [repairs()]}));
@@ -293,6 +294,12 @@ command = "sh first.sh"
 parser = "tap"
 min_tests = 1
 level = "unit"
+
+[suite.second]
+command = "echo 1..1; echo ok 1 - second"
+parser = "tap"
+min_tests = 1
+level = "unit"
 "#;
     let check = format!(
         "echo '1..1'\n\
@@ -310,7 +317,8 @@ level = "unit"
             (
                 ".mason/landing.toml",
                 "window = \"60s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\n\
-                 suites = [\"first\"]\n\n[on_red]\nladder = [\"fix\"]\n",
+                 suites = [\"second\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"first\"]\n\n\
+                 [on_red]\nladder = [\"fix\"]\n",
             ),
             ("first.sh", &check),
         ],
