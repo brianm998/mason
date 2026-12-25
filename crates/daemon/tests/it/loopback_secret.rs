@@ -29,6 +29,7 @@ fn served() -> Served {
     );
     cfg.port = 0;
     std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    mason_landing::git::keep_global_config();
     let d = Daemon::start(cfg).unwrap();
     let dir = DaemonDir::new(&d, dir);
     let d2 = d.clone();
