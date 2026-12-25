@@ -5,7 +5,9 @@
 //! rules are tested without a daemon.
 //!
 //! Accounts are walked by `priority` (lower first, accounts without one last, ties in file
-//! order). An account is skipped, with a reason, when it is not in the project's allow list,
+//! order). When the project states a preferred provider, that adapter's accounts are walked
+//! first, then the other allowed ones, each group in that same order (decision 3639):
+//! "preferred" means tried first, not "only". An account is skipped, with a reason, when it is not in the project's allow list,
 //! has a different adapter than the project's agent, is below the step's tier floor, lacks a
 //! capability the request needs, holds the session of a resumed step elsewhere, is held, is
 //! paused, or has no free session. The first account left is the answer; if none is, the
@@ -226,6 +228,10 @@ pub struct Request {
     /// The project's agent adapters (task 2195), preferred first: an account on any of them may
     /// serve the step. Empty reads as the default adapter.
     pub adapters: Vec<Provider>,
+    /// The adapter the project itself prefers (`provider`, or the first of an explicit
+    /// `agents`): its accounts are tried first. `None`: the owner's order alone. Not read from
+    /// `adapters`, whose first entry is another one when the preferred CLI cannot be started.
+    pub prefer: Option<Provider>,
     /// The project's `account`: the only one to use.
     pub pin: Option<String>,
     /// The project's `accounts`; empty means every account.
@@ -294,6 +300,17 @@ pub fn by_priority(accounts: &[Account]) -> Vec<&Account> {
     let mut v: Vec<&Account> = accounts.iter().collect();
     // A stable sort keeps file order among equals.
     v.sort_by_key(|a| a.priority.unwrap_or(i64::MAX));
+    v
+}
+
+/// The accounts in the order one request tries them: the preferred adapter's first, then the
+/// others, each in [`by_priority`] order.
+fn walk_order<'a>(accounts: &'a [Account], req: &Request) -> Vec<&'a Account> {
+    let mut v = by_priority(accounts);
+    if let Some(p) = req.prefer {
+        // Stable, so the owner's order holds within each group.
+        v.sort_by_key(|a| a.adapter != p);
+    }
     v
 }
 
@@ -402,7 +419,7 @@ pub fn held_fallback(
     states: &BTreeMap<String, AccountState>,
     req: &Request,
 ) -> Option<String> {
-    let usable: Vec<&Account> = by_priority(accounts)
+    let usable: Vec<&Account> = walk_order(accounts, req)
         .into_iter()
         .filter(|a| structural_skip(a, req).is_none())
         .collect();
@@ -457,7 +474,7 @@ pub fn select(
     let mut at: Vec<usize> = vec![];
     let mut usable: Vec<&Account> = vec![];
     let mut walk: Vec<&str> = vec![];
-    for (i, a) in by_priority(accounts).into_iter().enumerate() {
+    for (i, a) in walk_order(accounts, req).into_iter().enumerate() {
         walk.push(&a.name);
         match skip_reason(a, states, req) {
             Some(why) => {
@@ -557,7 +574,7 @@ fn pct(u: f64) -> String {
     format!("{}%", (u * 100.0).round() as i64)
 }
 
-/// Modes other than `preferred-always`, among two or more usable accounts in priority order.
+/// Modes other than `preferred-always`, among two or more usable accounts in walk order.
 /// Returns the account and, when it is not the first, why the first was left.
 fn route<'a>(
     usable: &[&'a Account],
@@ -697,7 +714,7 @@ pub fn billing_extra_while_free(
     if req.routing != Routing::PreferredAlways || req.policy != Policy::Speed {
         return None;
     }
-    let usable: Vec<&Account> = by_priority(accounts)
+    let usable: Vec<&Account> = walk_order(accounts, req)
         .into_iter()
         .filter(|a| skip_reason(a, states, req).is_none())
         .collect();
@@ -813,6 +830,7 @@ mod tests {
             min_tier: None,
             resume_on: None,
             adapters: vec![Provider::Claude],
+            prefer: None,
             pin: None,
             allowed: vec![],
             policy: Policy::FiscalRestraint,
@@ -1582,6 +1600,19 @@ mod tests {
         assert!(c.skipped().iter().any(
             |(a, w)| a == "x" && w.contains("adapter is codex, the project's agent is claude")
         ));
+    }
+
+    #[test]
+    fn the_projects_preferred_agent_is_tried_before_the_owners_order() {
+        let (v, mut r) = two_agents();
+        let mut st = free(&["c", "x"]);
+        assert_eq!(select(&v, &st, &r).account(), Some("c"));
+        r.prefer = Some(Provider::Codex);
+        assert_eq!(select(&v, &st, &r).account(), Some("x"));
+        st.get_mut("x").unwrap().held = Some("limit".into());
+        let c = select(&v, &st, &r);
+        assert_eq!(c.account(), Some("c"));
+        assert_eq!(skipped_text(c.skipped()), "x: held: limit");
     }
 
     #[test]

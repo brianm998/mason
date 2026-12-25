@@ -1,0 +1,386 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Task 3818: a red full run is retested only where it failed, and the card stops being red once
+//! every failure has passed on a commit that holds its fix. The CI host is a fake and the passes
+//! are the records a test run writes. No timing is asserted: the watch is given its clock.
+
+use crate::support;
+use mason_adapter_api::service::{CommitRun, JobFailure};
+use mason_adapters::github::{ActionsJob, ActionsRun};
+use mason_core::ci_watch::Rules;
+use mason_core::{EventKind, Priority, TaskId};
+use mason_daemon::ci_watch::{pass, Source};
+use mason_daemon::releases::ci_read::{judge_runs, Which};
+use mason_daemon::views::Ctx;
+use mason_protocol::{CiStatus, ViewKind};
+use mason_store::FullTestRow;
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use support::lw::*;
+use support::*;
+
+const CFG: &str = "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n";
+const URL: &str = "https://github.com/o/r/actions/runs/";
+const TWO_TESTS: &str = r#"[{"workflow":"CI","job":"test (1)","group":"test",
+    "signatures":["a::b","a::c","-p x --test it"]}]"#;
+const TESTS_AND_LINT: &str = r#"[{"workflow":"CI","job":"test (1)","group":"test",
+    "signatures":["a::b","a::c"]},
+    {"workflow":"CI","job":"lint","group":"lint","signatures":["shard red: x"]}]"#;
+const LINT: &str =
+    r#"[{"workflow":"CI","job":"lint","group":"lint","signatures":["shard red: x"]}]"#;
+
+#[derive(Default)]
+struct Host {
+    runs: Mutex<Vec<ActionsRun>>,
+    jobs: Mutex<BTreeMap<u64, Vec<ActionsJob>>>,
+}
+
+impl Source for Host {
+    fn runs(&self, _branch: &str) -> Result<Vec<ActionsRun>, String> {
+        Ok(self.runs.lock().unwrap().clone())
+    }
+    fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
+        Ok(self.jobs.lock().unwrap().get(&run).cloned().unwrap_or_default())
+    }
+    fn log_tail(&self, _job: u64) -> Option<String> {
+        None
+    }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        Ok(self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.sha == sha && a.event == "push")
+            .map(|a| CommitRun {
+                workflow: a.workflow.clone(),
+                path: String::new(),
+                event: a.event.clone(),
+                status: "completed".into(),
+                conclusion: a.conclusion.clone(),
+                url: a.url.clone(),
+                id: a.id.to_string(),
+                attempt: 1,
+            })
+            .collect())
+    }
+    fn red_jobs(&self, _run: &str, _wf: &str) -> Vec<JobFailure> {
+        vec![]
+    }
+}
+
+/// A world, the commit its full run was red on, and the watch's clock.
+struct T {
+    w: W,
+    host: Host,
+    red: String,
+    clock: Cell<u64>,
+}
+
+fn job(id: u64, name: &str, conclusion: &str) -> ActionsJob {
+    ActionsJob {
+        id,
+        name: name.into(),
+        conclusion: Some(conclusion.into()),
+        status: "completed".into(),
+    }
+}
+
+fn arun(id: u64, sha: &str, at: u64, conclusion: &str, event: &str) -> ActionsRun {
+    ActionsRun {
+        id,
+        workflow: "CI".into(),
+        sha: sha.into(),
+        url: format!("{URL}{id}"),
+        created_ms: at,
+        conclusion: Some(conclusion.into()),
+        event: event.into(),
+    }
+}
+
+fn head(w: &W) -> (String, String) {
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    let rev = |r: &str| sh(&w.s.repo, &["rev-parse", r]).trim().to_string();
+    (rev("origin/main"), rev("origin/main^{tree}"))
+}
+
+/// A world with a finished red full run of its tip, whose record holds `red`.
+fn world_red(red: &str) -> T {
+    let w = world_with(
+        CFG,
+        &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
+        &[],
+    );
+    let (sha, _) = head(&w);
+    let id = w
+        .d
+        .store
+        .add_full_test(&FullTestRow {
+            project: "scratch".into(),
+            schedule: "full".into(),
+            commit: sha.clone(),
+            trigger: "nightly".into(),
+            started_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    w.d.store
+        .finish_full_test(id, 2, "red", &format!("{URL}1"))
+        .unwrap();
+    w.d.store.set_full_test_red(id, red).unwrap();
+    let host = Host::default();
+    host.runs
+        .lock()
+        .unwrap()
+        .push(arun(1, &sha, 1000, "failure", "workflow_dispatch"));
+    T {
+        w,
+        host,
+        red: sha,
+        clock: Cell::new(mason_daemon::daemon::now_ms()),
+    }
+}
+
+impl T {
+    /// A new develop commit with a green push run; returns `(commit, tree)`.
+    fn land(&self, file: &str) -> (String, String) {
+        self.w.s.push_files(&[(file, "1")], file);
+        let at = head(&self.w);
+        self.push_run(&at.0);
+        at
+    }
+
+    fn push_run(&self, sha: &str) -> u64 {
+        let mut runs = self.host.runs.lock().unwrap();
+        let id = runs.len() as u64 + 1;
+        runs.push(arun(id, sha, 1000 + id * 1000, "success", "push"));
+        id
+    }
+
+    fn passes(&self, tree: &str, names: &[&str]) {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        self.w
+            .d
+            .store
+            .put_test_greens("scratch", "h", tree, "github", &names, 0, self.clock.get())
+            .unwrap();
+    }
+
+    /// One look of the watch, minutes after the last, and the card it leaves.
+    fn card(&self) -> CiStatus {
+        self.clock.set(self.clock.get() + 120_000);
+        let w = &self.w;
+        let pid = w.d.project_id_by_name("scratch").unwrap();
+        let rules = Rules {
+            workflows: vec![],
+            exclude: vec![],
+            gate: None,
+            agreement: 2,
+            red_ticket_after_ms: u64::MAX / 2,
+            max_open_auto: 0,
+            freeze_on_gate: false,
+            auto_approve: false,
+            auto_approve_max: 0,
+            auto_revert: false,
+            dry_run: true,
+            max_reverts_per_day: 0,
+        };
+        pass(&w.d, pid, &rules, &self.host, self.clock.get()).unwrap();
+        let world = w.d.world().unwrap();
+        match Ctx::new(&w.d, &world)
+            .view(ViewKind::Projects, "", 0, "", 0, 0)
+            .and_then(|v| v.body)
+        {
+            Some(mason_protocol::view::Body::Projects(p)) => {
+                p.cards.into_iter().next().unwrap().ci.expect("a ci field")
+            }
+            other => panic!("no projects view: {other:?}"),
+        }
+    }
+
+    fn short(sha: &str) -> &str {
+        &sha[..7]
+    }
+}
+
+#[test]
+fn the_card_counts_the_failures_that_are_left() {
+    let t = world_red(TWO_TESTS);
+    let (_, tree) = t.land("one.txt");
+    let c = t.card();
+    let line = format!("Full run on {}: 2 of 2 failures left", T::short(&t.red));
+    assert_eq!((c.state.as_str(), c.line.as_str()), ("red", line.as_str()));
+    t.passes(&tree, &["a::b"]);
+    let c = t.card();
+    let line = format!("Full run on {}: 1 of 2 failures left", T::short(&t.red));
+    assert_eq!((c.state.as_str(), c.line.as_str()), ("red", line.as_str()));
+    assert_eq!((c.full_state.as_str(), c.url.as_str()), ("red", c.full_url.as_str()));
+    assert_eq!(c.full_line, "");
+}
+
+#[test]
+fn the_card_is_not_red_when_every_failure_passed_later() {
+    let t = world_red(TWO_TESTS);
+    let (tip, tree) = t.land("one.txt");
+    t.passes(&tree, &["a::b", "a::c"]);
+    let c = t.card();
+    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "settled"));
+    assert_eq!(c.sha, tip);
+    assert_eq!(
+        c.full_line,
+        format!(
+            "Full run on {} was red; all 2 failures now pass on {}",
+            T::short(&t.red),
+            T::short(&tip)
+        )
+    );
+    // It stays so when the record of passes is gone.
+    assert_eq!(t.card().full_state, "settled");
+}
+
+#[test]
+fn a_pass_on_a_commit_without_the_fix_settles_nothing() {
+    let t = world_red(r#"[{"workflow":"CI","job":"test (1)","group":"test","signatures":["a::b"]}]"#);
+    let (before_sha, before) = t.land("one.txt");
+    t.passes(&before, &["a::b"]);
+    // The fix is filed from the run, and lands after that commit.
+    let fix = t.w.task_with("a::b fails", &[("x/fix.txt", "1")], |w, id| {
+        w.d.emit(EventKind::TrackerEdited {
+            task: id,
+            title: "a::b fails".into(),
+            body: format!("Run: {URL}1\nCommit: {}\n\n- `a::b`\n", t.red),
+            priority: Priority::Normal,
+        })
+        .unwrap();
+    });
+    wait_for("the fix to land", 240, || t.w.landed(fix));
+    let (tip, tree) = head(&t.w);
+    assert_ne!(tip, before_sha);
+    t.push_run(&tip);
+    let c = t.card();
+    assert_eq!(c.state, "red", "{}", c.line);
+    assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
+    // No result on a commit with the fix: the test is given to the known-red rerun.
+    let held: Vec<Option<TaskId>> = t
+        .w
+        .d
+        .store
+        .ledger()
+        .unwrap()
+        .iter()
+        .filter(|r| r.test == "a::b")
+        .map(|r| r.fix_task.map(TaskId))
+        .collect();
+    assert_eq!(held, [Some(fix)]);
+    t.passes(&tree, &["a::b"]);
+    let c = t.card();
+    assert_eq!(c.full_state, "settled", "{}", c.line);
+}
+
+#[test]
+fn a_test_that_was_not_executed_settles_nothing() {
+    let t = world_red(TWO_TESTS);
+    let (tip, tree) = t.land("one.txt");
+    // Another test ran, and the suite was recorded green: neither ran the failed ones.
+    t.passes(&tree, &["a::z"]);
+    t.w.d
+        .store
+        .put_suite_green("scratch", "alpha", &tip, 1, t.clock.get())
+        .unwrap();
+    // A pass that a later red of the same tree took back.
+    t.passes(&tree, &["a::c"]);
+    t.w.d
+        .store
+        .put_test_reds("scratch", "h", &tree, &["a::c".into()], t.clock.get() + 1)
+        .unwrap();
+    let c = t.card();
+    assert_eq!(c.state, "red");
+    assert!(c.line.ends_with("2 of 2 failures left"), "{}", c.line);
+}
+
+#[test]
+fn a_job_that_names_no_test_is_settled_by_its_own_later_green() {
+    let t = world_red(LINT);
+    let (one, _) = t.land("one.txt");
+    let other = t.push_run(&one);
+    t.host
+        .jobs
+        .lock()
+        .unwrap()
+        .insert(other, vec![job(20, "test (1)", "success"), job(21, "lint", "failure")]);
+    let c = t.card();
+    assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
+    let (two, _) = t.land("two.txt");
+    let green = t.push_run(&two);
+    t.host
+        .jobs
+        .lock()
+        .unwrap()
+        .insert(green, vec![job(30, "lint", "success")]);
+    let c = t.card();
+    assert_eq!((c.state.as_str(), c.full_state.as_str()), ("green", "settled"));
+}
+
+#[test]
+fn jobs_that_were_cut_off_are_named_as_not_tested() {
+    let t = world_red(TESTS_AND_LINT);
+    t.host.jobs.lock().unwrap().insert(
+        1,
+        vec![
+            job(1, "test (1)", "failure"),
+            job(2, "lint", "failure"),
+            job(3, "macos", "cancelled"),
+            job(4, "windows", "timed_out"),
+            job(5, "release", "skipped"),
+        ],
+    );
+    let (tip, tree) = t.land("one.txt");
+    t.passes(&tree, &["a::b", "a::c"]);
+    let green = t.push_run(&tip);
+    t.host
+        .jobs
+        .lock()
+        .unwrap()
+        .insert(green, vec![job(30, "lint", "success")]);
+    let c = t.card();
+    assert_eq!(
+        c.full_line,
+        format!(
+            "Full run on {} was red; all 3 failures now pass on {}; 2 jobs were not tested",
+            T::short(&t.red),
+            T::short(&tip)
+        )
+    );
+}
+
+#[test]
+fn the_release_check_and_the_update_channel_do_not_count_a_settled_run_as_green() {
+    let t = world_red(TWO_TESTS);
+    let (_, tree) = t.land("one.txt");
+    t.passes(&tree, &["a::b", "a::c"]);
+    assert_eq!(t.card().full_state, "settled");
+    let rows = t.w.d.store.full_tests("scratch", "full").unwrap();
+    assert_eq!(rows[0].verdict, "red");
+    assert!(t
+        .w
+        .d
+        .store
+        .suite_green_bases("scratch", "cargo-workspace")
+        .unwrap()
+        .is_empty());
+    assert!(mason_daemon::update::resolve_green(&t.w.d, &t.w.s.origin, "main", false).is_err());
+    let run = CommitRun {
+        workflow: "CI".into(),
+        path: String::new(),
+        event: "workflow_dispatch".into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        url: format!("{URL}1"),
+        id: "1".into(),
+        attempt: 1,
+    };
+    let read = judge_runs(&[run], &Which::default());
+    // The release check does not count a dispatch run at all, so it has no green from this one.
+    assert_ne!(read.ci, mason_releases::release_run::Ci::Green);
+}

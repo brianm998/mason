@@ -130,6 +130,13 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
             DownloadsLine(model, project, t, readOnly)
             return@Column
         }
+        t.failure?.let { f ->
+            val color = if (Releases.isWarning(f)) theme.slow else theme.attention
+            Column(Modifier.clickable { model.go(Page.Release(f.build?.id ?: 0L)) }.testTag(Releases.failureId(project))) {
+                Text(f.line, style = theme.body(color = color))
+                Text(Releases.shippedText(f), style = theme.small(color = color))
+            }
+        }
         Releases.buildingLine(t)?.let { Text(it, style = theme.body(), modifier = Modifier.testTag("releases:building:$project")) }
         if (t.problem.isNotEmpty()) Text(t.problem, style = theme.body(color = theme.attention))
         t.counts?.let { c ->
@@ -163,7 +170,8 @@ internal fun ReleasesCard(model: MonitorModel, project: String, t: TrainReleases
         if (t.triggers.isNotEmpty()) {
             Text("Triggers: ${t.triggers.joinToString(", ")}", style = theme.small(color = theme.muted), modifier = Modifier.testTag("releases:triggers:$project"))
         }
-        if (t.outlook.isNotEmpty()) Text(t.outlook, style = theme.small(color = theme.muted))
+        // With a failure line above, the daemon's outlook would only say it again.
+        if (t.outlook.isNotEmpty() && t.failure == null) Text(t.outlook, style = theme.small(color = theme.muted))
         if (!readOnly) {
             val r = Releases.releaseNow(t)
             Row(horizontalArrangement = Arrangement.spacedBy(theme.spacing)) {
@@ -226,6 +234,7 @@ internal fun ReleasesRowView(model: MonitorModel, project: String, t: TrainRelea
         Releases.Dot.Idle -> theme.muted
         Releases.Dot.Running -> theme.accent
         Releases.Dot.Failed -> theme.attention
+        Releases.Dot.Unconfirmed -> theme.slow
         Releases.Dot.Unconfigured -> theme.muted.copy(alpha = 0.4f)
     }
     Row(

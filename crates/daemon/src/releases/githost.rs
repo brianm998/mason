@@ -36,6 +36,10 @@ pub trait Judge: Send + Sync {
     }
     /// The first secret the train lists that is missing, as text (`secrets::gate`).
     fn secret_missing(&self, train: &Train) -> Result<Option<String>, String>;
+    /// The project's registration file.
+    fn registration_file(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct GitHost {
@@ -219,12 +223,31 @@ impl GitHost {
 }
 
 impl Host for GitHost {
+    fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
+        mason_adapters::github::workflow_files_at(self.dir(), sha)
+    }
+
+    fn registration_file(&self) -> String {
+        self.judge
+            .registration_file()
+            .unwrap_or_else(|| "the project's registration file".into())
+    }
+
     fn now_ms(&self) -> u64 {
         (self.now_ms)()
     }
 
-    fn ci_pause(&self) {
-        std::thread::sleep(self.pause)
+    fn ci_pause(&self, cancelled: &dyn Fn() -> bool) {
+        super::runner::sliced_pause(self.pause, cancelled)
+    }
+
+    fn tag_out(&self, tag: &str) -> Result<bool, String> {
+        let name = format!("refs/tags/{tag}");
+        let found = match &self.repo.remote {
+            Some(r) => g(self.dir(), &["ls-remote", "--tags", r, &name])?,
+            None => g(self.dir(), &["tag", "--list", tag])?,
+        };
+        Ok(!found.trim().is_empty())
     }
 
     fn base_red(&self) -> Result<bool, String> {

@@ -2154,6 +2154,10 @@ fn fetch_alerts(d: &Daemon) -> Vec<(String, String, String)> {
                 return None;
             }
             let p = d.project(pid)?;
+            // A refused SSH key has its own, earlier alert (`ssh-refused:`).
+            if crate::ssh_keys::ssh_refusal(&err).is_some() {
+                return None;
+            }
             // A refusal of credentials has one alert and one fix, whether a push or a fetch met it.
             if let Some(a) = mason_landing::git::auth_failure(&err) {
                 if crate::ssh_keys::held(d, &p.id) {

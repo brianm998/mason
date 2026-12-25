@@ -27,6 +27,19 @@
             "sinceBuild": 1
           },
           "outlook": "app scratch 1.1.0 build 2 failed after upload: the ios job failed after its upload",
+          "failure": {
+            "build": {
+              "version": "1.1.0",
+              "build": "2",
+              "tag": "v1.1.0-2",
+              "atMs": "30000",
+              "id": "2"
+            },
+            "outcome": "failed-after-upload",
+            "line": "app scratch 1.1.0 build 2 failed after upload: the ios job failed after its upload",
+            "reason": "the ios job failed after its upload",
+            "endedMs": "50000"
+          },
           "phase": "failed",
           "plan": {},
           "releaseNow": {

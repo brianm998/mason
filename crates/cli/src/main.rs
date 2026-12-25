@@ -337,7 +337,7 @@ mason: command-line client for the MASON pipeline
   mason release cancel <id|tag>       stop a running build
   mason release retry <id|tag> [--ci-override REASON]   rerun the failed jobs into the kept draft, or build the version again
   mason release watch <id|tag> [--json]   follow a build
-  mason release clear-failed <project> [--train T]   delete the drafts of builds that failed after upload; tags stay
+  mason release clear-failed <project> [--train T]   discard a failed build (after upload: its draft is deleted); tags stay
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
