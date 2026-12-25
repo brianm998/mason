@@ -25,6 +25,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             prunePauseCollapse()
         }
     var sidebar by mutableStateOf<SidebarView?>(null)
+    /** Which connection [sidebar] and [releases] came over: the sidebar animates nothing across a reconnect. */
+    var sidebarFrom by mutableStateOf(0)
+        private set
+    var releasesFrom by mutableStateOf(0)
+        private set
     var home by mutableStateOf<HomeView?>(null)
     /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
     var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
@@ -2129,7 +2134,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             home = it
             if (it.cpu != cpu) {
@@ -2155,7 +2160,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
         v.diagnosis?.let(::noteDiagnosis)
         v.timeline?.let { if (timeline != it) timeline = it }
-        v.releases?.let { if (releases != it) releases = it }
+        v.releases?.let { releasesFrom = connections; if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.
