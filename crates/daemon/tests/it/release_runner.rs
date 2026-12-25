@@ -135,6 +135,12 @@ impl Host for Spy {
         self.inner.ci_reading(sha)
     }
     fn ci_pause(&self) {}
+    fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
+        self.inner.workflow_files(sha)
+    }
+    fn registration_file(&self) -> String {
+        "projects/scratch.toml".into()
+    }
     fn now_ms(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
     }
@@ -1765,4 +1771,87 @@ fn an_owner_cancel_is_never_followed_by_a_rerun() {
     let fin = out.into_iter().next().unwrap().unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 0);
+}
+
+/// The rig's base holds `release.yml` with these job names; the fake maps `mapped` to `draft`.
+fn mapped_rig(workflow: &str, mapped: &str) -> Rig {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.repo.join(".github/workflows")).unwrap();
+    std::fs::write(rig.repo.join(".github/workflows/release.yml"), workflow).unwrap();
+    gi(&rig.repo, &["add", "."]);
+    gi(&rig.repo, &["commit", "-q", "-m", "workflow"]);
+    gi(&rig.repo, &["push", "-q", "origin", "main"]);
+    rig.fake.set_mapping(&[(mapped, "draft")]);
+    rig.fake.set_jobs(&["Upload installers"]);
+    rig.fake.script(Scenario::Ready);
+    rig
+}
+
+const WORKFLOW: &str = "jobs:\n  upload:\n    name: Upload installers\n    steps:\n      - name: Attach\n";
+
+#[test]
+fn a_draft_name_no_workflow_has_refuses_before_the_tag() {
+    let rig = mapped_rig(WORKFLOW, "Publish Release (draft)");
+    let head = gi(&rig.origin, &["rev-parse", "main"]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "releasable", "Publish Release (draft)");
+    let reason = &fin.errors[0];
+    for want in ["`[release.steps]`", "projects/scratch.toml", "Upload installers"] {
+        assert!(reason.contains(want), "{reason}");
+    }
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]), head, "no bump");
+    assert_eq!(rig.fake.create_calls(), 0);
+}
+
+#[test]
+fn an_unreadable_workflow_does_not_refuse() {
+    let rig = mapped_rig("jobs: {}\n", "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    // Read, the same stale name is told in the notes and refuses nothing.
+    let rig = mapped_rig(WORKFLOW, "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let notes = rig.records().pop().unwrap().notes;
+    assert!(notes.contains("\"Gone\""), "{notes}");
+}
+
+/// A build whose workflows are green and whose mapping names no job that ran. The workflow is
+/// not understood, so the build is not refused before it starts.
+fn draft_unseen_rig() -> (Rig, Finished) {
+    let rig = mapped_rig("jobs: {}\n", "Publish Release (draft)");
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    (rig, fin)
+}
+
+#[test]
+fn a_green_run_without_the_draft_job_says_which_names_matched_nothing() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "draft"), Some(ReleaseStepState::Failed));
+    let reason = &r.steps.iter().find(|s| s.name == "draft").unwrap().reason;
+    for want in [
+        "\"Publish Release (draft)\"",
+        "Upload installers",
+        "projects/scratch.toml",
+        &format!("mason release retry {}", r.id.0),
+    ] {
+        assert!(reason.contains(want), "{reason}");
+    }
+}
+
+#[test]
+fn a_retry_after_the_mapping_is_corrected_is_ready_without_a_new_run() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    rig.fake.set_mapping(&[("Upload installers", "draft")]);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, rig.records().len()), (1, 1));
+    assert_eq!((rig.fake.runs_started(), rig.fake.reruns()), (1, 0));
 }
