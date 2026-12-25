@@ -89,6 +89,10 @@ public final class MonitorModel {
     public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
+    /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
+    /// reconnect, which the graph places without motion.
+    public private(set) var taskGraphEpoch: UInt64 = 0
+    @ObservationIgnored private var welcomes: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -2112,6 +2116,7 @@ public final class MonitorModel {
             noteRestarting(r)
         case .welcome(let w)?:
             // Serving again: a restart announced before is over.
+            welcomes &+= 1
             clearRestarting()
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
@@ -2237,7 +2242,9 @@ public final class MonitorModel {
             settleProblems(x)
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
-        case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
+        case .taskGraph(let x)?:
+            if taskGraphEpoch != welcomes { taskGraphEpoch = welcomes }
+            if taskGraph != x { taskGraph = x }
         case .releases(let x)?: if releases != x { releases = x }
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.

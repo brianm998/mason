@@ -69,6 +69,14 @@ out=$(run good_one 2>&1) || { echo "$out" >&2; echo "FAILED: the filtered run fa
 echo "$out" | grep -qF "test good_one ... ok" || { echo "FAILED: filter dropped good_one" >&2; exit 1; }
 echo "$out" | grep -qF "bad_one" && { echo "FAILED: filter was not passed on" >&2; exit 1; }
 
+echo "== under the exit runners' cargo shim: unmatched doc tests are fine, a filter matching nothing is not"
+bash "$root/scripts/cargo-only.sh" shim "$tmp/shim"
+unset MASON_CARGO_SHIM_LOG
+out=$(PATH="$tmp/shim:$PATH" run good_one 2>&1) || { echo "$out" >&2; echo "FAILED: the filtered run failed under the shim" >&2; exit 1; }
+echo "$out" | grep -qF "test good_one ... ok" || { echo "$out" >&2; echo "FAILED: the shim run dropped good_one" >&2; exit 1; }
+out=$(PATH="$tmp/shim:$PATH" run no_such_test 2>&1) \
+    && { echo "$out" >&2; echo "FAILED: a filter matching no test passed" >&2; exit 1; }
+
 echo "== all green: exit 0, and the count matches cargo's own"
 rm "$fx/crates/pkg/tests/bad.rs"
 out=$(run 2>&1) || { echo "$out" >&2; echo "FAILED: the green run failed" >&2; exit 1; }
