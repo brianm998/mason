@@ -11,6 +11,6 @@ test -n "$(grep -lxF '# mason: cargo-only' scripts/exit/s81.sh)"
 bash scripts/cargo-only.sh valid scripts/exit/s81.sh
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
   cargo test -q -p mason-daemon --test exit_runner_budget
-  cargo test -q -p mason-daemon --lib suites::tests::
+  cargo test -q -p mason-daemon --lib suites::debts::debt_units_tests::
 fi
 echo "s1336: cargo-only scripts are answered from the cargo run"
