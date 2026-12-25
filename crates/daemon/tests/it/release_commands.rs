@@ -8,6 +8,7 @@
 use crate::support::lw::*;
 use crate::support::release_fake::{FakeRelease, Scenario};
 use crate::support::*;
+use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_daemon::releases::commands::Kit;
 use mason_daemon::releases::githost::Judge;
@@ -294,6 +295,22 @@ fn exit_a_retry_after_a_failure_after_upload_runs_the_failed_jobs_into_the_same_
     // The failure is the train's last attempt.
     let (_, last) = t.owner("GET", LAST, Value::Null);
     assert!(last["attempt"]["reason"].is_string(), "{last}");
+    // A rate limit refuses the retry: no new build, and the reply says why.
+    let limited = ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+    t.fake.fail_next_rerun(limited, "API rate limit exceeded");
+    let retry = format!("/releases/{}/retry", rec.id.0);
+    let (code, r) = t.owner("POST", &retry, Value::Null);
+    assert_eq!(code, 409, "{r}");
+    assert_eq!(
+        r["error"],
+        "fake refused the rerun: rate limited, try again in 21 min"
+    );
+    let (_, last) = t.owner("GET", LAST, Value::Null);
+    assert_eq!(last["attempt"]["reason"], r["error"]);
+    assert_eq!(t.records(), std::slice::from_ref(&rec));
+    assert_eq!(t.origin_tags(), std::slice::from_ref(&rec.tag));
     t.fake.script_after_rerun(Scenario::Ready);
     let (code, rr) = t.owner(
         "POST",
@@ -309,6 +326,22 @@ fn exit_a_retry_after_a_failure_after_upload_runs_the_failed_jobs_into_the_same_
     );
     assert_eq!(t.records().len(), 1, "no new build was recorded");
     assert_eq!(t.fake.reruns(), 1);
+}
+
+#[test]
+fn exit_a_retry_the_provider_can_never_rerun_replies_with_the_new_build_and_why() {
+    let t = rig();
+    t.fake.script(Scenario::FailedAfterUpload);
+    assert_eq!(t.start(json!({})).0, 200);
+    let rec = t.until(1, ReleaseOutcome::FailedAfterUpload);
+    t.fake.refuse_rerun();
+    t.fake.script(Scenario::Ready);
+    let (code, r) = t.owner("POST", &format!("/releases/{}/retry", rec.tag), Value::Null);
+    assert_eq!(code, 200, "{r}");
+    assert_eq!((r["mode"].as_str(), r["build"].as_u64()), (Some("new-build"), Some(2)));
+    let why = "fake cannot rerun build 1: this provider cannot run failed jobs again";
+    assert_eq!(r["note"], format!("a new build, build 2: {why}"));
+    assert_eq!(t.until(2, ReleaseOutcome::Ready).trigger, format!("retry: {why}"));
 }
 
 #[test]

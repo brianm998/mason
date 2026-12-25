@@ -5449,12 +5449,10 @@ fn form_and_start(
                 d.landing.remove_offer(pid, o.batch);
             }
             crate::reopen::Decision::Reopen => {
-                // A member the batch held back is never one of its members, whatever the record
-                // of its heads says (#2616).
+                // A member the batch held back, landed or parked is not in `o.tasks`.
                 let members: Vec<Wait> = o
                     .tasks
                     .iter()
-                    .filter(|(t, _)| !o.held_back.iter().any(|h| h.task == *t))
                     .filter_map(|(t, _)| waiting.iter().find(|w| w.task.0 == *t).cloned())
                     .collect();
                 // The deferred ones wait in the queue for a later batch: say so again.
@@ -6448,6 +6446,7 @@ impl Runner {
                     exit_left: Default::default(),
                     ci_red_first: Default::default(),
                     redispatched: Mutex::new(None),
+                    prior_note: Mutex::new(None),
                     fast_tier: std::sync::atomic::AtomicBool::new(false),
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
@@ -6622,6 +6621,9 @@ struct Runner {
     /// The batch's one CI re-dispatch for want of a runner (s1470): what the batch's note says
     /// of it. Kept in every note the batch records from then on.
     redispatched: Mutex<Option<String>>,
+    /// The note a reopened batch had when it had already landed or parked members (#3898): every
+    /// later note keeps it.
+    prior_note: Mutex<Option<String>>,
     /// What Land now stopped in this batch's verification (`suite:NAME`, `ci:NAME`): the
     /// members owe it as deferred debts once they land.
     stopped: Arc<Mutex<BTreeSet<String>>>,
@@ -7226,6 +7228,11 @@ impl Runner {
             Some(r) if !note.contains(r.as_str()) => format!("{r}; {note}"),
             _ => note.to_string(),
         };
+        let note = match &*self.prior_note.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(prior) if note.is_empty() => prior.clone(),
+            Some(prior) if !note.contains(prior.as_str()) => format!("{prior}; {note}"),
+            _ => note,
+        };
         let _ = self
             .d
             .store
@@ -7279,7 +7286,7 @@ impl Runner {
         let ids: Vec<u64> = tasks.iter().map(|t| t.0 .0).collect();
         let listed = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
         // The base before anything of this batch lands (#3567).
-        let started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
+        let mut started_tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
         let mut reopen = d.landing.take_reopened(&ids);
         let added = match &reopen {
             Some(o) => d
@@ -7608,6 +7615,50 @@ impl Runner {
         let force = self.kind == "force";
         // How long to wait before assembling again when the remote cannot be fetched.
         let mut fetch_wait = Duration::from_secs(1);
+        // A reopened batch remembers what it had landed and parked before the restart (#3898):
+        // those are never merged, landed, reported or sent back again.
+        if let Some(o) = reopen
+            .as_ref()
+            .filter(|o| !o.landed.is_empty() || !o.parked.is_empty())
+        {
+            let prior = o
+                .note
+                .trim_end_matches("; the rest is still being searched");
+            let again = "reopened after a restart";
+            *self.prior_note.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(if prior.is_empty() {
+                    again.to_string()
+                } else {
+                    format!("{prior}; {again}")
+                });
+            for t in &o.parked {
+                delivered.insert(*t);
+                parked.push(Parked {
+                    task: *t,
+                    reason: "parked before a restart".into(),
+                    feedback: String::new(),
+                    conflict: false,
+                });
+            }
+            limit += o.landed.len() + o.parked.len();
+            if !o.landed.is_empty() {
+                landed.clone_from(&o.landed);
+                early_ids.clone_from(&o.landed);
+                went_red = true;
+                // The landed commit: the row's head if it is on the base, else the base's tip.
+                let tip = git::rev_parse(&p.path, &p.base_ref()).unwrap_or_default();
+                commit = if !o.head.is_empty() && git::is_ancestor(&p.path, &o.head, &tip) {
+                    o.head.clone()
+                } else {
+                    tip
+                };
+                started_tip = if o.onto.is_empty() {
+                    o.base.clone()
+                } else {
+                    o.onto.clone()
+                };
+            }
+        }
 
         // An update is waiting to take over and the batch is between runs: it stops here,
         // its results kept, and its tasks wait in the queue to land again (s705).
@@ -7782,7 +7833,8 @@ impl Runner {
                             !tip.is_empty() && git::is_ancestor(&p.path, &o.head, &tip),
                         ) == crate::reopen::PromotePlan::Finish
                     };
-                    let there = o.stacked_on.is_none()
+                    let there = !o.tree_stale
+                        && o.stacked_on.is_none()
                         && stack.is_none()
                         && promotable
                         && git::rev_parse(&int_wt, "HEAD").ok().as_deref() == Some(&o.head)
@@ -7801,7 +7853,10 @@ impl Runner {
                         d.stop_hosts(&format!("b{batch_id}-r{}", o.round.max(1)));
                         let _ = d.store.append_batch_note(
                             batch_id,
-                            if o.stacked_on.is_some() {
+                            if o.tree_stale {
+                                "members landed or left it before the restart; the rest are \
+                                 assembled again"
+                            } else if o.stacked_on.is_some() {
                                 "it was stacked on another batch; its tree is assembled again"
                             } else if o.promoting {
                                 "it was promoting and its head is no longer a fast-forward of the \
@@ -10149,6 +10204,8 @@ impl Runner {
                                         deliver(d, TaskId(*id), Verdict::Landed);
                                     }
                                 }
+                                // A restart from here must not wait for these (#3898).
+                                self.point("batch_landed_early");
                             };
                             let (found, runs) = self.pin_red(
                                 &def,

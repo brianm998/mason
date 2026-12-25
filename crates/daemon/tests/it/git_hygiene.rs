@@ -119,4 +119,17 @@ fn planted_hooks_and_config_commands_do_not_run_and_the_registered_ssh_does() {
     .unwrap();
     let e = git::run(bad.path(), &["status"]).unwrap_err();
     assert!(e.stderr.contains("filter.x.clean"), "{e}");
+
+    // The daemon's scratch folder goes with its test; the global config git is given stays,
+    // so another test's git in this process never reads a file that is being deleted.
+    let data_dir = w.s.data_dir.clone();
+    drop(w);
+    assert!(!data_dir.exists(), "the scratch is gone");
+    let cmd = git::command();
+    let given = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "GIT_CONFIG_GLOBAL")
+        .and_then(|(_, v)| v)
+        .expect("git is given a global config");
+    assert!(std::path::Path::new(given).exists(), "{given:?}");
 }
