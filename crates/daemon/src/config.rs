@@ -2441,6 +2441,10 @@ pub struct AgentCfg {
     /// The project's preferred adapter: the first of `agents` (task 2195), or `provider`.
     /// Everything outside the task flow that needs one adapter reads this.
     pub provider: Provider,
+    /// `provider`, but only when the project file itself states it (`provider` or an explicit
+    /// `agents`): the provider proxy tries its accounts first, ahead of the owner's account
+    /// priority. "Preferred" is not "only"; `agents_deny` is how to say "only" (decision 3639).
+    pub preferred: Option<Provider>,
     /// `agents` in the overlay: every adapter the project's steps may run on, preferred first.
     /// Never empty in a parsed config; the single `provider` is a list of one.
     pub agents: Vec<Provider>,
@@ -2507,7 +2511,9 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
 }
 
 /// The daemon-wide provider defaults: `[agents] default` and `[agents] deny` of `daemon.toml`.
-/// A project's own `provider` and `agents_deny` override them.
+/// A project's own `provider` and `agents_deny` override them. `default` only picks among the
+/// adapters; unlike a project's own `provider` it does not move an account ahead of the
+/// owner's `priority`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefaults {
     /// `[agents] default` of `daemon.toml`: the default provider of a project that names none.
@@ -2618,7 +2624,8 @@ pub fn load_agents_defaults(config_dir: &std::path::Path) -> Result<AgentDefault
 /// What the agent keys of the project file say (tasks 2195, 3150): the adapters its steps may
 /// run on, preferred first, the acknowledgements, the denied adapters and whether `agents` was
 /// given. Without `agents` every registered adapter but the denied ones is allowed, the default
-/// first (`provider`, else the daemon's `[agents] default`, else `claude`). With it the list is an
+/// first (`provider`, else the daemon's `[agents] default`, else `claude`). "Preferred" means
+/// tried first, not "only": deny the others with `agents_deny` for that. With it the list is an
 /// explicit narrowing: refused for an empty or repeated list, an unknown adapter, `provider`
 /// disagreeing with the first entry, an entry also in `agents_deny`, and any later entry whose
 /// adapter lacks the command guard hook (a Claude step runs under MASON's guard, such a step only
@@ -2832,6 +2839,7 @@ pub fn parse_agent_with(
     let (agents, agents_ack, agents_deny, agents_explicit) =
         parse_agents(id, doc, chosen.is_some().then_some(provider), defaults)?;
     let provider = agents[0];
+    let preferred = (agents_explicit || chosen.is_some()).then_some(provider);
     let account = match doc.get("account") {
         None => None,
         Some(v) => Some(
@@ -2941,6 +2949,7 @@ pub fn parse_agent_with(
         network_allow,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
+        preferred,
         escalate_model,
         account,
         accounts,
@@ -5088,6 +5097,9 @@ mod tests {
         // A provider that agrees with the first entry is fine; the preferred one needs no ack.
         let a = agents_of("provider = \"codex\"\nagents = [\"codex\", \"claude\"]").unwrap();
         assert_eq!(a.provider, Provider::Codex);
+        // Only a preference the project states counts as one.
+        assert_eq!(a.preferred, Some(Provider::Codex));
+        assert_eq!(agents_of("").unwrap().preferred, None);
     }
 
     #[test]
