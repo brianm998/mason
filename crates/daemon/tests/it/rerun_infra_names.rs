@@ -15,6 +15,8 @@ use std::time::Duration;
 use support::*;
 
 const RED: &str = "known::red";
+/// Every rerun is lost. The number is read by the shell, so it stays small.
+const ALWAYS: usize = 1000;
 
 fn def() -> String {
     r#"schema = 1
@@ -104,8 +106,13 @@ fn developed(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
 
 #[test]
 fn a_rerun_that_cannot_run_keeps_the_failing_names() {
-    let (_s, d, t, log) = world(usize::MAX, vec![]);
-    wait_state(&d, t, State::Failed, 120);
+    let (_s, d, t, log) = world(ALWAYS, vec![]);
+    wait_for_reporting(
+        "a failed task",
+        120,
+        || state_of(&d, t) == State::Failed,
+        || describe_task(&d, t),
+    );
     let failure = d.world().unwrap().tasks[&t].failure.clone().unwrap();
     assert!(
         failure.contains("no result (infrastructure)")
@@ -128,7 +135,7 @@ fn a_rerun_that_cannot_run_keeps_the_failing_names() {
 
 #[test]
 fn the_same_names_in_two_rounds_go_to_develop() {
-    let (_s, d, t, log) = world(usize::MAX, vec![Duration::from_millis(100)]);
+    let (_s, d, t, log) = world(ALWAYS, vec![Duration::from_millis(100)]);
     wait_for_reporting(
         "a second develop step",
         120,
