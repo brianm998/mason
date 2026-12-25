@@ -13,6 +13,7 @@ import SwiftUI
 /// bar for a view's own controls. A tap opens the task page; links inside open their own targets.
 struct TaskCard: View {
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
     let content: TaskCardContent
     var size: TaskCardSize = .s
     var width: CGFloat?
@@ -81,7 +82,8 @@ struct TaskCard: View {
         return VStack(alignment: .leading, spacing: 0) {
             inner(resting: resting)
                 .frame(width: boxWidth, height: width == nil ? size.box(zoom: theme.scale).height : nil, alignment: .topLeading)
-                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.graph(tone, waiting: content.isWaiting))
+                    .animation(motion.normal, value: CardFillKey(status: content.status, waiting: content.isWaiting)))
                 .overlay(alignment: .topTrailing) {
                     if style == nil {
                         Circle().fill(theme.background).frame(width: 6, height: 6).padding(.top, 6).padding(.trailing, 6)
@@ -195,6 +197,12 @@ struct TaskCard: View {
             }
         }
     }
+}
+
+/// What a card's fill colour follows: a change of it blends.
+private struct CardFillKey: Equatable {
+    var status: String
+    var waiting: Bool
 }
 
 /// The time in state and the usual time, on the shared one-second tick.

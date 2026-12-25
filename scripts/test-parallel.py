@@ -14,7 +14,8 @@ Each executable's whole output is printed as one block, headed by cargo's own
 `     Running <src> (<exe>)` line, so a parser that reads cargo's lines (`test X ... ok`) works on
 it unchanged. A one-line summary closes the output. The exit status is 0 only when every executable
 and the doc tests it ran passed and, unless `--doc` asked for doc tests alone, at least one
-executable was found.
+executable was found. With name filters, a doc-test call that matched nothing (`MASON-VACUOUS`,
+exit 3, from the exit runners' cargo shim) passes when the executables ran at least one test.
 
 Name filters after the cargo flags (and everything after a second `--`) go to every executable.
 Each executable runs in its package's directory with CARGO_MANIFEST_DIR set, as cargo does.
@@ -23,6 +24,7 @@ Each executable runs in its package's directory with CARGO_MANIFEST_DIR set, as 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -150,6 +152,14 @@ def run_one(item, filters, libtest):
     return rc, out, time.monotonic() - start
 
 
+def passed_count(out):
+    """How many tests libtest says passed in this output."""
+    return sum(int(n) for n in re.findall(r"^test result: ok\. (\d+) passed", out, re.M))
+
+
+# What scripts/cargo-only.sh's shim prints, and exits 3 with, for a `cargo test` that ran no test.
+VACUOUS = re.compile(r"^MASON-VACUOUS: .* ran no test\n?", re.M)
+
 _print_lock = threading.Lock()
 
 
@@ -187,21 +197,23 @@ def main():
     serial = [i for i in items if i["name"] in serial_names]
     # Biggest executables first: they are the likely long ones, so they start early.
     parallel.sort(key=lambda i: -os.path.getsize(i["exe"]) if os.path.exists(i["exe"]) else 0)
-    failed, ran = [], 0
+    failed, ran, passed = [], 0, 0
 
     def job(item):
         rc, out, secs = run_one(item, filters, libtest)
         emit(item, rc, out, secs)
-        return item, rc
+        return item, rc, passed_count(out)
 
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        for item, rc in pool.map(job, parallel):
+        for item, rc, n in pool.map(job, parallel):
             ran += 1
+            passed += n
             if rc != 0:
                 failed.append(item["name"])
     for item in serial:
-        _, rc = job(item)
+        _, rc, n = job(item)
         ran += 1
+        passed += n
         if rc != 0:
             failed.append(item["name"])
     # Doc tests: cargo's own run, so that the count includes them.
@@ -210,10 +222,13 @@ def main():
             flags + ["--doc"] + filters + (["--"] + libtest if libtest else []),
             cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
-        sys.stdout.write(doc.stdout.decode("utf-8", "replace"))
         text = doc.stdout.decode("utf-8", "replace")
+        # A name filter goes to the doc tests too and often matches none there: the run as a
+        # whole ran tests, so that call alone is not vacuous.
+        unmatched = bool(filters) and passed > 0 and doc.returncode == 3 and bool(VACUOUS.search(text))
+        sys.stdout.write(VACUOUS.sub("", text) if unmatched else text)
         # A bin-only package named with `-p` has no doc tests; cargo refuses `--doc` for it.
-        if doc.returncode != 0 and "no library targets found" not in text:
+        if doc.returncode != 0 and not unmatched and "no library targets found" not in text:
             failed.append("doc tests")
     secs = time.monotonic() - started
     print(f"test-parallel: {ran} executables ({len(serial)} serial)"
