@@ -1,0 +1,4 @@
+.mason/regression-tests.txt
+.mason/run.json
+crates/cli/tests/init.rs
+docs/stages/s3890.md
