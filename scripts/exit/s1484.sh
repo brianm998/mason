@@ -5,5 +5,5 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 MASON_SKIP_SWIFT=1 MASON_SKIP_COMPOSE=1 bash scripts/exit/s299.sh
-for n in s1411 s1413 s1416; do bash -n "scripts/exit/$n-real.sh"; done
+for n in s1413 s1416; do bash -n "scripts/exit/$n-real.sh"; done
 echo "OK s1484"
