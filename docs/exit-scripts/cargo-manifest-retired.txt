@@ -2,4 +2,8 @@
 # Exit scripts deleted because the cargo-workspace run (or a manifest row) replaces them (#2882).
 s117
 s244
+s1059
+s1321
 s1323
+s1471
+s807
