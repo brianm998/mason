@@ -937,10 +937,24 @@ fn run_suite_credited(
         .filter(|k| k.base_error.is_none())
         .cloned()
         .collect();
+    // What a task under judgement was filed to fix: no quarantine or ledger entry excuses it.
+    let own_fixes: Vec<String> = if who.trust_base {
+        crate::autoquarantine::under_judgement(
+            d,
+            &who.project,
+            &suite.name,
+            who.task.map(|(t, _)| t.0),
+            c_repo,
+            cwd,
+        )
+    } else {
+        vec![]
+    };
     let quarantined: Vec<String> = known
         .iter()
         .filter(|_| !who.candidate)
         .map(|k| k.test.clone())
+        .filter(|t| !own_fixes.contains(t))
         .collect();
     // With a `skip` template the known-red tests are not run at all.
     let skipped_cmd: Option<String> = suite.skip.as_deref().and_then(|t| {
@@ -1550,10 +1564,8 @@ fn run_suite_credited(
                 // and judged as before, or a fix that fixed nothing would land.
                 let ledger_skip: Vec<String> = quarantined
                     .iter()
+                    .chain(own_fixes.iter())
                     .cloned()
-                    .chain(who.task.map_or(vec![], |(t, _)| {
-                        crate::basecheck::own_tests(&d.store, &suite.name, t.0)
-                    }))
                     .collect();
                 let ledger_early: Vec<String> = if who.trust_base && !yielding {
                     let passed_in_place = in_place_marks(&j.output).0;
@@ -1724,6 +1736,31 @@ fn run_suite_credited(
                     vec![]
                 };
                 let ledger_note = ledger_excused_note(d, &suite.name, &ledger_red);
+                // A test on probation that still fails after the rerun may be red at the base:
+                // its fix did not hold (s3748).
+                if let (true, false, true, Some(tpl)) = (
+                    who.trust_base,
+                    yielding,
+                    rerun.is_some(),
+                    suite.rerun.as_deref(),
+                ) {
+                    let held: Vec<String> = persistent
+                        .iter()
+                        .filter(|t| quarantined.contains(t))
+                        .cloned()
+                        .collect();
+                    probation_at_base(
+                        who,
+                        c_repo,
+                        def,
+                        suite,
+                        &tree.base,
+                        repo_lock,
+                        dev.as_ref(),
+                        tpl,
+                        &held,
+                    );
+                }
                 // A known-red failure needs no base run: the ledger already excuses it.
                 let unexcused = persistent
                     .iter()
@@ -1778,16 +1815,11 @@ fn run_suite_credited(
                             tpl,
                             &ask,
                         ) {
-                            AtBase::Failing(f) => {
-                                let own = who.task.map_or(vec![], |(t, _)| {
-                                    crate::basecheck::own_tests(&d.store, &suite.name, t.0)
-                                });
-                                Some(
-                                    f.into_iter()
-                                        .filter(|(t, _)| !own.contains(t))
-                                        .collect::<Vec<_>>(),
-                                )
-                            }
+                            AtBase::Failing(f) => Some(
+                                f.into_iter()
+                                    .filter(|(t, _)| !own_fixes.contains(t))
+                                    .collect::<Vec<_>>(),
+                            ),
                             AtBase::Unknown => {
                                 unknown_at_base = ask;
                                 None
@@ -1808,12 +1840,9 @@ fn run_suite_credited(
                         &mut reuse_note,
                     )
                     .map(|b| {
-                        // The fix task's own step is not excused for its tests.
-                        let own = who.task.map_or(vec![], |(t, _)| {
-                            crate::basecheck::own_tests(&d.store, &suite.name, t.0)
-                        });
+                        // The fix task's own run is not excused for its tests.
                         b.0.into_iter()
-                            .filter(|t| !own.contains(t))
+                            .filter(|t| !own_fixes.contains(t))
                             .map(|t| (t, String::new()))
                             .collect::<Vec<(String, String)>>()
                     })
