@@ -9,6 +9,7 @@
 
 use mason_adapter_api::service::*;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -540,6 +541,48 @@ impl BuildSystemAdapter for CommandCi {
     fn status(&self, run: &str) -> Result<CiState, ApiError> {
         let out = self.run(&self.status, &[("MASON_RUN", run)])?;
         Ok(parse_status(&out))
+    }
+
+    /// A red answer may say how its jobs ended: `passed: a, b` and `unproven: c` (cancelled,
+    /// never run) lines. With neither, the jobs cannot be told.
+    fn unproven_jobs(
+        &self,
+        run: &str,
+        _git_ref: &str,
+        _floor: u64,
+        rule: &CiRule,
+    ) -> Result<Vec<String>, ApiError> {
+        let out = self.run(&self.status, &[("MASON_RUN", run)])?;
+        let listed = |key: &str| {
+            out.lines()
+                .find_map(|l| l.trim().strip_prefix(key))
+                .map(|l| {
+                    l.split(',')
+                        .map(|n| n.trim().to_string())
+                        .filter(|n| !n.is_empty())
+                        .collect::<Vec<_>>()
+                })
+        };
+        let (passed, unproven) = (listed("passed:"), listed("unproven:"));
+        let CiState::Red { failed, .. } = parse_status(&out) else {
+            return Err(ApiError::new(ErrorKind::Invalid, "the run is not red"));
+        };
+        if passed.is_none() && unproven.is_none() {
+            return Err(ApiError::new(
+                ErrorKind::Invalid,
+                "this CI's answer does not say how each job ended",
+            ));
+        }
+        let passed = passed.unwrap_or_default();
+        let mut names: BTreeSet<String> = failed.into_iter().collect();
+        names.extend(unproven.unwrap_or_default());
+        names.extend(
+            rule.required
+                .iter()
+                .filter(|r| !passed.contains(r))
+                .cloned(),
+        );
+        Ok(names.into_iter().collect())
     }
 
     fn red_attempts(
