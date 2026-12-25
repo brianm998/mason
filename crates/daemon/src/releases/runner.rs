@@ -870,7 +870,7 @@ impl Runner {
         version_refusal: Option<GateRefusal>,
         pause: bool,
     ) -> Result<Drive, RunError> {
-        loop {
+        'drive: loop {
             let r = self.record(job, build)?;
             if r.finished() {
                 return Ok(Drive::Ended(finished(&r)));
@@ -907,7 +907,7 @@ impl Runner {
                         step,
                     }
                 })?;
-                continue;
+                continue 'drive;
             }
             let res = match at {
                 "releasable" | "gate" | "version" | "bump" | "push" => 'step: {
@@ -915,7 +915,7 @@ impl Runner {
                         break 'step Err(stop);
                     }
                     if !self.enter(job, build, at)? {
-                        continue;
+                        continue 'drive;
                     }
                     let res = match at {
                         "releasable" => self.releasable(job, &r),
@@ -929,7 +929,7 @@ impl Runner {
                     match res {
                         Ok(()) => {
                             self.done(job, build, at)?;
-                            continue;
+                            continue 'drive;
                         }
                         Err(stop) => Err(stop),
                     }
@@ -937,7 +937,7 @@ impl Runner {
                 _ => self.settle(job, build),
             };
             match res {
-                Ok(()) => continue,
+                Ok(()) => continue 'drive,
                 Err(stop) => {
                     // `settle` marks its own steps failed; the others are marked here.
                     let r = self.record(job, build)?;
