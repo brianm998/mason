@@ -825,7 +825,11 @@ mod tests {
             proj("b", "claude_bin = \"/x/listed\"\naccounts = [\"work\"]"),
             proj("c", "claude_bin = \"/x/pinned\"\naccount = \"work\""),
             proj("d", "claude_bin = \"/x/pinned\"\naccount = \"other\""),
-            proj("e", "provider = \"codex\"\ncodex_bin = \"/x/codex\""),
+            // A PATH with no `claude`, whatever the machine running the test has installed.
+            proj(
+                "e",
+                "provider = \"codex\"\ncodex_bin = \"/x/codex\"\n[agent_env]\nPATH = \"/x/none\"",
+            ),
         ];
         let got = for_account(&ps, &acct("work")).unwrap();
         assert_eq!(got.program, PathBuf::from("/x/pinned"));
