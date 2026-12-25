@@ -52,6 +52,9 @@ level = "unit"
     .into()
 }
 
+/// The kill waits a moment so the host is up: one that dies before is not "lost" and is not
+/// started again, which would change how many reruns are counted. No time is asserted.
+///
 /// A task whose change makes `known::red` fail. The first `lost` reruns in the change's tree
 /// kill their step host; a later one fails. At the base the test passes.
 fn world(
@@ -72,7 +75,7 @@ fn world(
     let rerun = format!(
         "#!/bin/sh\nif [ ! -f u.txt ]; then echo '1..1'; echo 'ok 1 - {RED}'; exit 0; fi\n\
          echo rerun >> '{log}'\n\
-         if [ \"$(grep -c rerun '{log}')\" -le {lost} ]; then kill -9 \"$1\"; exit 1; fi\n{red}",
+         if [ \"$(grep -c rerun '{log}')\" -le {lost} ]; then sleep 2; kill -9 \"$1\"; exit 1; fi\n{red}",
         log = log.display()
     );
     s.push_files(
