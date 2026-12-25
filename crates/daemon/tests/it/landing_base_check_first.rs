@@ -66,12 +66,12 @@ echo "ok 1 - known_red"
     )
 }
 
-struct Fx {
-    w: W,
+pub(crate) struct Fx {
+    pub(crate) w: W,
     state: tempfile::TempDir,
 }
 
-fn fx(red_at_base: bool) -> Fx {
+pub(crate) fn fx(red_at_base: bool) -> Fx {
     fx_with(red_at_base, "bisect")
 }
 
@@ -100,7 +100,7 @@ fn fx_with(red_at_base: bool, ladder: &str) -> Fx {
 }
 
 impl Fx {
-    fn runs(&self) -> Vec<String> {
+    pub(crate) fn runs(&self) -> Vec<String> {
         let path: PathBuf = self.state.path().join("runs");
         std::fs::read_to_string(path)
             .unwrap_or_default()
@@ -110,7 +110,7 @@ impl Fx {
     }
 
     /// `(base, outcome)` of every report of `known_red`.
-    fn reported(&self) -> Vec<(String, String)> {
+    pub(crate) fn reported(&self) -> Vec<(String, String)> {
         let store = &self.w.d.store;
         store
             .batches(Some("scratch"), 10)
@@ -125,7 +125,7 @@ impl Fx {
             .collect()
     }
 
-    fn fix_tasks(&self) -> usize {
+    pub(crate) fn fix_tasks(&self) -> usize {
         self.w
             .d
             .world()
@@ -138,7 +138,7 @@ impl Fx {
 }
 
 /// Two members, one of which makes `known_red` fail; both settled when this returns.
-fn red_batch(f: &Fx, red_at_base: bool) {
+pub(crate) fn red_batch(f: &Fx, red_at_base: bool) {
     let bad = f.w.task("bad", &[("x/bad.red", "1")]);
     let two = f.w.task("two", &[("x/two.txt", "2")]);
     if red_at_base {
