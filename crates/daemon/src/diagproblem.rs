@@ -38,6 +38,10 @@ use std::sync::{Arc, Mutex};
 
 /// Automatic diagnoses per project per day.
 pub const PROBLEMS_PER_DAY: usize = 6;
+/// Diagnoses of one red base's cause; after them it is the owner's (task 3816).
+pub const PER_KEY: usize = 3;
+/// What the card says then.
+pub const SPENT: &str = "3 fixes did not clear it";
 /// Parts a deep or strong fix runs at the same time.
 pub const FIX_PARALLEL: usize = 2;
 const DAY_MS: u64 = 86_400_000;
@@ -164,13 +168,45 @@ pub fn spent_today(rows: &[DiagnosisRow], project: &str, now: u64) -> usize {
         .count()
 }
 
-/// Whether a key has had a diagnosis (a running one, a card, an answered one, or a session that
-/// gave no verdict).
-pub fn has_had(rows: &[DiagnosisRow], key: &str) -> bool {
-    rows.iter().any(|r| key_of_row(r).as_deref() == Some(key))
+/// What the earlier diagnoses of a key leave to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Past {
+    /// None yet.
+    Fresh,
+    /// The last one did not do it: another may start.
+    Again,
+    /// The last one did not do it, and there were [`PER_KEY`].
+    Spent,
+    /// A diagnosis is running, waits, or stands.
+    Held,
 }
 
-/// Whether a diagnosis of `key` may start. An automatic one needs a key with none before and a
+/// A key has one diagnosis. A red base's gets another when the last ended with no verdict, or was
+/// applied and `unhelped` says its fixes did not clear the red.
+pub fn past_of(rows: &[DiagnosisRow], key: &str, unhelped: &dyn Fn(&DiagnosisRow) -> bool) -> Past {
+    let mine: Vec<&DiagnosisRow> = rows
+        .iter()
+        .filter(|r| key_of_row(r).as_deref() == Some(key))
+        .collect();
+    let Some(last) = mine.iter().max_by_key(|r| r.id) else {
+        return Past::Fresh;
+    };
+    let failed = kind_of(key) == Some("base")
+        && (last.status == "none" || (last.status == "applied" && unhelped(last)));
+    match failed {
+        false => Past::Held,
+        true if mine.len() >= PER_KEY => Past::Spent,
+        true => Past::Again,
+    }
+}
+
+/// Whether the red base `key` has had all the diagnoses it gets.
+pub fn is_spent(d: &Daemon, key: &str) -> bool {
+    let rows = d.store.diagnoses(Some(0)).unwrap_or_default();
+    past_of(&rows, key, &|r| crate::basecause::unhelped(d, r)) == Past::Spent
+}
+
+/// Whether a diagnosis of `key` may start. An automatic one needs [`past_of`] to leave one and a
 /// day budget left; the owner's Fix passes both.
 pub fn may_start(
     rows: &[DiagnosisRow],
@@ -180,11 +216,25 @@ pub fn may_start(
     cap: usize,
     owner: bool,
 ) -> Result<(), String> {
+    may_start_after(rows, project, key, now, cap, owner, &|_| false)
+}
+
+fn may_start_after(
+    rows: &[DiagnosisRow],
+    project: &str,
+    key: &str,
+    now: u64,
+    cap: usize,
+    owner: bool,
+    unhelped: &dyn Fn(&DiagnosisRow) -> bool,
+) -> Result<(), String> {
     if owner {
         return Ok(());
     }
-    if has_had(rows, key) {
-        return Err("this problem has been diagnosed already".into());
+    match past_of(rows, key, unhelped) {
+        Past::Held => return Err("this problem has been diagnosed already".into()),
+        Past::Spent => return Err(SPENT.into()),
+        Past::Fresh | Past::Again => {}
     }
     let n = spent_today(rows, project, now);
     if n >= cap {
@@ -204,8 +254,8 @@ pub struct Cand {
 }
 
 /// The keys of `project` to start a diagnosis for now: a project-level problem nobody is on
-/// (`fix_state` none: an open fix task makes it `fixing`), with no diagnosis for its key, as many
-/// as the day's budget leaves. A key that changed is a new problem, so it is a new candidate.
+/// (`fix_state` none: an open fix task makes it `fixing`) whose key may have a diagnosis
+/// ([`past_of`]), as many as the day's budget leaves. A key that changed is a new problem.
 pub fn to_start(
     cands: &[Cand],
     rows: &[DiagnosisRow],
@@ -213,13 +263,27 @@ pub fn to_start(
     now: u64,
     cap: usize,
 ) -> Vec<String> {
+    to_start_after(cands, rows, project, now, cap, &|_| false)
+}
+
+fn to_start_after(
+    cands: &[Cand],
+    rows: &[DiagnosisRow],
+    project: &str,
+    now: u64,
+    cap: usize,
+    unhelped: &dyn Fn(&DiagnosisRow) -> bool,
+) -> Vec<String> {
     let mut left = cap.saturating_sub(spent_today(rows, project, now));
     let mut out = vec![];
     for c in cands {
         if left == 0 {
             break;
         }
-        if kind_of(&c.key).is_none() || c.fix_state != "none" || has_had(rows, &c.key) {
+        if kind_of(&c.key).is_none()
+            || c.fix_state != "none"
+            || !matches!(past_of(rows, &c.key, unhelped), Past::Fresh | Past::Again)
+        {
             continue;
         }
         if !out.contains(&c.key) {
@@ -623,6 +687,8 @@ pub fn gather(d: &Arc<Daemon>, key: &str, src: Option<&dyn Source>) -> String {
 
 fn gather_base(d: &Arc<Daemon>, p: &crate::config::ProjectCfg, key: &str, src: Option<&dyn Source>) -> String {
     let mut s = format!("# The red base branch `{}` (problem {key})\n", p.base);
+    s.push_str(&crate::basecause::facts(d, &p.id, &id_of(key)));
+    s.push_str(&crate::basecause::earlier(d, key));
     if let Some(src) = src {
         let ci = crate::diagcause::gather_ci(src, &p.base, &p.base);
         for n in &ci.notes {
@@ -769,7 +835,8 @@ pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
     let now = now_ms();
     let rows = d.store.diagnoses(Some(0)).map_err(|e| Refused::new(500, e.to_string()))?;
     let (cap, _) = limits(d);
-    may_start(&rows, &project, key, now, cap, owner).map_err(|e| Refused::new(429, e))?;
+    may_start_after(&rows, &project, key, now, cap, owner, &|r| crate::basecause::unhelped(d, r))
+        .map_err(|e| Refused::new(429, e))?;
     let red_base = is_red_base(d, key);
     if !owner && red_base {
         if let Some(t) = open_fix(d, &project) {
@@ -827,6 +894,7 @@ pub fn start(d: &Arc<Daemon>, key: &str, owner: bool) -> Result<u64, Refused> {
 /// every project that nobody is on and that has had none, within the day's budget.
 pub fn pass(d: &Arc<Daemon>) {
     drop_dead_sessions(d);
+    crate::basecause::rekey_old_rows(d);
     // Cards that waited before anything looked at them (task 3815).
     for r in d.store.diagnoses(Some(0)).unwrap_or_default() {
         if r.status == "pending" && key_of_row(&r).is_some() {
@@ -856,7 +924,8 @@ pub fn pass(d: &Arc<Daemon>) {
             continue;
         }
         let rows = d.store.diagnoses(Some(0)).unwrap_or_default();
-        for key in to_start(&cands, &rows, &name, now_ms(), cap) {
+        let unhelped = |r: &DiagnosisRow| crate::basecause::unhelped(d, r);
+        for key in to_start_after(&cands, &rows, &name, now_ms(), cap, &unhelped) {
             if let Err(e) = start(d, &key, false) {
                 tracing::debug!(key, "no problem diagnosis: {}", e.why);
             }
@@ -1279,7 +1348,7 @@ fn rerun_ci(
         let src = src.ok_or("the CI cannot be read")?;
         let runs = src.runs(&base)?;
         let run = named
-            .or_else(|| named_run(&runs, key))
+            .or_else(|| named_of(d, &runs, key))
             .ok_or("no failed run of the base branch")?;
         if !still_failed(&runs, run) {
             return Ok((
@@ -1512,17 +1581,19 @@ pub fn still_failed(runs: &[ActionsRun], id: u64) -> bool {
 pub fn named_run(runs: &[ActionsRun], key: &str) -> Option<u64> {
     let id = id_of(key);
     let is_base = kind_of(key) == Some("base");
+    // A cause's id starts with its commit: `<commit>.<hash>`.
+    let commit = id.split('.').next().unwrap_or_default();
     let failed: Vec<&ActionsRun> = runs
         .iter()
         .filter(|r| r.conclusion.as_deref() == Some("failure") && !replaced(runs, r))
         .collect();
     let newest = |v: Vec<&ActionsRun>| v.iter().max_by_key(|r| (r.created_ms, r.id)).map(|r| r.id);
-    if is_base && id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+    if is_base && commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit()) {
         return newest(
             failed
                 .into_iter()
                 .filter(|r| {
-                    !r.sha.is_empty() && (r.sha.starts_with(&id) || id.starts_with(&r.sha))
+                    !r.sha.is_empty() && (r.sha.starts_with(commit) || commit.starts_with(&r.sha))
                 })
                 .collect(),
         );
@@ -1539,8 +1610,23 @@ pub fn named_run(runs: &[ActionsRun], key: &str) -> Option<u64> {
 pub fn run_of(d: &Daemon, pid: ProjectId, key: &str) -> Option<u64> {
     let base = d.project(pid)?.base.clone();
     crate::diagcause::with_source(d, pid, |src| {
-        named_run(&src?.runs(&base).ok()?, key)
+        named_of(d, &src?.runs(&base).ok()?, key)
     })
+}
+
+/// [`named_run`], looking first at the commits a red base's cause was last seen red at.
+fn named_of(d: &Daemon, runs: &[ActionsRun], key: &str) -> Option<u64> {
+    let project = project_of(key)?;
+    let latest = (kind_of(key) == Some("base"))
+        .then(|| crate::basecause::of_id(d, &project, &id_of(key)))
+        .flatten()
+        .map(|c| c.runs)
+        .unwrap_or_default();
+    latest
+        .iter()
+        .filter_map(|sha| named_run(runs, &format!("base:{project}:{sha}")))
+        .max()
+        .or_else(|| named_run(runs, key))
 }
 
 /// The words of `text` that may be paths.
@@ -1732,6 +1818,10 @@ pub fn settle(d: &Arc<Daemon>, id: u64) {
         return;
     };
     if !keys.contains(&key) {
+        // The red still stands while the newest commit's runs go on: the card keeps waiting.
+        if kind_of(&key) == Some("base") && crate::basecause::standing(d, &project, &id_of(&key)) {
+            return;
+        }
         a["auto"] = json!({"left": GONE});
         a["reason"] = json!(GONE);
         let _ = d.store.set_diagnosis_args(id, &a.to_string());

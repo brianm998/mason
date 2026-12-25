@@ -146,6 +146,7 @@ struct SidebarPane: View {
         case .idle: return theme.muted
         case .running: return theme.accent
         case .failed: return theme.attention
+        case .unconfirmed: return theme.slow
         case .unconfigured: return theme.muted.opacity(0.4)
         }
     }

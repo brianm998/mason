@@ -118,7 +118,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             is Page.Task -> TaskPage(model, page.id)
             Page.Landing -> LandingPage(model)
             Page.Landed -> Text("The landed page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
-            Page.Releases -> ReleasesPage(model)
+            Page.Releases -> ReleasesPage(model, onOpen)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Usage -> UsagePage(model, onOpen)
@@ -314,7 +314,7 @@ fun phoneReleases(model: MonitorModel): PhoneReleases? {
 
 /** The read-only Releases page (#1691, #2591): every project's cards, then a Not set up list; no Release now, gear or Set up button on a phone. */
 @Composable
-private fun ReleasesPage(model: MonitorModel) {
+private fun ReleasesPage(model: MonitorModel, open: (Page) -> Unit) {
     val pr = phoneReleases(model)
     if (pr == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     for (p in pr.problems) Text(p, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
@@ -323,6 +323,14 @@ private fun ReleasesPage(model: MonitorModel) {
         val n = pr.cards.count { it.project == c.project }
         Column(Modifier.testTag(Releases.cardId(c.project))) {
             Heading(Releases.label(c.project, t, n))
+            t.failure?.let { f ->
+                // The phone's scheme has no warning colour: an unconfirmed build takes the tertiary one.
+                val color = if (Releases.isWarning(f)) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
+                Column(Modifier.clickable { open(Page.Release(f.build?.id ?: 0L)) }.padding(horizontal = 16.dp).testTag(Releases.failureId(c.project))) {
+                    Text(f.line, color = color)
+                    Text(Releases.shippedText(f), color = color, style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Releases.buildingLine(t)?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
             Text(Releases.publicText(t), Modifier.padding(horizontal = 16.dp))
             t.counts?.let { k0 -> for (k in Releases.countKinds(k0)) Text("${k.n} ${k.title}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium) }
