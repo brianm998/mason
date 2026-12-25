@@ -14,6 +14,7 @@ use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
+use mason_daemon::releases::lost::{Followed, Probe, Warning, Watch};
 use mason_daemon::releases::runner::*;
 use mason_engine::World;
 use mason_landing::git;
@@ -1999,4 +2000,251 @@ fn a_cancel_after_an_unrecorded_tag_push_is_left_to_the_run() {
     let fin = out.into_iter().next().unwrap().unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
     assert_eq!(rig.tags(), [tag]);
+}
+
+// Task 3759: the watchdog over open records. The clock is the `now` each pass is given, the
+// provider is the fake, and nothing waits.
+
+const MIN: u64 = 60_000;
+
+/// The watchdog's outside: the fake provider, and a follow that either drives the build on
+/// with the rig's runner, as a restart does, or cannot.
+struct Watched<'a> {
+    rig: &'a Rig,
+    follows: std::cell::Cell<u32>,
+    drives: bool,
+}
+
+impl Probe for Watched<'_> {
+    fn provider(&self, _r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
+        Some(self.rig.fake.clone())
+    }
+    fn follow(&self, r: &BuildRecord) -> Followed {
+        self.follows.set(self.follows.get() + 1);
+        if !self.drives {
+            return Followed::Cannot("no such train".into());
+        }
+        let job = self.rig.job();
+        let _g = self.rig.runner.lock(&job).unwrap();
+        self.rig.runner.run_begun(&job, r.build).unwrap();
+        Followed::Started
+    }
+}
+
+fn watched(rig: &Rig, drives: bool) -> Watched<'_> {
+    Watched {
+        rig,
+        follows: Default::default(),
+        drives,
+    }
+}
+
+/// A build an earlier thread left at `build` with a run the provider knows. Returns the time
+/// its running counts from: its creation, moved on by what the gate took.
+fn abandoned(rig: &Rig) -> u64 {
+    let begun = rig.runner.begin(&rig.job()).unwrap();
+    let (build, tag) = (begun.build, begun.tag.clone());
+    drop(begun);
+    let run = rig
+        .fake
+        .start(&ReleaseRef {
+            version: "3.0.4".into(),
+            build,
+            sha: "abc".into(),
+            tag,
+        })
+        .unwrap();
+    for kind in [
+        EventKind::ReleaseStepStarted {
+            project: PROJECT,
+            train: "scratch".into(),
+            build,
+            step: "build".into(),
+        },
+        EventKind::ReleaseProviderRunAttached {
+            project: PROJECT,
+            train: "scratch".into(),
+            build,
+            step: "build".into(),
+            provider: "fake".into(),
+            run_id: run.0,
+            url: String::new(),
+        },
+    ] {
+        rig.runner.ledger.emit(kind).unwrap();
+    }
+    let r = rig.records().pop().unwrap();
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    r.created_at.0 + (gate.ended_at.unwrap().0 - gate.started_at.0)
+}
+
+fn look(rig: &Rig, watch: &Watch, probe: &Watched, at: u64) -> Vec<Warning> {
+    let w = rig.store.world().unwrap();
+    watch.pass(&w, at, probe);
+    watch.warnings(&w)
+}
+
+#[test]
+fn a_build_whose_run_ended_unfollowed_is_followed_again_and_the_outcome_settles_it() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let (watch, probe) = (Watch::default(), watched(&rig, true));
+    for later in [0, 5 * MIN] {
+        assert_eq!(look(&rig, &watch, &probe, at + later), vec![]);
+        assert_eq!(probe.follows.get(), 0, "inside the grace period");
+    }
+    assert_eq!(look(&rig, &watch, &probe, at + 10 * MIN), vec![]);
+    assert_eq!(probe.follows.get(), 1);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(r.outcome, Some(ReleaseOutcome::FailedBeforeUpload));
+}
+
+#[test]
+fn a_build_that_cannot_be_followed_is_flagged_lost_until_an_outcome_is_recorded() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    look(&rig, &watch, &probe, at);
+    let found = look(&rig, &watch, &probe, at + 10 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let x = &found[0];
+    assert!(x.lost);
+    assert_eq!(
+        x.line,
+        "scratch 3.0.4 build 1: MASON lost track of this build; fake says it failed"
+    );
+    assert_eq!(
+        x.detail,
+        format!(
+            "Run `mason release watch {}`. The run: https://forge.test/runs/1",
+            x.id.0
+        )
+    );
+    // The watchdog decided nothing about the build.
+    let r = rig.records().pop().unwrap();
+    assert_eq!(r.outcome, None);
+    assert_eq!(rig.fake.reruns(), 0);
+    assert_eq!(rig.fake.cancels(), 0);
+    assert!(rig.fake.deleted().is_empty());
+
+    rig.runner
+        .ledger
+        .emit(EventKind::ReleaseOutcomeRecorded {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            outcome: ReleaseOutcome::FailedBeforeUpload,
+            errors: vec![],
+        })
+        .unwrap();
+    assert_eq!(look(&rig, &watch, &probe, at + 15 * MIN), vec![]);
+}
+
+#[test]
+fn a_provider_outage_flags_nothing() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.outage(true);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    for later in [0, 20 * MIN, 600 * MIN] {
+        assert_eq!(look(&rig, &watch, &probe, at + later), vec![]);
+    }
+    assert_eq!(probe.follows.get(), 0);
+    // Back again: the grace period starts at the first answer.
+    rig.fake.outage(false);
+    assert_eq!(look(&rig, &watch, &probe, at + 700 * MIN).len(), 0);
+    assert_eq!(look(&rig, &watch, &probe, at + 710 * MIN).len(), 1);
+}
+
+#[test]
+fn a_build_waiting_at_the_gate_is_not_flagged() {
+    let rig = Rig::new();
+    rig.runner.ledger.emit(created(1, "3.0.4")).unwrap();
+    rig.runner
+        .ledger
+        .emit(EventKind::ReleaseStepStarted {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            step: "gate".into(),
+        })
+        .unwrap();
+    let at = rig.records()[0].created_at.0;
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 600 * MIN), vec![]);
+}
+
+#[test]
+fn a_build_still_going_past_the_limit_is_flagged_slow() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::Running);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 179 * MIN), vec![]);
+    let found = look(&rig, &watch, &probe, at + 360 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].lost);
+    assert_eq!(found[0].line, "scratch 3.0.4 build 1 has been running for 6 h");
+    assert_eq!(probe.follows.get(), 0);
+}
+
+#[test]
+fn the_limit_is_three_times_the_trains_typical_build() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    // Three ready builds of 90 minutes each.
+    for build in 2..5 {
+        let start = at - 1000 * MIN;
+        let (project, train) = (PROJECT, "scratch".to_string());
+        for (t, kind) in [
+            (start, created(build, "3.0.3")),
+            (
+                start,
+                EventKind::ReleaseStepStarted {
+                    project,
+                    train: train.clone(),
+                    build,
+                    step: "build".into(),
+                },
+            ),
+            (
+                start + 90 * MIN,
+                EventKind::ReleaseStepDone {
+                    project,
+                    train: train.clone(),
+                    build,
+                    step: "build".into(),
+                },
+            ),
+            (
+                start + 90 * MIN,
+                EventKind::ReleaseOutcomeRecorded {
+                    project,
+                    train: train.clone(),
+                    build,
+                    outcome: ReleaseOutcome::Ready,
+                    errors: vec![],
+                },
+            ),
+        ] {
+            rig.store
+                .append(Event {
+                    at: Timestamp(t),
+                    kind,
+                })
+                .unwrap();
+        }
+    }
+    rig.fake.script(Scenario::Running);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 200 * MIN), vec![]);
+    let found = look(&rig, &watch, &probe, at + 300 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].line,
+        "scratch 3.0.4 build 1 has been running for 5 h, usually 1 h 30 min"
+    );
 }
