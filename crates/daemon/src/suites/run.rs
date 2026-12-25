@@ -837,9 +837,15 @@ fn run_hosted_resuming_unchecked(
             }
         }
     };
-    let exec = match (batch, place) {
+    let pinned = match &cover.pin {
+        Some(pin) => Some(super::unrun::pinned_exec(d, project, place, pin)?),
+        None => None,
+    };
+    let exec = match (pinned, batch, place) {
+        // A rerun sent back to the first run's host goes there or nowhere (#3849).
+        (Some(exec), _, _) => exec,
         // A landing batch's suite goes to the host that binds it (#3876).
-        (Some(b), Some((_, suite))) => {
+        (None, Some(b), Some((_, suite))) => {
             let red = cover
                 .rerun
                 .as_ref()
@@ -928,6 +934,9 @@ fn run_hosted_resuming_unchecked(
         };
         if let Some(ran) = ran {
             return Ok(ran);
+        }
+        if let Some(pin) = &cover.pin {
+            return Err(format!("{} did not take the run", pin.name));
         }
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
@@ -2520,6 +2529,10 @@ pub(super) fn rerun_failing(
     };
     let id = match rec.attach {
         Some(id) => id,
+        // Its own id: the host of the rerun that could not run is not attached to.
+        None if who.cover.pin.is_some() => {
+            format!("{}-rb{}-{}", who.id_prefix, now_ms(), suite.name)
+        }
         None if attempt == 0 && !rec.had_any => format!("{}-r-{}", who.id_prefix, suite.name),
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };

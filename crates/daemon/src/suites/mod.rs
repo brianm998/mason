@@ -48,6 +48,7 @@ mod judge;
 mod ledger_group;
 mod narrow;
 mod run;
+mod unrun;
 
 pub use self::confirm::*;
 pub use self::debts::*;
@@ -143,6 +144,8 @@ pub struct Cover {
     rerun: Option<String>,
     /// A run of the base: a batch's is placed as any other (#3876).
     base: bool,
+    /// A rerun that could not run is tried once more on this host, or not at all (#3849).
+    pin: Option<crate::batch_suite::RedHost>,
 }
 
 impl Cover {
@@ -273,6 +276,7 @@ impl BatchCover {
             pool: self.pool.clone(),
             rerun: None,
             base: false,
+            pin: None,
         }
     }
 
@@ -1404,6 +1408,7 @@ fn run_suite_credited(
                 }
             }
             Verdict::Green => {
+                unrun::take(who, &suite.name);
                 // What a green run ran passed: the proof that these names are tests (s253).
                 if !who.candidate {
                     let _ = d
@@ -1588,6 +1593,15 @@ fn run_suite_credited(
                 let mut in_place_passed: Vec<String> = vec![];
                 // The rerun's host and OS against the run that showed the red (#3876).
                 let mut rerun_system = None;
+                // The host of the run that failed, and what the last round could not confirm.
+                let first_host = run::host_of_run(d, &ran);
+                let first_log = who.log_dir.join(format!("{id}.log"));
+                let unconfirmed = if failures.is_empty() || yielding {
+                    vec![]
+                } else {
+                    unrun::take(who, &suite.name)
+                };
+                let mut confirmed_note = String::new();
                 // What the known-red ledger holds for this suite, unexpired and failing the way
                 // it did at the base: red on develop already, so a landing batch is not blamed for it and need not prove it
                 // again (a batch red only on these used to be split anyway). A trusted run
@@ -1626,7 +1640,15 @@ fn run_suite_credited(
                     // A sharded cargo run already ran its failed tests again where it was built:
                     // only the names it did not mark go to a new job (decision 2754).
                     let (r, passed_here) = rerun_with_marks(&j.output, &rerun_names, |names| {
-                        rerun_failing(who, suite, cwd, names, attempt, dev.as_ref())
+                        unrun::rerun_or_back(
+                            who,
+                            &first_host,
+                            suite,
+                            cwd,
+                            names,
+                            attempt,
+                            dev.as_ref(),
+                        )
                     });
                     in_place_passed = passed_here;
                     rerun_system = run::rerun_system(who, &suite.name, from);
@@ -1648,13 +1670,38 @@ fn run_suite_credited(
                             return SuiteRun::Gone;
                         }
                         // The rerun did not run: the failures are not persistent for it, and
-                        // the round is no result, not a red charged to the change (#2927).
+                        // the round is no result, not a red charged to the change (#2927),
+                        // unless the last round failed the same tests: that is the
+                        // confirmation the rerun would have given (#3849).
                         Rerun::Infra(why) => {
-                            env_down(who, def, suite, cwd, dev.as_ref());
-                            return infra_run(
-                                &why,
-                                format!("the rerun of `{}` could not run: {why}", suite.name),
-                            );
+                            let names: Vec<String> = rerun_names
+                                .iter()
+                                .filter(|t| !in_place_passed.contains(t))
+                                .cloned()
+                                .collect();
+                            if unrun::confirms(&unconfirmed, &names) {
+                                confirmed_note = format!(
+                                    " The rerun could not run ({why}), and {} failed in this round and the one before: that is taken as confirmation (first run's log: {}).",
+                                    unrun::named(&names),
+                                    first_log.display()
+                                );
+                                let mut v = names;
+                                v.extend(
+                                    failures.iter().filter(|f| is_synthetic_case(f)).cloned(),
+                                );
+                                v.extend(ledger_early.iter().cloned());
+                                Some(v)
+                            } else {
+                                env_down(who, def, suite, cwd, dev.as_ref());
+                                return unrun::no_result(
+                                    who,
+                                    &suite.name,
+                                    &names,
+                                    &first_log,
+                                    &j.output,
+                                    &why,
+                                );
+                            }
                         }
                     }
                 };
@@ -1673,7 +1720,7 @@ fn run_suite_credited(
                     gates::own_failing(failures, &who.own_files, base_names.as_deref())
                 };
                 let mut own_selected: Vec<String> = vec![];
-                let mut own_note = String::new();
+                let mut own_note = confirmed_note;
                 {
                     let own_passed = own_passed_rerun(&own_failing, rerun.as_deref());
                     if !own_passed.is_empty() {
@@ -1681,8 +1728,9 @@ fn run_suite_credited(
                         let mut done = 0usize;
                         for k in 0..gates::OWN_RERUNS {
                             let from = now_ms();
-                            let r = rerun_failing(
+                            let r = unrun::rerun_or_back(
                                 who,
+                                &first_host,
                                 suite,
                                 cwd,
                                 &own_passed,
@@ -1697,11 +1745,19 @@ fn run_suite_credited(
                                     env_down(who, def, suite, cwd, dev.as_ref());
                                     return SuiteRun::Gone;
                                 }
+                                // Failed the same way last round: the change's own (#3849).
+                                Rerun::Infra(_) if unrun::confirms(&unconfirmed, &own_passed) => {
+                                    break
+                                }
                                 Rerun::Infra(why) => {
                                     env_down(who, def, suite, cwd, dev.as_ref());
-                                    return infra_run(
+                                    return unrun::no_result(
+                                        who,
+                                        &suite.name,
+                                        &own_passed,
+                                        &first_log,
+                                        &j.output,
                                         &why,
-                                        format!("a rerun of `{}` could not run: {why}", suite.name),
                                     );
                                 }
                             };
