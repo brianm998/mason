@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
-import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.AnimationVector2D
-import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.VectorConverter
-import androidx.compose.animation.core.spring
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.TooltipArea
 import androidx.compose.foundation.background
@@ -20,7 +15,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
@@ -43,8 +37,6 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
@@ -56,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import kotlin.math.roundToInt
-import kotlinx.coroutines.launch
 import mason.monitor.*
 import mason.v1.ProviderStatus
 
@@ -375,36 +366,6 @@ private fun ProviderPlaceholder(modifier: Modifier) {
             )
         },
     )
-}
-
-/**
- * Moves the element to each new place in its parent with a spring instead of a jump. When [enabled]
- * is false (the dragged card, which follows the pointer) it goes straight there, and slides from
- * its last place once enabled again.
- */
-private fun Modifier.animatePlacement(enabled: Boolean): Modifier = composed {
-    val scope = rememberCoroutineScope()
-    val on by rememberUpdatedState(enabled)
-    val holder = remember { PlacementAnimation() }
-    onPlaced { holder.target = it.positionInParent().let { p -> IntOffset(p.x.roundToInt(), p.y.roundToInt()) } }
-        .offset {
-            val t = holder.target ?: return@offset IntOffset.Zero
-            if (!on) {
-                holder.anim = null
-                holder.last = t
-                return@offset IntOffset.Zero
-            }
-            val a = holder.anim ?: Animatable(holder.last ?: t, IntOffset.VectorConverter).also { holder.anim = it }
-            if (a.targetValue != t) scope.launch { a.animateTo(t, spring(stiffness = Spring.StiffnessMediumLow)) }
-            a.value - t
-        }
-}
-
-private class PlacementAnimation {
-    /** The place in the parent, as state so that a new place re-runs the offset. */
-    var target by mutableStateOf<IntOffset?>(null)
-    var last: IntOffset? = null
-    var anim: Animatable<IntOffset, AnimationVector2D>? = null
 }
 
 /**
