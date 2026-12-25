@@ -136,6 +136,18 @@ object ReleaseBuild {
         }
     }
 
+    /**
+     * The daemon's answer to Re-run failed jobs or Retry, and the build that was pressed: the
+     * reply's note (rerun, or the new build and why), or why it was refused. Null for any other result.
+     */
+    fun retryReply(r: mason.v1.CommandResult): Pair<Long, String>? {
+        val prefix = "act:release_retry:"
+        if (!r.id.startsWith(prefix)) return null
+        val build = r.id.removePrefix(prefix).substringAfterLast('/').substringBefore(':').toLongOrNull() ?: return null
+        if (!r.ok) return build to r.error
+        return build to (Codec.json(r.json)?.get("note") as? String ?: "")
+    }
+
     // ---- downloads (D7) ----
 
     /** What the Downloads block of the page shows. */
@@ -185,7 +197,15 @@ object ReleaseBuild {
 }
 
 /** Press a button of the release page. */
-fun MonitorModel.pressRelease(a: ReleaseBuild.Action, v: ReleaseView) = send(ReleaseBuild.command(a, v))
+fun MonitorModel.pressRelease(a: ReleaseBuild.Action, v: ReleaseView): Boolean {
+    if (a.command == "retry") releaseRetryReplies = releaseRetryReplies - v.id
+    return send(ReleaseBuild.command(a, v))
+}
+
+/** Keeps the answer to a retry for the build's page. */
+internal fun MonitorModel.handleReleaseRetry(r: mason.v1.CommandResult) {
+    ReleaseBuild.retryReply(r)?.let { releaseRetryReplies = releaseRetryReplies + it }
+}
 
 /** Delete superseded drafts, step one: ask the daemon what it would delete. Owner only. */
 fun MonitorModel.listSupersededDrafts(v: ReleaseView) {
