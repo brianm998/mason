@@ -201,9 +201,17 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
         }
         takes
     });
-    let model = own
-        .model
-        .filter(|m| mason_adapter_api::foreign_model(provider.name(), m).is_none());
+    let model = own.model.filter(|m| {
+        let foreign = mason_adapter_api::foreign_model(provider.name(), m);
+        if let Some(whose) = foreign {
+            tracing::warn!(
+                task = c.task.0,
+                "{m} is a {whose} model; the second attempt's {} account used its own",
+                provider.name()
+            );
+        }
+        foreign.is_none()
+    });
     Some(Ctx {
         d: c.d.clone(),
         task: c.task,
