@@ -6397,6 +6397,8 @@ impl Runner {
                     reused: std::sync::atomic::AtomicUsize::new(0),
                     yielded: std::sync::atomic::AtomicBool::new(false),
                     pin_cut: std::sync::atomic::AtomicBool::new(false),
+                    rejudge: Default::default(),
+                    hunt_restarts: Default::default(),
                     hunt: Default::default(),
                     gate_refused: Default::default(),
                     lint_clean_at: Mutex::new(None),
@@ -6545,6 +6547,10 @@ struct Runner {
     /// A split stopped before it had an answer because an update is waiting (it is read and
     /// cleared by [`Runner::pin_cut`]); an answer it did reach is settled first (#2014).
     pin_cut: std::sync::atomic::AtomicBool,
+    /// The red round's red as the known-red ledger stands (s3879); `None` outside one.
+    rejudge: Mutex<Option<crate::landing_rejudge::Rejudge>>,
+    /// Splits started over because the ledger changed: keeps their run ids apart.
+    hunt_restarts: std::sync::atomic::AtomicU32,
     /// The clock of the cause hunt (`on_red.cause_cap`).
     hunt: Arc<CauseHunt>,
     /// The fix-forward's commit was refused by a gate: the hunt ends.
@@ -7636,6 +7642,7 @@ impl Runner {
                 deliver(d, TaskId(pk.task), pk.verdict());
             }
             self.hunt.pause();
+            *self.rejudge.lock().unwrap_or_else(|e| e.into_inner()) = None;
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
             if rounds == 1 {
@@ -8541,6 +8548,14 @@ impl Runner {
                 );
                 // The red ladder.
                 let mut resolved = false;
+                // Judged above: from here a ledger write judges the red again (s3879).
+                let early_before = early_ids.len();
+                self.rejudge_start(
+                    &def,
+                    &vr,
+                    active.iter().map(|t| t.id).collect(),
+                    d.store.ledger_epoch(),
+                );
                 // What the ladder's blame has narrowed the red to, while it is not proven.
                 let mut suspects: Option<Vec<u64>> = None;
                 // The hunt is over with no proven culprit (#3555): the suspects go back with
@@ -8591,6 +8606,32 @@ impl Runner {
                         self.say(&format!("batch #{batch_id}: {note}"));
                         break $l Ok(());
                     }};
+                }
+                // What the ledger now holds is no longer the batch's: with nothing left it
+                // lands on its verified tree, else the hunt goes on with the rest.
+                macro_rules! rejudge {
+                    ($o:lifetime, $l:lifetime) => {
+                        if let Some((line, cleared, stopped_early)) = self.rejudge_red(&mut vr) {
+                            self.say(&format!("batch #{batch_id}: {line}"));
+                            base_note = if base_note.is_empty() {
+                                line.clone()
+                            } else {
+                                format!("{base_note}; {line}")
+                            };
+                            if cleared {
+                                // Part of it is unproven, or part of it has landed already:
+                                // the union left is assembled and verified again.
+                                if stopped_early || early_ids.len() > early_before {
+                                    continue $o;
+                                }
+                                note = line;
+                                vr.green = true;
+                                base_excused = true;
+                                resolved = true;
+                                break $l;
+                            }
+                        }
+                    };
                 }
                 macro_rules! capped {
                     ($l:lifetime) => {
@@ -8808,7 +8849,7 @@ impl Runner {
                         }
                     };
                 }
-                let mut ladder: Vec<Option<Rung>> =
+                let mut ladder: std::collections::VecDeque<Option<Rung>> =
                     self.cfg.ladder.iter().copied().map(Some).collect();
                 // Keep the cheap CI and lint blame paths, but give an opted-in repair priority.
                 let shortcut = ladder
@@ -8816,8 +8857,10 @@ impl Runner {
                     .position(|r| *r == Some(Rung::Fix))
                     .map_or(0, |i| i + 1);
                 ladder.insert(shortcut, None);
-                for step in ladder {
+                'ladder: {
+                while let Some(step) = ladder.pop_front() {
                     race_win!('outer);
+                    rejudge!('outer, 'ladder);
                     capped!('outer);
                     // After a refused repair only the blame that runs nothing is left.
                     if hunt_over.is_some() && step.is_some() {
@@ -8885,6 +8928,7 @@ impl Runner {
                                     self.park(&mut parked, &mut active, &[id], batch_id, &vr);
                                     continue 'outer;
                                 }
+                                let excused_before = self.ledger_excused();
                                 let (found, runs) = self.pin_red(
                                     &def,
                                     &batch,
@@ -8901,12 +8945,19 @@ impl Runner {
                                     None,
                                     None,
                                 );
+                                rejudge!('outer, 'ladder);
                                 capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
                                 if self.take_pin_cut() {
                                     yield_batch!('outer);
+                                }
+                                if self.ledger_excused() != excused_before {
+                                    self.hunt_restarts
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    ladder.push_front(step);
+                                    continue;
                                 }
                                 match self.settle_pin(
                                     found,
@@ -9231,6 +9282,12 @@ impl Runner {
                                 vr.unfinished = r2.unfinished;
                                 vr.notes = r2.notes;
                                 timeout_only = false;
+                                self.rejudge_start(
+                                    &def,
+                                    &vr,
+                                    active.iter().map(|t| t.id).collect(),
+                                    d.store.ledger_epoch(),
+                                );
                                 continue;
                             }
                             // The tests still running at both kills.
@@ -9300,6 +9357,7 @@ impl Runner {
                             self.say(&format!(
                                 "batch #{batch_id} {TIMED_OUT_TWICE} with the same {n} test(s) running: splitting it on those alone"
                             ));
+                            let excused_before = self.ledger_excused();
                             let (found, runs) = self.pin_red(
                                 &def,
                                 &batch,
@@ -9316,9 +9374,15 @@ impl Runner {
                                 None,
                                 None,
                             );
-                            capped!('outer);
+                            rejudge!('outer, 'ladder);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
+                            }
+                            if self.ledger_excused() != excused_before {
+                                self.hunt_restarts
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                ladder.push_front(step);
+                                continue;
                             }
                             match self.settle_pin(
                                 found,
@@ -9655,6 +9719,19 @@ impl Runner {
                                 }
                                 break 'outer Err(why);
                             }
+                            // No repair is started for a test the ledger holds, however it
+                            // failed here (s3879); one that is not held is all it is given.
+                            let held_members: Vec<u64> = active.iter().map(|t| t.id).collect();
+                            if !floor
+                                && crate::landing_rejudge::all_held(&d.store, &vr, &held_members)
+                            {
+                                fix_notes.push(
+                                    "fix-forward skipped: every red test is known red".to_string(),
+                                );
+                                continue;
+                            }
+                            let mut fix_red = red_copy(&vr);
+                            crate::landing_rejudge::drop_held(&d.store, &mut fix_red, &held_members);
                             if self.cfg.fix_race {
                                 if race_leg.is_some() {
                                     continue;
@@ -9674,7 +9751,7 @@ impl Runner {
                                     asm: asm.clone(),
                                     active: active.clone(),
                                     suites: suites.clone(),
-                                    red: red_copy(&vr),
+                                    red: red_copy(&fix_red),
                                     log_dir: log_dir.clone(),
                                     int_wt: int_wt.clone(),
                                     int_branch: int_branch.clone(),
@@ -9787,8 +9864,8 @@ impl Runner {
                                     batch_id, "fixing", &landed, &parked, &note, &asm.head, false,
                                 );
                                 let repair = self.fix_round(
-                                    &def, &batch, &asm, &active, &suites, &vr, &log_dir, &prefix,
-                                    batch_id,
+                                    &def, &batch, &asm, &active, &suites, &fix_red, &log_dir,
+                                    &prefix, batch_id,
                                 );
                                 // The fix attempt is over: back to finding the cause (a
                                 // new round enters its own steps).
@@ -9938,6 +10015,7 @@ impl Runner {
                                     .filter(|t| blamed.contains(&t.id))
                                     .cloned()
                                     .collect();
+                                let excused_before = self.ledger_excused();
                                 let (found, runs) = self.pin_red(
                                     &def,
                                     &batch,
@@ -9963,12 +10041,19 @@ impl Runner {
                                     None,
                                     None,
                                 );
+                                rejudge!('outer, 'ladder);
                                 capped!('outer);
                                 if let Some(e) = self.take_service_error() {
                                     break 'outer Err(e);
                                 }
                                 if self.take_pin_cut() {
                                     yield_batch!('outer);
+                                }
+                                if self.ledger_excused() != excused_before {
+                                    self.hunt_restarts
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    ladder.push_front(step);
+                                    continue;
                                 }
                                 race_win!('outer);
                                 if matches!(&found, plan::Pin::Groups(g) if !g.is_empty()) {
@@ -10014,7 +10099,7 @@ impl Runner {
                             let alone = (!floor
                                 && !vr.failed.iter().any(|s| definition_impact.whole(s))
                                 && crate::suites::can_run_alone(&def, &vr.failed, &vr.failing))
-                            .then_some(&vr.failing);
+                            .then(|| vr.failing.clone());
                             // A half that passed its split and landed while the search
                             // goes on (#1396): it is landed for good, whatever the search
                             // finds next, so its tasks are told at once.
@@ -10076,6 +10161,7 @@ impl Runner {
                                     }
                                 }
                             };
+                            let excused_before = self.ledger_excused();
                             let (found, runs) = self.pin_red(
                                 &def,
                                 &batch,
@@ -10087,7 +10173,7 @@ impl Runner {
                                 rounds,
                                 None,
                                 &vr.failed.iter().cloned().collect::<Vec<_>>(),
-                                alone,
+                                alone.as_ref(),
                                 guess,
                                 Some((&tested, &mut on_early)),
                                 Some(RedRound {
@@ -10103,6 +10189,14 @@ impl Runner {
                             }
                             if self.take_pin_cut() {
                                 yield_batch!('outer);
+                            }
+                            rejudge!('outer, 'ladder);
+                            capped!('outer);
+                            if self.ledger_excused() != excused_before {
+                                self.hunt_restarts
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                ladder.push_front(step);
+                                continue;
                             }
                             // The leg's verified win discards the search's answer; a search
                             // answer that names someone closes the race.
@@ -10147,7 +10241,7 @@ impl Runner {
                                             "{n} (the failure pointed at #{g}: tried alone first)"
                                         );
                                     }
-                                    if let Some(a) = alone {
+                                    if let Some(a) = &alone {
                                         let k: usize = a.values().map(Vec::len).sum();
                                         n = format!("{n} (bisected on {k} failing test(s))");
                                     }
@@ -10157,7 +10251,7 @@ impl Runner {
                                     carry = Some(self.split_carry(
                                         &def,
                                         &vr,
-                                        alone,
+                                        alone.as_ref(),
                                         &asm,
                                         &suites,
                                         &tested,
@@ -10194,6 +10288,10 @@ impl Runner {
                         }
                         Rung::Ask => break,
                     }
+                }
+                if !resolved {
+                    rejudge!('outer, 'ladder);
+                }
                 }
                 if !resolved {
                     capped!('outer);
@@ -14652,6 +14750,65 @@ impl Runner {
         Ok((lease, cover))
     }
 
+    /// How many tests the ledger has excused of the red round's red so far, reading it again
+    /// if it was written (s3879). 0 outside a red round.
+    fn ledger_excused(&self) -> usize {
+        self.rejudge
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map_or(0, |j| j.refresh(&self.d.store))
+    }
+
+    /// The ledger has come to hold every red test of the round.
+    fn ledger_cleared(&self) -> bool {
+        self.ledger_excused() > 0
+            && self
+                .rejudge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|j| j.cleared())
+    }
+
+    /// Start judging `vr`, a red that is the batch's to explain, against ledger writes from
+    /// `epoch` on. A red that is not a matter of named tests (the build floor, CI, a timeout)
+    /// is not judged again.
+    fn rejudge_start(
+        &self,
+        def: &mason_definition::Definition,
+        vr: &crate::suites::OverRun,
+        members: Vec<u64>,
+        epoch: u64,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let named = !self.ev.floor_red.load(SeqCst)
+            && !self.ev.real_ci_red.load(SeqCst)
+            && !self.ci_infra_now()
+            && vr.timed_out.is_empty()
+            && vr.unfinished.is_empty();
+        let project_test = self.legacy_cmd(def).map(|c| c.test);
+        let stopped_early = vr.failed.iter().any(|n| {
+            def.testing.suite(n).is_some_and(|s| {
+                crate::suites::stops_at_first_failure(s, project_test.as_deref())
+            })
+        });
+        *self.rejudge.lock().unwrap_or_else(|e| e.into_inner()) = named.then(|| {
+            crate::landing_rejudge::Rejudge::new(vr, members, epoch, stopped_early)
+        });
+    }
+
+    /// Take out of `vr` what the ledger has come to hold. `None` when that is nothing new, else
+    /// the note's line, whether no red is left, and whether a red suite had stopped at its
+    /// first failing binary.
+    fn rejudge_red(&self, vr: &mut crate::suites::OverRun) -> Option<(String, bool, bool)> {
+        let mut g = self.rejudge.lock().unwrap_or_else(|e| e.into_inner());
+        let j = g.as_mut()?;
+        j.refresh(&self.d.store);
+        j.apply(vr)
+            .then(|| (j.line(), j.cleared(), j.stopped_early))
+    }
+
     /// Did a split stop for an update before it had an answer? Clears the mark.
     fn take_pin_cut(&self) -> bool {
         self.pin_cut
@@ -17444,6 +17601,11 @@ impl Runner {
                 .map(|why| format!("abandoned by the owner: {why}"))
                 .or_else(|| self.cap_hit().then(|| cap_why(self.cfg.cause_cap)))
                 .or_else(|| {
+                    self.ledger_cleared().then(|| {
+                        "the known-red ledger now holds every red test".to_string()
+                    })
+                })
+                .or_else(|| {
                     (self.forced() || self.land_now())
                         .then(|| "stopped by the owner (Force or Land now on a member)".to_string())
                 })
@@ -17820,6 +17982,16 @@ impl Runner {
             .map_or(String::new(), |f| format!("|focus={}", f.join(",")));
         self.pin_cut
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        // A ledger write that excuses a red test ends this search: it is judging that test
+        // (s3879). The caller starts it again on what is left.
+        let excused_at_start = self.ledger_excused();
+        let restarted = match self
+            .hunt_restarts
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            0 => String::new(),
+            n => format!("-l{n}"),
+        };
         self.interacts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -17962,6 +18134,9 @@ impl Runner {
                     .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Prep::Done(false, None, None);
             }
+            if self.ledger_excused() != excused_at_start {
+                return Prep::Done(false, None, None);
+            }
             // The CI could not say (an earlier run of this search gave no answer): the search is
             // over, and the caller leaves the batch with that reason. Nothing more is run.
             if self.ev.service_error
@@ -18001,7 +18176,7 @@ impl Runner {
                 self.note_probe_run(BaseRun::of(
                     &r,
                     subset,
-                    &format!("b{batch_id}-r{rounds}-bis{}", *tried),
+                    &format!("b{batch_id}-r{rounds}-bis{}{restarted}", *tried),
                     log_dir,
                     true,
                 ));
@@ -18043,7 +18218,7 @@ impl Runner {
                 a,
                 run_key,
                 run_filter,
-                prefix: format!("b{batch_id}-r{rounds}-bis{}", *tried),
+                prefix: format!("b{batch_id}-r{rounds}-bis{}{restarted}", *tried),
                 wt: wt.to_path_buf(),
             }))
         };
@@ -18338,6 +18513,7 @@ impl Runner {
         let halt = || {
             self.race_fix_won()
                 || self.cap_hit()
+                || self.ledger_excused() != excused_at_start
                 || self.pin_cut.load(std::sync::atomic::Ordering::SeqCst)
                 || self.ev.service_error
                     .lock()
