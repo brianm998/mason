@@ -1729,6 +1729,35 @@ pub(crate) fn small_lane(
     uses
 }
 
+/// What one suite of a `run_check` asks for, from the test step's `uses` and the suite's own.
+/// A suite whose definition writes `uses` without `test-suite` (also `uses = {}`) asks for its
+/// own, not the step's `test-suite` and `compile`: a lint does not queue behind a full test run,
+/// and one that compiles says so (as in the test step, `suites::run_needs`). Any other suite
+/// asks for the step's and its own; `built` (its build held the `compile` slot) drops the
+/// step's `compile`.
+pub(crate) fn check_uses(
+    test_uses: &std::collections::BTreeMap<String, u32>,
+    suite: &mason_testing::Suite,
+    built: bool,
+) -> std::collections::BTreeMap<String, u32> {
+    let own_only = suite.uses_declared && !suite.uses.contains_key("test-suite");
+    let mut uses = if built || own_only {
+        tests_uses(test_uses)
+    } else {
+        test_uses.clone()
+    };
+    if own_only {
+        uses.remove("test-suite");
+    }
+    for (k, v) in &suite.uses {
+        if !k.starts_with("device:") && !k.starts_with("llm:") {
+            let have = uses.entry(k.clone()).or_insert(0);
+            *have = (*have).max(*v);
+        }
+    }
+    uses
+}
+
 /// `MASON_HELD`: the classes a command already holds, so that one which would
 /// queue for the same class (`mason run --needs`) can tell it need not.
 pub(crate) fn held_text(uses: &std::collections::BTreeMap<String, u32>) -> String {
@@ -4134,17 +4163,7 @@ impl TestChecks {
                     suite.command =
                         crate::suites::with_cargo_only_for(&suite.command, only.as_deref());
                 }
-                let mut uses = if suite.build.is_some() {
-                    tests_uses(&self.slots.test_uses)
-                } else {
-                    self.slots.test_uses.clone()
-                };
-                for (k, v) in &suite.uses {
-                    if !k.starts_with("device:") && !k.starts_with("llm:") {
-                        let have = uses.entry(k.clone()).or_insert(0);
-                        *have = (*have).max(*v);
-                    }
-                }
+                let mut uses = check_uses(&self.slots.test_uses, &suite, suite.build.is_some());
                 // A run filtered to named tests is short: it takes the small lane when the definition
                 // declares one, so it does not queue behind a full run.
                 if (small && suite.command != before) || kind.is_some() {
@@ -11572,6 +11591,50 @@ mod tests {
         let def = def_with("[resource.test-suite]\ncount = 2\n");
         let u = small_lane(&def, uses_of(&[("test-suite", 1)]));
         assert_eq!(u, uses_of(&[("test-suite", 1)]));
+    }
+
+    fn check_suite(uses: Option<&[(&str, u32)]>) -> mason_testing::Suite {
+        let mut s = mason_testing::Suite::new("s", "x", mason_testing::ParserKind::Tap);
+        if let Some(u) = uses {
+            s.uses = uses_of(u);
+            s.uses_declared = true;
+        }
+        s
+    }
+
+    #[test]
+    fn a_checks_suite_asks_for_what_it_declares() {
+        let step = uses_of(&[("compile", 1), ("test-suite", 1), ("disk", 1)]);
+        let ask = |u, built| check_uses(&step, &check_suite(u), built);
+        // Declared empty or compile-only: neither the step's test-suite nor its compile.
+        assert_eq!(ask(Some(&[]), false), uses_of(&[("disk", 1)]));
+        assert_eq!(
+            ask(Some(&[("compile", 1)]), false),
+            uses_of(&[("compile", 1), ("disk", 1)])
+        );
+        // A test-suite declarer is as before, with and without a build of its own.
+        assert_eq!(ask(Some(&[("test-suite", 1)]), false), step);
+        assert_eq!(
+            ask(Some(&[("test-suite", 1)]), true),
+            uses_of(&[("test-suite", 1), ("disk", 1)])
+        );
+        // Undeclared falls back to the step's.
+        assert_eq!(ask(None, false), step);
+        assert_eq!(ask(None, true), uses_of(&[("test-suite", 1), ("disk", 1)]));
+    }
+
+    #[test]
+    fn an_explicit_empty_uses_is_declared_and_a_missing_one_is_not() {
+        let def = def_with(
+            "[suite.empty]\ncommand = \"x\"\nparser = \"tap\"\nuses = {}\n\
+             [suite.silent]\ncommand = \"x\"\nparser = \"tap\"\n",
+        );
+        let declared = |n: &str| {
+            let s = def.testing.suites.iter().find(|s| s.name == n);
+            s.unwrap_or_else(|| panic!("no suite {n}")).uses_declared
+        };
+        assert!(declared("empty"));
+        assert!(!declared("silent"));
     }
 
     #[test]

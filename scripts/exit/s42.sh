@@ -24,7 +24,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 fx=scripts/exit/fixtures/s42
 owner=${USER:-owner}
@@ -143,7 +144,7 @@ echo "   #1 landed, then #2 started and landed: one at a time, in order"
 echo "== 2. a cycle between two issues is not imported, and the alert names it"
 gh_set 2
 m task refresh 0 >/dev/null
-sleep 1
+end=$((SECONDS + 20)); until m alerts | grep '#104 -> #105 -> #104' >/dev/null; do [ $SECONDS -lt $end ] || break; sleep 0.2; done
 [ "$(tasks)" = 3 ] || fail "an issue in a cycle was imported"
 alerts_have '#104 -> #105 -> #104'
 m alerts | grep 'cycle' | sed 's/^/   /' | head -2
@@ -177,7 +178,7 @@ echo "== 4. a canceled blocker keeps the dependent held and raises an alert"
 m pause --mode claims --for 1h >/dev/null
 gh_set 4
 m task refresh 0 >/dev/null
-sleep 1
+end=$((SECONDS + 20)); until m alerts | grep 'was canceled' >/dev/null; do [ $SECONDS -lt $end ] || break; sleep 0.2; done
 [ "$(state_of "$c")" = canceled ] || fail "closing issue 108 on GitHub did not cancel task #$c ($(state_of "$c"))"
 shows "$l" 'held'
 shows "$l" "blocked by #$c"

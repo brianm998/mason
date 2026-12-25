@@ -441,6 +441,7 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k("remote_runs.overflow", "runs", Bool, "true", Plain, Live),
     k("remote_runs.test_env.*", "runs", Str, "null", Plain, Live),
     // -- Services
     k("host.kind", "services", Str, "null", Plain, Live),
