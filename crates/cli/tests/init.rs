@@ -65,12 +65,13 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 impl Fixture {
-    /// The process PATH with the stub agents first. `init` takes its default agent from PATH,
-    /// so without this a machine that has only `codex` on it gets codex.
-    fn path_with_stubs(&self) -> std::ffi::OsString {
-        let stubs = self._dir.path().join("home/.local/bin");
-        let rest = std::env::var_os("PATH").unwrap_or_default();
-        std::env::join_paths(std::iter::once(stubs).chain(std::env::split_paths(&rest))).unwrap()
+    /// The throwaway agents come before any real `claude` or `codex` of whoever runs the tests.
+    fn path(&self) -> std::ffi::OsString {
+        let mut dirs = vec![self._dir.path().join("home/.local/bin")];
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::join_paths(dirs).unwrap()
     }
     fn mason(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_mason"))
@@ -84,7 +85,7 @@ impl Fixture {
             .current_dir(&self.repo)
             .stdin(std::process::Stdio::null())
             .env("HOME", self._dir.path().join("home"))
-            .env("PATH", self.path_with_stubs())
+            .env("PATH", self.path())
             .output()
             .unwrap()
     }
@@ -102,7 +103,7 @@ impl Fixture {
             .stdin(std::process::Stdio::null())
             .env_remove("GITHUB_TOKEN")
             .env("HOME", self._dir.path().join("home"))
-            .env("PATH", self.path_with_stubs())
+            .env("PATH", self.path())
             .env("MASON_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()
@@ -300,6 +301,9 @@ fn sessions_alerts_none_and_the_landing_flag_are_applied() {
         "--no-prove",
         "--suites",
         "skip",
+        // The default agent is the first CLI on PATH; codex writes no resources.toml.
+        "--agent",
+        "claude",
         "--sessions",
         "4",
         "--alerts",

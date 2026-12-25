@@ -862,15 +862,34 @@ impl ReleaseProvider for GitHubRelease {
     }
 
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
+        let done = self.rerun_reporting(run)?;
+        match done.refused.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(done.run),
+        }
+    }
+
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
         let r = Run::parse(run)?;
+        let mut accepted = false;
+        let mut refused = vec![];
         for s in self.seen(&r)? {
-            if self.end_of_seen(&s) == Some(RunEnd::Failed) {
-                if let Some(x) = &s.run {
-                    self.gh.rerun_failed(x.id)?;
-                }
+            if self.end_of_seen(&s) != Some(RunEnd::Failed) {
+                continue;
+            }
+            let Some(x) = &s.run else { continue };
+            match self.gh.rerun_failed(x.id) {
+                Ok(()) => accepted = true,
+                // One is running already: the others are still asked for, and this is told.
+                Err(e) if accepted => refused.push((s.wf.file.clone(), e)),
+                Err(e) => return Err(e),
             }
         }
-        Ok(run.clone())
+        Ok(Rerun {
+            run: run.clone(),
+            accepted,
+            refused,
+        })
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {

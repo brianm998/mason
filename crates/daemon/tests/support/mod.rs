@@ -928,6 +928,7 @@ impl Scratch {
         self.prefetch();
         let mut c = self.config();
         f(&mut c);
+        git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
