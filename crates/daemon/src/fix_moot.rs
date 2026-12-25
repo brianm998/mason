@@ -162,6 +162,8 @@ fn deleted_at(repo: &Path, base: &str, tip: &str, path: &str) -> Option<String> 
             "--first-parent",
             "--diff-merges=first-parent",
             "--diff-filter=D",
+            // `--diff-merges` alone would print the patch after the hash.
+            "--no-patch",
             "--format=%H",
             &format!("{base}..{tip}"),
             "--",
