@@ -877,9 +877,12 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
 
 /// The host as the card reads it: without the workflows `[watch.ci] exclude` names, so they
 /// colour nothing and are never rerun (task 3819). The release gate reads the host itself.
+/// A commit's runs are asked for once a reading: finding the newest commit with CI of its own
+/// reads the same set the card is then folded from.
 struct WithoutExcluded<'a> {
     inner: &'a dyn Source,
     rules: &'a rules::Rules,
+    asked: std::cell::RefCell<BTreeMap<String, Vec<CommitRun>>>,
 }
 
 impl Source for WithoutExcluded<'_> {
@@ -896,8 +899,12 @@ impl Source for WithoutExcluded<'_> {
         self.inner.annotations(job)
     }
     fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        if let Some(set) = self.asked.borrow().get(sha) {
+            return Ok(set.clone());
+        }
         let mut set = self.inner.commit_runs(sha)?;
         set.retain(|c| !self.rules.excluded(&c.workflow));
+        self.asked.borrow_mut().insert(sha.into(), set.clone());
         Ok(set)
     }
     fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
@@ -957,6 +964,7 @@ fn read_card(
     let src = WithoutExcluded {
         inner: src,
         rules: r,
+        asked: Default::default(),
     };
     let src: &dyn Source = &src;
     // An excluded full run is left out too; push runs stay, to count how far behind it is.
