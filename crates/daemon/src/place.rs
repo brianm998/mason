@@ -115,6 +115,8 @@ pub struct Facts {
     pub global: Mode,
     /// The project's `[remote_runs] runs_on`; `None` when the project has no `[remote_runs]`.
     pub project_runs_on: Option<String>,
+    /// The project's `[remote_runs] overflow`; see [`Facts::overflow_off`].
+    pub overflow: bool,
     /// `remote = false` on the suite keeps it here.
     pub suite_remote: bool,
     /// `github = false` on the suite rules GitHub out: a node or this machine only (#1993).
@@ -316,6 +318,18 @@ impl LocalLoad {
         None
     }
 
+    /// What a run that stays here although this machine is overloaded waits for.
+    pub fn waits_for(&self) -> String {
+        if self.held.is_some() {
+            "the hold to end".into()
+        } else if let Some(x) = &self.exclusive_waiting {
+            format!("the exclusive request ({x}) to finish")
+        } else {
+            let names: Vec<&str> = self.free.keys().map(String::as_str).collect();
+            format!("a {} slot", names.join("/"))
+        }
+    }
+
     /// Whether a run can start here now (#833): no hold is active and, when slots are named, one
     /// of them is free.
     pub fn has_room(&self) -> bool {
@@ -498,6 +512,7 @@ impl Facts {
             project: None,
             global,
             project_runs_on: Some("ubuntu-latest".into()),
+            overflow: true,
             suite_remote: true,
             suite_github: true,
             suite_github_only: false,
@@ -515,6 +530,12 @@ impl Facts {
             workflow_edit_unapproved: false,
             host_os: crate::nodes::host_os(),
         }
+    }
+
+    /// Is this a `favor-local` run of a project that says `overflow = false`? Then this
+    /// machine's load never sends it to GitHub.
+    pub fn overflow_off(&self) -> bool {
+        !self.overflow && self.effective().0 == Mode::FavorLocal
     }
 
     /// The mode in force and the level that set it: task, then project, then global.
@@ -709,6 +730,10 @@ pub fn balance(mode: Mode, f: &Facts, runs_on: &str, from: Source) -> Place {
             };
             match sp.load.overloaded(sp.spill_after_ms) {
                 None => local(sp.load.room_text()),
+                Some(why) if f.overflow_off() => local(format!(
+                    "{why}; overflow to GitHub is off, so it waits here for {}",
+                    sp.load.waits_for()
+                )),
                 Some(why) if sp.github_room => Place::GitHub {
                     runs_on: runs_on.to_string(),
                     from,
@@ -1410,7 +1435,10 @@ fn decide_with_nodes(f: &Facts, mode: Mode, from: Source) -> Place {
             };
             match sp.load.overloaded(sp.spill_after_ms) {
                 None => local(sp.load.room_text()),
-                Some(why) => match (f.prefer_github && sp.github_room, github(String::new())) {
+                Some(why) => match (
+                    f.prefer_github && sp.github_room && !f.overflow_off(),
+                    github(String::new()),
+                ) {
                     (true, Some(g)) => match g {
                         Place::GitHub { runs_on, from, .. } => Place::GitHub {
                             runs_on,
@@ -1706,6 +1734,14 @@ pub fn global_placement(d: &Daemon) -> mason_protocol::Placement {
     }
 }
 
+/// The project's `[remote_runs] overflow`; `true` without the section.
+fn overflow_of(d: &Daemon, project: &str) -> bool {
+    d.project_id_by_name(project)
+        .and_then(|p| d.project(p))
+        .and_then(|p| p.services.remote.as_ref().map(|r| r.overflow))
+        .unwrap_or(true)
+}
+
 fn has_remote(d: &Daemon, project: &str) -> bool {
     d.project_id_by_name(project)
         .and_then(|p| d.project(p))
@@ -1738,6 +1774,7 @@ pub fn plain_place(d: &Daemon, project: &str, task: Option<u64>) -> Place {
     f.project_runs_on = pid
         .and_then(|p| d.project(p))
         .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone()));
+    f.overflow = overflow_of(d, project);
     let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, None);
     f.nodes = nodes;
     f.prefer_github = prefer_github;
@@ -1796,6 +1833,9 @@ pub fn effective_line(d: &Daemon, task: u64) -> Value {
             format!("runs on: favor-remote, a node first ({label})")
         }
         Mode::Remote => format!("runs on: GitHub ({label})"),
+        Mode::FavorLocal if project.as_deref().is_some_and(|p| !overflow_of(d, p)) => {
+            format!("runs on: favor-local, this Mac first; overflow to GitHub is off ({label})")
+        }
         Mode::FavorLocal => format!("runs on: favor-local, this Mac first ({label})"),
         Mode::FavorRemote => format!("runs on: favor-remote, GitHub first ({label})"),
     };
@@ -1833,6 +1873,7 @@ pub fn facts_for(
         project_runs_on: pid
             .and_then(|p| d.project(p))
             .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone())),
+        overflow: overflow_of(d, project),
         suite_remote: suite.remote,
         suite_github: suite.github,
         suite_github_only: suite.github_only,
@@ -2140,8 +2181,12 @@ pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
         return None;
     }
     let Place::Local { from, .. } = place else {
-        return Some(place.clone());
+        // With overflow turned off since, an earlier move to GitHub does not stand.
+        return (!(f.overflow_off() && place.is_github())).then(|| place.clone());
     };
+    if f.overflow_off() {
+        return Some(place.clone());
+    }
     if !f.suite_github {
         return None;
     }
@@ -2398,10 +2443,11 @@ fn batch_suite_target(
 ) -> Option<(Option<String>, String)> {
     use crate::batch_suite::RedKind;
     let red = red.filter(|r| r.kind != RedKind::Mac);
-    if red.is_some_and(|r| r.kind == RedKind::Github) {
-        return Some((None, "GitHub".into()));
-    }
     let f = facts_for(d, project, None, suite);
+    if red.is_some_and(|r| r.kind == RedKind::Github) {
+        // With overflow off the rerun is placed afresh: GitHub only if the suite needs it.
+        return (!f.overflow_off()).then(|| (None, "GitHub".into()));
+    }
     if shared_stay(&f).is_some() || f.suite_github_only {
         return None;
     }
@@ -2788,6 +2834,107 @@ mod tests {
     fn pickup_median_of_the_last_runs() {
         assert_eq!(crate::remote::median_pickup(&[]), None);
         assert_eq!(crate::remote::median_pickup(&[500, 10, 30]), Some(30));
+    }
+
+    /// `overflow = false`: no load of this machine sends a `favor-local` run to GitHub.
+    #[test]
+    fn with_overflow_off_every_load_stays_here() {
+        let exclusive = LocalLoad {
+            exclusive_waiting: Some("gate".into()),
+            ..load(None, 2, 0, 0)
+        };
+        let rows = [
+            (load(Some("held for heat (die 99 °C)"), 2, 0, 0), "the hold to end"),
+            (load(Some("held for CPU (100% busy, limit 85%)"), 2, 0, 0), "the hold to end"),
+            (load(None, 0, 3, 5), "a compile slot"),
+            (load(None, 1, 1, 121), "a compile slot"),
+            (exclusive, "the exclusive request (gate) to finish"),
+        ];
+        for (l, waits) in rows {
+            let on = favor_local(l, true);
+            assert!(decide(&on).is_github(), "{:?}", decide(&on));
+            let off = Facts {
+                overflow: false,
+                ..on
+            };
+            let p = decide(&off);
+            assert!(!p.is_off_machine(), "{p:?}");
+            let t = p.text();
+            assert!(
+                t.contains("overflow to GitHub is off") && t.contains(waits),
+                "{t}"
+            );
+            for p in [in_held_slot(&off), landing_here(&off)].into_iter().flatten() {
+                assert!(!p.is_off_machine(), "{p:?}");
+            }
+        }
+        // The setting is `favor-local`'s only.
+        let remote = Facts {
+            task: Some(Mode::Remote),
+            overflow: false,
+            ..favor_local(load(None, 2, 0, 0), true)
+        };
+        assert!(decide(&remote).is_github());
+    }
+
+    #[test]
+    fn with_overflow_off_github_still_takes_what_only_it_can() {
+        let off = || Facts {
+            overflow: false,
+            host_os: crate::nodes::Os::Macos,
+            ..favor_local(load(Some("held for heat (die 99 °C)"), 0, 3, 500), true)
+        };
+        let only = Facts {
+            suite_github_only: true,
+            ..off()
+        };
+        assert!(decide(&only).is_github());
+        for label in ["windows-2022", "ubuntu-latest"] {
+            let f = Facts {
+                suite_runs_on: Some(label.into()),
+                ..off()
+            };
+            assert!(decide(&f).is_github(), "{label}: {:?}", decide(&f));
+        }
+        let mac = Facts {
+            suite_runs_on: Some("macos-latest".into()),
+            ..off()
+        };
+        assert!(!decide(&mac).is_off_machine(), "{:?}", decide(&mac));
+        // A node with room still takes it, even where GitHub is preferred.
+        for prefer_github in [false, true] {
+            let f = Facts {
+                nodes: vec![room("marmot", 2, true, None)],
+                prefer_github,
+                ..off()
+            };
+            assert!(
+                matches!(decide(&f), Place::Node { ref name, .. } if name == "marmot"),
+                "{:?}",
+                decide(&f)
+            );
+        }
+    }
+
+    #[test]
+    fn with_overflow_off_a_waiting_run_is_not_moved_to_github() {
+        let here = Place::Local {
+            why: "favor-local, 1 compile slot free".into(),
+            from: Source::Task,
+        };
+        let placed_at = 1_000_000;
+        let held = favor_local(load(Some("held for heat (die 99 °C)"), 0, 1, 0), true);
+        let off = Facts {
+            overflow: false,
+            ..held.clone()
+        };
+        let now = placed_at + 130_000;
+        let prev = (here.clone(), placed_at);
+        let moved = keep_or_move(&prev, now, &held).expect("placed");
+        assert!(moved.is_github(), "{moved:?}");
+        assert_eq!(keep_or_move(&prev, now, &off), Some(here));
+        // A move made before the setting was turned off is decided afresh.
+        assert_eq!(keep_or_move(&(moved, placed_at), now, &off), None);
     }
 
     /// #832: the pure favor-local table.

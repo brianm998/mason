@@ -11,9 +11,12 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import mason.monitor.GRect
+import mason.monitor.GraphEdgePath
 import mason.monitor.Motion
 import mason.monitor.TaskGraphGeometry
 import mason.v1.GraphEdge
@@ -32,6 +35,9 @@ private fun at(target: Offset) = Animatable(target, Offset.VectorConverter)
  * edges so that they stay together. [update] takes each pushed view; what it cannot animate (the first
  * view, another project, the first view of a new connection, another card size or orientation, motion
  * off, too many cards moving) is replaced at once, in the same frame.
+ *
+ * This source folder is compiled into the desktop app and into the Android app (#3764), each against
+ * its own Compose, so it uses only what both have.
  */
 internal class GraphMotion {
     private val cards = LinkedHashMap<Long, GraphCardMotion>()
@@ -123,6 +129,15 @@ internal class GraphMotion {
     }
 
     fun alpha(id: Long): Float = cards[id]?.alpha?.value ?: 0f
+
+    /**
+     * The paths to draw now, the leaving cards' edges included, over the cards as shown, grouped by
+     * opacity: an edge is as faint as the fainter of its cards. Read it in a draw phase.
+     */
+    fun edgesByAlpha(edges: List<GraphEdge>, g: TaskGraphGeometry): Map<Float, List<GraphEdgePath>> {
+        val rects = rects(g)
+        return (leavingEdges + edges).groupBy { minOf(alpha(it.from), alpha(it.to)) }.mapValues { g.edges(it.value, rects) }
+    }
 }
 
 /**
@@ -153,6 +168,13 @@ internal fun glide(holder: GraphMotion, x: Double, y: Double): Modifier {
     val position = remember(holder.snaps) { at(target) }
     LaunchedEffect(position, target) { if (position.value != target) position.animateTo(target, holder.moveSpec) }
     return Modifier.offset { IntOffset(position.value.x.dp.roundToPx(), position.value.y.dp.roundToPx()) }
+}
+
+/** Takes every pointer event before the children see it: for a card on its way out. */
+internal fun Modifier.noInput() = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+    }
 }
 
 /** [keys] made unique: a repeated one is told apart by how often it came before. */
