@@ -44,6 +44,11 @@ fn agent_retry_message_is_not_an_owner_decision() {
     // Nothing may start and use up the note before it is read.
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let t = file_task(&d, "Retried by its agent");
+    d.emit(EventKind::Admitted {
+        task: t,
+        entry: None,
+    })
+    .unwrap();
     d.emit(EventKind::StepFailed {
         task: t,
         reason: "stopped".into(),
