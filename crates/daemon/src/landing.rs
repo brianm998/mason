@@ -18152,7 +18152,7 @@ impl Runner {
                     .collect::<Vec<_>>(),
             );
             let run_filter = format!(
-                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}{focus_tag}",
+                "split{}|alone={:?}|mapped={:?}|failed={}|narrow={}{focus_tag}{restarted}",
                 if lint_only { "|lint-only" } else { "" },
                 alone,
                 mapped,
