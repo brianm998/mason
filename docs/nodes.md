@@ -803,6 +803,8 @@ mode = "remote"      # or "favor-remote", "favor-local", "local"
 - Baseline runs, and landing's lint tier and build floor unless the definition sends them away,
   still run on the coordinator.
 - A project with `[remote_runs]` keeps using `[remote_runs] mode`, which wins over `[placement]`.
+- `[remote_runs] overflow = false` keeps a `favor-local` run here when this machine is busy or held,
+  instead of sending it to GitHub; a node may still take it (decision 0809).
 
 ## What a suite needs
 
