@@ -73,6 +73,50 @@ fn kept_for_the_owner(c: &Ctx) -> bool {
     kept
 }
 
+/// What the second attempt runs on: the three `attempt_b_*` settings as they were when its
+/// round began.
+#[derive(Default)]
+struct Own {
+    account: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+const OWN_FILE: &str = "own.json";
+
+impl Own {
+    /// Read at the round's first start and kept: a restart must find the session it started.
+    fn of(c: &Ctx) -> Own {
+        let file = alt_dir(c).join(OWN_FILE);
+        if let Some(v) = std::fs::read(&file)
+            .ok()
+            .and_then(|t| serde_json::from_slice::<Value>(&t).ok())
+        {
+            let s = |k: &str| v[k].as_str().map(String::from);
+            return Own {
+                account: s("account"),
+                model: s("model"),
+                effort: s("effort"),
+            };
+        }
+        let agent = c.project.agent();
+        Own {
+            account: agent.attempt_b_account,
+            model: agent.attempt_b_model,
+            effort: agent.attempt_b_effort,
+        }
+    }
+
+    fn keep(&self, c: &Ctx) -> std::io::Result<()> {
+        let v = serde_json::json!({
+            "account": self.account,
+            "model": self.model,
+            "effort": self.effort,
+        });
+        std::fs::write(alt_dir(c).join(OWN_FILE), v.to_string())
+    }
+}
+
 /// Make the second attempt's worktree. `None`, and a single session runs, when it cannot be.
 pub(super) fn open(c: &Ctx) -> Option<Ctx> {
     let (wt, branch) = places(c)?;
@@ -122,13 +166,51 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
         discard(c);
         return None;
     }
+    let own = Own::of(c);
+    if let Err(e) = own.keep(c) {
+        tracing::warn!(task = c.task.0, "no second develop attempt: {e}");
+        discard(c);
+        return None;
+    }
+    let mut project = c.project.clone();
+    if let Some(name) = &own.account {
+        if !c.d.accounts.iter().any(|a| &a.name == name) {
+            tracing::warn!(
+                task = c.task.0,
+                "no second develop attempt, one session runs: `attempt_b_account` {name:?} is not in providers.toml"
+            );
+            discard(c);
+            return None;
+        }
+        project.account = name.clone();
+    }
+    let provider = super::project_provider(&c.d, &project);
+    let mut res = c.res.clone();
+    if project.account != c.project.account {
+        // A named account with no model uses its provider's own tier mapping.
+        res.model = None;
+        if provider != c.provider() {
+            res.effort = None;
+        }
+    }
+    // Named for the second attempt, so it goes in after the drop above.
+    let effort = own.effort.filter(|e| {
+        let takes = crate::tiermap::effort_levels(provider).contains(e);
+        if !takes {
+            tracing::warn!(task = c.task.0, "{} does not take the effort {e}", provider.name());
+        }
+        takes
+    });
+    let model = own
+        .model
+        .filter(|m| mason_adapter_api::foreign_model(provider.name(), m).is_none());
     Some(Ctx {
         d: c.d.clone(),
         task: c.task,
         run: c.run,
         state: c.state,
         attempt: c.attempt,
-        project: c.project.clone(),
+        project,
         live_noted: Default::default(),
         project_id: c.project_id,
         title: c.title.clone(),
@@ -138,7 +220,10 @@ pub(super) fn open(c: &Ctx) -> Option<Ctx> {
         branch,
         def: c.def.clone(),
         step: c.step.clone(),
-        res: c.res.clone(),
+        res,
+        own_model: model,
+        own_effort: effort,
+        ran: Default::default(),
         lease: Default::default(),
         agent_wait: Default::default(),
         cause: Default::default(),
@@ -179,16 +264,33 @@ fn discard(c: &Ctx) {
     let _ = std::fs::remove_file(other.join(format!("accepted-r{}.json", c.run.0)));
     let _ = std::fs::remove_file(other.join(format!("replies-r{}.jsonl", c.run.0)));
     attempts::drop_verdict(&c.task_dir(), c.run.0, "b");
+    attempts::drop_ran(&c.task_dir(), c.run.0, "a");
+    attempts::drop_ran(&c.task_dir(), c.run.0, "b");
+    let _ = std::fs::remove_file(other.join(OWN_FILE));
     let _ = std::fs::remove_file(owner);
 }
 
 /// The second attempt's session slot. It waits only while `wanted`: a second session is worth
 /// starting only beside the first, within the account's limits.
 pub(super) fn alt_lease(c: &Ctx, wanted: &dyn Fn() -> bool) -> bool {
-    if !matches!(
-        crate::holds::gate(&c.d, &c.project.account, c.task.0),
-        crate::holds::Gate::Open
-    ) {
+    let gate = crate::holds::gate(&c.d, &c.project.account, c.task.0);
+    if gate != crate::holds::Gate::Open {
+        // Never another account instead: the comparison would be wrong. A second account's
+        // probe is not this attempt's to make; on the first's it is the first's claim.
+        let own = c
+            .d
+            .world()
+            .ok()
+            .and_then(|w| w.tasks.get(&c.task).map(|t| c.d.account_of_task(t)))
+            .is_some_and(|first| first != c.project.account);
+        if own && gate == crate::holds::Gate::Probe {
+            crate::holds::session_ended(&c.d, &c.project.account, c.task.0, true);
+        }
+        tracing::info!(
+            task = c.task.0,
+            "the second develop attempt does not start: account {} is held",
+            c.project.account
+        );
         return false;
     }
     let needs = crate::sched::needs_of(&c.step.uses, Some(&c.project.account));
@@ -285,6 +387,7 @@ fn verdict_of(c: &Ctx, a: &Attempt) -> Verdict {
         finished_ms: k.map_or(0, |k| k.finished_ms),
         patch: k.map_or_else(String::new, |k| k.patch.clone()),
         tokens: c.spent.load(Ordering::SeqCst),
+        ran: c.ran.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         proposals: a.session.report.proposals.clone(),
     }
 }
@@ -309,6 +412,7 @@ fn session_of(v: &Verdict) -> Session {
 /// An attempt judged before a restart.
 fn judged(c: &Ctx, v: Verdict) -> Attempt {
     c.spent.store(v.tokens, Ordering::SeqCst);
+    *c.ran.lock().unwrap_or_else(|e| e.into_inner()) = v.ran.clone();
     Attempt {
         session: session_of(&v),
         candidate: v.submission.is_some().then_some(Candidate {
@@ -500,7 +604,8 @@ fn file_lost(c: &Ctx, proposals: &[serde_json::Value], dir: &Path) {
 
 /// Run both attempts, keep one, and conclude the step with it. `resumed`: the round began
 /// before a restart.
-pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, resumed: bool) {
+/// `prompt_b` is the step's prompt as attempt B's provider reads it.
+pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, prompt_b: &str, resumed: bool) {
     let dir = c.task_dir();
     if resumed {
         let session = mason_adapters::hosted::adoptable_invocation(
@@ -516,7 +621,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, resumed: bool) {
     let a_done = AtomicBool::new(restored.is_some());
     let over = AtomicBool::new(false);
     let prompt_a = format!("{}\n\n{NOTE_A}", input.prompt);
-    let prompt_b = format!("{}\n\n{}", input.prompt, note_b(c));
+    let prompt_b = format!("{prompt_b}\n\n{}", note_b(c));
     let (a, b) = std::thread::scope(|s| {
         s.spawn(|| stop_when_over(c, &over));
         let _over = super::SetOnDrop(&over);
@@ -570,6 +675,7 @@ pub(super) fn run(c: &Ctx, alt: Ctx, input: &SessionInput, resumed: bool) {
             submitted: submitted(&x.session.report),
             green: x.candidate.as_ref().is_some_and(|k| k.green),
             tokens: ctx.spent.load(Ordering::SeqCst),
+            ran: ctx.ran.lock().unwrap_or_else(|e| e.into_inner()).clone(),
         })
         .collect();
     // The first green attempt; with none, A's submission if it has one, else B's, else
