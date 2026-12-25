@@ -623,7 +623,7 @@ android_reason = "The phone's own Landing screen still lists tasks as lines and 
 platform_reason = "The Android phone's Landing screen still lists tasks as lines; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
 
 [feature.project-view]
-description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is green, yellow or red by health while the project is active and plain with a grey control band when paused or idle; a top-bar button opens it"
+description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is red or yellow by health whether or not the project is active, else green while active and plain when paused or idle, and the control band is grey when paused or idle; a failed or unconfirmed release build is named with its reason and time (also while the next build runs) until a later build is ready or the owner discards it; a top-bar button opens it"
 swift = "done"
 compose = "done"
 ios = "todo"
@@ -1412,7 +1412,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.releases-page]
-description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
+description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording (ready builds only), a line for a failed or unconfirmed build saying what was and was not uploaded, which opens the build and also marks the sidebar row's dot, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
 swift = "done"
 compose = "done"
 ios = "done"

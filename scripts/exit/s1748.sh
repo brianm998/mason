@@ -88,6 +88,7 @@ token = "env:FAKE_GITHUB_TOKEN"
 interval_s = 300
 # Imports start proposed by default (since b14ad6a); the cap is on work taken in.
 import_as = "queued"
+owner_logins = ["$owner"]
 TOML
 export FAKE_GITHUB_TOKEN=recorded-test-token
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --owner "$owner" 2>>"$root/masond.log" &

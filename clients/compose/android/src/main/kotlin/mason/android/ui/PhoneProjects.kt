@@ -62,7 +62,7 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
         for (p in cards) {
             val c = p.content
             val bg = projectBackground(c.tone).let { if (it == Color.Unspecified) MaterialTheme.colorScheme.surface else it }
-            val band = if (c.tone == ProjectCardTone.INACTIVE) MaterialTheme.colorScheme.surfaceVariant else bg
+            val band = if (c.active) bg else MaterialTheme.colorScheme.surfaceVariant
             Surface(color = bg, shape = MaterialTheme.shapes.medium, tonalElevation = 1.dp, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.fillMaxWidth().testTag(p.tag)) {
                     Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -72,7 +72,11 @@ fun ProjectsPage(model: MonitorModel, onOpen: (Page) -> Unit) {
                             style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold,
                         )
                         if (c.problems.isNotEmpty()) PhoneProblemRows(model, c, onOpen)
-                        else if (c.healthLine.isNotEmpty()) Text(c.healthLine, style = MaterialTheme.typography.bodyMedium)
+                        else if (c.healthLine.isNotEmpty()) Text(
+                            c.healthLine,
+                            Modifier.clickable { Page.from(c.healthOpen)?.let(onOpen) }.testTag("project-card:health:${c.project}"),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             for (t in c.tiles) {
                                 Surface(
