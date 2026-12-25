@@ -79,3 +79,18 @@ fn a_project_that_denies_codex_never_runs_on_it() {
     // codex has the better priority, yet the denied adapter is not a candidate.
     assert_eq!(d.chosen_account(t).as_deref(), Some("claude"));
 }
+
+#[test]
+fn a_project_that_names_codex_runs_on_it_while_claude_has_the_better_priority() {
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    project(&s, "provider = \"codex\"", false);
+    let swapped = PROVIDERS
+        .replace("priority = 9", "priority = 5")
+        .replace("priority = 1", "priority = 9")
+        .replace("priority = 5", "priority = 1");
+    std::fs::write(s.config_dir.join("providers.toml"), swapped).unwrap();
+    let d = s.start();
+    let t = file_task(&d, "Run on the preferred codex");
+    wait_state(&d, t, State::Landed, 180);
+    assert_eq!(d.chosen_account(t).as_deref(), Some("codex"));
+}

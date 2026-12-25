@@ -79,7 +79,11 @@ fn projects_view_lists_a_red_base_and_a_failed_release_together() {
     assert_eq!(kinds, ["red_base", "release_failed"], "{h:?}");
     assert_eq!(h.line, "The base branch is red", "old clients read the worst");
     assert_eq!(h.problems[0].line, h.line);
-    assert_eq!(h.problems[1].line, "The latest release build failed");
+    assert!(
+        h.problems[1].line.starts_with("scratch app 1.0.0 build 1 failed: build failed ("),
+        "{h:?}"
+    );
+    assert!(h.problems[1].open.starts_with("mason://release/"), "{h:?}");
     assert!(h.problems[1].key.starts_with("release:scratch:"), "{h:?}");
     // The fix task does not exist in the world, so nobody is on either problem yet.
     assert!(h.problems.iter().all(|p| p.fix_state == "none"), "{h:?}");

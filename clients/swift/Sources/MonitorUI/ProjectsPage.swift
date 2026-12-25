@@ -6,7 +6,7 @@ import MonitorCore
 import SwiftUI
 
 extension Theme {
-    /// The card's background: the plain surface when not active, else the health colour.
+    /// The card's background: the health colour, or the plain surface for a quiet inactive card.
     func projectBackground(_ t: ProjectCardTone) -> Color {
         switch t {
         case .inactive: return surface
@@ -17,8 +17,8 @@ extension Theme {
     }
 
     /// The controls band: grey when not active, else the card's own colour.
-    func projectBand(_ t: ProjectCardTone) -> Color {
-        t == .inactive ? projectInactive : projectBackground(t)
+    func projectBand(_ t: ProjectCardTone, active: Bool) -> Color {
+        active ? projectBackground(t) : projectInactive
     }
 }
 
@@ -112,7 +112,7 @@ struct ProjectCardView: View {
                 controls
                     .padding(theme.spacing)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(theme.projectBand(c.tone))
+                    .background(theme.projectBand(c.tone, active: c.active))
                     .reportFrame("band")
             }
         }

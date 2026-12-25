@@ -132,6 +132,14 @@ fn tamper(s: &Scratch, what: Tamper) {
     }
 }
 
+/// Daemon `pid` is meant to die, so its death must not fail a wait. `wait_for` looks at its
+/// condition first and for dead daemons second: a crash between the two looks ended the wait for
+/// that very crash with "the test daemon exited while waiting" (#3941). Every wait below looks at
+/// the child itself.
+fn expect_exit(pid: u32) {
+    DAEMONS.with(|d| d.borrow_mut().retain(|p| *p != pid));
+}
+
 fn scenario(crash_at: &str, what: Tamper) -> Counts {
     let s = Scratch::new("true", script());
     s.write_project("scratch", "true", &host_section(&s, false, false));
@@ -159,6 +167,7 @@ fn scenario(crash_at: &str, what: Tamper) -> Counts {
     );
     sh(&s.repo, &["fetch", "-q", "origin"]);
     let mut first = s.masond(&[], &[("MASON_CRASH_AT", crash_at)]);
+    expect_exit(first.child.id());
     wait_for("the daemon to answer", 60, || {
         first.child.try_wait().ok().flatten().is_some()
             || s.mason(&["status", "--json"]).status.success()
@@ -220,6 +229,32 @@ fn scenario(crash_at: &str, what: Tamper) -> Counts {
         landed: batches.iter().filter(|b| b.phase == "landed").count(),
         notes: batches.iter().map(|b| b.note.clone()).collect(),
     }
+}
+
+#[test]
+fn a_wait_for_the_injected_crash_is_not_failed_by_the_crash() {
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 3"])
+        .spawn()
+        .unwrap();
+    DAEMONS.with(|d| d.borrow_mut().push(child.id()));
+    // Dead and not reaped: what `wait_for` finds when the crash lands between its two looks.
+    while daemon_gone().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    expect_exit(child.id());
+    // The condition sees the crash only after the look for dead daemons at the 20th poll.
+    let mut polls = 0;
+    let done = try_wait("the injected crash", 900, 1, || {
+        polls += 1;
+        if polls > 20 {
+            Poll::Done
+        } else {
+            Poll::Pending
+        }
+    });
+    let _ = child.wait();
+    assert_eq!(done, Ok(()));
 }
 
 #[test]
