@@ -96,6 +96,8 @@ struct MasonIOSApp: App {
             .onOpenURL { url in
                 if session.state == .unpaired { pairing.open(url: url) }
             }
+            // Last, so that the sheets above get it too.
+            .motionEnabled()
         }
         .onChange(of: phase, initial: true) { _, p in
             if p == .active { session.activate(); Task { await push.sendIfChanged() } } else if p == .background { session.deactivate() }

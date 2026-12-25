@@ -144,3 +144,5 @@ mascot_illustration = 96
 # Milliseconds.
 fast = 120
 normal = 220
+# Items changing place (a row moving to another section, a list reordering).
+move = 350

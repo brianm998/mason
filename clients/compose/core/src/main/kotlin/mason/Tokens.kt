@@ -121,4 +121,5 @@ object MasonTokens {
     const val sizeMascotIllustration = 96
     const val motionFast = 120
     const val motionNormal = 220
+    const val motionMove = 350
 }
