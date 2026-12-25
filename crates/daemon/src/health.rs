@@ -53,6 +53,11 @@ fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
         .find(|b| {
             b.finished_at.is_none() && b.tasks.split(',').any(|x| x.trim().parse() == Ok(t.id.0))
         })?;
+    Some(quiet_of(d, p.id.as_str(), &b, now))
+}
+
+/// Since batch `b` last progressed or changed phase.
+fn quiet_of(d: &Daemon, project: &str, b: &mason_store::BatchRow, now: u64) -> u64 {
     let entered = d
         .store
         .batch_phase_rows(b.id)
@@ -64,8 +69,33 @@ fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
         .split(',')
         .filter_map(|x| x.trim().parse().ok())
         .collect();
-    let live = crate::batch_progress::collect(d, p.id.as_str(), b.id, &members, entered, &[]);
-    Some(now.saturating_sub(live.last_progress_ms.max(entered)))
+    let live = crate::batch_progress::collect(d, project, b.id, &members, entered, &[]);
+    now.saturating_sub(live.last_progress_ms.max(entered))
+}
+
+/// The unfinished batches of each project with a landing task, each with those tasks
+/// (`landing` is (project, task)).
+fn open_batches(d: &Daemon, landing: &[(String, u64)], now: u64) -> Vec<health::OpenBatchFact> {
+    let projects: std::collections::BTreeSet<&str> =
+        landing.iter().map(|(p, _)| p.as_str()).collect();
+    let mut out = Vec::new();
+    for project in projects {
+        let tasks: Vec<u64> = landing
+            .iter()
+            .filter(|(p, _)| p == project)
+            .map(|(_, id)| *id)
+            .collect();
+        for b in d.store.batches(Some(project), 50).unwrap_or_default() {
+            if b.finished_at.is_none() {
+                out.push(health::OpenBatchFact {
+                    batch: b.id,
+                    quiet_ms: quiet_of(d, project, &b, now),
+                    tasks: tasks.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Silence of a land step: its own, or the batch's when that is shorter.
@@ -447,6 +477,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .into_iter()
                     .map(|(id, _, age)| (id, age))
                     .collect(),
+                replaced_polls: crate::remote_runs::replaced_polls_of(
+                    &d.cfg.hosts_dir(),
+                    t.id.0,
+                    now,
+                ),
             });
             // A landing's CI time in which jobs completed; only a CI started in this landing
             // state counts.
@@ -559,6 +594,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             x.slot_waits.push((t.id.0, r, ms));
         }
     }
+    x.open_batches = open_batches(d, &landing_ids, now);
     // Free slots: nothing that could start is waiting on a resource, and nothing runs.
     x.free_slots = x.running == 0 && waits.is_empty();
     x.paused = !d.store.pauses(now).unwrap_or_default().is_empty();
