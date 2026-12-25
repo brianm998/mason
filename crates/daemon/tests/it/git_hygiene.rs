@@ -133,3 +133,45 @@ fn planted_hooks_and_config_commands_do_not_run_and_the_registered_ssh_does() {
         .expect("git is given a global config");
     assert!(std::path::Path::new(given).exists(), "{given:?}");
 }
+
+/// Repositories tests create run no automatic maintenance, for the daemon's git and for the
+/// receiving side of a local push; the config the live daemon writes leaves maintenance on.
+#[test]
+fn test_repositories_start_no_git_maintenance_and_the_daemons_config_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("gitconfig");
+    git::write_global_config(&config, &[]).unwrap();
+    let written = std::fs::read_to_string(&config).unwrap();
+    for section in ["[maintenance", "[gc", "[receive"] {
+        assert!(!written.contains(section), "{written}");
+    }
+
+    sh(root, &["init", "-q", "--bare", "-b", "main", "o.git"]);
+    sh(root, &["clone", "-q", "o.git", "repo"]);
+    // The control: a repository made without the test template.
+    std::fs::create_dir(root.join("empty")).unwrap();
+    sh(root, &["init", "-q", "--template=empty", "plain"]);
+
+    let traced = |cwd: &str, trace: &str, args: &[&str]| {
+        let mut c = git::command();
+        c.args(args)
+            .current_dir(root.join(cwd))
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_TRACE2_EVENT", root.join(trace));
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    traced("repo", "quiet", &["commit", "-q", "--allow-empty", "-m", "1"]);
+    traced("repo", "quiet", &["push", "-q", "origin", "HEAD:main"]);
+    traced("repo", "quiet", &["fetch", "-q", "origin"]);
+    traced("repo", "quiet", &["merge", "-q", "origin/main"]);
+    traced("plain", "loud", &["commit", "-q", "--allow-empty", "-m", "1"]);
+
+    let maintenance = "\"maintenance\",\"run\"";
+    let quiet = std::fs::read_to_string(root.join("quiet")).unwrap();
+    assert!(quiet.contains("receive-pack"), "the push is traced: {quiet}");
+    assert!(!quiet.contains(maintenance), "{quiet}");
+    let loud = std::fs::read_to_string(root.join("loud")).unwrap();
+    assert!(loud.contains(maintenance), "the trace shows it: {loud}");
+}

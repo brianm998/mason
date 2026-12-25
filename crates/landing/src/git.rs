@@ -165,8 +165,30 @@ static KEPT_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// and git is pointed there. Call it before the process starts its first daemon. The live
 /// daemon has one lasting data directory and never calls this.
 pub fn keep_global_config() {
+    quiet_test_repos();
     KEPT_CONFIG.get_or_init(|| {
         std::env::temp_dir().join(format!("mason-test-gitconfig-{}", std::process::id()))
+    });
+}
+
+/// For test processes: no automatic maintenance in repositories git creates from now on, by
+/// this process or a child of it (`GIT_TEMPLATE_DIR` puts the setting in each new repository's
+/// own config). The receiving side of a local push reads that; it gets neither `-c` nor
+/// `GIT_CONFIG_COUNT`. The live daemon never calls this: real repositories have no other gc.
+pub fn quiet_test_repos() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let tmp = std::env::temp_dir();
+        let dir = tmp.join("mason-test-git-template");
+        // Written beside the template, not in it: a concurrent `git init` copies all it finds.
+        let new = tmp.join(format!("mason-test-git-config-{}", std::process::id()));
+        let written = std::fs::create_dir_all(dir.join("hooks"))
+            .and_then(|()| std::fs::create_dir_all(dir.join("info")))
+            .and_then(|()| std::fs::write(&new, "[maintenance]\n\tauto = false\n"))
+            .and_then(|()| std::fs::rename(&new, dir.join("config")));
+        if written.is_ok() {
+            std::env::set_var("GIT_TEMPLATE_DIR", &dir);
+        }
     });
 }
 
