@@ -20,7 +20,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -39,6 +40,7 @@ t() {  # LABEL TEST-ARGS...: run cargo tests and show the result line
   out=$(cargo test -q -p mason-adapters "$@" 2>&1) || { echo "$out" >&2; echo "FAILED: $label" >&2; exit 1; }
   echo "   $label: $(echo "$out" | grep 'test result' | sed 's/; finished.*//' | head -1)"
 }
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 t "Codex: run_all (plain, and under a step host), reattach, parser on four fixtures" --test codex
 t "Codex: parser and command unit tests" --lib codex
 t "Jenkins: build_kit on recorded responses" --test jenkins
@@ -51,6 +53,7 @@ echo "$out" | grep -E 'live run|not installed' | sed 's/^/   /'
 cargo test -q -p mason-adapter-api 2>&1 | grep 'test result' | head -1 | sed 's/^/   adapter-api: /'
 cargo test -q -p mason-definition --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/   retry ladder rung: /'
 cargo test -q -p mason-adapters --lib ladder 2>&1 | grep 'test result' | head -1 | sed 's/^/   retry ladder triggers: /'
+fi
 
 echo "== 2. a bare repository over ssh://, and a project whose agent is Codex"
 git init -q --bare -b main "$root/origin.git"
