@@ -837,13 +837,27 @@ fn run_hosted_resuming_unchecked(
             }
         }
     };
+    // A task's run keeps to the slot of this machine its lease holds for it.
+    let kept = place
+        .filter(|(t, _)| {
+            t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot())
+        })
+        .and_then(|(t, suite)| {
+            let task = t.map(|t| t.0);
+            let p = crate::place::in_held_slot(&crate::place::facts_for(
+                d, project, task, suite,
+            ))?;
+            crate::place::note(project, task, &suite.name, "suite", &p);
+            Some(crate::remote::Executor::of_place(p))
+        });
     let pinned = match &cover.pin {
         Some(pin) => Some(super::unrun::pinned_exec(d, project, place, pin)?),
         None => None,
     };
-    let exec = match (pinned, batch, place) {
-        // A rerun sent back to the first run's host goes there or nowhere (#3849).
-        (Some(exec), _, _) => exec,
+    let exec = match (pinned.or(kept), batch, place) {
+        // A rerun sent back to the first run's host (#3849) goes there or nowhere; a task's run
+        // that keeps its slot here stays.
+        (Some(exec), ..) => exec,
         // A landing batch's suite goes to the host that binds it (#3876).
         (None, Some(b), Some((_, suite))) => {
             let red = cover

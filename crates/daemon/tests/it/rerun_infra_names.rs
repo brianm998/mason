@@ -8,7 +8,7 @@
 //! Every claim is read from the call log and the store, never from a clock.
 
 use crate::support;
-use serde_json::Value;
+use mason_core::{State, TaskId, TrustSource};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +52,10 @@ level = "unit"
 
 /// A task whose change makes `known::red` fail. The first `lost` reruns in the change's tree
 /// kill their step host; a later one fails. At the base the test passes.
-fn world(lost: usize, retries: Vec<Duration>) -> (Scratch, Arc<mason_daemon::Daemon>, PathBuf) {
+fn world(
+    lost: usize,
+    retries: Vec<Duration>,
+) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, PathBuf) {
     let commit = serde_json::json!([
         {"sh": "echo x > u.txt && git add -A && git -c user.name=t -c user.email=t@t commit -qm u"},
         {"call": {"tool": "submit_change", "args": {"summary": "u", "head": "$HEAD"}}}
@@ -82,34 +85,28 @@ fn world(lost: usize, retries: Vec<Duration>) -> (Scratch, Arc<mason_daemon::Dae
         c.env_retry = Duration::from_millis(200);
         c.auto_retry_delays = retries;
     });
-    s.mason_ok(&["task", "add", "Add u", "--body", "Create u.txt."]);
-    (s, d, log)
+    let t = file_task_as(&d, "Add u", "Create u.txt.", true, TrustSource::Owner, false);
+    (s, d, t, log)
 }
 
 fn calls(log: &Path, kind: &str) -> usize {
     std::fs::read_to_string(log).map_or(0, |t| t.lines().filter(|l| *l == kind).count())
 }
 
-fn developed(j: &Value) -> usize {
-    j["steps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|st| st["step"] == "develop")
+/// How many develop steps the task has had.
+fn developed(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> usize {
+    let w = d.world().unwrap();
+    w.step_runs
+        .values()
+        .filter(|r| r.task == t && r.name == "develop")
         .count()
-}
-
-/// The suite was not taken for green: the change did not land.
-fn no_green(j: &Value) {
-    assert_ne!(j["status"], "landed", "{j:#}");
 }
 
 #[test]
 fn a_rerun_that_cannot_run_keeps_the_failing_names() {
-    let (s, _d, log) = world(usize::MAX, vec![]);
-    s.wait_task(0, "failed", 120);
-    let j = s.task_json(0);
-    let failure = j["failure"].as_str().unwrap();
+    let (_s, d, t, log) = world(usize::MAX, vec![]);
+    wait_state(&d, t, State::Failed, 120);
+    let failure = d.world().unwrap().tasks[&t].failure.clone().unwrap();
     assert!(
         failure.contains("no result (infrastructure)")
             && failure.contains(RED)
@@ -126,26 +123,31 @@ fn a_rerun_that_cannot_run_keeps_the_failing_names() {
     assert!(first.contains(RED), "{first}");
     // The rerun and its try on the first run's host, each lost twice.
     assert_eq!(calls(&log, "rerun"), 4);
-    assert_eq!(developed(&j), 1, "not charged to the change: {j:#}");
-    no_green(&j);
+    assert_eq!(developed(&d, t), 1, "not charged to the change");
 }
 
 #[test]
 fn the_same_names_in_two_rounds_go_to_develop() {
-    let (s, _d, log) = world(usize::MAX, vec![Duration::from_millis(100)]);
-    wait_for("a second develop step", 120, || {
-        developed(&s.task_json(0)) >= 2
-    });
-    assert!(calls(&log, "first") >= 2);
-    no_green(&s.task_json(0));
+    let (_s, d, t, log) = world(usize::MAX, vec![Duration::from_millis(100)]);
+    wait_for_reporting(
+        "a second develop step",
+        120,
+        || developed(&d, t) >= 2,
+        || describe_task(&d, t),
+    );
+    assert!(calls(&log, "first") >= 2, "it took two rounds");
+    assert_ne!(state_of(&d, t), State::Landed, "never green");
 }
 
 #[test]
 fn a_rerun_that_runs_on_the_first_host_is_judged() {
     // Only the first rerun (lost twice) cannot run: the try on the first host answers.
-    let (s, _d, log) = world(2, vec![]);
-    wait_for("a second develop step", 120, || {
-        developed(&s.task_json(0)) >= 2
-    });
+    let (_s, d, t, log) = world(2, vec![]);
+    wait_for_reporting(
+        "a second develop step",
+        120,
+        || developed(&d, t) >= 2,
+        || describe_task(&d, t),
+    );
     assert_eq!(calls(&log, "first"), 1, "one round was enough");
 }
