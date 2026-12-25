@@ -16,6 +16,7 @@ fn sandbox(s: &Scratch) -> std::sync::Arc<Daemon> {
         bin("mason-adapters", "mason-mcp"),
     );
     s.prefetch();
+    mason_landing::git::keep_global_config();
     Daemon::start(cfg).expect("the sandbox daemon starts")
 }
 
