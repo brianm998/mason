@@ -47,7 +47,7 @@ wait_state() {
     sleep 0.2
   done
 }
-id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/'; }
+id_of() { m task list | grep "$1" | head -1 | sed -E 's/^#?([0-9]+).*/\1/' || true; }
 new_id() { sed -n -E 's/^Filed task #([0-9]+).*/\1/p'; }
 blockers_of() { m task show "$1" --json | python3 -I -c 'import json,sys; print(",".join(str(n) for n in sorted(json.load(sys.stdin).get("blocked_by") or [])))'; }
 show_has() { m task show "$1" | grep -q -- "$2" || { m task show "$1" >&2; fail "task show $1 does not say: $2"; }; }
@@ -107,6 +107,8 @@ kind = "github"
 refine = "off"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
+# Who on the tracker is the owner: --owner is another name space.
+owner_logins = ["$owner"]
 token = "env:FAKE_GITHUB_TOKEN"
 interval_s = 300
 TOML
@@ -161,7 +163,7 @@ echo "== 3. a tracker-imported task: the release survives two polls and lapses w
 G=$root/gh
 printf '[%s,%s]\n' "$(issue 601)" "$(issue 602)" > "$G/issues.json"
 echo '{"602": [601]}' > "$G/deps.json"
-m task refresh 0 >/dev/null; sleep 1
+m task refresh 0 >/dev/null
 t601=$(id_of "Issue 601"); t602=$(id_of "Issue 602")
 [ -n "$t601" ] && [ -n "$t602" ] || fail "the issues were not imported"
 [ "$(blockers_of "$t602")" = "$t601" ] || fail "602's task is blocked by $(blockers_of "$t602"), not $t601"
@@ -169,14 +171,14 @@ show_has "$t602" "from GitHub"
 m task unblock "$t602" --all >/dev/null
 [ -z "$(blockers_of "$t602")" ] || fail "the release did not hold"
 for i in 1 2; do
-  m task refresh 0 >/dev/null; sleep 1
+  m task refresh 0 >/dev/null
   [ -z "$(blockers_of "$t602")" ] || fail "poll $i put the released blocker back"
 done
 echo '{"602": []}' > "$G/deps.json"
-m task refresh 0 >/dev/null; sleep 1
+m task refresh 0 >/dev/null
 [ -z "$(blockers_of "$t602")" ] || fail "an empty relationship held the task"
 echo '{"602": [601]}' > "$G/deps.json"
-m task refresh 0 >/dev/null; sleep 1
+m task refresh 0 >/dev/null
 [ "$(blockers_of "$t602")" = "$t601" ] || fail "the release did not lapse: blocked by '$(blockers_of "$t602")'"
 show_has "$t602" "from GitHub"
 echo "   released, kept through two polls, back after GitHub changed the relationship"
