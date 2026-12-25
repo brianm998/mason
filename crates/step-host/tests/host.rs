@@ -2,7 +2,7 @@
 #![cfg(unix)] // Unix-only: signals, permission bits or unix sockets. Windows coverage comes with the later port tasks.
 
 use mason_step_host::client::{collect_to_file, ClientError, Event, HostClient};
-use mason_step_host::host::MAX_SOCK_PATH;
+use mason_step_host::host::{run_reading, HostConfig, MAX_SOCK_PATH};
 use mason_step_host::launcher::{
     exit_signal, launching, launching_under, spawn_host, spawn_host_within, SpawnOptions, HOST_ERR,
     START_LIMIT,
@@ -491,6 +491,67 @@ fn an_uncollected_result_lingers_then_the_host_leaves() {
     let dir = r.join("a");
     let rec = collect_to_file(&dir, &dir.join("rx"), &dir.join("ex")).unwrap();
     assert_eq!(rec.output_len, 2);
+}
+
+#[test]
+fn no_process_table_read_happens_after_the_command_has_exited() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    static AFTER_EXIT: AtomicUsize = AtomicUsize::new(0);
+    fn table() -> Vec<mason_platform::process::ProcEntry> {
+        if DIR.get().unwrap().join("exit.kv").exists() {
+            AFTER_EXIT.fetch_add(1, SeqCst);
+        }
+        READS.fetch_add(1, SeqCst);
+        mason_platform::process::read_table()
+    }
+    let (d, r) = root();
+    let dir = r.join("a");
+    DIR.set(dir.clone()).unwrap();
+    let go = d.path().join("go");
+    let cfg = HostConfig {
+        dir: dir.clone(),
+        id: "a".into(),
+        cmd: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display()),
+        ],
+        cwd: None,
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        // Several looks' worth: the host stays while its result is uncollected.
+        linger: Duration::from_secs(7),
+        heartbeat: Duration::from_millis(50),
+    };
+    let host = std::thread::spawn(move || run_reading(cfg, table));
+    wait_until("the first look", || READS.load(SeqCst) > 0);
+    std::fs::write(&go, "").unwrap();
+    host.join().unwrap().unwrap();
+    assert!(dir.join("exit.kv").exists());
+    assert_eq!(AFTER_EXIT.load(SeqCst), 1, "the last look and no other");
+}
+
+#[test]
+fn a_descendant_left_by_an_exited_command_is_still_recorded() {
+    let (_d, r) = root();
+    // Started after the host's first look and left before its second.
+    let script = "sleep 0.5; sleep 60 >/dev/null 2>&1 & echo $!";
+    let info = spawn_host(&opts(&r, "a", script)).unwrap();
+    let mut c = connect(&info.sock);
+    let (out, rec, _) = drain(&mut c, 0);
+    assert_eq!(rec.code, 0);
+    let left: u32 = String::from_utf8(out).unwrap().trim().parse().unwrap();
+    c.release().unwrap();
+    wait_until("the host to leave", || !pid_alive(info.host_pid));
+    let recorded = mason_step_host::registry::read_tree(&r.join("a"));
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(left as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    assert!(recorded.iter().any(|e| e.pid == left), "{recorded:?}");
 }
 
 #[test]

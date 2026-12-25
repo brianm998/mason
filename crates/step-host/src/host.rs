@@ -63,6 +63,8 @@ struct St {
     eof: bool,
     exit: Option<ExitRecord>,
     release: bool,
+    /// The step's process tree as last looked at.
+    tree: process::TreeSnapshot,
 }
 
 struct Shared {
@@ -103,7 +105,13 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
     // Our own session: no controlling terminal, and the launcher's death or
     // terminal closing can't signal us. Fails harmlessly if already a leader.
     let _ = process::detach_session();
+    run_reading(cfg, process::read_table)
+}
 
+/// [`run`] in the caller's own session, with the process table read by `table`, so a test can
+/// count the reads.
+#[doc(hidden)]
+pub fn run_reading(cfg: HostConfig, table: fn() -> Vec<process::ProcEntry>) -> io::Result<()> {
     fs::create_dir_all(&cfg.dir)?;
     let sock_path = cfg.dir.join("sock");
     check_sock_path(&sock_path)?;
@@ -270,22 +278,12 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
 
     // Record the step's process tree on disk as it grows, so that if this host dies without
     // running its stop path, the daemon can still find what the step left running (the
-    // descendants are reparented to init and cannot be found by parent pid then).
-    if child_pid > 0 {
-        let dir = cfg.dir.clone();
-        thread::spawn(move || {
-            let mut tree = process::TreeSnapshot::take(child_pid, &[]);
-            let mut written = Vec::new();
-            loop {
-                if tree.entries() != written {
-                    written = tree.entries().to_vec();
-                    crate::registry::write_tree(&dir, &written);
-                }
-                thread::sleep(TREE_EVERY);
-                tree.refresh();
-            }
-        });
-    }
+    // descendants are reparented to init and cannot be found by parent pid then). Ends with one
+    // more look once the command has exited.
+    let tree_thread = (child_pid > 0).then(|| {
+        let s = shared.clone();
+        thread::spawn(move || watch_tree(&s, table))
+    });
 
     // Accept loop; ends when the result has been collected or lingered out.
     let mut exited_at: Option<Instant> = None;
@@ -311,7 +309,38 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
         }
     }
     let _ = fs::remove_file(&sock_path);
+    // The last look must be on disk before this process goes.
+    if let Some(t) = tree_thread {
+        let _ = t.join();
+    }
     Ok(())
+}
+
+fn watch_tree(s: &Shared, table: fn() -> Vec<process::ProcEntry>) {
+    let mut tree = process::TreeSnapshot::take_from(&table(), s.child_pid, &[]);
+    let mut written = Vec::new();
+    loop {
+        if tree.entries() != written {
+            written = tree.entries().to_vec();
+            crate::registry::write_tree(&s.cfg.dir, &written);
+        }
+        let mut g = lock(s);
+        g.tree = tree.clone();
+        let (g, _) =
+            s.cv.wait_timeout_while(g, TREE_EVERY, |g| g.exit.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        let exited = g.exit.is_some();
+        drop(g);
+        if exited {
+            break;
+        }
+        tree.refresh_from(&table());
+    }
+    tree.finish_from(&table());
+    if tree.entries() != written {
+        crate::registry::write_tree(&s.cfg.dir, tree.entries());
+    }
+    lock(s).tree = tree;
 }
 
 fn write_heartbeat(cfg: &HostConfig) {
@@ -329,7 +358,16 @@ fn stop_child(s: &Shared, grace_ms: u32) {
     // Note the tree before signalling: once the child dies its descendants are
     // reparented to init and can no longer be found by parent pid, and one that
     // moved to its own process group is not reached by the group signal.
-    let mut tree = process::TreeSnapshot::take(pg, &[]);
+    // A child that has already exited is not looked up again: its pid may name another process.
+    let (exited, recorded) = {
+        let g = lock(s);
+        (g.exit.is_some(), g.tree.clone())
+    };
+    let mut tree = if exited {
+        recorded
+    } else {
+        process::TreeSnapshot::take(pg, &[])
+    };
     let _ = process::signal_group(pg, Signal::Term);
     tree.signal(Signal::Term);
     let deadline = Instant::now() + Duration::from_millis(u64::from(grace_ms));
