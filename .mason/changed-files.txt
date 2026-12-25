@@ -1,0 +1,7 @@
+.mason/run.json
+crates/daemon/src/http/tasks.rs
+crates/daemon/src/selfguard.rs
+crates/daemon/tests/it/principals.rs
+crates/daemon/tests/it/sr13_agent_filing.rs
+docs/decisions/3683-sr13.md
+docs/stages/s3930.md
