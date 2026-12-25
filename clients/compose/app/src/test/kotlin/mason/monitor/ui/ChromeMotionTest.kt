@@ -39,7 +39,7 @@ class ChromeMotionTest {
 
     private fun ComposeUiTest.settle() = repeat(3) { mainClock.advanceTimeByFrame() }
     private fun ComposeUiTest.half() = mainClock.advanceTimeBy(MasonTokens.motionNormal / 2L)
-    private fun ComposeUiTest.finish() { mainClock.advanceTimeBy(MasonTokens.motionNormal + 200L); settle() }
+    private fun ComposeUiTest.finish() { settle(); mainClock.advanceTimeBy(MasonTokens.motionNormal + 200L); settle() }
     private fun ComposeUiTest.count(tag: String) = onAllNodesWithTag(tag).fetchSemanticsNodes().size
     private fun ComposeUiTest.bounds(tag: String) = onNodeWithTag(tag).getUnclippedBoundsInRoot()
     /** How many rows and dividers are in the semantics tree. */
