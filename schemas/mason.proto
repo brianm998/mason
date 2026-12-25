@@ -2450,8 +2450,9 @@ message CiStatus {
   string sha = 4;
   // When the newest run was created, in ms; 0: not known.
   uint64 since_ms = 5;
-  // The newest finished full run on the base branch (task 3324): `green`, `red`, or empty when
-  // there is none. A red one makes `state` red.
+  // The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
+  // red one whose failures all passed later), or empty when there is none. A red one makes
+  // `state` red.
   string full_state = 6;
   string full_url = 7;
   string full_sha = 8;
@@ -2460,6 +2461,8 @@ message CiStatus {
   uint32 full_behind = 10;
   // A newer full run has not finished.
   bool full_running = 11;
+  // The full run's line, when the daemon words it (a `settled` one); empty: the client does.
+  string full_line = 12;
 }
 
 message ProjectReleaseCard {
@@ -3282,6 +3285,24 @@ message PlanProgress {
   string label = 3;
 }
 
+// A train's newest build that ended failed or unconfirmed, by the rule of its alert (task 3758).
+message ReleaseFailure {
+  ReleaseRef build = 1;
+  // `failed-before-upload`, `failed-after-upload` or `unconfirmed`.
+  string outcome = 2;
+  // The wording of the alert and the project card: project, version, build, outcome, reason.
+  string line = 3;
+  string reason = 4;
+  // When the last recorded step ended (ms since the epoch); 0 when unknown.
+  uint64 ended_ms = 5;
+  // Destination jobs that succeeded. Nothing else is said to be uploaded.
+  repeated string uploaded = 6;
+  // Jobs and destinations that did not finish.
+  repeated string not_uploaded = 7;
+  // Destinations whose upload could not be told either way.
+  repeated string not_known = 8;
+}
+
 message TrainReleases {
   string name = 1;
   SetupState setup = 2;
@@ -3302,6 +3323,8 @@ message TrainReleases {
   // Download numbers of this train's releases on GitHub; unset when the project has no
   // GitHub repo. Additive (D4).
   DownloadsSummary downloads = 14;
+  // Unset when the train has no open failure. It stays while a newer build runs.
+  ReleaseFailure failure = 15;
 }
 
 message ReleasesView {

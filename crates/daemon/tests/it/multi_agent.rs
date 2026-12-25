@@ -33,10 +33,15 @@ fn project(s: &Scratch, extra: &str) {
 #[test]
 fn a_task_of_a_two_agent_project_runs_on_the_second_adapters_account() {
     let s = Scratch::new("test -f hello.txt", happy_script());
-    std::fs::write(s.config_dir.join("providers.toml"), PROVIDERS).unwrap();
+    // The preferred adapter's account is below the step's tier floor, so the second serves.
+    let providers = PROVIDERS
+        .replace("priority = 5\n", "priority = 5\ntier = \"basic\"\n")
+        .replace("priority = 1\n", "priority = 1\ntier = \"frontier\"\n");
+    std::fs::write(s.config_dir.join("providers.toml"), providers).unwrap();
     project(
         &s,
-        "agents = [\"claude\", \"opencode\"]\nagents_ack = [\"opencode-without-guard-hook\"]",
+        "agents = [\"claude\", \"opencode\"]\nagents_ack = [\"opencode-without-guard-hook\"]\n\
+         min_tier = { explore = \"strong\" }",
     );
     let d = s.start();
     let pid = d.project_id_by_name("scratch").unwrap();
@@ -44,7 +49,7 @@ fn a_task_of_a_two_agent_project_runs_on_the_second_adapters_account() {
     assert_eq!(agent.adapters().len(), 2);
     let t = file_task(&d, "Run on the second adapter");
     wait_state(&d, t, State::Landed, 120);
-    // `oc` is first in priority and its adapter is listed, so the step ran there.
+    // `cl` cannot take the step and `oc`'s adapter is listed, so it ran there.
     assert_eq!(d.chosen_account(t).as_deref(), Some("oc"));
     assert_eq!(d.world().unwrap().tasks[&t].failures, 0);
 }

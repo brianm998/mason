@@ -610,3 +610,160 @@ fn a_rerun_refused_after_another_was_accepted_is_reported_not_failed() {
         .iter()
         .all(|q| !q.url.contains("/runs/202/rerun")));
 }
+
+/// One required and one best-effort workflow, as `(file, text)`.
+fn workflows(ios: &str, store: &str) -> Vec<(String, String)> {
+    vec![
+        ("ios.yml".to_string(), ios.to_string()),
+        ("store.yml".to_string(), store.to_string()),
+    ]
+}
+
+fn checked(steps: &[(&str, &str)], files: &[(String, String)]) -> NameCheck {
+    let mut t = provider("green.json", false);
+    t.p.train.steps = steps
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    t.p.check_step_names(files).unwrap()
+}
+
+const STORE: &str = "jobs:\n  store:\n    steps:\n      - name: Upload to store\n";
+
+#[test]
+fn a_step_name_no_workflow_has_is_named() {
+    let ios = "name: ios\non:\n  push:\n    tags: ['v*']\njobs:\n  assemble:\n    name: Upload installers to MASON's draft\n    runs-on: macos\n    steps:\n      - name: Build\n        run: make\n";
+    let n = checked(
+        &[
+            ("Publish Release (draft)", "draft"),
+            ("Build", "build"),
+            ("Notarize", "build"),
+            ("Upload to TestFlight", "destinations:testflight"),
+            ("Upload to store", "destinations:store"),
+        ],
+        &workflows(ios, STORE),
+    );
+    assert_eq!(
+        n.refused,
+        ["Publish Release (draft)", "Upload to TestFlight"]
+    );
+    assert_eq!(n.missing, ["Notarize"]);
+    assert_eq!(n.jobs, ["Upload installers to MASON's draft"]);
+    assert!(n.unread.is_empty(), "{:?}", n.unread);
+    // A second alias of a destination or of the draft that is there is only told.
+    let n = checked(
+        &[
+            ("Old draft", "draft"),
+            ("Build", "draft"),
+            ("Old upload", "destinations:store"),
+            ("Upload to store", "destinations:store"),
+        ],
+        &workflows(ios, STORE),
+    );
+    assert!(n.refused.is_empty(), "{n:?}");
+    assert_eq!(n.missing, ["Old draft", "Old upload"]);
+    // The draft is filled by a required workflow only.
+    let n = checked(&[("Upload to store", "draft")], &workflows(ios, STORE));
+    assert_eq!(n.refused, ["Upload to store"]);
+    // A workflow that is not understood or not there refuses nothing.
+    for bad in [
+        "jobs: {a: {steps: []}}\n",
+        "jobs:\n  a: *base\n",
+        "on: push\n",
+    ] {
+        let n = checked(&[("Gone", "draft")], &workflows(bad, STORE));
+        assert!(n.refused.is_empty() && !n.unread.is_empty(), "{bad}: {n:?}");
+    }
+    let n = checked(&[("Gone", "draft")], &[]);
+    assert!(n.refused.is_empty() && n.unread.len() == 2, "{n:?}");
+}
+
+#[test]
+fn job_ids_job_names_and_step_names_all_count() {
+    let ios = r#"# SPDX-License-Identifier: GPL-3.0-or-later
+jobs:
+  by-id:
+    name: "By \"job\" name" # a comment
+    needs:
+      - other
+    strategy:
+      matrix:
+        os: [a, b]
+    steps:
+    - uses: actions/checkout@v4
+    - run: |
+        jobs:
+          - name: not a step
+    - name: 'It''s a step'
+      with:
+        paths:
+          - name: nested
+    -
+      name: After a bare dash
+  plain:
+    steps:
+      - name: Plain step
+"#;
+    let found = [
+        "by-id",
+        "By \"job\" name",
+        "By \"job\" name (a)",
+        "plain",
+        "It's a step",
+        "Post It's a step",
+        "After a bare dash",
+        "Plain step",
+        "Run actions/checkout@v4",
+        "Set up job",
+    ];
+    for name in found {
+        let n = checked(&[(name, "draft")], &workflows(ios, STORE));
+        assert!(n.refused.is_empty() && n.unread.is_empty(), "{name}: {n:?}");
+    }
+    for name in ["not a step", "nested", "other", "plain (a)", "matrix"] {
+        let n = checked(&[(name, "draft")], &workflows(ios, STORE));
+        assert_eq!(n.refused, [name], "{n:?}");
+    }
+}
+
+#[test]
+fn a_name_with_an_expression_or_a_reusable_caller_is_not_reported() {
+    let ios = "jobs:\n  build:\n    name: Build ${{ matrix.os }} (${{ matrix.arch }})\n    steps:\n      - name: ${{ inputs.verb }} the draft\n  sign:\n    name: Sign all\n    uses: ./.github/workflows/sign.yml\n";
+    let mut files = workflows(ios, STORE);
+    files.push((
+        "sign.yml".into(),
+        "on: workflow_call\njobs:\n  inner:\n    steps:\n      - name: Notarize\n".into(),
+    ));
+    let names = [
+        "Build mac (arm64)",
+        "Attach the draft",
+        "Sign all / inner",
+        "sign / anything",
+        "Notarize",
+    ];
+    for name in names {
+        let n = checked(&[(name, "draft")], &files);
+        assert!(n.refused.is_empty() && n.unread.is_empty(), "{name}: {n:?}");
+    }
+    for name in ["Build mac", "Publish", "Other / inner"] {
+        let n = checked(&[(name, "draft")], &files);
+        assert_eq!(n.refused, [name], "{n:?}");
+    }
+    // A workflow of another repository may hold the name: nothing is refused.
+    let remote = "jobs:\n  sign:\n    uses: o/shared/.github/workflows/sign.yml@v1\n";
+    let n = checked(&[("Publish", "draft")], &workflows(remote, STORE));
+    assert!(n.refused.is_empty() && n.unread.len() == 1, "{n:?}");
+}
+
+#[test]
+fn a_green_run_without_the_draft_job_is_told_apart_from_a_failed_one() {
+    // The job mapped to the draft ran and failed: it was seen.
+    let t = provider("red_before_upload.json", false);
+    assert_eq!(t.p.draft_unseen(&run_at(0)).unwrap(), None);
+    let mut t = provider("green.json", false);
+    assert_eq!(t.p.draft_unseen(&run_at(0)).unwrap(), None);
+    t.p.train.steps = vec![("Publish Release (draft)".into(), "draft".into())];
+    let u = t.p.draft_unseen(&run_at(0)).unwrap().unwrap();
+    assert_eq!(u.mapped, ["Publish Release (draft)"]);
+    assert_eq!(u.jobs, ["ios.yml / build", "store.yml / store"]);
+}

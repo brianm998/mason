@@ -3,8 +3,9 @@
 import Foundation
 import MasonProtocol
 
-/// How a project card is coloured (decision 2889). Not active (paused or idle): the plain surface
-/// with a grey bottom band. Active: the whole card takes the colour of its health.
+/// How a project card is coloured (decisions 2889 and 3656). Health `error` or `warn`: that colour,
+/// active or not. Otherwise green when active and the plain surface when paused or idle. The grey
+/// bottom band follows `active`, not the tone.
 public enum ProjectCardTone: Equatable, Sendable {
     case inactive, ok, warn, error
 
@@ -13,11 +14,10 @@ public enum ProjectCardTone: Equatable, Sendable {
     }
 
     public static func of(active: Bool, level: String) -> ProjectCardTone {
-        guard active else { return .inactive }
         switch level {
         case "error": return .error
         case "warn": return .warn
-        default: return .ok
+        default: return active ? .ok : .inactive
         }
     }
 }
@@ -81,7 +81,9 @@ public struct CiCardContent: Equatable, Sendable {
         link = tone == .none || c.url.isEmpty ? nil : URL(string: c.url)
         fullTone = CiCardTone.of(state: c.fullState)
         fullLink = c.fullURL.isEmpty ? nil : URL(string: c.fullURL)
-        if c.fullState.isEmpty {
+        if !c.fullLine.isEmpty {
+            fullLine = c.fullLine
+        } else if c.fullState.isEmpty {
             fullLine = ""
         } else {
             var t = "Full CI: \(c.fullState) \(c.fullSha.prefix(7))"
@@ -118,6 +120,8 @@ public struct ProjectCardContent: Equatable, Sendable {
     /// "MASON" marks the self project, unless it is named mason (then the title says it); nil otherwise.
     public var selfLabel: String?
     public var tone: ProjectCardTone
+    /// Not paused, and work or a release build is in flight: the band is grey otherwise.
+    public var active: Bool
     /// Only for `warn` and `error`; empty otherwise.
     public var healthLine: String
     public var healthLevel: String
@@ -148,6 +152,7 @@ public struct ProjectCardContent: Equatable, Sendable {
         isSelf = c.isSelf
         selfLabel = c.isSelf && c.project.lowercased() != "mason" ? "MASON" : nil
         tone = ProjectCardTone.of(c)
+        active = c.active
         let level = c.hasHealth ? c.health.level : "ok"
         healthLevel = level
         let shows = level == "warn" || level == "error"
