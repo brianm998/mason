@@ -54,6 +54,18 @@ final class ProjectsPageSnapshotTests: XCTestCase {
         XCTAssertNotEqual(a, b)
     }
 
+    /// Decision 3656: an idle card with a failed release is not drawn grey.
+    func testAnIdleCardWithAFailedReleaseIsNotGrey() {
+        var failed = card("p", active: false, level: "error")
+        failed.health.line = "p 1.0.0 build 3 failed: build failed (14:05)"
+        failed.release = .with { $0.configured = true; $0.known = true; $0.latest = failed.health.line }
+        var quiet = failed
+        quiet.health.level = "ok"
+        let red = render(dark: false, cards: [failed])
+        XCTAssertNotNil(red)
+        XCTAssertNotEqual(red, render(dark: false, cards: [quiet]))
+    }
+
     func testTheTopBarButtonOpensTheProjectView() {
         // The button's action is `model.go(.projects)`; its identifier is what the UI tests look for.
         let m = MonitorModel()

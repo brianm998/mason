@@ -31,7 +31,7 @@ import mason.MasonTokens
 import mason.monitor.*
 import mason.v1.ProjectCard
 
-/** The card's background: the plain surface when not active, else the health colour. */
+/** The card's background: the health colour, or the plain surface for a quiet inactive card. */
 internal fun Theme.projectBackground(t: ProjectCardTone): Color = when (t) {
     ProjectCardTone.INACTIVE -> surface
     ProjectCardTone.OK -> projectOk
@@ -40,7 +40,7 @@ internal fun Theme.projectBackground(t: ProjectCardTone): Color = when (t) {
 }
 
 /** The controls band: grey when not active, else the card's own colour. */
-internal fun Theme.projectBand(t: ProjectCardTone): Color = if (t == ProjectCardTone.INACTIVE) projectInactive else projectBackground(t)
+internal fun Theme.projectBand(t: ProjectCardTone, active: Boolean): Color = if (active) projectBackground(t) else projectInactive
 
 /** The Project view (decision 2889): one card per registered project in a wrapping grid, each as wide as a landing card. */
 @Composable
@@ -153,7 +153,7 @@ internal fun ProjectCardView(model: MonitorModel, card: ProjectCard, width: andr
         }
         if (c.showExpress || c.showPause || model.placement(PlacementScope.Project(c.project)) != null) {
             Column(
-                Modifier.fillMaxWidth().background(theme.projectBand(c.tone)).padding(theme.spacing),
+                Modifier.fillMaxWidth().background(theme.projectBand(c.tone, c.active)).padding(theme.spacing),
                 verticalArrangement = Arrangement.spacedBy(theme.spacingSmall),
             ) {
                 PlacementControl(model, PlacementScope.Project(c.project), stacked = true)

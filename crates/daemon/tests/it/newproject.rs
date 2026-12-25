@@ -174,8 +174,30 @@ pub(crate) struct T {
     pub(crate) owner: String,
 }
 
+/// Put throwaway `claude` and `codex` first on the PATH of this test process, which is the daemon's:
+/// Create looks for the agent there, so what the machine has installed must not decide the result.
+/// No test runs them; the projects' sessions use the scripted fake.
+pub(crate) fn throwaway_agents() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("mason-test-agents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["claude", "codex"] {
+            let p = dir.join(name);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            mason_platform::fs::set_executable(&p, true).unwrap();
+        }
+        let mut dirs = vec![dir];
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    });
+}
+
 /// A daemon whose New Project agent plays `turns` (one list of actions per turn).
 pub(crate) fn world(turns: Vec<Value>, github_api: Option<String>) -> T {
+    throwaway_agents();
     let s = Scratch::new("true", json!({"steps": {"newproject": turns}}));
     s.write_project("scratch", "true", "");
     let root = tempfile::tempdir().unwrap();

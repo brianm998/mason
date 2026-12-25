@@ -422,6 +422,39 @@ fn five_cases_match_goldens() {
     }
 }
 
+/// Task 3758: every build has a draft on GitHub, but only a ready one is offered for publishing.
+#[test]
+fn only_ready_builds_are_drafts() {
+    use ReleaseOutcome::*;
+    let mut w = world();
+    create(&mut w, 1_000, "1.0.0", 1);
+    outcome(&mut w, 1_100, 1, Ready, &[]);
+    let not_ready = [
+        Some(FailedBeforeUpload),
+        Some(FailedAfterUpload),
+        Some(Unconfirmed),
+        Some(Cancelled),
+        None,
+    ];
+    for (i, o) in not_ready.into_iter().enumerate() {
+        let build = i as u64 + 2;
+        create(&mut w, build * 1_000, "1.0.1", build);
+        if let Some(o) = o {
+            outcome(&mut w, build * 1_000 + 100, build, o, &[]);
+        }
+    }
+    let drafts = |w: &World| {
+        let tags = ["v1.0.0-1"];
+        let snap = snapshot(w, &tags, Account::default(), "v1.0.0-1");
+        let t = releases_view(w, "app", Some(snap)).trains.remove(0);
+        let d = t.drafts.unwrap();
+        (d.count, d.newest_build)
+    };
+    assert_eq!(drafts(&w), (1, 1));
+    visible(&mut w, 9_000, 1, ReleaseVisibility::Discarded);
+    assert_eq!(drafts(&w), (0, 0));
+}
+
 #[test]
 fn goldens_round_trip() {
     for (name, _) in cases() {
