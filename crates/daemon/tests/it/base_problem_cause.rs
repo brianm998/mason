@@ -119,7 +119,7 @@ impl R {
     /// A new commit on the base, pushed.
     fn commit(&self, message: &str) -> String {
         sh(&self.s.repo, &["commit", "-q", "--allow-empty", "-m", message]);
-        sh(&self.s.repo, &["push", "-q", "origin", "main"]);
+        sh(&self.s.repo, &["push", "-q", "origin", "HEAD:main"]);
         sh(&self.s.repo, &["rev-parse", "HEAD"]).trim().to_string()
     }
 
@@ -145,7 +145,8 @@ impl R {
             workflows: vec![],
             exclude: vec![],
             gate: None,
-            agreement: 2,
+            // High enough that the watch files no fix of its own.
+            agreement: 100,
             red_ticket_after_ms: u64::MAX,
             max_open_auto: 2,
             freeze_on_gate: false,
