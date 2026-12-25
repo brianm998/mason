@@ -48,8 +48,8 @@ impl Harness for CodexHarness {
             env!("CARGO_BIN_EXE_mason-mcp"),
             self.dir.path().join("state"),
         );
-        // Its own CLI home: without one the adapter reads the machine's `~/.codex` catalogue,
-        // which settles an effort before the stand-in can refuse it.
+        // Its own CODEX_HOME: the adapter reads the model catalogue there, and the real one of
+        // whoever runs the tests would change what it asks for.
         a.parent_env = Some(vec![
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
             (
