@@ -134,7 +134,7 @@ impl Host for Spy {
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.inner.ci_reading(sha)
     }
-    fn ci_pause(&self) {}
+    fn ci_pause(&self, _cancelled: &dyn Fn() -> bool) {}
     fn now_ms(&self) -> u64 {
         self.clock.load(Ordering::SeqCst)
     }
@@ -169,6 +169,9 @@ impl Host for Spy {
             self.fake.create_calls()
         ));
         self.inner.push_tag(tag, sha)
+    }
+    fn tag_out(&self, tag: &str) -> Result<bool, String> {
+        self.inner.tag_out(tag)
     }
     fn delete_tag(&self, tag: &str) -> Result<(), String> {
         self.inner.delete_tag(tag)
@@ -1203,16 +1206,92 @@ fn a_draft_refused_past_the_bound_or_by_an_outage_fails() {
     }
 }
 
+/// The rig's runner asks for the cancel of build 1 when it reaches `point`.
+fn cancel_at(rig: &Rig, point: &'static str) -> Runner {
+    let locks = rig.runner.locks.clone();
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == point {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    runner
+}
+
+/// Cancelled with nothing tagged, drafted or left bumped.
+fn expect_cancelled_untagged(rig: &Rig, fin: &Finished) {
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert!(rig.tags().is_empty(), "{:?}", rig.tags());
+    assert!(rig.local_tags().is_empty());
+    assert!(rig.fake.drafts_created().is_empty());
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+}
+
 #[test]
 fn an_owner_cancel_ends_the_wait_for_the_draft() {
     let rig = Rig::new();
     rig.fake.fail_next_create(DRAFT_LIMITED);
-    rig.runner
-        .locks
-        .ask_cancel(&build_key(PROJECT, "scratch", 1));
-    let fin = rig.runner.start(&rig.job()).unwrap();
-    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    let fin = cancel_at(&rig, "step:push").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
     assert_eq!(rig.fake.create_calls(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn an_owner_cancel_ends_the_gates_wait() {
+    let rig = Rig::new();
+    script(&rig, (0..10).map(|_| going()).collect());
+    let fin = cancel_at(&rig, "gate:waiting").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    assert!(
+        gate.reason.contains("while the gate waited for CI"),
+        "{}",
+        gate.reason
+    );
+}
+
+#[test]
+fn a_cancel_before_the_bump_stops_the_build() {
+    let rig = Rig::new();
+    script(&rig, vec![going()]);
+    let locks = rig.runner.locks.clone();
+    *rig.stub.on_ci.lock().unwrap() = Some(Box::new(move || {
+        locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+    }));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 2);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn a_cancel_on_record_stops_a_resumed_gate() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated { base_sha, .. } = &mut start {
+        *base_sha = sha;
+    }
+    let step = |step: &str| EventKind::ReleaseStepStarted {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: step.into(),
+    };
+    for kind in [start, step("gate"), marker("cancel-asked", "owner")] {
+        rig.runner.ledger.emit(kind).unwrap();
+    }
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 0);
 }
 
 #[test]
@@ -1765,4 +1844,70 @@ fn an_owner_cancel_is_never_followed_by_a_rerun() {
     let fin = out.into_iter().next().unwrap().unwrap();
     assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
     assert_eq!(rig.fake.reruns(), 0);
+}
+
+#[test]
+fn a_cancel_after_an_unrecorded_tag_push_is_left_to_the_run() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    let mut tag = String::new();
+    if let EventKind::ReleaseBuildCreated {
+        base_sha, tag: t, ..
+    } = &mut start
+    {
+        *base_sha = sha.clone();
+        tag = t.clone();
+    }
+    rig.runner.ledger.emit(start).unwrap();
+    for (step, done) in [
+        ("releasable", true),
+        ("gate", true),
+        ("version", true),
+        ("bump", true),
+        ("push", false),
+    ] {
+        let (project, train, step) = (PROJECT, "scratch".to_string(), step.to_string());
+        rig.runner
+            .ledger
+            .emit(EventKind::ReleaseStepStarted {
+                project,
+                train: train.clone(),
+                build: 1,
+                step: step.clone(),
+            })
+            .unwrap();
+        if done {
+            rig.runner
+                .ledger
+                .emit(EventKind::ReleaseStepDone {
+                    project,
+                    train,
+                    build: 1,
+                    step,
+                })
+                .unwrap();
+        }
+    }
+    rig.runner
+        .ledger
+        .emit(marker("cancel-asked", "owner"))
+        .unwrap();
+    // The restart came after the tag went out and before it was recorded.
+    gi(&rig.repo, &["tag", &tag, &sha]);
+    gi(&rig.repo, &["push", "-q", "origin", &tag]);
+    rig.fake
+        .create_draft(&ReleaseRef {
+            version: "3.0.4".into(),
+            build: 1,
+            sha,
+            tag: tag.clone(),
+        })
+        .unwrap();
+    rig.fake.script(Scenario::Ready);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.tags(), [tag]);
 }

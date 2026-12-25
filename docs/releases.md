@@ -106,7 +106,9 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   never latest, idempotent by tag) before it pushes the tag. A rate limit on it is waited out,
   up to `[train.ci_wait] max_minutes`.
 - The gate waits, up to `[train.ci_wait] max_minutes`, while CI is running, being rerun or not
-  yet started, and while a rate limit or an outage keeps it from being read.
+  yet started, and while a rate limit or an outage keeps it from being read. An owner cancel ends
+  it (and the wait for the draft) within seconds: the build is `cancelled`, and a cancel seen
+  before the tag is pushed stops it with nothing bumped or tagged, a landed bump reverted.
 - Cleanup: `failed-before-upload` deletes the tag and the draft and reverts the bump;
   `failed-after-upload` keeps all three and marks the draft failed. Nothing is decided while a
   run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.
