@@ -15,6 +15,7 @@ import androidx.compose.ui.window.rememberWindowState
 import androidx.compose.ui.graphics.painter.BitmapPainter
 import androidx.compose.ui.graphics.toAwtImage
 import mason.monitor.ui.Mascot
+import mason.monitor.ui.MotionEnabled
 import mason.monitor.ui.RootView
 
 private val isMac = System.getProperty("os.name").lowercase().contains("mac")
@@ -145,7 +146,7 @@ fun main(args: Array<String>) = application {
                     )
                 }
             }
-            RootView(model)
+            MotionEnabled { RootView(model) }
         }
         // The New Project wizard is a window of its own; closing it keeps the session open.
         if (model.newProjectWindow) {
@@ -156,7 +157,7 @@ fun main(args: Array<String>) = application {
             ) {
                 androidx.compose.runtime.CompositionLocalProvider(
                     mason.monitor.ui.LocalTheme provides mason.monitor.ui.Theme(androidx.compose.foundation.isSystemInDarkTheme(), model.textScale),
-                ) { mason.monitor.ui.NewProjectWindow(model) }
+                ) { MotionEnabled { mason.monitor.ui.NewProjectWindow(model) } }
             }
         }
     }

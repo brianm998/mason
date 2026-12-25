@@ -146,7 +146,28 @@ static GLOBAL_CONFIG: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(
 /// The global git config every MASON git call reads instead of the owner's `~/.gitconfig`
 /// (`GIT_CONFIG_GLOBAL`). Set once per process by the daemon; none leaves git's own lookup.
 pub fn set_global_config(path: Option<PathBuf>) {
-    *GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    let mut current = GLOBAL_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    *current = match (path, KEPT_CONFIG.get()) {
+        // Copied under the lock, so two daemons never share the temporary file.
+        (Some(p), Some(kept)) => {
+            let tmp = kept.with_extension("tmp");
+            let copied = std::fs::copy(&p, &tmp).and_then(|_| std::fs::rename(&tmp, kept));
+            Some(if copied.is_ok() { kept.clone() } else { p })
+        }
+        (p, _) => p,
+    };
+}
+
+static KEPT_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// For test processes, which start many daemons whose data directories are deleted as tests
+/// end: from now on [`set_global_config`] copies the file it is given to one path that stays,
+/// and git is pointed there. Call it before the process starts its first daemon. The live
+/// daemon has one lasting data directory and never calls this.
+pub fn keep_global_config() {
+    KEPT_CONFIG.get_or_init(|| {
+        std::env::temp_dir().join(format!("mason-test-gitconfig-{}", std::process::id()))
+    });
 }
 
 /// Write the daemon-owned global git config: the identity, no fsmonitor,

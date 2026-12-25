@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
@@ -15,6 +17,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.util.concurrent.Executors
 import mason.android.ui.PhoneApp
+import mason.android.ui.PhoneMotionEnabled
 import mason.monitor.MonitorModel
 import mason.monitor.Page
 
@@ -32,6 +35,9 @@ class MainActivity : ComponentActivity() {
 
     /** A deep link (`mason://task/12`) waiting for the monitor to show. */
     private var pendingPage by androidx.compose.runtime.mutableStateOf<Page?>(null)
+
+    /** The system's animator duration scale, read again each time the app comes forward. */
+    private var animatorScale by mutableFloatStateOf(1f)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,16 +58,21 @@ class MainActivity : ComponentActivity() {
         handle(intent)
         lifecycle.addObserver(LifecycleEventObserver { _, e ->
             when (e) {
-                Lifecycle.Event.ON_START -> { nsd.start(); session.activate() }
+                Lifecycle.Event.ON_START -> {
+                    animatorScale = Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+                    nsd.start(); session.activate()
+                }
                 Lifecycle.Event.ON_STOP -> { session.deactivate(); nsd.stop() }
                 else -> {}
             }
         })
         setContent {
-            PhoneApp(
-                model = model, session = session, pairing = pairing, nearby = nsd,
-                pendingPage = pendingPage, onPageShown = { pendingPage = null },
-            )
+            PhoneMotionEnabled(animatorScale) {
+                PhoneApp(
+                    model = model, session = session, pairing = pairing, nearby = nsd,
+                    pendingPage = pendingPage, onPageShown = { pendingPage = null },
+                )
+            }
         }
     }
 

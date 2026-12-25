@@ -1268,6 +1268,7 @@ mod tests {
     #[test]
     fn two_daemons_with_the_same_task_number_both_remove_their_directory() {
         use std::sync::mpsc::channel;
+        mason_landing::git::keep_global_config();
         let daemon = |root: &Path| {
             Daemon::start(crate::config::DaemonConfig::new(
                 root.join("d"),
