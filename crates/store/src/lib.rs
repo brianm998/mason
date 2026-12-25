@@ -9134,7 +9134,8 @@ impl Store {
     /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
     /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
     /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
-    /// error and project the entry lacks.
+    /// error and project the entry lacks. An owner or flaky quarantine that has expired excuses
+    /// nothing, so it counts as absent and the new entry replaces it (decision 3718).
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_seen_red_with(
         &self,
@@ -9156,22 +9157,27 @@ impl Store {
             project.to_string(),
         );
         self.write(move |c| {
-            let n = c.execute(
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
+                params![s, t, now_ms as i64],
+            )?;
+            let n = tx.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
                  first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
                  project = CASE WHEN project = '' THEN ?5 ELSE project END \
                  WHERE suite = ?1 AND test = ?2",
                 params![s, t, now_ms as i64, e, p],
             )?;
-            if n > 0 {
-                return Ok(false);
+            if n == 0 {
+                tx.execute(
+                    "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
+                     VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
+                    params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
+                )?;
             }
-            c.execute(
-                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
-                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
-                params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
-            )
-            .map(|_| true)
+            tx.commit()?;
+            Ok(n == 0)
         })
     }
 

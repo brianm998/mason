@@ -1303,6 +1303,78 @@ fn a_base_red_entry_keeps_its_error_and_expires_once() {
 }
 
 #[test]
+fn a_base_red_replaces_an_expired_owner_quarantine() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    s.put_quarantine("unit", "a::b", "brian", 100, "slow", 10)
+        .unwrap();
+    s.put_flaky_quarantine("unit", "c::d", "mason", 100, "flaky", "note", 10)
+        .unwrap();
+    // At its expiry the quarantine is over, and the base red takes its place.
+    assert!(s
+        .ledger_seen_red_with("unit", "a::b", "base", "b1", 100, "boom", "proj", 1_000)
+        .unwrap());
+    // The record with no error text follows the same rule.
+    assert!(s
+        .ledger_seen_red("unit", "c::d", "base", "b2", 200)
+        .unwrap());
+    let rows = s.ledger().unwrap();
+    let r = &rows[0];
+    assert_eq!(
+        (r.source.as_str(), r.first_base.as_str(), r.owner.as_str()),
+        ("base", "b1", "mason")
+    );
+    assert_eq!(
+        (r.first_error.as_str(), r.project.as_str(), r.expires_at),
+        ("boom", "proj", 1_000)
+    );
+    let r = &rows[1];
+    assert_eq!(
+        (r.source.as_str(), r.first_base.as_str(), r.note.as_str()),
+        ("base", "b2", "")
+    );
+    assert_eq!(
+        s.ledger_base_reds("unit", 300).unwrap(),
+        vec![
+            ("a::b".to_string(), "boom".to_string()),
+            ("c::d".to_string(), String::new())
+        ]
+    );
+}
+
+#[test]
+fn a_base_red_leaves_an_unexpired_owner_quarantine_and_an_expired_base_entry_alone() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    s.put_quarantine("unit", "own", "brian", 1_000, "slow", 10)
+        .unwrap();
+    s.put_flaky_quarantine("unit", "flake", "mason", 1_000, "flaky", "note", 10)
+        .unwrap();
+    assert!(s
+        .ledger_seen_red_with("unit", "old", "base", "b1", 10, "boom", "proj", 100)
+        .unwrap());
+    for test in ["own", "flake", "old"] {
+        assert!(!s
+            .ledger_seen_red_with("unit", test, "base", "b2", 500, "late", "proj", 9_000)
+            .unwrap());
+    }
+    let rows = s.ledger().unwrap();
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|r| (r.test.as_str(), r.source.as_str(), r.expires_at))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            ("flake", "flaky", 1_000),
+            ("old", "base", 100),
+            ("own", "owner", 1_000)
+        ]
+    );
+    assert!(s.ledger_base_reds("unit", 500).unwrap().is_empty());
+}
+
+#[test]
 fn the_known_red_freeze_never_replaces_another_sources() {
     let (_d, p) = db();
     let s = Store::open(&p).unwrap();
