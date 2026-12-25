@@ -268,7 +268,11 @@ pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
         }
         "frozen" | "red_base" => {
             let ci = p.kind == "red_base";
-            resolve(&fix_of_task(w, base_fix(d, w, &project, ci)))
+            let mut fix = resolve(&fix_of_task(w, base_fix(d, w, &project, ci)));
+            if ci && fix.state == "none" && crate::diagproblem::is_spent(d, &p.key) {
+                fix.line = crate::diagproblem::SPENT.into();
+            }
+            fix
         }
         "release_failed" => {
             let rel = last.parse::<u64>().ok();

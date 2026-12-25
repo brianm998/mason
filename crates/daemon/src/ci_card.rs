@@ -29,6 +29,8 @@ pub struct Reading {
     /// The newest finished full run on the base branch (task 3324), kept apart from the push
     /// runs above; `None` when there is none.
     pub full: Option<FullRun>,
+    /// What the push runs alone say: `state` before a red full run turns it red.
+    pub push_state: String,
 }
 
 /// The newest finished full run (`workflow_dispatch`) of the base branch.
@@ -43,6 +45,7 @@ pub struct FullRun {
     pub behind: u32,
     /// A newer full run has not finished.
     pub running: bool,
+    pub workflow: String,
 }
 
 /// One run of the base branch as `read_full` needs it.
@@ -54,6 +57,7 @@ pub struct BranchRun {
     /// `None`: not finished.
     pub conclusion: Option<String>,
     pub event: String,
+    pub workflow: String,
 }
 
 /// Read the full run: the newest finished `workflow_dispatch` run, passing over one cancelled
@@ -92,6 +96,7 @@ pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> 
             since_ms: r.created_ms,
             behind,
             running,
+            workflow: r.workflow.clone(),
         });
     }
     None
@@ -99,6 +104,7 @@ pub fn read_full(runs: &[BranchRun], timed_out: &dyn Fn(&BranchRun) -> bool) -> 
 
 /// Put the full run on a push reading: a red full run makes the card red.
 pub fn with_full(mut card: Reading, full: Option<FullRun>) -> Reading {
+    card.push_state.clone_from(&card.state);
     if let Some(f) = &full {
         if f.state == "red" && card.state != "red" {
             card.line = format!("CI red: full run on {} failed", short(&f.sha));
@@ -218,6 +224,7 @@ pub fn present(
             since_ms: r.since_ms,
             read_ms: r.read_ms,
             full: r.full.clone(),
+            push_state: r.push_state.clone(),
         };
     }
     r.clone()
@@ -272,6 +279,7 @@ mod tests {
             created_ms: at,
             conclusion: c.map(String::from),
             event: ev.into(),
+            workflow: "CI".into(),
         };
         let runs = [
             b("push", "p2", 30, Some("success")),
