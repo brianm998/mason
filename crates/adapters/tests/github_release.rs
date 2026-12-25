@@ -60,6 +60,7 @@ fn provider(script: &str, dispatch: bool) -> P {
     provider_of(&fixture(script), dispatch)
 }
 
+/// [`provider`] over a script given as text.
 fn provider_of(script: &str, dispatch: bool) -> P {
     let d = tempfile::tempdir().unwrap();
     let tok = d.path().join("token");
@@ -568,4 +569,44 @@ fn a_cancel_of_queued_jobs_is_not_taken_for_a_missing_runner() {
     assert_eq!(f.runs[0].failed[0].infra.as_deref(), Some("cancelled"));
     t.p.rerun_failed(&run_at(0)).unwrap();
     assert!(t.http.requests().iter().all(|q| q.method == "GET"));
+}
+
+/// Two red workflows: a refusal before anything is accepted is an error, one after is told.
+#[test]
+fn a_rerun_refused_after_another_was_accepted_is_reported_not_failed() {
+    let red = |id: u64, file: &str, post: u16| {
+        serde_json::json!([
+            {"method": "GET", "url": format!("/actions/workflows/{file}/runs"), "repeat": true,
+             "response": {"status": 200, "body": {"workflow_runs": [{
+                "id": id, "name": file, "head_sha": SHA, "head_branch": "v1.0-1",
+                "event": "push", "created_at": "2026-12-22T10:00:00Z",
+                "status": "completed", "conclusion": "failure",
+                "html_url": "https://example.test/run", "run_attempt": 1}]}}},
+            {"method": "GET", "url": format!("/actions/runs/{id}/jobs"), "repeat": true,
+             "response": {"status": 200, "body": {"jobs": []}}},
+            {"method": "POST", "url": format!("/actions/runs/{id}/rerun-failed-jobs"),
+             "repeat": true, "response": {"status": post, "body": {}}},
+        ])
+    };
+    let script = |first: u16, second: u16| {
+        let mut all = red(101, "ios.yml", first).as_array().unwrap().clone();
+        all.extend(red(202, "store.yml", second).as_array().unwrap().clone());
+        serde_json::Value::Array(all).to_string()
+    };
+    let t = provider_of(&script(201, 503), false);
+    let done = t.p.rerun_reporting(&run_at(0)).unwrap();
+    assert!(done.accepted && done.run == run_at(0), "{done:?}");
+    assert_eq!(done.refused.len(), 1);
+    assert_eq!(done.refused[0].0, "store.yml");
+    assert_eq!(done.refused[0].1.kind, ErrorKind::Unavailable);
+    // The automatic rerun still takes a partial one for a refusal.
+    assert!(t.p.rerun_failed(&run_at(0)).is_err());
+
+    let t = provider_of(&script(503, 201), false);
+    assert!(t.p.rerun_reporting(&run_at(0)).is_err());
+    assert!(t
+        .http
+        .requests()
+        .iter()
+        .all(|q| !q.url.contains("/runs/202/rerun")));
 }
