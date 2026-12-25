@@ -12,6 +12,8 @@ pub(crate) type NamedTests = BTreeMap<String, Vec<String>>;
 pub(crate) struct Report {
     pub reds: Vec<RedTest>,
     pub passes: NamedTests,
+    /// By suite: the rerun's host and OS against the first red's, "same" or "other" (#3876).
+    pub rerun_system: BTreeMap<String, String>,
     /// Tests a rerun asked for that the tree has none of: its filter selected nothing.
     pub absent: NamedTests,
     /// Each red's error as the verdict compares it and the known-red ledger records it:
@@ -101,6 +103,10 @@ pub(crate) fn record(store: &Store, batch: u64, report: &Report, run: Run) {
         Run::Round => NamedTests::new(),
         _ => report.passes.clone(),
     };
+    let systems = match run {
+        Run::Rerun => report.rerun_system.clone(),
+        _ => BTreeMap::new(),
+    };
     edit(store, batch, move |tests| {
         let mut known: BTreeSet<_> = tests
             .iter()
@@ -117,6 +123,12 @@ pub(crate) fn record(store: &Store, batch: u64, report: &Report, run: Run) {
         for test in tests {
             let seen = red.get(&(test.suite.clone(), test.name.clone()));
             let passed = contains(&passes, test);
+            if let Some(seen) = seen.filter(|t| !t.rerun_system.is_empty()) {
+                test.rerun_system.clone_from(&seen.rerun_system);
+            }
+            if let Some(system) = systems.get(&test.suite).filter(|_| seen.is_some() || passed) {
+                test.rerun_system.clone_from(system);
+            }
             match run {
                 Run::Round | Run::Rerun => {
                     if let Some(seen) = seen {
@@ -334,4 +346,34 @@ pub(crate) fn rank_reason(
         ));
     }
     reasons.join("; ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3876: a pass of the rerun is stored with whether it ran where the red showed.
+    #[test]
+    fn a_rerun_pass_keeps_whether_it_ran_on_the_reds_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("t.db")).unwrap();
+        let batch = store.add_batch("p", "1", 0).unwrap();
+        let round = Report {
+            reds: vec![observed("cargo", "flaky", "b1-r1", None, "boom")],
+            ..Default::default()
+        };
+        record(&store, batch, &round, Run::Round);
+        let rerun = Report {
+            passes: [("cargo".to_string(), vec!["flaky".to_string()])].into(),
+            rerun_system: [("cargo".to_string(), "other".to_string())].into(),
+            ..Default::default()
+        };
+        record(&store, batch, &rerun, Run::Rerun);
+        let tests = read(&store, batch);
+        assert_eq!(
+            (tests[0].rerun.as_str(), tests[0].rerun_system.as_str()),
+            ("passed", "other"),
+            "{tests:?}"
+        );
+    }
 }

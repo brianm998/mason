@@ -114,8 +114,10 @@ struct Who {
     rerun_on: RerunOn,
 }
 
-/// Per suite, when its last rerun's command ended and its `ran on` text.
-type RerunOn = Arc<Mutex<std::collections::BTreeMap<String, (u64, String)>>>;
+/// Per suite, when its last rerun's command ended, its `ran on` text, and "same" or "other"
+/// against the run that showed the red (#3876).
+type RerunOn =
+    Arc<Mutex<std::collections::BTreeMap<String, (u64, String, Option<&'static str>)>>>;
 
 /// What the caller holds of this machine for a run, so that `run_hosted_resuming` takes only
 /// what is not held already (s911, decision 0904; s943, decision 0936).
@@ -136,6 +138,11 @@ pub struct Cover {
     runners: Option<u32>,
     /// A landing batch's runner units, which it gives back between GitHub runs.
     pool: Option<Arc<BatchPool>>,
+    /// A rerun of failed tests, with the batch round it is of: a landing batch's goes to the
+    /// host that showed the red (#3876).
+    rerun: Option<String>,
+    /// A run of the base: a batch's is placed as any other (#3876).
+    base: bool,
 }
 
 impl Cover {
@@ -154,7 +161,10 @@ impl Cover {
 }
 
 /// Is `suite` placed on GitHub now? A batch holds runner units only for such a suite.
-fn bound_for_github(d: &Daemon, project: &str, suite: &Suite) -> bool {
+fn bound_for_github(d: &Daemon, project: &str, batch: Option<u64>, suite: &Suite) -> bool {
+    if batch.is_some_and(|b| crate::place::batch_suite_on_node(d, project, b, suite, None)) {
+        return false;
+    }
     matches!(
         crate::remote::run_place(
             d,
@@ -261,6 +271,8 @@ impl BatchCover {
             giver: self.pool.as_ref().map(|p| p.giver.clone()),
             runners: None,
             pool: self.pool.clone(),
+            rerun: None,
+            base: false,
         }
     }
 
@@ -272,6 +284,7 @@ impl BatchCover {
     /// holds that unit and no runner unit. `None`: the suite is not placed on GitHub or the batch
     /// has no owner, so there is nothing to hold. `Some(Err)`: the wait was ended (the batch's
     /// tasks left the landing step, or the suite was skipped meanwhile).
+    #[allow(clippy::too_many_arguments)]
     pub fn runner_lease(
         &self,
         d: &Arc<Daemon>,
@@ -280,8 +293,22 @@ impl BatchCover {
         suite: &Suite,
         members: &Members,
         label: &str,
+        rerun: bool,
     ) -> Option<Result<(crate::sched::Lease, Arc<BatchPool>), ()>> {
         let owner = self.owner.as_ref()?;
+        // A suite bound for the batch's home node, or a rerun for the node that showed the red,
+        // waits for no runner (#3876).
+        let batch = label
+            .strip_prefix("batch ")
+            .and_then(crate::batch_home::batch_of);
+        if batch.is_some_and(|b| {
+            let red = rerun
+                .then(|| crate::batch_suite::red_host(&d.store, b, &suite.name))
+                .flatten();
+            crate::place::batch_suite_on_node(d, project, b, suite, red.as_ref())
+        }) {
+            return None;
+        }
         let crate::remote::RunPlace::GitHub { mut units, runs_on } = crate::remote::run_place(
             d,
             project,
@@ -1300,6 +1327,13 @@ fn run_suite_credited(
                 _ => "vacuous",
             };
             crate::batch_suite::verdict(&d.store, &who.id_prefix, &suite.name, word);
+            // A rerun of what failed here goes to this host (#3876).
+            if !matches!(j.verdict, Verdict::Green) {
+                if let Some(b) = crate::batch_home::batch_of(&who.id_prefix) {
+                    let host = run::host_of_run(d, &ran);
+                    crate::batch_suite::set_red_host(&d.store, b, &suite.name, &host);
+                }
+            }
         }
         if let Some(report) = report.as_deref_mut() {
             report_passes(report, suite, &j.results);
@@ -1552,6 +1586,8 @@ fn run_suite_credited(
                     .collect();
                 let mut none_selected = false;
                 let mut in_place_passed: Vec<String> = vec![];
+                // The rerun's host and OS against the run that showed the red (#3876).
+                let mut rerun_system = None;
                 // What the known-red ledger holds for this suite, unexpired and failing the way
                 // it did at the base: red on develop already, so a landing batch is not blamed for it and need not prove it
                 // again (a batch red only on these used to be split anyway). A trusted run
@@ -1593,6 +1629,7 @@ fn run_suite_credited(
                         rerun_failing(who, suite, cwd, names, attempt, dev.as_ref())
                     });
                     in_place_passed = passed_here;
+                    rerun_system = run::rerun_system(who, &suite.name, from);
                     note_phase(who, &suite.name, "rerun", from, now_ms(), None);
                     match r {
                         Rerun::Ran(mut v) => {
@@ -1924,6 +1961,13 @@ fn run_suite_credited(
                                 "passed"
                             }
                             .into();
+                            // A name the run marked was retried where it was built.
+                            let here = in_place_marks(&j.output);
+                            if here.0.contains(name) || here.1.contains(name) {
+                                test.rerun_system = "same".into();
+                            } else if let Some(system) = rerun_system {
+                                test.rerun_system = system.into();
+                            }
                         }
                         let flaky = match &class {
                             RedClass::Flaky { tests } | RedClass::Product { flaky: tests, .. } => {
