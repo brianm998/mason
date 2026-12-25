@@ -15,6 +15,7 @@ struct Repo {
 }
 
 fn sh(cwd: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
 }
 
