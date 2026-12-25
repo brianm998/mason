@@ -429,6 +429,38 @@ impl Store {
         })
     }
 
+    /// The finished full tests of `commit` that were red, of any schedule, newest first.
+    pub fn red_full_tests_of(
+        &self,
+        project: &str,
+        commit: &str,
+    ) -> Result<Vec<FullTestRow>, StoreError> {
+        let (p, s) = (project.to_string(), commit.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT id, project, schedule, commit_sha, trigger, started_ms, finished_ms, verdict, link, red, note
+                 FROM full_tests WHERE project = ?1 AND commit_sha = ?2 AND verdict = 'red'
+                 ORDER BY id DESC",
+            )?;
+            let rows = st.query_map(params![p, s], |r| {
+                Ok(FullTestRow {
+                    id: r.get::<_, i64>(0)? as u64,
+                    project: r.get(1)?,
+                    schedule: r.get(2)?,
+                    commit: r.get(3)?,
+                    trigger: r.get(4)?,
+                    started_ms: r.get::<_, i64>(5)? as u64,
+                    finished_ms: r.get::<_, i64>(6)? as u64,
+                    verdict: r.get(7)?,
+                    link: r.get(8)?,
+                    red: r.get(9)?,
+                    note: r.get(10)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     // ---- triage ----
 
     pub fn add_triage(&self, t: &TriageRow) -> Result<u64, StoreError> {

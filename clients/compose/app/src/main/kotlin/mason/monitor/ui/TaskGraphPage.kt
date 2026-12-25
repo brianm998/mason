@@ -23,6 +23,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.graphics.drawscope.rotate
 import kotlinx.coroutines.delay
@@ -70,32 +74,40 @@ private fun Theme.edgeColor() = text.copy(alpha = 0.55f)
 
 private fun GPoint.offset(scale: Float = 1f) = Offset(x.toFloat() * scale, y.toFloat() * scale)
 
-/** Every edge of [graph] in one layer, in dp coordinates scaled by the density. */
+/** Every edge of [graph] in one layer, in dp coordinates scaled by the density, ending at the cards as [motion] shows them. */
 @Composable
-internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, modifier: Modifier = Modifier) {
+internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, motion: GraphMotion, modifier: Modifier = Modifier) {
     val color = LocalTheme.current.edgeColor()
     val d = LocalDensity.current.density
+    val updates = motion.updates
     Canvas(modifier) {
-        for (e in geometry.edges(graph)) {
-            val line = Path().apply {
-                moveTo(e.start.x.toFloat() * d, e.start.y.toFloat() * d)
-                val c = e.control
-                if (c != null) quadraticTo(c.x.toFloat() * d, c.y.toFloat() * d, e.end.x.toFloat() * d, e.end.y.toFloat() * d)
-                else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
+        if (updates == 0) return@Canvas
+        val rects = motion.rects(geometry)
+        // An edge is as faint as the fainter of its cards.
+        val byAlpha = (motion.leavingEdges + graph.edges).groupBy { minOf(motion.alpha(it.from), motion.alpha(it.to)) }
+        for ((alpha, edges) in byAlpha) {
+            val shade = color.copy(alpha = color.alpha * alpha)
+            for (e in geometry.edges(edges, rects)) {
+                val line = Path().apply {
+                    moveTo(e.start.x.toFloat() * d, e.start.y.toFloat() * d)
+                    val c = e.control
+                    if (c != null) quadraticTo(c.x.toFloat() * d, c.y.toFloat() * d, e.end.x.toFloat() * d, e.end.y.toFloat() * d)
+                    else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
+                }
+                drawPath(line, shade, style = Stroke(width = 1.5f * d,
+                        pathEffect = when {
+                            e.isHold -> PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d))
+                            e.isWait -> PathEffect.dashPathEffect(floatArrayOf(1.5f * d, 3.5f * d))
+                            else -> null
+                        }))
+                val head = Path().apply {
+                    moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
+                    lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
+                    lineTo(e.wingB.x.toFloat() * d, e.wingB.y.toFloat() * d)
+                    close()
+                }
+                drawPath(head, shade)
             }
-            drawPath(line, color, style = Stroke(width = 1.5f * d,
-                    pathEffect = when {
-                        e.isHold -> PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d))
-                        e.isWait -> PathEffect.dashPathEffect(floatArrayOf(1.5f * d, 3.5f * d))
-                        else -> null
-                    }))
-            val head = Path().apply {
-                moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
-                lineTo(e.wingA.x.toFloat() * d, e.wingA.y.toFloat() * d)
-                lineTo(e.wingB.x.toFloat() * d, e.wingB.y.toFloat() * d)
-                close()
-            }
-            drawPath(head, color)
         }
     }
 }
@@ -144,17 +156,6 @@ private fun GraphNeedLink(n: GraphNeed, open: (Long) -> Unit) {
     val label = listOf(n.key, n.title, n.state.takeIf { it.isNotEmpty() }?.let { "($it)" }).filterNotNull().filter { it.isNotEmpty() }.joinToString(" ")
     Text(label, style = theme.small(color = theme.link), maxLines = 2, overflow = TextOverflow.Ellipsis,
         modifier = Modifier.clickable { open(n.id) }.testTag("graph:panel:need:${n.id}"))
-}
-
-/** One graph card: the shared [TaskCard] at [size], fixed box, with the hover panel. */
-@Composable
-internal fun TaskGraphCard(
-    node: GraphNode,
-    size: TaskCardSize = TaskCardSize.S,
-    model: MonitorModel? = null,
-    open: (Long) -> Unit,
-) {
-    TaskCard(TaskCardContent.of(node), size, model = model, node = node, open = open)
 }
 
 /** The progress bar: about 4 dp high in the card's bottom inset, one segment per step, in the card's foreground colour. */
@@ -223,18 +224,23 @@ internal fun Modifier.zoneHeadingDoubleClick(model: MonitorModel?, state: String
 
 /** The zone headings and the "Landed N >" cell at their canvas positions, in a box of the canvas' size. */
 @Composable
-internal fun TaskGraphHeadingCells(graph: TaskGraphView, g: TaskGraphGeometry, model: MonitorModel?, openLanded: () -> Unit) {
+internal fun TaskGraphHeadingCells(graph: TaskGraphView, g: TaskGraphGeometry, model: MonitorModel?, openLanded: () -> Unit, motion: GraphMotion = rememberGraphMotion(graph, g, model)) {
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp)) {
+        val keys = distinctKeys(graph.zones.map { it.state })
         graph.zones.forEachIndexed { i, z ->
-            val r = g.zoneRect(z.first_slot, z.last_slot)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).zoneHeadingDoubleClick(model, z.state)) {
-                ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.fillMaxWidth().testTag("graph:zone:$i"))
+            key(motion.generation, keys[i]) {
+                val r = g.zoneRect(z.first_slot, z.last_slot)
+                Box(glide(motion, r.minX, r.minY).width(r.width.dp).zoneHeadingDoubleClick(model, z.state)) {
+                    ZoneHeading(z.state, "${z.title} ${z.count}", Modifier.fillMaxWidth().testTag("graph:zone:$i"))
+                }
             }
         }
         if (g.hasLanded) {
-            val r = g.landedRect()
-            ZoneHeading("landed", LandedPageData.cellText(graph.landed_count),
-                Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
+            key(motion.generation, "landed") {
+                val r = g.landedRect()
+                ZoneHeading("landed", LandedPageData.cellText(graph.landed_count),
+                    glide(motion, r.minX, r.minY).width(r.width.dp).clickable(onClick = openLanded).testTag("graph:landed"))
+            }
         }
     }
 }
@@ -246,21 +252,27 @@ internal fun groupTitle(g: mason.v1.GraphGroup): String =
 
 /** The priority labels of the bands and the board layout's group labels at their canvas positions; [background] puts the page colour behind each. */
 @Composable
-internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, background: Boolean = false) {
+internal fun TaskGraphBandCells(graph: TaskGraphView, g: TaskGraphGeometry, background: Boolean = false, motion: GraphMotion = rememberGraphMotion(graph, g, null)) {
     val theme = LocalTheme.current
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp)) {
-        graph.bands.forEach { b ->
-            val r = g.bandLabelRect(b)
-            Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
-                modifier = Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).let { if (background) it.background(theme.background) else it }
-                    .testTag("graph:band:${b.priority}"))
+        val bandKeys = distinctKeys(graph.bands.map { it.priority })
+        graph.bands.forEachIndexed { i, b ->
+            key(motion.generation, bandKeys[i]) {
+                val r = g.bandLabelRect(b)
+                Text("${b.priority.replaceFirstChar { it.uppercase() }} ${b.count}", style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = 1,
+                    modifier = glide(motion, r.minX, r.minY).width(r.width.dp).let { if (background) it.background(theme.background) else it }
+                        .testTag("graph:band:${b.priority}"))
+            }
         }
         // The board layout's group labels follow the band labels' column.
+        val groupKeys = distinctKeys(graph.groups.map { it.kind to it.label })
         graph.groups.forEachIndexed { i, grp ->
-            val r = g.groupLabelRect(grp)
-            Text(groupTitle(grp), style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = if (g.vertical) 3 else 6, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).let { if (background) it.background(theme.background) else it }
-                    .testTag("graph:group:$i"))
+            key(motion.generation, groupKeys[i]) {
+                val r = g.groupLabelRect(grp)
+                Text(groupTitle(grp), style = theme.small(FontWeight.SemiBold, theme.muted), maxLines = if (g.vertical) 3 else 6, overflow = TextOverflow.Ellipsis,
+                    modifier = glide(motion, r.minX, r.minY).size(r.width.dp, r.height.dp).let { if (background) it.background(theme.background) else it }
+                        .testTag("graph:group:$i"))
+            }
         }
     }
 }
@@ -288,21 +300,31 @@ internal fun TaskGraphPinnedLayers(
     size: TaskCardSize = TaskCardSize.S,
     vertical: Boolean = false,
     model: MonitorModel? = null,
+    motion: GraphMotion? = null,
     openLanded: () -> Unit = {},
 ) {
     val theme = LocalTheme.current
     val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
+    val shown = rememberGraphMotion(graph, g, model, motion)
     Box(Modifier.fillMaxSize().clipToBounds()) {
         if (graph.bands.isNotEmpty() || graph.groups.isNotEmpty()) {
             val s = g.pinnedShift(scrollX, scrollY, headings = false)
-            if (vertical) PinnedStrip(false, g.bandStripExtent, s.x, s.y, "graph:pinned-bands") { TaskGraphBandCells(graph, g) }
+            if (vertical) PinnedStrip(false, g.bandStripExtent, s.x, s.y, "graph:pinned-bands") { TaskGraphBandCells(graph, g, motion = shown) }
             else Box(Modifier.testTag("graph:pinned-bands").wrapContentSize(Alignment.TopStart, unbounded = true).offset(s.x.dp, s.y.dp)) {
-                TaskGraphBandCells(graph, g, background = true)
+                TaskGraphBandCells(graph, g, background = true, motion = shown)
             }
         }
         val h = g.pinnedShift(scrollX, scrollY, headings = true)
-        PinnedStrip(vertical, g.headingStripExtent, h.x, h.y, "graph:pinned-headings") { TaskGraphHeadingCells(graph, g, model, openLanded) }
+        PinnedStrip(vertical, g.headingStripExtent, h.x, h.y, "graph:pinned-headings") { TaskGraphHeadingCells(graph, g, model, openLanded, shown) }
     }
+}
+
+/** [given], or a holder of this composition's own, brought up to [graph]. */
+@Composable
+internal fun rememberGraphMotion(graph: TaskGraphView, g: TaskGraphGeometry, model: MonitorModel?, given: GraphMotion? = null): GraphMotion {
+    val motion = given ?: remember { GraphMotion() }
+    motion.update(graph, g, model?.taskGraphFrom ?: 0, LocalMotion.current)
+    return motion
 }
 
 /** The whole graph: zone headings and separators, then the edges, then the cards on top. With [labels] off the zone and band labels are left to the pinned layers. */
@@ -314,40 +336,62 @@ internal fun TaskGraphCanvas(
     vertical: Boolean = false,
     model: MonitorModel? = null,
     labels: Boolean = true,
+    motion: GraphMotion? = null,
     open: (Long) -> Unit,
 ) {
     val theme = LocalTheme.current
     val g = remember(graph, size, vertical, theme.scale) { TaskGraphGeometry.of(graph, 1.0, vertical, theme.scale, size) }
+    val shown = rememberGraphMotion(graph, g, model, motion)
     Box(Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:canvas")) {
         if (labels) {
-            TaskGraphHeadingCells(graph, g, model, openLanded)
-            TaskGraphBandCells(graph, g)
+            TaskGraphHeadingCells(graph, g, model, openLanded, shown)
+            TaskGraphBandCells(graph, g, motion = shown)
         }
+        val zoneKeys = distinctKeys(graph.zones.map { it.state })
         graph.zones.forEachIndexed { i, z ->
-            if (i > 0) {
+            if (i > 0) key(shown.generation, "zone", zoneKeys[i]) {
                 val rule = g.zoneRule(z.first_slot)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border))
+                Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:zone-rule:$i"))
             }
         }
+        val groupKeys = distinctKeys(graph.groups.map { it.kind to it.label })
         graph.groups.forEachIndexed { i, grp ->
             // A group rule at a band's first lane is left to the band's own, darker rule.
-            if (i > 0 && graph.bands.none { it.first_lane == grp.first_lane }) {
+            if (i > 0 && graph.bands.none { it.first_lane == grp.first_lane }) key(shown.generation, "group", groupKeys[i]) {
                 val rule = g.groupRule(grp)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:group-rule:$i"))
+                Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp).background(theme.border).testTag("graph:group-rule:$i"))
             }
         }
+        val bandKeys = distinctKeys(graph.bands.map { it.priority })
         graph.bands.forEachIndexed { i, b ->
-            if (i > 0) {
+            if (i > 0) key(shown.generation, "band", bandKeys[i]) {
                 val rule = g.bandRule(b)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp)
+                Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp)
                     .background(if (g.bandGutter > 0) theme.text.copy(alpha = 0.7f) else theme.border).testTag("graph:band-rule:${b.priority}"))
             }
         }
-        TaskGraphEdges(graph, g, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
-        for (n in graph.nodes) {
-            val r = g.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { TaskGraphCard(n, size, model, open) }
+        TaskGraphEdges(graph, g, shown, Modifier.size(g.canvasWidth.dp, g.canvasHeight.dp).testTag("graph:edges"))
+        for (c in shown.cards()) {
+            key(shown.generation, c.node.id) {
+                val leaving = c.leaving
+                val position = c.position
+                val alpha = c.alpha
+                GraphCardAnimation(shown, c.node.id, position, c.target, alpha, leaving)
+                Box(Modifier.offset { IntOffset(position.value.x.dp.roundToPx(), position.value.y.dp.roundToPx()) }
+                    // ModulateAlpha: an offscreen layer would cut off the badge, which sticks out of the card.
+                    .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha }
+                    .let { if (leaving) it.clearAndSetSemantics {}.noInput() else it }) {
+                    TaskCard(TaskCardContent.of(c.node), size, model = model, node = c.node.takeUnless { leaving }, open = if (leaving) ({}) else open)
+                }
+            }
         }
+    }
+}
+
+/** Takes every pointer event before the children see it. */
+private fun Modifier.noInput() = pointerInput(Unit) {
+    awaitPointerEventScope {
+        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
     }
 }
 
@@ -444,6 +488,9 @@ fun TaskGraphPage(model: MonitorModel) {
     LaunchedEffect(visit, vertical) {
         if (!vertical) snapshotFlow { horizontal.value }.collect { if (placed) model.reportScroll(it) }
     }
+    val filled = g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)
+    // Shared by the canvas and the pinned labels over it; a new visit starts with nothing to move from.
+    val motion = remember(visit, filled) { GraphMotion() }
     Column(Modifier.fillMaxSize().padding(theme.spacingLarge), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
         Row(Modifier.fillMaxWidth().testTag("graph:title-row"), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("Task graph", style = theme.title(), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
@@ -454,7 +501,7 @@ fun TaskGraphPage(model: MonitorModel) {
         Column(Modifier.fillMaxSize().verticalScroll(down), verticalArrangement = Arrangement.spacedBy(theme.spacing)) {
             if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
                 Box(Modifier.fillMaxWidth().horizontalScroll(horizontal)) {
-                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = size, vertical = vertical, model = model, labels = false) { model.go(Page.Task(it)) }
+                    TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = size, vertical = vertical, model = model, labels = false, motion = motion) { model.go(Page.Task(it)) }
                 }
                 if (g.hidden_history > 0) {
                     Text("${g.hidden_history} older failed tasks not shown", style = theme.small(),
@@ -466,7 +513,7 @@ fun TaskGraphPage(model: MonitorModel) {
         }
         if (g != null && (g.nodes.isNotEmpty() || g.landed_count > 0)) {
             // Pinned over the scrolled graph: it is the Column's first child, so its origin is this box's.
-            TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), size, vertical, model) { model.go(Page.Landed) }
+            TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), size, vertical, model, motion = motion) { model.go(Page.Landed) }
         }
         }
     }
@@ -490,6 +537,7 @@ internal fun MiniTaskGraph(model: MonitorModel) {
     }
     val horizontal = remember { ScrollState(0) }
     val down = remember { ScrollState(0) }
+    val motion = remember { GraphMotion() }
     val density = LocalDensity.current.density
     LaunchedEffect(g.openingSlot()) {
         val slot = g.openingSlot() ?: return@LaunchedEffect
@@ -499,8 +547,8 @@ internal fun MiniTaskGraph(model: MonitorModel) {
     }
     Box(Modifier.fillMaxWidth().height((MINI_GRAPH_HEIGHT * theme.scale).dp).testTag("home:graph-strip")) {
         Box(Modifier.fillMaxSize().verticalScroll(down).horizontalScroll(horizontal)) {
-            TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = TaskCardSize.XS, vertical = false, model = model, labels = false) { model.go(Page.Task(it)) }
+            TaskGraphCanvas(g, openLanded = { model.go(Page.Landed) }, size = TaskCardSize.XS, vertical = false, model = model, labels = false, motion = motion) { model.go(Page.Task(it)) }
         }
-        TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), TaskCardSize.XS, false, model) { model.go(Page.Landed) }
+        TaskGraphPinnedLayers(g, horizontal.value / density.toDouble(), down.value / density.toDouble(), TaskCardSize.XS, false, model, motion = motion) { model.go(Page.Landed) }
     }
 }

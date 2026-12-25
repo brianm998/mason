@@ -1103,6 +1103,7 @@ pub fn resolve_project_account(
             ));
         }
     }
+    check_second_attempt(accounts, agent)?;
     // Each adapter after the preferred one (task 2195) needs an account to run on, and a pin
     // would keep the proxy from ever using it.
     let listed = agent.adapters();
@@ -1155,6 +1156,72 @@ pub fn resolve_project_account(
                 adapter_name(agent.provider)
             )
         })
+}
+
+/// The `attempt_b_*` keys of a project file (task 3796) against the accounts: an account that
+/// exists and that the project allows, and a model and an effort its adapter takes. With no
+/// account they are checked against the project's preferred adapter.
+fn check_second_attempt(accounts: &[Account], agent: &crate::config::AgentCfg) -> Result<(), String> {
+    let mut adapter = agent.provider;
+    if let Some(name) = &agent.attempt_b_account {
+        let Some(account) = accounts.iter().find(|a| &a.name == name) else {
+            let have: Vec<&str> = accounts.iter().map(|a| a.name.as_str()).collect();
+            return Err(format!(
+                "`attempt_b_account` {name:?} is not in providers.toml (accounts: {})",
+                have.join(", ")
+            ));
+        };
+        adapter = account.adapter;
+        let on = adapter_name(adapter);
+        if agent.agents_deny.contains(&adapter) {
+            return Err(format!(
+                "`attempt_b_account` {name:?} runs on {on}, which `agents_deny` lists"
+            ));
+        }
+        if agent.agents_explicit && !agent.agents.contains(&adapter) {
+            return Err(format!(
+                "`attempt_b_account` {name:?} runs on {on}, which `agents` does not list"
+            ));
+        }
+        if !agent.accounts.is_empty() && !agent.accounts.contains(name) {
+            return Err(format!(
+                "`attempt_b_account` {name:?} is not in `accounts`"
+            ));
+        }
+        let key = format!("{on}-without-guard-hook");
+        let guarded = (crate::adapter_registry::desc(adapter).bare)()
+            .capabilities()
+            .guard_hook;
+        if adapter != agent.provider && !guarded && !agent.agents_ack.contains(&key) {
+            return Err(format!(
+                "`attempt_b_account` {name:?} runs on {on}, whose steps run without MASON's command guard hook (only the {on} sandbox guards them); add `agents_ack = [\"{key}\"]` to accept that for this project"
+            ));
+        }
+    }
+    if let Some(effort) = &agent.attempt_b_effort {
+        let efforts = crate::tiermap::effort_levels(adapter);
+        if !efforts.iter().any(|x| x == effort) {
+            return Err(mason_definition::tiers::bad_effort(
+                "`attempt_b_effort`",
+                effort,
+                &efforts,
+            ));
+        }
+    }
+    if let Some(model) = &agent.attempt_b_model {
+        if let Some(owner) = mason_adapter_api::foreign_model(adapter.name(), model) {
+            let whose = if agent.attempt_b_account.is_some() {
+                "the account's"
+            } else {
+                "the project's"
+            };
+            return Err(format!(
+                "`attempt_b_model` is {model:?}, a {owner} model, but {whose} provider is {}",
+                adapter.name()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An account whose sessions are set in providers.toml must not also be in

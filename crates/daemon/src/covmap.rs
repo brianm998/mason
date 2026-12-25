@@ -1352,6 +1352,17 @@ fn sh(c: &mut Command, what: &str) -> Result<std::process::Output, JobError> {
         .map_err(|e| JobError::Failed(format!("{what}: {e}")))
 }
 
+/// `: <the first error line of a failed build>`, or its last line when none says error.
+fn build_error(stderr: &str) -> String {
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines()
+        .find(|l| l.starts_with("error"))
+        .or_else(|| lines().next_back())
+        .map_or_else(String::new, |l| {
+            format!(": {}", l.chars().take(300).collect::<String>())
+        })
+}
+
 /// What one test ran: the functions, the `src` files holding them, the paths it opened.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ran {
@@ -1922,7 +1933,8 @@ pub fn run_job(j: &Job) -> Result<CoverageMap, JobError> {
         "cargo build",
     )?;
     if !built.status.success() {
-        return Err(JobError::Failed("the coverage build failed".into()));
+        let why = build_error(&String::from_utf8_lossy(&built.stderr));
+        return Err(JobError::Failed(format!("the coverage build failed{why}")));
     }
     let exes = executables(&String::from_utf8_lossy(&built.stdout));
     // The binaries a test may start: their counters go into the profile the test leaves.
@@ -3327,9 +3339,50 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>) {
     }
 }
 
-/// Run the map job against a particular state directory.
+/// The state directories a pass is at work in, its wait for a slot included, and whether another
+/// pass was turned away meanwhile.
+static PASSES: std::sync::Mutex<BTreeMap<PathBuf, bool>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// One pass over a state directory. The hourly look, a landing and a request each start one, and
+/// `out_since` is set only once a slot is granted: two that waited together were both granted, and
+/// a map made on this machine has one checkout, which the second took away from the first's build.
+#[derive(Debug)]
+pub struct OnePass(PathBuf);
+
+impl OnePass {
+    /// `None` while another pass is at work in `dir`, which is told so ([`OnePass::end`]).
+    pub fn take(dir: &Path) -> Option<OnePass> {
+        let mut at = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turned_away) = at.get_mut(dir) {
+            *turned_away = true;
+            return None;
+        }
+        at.insert(dir.to_path_buf(), false);
+        Some(OnePass(dir.to_path_buf()))
+    }
+
+    /// Over: was another pass turned away while this one was at work?
+    pub fn end(self) -> bool {
+        let at = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+        at.get(&self.0).copied().unwrap_or(false)
+    }
+}
+
+impl Drop for OnePass {
+    fn drop(&mut self) {
+        let mut at = PASSES.lock().unwrap_or_else(|e| e.into_inner());
+        at.remove(&self.0);
+    }
+}
+
+/// Run the map job against a particular state directory, unless a pass is already at work there.
 pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
     use mason_landing::git;
+    let Some(one) = OnePass::take(&dir) else {
+        tracing::debug!("coverage map: not started: another pass is at work");
+        return;
+    };
+    let (mut again, mut ran) = (false, false);
     clear_foreign_failures(&dir);
     for (pid, p) in d.projects() {
         if d.is_shutting_down() {
@@ -3503,10 +3556,16 @@ pub fn pass_in(d: &std::sync::Arc<crate::daemon::Daemon>, dir: PathBuf) {
             old.as_ref()
                 .is_none_or(|m| m.made_at != h.made_at || m.commit != h.commit)
         });
-        if granted && finished && wants_another(&dir) {
-            let (d, dir) = (d.clone(), dir.clone());
-            std::thread::spawn(move || pass_in(&d, dir));
-        }
+        ran |= granted;
+        again |= granted && finished && wants_another(&dir);
+    }
+    // Over before the next one starts, or that would find this one still at work. A wait given up
+    // because the base moved made no map: the pass the landing started was turned away, so it
+    // runs now.
+    let turned_away = one.end();
+    if again || (turned_away && !ran) {
+        let d = d.clone();
+        std::thread::spawn(move || pass_in(&d, dir));
     }
 }
 
@@ -3946,6 +4005,14 @@ pub const AMBIENT_MIN_TESTS: usize = 10;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_build_says_its_first_error() {
+        let text = "   Compiling a v0.1.0\nerror: could not read `x.rs`\n\nerror: aborting\n";
+        assert_eq!(build_error(text), ": error: could not read `x.rs`");
+        assert_eq!(build_error("  Compiling a\nkilled\n"), ": killed");
+        assert_eq!(build_error(""), "");
+    }
 
     /// A broker whose `gha` pool (`n` units) is all held.
     fn full_pool(dir: &Path, n: u32) -> (std::sync::Arc<crate::sched::Broker>, u64) {

@@ -2,6 +2,7 @@
 package mason.monitor
 
 import mason.v1.GraphBand
+import mason.v1.GraphEdge
 import mason.v1.GraphGroup
 import mason.v1.GraphNode
 import mason.v1.TaskGraphView
@@ -386,9 +387,12 @@ data class TaskGraphGeometry(
     }
 
     /** The edges of a view that have both ends among its nodes. */
-    fun edges(view: TaskGraphView): List<GraphEdgePath> {
-        val rects = view.nodes.associate { it.id to cardRect(it) }
-        return view.edges.mapNotNull { e ->
+    fun edges(view: TaskGraphView): List<GraphEdgePath> =
+        edges(view.edges, view.nodes.associate { it.id to cardRect(it) })
+
+    /** The same over cards at [rects] (by node id), for cards that are shown somewhere else than [cardRect]. */
+    fun edges(edges: List<GraphEdge>, rects: Map<Long, GRect>): List<GraphEdgePath> {
+        return edges.mapNotNull { e ->
             val a = rects[e.from] ?: return@mapNotNull null
             val b = rects[e.to] ?: return@mapNotNull null
             edge(a, b, e.arc).copy(kind = e.kind)
