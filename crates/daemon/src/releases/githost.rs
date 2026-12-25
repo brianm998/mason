@@ -237,8 +237,17 @@ impl Host for GitHost {
         (self.now_ms)()
     }
 
-    fn ci_pause(&self) {
-        std::thread::sleep(self.pause)
+    fn ci_pause(&self, cancelled: &dyn Fn() -> bool) {
+        super::runner::sliced_pause(self.pause, cancelled)
+    }
+
+    fn tag_out(&self, tag: &str) -> Result<bool, String> {
+        let name = format!("refs/tags/{tag}");
+        let found = match &self.repo.remote {
+            Some(r) => g(self.dir(), &["ls-remote", "--tags", r, &name])?,
+            None => g(self.dir(), &["tag", "--list", tag])?,
+        };
+        Ok(!found.trim().is_empty())
     }
 
     fn base_red(&self) -> Result<bool, String> {

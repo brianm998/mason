@@ -66,9 +66,10 @@ pub trait Host: Send + Sync {
     fn ci_reading(&self, sha: &str) -> Result<super::ci_read::CiReading, String> {
         self.ci(sha).map(super::ci_read::CiReading::plain)
     }
-    /// Between two looks at CI the gate is waiting for (a minute). Tests override it.
-    fn ci_pause(&self) {
-        std::thread::sleep(Duration::from_secs(60));
+    /// Between two looks of a wait (a minute), ended early once `cancelled` says so. Tests
+    /// override it.
+    fn ci_pause(&self, cancelled: &dyn Fn() -> bool) {
+        sliced_pause(Duration::from_secs(60), cancelled);
     }
     /// The wall clock the wait for a GitHub runner is measured on, in ms. Tests override it.
     fn now_ms(&self) -> u64 {
@@ -119,8 +120,23 @@ pub trait Host: Send + Sync {
     fn revert_bump(&self, commit: &str) -> Result<(), String>;
     /// Tag `sha` and push the tag. A tag that exists at another sha is an error: tags do not move.
     fn push_tag(&self, tag: &str, sha: &str) -> Result<(), String>;
+    /// Whether the tag is already out (on the remote, when there is one). Asked only for a
+    /// cancelled build whose `push` a restart interrupted.
+    fn tag_out(&self, _tag: &str) -> Result<bool, String> {
+        Ok(false)
+    }
     /// Remove the tag locally and on the remote. A tag that is not there is success.
     fn delete_tag(&self, tag: &str) -> Result<(), String>;
+}
+
+/// Sleep for `total` in short slices, until `cancelled` says so.
+pub(super) fn sliced_pause(total: Duration, cancelled: &dyn Fn() -> bool) {
+    let mut left = total;
+    while !left.is_zero() && !cancelled() {
+        let slice = left.min(PAUSE_SLICE);
+        std::thread::sleep(slice);
+        left -= slice;
+    }
 }
 
 /// The locks of running builds: one per bump branch of a project (or per train with no bump).
@@ -300,6 +316,14 @@ struct Stop {
     ended: Ended,
 }
 
+/// The owner cancelled before the tag went out.
+fn cancelled(when: impl std::fmt::Display) -> Stop {
+    Stop {
+        reason: format!("the owner cancelled {when}"),
+        ended: Ended::Cancelled { uploaded: false },
+    }
+}
+
 fn before(reason: impl Into<String>) -> Stop {
     Stop {
         reason: reason.into(),
@@ -371,6 +395,8 @@ fn shipped(
     want
 }
 
+/// The slices the pause between two looks is waited in, so a cancel ends it promptly.
+const PAUSE_SLICE: Duration = Duration::from_secs(1);
 /// Minutes before each rerun of jobs that never got a runner (task 3822): the first is asked
 /// for at once, and every one past the end of the list waits as long as the last.
 const RERUN_PAUSES_MIN: [u64; 5] = [0, 5, 10, 20, 30];
@@ -905,7 +931,7 @@ impl Runner {
         version_refusal: Option<GateRefusal>,
         pause: bool,
     ) -> Result<Drive, RunError> {
-        loop {
+        'drive: loop {
             let r = self.record(job, build)?;
             if r.finished() {
                 return Ok(Drive::Ended(finished(&r)));
@@ -942,12 +968,15 @@ impl Runner {
                         step,
                     }
                 })?;
-                continue;
+                continue 'drive;
             }
             let res = match at {
-                "releasable" | "gate" | "version" | "bump" | "push" => {
+                "releasable" | "gate" | "version" | "bump" | "push" => 'step: {
+                    if let Some(stop) = self.cancel_before(job, build, at)? {
+                        break 'step Err(stop);
+                    }
                     if !self.enter(job, build, at)? {
-                        continue;
+                        continue 'drive;
                     }
                     let res = match at {
                         "releasable" => self.releasable(job, &r),
@@ -961,7 +990,7 @@ impl Runner {
                     match res {
                         Ok(()) => {
                             self.done(job, build, at)?;
-                            continue;
+                            continue 'drive;
                         }
                         Err(stop) => Err(stop),
                     }
@@ -969,20 +998,21 @@ impl Runner {
                 _ => self.settle(job, build),
             };
             match res {
-                Ok(()) => continue,
+                Ok(()) => continue 'drive,
                 Err(stop) => {
                     // `settle` marks its own steps failed; the others are marked here.
                     let r = self.record(job, build)?;
-                    let marked = r
+                    // A cancel can stop a step before it was entered: nothing to mark then.
+                    let open = r
                         .steps
                         .iter()
-                        .any(|s| s.state == ReleaseStepState::Failed && s.name == at);
+                        .any(|s| s.state == ReleaseStepState::Started && s.name == at);
                     let step = if matches!(at, "build" | "destinations" | "draft") {
                         None
                     } else {
                         Some(at)
                     };
-                    if let (Some(step), false) = (step, marked) {
+                    if let (Some(step), true) = (step, open) {
                         self.fail(job, build, step, &stop.reason)?;
                     }
                     return self
@@ -1006,6 +1036,61 @@ impl Runner {
             Ok(e) => classify(&e).map_or(Ended::Unconfirmed, |o| ended_of(o, &e)),
             Err(_) => Ended::Unconfirmed,
         }
+    }
+
+    /// The owner asked to cancel: the flag, or the mark that outlives a restart.
+    fn owner_cancelled(&self, job: &Job, build: u64) -> Result<bool, RunError> {
+        let key = build_key(job.project, &job.train.name, build);
+        Ok(self.locks.cancel_asked(&key) || cancel_on_record(&self.record(job, build)?))
+    }
+
+    /// The stop for a cancel seen before the step `at`, which is not the tag's to decide.
+    fn cancel_before(&self, job: &Job, build: u64, at: &str) -> Result<Option<Stop>, RunError> {
+        if !self.owner_cancelled(job, build)? {
+            return Ok(None);
+        }
+        // A restart inside `push` may have left the tag out: then the step is closed and
+        // `settle` decides.
+        if at == "push" {
+            let r = self.record(job, build)?;
+            let interrupted = r
+                .steps
+                .iter()
+                .any(|s| s.name == at && s.state == ReleaseStepState::Started);
+            let mut out = run_of(&r, "push").is_some();
+            if !out && interrupted {
+                out = match self.host.tag_out(&r.tag) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        return Ok(Some(Stop {
+                            reason: format!("cannot tell whether {} was pushed: {e}", r.tag),
+                            ended: Ended::Unconfirmed,
+                        }))
+                    }
+                };
+                if out {
+                    self.attach_git(&r, "push", &Self::tag_sha(&r))?;
+                }
+            }
+            if out {
+                self.done(job, build, at)?;
+                return Ok(None);
+            }
+        }
+        Ok(Some(cancelled(format_args!("before `{at}`"))))
+    }
+
+    /// The minute between two looks, ended early by a cancel. `true`: the owner cancelled.
+    fn pause_or_cancel(&self, job: &Job, build: u64) -> Result<bool, Stop> {
+        let seen = || {
+            self.owner_cancelled(job, build)
+                .map_err(|e| before(e.to_string()))
+        };
+        if seen()? {
+            return Ok(true);
+        }
+        self.host.ci_pause(&|| seen().unwrap_or(false));
+        seen()
     }
 
     fn releasable(&self, job: &Job, r: &BuildRecord) -> Result<(), Stop> {
@@ -1121,7 +1206,9 @@ impl Runner {
                     )],
                 )?;
             }
-            self.host.ci_pause();
+            if self.pause_or_cancel(job, r.build)? {
+                return Err(cancelled("while the gate waited for CI"));
+            }
             polls += 1;
             reading = self.host.ci_reading(&local_sha).map_err(before)?;
             empty = if ci_waits(&reading) && !reading.pending {
@@ -1223,17 +1310,14 @@ impl Runner {
     /// owner cancels. A rate-limited request did nothing, so asking again is safe; after an
     /// outage the draft may exist, so that fails at once.
     fn draft(&self, job: &Job, r: &BuildRecord, rel: &ReleaseRef) -> Result<(), Stop> {
-        let key = build_key(job.project, &job.train.name, r.build);
         let max_polls = job.train.ci_wait.max_minutes;
         let mut polls = 0;
+        let stopped = || cancelled("while the draft was waited for");
         loop {
             let Err(e) = self.provider.create_draft(rel) else {
                 return Ok(());
             };
-            if !matches!(e.kind, ErrorKind::RateLimited { .. })
-                || polls >= max_polls
-                || self.locks.cancel_asked(&key)
-            {
+            if !matches!(e.kind, ErrorKind::RateLimited { .. }) || polls >= max_polls {
                 return Err(before(format!("the draft could not be created: {e}")));
             }
             if polls == 0 {
@@ -1244,7 +1328,9 @@ impl Runner {
                     )],
                 )?;
             }
-            self.host.ci_pause();
+            if self.pause_or_cancel(job, r.build)? {
+                return Err(stopped());
+            }
             polls += 1;
         }
     }
