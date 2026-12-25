@@ -56,7 +56,8 @@ class TaskGraphMotionTest {
     private fun ComposeUiTest.finish() { mainClock.advanceTimeBy(MasonTokens.motionMove + MasonTokens.motionNormal + 100L); settle() }
 
     private fun ComposeUiTest.card(id: Long) = onNodeWithTag("graph:card:$id").fetchSemanticsNode()
-    private fun ComposeUiTest.top(id: Long) = card(id).boundsInRoot.top
+    // The position, not the bounds: the mini graph cuts the bounds off at its edge.
+    private fun ComposeUiTest.top(id: Long) = card(id).positionInRoot.y
     private fun ComposeUiTest.count(id: Long) = onAllNodesWithTag("graph:card:$id").fetchSemanticsNodes().size
 
     private fun geometry(v: TaskGraphView) = TaskGraphGeometry.of(v, 1.0, false, 1.0, TaskCardSize.S)
