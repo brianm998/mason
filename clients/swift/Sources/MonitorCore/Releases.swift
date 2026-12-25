@@ -8,7 +8,7 @@ import MasonProtocol
 /// nothing here re-derives a pipeline rule. The Compose core has the same rules in `Releases.kt`.
 public enum Releases {
     /// A status dot in the sidebar row.
-    public enum Dot: String, Sendable { case idle, running, failed, unconfigured }
+    public enum Dot: String, Sendable { case idle, running, failed, unconfirmed, unconfigured }
 
     /// The trains to draw: the view's own, or one stand-in train carrying the project's setup state
     /// when the view has none (an unconfigured project).
@@ -122,12 +122,28 @@ public enum Releases {
 
     public static func statusDot(_ t: Mason_V1_TrainReleases) -> Dot {
         if t.setup != .setupConfigured { return .unconfigured }
+        // An open failure shows while a newer build runs (#3758).
+        if t.hasFailure { return isWarning(t.failure) ? .unconfirmed : .failed }
         switch t.phase {
         case "running": return .running
         case "failed": return .failed
         default: return .idle
         }
     }
+
+    /// An unconfirmed build is drawn in the warning colour, a failed one in the error colour.
+    public static func isWarning(_ f: Mason_V1_ReleaseFailure) -> Bool { f.outcome == "unconfirmed" }
+
+    /// What the failed build shipped. Only a destination job that succeeded is called uploaded.
+    public static func shippedText(_ f: Mason_V1_ReleaseFailure) -> String {
+        let parts = [("Uploaded", f.uploaded), ("Not uploaded", f.notUploaded), ("Not known", f.notKnown)]
+            .filter { !$0.1.isEmpty }
+            .map { "\($0.0): \($0.1.joined(separator: ", "))." }
+        if !parts.isEmpty { return parts.joined(separator: " ") }
+        return f.outcome == "failed-before-upload" ? "Nothing was uploaded." : "What was uploaded is not known."
+    }
+
+    public static func failureId(_ project: String) -> String { "releases:failure:\(project)" }
 
     /// The gear: on a configured project it opens the Pipeline editor, on one with no releases it
     /// asks whether to start the setup chat (#1692). While a setup is under way the card's Open chat

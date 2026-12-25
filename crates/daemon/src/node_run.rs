@@ -683,6 +683,9 @@ impl Jobs {
                 "fetch",
                 "-q",
                 "--no-tags",
+                // A bundle carries only its own refs: `fetch.prune` in a git config would
+                // delete the ones earlier bundles added.
+                "--no-prune",
                 &f,
                 "+refs/mason/node/*:refs/mason/node/*",
             ],
@@ -2477,6 +2480,15 @@ mod tests {
                 let r = format!("refs/mason/node/{n}");
                 assert!(git::ok(&m, &["rev-parse", "--verify", "-q", &r]), "{r}");
             }
+        }
+        // A git config that prunes on fetch does not drop the other bundle's ref.
+        let jobs = Jobs::new(&t.path().join("pruning"));
+        jobs.add_bundle("c", "p", &bundles[0]).unwrap();
+        let m = jobs.mirror_path("c", "p");
+        git::run(&m, &["config", "fetch.prune", "true"]).unwrap();
+        jobs.add_bundle("c", "p", &bundles[1]).unwrap();
+        for r in ["refs/mason/node/a", "refs/mason/node/b"] {
+            assert!(git::ok(&m, &["rev-parse", "--verify", "-q", r]), "{r}");
         }
     }
 

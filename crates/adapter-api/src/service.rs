@@ -822,6 +822,24 @@ pub trait BuildSystemAdapter: Send + Sync {
     ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
         self.verdict(run, git_ref, floor, rule).map(|v| (v, None))
     }
+    /// The jobs of the runs behind a red verdict that are not proven green, by name (red ones
+    /// included): every job that did not end `success`, or `skipped` by the workflow's own
+    /// conditions, every job `rule` requires that did not succeed, and whatever stands for jobs
+    /// that may never have been listed (a run that did not finish). Read right after the
+    /// verdict. Empty only when everything passed. A system that cannot tell refuses, and the
+    /// caller takes nothing as proven; that is the default.
+    fn unproven_jobs(
+        &self,
+        _run: &str,
+        _git_ref: &str,
+        _floor: u64,
+        _rule: &CiRule,
+    ) -> Result<Vec<String>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot say how each job ended",
+        ))
+    }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
         Ok(CiProgress::default())
