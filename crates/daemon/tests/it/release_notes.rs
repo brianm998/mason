@@ -202,7 +202,7 @@ fn land(repo: &Path, n: u64, file: &str) {
 }
 
 fn tip(repo: &Path) -> String {
-    sh(repo, &["rev-parse", "origin/main"]).trim().to_string()
+    crate::support::tip_of(repo, "origin/main")
 }
 
 fn tag(repo: &Path, name: &str) {
