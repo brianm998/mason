@@ -11677,10 +11677,11 @@ mod tests {
         let r = repo();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
-        let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 3);
+        let gh = FakeGh::picked_after(&r, &zip, Mode::Normal, 1);
         let clk = clock();
         // Queued and read once, then an outage that starts before the pickup timeout and is
-        // over well within the outage's own limit of the same length.
+        // over well within the outage's own limit of the same length. A runner took the run in the
+        // meantime, which the first read after it shows.
         *gh.blackout.lock().unwrap() = Some(Blackout {
             status: 502,
             clock: clk.clone(),
