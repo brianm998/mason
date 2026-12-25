@@ -132,6 +132,7 @@ struct ReleasesCard: View {
                 if train.setup == .setupSettingUp { settingUp }
                 downloads
             } else {
+                if train.hasFailure { failure(train.failure) }
                 if let b = Releases.buildingLine(train) {
                     Text(b).font(theme.body(.semibold)).accessibilityIdentifier("releases:building:\(project)")
                 }
@@ -153,10 +154,26 @@ struct ReleasesCard: View {
                     Text("Triggers: " + train.triggers.joined(separator: ", ")).font(theme.small()).foregroundStyle(theme.muted)
                         .accessibilityIdentifier("releases:triggers:\(project)")
                 }
-                if !train.outlook.isEmpty { Text(train.outlook).font(theme.small()).foregroundStyle(theme.muted) }
+                // With a failure line above, the daemon's outlook would only say it again.
+                if !train.outlook.isEmpty && !train.hasFailure { Text(train.outlook).font(theme.small()).foregroundStyle(theme.muted) }
                 if !readOnly { releaseNow }
             }
         }
+    }
+
+    /// The open failure (#3758): the alert's words and what shipped; a click opens the build.
+    private func failure(_ f: Mason_V1_ReleaseFailure) -> some View {
+        Button { model.go(.release(f.build.id)) } label: {
+            VStack(alignment: .leading, spacing: theme.spacingSmall) {
+                Text(f.line).font(theme.body(.semibold))
+                Text(Releases.shippedText(f)).font(theme.small())
+            }
+            .foregroundStyle(Releases.isWarning(f) ? theme.slow : theme.attention)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(Releases.failureId(project))
     }
 
     /// The setup's progress and the way into its chat (#1692).

@@ -1981,6 +1981,7 @@ impl Daemon {
             // A task that already has an account keeps it: provider sessions do not move.
             resume_on,
             adapters,
+            prefer: agent.preferred,
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),

@@ -1873,6 +1873,45 @@ pub fn facts_for(
     f
 }
 
+/// Where a run goes whose lease already holds a slot of this machine for it: here, under
+/// `favor-local`, when only this machine's load would send it away. Asked again as it starts, a
+/// run that had queued for its slot saw the others still waiting and left for GitHub with the
+/// slot in hand, and so did the rerun of its failures: the slot stood unused until GitHub
+/// answered, which kept the line long for the next one. `None`: place it as any other run. Only
+/// the CPU hold is passed over (the run is part of that load); a heat hold still sends it away.
+/// Pure.
+pub fn in_held_slot(f: &Facts) -> Option<Place> {
+    here_under_load(f, "it already holds a slot here")
+}
+
+/// Where a run no task owns goes (a landing batch's, a debt's): here, under `favor-local`,
+/// however long the line is. A landing goes to the front of it, so what others have waited says
+/// nothing about it, and a debt has all the time there is. GitHub is left as the fallback for a
+/// heat hold, and then only while it has room ([`balance`]). `None`: place it as any other. Pure.
+pub fn landing_here(f: &Facts) -> Option<Place> {
+    here_under_load(f, "landing runs here first, whatever waits")
+}
+
+/// Here, for `why`, when `f` would run here but for this machine's queue or CPU.
+fn here_under_load(f: &Facts, why: &str) -> Option<Place> {
+    let (mode, from) = f.effective();
+    if mode != Mode::FavorLocal {
+        return None;
+    }
+    let held = f.spill.as_ref().and_then(|s| s.load.held.as_deref());
+    if held.is_some_and(|h| !h.starts_with("held for CPU")) {
+        return None;
+    }
+    let idle = Facts {
+        spill: None,
+        ..f.clone()
+    };
+    matches!(decide(&idle), Place::Local { .. }).then(|| Place::Local {
+        why: format!("favor-local, {why}"),
+        from,
+    })
+}
+
 /// The load and GitHub's room for a suite of `project`, read from the scheduler (#832).
 fn spill_for(
     d: &Daemon,
@@ -2183,6 +2222,10 @@ pub fn place_of_at(
     now: u64,
 ) -> Place {
     let f = facts_for(d, project, task, suite);
+    if let Some(p) = task.is_none().then(|| landing_here(&f)).flatten() {
+        note(project, task, &suite.name, kind, &p);
+        return p;
+    }
     // A task's checks and suites share one home host (#3155).
     if let Some(t) = task {
         let data = d.cfg.data_dir.to_string_lossy().to_string();
@@ -2791,6 +2834,48 @@ mod tests {
             ..favor_local(load(heat, 0, 3, 500), true)
         };
         assert!(!decide(&f).is_github());
+    }
+
+    #[test]
+    fn a_run_stays_in_the_slot_it_holds_here() {
+        let cpu = Some("held for CPU (100% busy, limit 85%)");
+        // Every load of ours that sends another run to GitHub leaves this one here.
+        for l in [
+            load(cpu, 0, 3, 500),
+            load(None, 0, 3, 0),
+            load(None, 1, 1, 500),
+        ] {
+            let f = favor_local(l, true);
+            assert!(decide(&f).is_github(), "{:?}", decide(&f));
+            let p = in_held_slot(&f).expect("stays");
+            assert!(!p.is_off_machine());
+            assert!(p.text().contains("already holds a slot here"), "{p:?}");
+            // So does a landing's, slot or none: it goes to the front of the line.
+            let p = landing_here(&f).expect("a landing stays");
+            assert!(!p.is_off_machine() && p.text().contains("landing"), "{p:?}");
+        }
+        // Heat still sends it away, and so does what the suite itself needs or another mode.
+        let hot = favor_local(load(Some("held for heat (die 99 °C)"), 1, 0, 0), true);
+        assert!(in_held_slot(&hot).is_none() && landing_here(&hot).is_none());
+        assert!(decide(&hot).is_github());
+        // And only while GitHub has room: with none, it queues here.
+        let hot_full = favor_local(load(Some("held for heat (die 99 °C)"), 1, 0, 0), false);
+        assert!(!decide(&hot_full).is_off_machine());
+        let windows = Facts {
+            suite_runs_on: Some("windows-2022".into()),
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&windows).is_none() && landing_here(&windows).is_none());
+        let only = Facts {
+            suite_github_only: true,
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&only).is_none());
+        let remote = Facts {
+            task: Some(Mode::Remote),
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&remote).is_none());
     }
 
     #[test]
