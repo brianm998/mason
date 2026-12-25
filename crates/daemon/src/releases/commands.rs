@@ -169,6 +169,12 @@ pub struct DaemonJudge {
 }
 
 impl Judge for DaemonJudge {
+    fn registration_file(&self) -> Option<String> {
+        let p = self.d.project(self.pid)?;
+        let file = p.config_dir.join("projects").join(format!("{}.toml", p.id));
+        Some(file.display().to_string())
+    }
+
     fn base_red(&self) -> Result<bool, String> {
         let w = self.d.world().map_err(|e| e.to_string())?;
         let reds = self.d.store.base_reds().map_err(|e| e.to_string())?;

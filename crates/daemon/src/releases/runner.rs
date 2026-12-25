@@ -85,6 +85,15 @@ pub trait Host: Send + Sync {
     fn file_missing(&self, _sha: &str, _path: &str) -> Result<bool, String> {
         Ok(false)
     }
+    /// The workflow files of `sha` as `(file name, text)` (task 3857). The default reads none,
+    /// and then no name is checked against them.
+    fn workflow_files(&self, _sha: &str) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// The file the owner corrects `[release.steps]` in.
+    fn registration_file(&self) -> String {
+        "the project's registration file".into()
+    }
     /// The version and build rules' answer for the train, from the facts of the repository.
     fn plan(&self, train: &Train, world: &World) -> Result<Plan, String>;
     /// The branch the train's bump commit goes to; `None` when it has none (`tag-only`).
@@ -237,6 +246,11 @@ pub enum Asked {
 /// The trigger of a retry's new build: it keeps why the build exists.
 pub fn retry_trigger(why: Option<&str>) -> String {
     why.map_or_else(|| "retry".into(), |why| format!("retry: {why}"))
+}
+
+fn quoted(names: &[String]) -> String {
+    let each: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    each.join(", ")
 }
 
 /// One line of a provider's error, short enough for a record.
@@ -964,7 +978,39 @@ impl Runner {
             .secret_missing(&job.train)
             .map_err(|e| before(format!("cannot check the secrets: {e}")))?;
         releasable(&destination_kinds(&job.train), secret.as_deref())
-            .map_err(|g| before(g.to_string()))
+            .map_err(|g| before(g.to_string()))?;
+        self.check_step_names(r)
+    }
+
+    /// Refuse a build whose mapped names no workflow of its base commit has, before there is
+    /// anything to tag or draft (task 3857). A workflow that cannot be read refuses nothing.
+    fn check_step_names(&self, r: &BuildRecord) -> Result<(), Stop> {
+        let files = self.host.workflow_files(&r.base_sha);
+        let Some(found) = self.provider.check_step_names(&files) else {
+            return Ok(());
+        };
+        for why in &found.unread {
+            tracing::warn!(train = %r.train, build = r.build, "step names not checked: {why}");
+        }
+        let file = self.host.registration_file();
+        if !found.refused.is_empty() {
+            return Err(before(format!(
+                "no job or step of the workflow is named {}, mapped in `[release.steps]` of \
+                 {file}; the workflow's jobs: {}",
+                quoted(&found.refused),
+                found.jobs.join(", ")
+            )));
+        }
+        if found.missing.is_empty() {
+            return Ok(());
+        }
+        self.note(
+            r,
+            &[format!(
+                "no job or step of the workflows is named {} (`[release.steps]` of {file})",
+                quoted(&found.missing)
+            )],
+        )
     }
 
     fn note(&self, r: &BuildRecord, lines: &[String]) -> Result<(), Stop> {
@@ -1560,7 +1606,7 @@ impl Runner {
                 let why = match seen {
                     Ok(Visibility::Missing) => "the draft is gone".to_string(),
                     Err(e) => format!("the draft could not be looked up: {e}"),
-                    _ => "the workflow did not complete the draft".to_string(),
+                    _ => self.incomplete_draft(&r, &run),
                 };
                 fail("draft", &why)?;
                 return Err(Stop {
@@ -1611,6 +1657,23 @@ impl Runner {
             ok("draft")?;
         }
         Ok(())
+    }
+
+    /// Why a run that succeeded left the draft incomplete. A job mapped to `draft` that was
+    /// never seen is told apart from one that did not succeed.
+    fn incomplete_draft(&self, r: &BuildRecord, run: &RunRef) -> String {
+        match self.provider.draft_unseen(run) {
+            Ok(Some(u)) => format!(
+                "no job or step named {} (mapped to `draft` in `[release.steps]`) was seen; the \
+                 jobs that ran: {}. Correct the names in {}, then `mason release retry {}` \
+                 checks the draft again",
+                quoted(&u.mapped),
+                u.jobs.join(", "),
+                self.host.registration_file(),
+                r.id.0
+            ),
+            _ => "the workflow did not complete the draft".to_string(),
+        }
     }
 
     /// Clean up for how the run ended, and record the outcome. Cleanup errors are listed in

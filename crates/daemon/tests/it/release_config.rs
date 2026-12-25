@@ -5,6 +5,7 @@
 
 use crate::support;
 use mason_core::*;
+use mason_daemon::config::ReleaseCfg;
 use mason_daemon::editor;
 use serde_json::json;
 use support::lw::*;
@@ -82,4 +83,27 @@ fn applying_refuses_a_release_toml_with_problems_and_names_them() {
         why.contains("release.toml:6: train[0].tag:") && why.contains("{build}"),
         "{why}"
     );
+}
+
+#[test]
+fn a_reload_applies_an_edit_of_release_steps_alone() {
+    let s = Scratch::new("true", happy_script());
+    let file = s.config_dir.join("projects/scratch.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let release = "\n[release]\nkind = \"github-actions\"\nrepo = \"o/r\"\ntoken = \"env:T\"\n\
+                   workflows = [\"release.yml\"]\n[release.steps]\n\"Old draft\" = \"draft\"\n";
+    std::fs::write(&file, format!("{text}{release}")).unwrap();
+    let d = s.start();
+    let pid = d.project_id_by_name("scratch").unwrap();
+    let steps = || match &d.project(pid).unwrap().services.release {
+        Some(ReleaseCfg::GithubActions { train, .. }) => train.steps.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(steps(), [("Old draft".to_string(), "draft".to_string())]);
+    let edited = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("Old draft", "Upload installers");
+    std::fs::write(&file, edited).unwrap();
+    assert_eq!(d.reload_registration("scratch").unwrap(), ["release"]);
+    assert_eq!(steps()[0].0, "Upload installers");
 }
