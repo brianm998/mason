@@ -979,6 +979,59 @@ mod tests {
         changed_packages(d.path(), &paths)
     }
 
+    /// Decision 1656 rule 6 (was `scripts/exit/s665.sh`): a changed file outside a crate's
+    /// `src/` cannot be placed by function, so with no coverage map the binaries it can reach run
+    /// whole. `Cargo.lock` gives no narrowing at all.
+    #[test]
+    fn a_file_outside_src_runs_the_binaries_it_can_reach_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(
+            &r.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        );
+        for c in ["a", "b"] {
+            write(
+                &r.join(format!("crates/{c}/Cargo.toml")),
+                &format!("[package]\nname = \"{c}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            );
+            write(&r.join(format!("crates/{c}/src/lib.rs")), "");
+        }
+        for (file, body) in [
+            ("crates/a/tests/support/mod.rs", ""),
+            ("crates/a/tests/uses_support.rs", "mod support;\n#[test]\nfn t() {}\n"),
+            ("crates/a/tests/plain.rs", "#[test]\nfn t() {}\n"),
+            (
+                "crates/b/tests/reads_data.rs",
+                "#[test]\nfn t() { include_str!(\"../../../data.toml\"); }\n",
+            ),
+            ("crates/b/tests/other.rs", "#[test]\nfn t() {}\n"),
+            ("data.toml", "x = 1\n"),
+        ] {
+            write(&r.join(file), body);
+        }
+        let ok = std::process::Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline", "-q"])
+            .current_dir(r)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        mason_landing::git::run(r, &["init", "-q"]).unwrap();
+        mason_landing::git::run(r, &["add", "-A"]).unwrap();
+        let narrowed = |path: &str| {
+            narrow_for(r, &[path.to_string()], true, false, false, "")
+                .map(|n| n.describe())
+                .unwrap()
+        };
+        let support = narrowed("crates/a/tests/support/mod.rs");
+        assert!(support.contains("-p a"), "{support}");
+        assert!(!support.contains("-p b"), "{support}");
+        let data = narrowed("data.toml");
+        assert!(data.contains("-p a") && data.contains("-p b"), "{data}");
+        let lock = narrow_for(r, &["Cargo.lock".to_string()], true, false, false, "");
+        assert_eq!(lock, Err("`Cargo.lock` changed".to_string()));
+    }
+
     #[test]
     fn a_change_under_a_crate_selects_it_and_its_dependents_only() {
         let d = fixture();
@@ -1352,7 +1405,7 @@ mod tests {
         crate::covmap::set_dir(dir);
     }
 
-    /// The entry point `scripts/exit/s665.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it
+    /// The entry point `scripts/exit/s703.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it
     /// narrows `MASON_NARROW_PROBE_PATHS` (space separated) in that workspace as the test step
     /// does and prints one `NARROW: ...` line. Without it, nothing happens.
     #[test]
