@@ -1227,6 +1227,32 @@ pub fn check_filing_as(d: &Daemon, pid: ProjectId, trust: TrustSource) -> Result
     check_as(&u.status, u.yours, cfg, trust)
 }
 
+/// Task override naming the step agent that filed a task with `POST /tasks`.
+pub const FILED_BY: &str = "filed.by";
+
+/// As `check_filing_as`, for a step agent's filing. Such a task waits for the owner's
+/// approval, but those still waiting count against `max_open` here, so that the cap holds.
+pub fn check_filing_agent(d: &Daemon, pid: ProjectId, trust: TrustSource) -> Result<(), String> {
+    let Some(p) = d.project(pid) else {
+        return Ok(());
+    };
+    let Some(cfg) = &p.self_cfg else {
+        return Ok(());
+    };
+    let mut u = usage(d, pid, cfg, now_ms());
+    let waiting = d.world().map_err(|e| e.to_string())?;
+    for t in waiting.tasks.values() {
+        if t.project != pid || t.state != State::Proposed {
+            continue;
+        }
+        let overrides = d.store.task_overrides(t.id.0).map_err(|e| e.to_string())?;
+        if overrides.iter().any(|(k, _)| k == FILED_BY) {
+            u.status.open += 1;
+        }
+    }
+    check_as(&u.status, u.yours, cfg, trust)
+}
+
 /// A filing by the health session: held to the rollback cooldown, `max_open` and `max_steps`
 /// as an agent's is, but the week's count is left out (the health session has its own limit,
 /// `[health] health_proposals_per_week`; s1175).
