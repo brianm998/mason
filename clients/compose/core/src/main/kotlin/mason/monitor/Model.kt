@@ -76,6 +76,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releaseCleanupList by mutableStateOf<List<String>?>(null)
     /** What the last cleanup said. */
     var releaseCleanupResult by mutableStateOf<String?>(null)
+    /** The daemon's answer to the last retry of a release build, by build id. */
+    var releaseRetryReplies by mutableStateOf(mapOf<Long, String>())
     var usage by mutableStateOf<UsageView?>(null)
     /** How many LLM accounts exist; task rows name their account only when this is above one. */
     val accountCount: Int get() = ProviderServing.accounts(usage?.providers.orEmpty())
@@ -2073,6 +2075,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
             handleReleaseCleanup(r)
+            handleReleaseRetry(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("np-")) newProjectResult(r)

@@ -115,6 +115,8 @@ public final class MonitorModel {
     public var releaseCleanupList: [String]?
     /// What the last cleanup said.
     public var releaseCleanupResult: String?
+    /// The daemon's answer to the last retry of a release build, by build id.
+    public var releaseRetryReplies: [UInt64: String] = [:]
     public var usage: UsageView? {
         didSet {
             // Task 2180: kept apart so rows redraw on a change of count, not on every usage update.
@@ -2276,6 +2278,7 @@ public final class MonitorModel {
         if r.id.hasPrefix("prov-models:") || r.id.hasPrefix("act:set_tier_model:") || r.id.hasPrefix("act:set_provider_label:") { handleProviderModels(r) }
         if r.id.hasPrefix("standing-") { handleStanding(r) }
         handleReleaseCleanup(result: r)
+        handleReleaseRetry(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {

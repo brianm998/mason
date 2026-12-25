@@ -112,7 +112,14 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.
 - Retry: after `failed-after-upload`, the failed jobs run again into the same tag and draft
   when the provider can; otherwise, and always after `failed-before-upload`, a new build of
-  the same version with the next build number. A pushed tag is never moved.
+  the same version with the next build number. A pushed tag is never moved. "Cannot" means the
+  provider answers that it never will (an invalid request, or the run is gone); the new build's
+  trigger then reads `retry: <why>`. A rate limit, an outage or a refused credential changes
+  nothing: the retry is refused with the reason (and the wait, when known) and can be asked
+  again. The provider is asked before the reply, whose mode is `rerun`, `recheck` (no job had
+  failed, so only the run and the draft are looked at again) or `new-build`. When one workflow's
+  rerun is accepted and a later one refused, the accepted run is followed and the reply names
+  the other.
 - Jobs that never got a GitHub runner (task 3734): when a run ends and every job that did not
   succeed or skip was never taken by a runner (no steps, and GitHub's annotation says it was
   not acquired), MASON runs the failed jobs again. The job `[release.steps]` maps to `draft` (by
