@@ -2859,6 +2859,28 @@ pub fn run_alone(
     serial: bool,
     cover: &BatchCover,
 ) -> OverRun {
+    run_alone_until(
+        d, p, def, failing, wt, log_dir, id_prefix, sink, build, serial, cover, None,
+    )
+}
+
+/// [`run_alone`], whose runs end once `stop` is raised: the fix session's check, at the end of
+/// its time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_alone_until(
+    d: &Arc<Daemon>,
+    p: &crate::config::ProjectCfg,
+    def: &Definition,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+    wt: &Path,
+    log_dir: &Path,
+    id_prefix: &str,
+    sink: Option<StepRunId>,
+    build: bool,
+    serial: bool,
+    cover: &BatchCover,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> OverRun {
     let who = Who {
         d: d.clone(),
         task: None,
@@ -2874,7 +2896,7 @@ pub fn run_alone(
         credit: false,
         members: Members::default(),
         reuse: None,
-        stop: None,
+        stop,
         own_files: vec![],
         rerun_on: Default::default(),
         cover: Cover::default(),

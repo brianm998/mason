@@ -267,6 +267,77 @@ fn fix_failures_caps_failed_attempts_in_a_batch() {
     assert!(!w.on_main("repair"));
 }
 
+/// With no host left to run the red suite, no fix session starts and no budget is used. The
+/// suite makes this Mac coordinator-only, with no node and no GitHub, as it goes red.
+#[test]
+fn no_host_for_tests_starts_no_fix_and_charges_none() {
+    let scratch = Scratch::new("true", json!({"turns": [repairs()]}));
+    scratch.write_project("scratch", "true", "");
+    let definition = r#"
+schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 1
+
+[suite.first]
+command = "sh first.sh"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+    let check = format!(
+        "echo '1..1'\n\
+         if [ -e left ] && [ -e right ]; then\n\
+         printf '[nodes]\\nenabled = true\\ncoordinator_only = true\\n' > '{}'\n\
+         echo 'not ok 1 - first'\n\
+         exit 1\n\
+         fi\n\
+         echo 'ok 1 - first'\n",
+        scratch.config_dir.join("daemon.toml").display()
+    );
+    scratch.push_files(
+        &[
+            (".mason/mason.toml", definition),
+            (
+                ".mason/landing.toml",
+                "window = \"60s\"\nmax_size = 2\n[[tier]]\nname = \"batch\"\n\
+                 suites = [\"first\"]\n\n[on_red]\nladder = [\"fix\"]\n",
+            ),
+            ("first.sh", &check),
+        ],
+        "no test host fixture",
+    );
+    support::lw::retry_git(&scratch.repo, &["fetch", "-q", "origin"]);
+    let d = scratch.start_with(|c| {
+        c.env_retry = Duration::from_millis(200);
+        c.landing_window_always = true;
+    });
+    mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
+    let w = W { s: scratch, d };
+    let a = w.task("left half", &[("left", "1")]);
+    let b = w.task("right half", &[("right", "2")]);
+    finished(&w, &[a, b]);
+    let note = batch(&w).note;
+    assert!(
+        note.contains("fix-forward skipped (no host can run first)"),
+        "{note}"
+    );
+    assert!(outcomes(&w).is_empty());
+    for left in ["fix-attempt-1", "fix-failures", "fix-inflight"] {
+        assert!(!log_dir(&w).join(left).exists(), "{left}");
+    }
+    assert!(!w.on_main("repair"));
+}
+
 #[test]
 fn a_successful_repair_counts_against_fix_attempts() {
     let w = fixture(vec![repairs()], "");
