@@ -177,8 +177,12 @@ fn on_setup(f: &Fixture, path: &str) -> Option<String> {
 #[test]
 fn yes_runs_without_a_terminal_and_writes_the_branch_the_overlay_and_the_notes() {
     let f = fixture(&[]);
+    // Detection reads PATH alone, so without `--agent` a CLI installed on the machine running
+    // the test picks the agent. The fake in the fixture's ~/.local/bin is still what is found.
     let out = ok(&f.mason(&[
         "init",
+        "--agent",
+        "claude",
         "--workflow",
         "solo",
         "--yes",
@@ -285,8 +289,11 @@ fn every_flag_changes_what_is_written() {
 #[test]
 fn sessions_alerts_none_and_the_landing_flag_are_applied() {
     let f = fixture(&[("AGENTS.md", "# Agents\n")]);
+    // Named so the machine's PATH cannot pick it: `claude = 4` is asserted below.
     ok(&f.mason(&[
         "init",
+        "--agent",
+        "claude",
         "--yes",
         "--no-prove",
         "--suites",
