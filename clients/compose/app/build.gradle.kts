@@ -17,6 +17,11 @@ dependencies {
     testImplementation(compose.uiTest)
 }
 
+// The graph's motion is one copy, compiled here and in the Android app.
+kotlin {
+    sourceSets["main"].kotlin.srcDir("../core/src/ui/kotlin")
+}
+
 // The mascot art is one copy, in the SwiftPM target; Compose reads the same directory as
 // resources (icons/, banners/, illustrations/, brand/ at the classpath root).
 sourceSets {
