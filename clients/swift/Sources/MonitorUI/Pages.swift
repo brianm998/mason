@@ -71,7 +71,8 @@ func section<Content: View>(_ title: String, theme: Theme, state: String? = nil,
         HStack(spacing: theme.spacingSmall) {
             if let fold, let state {
                 Button(action: fold.toggle) {
-                    Image(systemName: fold.expanded ? "chevron.down" : "chevron.right").frame(width: theme.cell)
+                    // One chevron that turns, so a fold run with motion rotates it.
+                    Image(systemName: "chevron.right").rotationEffect(.degrees(fold.expanded ? 90 : 0)).frame(width: theme.cell)
                 }
                 .buttonStyle(.plain).touchTarget()
                 .accessibilityLabel("\(title), \(fold.expanded ? "expanded" : "collapsed")")
@@ -107,6 +108,7 @@ struct HomePage: View {
     /// A phone: the machine sections stack and each stage row is a column.
     var compact = false
     @State private var adding = false
+    @Environment(\.motion) private var motion
 
     var statusLine: some View {
         Text(model.connected ? (model.home?.status ?? "…") : "Not connected")
@@ -172,15 +174,16 @@ struct HomePage: View {
                     let view = TaskCardGrid.homeView(st.state)
                     section(st.title, theme: theme, state: st.state, open: Page.sectionPage(st.state).map { p in { model.go(p) } },
                             trailing: open ? AnyView(TaskCardSizeControls(model: model, view: view, idPrefix: "home:cards:\(st.state)", fallback: TaskCardGrid.homeDefault, autoDefault: true)) : nil,
-                            fold: (expanded: open, toggle: { model.setHomeSectionExpanded(st.state, !open) }),
+                            fold: (expanded: open, toggle: { motion.run(motion.normal) { model.setHomeSectionExpanded(st.state, !open) } }),
                             count: "\(st.rows.count)") {
                         if open {
                             TaskCardGridView(rows: st.rows, model: model, view: view, fallback: TaskCardGrid.homeDefault, compact: compact,
-                                             share: openLists, minRows: 2) { r, width, size in
+                                             share: openLists, minRows: 2, epoch: model.homeEpoch) { r, width, size in
                                 TaskCard(content: TaskCardContent(row: r, canAct: model.canAct, showAccount: true), size: size, width: width,
                                          model: model, open: { model.go(.task($0)) }, approve: nil, accessory: nil)
                                     .accessibilityIdentifier("home:stage-card:\(st.state):\(r.id)")
                             }
+                            .transition(.opacity)
                         }
                     }
                     .accessibilityElement(children: .contain)
@@ -1820,7 +1823,8 @@ extension EnvironmentValues {
 /// The card grid shared by the stage pages and Home: a grid of the size's width on a Mac, one fluid
 /// column of the screen's width on a phone. The size is the view's fixed size, or when the view is on
 /// Auto (the default) the one `TaskCardGrid.autoSize` picks from the grid's width, the room the list
-/// may use and the number of cards (task #2990).
+/// may use and the number of cards (task #2990). A row that comes or goes fades, and the others slide
+/// to their places (task #3769).
 struct TaskCardGridView<Card: View>: View {
     @Environment(\.theme) private var theme
     let rows: [TaskRow]
@@ -1831,16 +1835,24 @@ struct TaskCardGridView<Card: View>: View {
     /// How many lists share the page's height (Home), and the least rows each gets.
     var share = 1
     var minRows = 1
+    /// Which connection the rows came over, and whether the daemon has sent them at all.
+    var epoch: UInt64 = 0
+    var loaded = true
     let card: (TaskRow, CGFloat?, TaskCardSize) -> Card
+    @Environment(\.motion) private var motion
+    @State private var memory = CardGridMotionMemory()
     @Environment(\.taskCardPageHeight) private var pageHeight
     @State private var pageWidth: CGFloat = 0
     @State private var hold = TaskCardAutoHold()
     @State private var autoSize: TaskCardSize?
+    /// The number of rows `autoSize` was picked for.
+    @State private var autoCount: Int?
 
     init(rows: [TaskRow], model: MonitorModel, view: String, fallback: TaskCardSize, compact: Bool = false, share: Int = 1, minRows: Int = 1,
+         epoch: UInt64 = 0, loaded: Bool = true,
          @ViewBuilder card: @escaping (TaskRow, CGFloat?, TaskCardSize) -> Card) {
         self.rows = rows; self.model = model; self.view = view; self.fallback = fallback; self.compact = compact
-        self.share = share; self.minRows = minRows; self.card = card
+        self.share = share; self.minRows = minRows; self.epoch = epoch; self.loaded = loaded; self.card = card
     }
 
     private var isAuto: Bool { model.taskCardIsAuto(view: view, autoDefault: true) }
@@ -1852,31 +1864,41 @@ struct TaskCardGridView<Card: View>: View {
         TaskCardGrid.autoSize(count: rows.count, width: pageWidth, height: room, minRows: minRows, zoom: theme.scale)
     }
     private var size: TaskCardSize {
-        isAuto ? (autoSize ?? model.taskCardShownSize(view: view, fallback: fallback, autoDefault: true)) : model.taskCardSize(view: view, fallback: fallback)
+        guard isAuto else { return model.taskCardSize(view: view, fallback: fallback) }
+        // A new number of rows takes its size in the same pass, so both move together.
+        if pageWidth > 0, let n = autoCount, n != rows.count { return choice }
+        return autoSize ?? model.taskCardShownSize(view: view, fallback: fallback, autoDefault: true)
     }
 
     private func resolve() {
         guard isAuto, pageWidth > 0 else { return }
         let s = hold.update(choice: choice, count: rows.count)
         autoSize = s
+        autoCount = rows.count
         model.reportTaskCardAutoSize(view: view, size: s)
     }
 
     var body: some View {
         let size = self.size
+        let key = CardGridKey(rows)
+        let animation = memory.step(key, project: model.project, epoch: epoch, loaded: loaded, motion: motion)
         Group {
             if compact {
                 VStack(alignment: .leading, spacing: TaskCardGrid.gap) {
-                    ForEach(rows, id: \.id) { r in card(r, pageWidth > 0 ? pageWidth : size.box(zoom: theme.scale).width, size) }
+                    ForEach(rows, id: \.id) { r in
+                        card(r, pageWidth > 0 ? pageWidth : size.box(zoom: theme.scale).width, size).transition(.opacity)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box(zoom: theme.scale).width, maximum: size.box(zoom: theme.scale).width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
                           alignment: .leading, spacing: TaskCardGrid.gap) {
-                    ForEach(rows, id: \.id) { r in card(r, nil, size) }
+                    ForEach(rows, id: \.id) { r in card(r, nil, size).transition(.opacity) }
                 }
             }
         }
+        // Only the ids: a text push or a resize places the cards at once.
+        .animation(animation, value: key)
         .background(GeometryReader { g in
             Color.clear.onAppear { pageWidth = g.size.width }.onChange(of: g.size.width) { _, w in pageWidth = w }
         })
@@ -1934,7 +1956,8 @@ struct StageRows: View {
 
     /// The cards: a grid of the size's width on a Mac, one fluid column of the screen's width on a phone.
     @ViewBuilder func cards(_ rows: [TaskRow], view: String) -> some View {
-        TaskCardGridView(rows: rows, model: model, view: view, fallback: TaskCardGrid.sectionDefault, compact: compact) { r, width, size in
+        TaskCardGridView(rows: rows, model: model, view: view, fallback: TaskCardGrid.sectionDefault, compact: compact,
+                         epoch: model.sidebarEpoch, loaded: model.sidebar != nil) { r, width, size in
             card(r, size: size, width: width)
         }
     }
