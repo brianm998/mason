@@ -84,6 +84,10 @@ jobdir=$(mktemp -d)
 trap 'rm -f "$cpu" "$cpu.cfg"; rm -rf "$shimdir" "$jobdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
+  # Inside another runner `cargo` is that runner's shim, which is not the real cargo.
+  if bash "$here/cargo-only.sh" is-shim "$real_cargo"; then
+    real_cargo=$(bash "$here/cargo-only.sh" real-cargo)
+  fi
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
 fi
 # MASON_CARGO_RUN_LOG (decision 2751): the libtest lines of a cargo-workspace run on this very tree.
