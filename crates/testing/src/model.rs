@@ -88,6 +88,9 @@ pub struct Suite {
     pub level: String,
     /// Resources it holds while it runs, like `compile = 1`.
     pub uses: BTreeMap<String, u32>,
+    /// The definition wrote `uses` for this suite, also as `uses = {}`. A `run_check` then asks
+    /// for what the suite says rather than the test step's `test-suite`.
+    pub uses_declared: bool,
     /// The environment it runs against; empty means the local machine.
     pub env: String,
     /// Read results from this file (relative to the worktree) instead of the
@@ -316,6 +319,7 @@ impl Suite {
             min_tests: 1,
             level: String::new(),
             uses: BTreeMap::new(),
+            uses_declared: false,
             env: String::new(),
             results_file: None,
             rerun: None,

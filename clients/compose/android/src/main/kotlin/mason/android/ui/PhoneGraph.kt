@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -26,24 +27,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
 import mason.monitor.TaskCardSize
 import androidx.compose.ui.unit.sp
 import mason.monitor.*
+import mason.monitor.ui.GraphCardAnimation
+import mason.monitor.ui.GraphMotion
+import mason.monitor.ui.distinctKeys
+import mason.monitor.ui.glide
+import mason.monitor.ui.noInput
+import mason.monitor.ui.normalSpec
 import mason.v1.GraphNode
 import mason.v1.TaskGraphView
 
@@ -127,7 +139,7 @@ internal fun phoneCardStyles(t: Typography): PhoneCardStyles {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
+private fun Card(n: GraphNode, geo: TaskGraphGeometry, generation: Int, leaving: Boolean, onOpen: (Page) -> Unit) {
     val ink = Color.White
     // Task #2835: the text uses the theme's styles (sp, so it follows the system text size) and the box and
     // line metrics grow with that same zoom.
@@ -141,10 +153,16 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
     val styles = phoneCardStyles(MaterialTheme.typography)
     var panel by remember { mutableStateOf(false) }
     val badge = TaskBadgeStyle.of(n.badge)
+    // The fill blends to a new status colour, but never from the colour shown before a reset.
+    val motion = LocalMotion.current
+    val target = tone(n.status)
+    val blended = if (motion.normal == 0) null else key(generation) { animateColorAsState(target, motion.normalSpec(), label = "card-fill") }
     Box {
     Column(
         Modifier.size(geo.cardWidth.dp, geo.cardHeight.dp)
-            .clip(RoundedCornerShape(6.dp)).background(tone(n.status))
+            .clip(RoundedCornerShape(6.dp))
+            // Read in the draw phase: a blend does not recompose the card.
+            .drawBehind { drawRect(blended?.value ?: target) }
             .combinedClickable(onLongClick = { panel = true }) { openGraphCard(n.id, onOpen) }
             .clipToBounds()
             .padding(start = (TaskCardLayout.LEFT_PAD * zoom).dp, top = (TaskCardLayout.TOP_PAD * zoom).dp, end = (TaskCardLayout.RIGHT_PAD * zoom).dp)
@@ -167,7 +185,7 @@ private fun Card(n: GraphNode, geo: TaskGraphGeometry, onOpen: (Page) -> Unit) {
         PhoneBadge(badge, d, Modifier.align(Alignment.TopEnd).offset(d / 2, -d / 2).testTag("graph:card:${n.id}:badge"))
     }
     }
-    if (panel) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
+    if (panel && !leaving) GraphPanel(n, { panel = false; openGraphCard(it, onOpen) }) { panel = false }
 }
 
 /** The health badge: a circle ringed in the surface colour; amber warns, red acts, gray informs. Decorative (the card label speaks it). */
@@ -252,53 +270,71 @@ private fun GraphControls(model: MonitorModel) {
     }
 }
 
-/** The graph itself: zone headings, edges in one layer, cards on top; shared by the page and Home's miniature. */
+/**
+ * The graph itself: zone headings, edges in one layer, cards on top; shared by the page and Home's
+ * miniature. Cards, edges and labels move to their new places (#3764); [connection] is the one the
+ * view came over, and nothing moves across a new one.
+ */
 @Composable
-private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpen: (Page) -> Unit, modifier: Modifier, tag: String = "graph:canvas") {
+private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, connection: Int, onOpen: (Page) -> Unit, modifier: Modifier, tag: String = "graph:canvas") {
     val density = LocalDensity.current.density
     val edge = edgeColor()
     val sep = MaterialTheme.colorScheme.outlineVariant
+    val shown = remember { GraphMotion() }
+    shown.update(g, geo, connection, LocalMotion.current)
     Box(modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp).testTag(tag)) {
+        val zoneKeys = distinctKeys(g.zones.map { it.state })
         g.zones.forEachIndexed { i, z ->
-            val r = geo.zoneRect(z.first_slot, z.last_slot)
-            Text("${z.title} ${z.count}", Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp),
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (i > 0) {
-                val rule = geo.zoneRule(z.first_slot)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep))
+            key(shown.generation, "zone", zoneKeys[i]) {
+                val r = geo.zoneRect(z.first_slot, z.last_slot)
+                Text("${z.title} ${z.count}", glide(shown, r.minX, r.minY).width(r.width.dp),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (i > 0) {
+                    val rule = geo.zoneRule(z.first_slot)
+                    Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp).background(sep))
+                }
             }
         }
+        val bandKeys = distinctKeys(g.bands.map { it.priority })
         g.bands.forEachIndexed { i, b ->
-            val r = geo.bandLabelRect(b)
-            Text(phoneBandLabels(g)[i], Modifier.offset(r.minX.dp, r.minY.dp).width(r.width.dp).testTag("graph:band:${b.priority}"),
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (i > 0) {
-                val rule = geo.bandRule(b)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp)
-                    .background(if (geo.bandGutter > 0) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f) else sep))
+            key(shown.generation, "band", bandKeys[i]) {
+                val r = geo.bandLabelRect(b)
+                Text(phoneBandLabels(g)[i], glide(shown, r.minX, r.minY).width(r.width.dp).testTag("graph:band:${b.priority}"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (i > 0) {
+                    val rule = geo.bandRule(b)
+                    Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp)
+                        .background(if (geo.bandGutter > 0) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f) else sep))
+                }
             }
         }
+        val groupKeys = distinctKeys(g.groups.map { it.kind to it.label })
         g.groups.forEachIndexed { i, grp ->
-            val r = geo.groupLabelRect(grp)
-            Text(phoneGroupTitle(grp), Modifier.offset(r.minX.dp, r.minY.dp).size(r.width.dp, r.height.dp).testTag("graph:group:$i"),
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = if (geo.vertical) 3 else 6,
-                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (i > 0 && g.bands.none { it.first_lane == grp.first_lane }) {
-                val rule = geo.groupRule(grp)
-                Box(Modifier.offset(rule.minX.dp, rule.minY.dp).size(rule.width.dp, rule.height.dp).background(sep).testTag("graph:group-rule:$i"))
+            key(shown.generation, "group", groupKeys[i]) {
+                val r = geo.groupLabelRect(grp)
+                Text(phoneGroupTitle(grp), glide(shown, r.minX, r.minY).size(r.width.dp, r.height.dp).testTag("graph:group:$i"),
+                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold), maxLines = if (geo.vertical) 3 else 6,
+                    overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (i > 0 && g.bands.none { it.first_lane == grp.first_lane }) {
+                    val rule = geo.groupRule(grp)
+                    Box(glide(shown, rule.minX, rule.minY).size(rule.width.dp, rule.height.dp).background(sep).testTag("graph:group-rule:$i"))
+                }
             }
         }
+        val updates = shown.updates
         Canvas(Modifier.size(geo.canvasWidth.dp, geo.canvasHeight.dp)) {
             val d = density
-            for (e in geo.edges(g)) {
+            if (updates == 0) return@Canvas
+            for ((alpha, edges) in shown.edgesByAlpha(g.edges, geo)) for (e in edges) {
+                val shade = edge.copy(alpha = edge.alpha * alpha)
                 val line = Path().apply {
                     moveTo(e.start.x.toFloat() * d, e.start.y.toFloat() * d)
                     val c = e.control
                     if (c != null) quadraticBezierTo(c.x.toFloat() * d, c.y.toFloat() * d, e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                     else lineTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
                 }
-                drawPath(line, edge, style = Stroke(width = 1.5f * d,
+                drawPath(line, shade, style = Stroke(width = 1.5f * d,
                     pathEffect = if (e.isHold) PathEffect.dashPathEffect(floatArrayOf(5f * d, 3f * d)) else null))
                 val head = Path().apply {
                     moveTo(e.end.x.toFloat() * d, e.end.y.toFloat() * d)
@@ -306,12 +342,23 @@ private fun GraphCanvas(g: mason.v1.TaskGraphView, geo: TaskGraphGeometry, onOpe
                     lineTo(e.wingB.x.toFloat() * d, e.wingB.y.toFloat() * d)
                     close()
                 }
-                drawPath(head, edge)
+                drawPath(head, shade)
             }
         }
-        for (n in g.nodes) {
-            val r = geo.cardRect(n)
-            Box(Modifier.offset(r.minX.dp, r.minY.dp)) { Card(n, geo, onOpen) }
+        for (c in shown.cards()) {
+            // By id alone, so that a card keeps its open panel wherever the view lists it.
+            key(c.node.id) {
+                val leaving = c.leaving
+                val position = c.position
+                val alpha = c.alpha
+                GraphCardAnimation(shown, c.node.id, position, c.target, alpha, leaving)
+                Box(Modifier.offset { IntOffset(position.value.x.dp.roundToPx(), position.value.y.dp.roundToPx()) }
+                    // ModulateAlpha: an offscreen layer would cut off the badge, which sticks out of the card.
+                    .graphicsLayer { this.alpha = alpha.value; compositingStrategy = CompositingStrategy.ModulateAlpha }
+                    .let { if (leaving) it.clearAndSetSemantics {}.noInput() else it }) {
+                    Card(c.node, geo, shown.generation, leaving, if (leaving) ({}) else onOpen)
+                }
+            }
         }
     }
 }
@@ -342,7 +389,7 @@ fun GraphPage(model: MonitorModel, onOpen: (Page) -> Unit) {
     val fontScale = LocalDensity.current.fontScale.toDouble()
     val geo = remember(g, scale, vertical, fontScale) { TaskGraphGeometry.of(g, scale, vertical, fontScale, TaskCardSize.fromLegacyScale(scale)) }
     GraphControls(model)
-    GraphCanvas(g, geo, onOpen, Modifier.horizontalScroll(scroll))
+    GraphCanvas(g, geo, model.taskGraphFrom, onOpen, Modifier.horizontalScroll(scroll))
     if (g.hidden_history > 0) {
         Text("${g.hidden_history} older landed or failed tasks not shown", Modifier.padding(16.dp).testTag("graph:hidden"),
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -378,7 +425,7 @@ fun MiniTaskGraph(model: MonitorModel, onOpen: (Page) -> Unit) {
             }
             Box(Modifier.weight(1f).height(MINI_GRAPH_HEIGHT.dp).verticalScroll(down).horizontalScroll(horizontal)
                 .testTag("home:graph-strip")) {
-                GraphCanvas(g, geo, onOpen, Modifier, "home:graph-canvas")
+                GraphCanvas(g, geo, model.taskGraphFrom, onOpen, Modifier, "home:graph-canvas")
             }
         }
         IconButton({ onOpen(Page.Graph) }, Modifier.testTag("home:graph-open")) {

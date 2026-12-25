@@ -25,7 +25,6 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -82,12 +81,9 @@ internal fun TaskGraphEdges(graph: TaskGraphView, geometry: TaskGraphGeometry, m
     val updates = motion.updates
     Canvas(modifier) {
         if (updates == 0) return@Canvas
-        val rects = motion.rects(geometry)
-        // An edge is as faint as the fainter of its cards.
-        val byAlpha = (motion.leavingEdges + graph.edges).groupBy { minOf(motion.alpha(it.from), motion.alpha(it.to)) }
-        for ((alpha, edges) in byAlpha) {
+        for ((alpha, edges) in motion.edgesByAlpha(graph.edges, geometry)) {
             val shade = color.copy(alpha = color.alpha * alpha)
-            for (e in geometry.edges(edges, rects)) {
+            for (e in edges) {
                 val line = Path().apply {
                     moveTo(e.start.x.toFloat() * d, e.start.y.toFloat() * d)
                     val c = e.control
@@ -385,13 +381,6 @@ internal fun TaskGraphCanvas(
                 }
             }
         }
-    }
-}
-
-/** Takes every pointer event before the children see it. */
-private fun Modifier.noInput() = pointerInput(Unit) {
-    awaitPointerEventScope {
-        while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
     }
 }
 
