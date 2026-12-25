@@ -2485,32 +2485,52 @@ fn collect_placed(
     };
     let hosts = d.cfg.hosts_dir();
     let dir = host_dir_of(&hosts, id);
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, &spec.cwd);
+    let task = spec
+        .place
+        .as_ref()
+        .and_then(|(t, _)| t.map(|t| t.0))
+        .or_else(|| check_owner(id).map(|(t, _)| t));
+    let egress = project
+        .as_ref()
+        .map(|p| crate::sandboxing::command_egress(d, p, task, id, &spec.log_dir));
     if !dir.join("host.kv").exists() {
         let mut env = spec.env.clone();
         crate::exitcov::provide(&spec.cmd, &spec.cwd, id, &mut env);
+        let argv = vec![
+            "sh".into(),
+            "-c".into(),
+            // A build that was folded into this check and fell back to this Mac: run it
+            // first, in a subshell so that its `cd` does not leak into the command.
+            match &spec.build {
+                Some(b) => format!("({b}) && ({})", spec.cmd),
+                None => spec.cmd.clone(),
+            },
+        ];
+        // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(
+                &env,
+                &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
+            ),
+            spec.limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            &spec.cwd,
+            argv,
+            &mut env,
+            egress.as_ref(),
+        )?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec![
-                "sh".into(),
-                "-c".into(),
-                // A build that was folded into this check and fell back to this Mac: run it
-                // first, in a subshell so that its `cd` does not leak into the command.
-                match &spec.build {
-                    Some(b) => format!("({b}) && ({})", spec.cmd),
-                    None => spec.cmd.clone(),
-                },
-            ],
+            cmd: argv,
             cwd: Some(spec.cwd.clone()),
-            // Built from an allow-list: the daemon's own secrets stay out of the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(
-                    &env,
-                    &crate::runenv::needs_of_suites(spec.place.iter().map(|(_, s)| &**s)),
-                ),
-                spec.limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
