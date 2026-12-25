@@ -165,8 +165,30 @@ static KEPT_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 /// and git is pointed there. Call it before the process starts its first daemon. The live
 /// daemon has one lasting data directory and never calls this.
 pub fn keep_global_config() {
+    quiet_test_repos();
     KEPT_CONFIG.get_or_init(|| {
         std::env::temp_dir().join(format!("mason-test-gitconfig-{}", std::process::id()))
+    });
+}
+
+/// For test processes: no automatic maintenance in repositories git creates from now on, by
+/// this process or a child of it (`GIT_TEMPLATE_DIR` puts the setting in each new repository's
+/// own config). The receiving side of a local push reads that; it gets neither `-c` nor
+/// `GIT_CONFIG_COUNT`. The live daemon never calls this: real repositories have no other gc.
+pub fn quiet_test_repos() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let tmp = std::env::temp_dir();
+        let dir = tmp.join("mason-test-git-template");
+        // Written beside the template, not in it: a concurrent `git init` copies all it finds.
+        let new = tmp.join(format!("mason-test-git-config-{}", std::process::id()));
+        let written = std::fs::create_dir_all(dir.join("hooks"))
+            .and_then(|()| std::fs::create_dir_all(dir.join("info")))
+            .and_then(|()| std::fs::write(&new, "[maintenance]\n\tauto = false\n"))
+            .and_then(|()| std::fs::rename(&new, dir.join("config")));
+        if written.is_ok() {
+            std::env::set_var("GIT_TEMPLATE_DIR", &dir);
+        }
     });
 }
 
@@ -326,115 +348,245 @@ pub fn first_code_running_key(names: &str) -> Option<&str> {
     names.lines().map(str::trim).find(|k| code_running_key(k))
 }
 
-type Stamp = Vec<Option<(std::time::SystemTime, u64)>>;
-type Vetted = std::collections::HashMap<PathBuf, (Stamp, Result<(), String>)>;
-static VETTED: std::sync::Mutex<Option<Vetted>> = std::sync::Mutex::new(None);
-static GIT_DIRS: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, (PathBuf, PathBuf)>>> =
-    std::sync::Mutex::new(None);
+/// The first code-running key of a config file, by the file's exact bytes. Keyed on the bytes
+/// and nothing about the file: a time or a size can be put back after a change, the content
+/// cannot. Worktrees of one repository share the entry for their common `config`.
+type Listed = std::collections::HashMap<Vec<u8>, Option<String>>;
+static LISTED: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
+/// The cache is emptied when it reaches this many files.
+const LISTED_MAX: usize = 512;
+/// The largest file whose answer is cached (and the largest `.git`, `HEAD` or `commondir` read).
+const CONFIG_MAX: u64 = 1 << 20;
 
-fn stamp(files: &[&PathBuf]) -> Stamp {
-    files
-        .iter()
-        .map(|f| {
-            std::fs::metadata(f)
-                .ok()
-                .and_then(|m| Some((m.modified().ok()?, m.len())))
-        })
-        .collect()
+enum Small {
+    Missing,
+    Bytes(Vec<u8>),
+    /// Not a regular file, too large or unreadable.
+    Other,
+}
+
+/// Read a small regular file without blocking: an agent can put a FIFO or a link to a device
+/// where git expects a file, and this read has no deadline.
+fn read_small(path: &Path) -> Small {
+    use std::io::Read;
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match o.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Small::Missing,
+        Err(_) => return Small::Other,
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Small::Other;
+    }
+    let mut bytes = vec![];
+    match file.take(CONFIG_MAX + 1).read_to_end(&mut bytes) {
+        Ok(n) if n as u64 <= CONFIG_MAX => Small::Bytes(bytes),
+        _ => Small::Other,
+    }
+}
+
+/// What reading the repository's files says about `cwd`.
+enum Found {
+    /// The canonical common and git directories.
+    Repo(PathBuf, PathBuf),
+    /// No directory from `cwd` up holds a `.git` or a `HEAD`: not a repository.
+    Nothing,
+    /// Anything else: git decides.
+    Unsure,
+}
+
+/// git's test of `objects` and `refs`: may this process enter the directory? Looking up `.`
+/// inside it needs that permission.
+fn searchable(dir: &Path) -> bool {
+    std::fs::metadata(dir.join(".")).is_ok_and(|m| m.is_dir())
+}
+
+/// The git directory and common directory of `gitdir`, when it is plainly a git directory:
+/// a `HEAD` naming a ref or a commit, and `objects` and `refs` in its common directory.
+fn plain_git_dir(gitdir: &Path) -> Option<(PathBuf, PathBuf)> {
+    // A symbolic link `HEAD` has rules of its own: git decides.
+    let head = gitdir.join("HEAD");
+    if !std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let Small::Bytes(head) = read_small(&head) else {
+        return None;
+    };
+    let head = std::str::from_utf8(&head).ok()?.trim_end();
+    let detached = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+    if !head.starts_with("ref: refs/") && !detached {
+        return None;
+    }
+    let common = match read_small(&gitdir.join("commondir")) {
+        Small::Missing => gitdir.to_path_buf(),
+        // git strips line ends and nothing else: a trailing space is part of the name.
+        Small::Bytes(b) => {
+            gitdir.join(std::str::from_utf8(&b).ok()?.trim_end_matches(['\n', '\r']))
+        }
+        Small::Other => return None,
+    };
+    // Where git would reject the directory and walk on up, this must not accept it: the
+    // config vetted would not be the one git reads.
+    if !searchable(&common.join("objects")) || !searchable(&common.join("refs")) {
+        return None;
+    }
+    Some((
+        std::fs::canonicalize(common).ok()?,
+        std::fs::canonicalize(gitdir).ok()?,
+    ))
+}
+
+/// git's own discovery, for a plain clone, a linked worktree and a bare repository, without
+/// starting git. Read afresh on every call: a `.git` file can be rewritten to name another
+/// directory.
+fn discover(cwd: &Path) -> Found {
+    let redirected = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
+    if redirected.iter().any(|v| std::env::var_os(v).is_some()) {
+        return Found::Unsure;
+    }
+    // git walks up the physical path.
+    let Ok(start) = std::fs::canonicalize(cwd) else {
+        return Found::Unsure;
+    };
+    for dir in start.ancestors() {
+        let dot = dir.join(".git");
+        let gitdir = match std::fs::symlink_metadata(&dot) {
+            Ok(_) if dot.is_dir() => Some(dot),
+            Ok(_) => {
+                let Small::Bytes(b) = read_small(&dot) else {
+                    return Found::Unsure;
+                };
+                let Some(to) = std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(|t| t.strip_prefix("gitdir: "))
+                else {
+                    return Found::Unsure;
+                };
+                Some(dir.join(to.trim_end_matches(['\n', '\r'])))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Found::Unsure,
+        };
+        let gitdir = match gitdir {
+            Some(g) => g,
+            None if std::fs::symlink_metadata(dir.join("HEAD")).is_ok_and(|m| !m.is_dir()) => {
+                dir.to_path_buf()
+            }
+            None => continue,
+        };
+        return match plain_git_dir(&gitdir) {
+            Some((common, gitdir)) => Found::Repo(common, gitdir),
+            None => Found::Unsure,
+        };
+    }
+    Found::Nothing
+}
+
+/// The common and git directories of `cwd`, or none when it is not a repository.
+#[track_caller]
+fn git_dirs(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    match discover(cwd) {
+        Found::Repo(common, gitdir) => return Some((common, gitdir)),
+        Found::Nothing => return None,
+        Found::Unsure => {}
+    }
+    count_spawn(std::panic::Location::caller());
+    let o = proc::output(
+        command()
+            .args(["rev-parse", "--git-common-dir", "--git-dir"])
+            .current_dir(cwd),
+        default_deadline(),
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let mut l = text.lines();
+    let (c, g) = (l.next()?, l.next()?);
+    let full = |p: &str| std::fs::canonicalize(cwd.join(p)).unwrap_or_else(|_| cwd.join(p));
+    Some((full(c), full(g)))
+}
+
+/// The key names in `file`, one per line; none when git cannot list it.
+fn list_keys(cwd: &Path, file: &Path) -> Option<String> {
+    count_spawn(std::panic::Location::caller());
+    proc::output(
+        command()
+            .args(["config", "--file"])
+            .arg(file)
+            .args(["--name-only", "--list"])
+            .current_dir(cwd),
+        default_deadline(),
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+/// The first key of the config file at `path` that can run code.
+fn code_running_key_in(cwd: &Path, path: &Path) -> Option<String> {
+    let first = |names: String| first_code_running_key(&names).map(str::to_string);
+    let bytes = match read_small(path) {
+        Small::Missing => return None,
+        Small::Bytes(b) => b,
+        // git reads it under a deadline, and nothing is remembered.
+        Small::Other => return list_keys(cwd, path).and_then(first),
+    };
+    if let Some(known) = LISTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&bytes).cloned())
+    {
+        return known;
+    }
+    // git lists a copy of the bytes the answer is remembered under, never the file itself,
+    // which could change between the read and the listing.
+    let Some(copy) = tempfile::NamedTempFile::new()
+        .ok()
+        .filter(|f| std::fs::write(f.path(), &bytes).is_ok())
+    else {
+        return list_keys(cwd, path).and_then(first);
+    };
+    // A failed listing is not remembered.
+    let found = first(list_keys(cwd, copy.path())?);
+    let mut g = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(Default::default);
+    if m.len() >= LISTED_MAX {
+        m.clear();
+    }
+    m.insert(bytes, found.clone());
+    found
 }
 
 /// Refuse a repository whose local config can run code. `-c` cannot unset a filter or merge
 /// driver whose name it does not know and git always reads `.git/config`, so the config is
 /// listed and a key that can run code (`filter.*`, `merge.*.driver`, `include.*`, `url.*`, ...)
 /// fails the call, naming the key and the file. `core.sshCommand`, `core.hooksPath` and
-/// `core.fsmonitor` are overridden on every call and are not refused. Cached by the size and
-/// modification time of `config` and `config.worktree`. A directory that is not a repository
-/// has nothing to refuse.
+/// `core.fsmonitor` are overridden on every call and are not refused. `config` and
+/// `config.worktree` are read on every call and listed again only when their bytes are new. A
+/// directory that is not a repository has nothing to refuse.
 pub fn vet_local_config(cwd: &Path) -> Result<(), String> {
-    let known = GIT_DIRS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .get(cwd)
-        .cloned();
-    let (common, gitdir) = match known {
-        Some(k) => k,
-        None => {
-            let Some(o) = proc::output(
-                command()
-                    .args(["rev-parse", "--git-common-dir", "--git-dir"])
-                    .current_dir(cwd),
-                default_deadline(),
-            )
-            .ok()
-            .filter(|o| o.status.success()) else {
-                return Ok(());
-            };
-            let text = String::from_utf8_lossy(&o.stdout).to_string();
-            let mut l = text.lines();
-            let (Some(c), Some(g)) = (l.next(), l.next()) else {
-                return Ok(());
-            };
-            let k = (
-                std::fs::canonicalize(cwd.join(c)).unwrap_or_else(|_| cwd.join(c)),
-                std::fs::canonicalize(cwd.join(g)).unwrap_or_else(|_| cwd.join(g)),
-            );
-            GIT_DIRS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(Default::default)
-                .insert(cwd.to_path_buf(), k.clone());
-            k
-        }
+    let Some((common, gitdir)) = git_dirs(cwd) else {
+        return Ok(());
     };
-    let local = common.join("config");
-    let wt = gitdir.join("config.worktree");
-    let now = stamp(&[&local, &wt]);
-    let cache_key = gitdir.clone();
-    if let Some((s, r)) = VETTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .get(&cache_key)
-    {
-        if *s == now {
-            return r.clone();
-        }
-    }
-    let list = |scope: &str| -> String {
-        proc::output(
-            command()
-                .args(["config", scope, "--name-only", "--list"])
-                .current_dir(cwd),
-            default_deadline(),
-        )
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default()
-    };
-    let mut result = Ok(());
-    for (scope, file) in [("--local", &local), ("--worktree", &wt)] {
-        if scope == "--worktree" && !wt.exists() {
-            continue;
-        }
-        if let Some(k) = first_code_running_key(&list(scope)) {
-            result = Err(format!(
+    for file in [common.join("config"), gitdir.join("config.worktree")] {
+        if let Some(k) = code_running_key_in(cwd, &file) {
+            return Err(format!(
                 "refusing to run git: {} sets `{k}`, which can run code outside MASON's \
                  control. Remove it with `git config --file {} --unset {k}` (a driver MASON \
                  should allow is named in the project's registration, never in the repository)",
                 file.display(),
                 file.display()
             ));
-            break;
         }
     }
-    VETTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(cache_key, (now, result.clone()));
-    result
+    Ok(())
 }
 
 /// Why GitHub (or the host) refused to let this client in.
@@ -514,16 +666,7 @@ fn repo_key(cwd: &Path) -> PathBuf {
 }
 
 fn fetch_key(cwd: &Path) -> PathBuf {
-    let common = proc::output(
-        command()
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(cwd),
-        default_deadline(),
-    )
-    .ok()
-    .filter(|o| o.status.success())
-    .map(|o| cwd.join(String::from_utf8_lossy(&o.stdout).trim()));
-    let key = common.unwrap_or_else(|| cwd.to_path_buf());
+    let key = git_dirs(cwd).map_or_else(|| cwd.to_path_buf(), |(common, _)| common);
     std::fs::canonicalize(&key).unwrap_or(key)
 }
 
@@ -1641,5 +1784,161 @@ mod hygiene_tests {
         let t = std::fs::read_to_string(&cfg).unwrap();
         std::fs::write(&cfg, t.split("[filter").next().unwrap()).unwrap();
         assert!(vet_local_config(d.path()).is_ok());
+    }
+
+    fn append(path: &Path, more: &str) {
+        let mut text = std::fs::read_to_string(path).unwrap();
+        text.push_str(more);
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_config_is_listed_once_and_no_git_is_started_to_find_it() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        // Unique bytes, so no other test has listed this config already.
+        append(&repo.join(".git/config"), "# listed once\n");
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]).unwrap();
+        run(&repo, &["worktree", "add", "-q", "../wt", "-b", "wt"]).unwrap();
+        assert!(vet_local_config(&repo).is_ok());
+        let before = spawns_on_this_thread("");
+        for at in [
+            repo.clone(),
+            d.path().join("wt"),
+            repo.join(".git"),
+            d.path().to_path_buf(),
+        ] {
+            assert!(vet_local_config(&at).is_ok(), "{}", at.display());
+        }
+        assert_eq!(spawns_on_this_thread(""), before);
+    }
+
+    #[test]
+    fn discovery_agrees_with_git_for_a_clone_a_worktree_and_a_bare_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]).unwrap();
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]).unwrap();
+        run(&repo, &["worktree", "add", "-q", "../wt", "-b", "wt"]).unwrap();
+        run(d.path(), &["clone", "-q", "--bare", "repo", "bare.git"]).unwrap();
+        for at in [
+            repo.clone(),
+            repo.join("sub"),
+            d.path().join("wt"),
+            d.path().join("bare.git"),
+        ] {
+            let text = run(&at, &["rev-parse", "--git-common-dir", "--git-dir"]).unwrap();
+            let want: Vec<PathBuf> = text
+                .lines()
+                .map(|l| std::fs::canonicalize(at.join(l)).unwrap())
+                .collect();
+            let Found::Repo(common, gitdir) = discover(&at) else {
+                panic!("{} was not read", at.display());
+            };
+            assert_eq!(vec![common, gitdir], want, "{}", at.display());
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_same_size_with_the_time_put_back_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        let cfg = d.path().join(".git/config");
+        append(&cfg, "[aaaaaa \"x\"]\n\tclean = touch /tmp/never\n");
+        assert!(vet_local_config(d.path()).is_ok());
+        let before = std::fs::metadata(&cfg).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        std::fs::write(&cfg, text.replace("aaaaaa", "filter")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&cfg)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&cfg).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let why = vet_local_config(d.path()).unwrap_err();
+        assert!(why.contains("filter.x.clean"), "{why}");
+    }
+
+    /// git walks past a `.git` it does not accept, to the repository above: so must the check.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_directory_git_rejects_does_not_hide_the_one_above_it() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        append(
+            &d.path().join(".git/config"),
+            "[filter \"z\"]\n\tclean = x\n",
+        );
+        for name in ["closed", "linked"] {
+            let inner = d.path().join(name);
+            let dot = inner.join(".git");
+            std::fs::create_dir_all(dot.join("refs")).unwrap();
+            std::fs::create_dir(dot.join("objects")).unwrap();
+            if name == "closed" {
+                std::fs::write(dot.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                let shut = std::fs::Permissions::from_mode(0o600);
+                std::fs::set_permissions(dot.join("objects"), shut).unwrap();
+            } else {
+                std::fs::write(d.path().join("head"), "ref: refs/heads/main\n").unwrap();
+                symlink(d.path().join("head"), dot.join("HEAD")).unwrap();
+            }
+            let why = vet_local_config(&inner).unwrap_err();
+            assert!(why.contains("filter.z.clean"), "{name}: {why}");
+        }
+    }
+
+    /// The config vetted must be the one git reads, whatever the names end in.
+    #[test]
+    fn a_common_directory_whose_name_ends_in_a_space_is_the_one_vetted() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["common", "common "] {
+            run(d.path(), &["init", "-q", "--bare", name]).unwrap();
+        }
+        append(
+            &d.path().join("common /config"),
+            "[filter \"w\"]\n\tclean = x\n",
+        );
+        let (wt, own) = (d.path().join("wt"), d.path().join("own"));
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(own.join("commondir"), "../common \n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../own\n").unwrap();
+        let read = proc::output(
+            command()
+                .args(["config", "--get", "filter.w.clean"])
+                .current_dir(&wt),
+            default_deadline(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&read.stdout), "x\n", "git reads it");
+        let why = vet_local_config(&wt).unwrap_err();
+        assert!(why.contains("filter.w.clean"), "{why}");
+    }
+
+    #[test]
+    fn a_git_file_pointed_elsewhere_is_vetted_again() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["good", "bad"] {
+            run(d.path(), &["init", "-q", "--bare", name]).unwrap();
+        }
+        append(
+            &d.path().join("bad/config"),
+            "[filter \"y\"]\n\tclean = x\n",
+        );
+        let wt = d.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../good\n").unwrap();
+        assert!(vet_local_config(&wt).is_ok());
+        std::fs::write(wt.join(".git"), "gitdir: ../bad\n").unwrap();
+        let why = vet_local_config(&wt).unwrap_err();
+        assert!(why.contains("filter.y.clean"), "{why}");
     }
 }
