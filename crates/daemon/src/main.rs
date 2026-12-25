@@ -531,6 +531,11 @@ fn main() {
             if demo {
                 Daemon::start_demo(cfg)
             } else {
+                // A reboot empties the SSH agent: load the Keychain's keys before anything
+                // fetches.
+                if cfg!(target_os = "macos") {
+                    mason_daemon::ssh_keys::load_keychain_at_start();
+                }
                 Daemon::start(cfg)
             }
         })
