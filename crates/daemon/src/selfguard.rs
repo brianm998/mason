@@ -1256,6 +1256,21 @@ pub fn check_filing_proposal(d: &Daemon, pid: ProjectId) -> Result<(), String> {
     check_proposal(&s)
 }
 
+/// A report the weekly caps held is filed once this many different tasks have made it.
+pub const REPEAT_REPORTERS: usize = 3;
+
+/// The one way a capped report gets past `max_open`, `per_week` and `max_steps` (#3852): enough
+/// different tasks reported it. The caller files it as a *proposed* task only, so it waits for
+/// the owner; the rollback cooldown still refuses it.
+pub fn check_filing_repeated(d: &Daemon, pid: ProjectId, reporters: usize) -> Result<(), String> {
+    if reporters < REPEAT_REPORTERS {
+        return Err(format!(
+            "{reporters} task(s) have reported it, fewer than {REPEAT_REPORTERS}"
+        ));
+    }
+    check_filing_proposal(d, pid)
+}
+
 pub fn check_proposal(s: &Status) -> Result<(), String> {
     if let Some(until) = s.cooldown_until_ms {
         let hours = until.saturating_sub(now_ms()).div_ceil(3_600_000);

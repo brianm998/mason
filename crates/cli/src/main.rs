@@ -3782,6 +3782,15 @@ fn main() {
                     p["title"].as_str().unwrap_or(""),
                     p["reason"].as_str().unwrap_or("")
                 );
+                let by: Vec<String> = p["reporters"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|t| format!("#{t}"))
+                    .collect();
+                if !by.is_empty() {
+                    println!("      reported by {}", by.join(" "));
+                }
             }
         }
         "proposals" => {

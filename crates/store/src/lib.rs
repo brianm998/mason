@@ -574,6 +574,10 @@ pub struct HeldProposal {
     pub count: u32,
     pub first_at: u64,
     pub last_at: u64,
+    /// The tasks whose agents reported it, oldest first (`from_task` is the first).
+    pub reporters: Vec<u64>,
+    /// The proposed task it was filed as once enough tasks had reported it.
+    pub filed_task: Option<u64>,
 }
 
 /// The owner's standing approval of protected-file changes in one project (#2496).
@@ -7135,11 +7139,13 @@ impl Store {
         })
     }
 
-    /// Count one more sighting of held proposal `id`; returns the new count.
+    /// Count one more sighting of held proposal `id`, by the task `reporter` if one made it;
+    /// returns the new count.
     pub fn bump_held_proposal(
         &self,
         id: u64,
         reason: &str,
+        reporter: Option<u64>,
         now_ms: u64,
     ) -> Result<u32, StoreError> {
         let r = reason.to_string();
@@ -7148,6 +7154,12 @@ impl Store {
                 "UPDATE held_proposals SET count = count + 1, last_at = ?2, reason = ?3 WHERE id = ?1",
                 params![id as i64, now_ms as i64, r],
             )?;
+            if let Some(t) = reporter {
+                c.execute(
+                    "UPDATE held_proposals SET reporters = reporters || ?2 || ' ' WHERE id = ?1",
+                    params![id as i64, t.to_string()],
+                )?;
+            }
             c.query_row("SELECT count FROM held_proposals WHERE id = ?1", params![id as i64], |r| r.get::<_, i64>(0))
                 .map(|n| n as u32)
         })
@@ -7156,7 +7168,7 @@ impl Store {
     /// Held proposals, most often seen first.
     pub fn held_proposals(&self) -> Result<Vec<HeldProposal>, StoreError> {
         self.read(move |c| {
-            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at FROM held_proposals ORDER BY count DESC, id")?;
+            let mut st = c.prepare("SELECT id, project, source, from_task, title, body, evidence, reason, count, first_at, last_at, reporters, filed_task FROM held_proposals ORDER BY count DESC, id")?;
             let rows = st.query_map([], |r| {
                 Ok(HeldProposal {
                     id: r.get::<_, i64>(0)? as u64,
@@ -7170,9 +7182,33 @@ impl Store {
                     count: r.get::<_, i64>(8)? as u32,
                     first_at: r.get::<_, i64>(9)? as u64,
                     last_at: r.get::<_, i64>(10)? as u64,
+                    reporters: {
+                        let first = r.get::<_, Option<i64>>(3)?.map(|x| x as u64);
+                        let later: String = r.get(11)?;
+                        let mut all: Vec<u64> = first.into_iter().collect();
+                        for t in later.split_whitespace().filter_map(|x| x.parse().ok()) {
+                            if !all.contains(&t) {
+                                all.push(t);
+                            }
+                        }
+                        all
+                    },
+                    filed_task: r.get::<_, Option<i64>>(12)?.map(|x| x as u64),
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// Record that held proposal `id` was filed as the proposed task `task`.
+    pub fn set_held_filed(&self, id: u64, task: u64, reason: &str) -> Result<(), StoreError> {
+        let r = reason.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE held_proposals SET filed_task = ?2, reason = ?3 WHERE id = ?1",
+                params![id as i64, task as i64, r],
+            )
+            .map(|_| ())
         })
     }
 
