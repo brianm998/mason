@@ -76,6 +76,7 @@ impl Repo {
             "MASON_TASK_CACHE",
             "MASON_EXIT_CACHE",
             "MASON_EXIT_SHARD",
+            "MASON_EXIT_JOBS",
             "MASON_EXIT_SCRIPT_LIMIT_S",
             "MASON_EXIT_REPEAT",
             "MASON_EXIT_TREE_KEY",
@@ -852,4 +853,119 @@ fn a_filter_that_matches_nothing_repeats_only_its_own_line() {
             "{out}"
         );
     }
+}
+
+#[test]
+fn the_selection_files_order_is_kept() {
+    let r = Repo::new(&[("s10", "exit 0"), ("s11", "exit 0"), ("s12", "exit 0")]);
+    std::fs::create_dir_all(r.path().join(".mason")).unwrap();
+    std::fs::write(
+        r.path().join(".mason/exit-selection.txt"),
+        "# why\nscripts/exit/s12.sh\nscripts/exit/s10.sh\nscripts/exit/s12.sh\n",
+    )
+    .unwrap();
+    // A GitHub shard plans by weight and name, and still runs in the selection's order.
+    for env in [&[][..], &[("MASON_EXIT_SHARD", "1/1")][..]] {
+        let (out, code) = r.run(env);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(verdicts(&out), "PASS s12\nPASS s10\n", "{env:?}");
+    }
+}
+
+/// A script that says it started and waits for the other one to: it ends only when both run at
+/// once (the per-script limit ends it otherwise).
+fn meets(own: &str, other: &str) -> String {
+    format!(
+        "touch \"$MASON_TEST_MARK/{own}\"\nuntil [ -e \"$MASON_TEST_MARK/{other}\" ]; do sleep 0.1; done"
+    )
+}
+
+#[test]
+fn n_scripts_run_side_by_side_and_each_reports() {
+    let (a, b) = (meets("a", "b"), meets("b", "a"));
+    let r = Repo::new(&[("s10", &a), ("s11", &b)]);
+    let marks = tempfile::tempdir().unwrap();
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "2"),
+        ("MASON_EXIT_SCRIPT_LIMIT_S", "60"),
+        ("MASON_TEST_MARK", marks.path().to_str().unwrap()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    for id in ["s10", "s11"] {
+        assert!(out.lines().any(|l| l == format!("PASS {id}")), "{out}");
+        assert_eq!(
+            lines_with(&out, &format!("MASON-EXIT-TIME {id} ")).len(),
+            1,
+            "{out}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 2 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_script_marked_alone_runs_by_itself() {
+    let other =
+        "m=$MASON_TEST_MARK\n[ ! -e \"$m/alone\" ] || echo started-beside >> \"$m/overlap\"\n\
+                 touch \"$m/running.$$\"\nsleep 1\nrm -f \"$m/running.$$\"";
+    let alone = "# mason: alone\nm=$MASON_TEST_MARK\ntouch \"$m/alone\"\n\
+                 ls \"$m\" | grep running >> \"$m/overlap\"\nsleep 1\n\
+                 ls \"$m\" | grep running >> \"$m/overlap\"\nrm -f \"$m/alone\"";
+    let r = Repo::new(&[
+        ("s10", other),
+        ("s11", alone),
+        ("s12", other),
+        ("s13", other),
+    ]);
+    let marks = tempfile::tempdir().unwrap();
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "3"),
+        ("MASON_TEST_MARK", marks.path().to_str().unwrap()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let overlap = std::fs::read_to_string(marks.path().join("overlap")).unwrap_or_default();
+    assert_eq!(overlap, "", "{out}");
+    assert_eq!(lines_with(&out, "PASS ").len(), 4, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 3 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_budget_still_cuts_and_reports_not_run() {
+    let r = Repo::new(&[
+        ("s10", "sleep 300"),
+        ("s11", "sleep 300"),
+        ("s12", "exit 0"),
+    ]);
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "2"),
+        ("MASON_RUN_BUDGET_S", "4"),
+        ("MASON_RUN_BUDGET_MARGIN_S", "0"),
+        ("MASON_RUN_BUDGET_FLOOR_S", "2"),
+    ]);
+    assert_ne!(code, 0, "{out}");
+    for id in ["s10", "s11"] {
+        let cut = format!("FAIL {id} (not run: out of time; cut at the run's time budget");
+        assert!(out.lines().any(|l| l.starts_with(&cut)), "{out}");
+    }
+    assert!(
+        out.lines().any(|l| l == format!("FAIL s12 {NOT_RUN}")),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: 0 passed, 0 failed, 3 not run (time budget 4 s)"),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 2 at a time, 2 ran together"),
+        "{out}"
+    );
 }

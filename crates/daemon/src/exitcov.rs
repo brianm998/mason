@@ -513,6 +513,8 @@ impl Selection {
     }
 
     /// The file handed to the runner: comment lines saying why, then `all`, or one script per line.
+    /// The runner keeps this order and a budget cuts the end, so the change's own scripts (new,
+    /// edited) come first (#3879).
     pub fn render(&self) -> String {
         let mut s = format!("# {}\n", self.summary());
         match &self.all {
@@ -521,7 +523,10 @@ impl Selection {
                 for (p, why) in &self.picked {
                     s.push_str(&format!("# {p}: {why}\n"));
                 }
-                for p in self.picked.keys() {
+                let mut order: Vec<(&String, &String)> = self.picked.iter().collect();
+                // A stable sort: name order within the own scripts and within the rest.
+                order.sort_by_key(|(_, why)| !matches!(why.as_str(), "new" | "edited" | "your own"));
+                for (p, _) in order {
                     s.push_str(p);
                     s.push('\n');
                 }
@@ -2691,6 +2696,18 @@ mod tests {
             "exit-scripts: not run here, your change adds or edits no exit script; the test step \
              runs none either, and the landing batch runs the ones it may affect."
         );
+    }
+
+    #[test]
+    fn the_selection_file_names_the_changes_own_scripts_first() {
+        let sel = check_selection(&paths(&["s9"]), &paths(&["s2", "s5"]));
+        let listed: Vec<String> = sel
+            .render()
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(String::from)
+            .collect();
+        assert_eq!(listed, paths(&["s9", "s2", "s5"]));
     }
 
     #[test]

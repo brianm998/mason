@@ -51,7 +51,7 @@ echo "== a Rust edit and one edited script: the test step takes the wider set, t
 sed -i.bak 's/^    1;/    9;/' crates/x/src/a.rs; rm -f crates/x/src/a.rs.bak
 printf '#!/usr/bin/env bash\necho changed\n' > scripts/exit/s2.sh
 g commit -qam change
-[ "$(step)" = "scripts/exit/s1.sh scripts/exit/s2.sh" ] || fail "test step selected: $(step)"
+[ "$(step)" = "scripts/exit/s2.sh scripts/exit/s1.sh" ] || fail "test step selected: $(step)"
 [ "$(chk)" = "scripts/exit/s2.sh" ] || fail "check selected: $(chk)"
 "$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1 | grep -qF 'exit-scripts: 1 script(s): your own (s2). The test step runs the same; the scripts your change may affect run in the landing batch.' \
   || fail "check words: $("$masond" exitcov-select --check --map "$tmp.map.kv" "$base" HEAD | head -1)"
