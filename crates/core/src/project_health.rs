@@ -67,6 +67,124 @@ pub struct Facts {
     pub release_build: u64,
 }
 
+/// A red job of the base branch, as the CI watch keeps it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedUnit {
+    /// `workflow/job`.
+    pub name: String,
+    /// The commit its present red began at (empty: red when first seen).
+    pub since_sha: String,
+    pub since_ms: u64,
+    /// The commit of its latest red run.
+    pub at_sha: String,
+    /// It was last seen in a full run, not a push run.
+    pub full: bool,
+}
+
+/// What a red base is red from. It stays the same while the same thing is red, so it names the
+/// problem across landings (task 3816).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedCause {
+    /// The last part of the problem key: `<commit>.<hash>`, with no `:` or `/`.
+    pub id: String,
+    /// A full run, not push runs.
+    pub full: bool,
+    /// The commit the red began at.
+    pub sha: String,
+    /// The jobs of the first red, each with the commit its red began at.
+    pub jobs: Vec<(String, String)>,
+    /// The commits of the latest red runs.
+    pub runs: Vec<String>,
+}
+
+/// Stands for the push runs when they are red and no job says why.
+const UNNAMED: &str = "ci";
+
+impl RedCause {
+    fn new(full: bool, sha: &str, mut jobs: Vec<(String, String)>, runs: Vec<String>) -> RedCause {
+        jobs.sort();
+        // FNV-1a: stable across builds, as the key is stored.
+        let mut h: u32 = 0x811c_9dc5;
+        let kind = if full { "full" } else { "push" };
+        for part in std::iter::once(kind).chain(jobs.iter().map(|j| j.0.as_str())) {
+            for b in part.bytes().chain([0]) {
+                h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+            }
+        }
+        RedCause {
+            id: format!("{sha}.{h:08x}"),
+            full,
+            sha: sha.into(),
+            jobs,
+            runs,
+        }
+    }
+
+    /// The cause of a red full run: its workflow and commit.
+    pub fn full_run(workflow: &str, sha: &str) -> RedCause {
+        let jobs = vec![(workflow.to_string(), String::new())];
+        RedCause::new(true, sha, jobs, vec![sha.to_string()])
+    }
+}
+
+fn shas<'a>(units: impl Iterator<Item = &'a RedUnit>) -> Vec<String> {
+    let mut v: Vec<String> = units.map(|u| u.at_sha.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The cause of the push runs' red, after a poll: `prev` while a job of the first red is still
+/// red, a new one when the push runs (`push_state`) are red for something else, else none.
+pub fn push_cause(
+    prev: Option<&RedCause>,
+    red: &[RedUnit],
+    push_state: &str,
+    tip: &str,
+) -> Option<RedCause> {
+    if let Some(p) = prev {
+        let still: Vec<&RedUnit> = red
+            .iter()
+            .filter(|u| {
+                p.jobs
+                    .iter()
+                    .any(|(n, s)| *n == u.name && *s == u.since_sha)
+            })
+            .collect();
+        if !still.is_empty() {
+            return Some(RedCause {
+                runs: shas(still.into_iter()),
+                ..p.clone()
+            });
+        }
+        if p.jobs.iter().all(|j| j.0 == UNNAMED) && push_state != "green" {
+            let mut p = p.clone();
+            if push_state == "red" {
+                p.runs = vec![tip.to_string()];
+            }
+            return Some(p);
+        }
+    }
+    if push_state != "red" {
+        return None;
+    }
+    let mine: Vec<&RedUnit> = red.iter().filter(|u| !u.full).collect();
+    let Some(first) = mine.iter().min_by_key(|u| (u.since_ms, &u.name)) else {
+        let jobs = vec![(UNNAMED.to_string(), String::new())];
+        return Some(RedCause::new(false, tip, jobs, vec![tip.to_string()]));
+    };
+    let sha = if first.since_sha.is_empty() {
+        &first.at_sha
+    } else {
+        &first.since_sha
+    };
+    let jobs = mine
+        .iter()
+        .map(|u| (u.name.clone(), u.since_sha.clone()))
+        .collect();
+    Some(RedCause::new(false, sha, jobs, shas(mine.iter().copied())))
+}
+
 /// The verdict: level, one sentence naming the worst thing, and where to look.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Health {
@@ -478,6 +596,32 @@ mod tests {
         for i in [0, 2, 4] {
             assert_eq!(a[i].key, b[i].key, "{}", a[i].kind);
         }
+        // A base that stays red over two commits is one problem, a job added or not.
+        let unit = |name: &str, since: &str, at: &str| RedUnit {
+            name: name.into(),
+            since_sha: since.into(),
+            at_sha: at.into(),
+            ..RedUnit::default()
+        };
+        let key = |c: &RedCause| {
+            let mut f = f.clone();
+            f.base_ref = c.id.clone();
+            problems(&f)[1].key.clone()
+        };
+        let first = push_cause(None, &[unit("ci/a", "c1", "c1")], "red", "c1").unwrap();
+        let two = [unit("ci/a", "c1", "c2"), unit("ci/b", "c2", "c2")];
+        let second = push_cause(Some(&first), &two, "red", "c2").unwrap();
+        assert_eq!(key(&first), key(&second));
+        assert_eq!(second.runs, ["c2"]);
+        // While the next commit's runs go on, it stays; after a green, a red is a new one.
+        assert_eq!(
+            push_cause(Some(&second), &two, "running", "c3"),
+            Some(second.clone())
+        );
+        assert_eq!(push_cause(Some(&second), &[], "green", "c3"), None);
+        let again = push_cause(None, &[unit("ci/a", "c4", "c4")], "red", "c4").unwrap();
+        assert_ne!(key(&first), key(&again));
+        assert!(!again.id.contains([':', '/']), "{}", again.id);
     }
 
     #[test]

@@ -84,7 +84,11 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 .collect()
         });
         let ci_freeze = freeze_rows.iter().find(|f| f.source == "ci");
-        let base_ref = if ci.state == "red" && !ci.sha.is_empty() {
+        // A red is named by its cause, which a landing does not change (task 3816).
+        let red = ci.state == "red" || ci.full_state == "red" || ci_freeze.is_some();
+        let base_ref = if let Some(c) = red.then(|| crate::basecause::present(ctx.d, &name)).flatten() {
+            c.id
+        } else if ci.state == "red" && !ci.sha.is_empty() {
             ci.sha.clone()
         } else if ci.full_state == "red" && !ci.full_sha.is_empty() {
             ci.full_sha.clone()
@@ -133,10 +137,16 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .into_iter()
             .map(|p| {
                 let fix = crate::problems::fix_state(ctx.d, ctx.w, &p);
+                // Nobody on it and something to say: the clients show only the line then.
+                let line = if fix.state == "none" && !fix.line.is_empty() {
+                    format!("{}: {}", p.line, fix.line)
+                } else {
+                    p.line
+                };
                 ProjectProblem {
                     kind: p.kind.into(),
                     key: p.key,
-                    line: p.line,
+                    line,
                     open: p.open,
                     fix_state: fix.state.into(),
                     fix_line: fix.line,
