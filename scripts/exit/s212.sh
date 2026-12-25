@@ -5,7 +5,7 @@
 # agent, with and without AbandonProcessGroup. Never touches the owner's launch agent.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-if [ -z "${S212_SKIP_CARGO:-}" ]; then
+if [ -z "${S212_SKIP_CARGO:-}${MASON_TESTS_ALREADY_RAN:-}" ]; then
   cargo test -q -p mason-daemon --lib hostloss || exit 1
 fi
 if [ "$(uname)" != "Darwin" ]; then
