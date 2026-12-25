@@ -40,6 +40,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var diskHistory by mutableStateOf<mason.v1.DiskHistory?>(null)
     /** The latest task graph (#2093); null until it arrives and after the project selection changes. */
     var taskGraph by mutableStateOf<mason.v1.TaskGraphView?>(null)
+    /** Which connection [taskGraph] came over, and the latest view of any kind: nothing animates across a reconnect. */
+    var taskGraphFrom by mutableStateOf(0)
+        private set
+    var viewsFrom by mutableStateOf(0)
+        private set
+    private var connections = 0
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
     var landed by mutableStateOf<mason.v1.LandedView?>(null)
@@ -1960,6 +1966,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             // Serving again: a restart announced before is over.
             clearRestarting()
             connected = true; refusedStatus = null
+            connections++
             reconnecting = false
             announcer.connectionRestored()
             pending = emptyMap()
@@ -2114,6 +2121,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         // A view computed for another filter (a rebuild in flight when the picker changed, or
         // one resumed after a reconnect) is dropped.
         scopeOf(v)?.let { if (it != projectState) return }
+        viewsFrom = connections
         v.header_?.let {
             header = it
             noteMonitorBuild()
@@ -2136,7 +2144,10 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
-        v.task_graph?.let { if (taskGraph != it) taskGraph = it }
+        v.task_graph?.let {
+            taskGraphFrom = connections
+            if (taskGraph != it) taskGraph = it
+        }
         v.landed?.let { if (landed != it) landed = it }
         v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
         v.diagnosis?.let(::noteDiagnosis)
