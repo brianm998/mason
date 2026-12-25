@@ -62,3 +62,4 @@
 -p mason-daemon --test it -- s3829_install_sh::a_pinned_key_release_installs_nothing_when_its_signature_does_not_verify s3829_install_sh::a_pinned_key_release_installs_when_its_signature_verifies
 -p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
 -p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner
+-p mason-daemon --test it -- real_checks_names::every_real_script_the_checklist_names_exists
