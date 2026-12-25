@@ -770,6 +770,10 @@ pub fn execute_split(
                             }
                         }
                         Err(e) => {
+                            // The check goes to its next place: say which answer sent it.
+                            if let Fail::Environmental(why) = &e {
+                                tracing::info!(job = %job.id, node = %nid, "a shard falls back: {why}");
+                            }
                             if !abort.swap(true, Ordering::SeqCst) {
                                 *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                             }

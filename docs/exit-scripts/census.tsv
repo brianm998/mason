@@ -123,7 +123,7 @@ s132.sh	e2e	-	app_icon_macos.png	n	n	-	-
 s133.sh	e2e	-	compile .* 1/2 in use ;; source loadavg ;; no gate now ;; ^  cpu ;; compile waiting: CPU 100% > 50% ;; "source": "loadavg" ;; "failed_reads" ;; cpu reading failed	y	n	-	-
 s1334.sh	cargo+text	-p mason-daemon --test it suite_builds -- --quiet	folded = Some(b.clone()) ;; s.build = folded.clone()	n	n	-	-
 s1335.sh	e2e	-	s100 5 ;; s999 77 ;; s100 9 ;; s999 77	n	n	-	-
-s1336.sh	e2e	-p mason-daemon --test exit_runner_budget ;; -p mason-daemon --lib suites::tests::	# mason: cargo-only	n	n	-	marked cargo-only; tests MASON_TESTS_ALREADY_RAN; calls repo gate: bash scripts/check-exit-guards.sh
+s1336.sh	e2e	-p mason-daemon --test exit_runner_budget ;; -p mason-daemon --lib suites::debts::debt_units_tests::	# mason: cargo-only	n	n	-	marked cargo-only; tests MASON_TESTS_ALREADY_RAN; calls repo gate: bash scripts/check-exit-guards.sh
 s1339.sh	cargo+text	-p mason-daemon --test it batch_jobs:: 2>&1) || { tail -40 <<<"$out" >&2; exit 1; } ;; -p mason-adapters --test github -- named_jobs a_run_not_started 2>&1) || { tail -40 <<<"$out" >&2; exit 1; }	test result: ok. 3 passed	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s134.sh	e2e	-	-	n	n	-	-
 s1342.sh	cargo+text	-p mason-daemon --lib repeatred::tests:: -- --quiet	pub fn on_test_red ;; pub fn on_circling ;; crate::repeatred::on_test_red ;; crate::repeatred::on_circling ;; diagnose_repeat_model	n	y:300	-	-

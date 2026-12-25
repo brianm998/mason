@@ -65,3 +65,4 @@
 -p mason-daemon --test it -- tracker::a_chain_is_imported_in_dependency_order_whatever_the_listing_order
 -p mason-daemon --test it -- sr12_tracker_owner::configured_tracker_login_is_the_owner
 -p mason-daemon --test it -- real_checks_names::every_real_script_the_checklist_names_exists
+-p mason-daemon --test it -- process::the_cli_drives_a_task_from_filing_to_landing

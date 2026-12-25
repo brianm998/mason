@@ -4179,6 +4179,8 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
 #[test]
 fn a_split_check_waits_for_the_slot_of_a_shard_that_just_ended() {
     use mason_daemon::hostedcheck::run as run_check;
+    // A fallback to the whole suite says why only in the log: show it with a failure.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let p = working_pair(2);
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
     let logs = tempfile::tempdir().unwrap();
