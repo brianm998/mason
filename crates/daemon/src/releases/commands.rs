@@ -970,8 +970,10 @@ pub fn spawn_resume(d: &Arc<Daemon>) {
     });
 }
 
-/// Delete the draft a `failed-after-upload` build kept (never its tag). Its jobs can no longer
-/// be run again afterwards, so a retry starts a new build.
+/// Discard a failed build. The train's current failure, when it failed before upload or is
+/// unconfirmed, is only marked: nothing on GitHub is deleted. Otherwise the draft the newest
+/// `failed-after-upload` build kept is deleted (never its tag); its jobs can no longer be run
+/// again, so a retry starts a new build.
 pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out {
     let pid = project_of(d, project)?;
     let c = ctx(d, pid, train)?;
@@ -988,28 +990,47 @@ pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out 
         .runner
         .lock(&job)
         .map_err(|_| Refusal::conflict("build in progress"))?;
-    let target = w
-        .releases
-        .values()
-        .filter(|r| {
-            r.project == pid
-                && r.train == c.train.name
-                && r.outcome == Some(ReleaseOutcome::FailedAfterUpload)
-                && r.visibility != ReleaseVisibility::Discarded
-        })
-        .max_by_key(|r| r.build)
-        .ok_or_else(|| Refusal::conflict("no failed-after-upload build keeps a draft to clear"))?;
-    match c.runner.provider.delete_draft(&target.tag, DeleteBy::Owner) {
-        Ok(()) => {}
-        // Gone already: the record catches up.
-        Err(e) if e.kind == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(Refusal::conflict(format!(
-                "the draft of {} was not deleted: {e}",
-                target.tag
-            )))
+    let marked_only = super::alerts::open_failure(&w, pid, &c.train.name).filter(|r| {
+        matches!(
+            r.outcome,
+            Some(ReleaseOutcome::FailedBeforeUpload | ReleaseOutcome::Unconfirmed)
+        )
+    });
+    let (target, observed, note) = if let Some(target) = marked_only {
+        (
+            target,
+            "the owner cleared the failed build; nothing on GitHub was deleted",
+            "the build is discarded; nothing on GitHub was deleted",
+        )
+    } else {
+        let target = w
+            .releases
+            .values()
+            .filter(|r| {
+                r.project == pid
+                    && r.train == c.train.name
+                    && r.outcome == Some(ReleaseOutcome::FailedAfterUpload)
+                    && r.visibility != ReleaseVisibility::Discarded
+            })
+            .max_by_key(|r| r.build)
+            .ok_or_else(|| Refusal::conflict("no failed or unconfirmed build to clear"))?;
+        match c.runner.provider.delete_draft(&target.tag, DeleteBy::Owner) {
+            Ok(()) => {}
+            // Gone already: the record catches up.
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Refusal::conflict(format!(
+                    "the draft of {} was not deleted: {e}",
+                    target.tag
+                )))
+            }
         }
-    }
+        (
+            target,
+            "the owner cleared the failed build; its draft is deleted, its tag stays",
+            "the draft is deleted and the tag stays; a retry starts a new build",
+        )
+    };
     c.runner
         .ledger
         .emit(EventKind::ReleaseVisibilityChanged {
@@ -1017,15 +1038,11 @@ pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out 
             train: c.train.name.clone(),
             build: target.build,
             visibility: ReleaseVisibility::Discarded,
-            observed: "the owner cleared the failed build; its draft is deleted, its tag stays"
-                .into(),
+            observed: observed.into(),
         })
         .map_err(|e| Refusal::new(500, e))?;
     d.release_cmds.forget(&key);
-    Ok(json!({
-        "ok": true, "build": target.build, "tag": target.tag,
-        "note": "the draft is deleted and the tag stays; a retry starts a new build",
-    }))
+    Ok(json!({"ok": true, "build": target.build, "tag": target.tag, "note": note}))
 }
 
 /// The last refused or failed attempt of one train (`attempt`, or null), or of every train of

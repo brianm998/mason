@@ -453,6 +453,41 @@ fn nine_failed_builds_leave_one_alert_and_only_a_ready_one_or_a_discard_clears_i
 }
 
 #[test]
+fn a_failure_run_again_into_the_same_tag_stays_on_the_card_with_its_reason() {
+    let rig = Rig::new();
+    let r = rig.inject(
+        1,
+        Some(("destinations", "testflight is Failed")),
+        Some(ReleaseOutcome::FailedAfterUpload),
+        None,
+    );
+    alerts::sync(&rig.world(), &rig.landing);
+    for step in ["build", alerts::RETRY_MARK] {
+        rig.emit(EventKind::ReleaseProviderRunAttached {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            step: step.into(),
+            provider: "fake".into(),
+            run_id: "7".into(),
+            url: String::new(),
+        });
+    }
+    rig.emit(EventKind::ReleaseStepStarted {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: "destinations".into(),
+    });
+    let w = rig.world();
+    let cur = alerts::current_failure(&w, PROJECT, "scratch").expect("it stands");
+    assert_eq!(cur.id, r.id);
+    assert!(!cur.finished());
+    let line = alerts::card_line(&w, &rig.landing, cur, now());
+    assert!(line.contains("testflight is Failed"), "{line}");
+}
+
+#[test]
 fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
     let rig = Rig::new();
     rig.fake.script(Scenario::FailedBeforeUpload);

@@ -7,8 +7,8 @@ import mason.v1.ProjectCard
 import mason.v1.ResumeWork
 
 /**
- * How a project card is coloured (decision 2889). Not active (paused or idle): the plain surface with a grey
- * bottom band. Active: the whole card takes the colour of its health.
+ * How a project card is coloured (decisions 2889 and 3656). Health `error` or `warn`: that colour, active or not.
+ * Otherwise green when active and the plain surface when paused or idle. The grey bottom band follows `active`.
  */
 enum class ProjectCardTone {
     INACTIVE, OK, WARN, ERROR;
@@ -17,9 +17,9 @@ enum class ProjectCardTone {
         fun of(c: ProjectCard): ProjectCardTone = of(c.active, c.health?.level ?: "ok")
 
         fun of(active: Boolean, level: String): ProjectCardTone = when {
-            !active -> INACTIVE
             level == "error" -> ERROR
             level == "warn" -> WARN
+            !active -> INACTIVE
             else -> OK
         }
     }
@@ -133,6 +133,8 @@ data class ProjectCardContent(
     val ci: CiCardContent = CiCardContent.of(null),
     /** One row per red problem, worst first; empty means the card draws the single [healthLine] as before (task 3294). */
     val problems: List<ProjectProblemRow> = emptyList(),
+    /** Not paused, and work or a release build is in flight: the band is grey otherwise. */
+    val active: Boolean = true,
 ) {
     /** The one-line confirm before Pause / Resume. */
     val pauseConfirm: String
@@ -153,6 +155,7 @@ data class ProjectCardContent(
                 isSelf = c.is_self,
                 selfLabel = if (c.is_self && !c.project.equals("mason", ignoreCase = true)) "MASON" else null,
                 tone = ProjectCardTone.of(c),
+                active = c.active,
                 healthLine = if (shows) c.health?.line.orEmpty() else "",
                 healthLevel = level,
                 healthOpen = if (shows) c.health?.open_.orEmpty() else "",

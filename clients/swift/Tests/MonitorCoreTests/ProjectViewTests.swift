@@ -24,7 +24,12 @@ final class ProjectViewTests: XCTestCase {
     }
 
     func testToneForInactiveOkWarnAndError() {
-        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "error")), .inactive)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false)), .inactive)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "warn")), .warn)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "error")), .error)
+        // The band follows `active`, which the content carries apart from the tone.
+        XCTAssertFalse(ProjectCardContent(card(active: false, level: "error"), canAct: true).active)
+        XCTAssertTrue(ProjectCardContent(card(), canAct: true).active)
         XCTAssertEqual(ProjectCardTone.of(card()), .ok)
         XCTAssertEqual(ProjectCardTone.of(card(level: "warn")), .warn)
         XCTAssertEqual(ProjectCardTone.of(card(level: "error")), .error)

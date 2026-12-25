@@ -623,7 +623,7 @@ android_reason = "The phone's own Landing screen still lists tasks as lines and 
 platform_reason = "The Android phone's Landing screen still lists tasks as lines; the Mac, iPad and Compose desktop monitors have the Landing task cards and the visible drag edge"
 
 [feature.project-view]
-description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is green, yellow or red by health while the project is active and plain with a grey control band when paused or idle; a top-bar button opens it"
+description = "The Project view (mason://projects): one card per registered project, the self project first, with its task counts, releases, health and the project's Express, Pause / Resume and placement controls; the card is red or yellow by health whether or not the project is active, else green while active and plain when paused or idle, and the control band is grey when paused or idle; a failed or unconfirmed release build is named with its reason and time (also while the next build runs) until a later build is ready or the owner discards it; a top-bar button opens it"
 swift = "done"
 compose = "done"
 ios = "todo"
