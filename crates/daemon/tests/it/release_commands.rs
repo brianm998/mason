@@ -407,6 +407,28 @@ fn exit_clear_failed_deletes_the_kept_draft_never_the_tag_and_a_retry_starts_a_n
 }
 
 #[test]
+fn clear_failed_only_marks_a_failure_before_upload_or_an_unconfirmed_one() {
+    for (scenario, outcome) in [
+        (Scenario::FailedBeforeUpload, ReleaseOutcome::FailedBeforeUpload),
+        (Scenario::Unconfirmed, ReleaseOutcome::Unconfirmed),
+    ] {
+        let t = rig();
+        t.fake.script(scenario);
+        assert_eq!(t.start(json!({})).0, 200);
+        t.until(1, outcome);
+        let deleted = t.fake.deleted();
+        let body = json!({"project": "scratch"});
+        let (code, r) = t.owner("POST", "/releases/clear-failed", body.clone());
+        assert_eq!(code, 200, "{r}");
+        assert_eq!(r["build"], 1);
+        assert_eq!(t.fake.deleted(), deleted, "nothing is deleted on the forge");
+        assert_eq!(t.records()[0].visibility, ReleaseVisibility::Discarded);
+        let (code, r) = t.owner("POST", "/releases/clear-failed", body);
+        assert_eq!(code, 409, "{r}");
+    }
+}
+
+#[test]
 fn exit_cancel_stops_a_running_build_and_refuses_an_ended_one() {
     let t = rig();
     t.fake.script(Scenario::Running);

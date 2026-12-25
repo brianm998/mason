@@ -92,6 +92,7 @@ struct T {
 }
 
 fn world() -> T {
+    crate::newproject::throwaway_agents();
     let s = Scratch::new("true", json!({"steps": {"newproject": []}}));
     s.write_project("scratch", "true", "");
     let root = tempfile::tempdir().unwrap();
