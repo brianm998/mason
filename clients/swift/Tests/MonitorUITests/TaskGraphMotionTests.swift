@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import AppKit
 import MasonProtocol
 import MonitorCore
 import SwiftUI
@@ -203,5 +204,118 @@ final class TaskGraphMotionTests: XCTestCase {
         v.groups = [group, group]
         XCTAssertEqual(Set(v.identifiedEdges.map(\.id)).count, 3)
         XCTAssertEqual(Set(v.identifiedGroups.map(\.id)).count, 2)
+    }
+
+    func testEdgeShapeFollowsTheCardSizeBetweenItsEnds() {
+        let v = graph()
+        let small = TaskGraphGeometry(v, size: .s), large = TaskGraphGeometry(v, size: .l)
+        let start = TaskGraphEdges.edgesToBuild(v, geometry: small, visible: nil)[0].shape
+        let end = TaskGraphEdges.edgesToBuild(v, geometry: large, visible: nil)[0].shape
+        var shape = end
+        shape.animatableData = start.animatableData
+        assertEqual(points(shape.path(in: .zero)), points(start.path(in: .zero)), "starts where the small cards are")
+        shape.animatableData = end.animatableData
+        assertEqual(points(shape.path(in: .zero)), points(end.path(in: .zero)))
+    }
+
+    // MARK: - The hosted page (offscreen, motion off, so every change is immediate)
+
+    private var hostWindows: [NSWindow] = []
+
+    override func tearDown() {
+        for w in hostWindows { w.contentView = nil; w.close() }
+        hostWindows = []
+        super.tearDown()
+    }
+
+    /// `slots` running cards in a row, one per slot.
+    private func page(slots: UInt32, first: UInt32 = 0, width: CGFloat, height: CGFloat) -> (MonitorModel, NSView) {
+        var v = TaskGraphView()
+        v.project = "mason"
+        v.nodes = (0..<slots).map { i in
+            var n = node(UInt64(i + 1), slot: i, lane: 0)
+            if i < first { n.status = "done" }
+            return n
+        }
+        let m = MonitorModel(preferences: MemoryPreferences())
+        m.connected = true
+        m.taskGraph = v
+        m.go(.graph)
+        let h = NSHostingView(rootView: TaskGraphPage(model: m).environment(\.theme, Theme(dark: false, scale: 1)))
+        h.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        let w = NSWindow(contentRect: h.frame, styleMask: [.titled], backing: .buffered, defer: true)
+        w.isReleasedWhenClosed = false
+        w.contentView = h
+        hostWindows.append(w)
+        return (m, h)
+    }
+
+    private func draw(_ h: NSView) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        h.layoutSubtreeIfNeeded()
+        if let rep = h.bitmapImageRepForCachingDisplay(in: h.bounds) { h.cacheDisplay(in: h.bounds, to: rep) }
+    }
+
+    /// Draw until `cond` holds (the count of passes is only a bound).
+    private func wait(_ h: NSView, _ what: @autoclosure () -> String, line: UInt = #line, _ cond: () -> Bool) {
+        for _ in 0..<200 {
+            draw(h)
+            if cond() { return }
+        }
+        XCTFail("never: \(what())", line: line)
+    }
+
+    private func scrollViews(_ v: NSView) -> [NSScrollView] {
+        ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrollViews)
+    }
+
+    /// The graph's own scroll view, inside the page's.
+    private func graphScroll(_ h: NSView) -> NSScrollView? { scrollViews(h).first { $0.enclosingScrollView != nil } }
+
+    func testCardsKeepTheirIdentityThroughARotate() {
+        GraphCardBuilds.identities = 0
+        let (m, h) = page(slots: 4, width: 1200, height: 900)
+        wait(h, "the cards are built") { GraphCardBuilds.identities == 4 }
+        for vertical in [true, false] {
+            let builds = GraphCardBuilds.n
+            m.toggleTaskGraphVertical()
+            XCTAssertEqual(m.taskGraphVertical, vertical)
+            for _ in 0..<5 { draw(h) }
+            XCTAssertEqual(GraphCardBuilds.identities, 4, "vertical \(vertical), builds \(GraphCardBuilds.n - builds)")
+        }
+        m.stepTaskCardSize(view: "graph", up: true)
+        wait(h, "the cards are drawn at the new size") { m.taskGraphSize == .m }
+        XCTAssertEqual(GraphCardBuilds.identities, 4)
+    }
+
+    func testTheSlotAtTheOriginStaysAfterARotateAndASizeChange() throws {
+        // The page opens on the first running card: slot 8 is at the origin.
+        let slot = 8
+        let (m, h) = page(slots: 30, first: UInt32(slot), width: 500, height: 400)
+        func origin(_ size: TaskCardSize, vertical: Bool) -> CGFloat {
+            let g = TaskGraphGeometry(m.taskGraph!, vertical: vertical, size: size)
+            return TaskGraphGeometry.margin + g.gutter + CGFloat(slot) * g.slotStep
+        }
+        func offset(vertical: Bool) -> CGFloat {
+            guard let c = graphScroll(h)?.contentView else { return -1 }
+            return vertical ? c.bounds.origin.y : c.bounds.origin.x
+        }
+        func check(_ size: TaskCardSize, vertical: Bool) {
+            wait(h, "slot \(slot) at the origin, \(size) vertical \(vertical): \(offset(vertical: vertical)), want \(origin(size, vertical: vertical))") {
+                abs(offset(vertical: vertical) - origin(size, vertical: vertical)) < 1
+            }
+        }
+        check(.s, vertical: false)
+        m.toggleTaskGraphVertical()
+        check(.s, vertical: true)
+        // Upright, the graph is as tall as the room left for it, and scrolls itself.
+        let inner = try XCTUnwrap(graphScroll(h))
+        XCTAssertLessThanOrEqual(inner.frame.height, 400)
+        m.stepTaskCardSize(view: "graph", up: true)
+        check(.m, vertical: true)
+        m.toggleTaskGraphVertical()
+        check(.m, vertical: false)
+        m.stepTaskCardSize(view: "graph", up: false)
+        check(.s, vertical: false)
     }
 }
