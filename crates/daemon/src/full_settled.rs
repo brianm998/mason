@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! What the failures of the newest red full run did since (task 3818). The card of a red full
+//! run stays red until each failure the record holds has passed on a develop commit that holds
+//! its fix, or on any later one when no fix is owed:
+//!
+//! - a named test or exit script: a green row of `test_greens`, which every run the daemon ran
+//!   and that executed it writes (a known-red rerun, a post-landing run, a full test);
+//! - a job whose log names no test: a later green of the same job in a run of the base branch.
+//!
+//! When a fix lands and a test it covers has no such result and no known-red entry, one is
+//! entered, so the known-red rerun runs it once on the tip. The run is never called green: a
+//! settled one reads `settled`, and nothing else (release check, update channel, landing) reads
+//! this.
+
+use crate::ci_card::FullRun;
+use crate::ci_watch::Source;
+use crate::daemon::Daemon;
+use mason_adapters::github::ActionsRun;
+use mason_core::full_causes::Unit;
+use mason_core::full_test as full;
+use mason_core::{LandedOutcome, ProjectId, State, TaskId};
+use mason_landing::git;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// The state of a red full run whose failures all passed later.
+pub const SETTLED: &str = "settled";
+
+/// How often the record is looked at again.
+const CHECK_MS: u64 = 60_000;
+
+/// How many runs' jobs one look may ask the CI host for.
+const RUN_FETCHES: usize = 5;
+
+/// What is kept between looks, for the full run at `url`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub url: String,
+    /// The keys of the failures that have passed. Kept: the record of passes is pruned.
+    pub passed: BTreeSet<String>,
+    /// The tests a known-red entry was made for: once each.
+    pub asked: BTreeSet<String>,
+    /// The green jobs (`workflow/job`) of the later runs already read, by run id.
+    pub jobs: BTreeMap<u64, BTreeSet<String>>,
+    /// The line last written, and whether it says every failure passed.
+    pub line: String,
+    pub settled: bool,
+    pub checked_ms: u64,
+}
+
+impl Progress {
+    pub fn encode(&self) -> Value {
+        let jobs: serde_json::Map<String, Value> = self
+            .jobs
+            .iter()
+            .map(|(id, v)| (id.to_string(), json!(v)))
+            .collect();
+        json!({"url": self.url, "passed": self.passed, "asked": self.asked, "jobs": jobs,
+               "line": self.line, "settled": self.settled, "checked_ms": self.checked_ms})
+    }
+
+    pub fn decode(v: &Value) -> Option<Progress> {
+        v.as_object()?;
+        let set = |x: &Value| -> BTreeSet<String> {
+            x.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        };
+        Some(Progress {
+            url: v["url"].as_str().unwrap_or_default().to_string(),
+            passed: set(&v["passed"]),
+            asked: set(&v["asked"]),
+            jobs: v["jobs"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(id, x)| Some((id.parse().ok()?, set(x))))
+                .collect(),
+            line: v["line"].as_str().unwrap_or_default().to_string(),
+            settled: v["settled"].as_bool().unwrap_or(false),
+            checked_ms: v["checked_ms"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+/// One failure of the run: a named test or script, or a job that names none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Failure {
+    /// The test or script name; `workflow/job` for a job.
+    name: String,
+    test: bool,
+    script: bool,
+    workflow: String,
+    job: String,
+}
+
+impl Failure {
+    fn key(&self) -> String {
+        if self.test {
+            self.name.clone()
+        } else {
+            format!("job:{}", self.name)
+        }
+    }
+}
+
+/// The failures the record's red jobs hold, each once.
+fn failures(red: &[full::RedJob]) -> Vec<Failure> {
+    let mut out: BTreeMap<String, Failure> = BTreeMap::new();
+    for j in red {
+        let mut named = false;
+        for s in &j.signatures {
+            let script = s
+                .strip_prefix("scripts/exit/")
+                .and_then(|r| r.strip_suffix(".sh"));
+            let name = match script {
+                Some(id) => id,
+                // Cargo targets, reasons and compiler errors are no test names.
+                None if full::cargo_test_name(s) => s,
+                None => continue,
+            };
+            named = true;
+            let f = Failure {
+                name: name.to_string(),
+                test: true,
+                script: script.is_some(),
+                workflow: j.workflow.clone(),
+                job: j.job.clone(),
+            };
+            out.entry(f.key()).or_insert(f);
+        }
+        if !named {
+            let f = Failure {
+                name: j.key(),
+                test: false,
+                script: false,
+                workflow: j.workflow.clone(),
+                job: j.job.clone(),
+            };
+            out.entry(f.key()).or_insert(f);
+        }
+    }
+    out.into_values().collect()
+}
+
+/// What a failure's fix asks of the commit a pass is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Needs {
+    /// No fix is owed: any later commit.
+    Nothing,
+    /// The fix task has not landed, or its merge cannot be found: no commit will do yet.
+    Pending,
+    /// The commit must hold this merge.
+    Holds(u64, String),
+}
+
+struct Look<'a> {
+    d: &'a Daemon,
+    project: String,
+    repo: std::path::PathBuf,
+    /// The develop commits after the run's own, newest first, as `(commit, tree)`.
+    later: Vec<(String, String)>,
+    /// `(commit, merged task)` of the range.
+    merges: Vec<(String, u64)>,
+    holds: BTreeMap<(String, String), bool>,
+}
+
+impl Look<'_> {
+    /// Whether commit `c` is a later develop commit that satisfies `needs`.
+    fn good(&mut self, c: &str, needs: &Needs) -> bool {
+        match needs {
+            Needs::Pending => false,
+            Needs::Nothing => true,
+            Needs::Holds(_, merge) => {
+                let repo = &self.repo;
+                *self
+                    .holds
+                    .entry((merge.clone(), c.to_string()))
+                    .or_insert_with(|| {
+                        git::run(repo, &["merge-base", "--is-ancestor", merge, c]).is_ok()
+                    })
+            }
+        }
+    }
+
+    /// The task that fixes `f`: the known-red ledger's, else the newest task filed from this
+    /// run that lists it.
+    fn fix_task(&self, pid: ProjectId, f: &Failure, url: &str) -> Option<u64> {
+        let ledger = self.d.store.ledger().unwrap_or_default();
+        let held = ledger
+            .iter()
+            .filter(|r| f.test && r.test == f.name)
+            .filter(|r| r.project.is_empty() || r.project == self.project)
+            .filter_map(|r| r.fix_task)
+            .max();
+        if held.is_some() {
+            return held;
+        }
+        let from_run = format!("Run: {url}\n");
+        let listed = format!("- `{}`", f.name);
+        let w = self.d.world().ok()?;
+        w.tasks
+            .values()
+            .filter(|t| t.project == pid)
+            .filter(|t| t.body.contains(&from_run) && t.body.contains(&listed))
+            .map(|t| t.id.0)
+            .max()
+    }
+
+    fn needs(&self, task: Option<u64>) -> Needs {
+        let Some(n) = task else {
+            return Needs::Nothing;
+        };
+        let Ok(w) = self.d.world() else {
+            return Needs::Pending;
+        };
+        let Some(t) = w.tasks.get(&TaskId(n)) else {
+            return Needs::Nothing;
+        };
+        match (t.state, t.landed) {
+            (State::Canceled, _) | (State::Landed, Some(LandedOutcome::ClosedNoChange)) => {
+                Needs::Nothing
+            }
+            (State::Landed, _) => self
+                .merges
+                .iter()
+                .find(|(_, m)| *m == n)
+                .map_or(Needs::Pending, |(c, _)| Needs::Holds(n, c.clone())),
+            _ => Needs::Pending,
+        }
+    }
+}
+
+/// The task a merge subject of `p` landed.
+fn merged_task(p: &crate::config::ProjectCfg, subject: &str) -> Option<u64> {
+    let branch = subject.strip_prefix("Merge branch '")?.split('\'').next()?;
+    let n = branch.rsplit('/').next()?.strip_prefix('t')?.parse().ok()?;
+    (p.branch(n) == branch).then_some(n)
+}
+
+/// Look at the red full run `f` and write on it what is left of its failures. A run whose red
+/// jobs are not on record is left as it is.
+pub fn judge(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    src: &dyn Source,
+    runs: &[ActionsRun],
+    f: &mut FullRun,
+    progress: &mut Option<Progress>,
+    now: u64,
+) {
+    if progress.as_ref().is_none_or(|p| p.url != f.url) {
+        *progress = Some(Progress {
+            url: f.url.clone(),
+            ..Progress::default()
+        });
+    }
+    let Some(p) = progress.as_mut() else {
+        return;
+    };
+    let fresh = p.checked_ms != 0 && now < p.checked_ms.saturating_add(CHECK_MS);
+    if !p.settled && !fresh && look(d, pid, src, runs, f, p, now).is_some() {
+        p.checked_ms = now;
+    }
+    f.line = p.line.clone();
+    if p.settled {
+        f.state = SETTLED.into();
+    }
+}
+
+fn look(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    src: &dyn Source,
+    runs: &[ActionsRun],
+    f: &FullRun,
+    p: &mut Progress,
+    now: u64,
+) -> Option<()> {
+    let cfg = d.project(pid)?;
+    let rows = d.store.red_full_tests_of(&cfg.id, &f.sha).ok()?;
+    let rows: Vec<_> = rows.into_iter().filter(|r| !r.red.is_empty()).collect();
+    let row = rows
+        .iter()
+        .find(|r| r.link == f.url)
+        .or_else(|| rows.first())?;
+    let red = crate::ci_schedule::tested(std::slice::from_ref(row))
+        .pop()?
+        .red;
+    let all = failures(&red);
+    if all.is_empty() {
+        return None;
+    }
+    let base = cfg.base_ref();
+    let range = format!("{}..{base}", f.sha);
+    let lines = |args: &[&str]| -> Option<Vec<(String, String)>> {
+        Some(
+            git::run(&cfg.path, args)
+                .ok()?
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        )
+    };
+    let mut look = Look {
+        d,
+        project: cfg.id.clone(),
+        repo: cfg.path.clone(),
+        later: lines(&["log", "--first-parent", "--format=%H%x09%T", &range])?,
+        merges: lines(&["log", "--format=%H%x09%s", &range])?
+            .into_iter()
+            .filter_map(|(c, s)| Some((c, merged_task(cfg, &s)?)))
+            .collect(),
+        holds: BTreeMap::new(),
+    };
+    let open: Vec<(&Failure, Needs)> = all
+        .iter()
+        .filter(|x| !p.passed.contains(&x.key()))
+        .map(|x| (x, look.needs(look.fix_task(pid, x, &f.url))))
+        .collect();
+
+    let names: Vec<String> = open
+        .iter()
+        .filter(|(x, _)| x.test)
+        .map(|(x, _)| x.name.clone())
+        .collect();
+    let greens = d.store.green_rows_of(&cfg.id, &names).ok()?;
+    read_jobs(src, runs, f, &mut look, &open, p);
+
+    let mut rerun = false;
+    for (x, needs) in &open {
+        let commits: Vec<String> = if x.test {
+            let trees: BTreeSet<&str> = greens
+                .iter()
+                .filter(|(_, n)| *n == x.name)
+                .map(|(t, _)| t.as_str())
+                .collect();
+            look.later
+                .iter()
+                .filter(|(_, t)| trees.contains(t.as_str()))
+                .map(|(c, _)| c.clone())
+                .collect()
+        } else {
+            runs.iter()
+                .filter(|r| p.jobs.get(&r.id).is_some_and(|j| j.contains(&x.name)))
+                .map(|r| r.sha.clone())
+                .collect()
+        };
+        if commits.iter().any(|c| look.good(c, needs)) {
+            p.passed.insert(x.key());
+            continue;
+        }
+        if let Needs::Holds(task, _) = needs {
+            if x.test && p.asked.insert(x.key()) {
+                rerun |= enter(&look, pid, x, *task, &f.sha);
+            }
+        }
+    }
+    if rerun {
+        crate::suites::resume_owed_reruns(d);
+    }
+
+    let total = all.len();
+    let left = all.iter().filter(|x| !p.passed.contains(&x.key())).count();
+    let short = |s: &str| s.get(..7).unwrap_or(s).to_string();
+    if left > 0 {
+        p.line = format!(
+            "Full run on {}: {left} of {total} failures left",
+            short(&f.sha)
+        );
+        return Some(());
+    }
+    let untested = not_tested(src, runs, f, &red)?;
+    let tip = git::run(&cfg.path, &["rev-parse", &base]).ok()?;
+    p.line = format!(
+        "Full run on {} was red; all {total} failures now pass on {}",
+        short(&f.sha),
+        short(tip.trim())
+    );
+    match untested {
+        0 => {}
+        1 => p.line.push_str("; 1 job was not tested"),
+        n => p.line.push_str(&format!("; {n} jobs were not tested")),
+    }
+    p.settled = true;
+    tracing::info!(project = %cfg.id, now, "{}", p.line);
+    Some(())
+}
+
+/// Read the jobs of later runs that may hold a green of a failed job, each run once.
+fn read_jobs(
+    src: &dyn Source,
+    runs: &[ActionsRun],
+    f: &FullRun,
+    look: &mut Look<'_>,
+    open: &[(&Failure, Needs)],
+    p: &mut Progress,
+) {
+    let jobs: Vec<&(&Failure, Needs)> = open.iter().filter(|(x, _)| !x.test).collect();
+    let mut fetched = 0;
+    let mut newest: Vec<&ActionsRun> = runs
+        .iter()
+        .filter(|r| r.conclusion.is_some() && r.created_ms > f.since_ms)
+        .collect();
+    newest.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
+    for r in newest {
+        if fetched >= RUN_FETCHES {
+            break;
+        }
+        if p.jobs.contains_key(&r.id) || !look.later.iter().any(|(c, _)| *c == r.sha) {
+            continue;
+        }
+        let wanted = jobs
+            .iter()
+            .any(|(x, needs)| x.workflow == r.workflow && look.good(&r.sha, needs));
+        if !wanted {
+            continue;
+        }
+        fetched += 1;
+        let Ok(seen) = src.jobs(r.id) else {
+            continue;
+        };
+        let green = seen
+            .iter()
+            .filter(|j| j.conclusion.as_deref() == Some("success"))
+            .filter(|j| jobs.iter().any(|(x, _)| x.job == j.name))
+            .map(|j| mason_core::ci_watch::key(&r.workflow, &j.name))
+            .collect();
+        p.jobs.insert(r.id, green);
+    }
+}
+
+/// Enter a test of a landed fix into the known-red ledger when it holds none, so the ledger's
+/// rerun runs it once on the tip. Returns whether it did.
+fn enter(look: &Look<'_>, pid: ProjectId, x: &Failure, task: u64, commit: &str) -> bool {
+    let held = look.d.store.ledger().unwrap_or_default().iter().any(|r| {
+        r.test == x.name && (r.project.is_empty() || r.project == look.project)
+    });
+    if held {
+        return false;
+    }
+    let unit = Unit {
+        key: String::new(),
+        line: String::new(),
+        names: vec![x.name.clone()],
+        scripts: x.script.then(|| x.name.clone()).into_iter().collect(),
+        log: String::new(),
+        jobs: vec![x.job.clone()],
+        group: None,
+    };
+    crate::full_causes::enter(look.d, pid, &look.project, &unit, &x.name, task, commit);
+    true
+}
+
+/// The jobs of the run that were cut off or never ran: not green, and not among its failures.
+fn not_tested(
+    src: &dyn Source,
+    runs: &[ActionsRun],
+    f: &FullRun,
+    red: &[full::RedJob],
+) -> Option<usize> {
+    let Some(run) = runs.iter().find(|r| r.url == f.url) else {
+        return Some(0);
+    };
+    let jobs = src.jobs(run.id).ok()?;
+    Some(
+        jobs.iter()
+            .filter(|j| {
+                !matches!(
+                    j.conclusion.as_deref(),
+                    Some("success" | "skipped" | "neutral")
+                )
+            })
+            .filter(|j| !red.iter().any(|r| r.job == j.name))
+            .count(),
+    )
+}

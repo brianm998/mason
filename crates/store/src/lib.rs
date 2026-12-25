@@ -3232,6 +3232,34 @@ impl Store {
         })
     }
 
+    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
+    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    pub fn green_rows_of(
+        &self,
+        project: &str,
+        tests: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if tests.is_empty() {
+            return Ok(vec![]);
+        }
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.read(move |c| {
+            let marks = vec!["?"; t.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
+                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
+                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                    AND r.at_ms >= g.at_ms)"
+            ))?;
+            let args = std::iter::once(&p).chain(t.iter());
+            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// The names seen red on this tree under this suite definition.
     pub fn red_names(
         &self,
@@ -5898,6 +5926,31 @@ impl Store {
         })
     }
 
+    /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
+    /// other's change. `None` from `edit` leaves the value as it is.
+    pub fn edit_meta(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(new) = edit(old) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, new],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     /// Read the reporting payloads for a batch's named failures.
     pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
         self.read(move |c| batch_red_test_details(c, batch))
@@ -7646,6 +7699,31 @@ impl Store {
                 "UPDATE step_launches SET reported_model = ?2 WHERE run = ?1 AND seq = \
                  (SELECT MAX(seq) FROM step_launches WHERE run = ?1)",
                 params![run as i64, model],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// [`Store::set_reported_model`] for a run with more than one session at once: the newest
+    /// row of `provider` that was asked for `model` and `effort`.
+    pub fn set_reported_model_of(
+        &self,
+        run: u64,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        reported: &str,
+    ) -> Result<(), StoreError> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let effort = effort.to_string();
+        let reported = reported.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE step_launches SET reported_model = ?5 WHERE run = ?1 AND seq = \
+                 (SELECT MAX(seq) FROM step_launches WHERE run = ?1 AND provider = ?2 \
+                 AND model = ?3 AND effort = ?4)",
+                params![run as i64, provider, model, effort, reported],
             )?;
             Ok(())
         })

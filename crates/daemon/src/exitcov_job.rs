@@ -1185,6 +1185,12 @@ pub fn due(old: Option<&ExitMap>, now: u64, changed: bool, asked: bool, incomple
     }
 }
 
+/// The map is never made here, so a project that only prefers this machine (`favor-local`) has it
+/// made on GitHub wherever a check of its own would go now; `local` is a choice of no GitHub.
+pub fn may_use_github(placed: &crate::remote::Executor, mode: crate::place::Mode) -> bool {
+    matches!(placed, crate::remote::Executor::GitHub { .. }) || mode != crate::place::Mode::Local
+}
+
 /// One look at every project: the first with an exit-script directory gets its map made. Never on
 /// this machine: away, on a node or GitHub.
 pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
@@ -1287,9 +1293,9 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             None
         };
         let github = node.is_none()
-            && matches!(
-                crate::remote::executor_global(d, &p.id),
-                crate::remote::Executor::GitHub { .. }
+            && may_use_github(
+                &crate::remote::executor_global(d, &p.id),
+                crate::place::project_effective(d, &p.id).0,
             )
             && crate::remote::site_for(d, &p.id, &p.path).is_some();
         if node.is_none() && !github {
