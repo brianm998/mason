@@ -1325,12 +1325,24 @@ pub fn iso_ms(s: &str) -> u64 {
 impl GitHub {
     /// The finished workflow runs on `branch`, newest first.
     pub fn base_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, ApiError> {
+        self.branch_runs(branch, "&status=completed")
+    }
+
+    /// The branch's runs that have not finished (queued, waiting or in progress), of its
+    /// newest 100.
+    pub fn base_unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, ApiError> {
+        let mut runs = self.branch_runs(branch, "")?;
+        runs.retain(|r| r.conclusion.is_none());
+        Ok(runs)
+    }
+
+    fn branch_runs(&self, branch: &str, filter: &str) -> Result<Vec<ActionsRun>, ApiError> {
         let b = branch
             .replace('%', "%25")
             .replace('/', "%2F")
             .replace(' ', "%20");
         let v = self.json(Request::get(&self.url(&format!(
-            "/actions/runs?branch={b}&status=completed&exclude_pull_requests=true&per_page=100"
+            "/actions/runs?branch={b}{filter}&exclude_pull_requests=true&per_page=100"
         ))))?;
         Ok(v["workflow_runs"]
             .as_array()

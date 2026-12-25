@@ -86,6 +86,7 @@ s53	not reviewed by #3798: the cargo lines stay until a later task checks each a
 s584	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s634	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s638	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
+s668	the census row is the text `cargo test` in a grep of the deletion table, not a cargo test run
 s669	the census row is text or a helper call, not a cargo test run of this workspace
 s675	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite
 s687	not reviewed by #3798: the cargo lines stay until a later task checks each against the workspace suite

@@ -34,19 +34,17 @@ fn world_with_resources(resources: &str) -> (Scratch, Arc<Daemon>, u32) {
 }
 
 fn take(d: &Daemon, task: u64, label: &str, n: u32, flex: bool) -> Lease {
+    let rank = Rank::new(false, 3, 2, task, task, false);
+    take_ranked(d, task, rank, label, n, flex)
+}
+
+fn take_ranked(d: &Daemon, task: u64, rank: Rank, label: &str, n: u32, flex: bool) -> Lease {
     let mut needs = Needs::of(&[("gha", n)]);
     if flex {
         needs = needs.flexible();
     }
     d.broker
-        .acquire(
-            TaskId(task),
-            label,
-            Rank::new(false, 3, 2, task, task, false),
-            needs,
-            &|| true,
-            &mut |_| {},
-        )
+        .acquire(TaskId(task), label, rank, needs, &|| true, &mut |_| {})
         .expect("a lease")
 }
 
@@ -135,7 +133,9 @@ fn landing_width_counts_only_units_held_below_landing() {
         2
     );
     // A landing batch's own units are not busy for the next wave.
-    let _own = take(&d, 901, "batch b1 lint", 2, false);
+    // It asks with a landing rank, so the waiting request's reservation does not hold it back.
+    let rank = Rank::new(false, 3, 2, 901, 901, false).landing();
+    let _own = take_ranked(&d, 901, rank, "batch b1 lint", 2, false);
     assert_eq!(
         mason_daemon::shard_width::width_now(&d, "ubuntu-latest", 4),
         2

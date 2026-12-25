@@ -241,6 +241,13 @@ impl Http for Conditional {
 pub trait Source {
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String>;
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String>;
+    /// The base branch's runs that have not finished, asked only while a gate freeze is held.
+    /// `runs` may or may not list them.
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        let mut runs = self.runs(branch)?;
+        runs.retain(|r| r.conclusion.is_none());
+        Ok(runs)
+    }
     fn log_tail(&self, job: u64) -> Option<String>;
     /// The annotation messages of a job (where GitHub says it hit its time limit).
     fn annotations(&self, _job: u64) -> Option<String> {
@@ -263,14 +270,29 @@ pub trait Source {
     fn rerun_failed(&self, _run: u64) -> Result<(), String> {
         Err("this source cannot rerun jobs".into())
     }
+    /// The runner labels a job asked for (`macos-latest`); none when the source cannot say.
+    fn job_labels(&self, _run: u64, _job: u64) -> Vec<String> {
+        vec![]
+    }
 }
 
 impl Source for GitHub {
     fn rerun_failed(&self, run: u64) -> Result<(), String> {
         GitHub::rerun_failed(self, run).map_err(|e| e.to_string())
     }
+    fn job_labels(&self, run: u64, job: u64) -> Vec<String> {
+        self.remote_run_jobs(run)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|j| j.id == job)
+            .map(|j| j.labels)
+            .unwrap_or_default()
+    }
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
         self.base_runs(branch).map_err(|e| e.to_string())
+    }
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        self.base_unfinished_runs(branch).map_err(|e| e.to_string())
     }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
         self.run_jobs(run).map_err(|e| e.to_string())
@@ -303,11 +325,20 @@ impl Source for OnceLog<'_> {
     fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
         self.inner.runs(branch)
     }
+    fn unfinished_runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        self.inner.unfinished_runs(branch)
+    }
     fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
         self.inner.jobs(run)
     }
     fn annotations(&self, job: u64) -> Option<String> {
         self.inner.annotations(job)
+    }
+    fn rerun_failed(&self, run: u64) -> Result<(), String> {
+        self.inner.rerun_failed(run)
+    }
+    fn job_labels(&self, run: u64, job: u64) -> Vec<String> {
+        self.inner.job_labels(run, job)
     }
     fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
         self.inner.commit_runs(sha)
@@ -436,6 +467,8 @@ pub struct Saved {
     pub latest: Option<LatestRun>,
     /// The project card's CI reading of the newest push commit (task 3061).
     pub card: Option<crate::ci_card::Reading>,
+    /// Reruns asked for runs whose jobs never got a runner (task 3814).
+    pub reruns: Vec<crate::ci_rerun::Record>,
 }
 
 /// The newest CI run on the base branch: shown on a freeze as what may lift it.
@@ -507,7 +540,7 @@ pub fn encode(s: &Saved) -> String {
                    "running": f.running}))})
     });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
-           "latest": latest, "card": card})
+           "latest": latest, "card": card, "reruns": crate::ci_rerun::encode(&s.reruns)})
     .to_string()
 }
 
@@ -539,6 +572,7 @@ pub fn decode(text: &str) -> Saved {
                 running: v["card"]["full"]["running"].as_bool().unwrap_or(false),
             }),
         }),
+        reruns: crate::ci_rerun::decode(&v["reruns"]),
         ..Saved::default()
     };
     for (w, wv) in v["workflows"].as_object().into_iter().flatten() {
@@ -696,7 +730,13 @@ pub fn spawn(d: &Arc<Daemon>) {
                 }
             }
             let Some(rules) = d.current_def(*pid).watch_ci.clone() else {
-                // Switched off: a freeze it held does not outlive it.
+                // Switched off: a freeze it held does not outlive it, nor an alert for a
+                // run that never got a runner.
+                let mut s = load(&d, &p.id);
+                if s.reruns.iter().any(|w| w.given_up) {
+                    s.reruns.clear();
+                    save(&d, &p.id, &s);
+                }
                 if d.store.clear_ci_freeze(&p.id).unwrap_or(false) {
                     d.landing.wake();
                     d.poke();
@@ -829,41 +869,53 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
 /// The CI card's reading of the newest push commit, from one request for that commit's runs
 /// (and the jobs of its red and cancelled runs). `None` when the host could not say: the old
 /// reading stays and goes stale on its own. `release` are the release trains' workflow files,
-/// whose runs are not the branch's CI.
+/// whose runs are not the branch's CI. A run of that commit, or the full run, whose jobs never
+/// got a runner is rerun here, with what was asked kept in `reruns` (task 3814).
 fn read_card(
     src: &dyn Source,
     r: &rules::Rules,
     release: &[String],
     runs: &[ActionsRun],
+    reruns: &mut Vec<crate::ci_rerun::Record>,
     now: u64,
 ) -> Option<crate::ci_card::Reading> {
-    let Some(newest) = runs
+    let listed = runs
         .iter()
         .filter(|a| a.event == "push")
         .max_by_key(|a| a.created_ms)
-    else {
-        return Some(crate::ci_card::with_full(
-            crate::ci_card::Reading {
-                state: "unknown".into(),
-                line: "No CI runs on the base branch".into(),
-                read_ms: now,
-                ..Default::default()
-            },
-            read_card_full(src, runs),
-        ));
+        .map(|a| (a.sha.clone(), a.created_ms));
+    // A commit whose only finished run is being rerun has left the list: it stays the newest.
+    let waiting = reruns
+        .iter()
+        .filter(|w| !w.full && listed.as_ref().is_none_or(|(_, at)| w.created_ms > *at))
+        .max_by_key(|w| w.created_ms)
+        .filter(|w| {
+            let id = w.run.to_string();
+            src.commit_runs(&w.sha)
+                .is_ok_and(|set| set.iter().any(|c| c.id == id))
+        })
+        .map(|w| (w.sha.clone(), w.created_ms));
+    let Some((newest, newest_ms)) = waiting.or(listed) else {
+        let card = crate::ci_card::Reading {
+            state: "unknown".into(),
+            line: "No CI runs on the base branch".into(),
+            read_ms: now,
+            ..Default::default()
+        };
+        return Some(with_full_run(src, release, runs, reruns, card, false, now));
     };
     let which = crate::releases::ci_read::Which {
         only: r.workflows.clone(),
         never: release.to_vec(),
     };
-    let set = src.commit_runs(&newest.sha).ok()?;
-    let (mut sha, mut since, mut set) = (newest.sha.clone(), newest.created_ms, set);
+    let set = src.commit_runs(&newest).ok()?;
+    let (mut sha, mut since, mut set) = (newest.clone(), newest_ms, set);
     let mut superseded = None;
     let mut excused = excused_runs(src, &set, &which)?;
     if all_excused(&set, &excused, &which) {
         // Only cancelled by a newer push: nothing failed. Read the newest commit whose runs
         // finished any other way; when there is none, the newest stays as read.
-        let mut seen = vec![newest.sha.clone()];
+        let mut seen = vec![newest.clone()];
         let mut older: Vec<&ActionsRun> = runs.iter().filter(|a| a.event == "push").collect();
         older.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
         for a in older {
@@ -878,7 +930,7 @@ fn read_card(
             if all_excused(&prev, &prev_excused, &which) {
                 continue;
             }
-            superseded = Some(newest.sha.clone());
+            superseded = Some(newest.clone());
             excused = prev_excused;
             (sha, since, set) = (a.sha.clone(), a.created_ms, prev);
             break;
@@ -916,13 +968,224 @@ fn read_card(
         }
     }
     let mut card = crate::ci_card::fold(&sha, &set, &which, &infra, since, now);
+    // Only the newest commit's runs are ever rerun.
+    let gave_up = superseded.is_none() && {
+        let seen = (set.as_slice(), excused.as_slice(), &infra);
+        runnerless_push(src, seen, &which, (&sha, since), reruns, &mut card, now)
+    };
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
     }
     if !left_out.is_empty() {
         card.line = format!("{} (left out, {})", card.line, left_out.join("; "));
     }
-    Some(crate::ci_card::with_full(card, read_card_full(src, runs)))
+    Some(with_full_run(src, release, runs, reruns, card, gave_up, now))
+}
+
+/// Rerun the commit's runs whose jobs never got a runner, and put the wait on the card unless
+/// something else of the commit is red. Returns whether the card now says it gave up.
+fn runnerless_push(
+    src: &dyn Source,
+    (set, excused, infra): (&[CommitRun], &[CommitRun], &BTreeMap<String, Vec<JobFailure>>),
+    which: &crate::releases::ci_read::Which,
+    (sha, created_ms): (&str, u64),
+    reruns: &mut Vec<crate::ci_rerun::Record>,
+    card: &mut crate::ci_card::Reading,
+    now: u64,
+) -> bool {
+    use crate::ci_rerun::{classify, forget, in_flight, settle, Class, Run, Wait};
+    use mason_adapters::ci_infra::all_never_got_a_runner;
+    let red = crate::releases::ci_read::red_runs(set, which);
+    let (mut waits, mut failed, mut unread) = (vec![], vec![], false);
+    for c in set.iter().filter(|c| crate::releases::ci_read::counts(c, which)) {
+        let Ok(id) = c.id.parse::<u64>() else {
+            unread |= red.contains(&c);
+            continue;
+        };
+        if c.status != "completed" {
+            waits.extend(in_flight(reruns, id, c.attempt));
+        } else if !red.contains(&c) {
+            forget(reruns, id);
+        } else {
+            // The jobs already read say whether it is worth asking for annotations.
+            let class = match infra.get(&c.id) {
+                Some(j) if all_never_got_a_runner(j) => classify(src, id),
+                Some(j) if !j.is_empty() => Class::Other,
+                _ => Class::Unknown,
+            };
+            match class {
+                Class::Runnerless { job, kind } => {
+                    let run = Run {
+                        id,
+                        sha,
+                        url: &c.url,
+                        created_ms,
+                        full: false,
+                        attempt: c.attempt,
+                    };
+                    waits.push(settle(src, reruns, &run, job, kind, now));
+                }
+                Class::Other => {
+                    forget(reruns, id);
+                    failed.push(c);
+                }
+                Class::Unknown => unread = true,
+            }
+        }
+    }
+    if let Some(first) = failed.first() {
+        // Nothing reruns a run like this one, so the card must not say it is.
+        if card.state == "rerunning" {
+            if failed.iter().all(|c| excused.contains(c)) {
+                card.state = "unknown".into();
+                card.line = format!(
+                    "Not tested: CI on {} was cancelled",
+                    sha.get(..7).unwrap_or(sha)
+                );
+            } else {
+                card.state = "red".into();
+                card.line = format!(
+                    "CI red: {} failed",
+                    workflow_names(failed.iter().copied()).join(", ")
+                );
+            }
+            card.url = first.url.clone();
+        }
+        return false;
+    }
+    let Some(wait) = Wait::first(waits).filter(|_| !unread) else {
+        return false;
+    };
+    card.state = wait.state().into();
+    card.line = wait.line;
+    card.url = wait.url;
+    wait.given_up
+}
+
+/// Put the newest full run on the push reading, rerunning it when its jobs never got a runner.
+/// `gave_up`: the push reading already says so.
+fn with_full_run(
+    src: &dyn Source,
+    release: &[String],
+    runs: &[ActionsRun],
+    reruns: &mut Vec<crate::ci_rerun::Record>,
+    card: crate::ci_card::Reading,
+    gave_up: bool,
+    now: u64,
+) -> crate::ci_card::Reading {
+    let mut full = read_card_full(src, runs);
+    let wait = runnerless_full(src, release, runs, reruns, &mut full, now);
+    let mut card = crate::ci_card::with_full(card, full);
+    if let Some(w) = wait {
+        let shows = match card.state.as_str() {
+            "red" | "rerunning" => false,
+            _ => !w.given_up || !gave_up,
+        };
+        if shows {
+            card.state = w.state().into();
+            card.line = w.line;
+            card.url = w.url;
+        }
+    }
+    card
+}
+
+/// The full run's part of [`with_full_run`]: rewrites `full` when it waits for a runner.
+fn runnerless_full(
+    src: &dyn Source,
+    release: &[String],
+    runs: &[ActionsRun],
+    reruns: &mut Vec<crate::ci_rerun::Record>,
+    full: &mut Option<crate::ci_card::FullRun>,
+    now: u64,
+) -> Option<crate::ci_rerun::Wait> {
+    use crate::ci_rerun::{classify, forget, in_flight, settle, Class, Run};
+    let find = |sha: &str, id: u64| {
+        let id = id.to_string();
+        src.commit_runs(sha).ok()?.into_iter().find(|c| c.id == id)
+    };
+    // A full run being rerun has left the list of finished runs.
+    let newer_than_listed = |at: u64| {
+        !runs
+            .iter()
+            .any(|a| a.event == "workflow_dispatch" && a.created_ms >= at)
+    };
+    let waiting = reruns
+        .iter()
+        .filter(|w| w.full && newer_than_listed(w.created_ms))
+        .max_by_key(|w| w.created_ms)
+        .cloned();
+    if let Some(w) = waiting {
+        if let Some(c) = find(&w.sha, w.run).filter(|c| c.status != "completed") {
+            let wait = in_flight(reruns, w.run, c.attempt)?;
+            let pushed: BTreeSet<&str> = runs
+                .iter()
+                .filter(|p| p.event == "push" && p.created_ms > w.created_ms && p.sha != w.sha)
+                .map(|p| p.sha.as_str())
+                .collect();
+            *full = Some(crate::ci_card::FullRun {
+                state: wait.state().into(),
+                behind: pushed.len() as u32,
+                sha: w.sha,
+                url: w.url,
+                since_ms: w.created_ms,
+                running: false,
+            });
+            return Some(wait);
+        }
+    }
+    let f = full.as_mut()?;
+    let id = runs
+        .iter()
+        .find(|a| a.sha == f.sha && a.created_ms == f.since_ms && a.url == f.url)?
+        .id;
+    if f.state != "red" {
+        forget(reruns, id);
+        return None;
+    }
+    // A newer full run is on its way: leave this one.
+    if f.running {
+        return None;
+    }
+    let (job, kind) = match classify(src, id) {
+        Class::Runnerless { job, kind } => (job, kind),
+        Class::Other => {
+            forget(reruns, id);
+            return None;
+        }
+        Class::Unknown => return None,
+    };
+    let c = find(&f.sha, id)?;
+    // A release workflow is the release gate's to rerun.
+    let own = crate::releases::ci_read::Which {
+        only: vec![c.workflow.clone()],
+        never: release.to_vec(),
+    };
+    if !crate::releases::ci_read::counts(&c, &own) {
+        return None;
+    }
+    if c.status != "completed" {
+        let wait = in_flight(reruns, id, c.attempt)?;
+        f.state = wait.state().into();
+        return Some(wait);
+    }
+    let run = Run {
+        id,
+        sha: &f.sha,
+        url: &f.url,
+        created_ms: f.since_ms,
+        full: true,
+        attempt: c.attempt,
+    };
+    let wait = settle(src, reruns, &run, job, kind, now);
+    f.state = wait.state().into();
+    Some(wait)
+}
+
+/// Whether a cancelled job's annotations say nothing cancelled it on purpose: it was cut off
+/// at its time limit, or no runner ever took it.
+fn stopped_by_the_host(annotations: &str) -> bool {
+    annotations.contains(TIMEOUT_NOTE) || mason_adapters::ci_infra::not_acquired(annotations)
 }
 
 /// The newest finished full run of the base branch, from the runs the pass already has (task 3324).
@@ -947,7 +1210,7 @@ fn read_card_full(src: &dyn Source, runs: &[ActionsRun]) -> Option<crate::ci_car
         };
         src.jobs(*id).unwrap_or_default().iter().any(|j| {
             j.conclusion.as_deref() == Some("cancelled")
-                && src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE))
+                && src.annotations(j.id).is_some_and(|a| stopped_by_the_host(&a))
         })
     })
 }
@@ -974,7 +1237,7 @@ fn excused_runs(
         // A run that says "cancelled" with a job at its time limit is a timeout.
         let failed = jobs.iter().any(|j| match j.conclusion.as_deref() {
             Some("failure" | "timed_out") => true,
-            Some("cancelled") => src.annotations(j.id).is_some_and(|a| a.contains(TIMEOUT_NOTE)),
+            Some("cancelled") => src.annotations(j.id).is_some_and(|a| stopped_by_the_host(&a)),
             _ => false,
         });
         if !failed {
@@ -1033,23 +1296,19 @@ pub fn pass(
         conclusion: a.conclusion.clone(),
     });
     let release = crate::releases::commands::release_workflows(p);
-    if let Some(card) = read_card(src, r, &release, &runs, now) {
+    let mut reruns = saved.reruns.clone();
+    reruns.iter_mut().for_each(|w| w.given_up = false);
+    if let Some(card) = read_card(src, r, &release, &runs, &mut reruns, now) {
         saved.card = Some(card);
+        if reruns != saved.reruns {
+            saved.reruns = reruns;
+            // Kept at once: a failure further on must not ask for the same rerun again.
+            let mut kept = load(d, &p.id);
+            kept.reruns = saved.reruns.clone();
+            save(d, &p.id, &kept);
+        }
     }
-    let mut recs: Vec<RunRec> = runs
-        .iter()
-        .map(|a| RunRec {
-            id: a.id,
-            workflow: a.workflow.clone(),
-            sha: a.sha.clone(),
-            url: a.url.clone(),
-            created_ms: a.created_ms,
-            conclusion: a.conclusion.clone(),
-            // A dispatched run is the full one (s800): push runs lack its jobs.
-            full: a.event == "workflow_dispatch",
-            jobs: vec![],
-        })
-        .collect();
+    let mut recs: Vec<RunRec> = runs.iter().map(run_rec).collect();
     for id in rules::needs_jobs(&saved.state, r, &recs) {
         let jobs = src.jobs(id)?;
         if let Some(rec) = recs.iter_mut().find(|x| x.id == id) {
@@ -1072,6 +1331,30 @@ pub fn pass(
                     name: j.name,
                 })
                 .collect();
+        }
+    }
+    // A held freeze also looks at the run still going: its gate job may be green already.
+    if r.freeze_on_gate && !rules::freezing(&saved.state).is_empty() {
+        for a in src.unfinished_runs(&p.base)? {
+            if !recs.iter().any(|x| x.id == a.id) {
+                recs.push(run_rec(&a));
+            }
+        }
+        for (id, frozen) in rules::unfinished_needs_jobs(&saved.state, r, &recs) {
+            let jobs = src.jobs(id)?;
+            if let Some(rec) = recs.iter_mut().find(|x| x.id == id) {
+                // Only the frozen jobs: nothing else is judged from an unfinished run.
+                rec.jobs = jobs
+                    .into_iter()
+                    .filter(|j| frozen.contains(&j.name))
+                    .map(|j| JobRec {
+                        id: j.id,
+                        name: j.name,
+                        conclusion: j.conclusion,
+                        signatures: vec![],
+                    })
+                    .collect();
+            }
         }
     }
     let (named, open_auto, open_approved) = who_names(d, pid, &saved, &recs);
@@ -1149,6 +1432,20 @@ pub fn pass(
     saved.checked_at = now;
     save(d, &p.id, &saved);
     Ok(())
+}
+
+fn run_rec(a: &ActionsRun) -> RunRec {
+    RunRec {
+        id: a.id,
+        workflow: a.workflow.clone(),
+        sha: a.sha.clone(),
+        url: a.url.clone(),
+        created_ms: a.created_ms,
+        conclusion: a.conclusion.clone(),
+        // A dispatched run is the full one (s800): push runs lack its jobs.
+        full: a.event == "workflow_dispatch",
+        jobs: vec![],
+    }
 }
 
 /// Tasks of the project that landed or closed within the lookback, and when those that landed
@@ -2274,7 +2571,7 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &[], &runs, 500).unwrap()
+        read_card(&src, &r, &[], &runs, &mut vec![], 500).unwrap()
     }
 
     #[test]

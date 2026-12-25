@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1669 exit test: s02 ignores only the workspace-hack crate, and still fails on a real core dependency.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

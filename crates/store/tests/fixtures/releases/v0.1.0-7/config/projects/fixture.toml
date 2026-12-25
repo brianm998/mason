@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+path = "/tmp/mason-fixture/repo"
+base = "main"
+remote = "origin"
+test = "sh run-tests.sh"
+claude_bin = "/tmp/mason-fixture/bin/fake-claude"
+step_timeout_s = 120
+test_timeout_s = 60
+auto_retry = false
+diagnose = false
+max_test_rounds = 1
+
+[agent_env]
+FAKE_CLAUDE_SCRIPT = "/tmp/mason-fixture/script.json"

@@ -41,7 +41,7 @@
 #                              from this script's own tree (the base commit's, under MASON_GATES).
 #                              `run` checks the rows of the scripts it selected and the retired ones.
 #   cargo-only.sh shim DIR     writes an executable `cargo` into DIR (decision 2657). It runs the real
-#                              cargo (MASON_REAL_CARGO, else the first other `cargo` on PATH) and, for
+#                              cargo (`real-cargo` below; never another shim) and, for
 #                              `cargo [+toolchain] test` without --no-run/--list/--help/--version, adds up
 #                              the `test result: ok. N passed` lines: a call that exited 0 with a total
 #                              of 0 prints `MASON-VACUOUS: cargo test ARGS ran no test` and exits 3.
@@ -50,6 +50,10 @@
 #                              matching `test NAME ... ok` lines and a `test result: ok. N passed` line.
 #                              Every other call passes through unchanged. The exit-script runners put
 #                              DIR first on PATH, so every cargo line of every script is covered.
+#                              A shim run inside 8 others exits 127 (MASON_CARGO_SHIM_DEPTH).
+#   cargo-only.sh is-shim FILE exit 0 when FILE is a shim written by `shim` (its marker line).
+#   cargo-only.sh real-cargo   prints MASON_REAL_CARGO when it is executable and no shim, else the
+#                              first `cargo` on PATH that is no shim; exit 1 when there is none.
 #
 # What is allowed in a marked script's code (comments and blank lines are free): `set -euo pipefail`,
 # the `cd` to the repository root, `echo "plain text"`, and `cargo test ...` lines with plain words or
@@ -415,27 +419,47 @@ EOT
   return $all
 }
 
+# Is FILE a cargo shim written by `shim` below? Its marker line says so. The shim gets this function
+# and `real_cargo` with `declare -f`, so they use nothing of this script.
+is_shim() {
+  head -c 4096 "$1" 2>/dev/null | grep -a '^# Written by scripts/cargo-only\.sh shim' >/dev/null
+}
+
+# The real cargo: MASON_REAL_CARGO when it is executable and no shim, else the first `cargo` on PATH
+# that is no shim. Taking a shim for the real cargo makes the call run itself without end.
+real_cargo() {
+  local p=${MASON_REAL_CARGO:-} dirs
+  if [ -n "$p" ] && [ -x "$p" ] && ! is_shim "$p"; then printf '%s\n' "$p"; return 0; fi
+  IFS=: read -r -a dirs <<< "$PATH"
+  for p in "${dirs[@]}"; do
+    [ -n "$p" ] || continue
+    if [ -f "$p/cargo" ] && [ -x "$p/cargo" ] && ! is_shim "$p/cargo"; then printf '%s\n' "$p/cargo"; return 0; fi
+  done
+  return 1
+}
+
 # Writes the cargo shim into directory `$1`.
 shim() {
   local d=${1:?dir}
   mkdir -p "$d" || return 1
   local self; self=$(cd "$(dirname "$0")" && pwd)/cargo-only.sh
-  cat > "$d/cargo.part" <<'SHIM'
-#!/usr/bin/env bash
-# SPDX-License-Identifier: GPL-3.0-or-later
-# Written by scripts/cargo-only.sh shim: a `cargo test` that runs no test is red (decision 2657).
-real=${MASON_REAL_CARGO:-}
-if [ -z "$real" ] || [ ! -x "$real" ]; then
-  self=$(cd "$(dirname "$0")" && pwd)
-  real=
-  IFS=: read -r -a dirs <<< "$PATH"
-  for p in "${dirs[@]}"; do
-    [ -n "$p" ] || continue
-    [ "$(cd "$p" 2>/dev/null && pwd)" = "$self" ] && continue
-    if [ -x "$p/cargo" ]; then real=$p/cargo; break; fi
-  done
+  {
+    printf '%s\n' '#!/usr/bin/env bash' \
+      '# Written by scripts/cargo-only.sh shim: a `cargo test` that runs no test is red (decision 2657).' \
+      '# SPDX-License-Identifier: GPL-3.0-or-later'
+    printf 'cargo_only_sh=%q\n' "$self"
+    declare -f is_shim real_cargo
+    cat <<'SHIM'
+# A backstop against a shim that is taken for the real cargo all the same: each shim counts itself.
+# A real cargo whose tests start a runner of their own adds one level, well under the limit.
+depth=${MASON_CARGO_SHIM_DEPTH:-0}
+case "$depth" in ''|*[!0-9]*) depth=0 ;; esac
+if [ "$depth" -ge 8 ]; then
+  echo "cargo shim: nested $depth deep, a shim is calling itself; no cargo run" >&2
+  exit 127
 fi
-[ -n "$real" ] || { echo "cargo shim: no real cargo on PATH" >&2; exit 127; }
+export MASON_CARGO_SHIM_DEPTH=$((depth + 1))
+real=$(real_cargo) || { echo "cargo shim: no real cargo on PATH" >&2; exit 127; }
 orig=("$@")
 i=1
 case "${1:-}" in +*) i=2 ;; esac
@@ -460,18 +484,19 @@ if [ "$rc" -eq 0 ] && [ "$n" -eq 0 ]; then
 fi
 exit "$rc"
 SHIM
-  { head -n 1 "$d/cargo.part"; printf 'cargo_only_sh=%q\n' "$self"; tail -n +2 "$d/cargo.part"; } > "$d/cargo"
-  rm -f "$d/cargo.part"
+  } > "$d/cargo"
   chmod +x "$d/cargo"
 }
 
 case "${1:-}" in
   shim) shim "${2:?dir}" ;;
+  is-shim) is_shim "${2:?file}" ;;
+  real-cargo) real_cargo ;;
   valid) [ -z "$(problems "${2:?file}")" ] && ! has_rows "$2" ;;
   problems) problems "${2:?file}" ;;
   run) run ;;
   manifest) shift; manifest "$@" ;;
   covers) covers "${2:?file}" ;;
   answer) shift; answer "$@" ;;
-  *) echo "usage: cargo-only.sh valid|problems|covers FILE | run | manifest [--retired] ID... | shim DIR | answer ARGS" >&2; exit 2 ;;
+  *) echo "usage: cargo-only.sh valid|problems|covers FILE | run | manifest [--retired] ID... | shim DIR | is-shim FILE | real-cargo | answer ARGS" >&2; exit 2 ;;
 esac

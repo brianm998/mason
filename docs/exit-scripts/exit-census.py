@@ -159,8 +159,19 @@ HAND = {
 }
 
 
+def kept(root):
+    """Classes of the scripts #3790 kept, read by hand: the regexes call them cargo-manifest."""
+    p = os.path.join(root, "docs/exit-scripts/kept-cargo-manifest.tsv")
+    if not os.path.exists(p):
+        return {}
+    with open(p, encoding="utf-8") as f:
+        rows = [l.split("\t") for l in f.read().splitlines() if l.startswith("s")]
+    return {r[0]: r[1] for r in rows if r[0].endswith(".sh")}
+
+
 def census(root):
     d = os.path.join(root, "scripts/exit")
+    by_hand = kept(root)
     wts = weights(root)
     rows = []
     for n in sorted(os.listdir(d)):
@@ -170,6 +181,7 @@ def census(root):
             if "undecided" in r["notes"]:
                 r["class"] = HAND.get(n, "cargo+text")
                 r["notes"] = r["notes"].replace("undecided", "hand-checked")
+            r["class"] = by_hand.get(n, r["class"])
             rows.append(r)
     return rows
 

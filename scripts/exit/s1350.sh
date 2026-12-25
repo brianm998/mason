@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s1350 exit test (rewritten for decision 1658): scripts/select-exit-scripts.sh prints exactly the
-# runnable scripts the daemon's selection file names, sorted and without repeats, leaves out the
+# runnable scripts the daemon's selection file names, in its order and without repeats, leaves out the
 # real and manual ones and the ones that no longer exist, prints every runnable script for `all` or
 # when there is no file, and does no matching of its own: a changed path in the environment or in
 # .mason/changed-files.txt selects nothing.

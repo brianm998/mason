@@ -64,6 +64,7 @@ fn batch_suite(d: &Arc<Daemon>, name: &str) -> Asked {
                 &s,
                 &Members::default(),
                 "batch b1447-cargo-workspace",
+                false,
             )
             .map(|r| r.expect("the wait was not ended"));
         let _ = tx.send(got);

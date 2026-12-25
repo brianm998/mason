@@ -306,6 +306,13 @@ fn reds_json(batches: &[&BatchObs]) -> Value {
         .into_iter()
         .map(|(k, (tests, ids))| (k.into(), json!({"tests": tests, "batches": ids.len()})))
         .collect();
+    // A pass on another host or OS is weak evidence that a test is flaky (#3876).
+    let elsewhere = batches
+        .iter()
+        .flat_map(|b| &b.reds)
+        .filter(|t| t.rerun_system == "other" && (t.rerun == "passed" || t.outcome == "flaky"))
+        .count();
+    out.insert("passed_on_another_system".into(), json!(elsewhere));
     out.insert(
         "batches_with_reds".into(),
         json!(batches.iter().filter(|b| !b.reds.is_empty()).count()),
