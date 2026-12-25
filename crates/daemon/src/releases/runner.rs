@@ -19,7 +19,7 @@ use mason_adapter_api::release_provider::{
     ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
     NEVER_GOT_A_RUNNER,
 };
-use mason_adapter_api::service::ErrorKind;
+use mason_adapter_api::service::{ApiError, ErrorKind};
 use mason_core::*;
 use mason_engine::World;
 use mason_releases::release_run::*;
@@ -214,6 +214,52 @@ pub struct Finished {
     pub tag: String,
     pub outcome: ReleaseOutcome,
     pub errors: Vec<String>,
+}
+
+/// What asking for a retry led to.
+#[derive(Debug)]
+pub enum Asked {
+    /// The build is open again on its run: follow it with [`Runner::run_begun`].
+    Follow {
+        /// The provider accepted a rerun. False: no job had failed, so nothing runs again and
+        /// only the failed steps are looked at again.
+        accepted: bool,
+        /// The workflows refused after another was accepted.
+        not_rerun: Vec<String>,
+    },
+    /// A new build of the same version. `why`: the provider cannot rerun the old one.
+    NewBuild {
+        version: String,
+        why: Option<String>,
+    },
+}
+
+/// The trigger of a retry's new build: it keeps why the build exists.
+pub fn retry_trigger(why: Option<&str>) -> String {
+    why.map_or_else(|| "retry".into(), |why| format!("retry: {why}"))
+}
+
+/// One line of a provider's error, short enough for a record.
+fn short(detail: &str) -> String {
+    let line = detail.lines().next().unwrap_or_default();
+    line.chars().take(200).collect()
+}
+
+/// A provider's refusal of a rerun, in the owner's words.
+fn refusal_of(e: &ApiError) -> String {
+    match e.kind {
+        ErrorKind::RateLimited {
+            retry_after_s: Some(s),
+        } => format!("rate limited, try again in {} min", s.div_ceil(60).max(1)),
+        ErrorKind::RateLimited {
+            retry_after_s: None,
+        } => "rate limited, try again later".into(),
+        ErrorKind::Unavailable => {
+            format!("unavailable ({}), try again later", short(&e.detail))
+        }
+        ErrorKind::Auth => format!("not authorised ({})", short(&e.detail)),
+        ErrorKind::Invalid | ErrorKind::NotFound => short(&e.detail),
+    }
 }
 
 /// Where a run that may stop before the build step ended up.
@@ -667,49 +713,81 @@ impl Runner {
 
     /// [`Runner::retry`] for a caller that holds the lock already.
     pub fn retry_locked(&self, job: &Job, build: u64) -> Result<Finished, RunError> {
+        match self.ask_retry(job, build)? {
+            Asked::Follow { .. } => self.drive(job, build, None),
+            Asked::NewBuild { version, why } => self.start_locked(&Job {
+                version: Some(version),
+                trigger: retry_trigger(why.as_deref()),
+                ..job.clone()
+            }),
+        }
+    }
+
+    /// The first half of a retry, for a caller that holds the lock: ask the provider for the
+    /// rerun and open the build again, without following it. A provider that cannot be asked
+    /// now (rate limit, outage, credential) is a refusal that changes nothing.
+    pub fn ask_retry(&self, job: &Job, build: u64) -> Result<Asked, RunError> {
         let (decision, r) = self.retry_plan(job, build)?;
         let run = run_of(&r, "build").map(|x| RunRef(x.run_id.clone()));
         match decision {
             Retry::Refused(why) => Err(RunError::Refused(why)),
+            Retry::NewBuild { version, .. } => Ok(Asked::NewBuild { version, why: None }),
             Retry::RerunSameTag => {
                 let run = run.expect("a rerun needs a run");
+                let who = match self.provider.name() {
+                    "github-actions" => "GitHub",
+                    other => other,
+                };
+                let done = match self.provider.rerun_reporting(&run) {
+                    Ok(done) => done,
+                    // It never will: a new build, the old tag and draft stay.
+                    Err(e) if matches!(e.kind, ErrorKind::Invalid | ErrorKind::NotFound) => {
+                        return Ok(Asked::NewBuild {
+                            version: r.version.clone(),
+                            why: Some(format!(
+                                "{who} cannot rerun build {build}: {}",
+                                refusal_of(&e)
+                            )),
+                        });
+                    }
+                    Err(e) => {
+                        return Err(RunError::Refused(format!(
+                            "{who} refused the rerun: {}",
+                            refusal_of(&e)
+                        )));
+                    }
+                };
                 self.locks
                     .forget_cancel(&build_key(job.project, &job.train.name, build));
-                match self.provider.rerun_failed(&run) {
-                    Ok(new) => {
-                        self.attach(&r, "build", &new)?;
-                        self.attach(&r, RETRY_MARK, &new)?;
-                        // The failed step starts again; the steps before it stay done.
-                        let now = self.record(job, build)?;
-                        for st in now
-                            .steps
-                            .iter()
-                            .filter(|s| s.state == ReleaseStepState::Failed)
-                        {
-                            self.step_event(&now, &st.name, |project, train, build, step| {
-                                EventKind::ReleaseStepStarted {
-                                    project,
-                                    train,
-                                    build,
-                                    step,
-                                }
-                            })?;
+                self.attach(&r, "build", &done.run)?;
+                self.attach(&r, RETRY_MARK, &done.run)?;
+                // The failed step starts again; the steps before it stay done.
+                let now = self.record(job, build)?;
+                for st in now
+                    .steps
+                    .iter()
+                    .filter(|s| s.state == ReleaseStepState::Failed)
+                {
+                    self.step_event(&now, &st.name, |project, train, build, step| {
+                        EventKind::ReleaseStepStarted {
+                            project,
+                            train,
+                            build,
+                            step,
                         }
-                        self.drive(job, build, None)
-                    }
-                    // The provider cannot: a new build, the old tag and draft stay.
-                    Err(_) => self.start_locked(&Job {
-                        version: Some(r.version.clone()),
-                        trigger: "retry".into(),
-                        ..job.clone()
-                    }),
+                    })?;
                 }
+                let not_rerun: Vec<String> = done
+                    .refused
+                    .iter()
+                    .map(|(wf, e)| format!("{wf} was not rerun: {}", refusal_of(e)))
+                    .collect();
+                self.note(&now, &not_rerun).map_err(|s| infra(s.reason))?;
+                Ok(Asked::Follow {
+                    accepted: done.accepted,
+                    not_rerun,
+                })
             }
-            Retry::NewBuild { version, .. } => self.start_locked(&Job {
-                version: Some(version),
-                trigger: "retry".into(),
-                ..job.clone()
-            }),
         }
     }
 

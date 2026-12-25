@@ -45,6 +45,9 @@ private fun ColumnScope.Content(model: MonitorModel, v: ReleaseView, readOnly: B
     val uri = LocalUriHandler.current
     Text(ReleaseBuild.headline(v), style = theme.title(), modifier = Modifier.testTag(ReleaseBuild.id("headline")))
     Text(if (ReleaseBuild.isRunning(v)) "running" else v.outcome, style = theme.body(color = theme.muted), modifier = Modifier.testTag(ReleaseBuild.id("outcome")))
+    model.releaseRetryReplies[v.id]?.takeIf { it.isNotEmpty() }?.let {
+        Text(it, style = theme.body(), modifier = Modifier.testTag(ReleaseBuild.id("retry-reply")))
+    }
     val f = ReleaseBuild.failure(v)
     if (f != null) {
         Column(
