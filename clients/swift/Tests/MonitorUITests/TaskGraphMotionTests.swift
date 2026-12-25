@@ -142,6 +142,15 @@ final class TaskGraphMotionTests: XCTestCase {
         }
     }
 
+    /// A `Path` keeps single precision, so its points are compared within a thousandth.
+    private func assertEqual(_ a: [CGPoint], _ b: [CGPoint], _ message: String = "", line: UInt = #line) {
+        XCTAssertEqual(a.count, b.count, message, line: line)
+        for (p, q) in zip(a, b) {
+            XCTAssertEqual(p.x, q.x, accuracy: 0.001, message, line: line)
+            XCTAssertEqual(p.y, q.y, accuracy: 0.001, message, line: line)
+        }
+    }
+
     func testEdgeShapeAtItsEndDrawsTheGeometrysPaths() {
         for vertical in [false, true] {
             let v = graph()
@@ -152,7 +161,7 @@ final class TaskGraphMotionTests: XCTestCase {
                 for part in TaskGraphEdgeShape.Part.allCases {
                     var shape = item.shape
                     shape.part = part
-                    XCTAssertEqual(points(shape.path(in: .zero)), expected(want, part), "\(part)")
+                    assertEqual(points(shape.path(in: .zero)), expected(want, part), "\(part)")
                 }
             }
         }
@@ -171,7 +180,7 @@ final class TaskGraphMotionTests: XCTestCase {
         var shape = start
         shape.animatableData = half
         let mid = CGRect(origin: CGPoint(x: (b0.minX + b1.minX) / 2, y: (b0.minY + b1.minY) / 2), size: g.cardSize)
-        XCTAssertEqual(points(shape.path(in: .zero)), expected(g.edge(from: a, to: mid, arc: false), .line))
+        assertEqual(points(shape.path(in: .zero)), expected(g.edge(from: a, to: mid, arc: false), .line))
         // Its ends are on the two cards' sides: the waiting card's left, the blocker's right.
         XCTAssertEqual(shape.edge.start, CGPoint(x: mid.minX, y: mid.midY))
         XCTAssertEqual(shape.edge.end, CGPoint(x: a.maxX, y: a.midY))
