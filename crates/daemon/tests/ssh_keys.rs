@@ -103,6 +103,7 @@ fn project(root: &Path, id: &str, url: &str, extra: &str) -> mason_daemon::confi
 
 #[test]
 fn an_https_project_without_a_helper_is_flagged_and_helpers_are_scoped_per_remote() {
+    mason_landing::git::keep_global_config();
     let d = tempfile::tempdir().unwrap();
     let ok = d.path().join("helper-ok.sh");
     script(
