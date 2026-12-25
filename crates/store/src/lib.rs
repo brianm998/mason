@@ -3232,6 +3232,34 @@ impl Store {
         })
     }
 
+    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
+    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    pub fn green_rows_of(
+        &self,
+        project: &str,
+        tests: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if tests.is_empty() {
+            return Ok(vec![]);
+        }
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.read(move |c| {
+            let marks = vec!["?"; t.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
+                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
+                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                    AND r.at_ms >= g.at_ms)"
+            ))?;
+            let args = std::iter::once(&p).chain(t.iter());
+            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect()
+        })
+    }
+
     /// The names seen red on this tree under this suite definition.
     pub fn red_names(
         &self,

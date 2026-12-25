@@ -6454,8 +6454,9 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
   /// When the newest run was created, in ms; 0: not known.
   public var sinceMs: UInt64 = 0
 
-  /// The newest finished full run on the base branch (task 3324): `green`, `red`, or empty when
-  /// there is none. A red one makes `state` red.
+  /// The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
+  /// red one whose failures all passed later), or empty when there is none. A red one makes
+  /// `state` red.
   public var fullState: String = String()
 
   public var fullURL: String = String()
@@ -6469,6 +6470,9 @@ public nonisolated struct Mason_V1_CiStatus: Sendable {
 
   /// A newer full run has not finished.
   public var fullRunning: Bool = false
+
+  /// The full run's line, when the daemon words it (a `settled` one); empty: the client does.
+  public var fullLine: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -20461,7 +20465,7 @@ nonisolated extension Mason_V1_ProjectCard: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CiStatus"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}state\0\u{1}line\0\u{1}url\0\u{1}sha\0\u{3}since_ms\0\u{3}full_state\0\u{3}full_url\0\u{3}full_sha\0\u{3}full_since_ms\0\u{3}full_behind\0\u{3}full_running\0\u{3}full_line\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -20480,6 +20484,7 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
       case 9: try { try decoder.decodeSingularUInt64Field(value: &self.fullSinceMs) }()
       case 10: try { try decoder.decodeSingularUInt32Field(value: &self.fullBehind) }()
       case 11: try { try decoder.decodeSingularBoolField(value: &self.fullRunning) }()
+      case 12: try { try decoder.decodeSingularStringField(value: &self.fullLine) }()
       default: break
       }
     }
@@ -20519,6 +20524,9 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if self.fullRunning != false {
       try visitor.visitSingularBoolField(value: self.fullRunning, fieldNumber: 11)
     }
+    if !self.fullLine.isEmpty {
+      try visitor.visitSingularStringField(value: self.fullLine, fieldNumber: 12)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -20534,6 +20542,7 @@ nonisolated extension Mason_V1_CiStatus: SwiftProtobuf.Message, SwiftProtobuf._M
     if lhs.fullSinceMs != rhs.fullSinceMs {return false}
     if lhs.fullBehind != rhs.fullBehind {return false}
     if lhs.fullRunning != rhs.fullRunning {return false}
+    if lhs.fullLine != rhs.fullLine {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

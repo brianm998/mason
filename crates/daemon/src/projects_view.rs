@@ -251,6 +251,11 @@ fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
         interval,
     );
     let f = r.full.unwrap_or_default();
+    let full_line = if f.state == "settled" {
+        f.line
+    } else {
+        String::new()
+    };
     CiStatus {
         state: r.state,
         line: r.line,
@@ -263,5 +268,6 @@ fn ci_card(ctx: &Ctx, p: &crate::config::ProjectCfg) -> CiStatus {
         full_since_ms: f.since_ms,
         full_behind: f.behind,
         full_running: f.running,
+        full_line,
     }
 }

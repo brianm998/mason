@@ -2450,8 +2450,9 @@ message CiStatus {
   string sha = 4;
   // When the newest run was created, in ms; 0: not known.
   uint64 since_ms = 5;
-  // The newest finished full run on the base branch (task 3324): `green`, `red`, or empty when
-  // there is none. A red one makes `state` red.
+  // The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
+  // red one whose failures all passed later), or empty when there is none. A red one makes
+  // `state` red.
   string full_state = 6;
   string full_url = 7;
   string full_sha = 8;
@@ -2460,6 +2461,8 @@ message CiStatus {
   uint32 full_behind = 10;
   // A newer full run has not finished.
   bool full_running = 11;
+  // The full run's line, when the daemon words it (a `settled` one); empty: the client does.
+  string full_line = 12;
 }
 
 message ProjectReleaseCard {
