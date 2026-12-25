@@ -6,7 +6,7 @@
 //! function in `mason_core::project_health`; this module only gathers its facts.
 
 use crate::views::Ctx;
-use mason_core::project_health::{health, problems, Facts};
+use mason_core::project_health::{health, problems, Facts, ReleaseFailure};
 use mason_core::{ReleaseStepState, State};
 use mason_protocol::{
     CiStatus, ProjectCard, ProjectHealth, ProjectProblem, ProjectReleaseCard, ProjectsView,
@@ -65,7 +65,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             .into_iter()
             .filter(|f| f.project == name)
             .collect();
-        let (release, release_id) = release_card(ctx, &name, snaps.get(&name));
+        let (release, release_failures) = release_card(ctx, &name, snaps.get(&name));
         let ci = ci_card(ctx, p);
         let entered = |st: State| -> Vec<(u64, u64)> {
             let mut v: Vec<(u64, u64)> = tasks
@@ -105,7 +105,6 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 .iter()
                 .find(|f| f.source != "ci")
                 .map_or_else(String::new, |f| f.since.to_string()),
-            release_build: release_id,
             failed: tasks.iter().filter(|t| t.state == State::Failed).count() as u32,
             stuck: tasks
                 .iter()
@@ -122,7 +121,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
                 .iter()
                 .find(|f| f.source != "ci")
                 .map(|f| f.reason.clone()),
-            release_failed: release.failed,
+            releases: release_failures,
             holds: card_landing.map_or_else(Vec::new, |c| c.holds.clone()),
             drain_hold: card_landing.is_some_and(|c| !c.drain_hold.is_empty()),
             testing_pause: card_landing
@@ -183,12 +182,13 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
 }
 
 /// The release part of a card: configured, a build running (train, version, step) and the
-/// latest result.
+/// latest result, and each train's current failure (newest first). A failure stands whatever
+/// the train's phase: a running build does not hide it.
 fn release_card(
     ctx: &Ctx,
     project: &str,
     snap: Option<crate::releases::accounting::ProjectSnap>,
-) -> (ProjectReleaseCard, u64) {
+) -> (ProjectReleaseCard, Vec<ReleaseFailure>) {
     let v = crate::releases::view::releases_view(ctx.w, project, snap);
     let configured = v.setup == mason_protocol::SetupState::SetupConfigured as i32;
     let mut out = ProjectReleaseCard {
@@ -196,9 +196,8 @@ fn release_card(
         known: v.setup != mason_protocol::SetupState::SetupUnspecified as i32,
         ..Default::default()
     };
-    let mut latest_id = 0;
     if !configured {
-        return (out, latest_id);
+        return (out, vec![]);
     }
     let pid = ctx.w.projects.values().find(|p| p.name == project).map(|p| p.id);
     let records: Vec<&mason_core::BuildRecord> = ctx
@@ -223,30 +222,29 @@ fn release_card(
             .or(r.steps.last())
             .map_or_else(String::new, |s| s.name.clone());
     }
-    let latest_finished = records.iter().filter(|r| r.finished()).max_by_key(|r| r.id);
-    if let Some(r) = latest_finished {
-        latest_id = r.id.0;
-        out.failed = v.trains.iter().any(|t| t.phase == "failed");
+    if let Some(r) = records.iter().filter(|r| r.finished()).max_by_key(|r| r.id) {
         out.latest = format!("{} build {}", r.version, r.build);
-        if out.failed {
-            // The alert's words, for the newest open failure of any train.
-            let open = v
-                .trains
-                .iter()
-                .filter_map(|t| {
-                    crate::releases::alerts::open_failure(ctx.w, pid?, &t.name)
-                })
-                .max_by_key(|r| r.id);
-            match open {
-                Some(f) => {
-                    latest_id = f.id.0;
-                    out.latest = crate::releases::alerts::line(ctx.w, f);
-                }
-                None => out.latest.push_str(" failed"),
-            }
-        }
     }
-    (out, latest_id)
+    let mut current: Vec<&mason_core::BuildRecord> = v
+        .trains
+        .iter()
+        .filter_map(|t| crate::releases::alerts::current_failure(ctx.w, pid?, &t.name))
+        .collect();
+    current.sort_by_key(|r| std::cmp::Reverse(r.id));
+    let now = crate::daemon::now_ms();
+    let failures: Vec<ReleaseFailure> = current
+        .into_iter()
+        .map(|r| ReleaseFailure {
+            build: r.id.0,
+            unconfirmed: r.outcome == Some(mason_core::ReleaseOutcome::Unconfirmed),
+            line: crate::releases::alerts::card_line(ctx.w, ctx.d.landing(), r, now),
+        })
+        .collect();
+    if let Some(f) = failures.first() {
+        out.latest = f.line.clone();
+    }
+    out.failed = failures.iter().any(|f| !f.unconfirmed);
+    (out, failures)
 }
 
 /// The CI card: what the base-branch watch read at its last poll, never a request of its own.

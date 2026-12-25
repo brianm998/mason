@@ -24,7 +24,12 @@ class ProjectViewTest {
     private fun owner() = MonitorModel().also { it.connected = true; it.isOwner = true }
 
     @Test fun toneForInactiveOkWarnAndError() {
-        assertEquals(ProjectCardTone.INACTIVE, ProjectCardTone.of(card(active = false, level = "error")))
+        assertEquals(ProjectCardTone.INACTIVE, ProjectCardTone.of(card(active = false)))
+        assertEquals(ProjectCardTone.WARN, ProjectCardTone.of(card(active = false, level = "warn")))
+        assertEquals(ProjectCardTone.ERROR, ProjectCardTone.of(card(active = false, level = "error")))
+        // The band follows `active`, which the content carries apart from the tone.
+        assertEquals(false, ProjectCardContent.of(card(active = false, level = "error"), true).active)
+        assertEquals(true, ProjectCardContent.of(card(), true).active)
         assertEquals(ProjectCardTone.OK, ProjectCardTone.of(card()))
         assertEquals(ProjectCardTone.WARN, ProjectCardTone.of(card(level = "warn")))
         assertEquals(ProjectCardTone.ERROR, ProjectCardTone.of(card(level = "error")))

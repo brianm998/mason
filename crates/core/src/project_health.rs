@@ -37,8 +37,8 @@ pub struct Facts {
     pub red_base: bool,
     /// A develop freeze is on, with its reason (empty text when none given).
     pub frozen: Option<String>,
-    /// The latest release build failed.
-    pub release_failed: bool,
+    /// Each train's current release failure, newest first (decision 3656).
+    pub releases: Vec<ReleaseFailure>,
     /// Every reason landing is held (`ProjectLanding.holds`).
     pub holds: Vec<String>,
     /// The masond update drain holds landing.
@@ -63,8 +63,24 @@ pub struct Facts {
     pub base_ref: String,
     /// The develop freeze's id (its start time).
     pub freeze_id: String,
-    /// The latest failed release build's id (0: not known).
-    pub release_build: u64,
+}
+
+/// A release build that failed or could not be confirmed, and stands: no later build is ready
+/// and the owner has not discarded it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReleaseFailure {
+    /// The build record's id.
+    pub build: u64,
+    /// The end could not be confirmed: a warning, not an error.
+    pub unconfirmed: bool,
+    /// The alert's words and the time.
+    pub line: String,
+}
+
+impl ReleaseFailure {
+    fn open(&self) -> String {
+        format!("mason://release/{}", self.build)
+    }
 }
 
 /// A red job of the base branch, as the CI watch keeps it.
@@ -325,12 +341,12 @@ pub fn problems(f: &Facts) -> Vec<Problem> {
             "mason://section/needs_attention",
         ),
     );
-    if f.release_failed {
+    for r in f.releases.iter().filter(|r| !r.unconfirmed) {
         out.push(Problem {
             kind: "release_failed",
-            key: format!("release:{}:{}", f.project, f.release_build),
-            line: "The latest release build failed".into(),
-            open: "mason://releases".into(),
+            key: format!("release:{}:{}", f.project, r.build),
+            line: r.line.clone(),
+            open: r.open(),
             tasks: vec![],
         });
     }
@@ -356,7 +372,7 @@ fn h(level: Level, line: String, open: &str) -> Health {
 /// The rules, worst first.
 ///
 /// error: failed tasks, stuck tasks, a red landing batch, a red base, a develop freeze, a failed
-/// release build. warn: landing held, the update drain, a testing pause, known-red debt, slow
+/// release build. warn: an unconfirmed release build, landing held, the update drain, a testing pause, known-red debt, slow
 /// tasks, a release waiting on the owner. Otherwise ok, with an empty line.
 pub fn health(f: &Facts) -> Health {
     if let Some(p) = problems(f).into_iter().next() {
@@ -378,6 +394,9 @@ pub fn health(f: &Facts) -> Health {
             _ => p.line,
         };
         return h(Level::Error, line, &p.open);
+    }
+    if let Some(r) = f.releases.iter().find(|r| r.unconfirmed) {
+        return h(Level::Warn, r.line.clone(), &r.open());
     }
     if let Some(first) = f.holds.first() {
         return h(
@@ -475,11 +494,34 @@ mod tests {
         assert_eq!(v.line, "Develop is frozen: CI red");
     }
 
+    fn release(build: u64, unconfirmed: bool) -> ReleaseFailure {
+        ReleaseFailure {
+            build,
+            unconfirmed,
+            line: format!("app 1.0 build {build}"),
+        }
+    }
+
     #[test]
-    fn a_failed_release_is_an_error() {
-        let v = with(|f| f.release_failed = true);
+    fn a_failed_release_is_an_error_that_names_and_opens_the_build() {
+        let v = with(|f| f.releases = vec![release(31, false)]);
         assert_eq!(v.level, Level::Error);
-        assert_eq!(v.open, "mason://releases");
+        assert_eq!(v.line, "app 1.0 build 31");
+        assert_eq!(v.open, "mason://release/31");
+    }
+
+    #[test]
+    fn an_unconfirmed_release_is_a_warning_and_no_problem_row() {
+        let f = Facts {
+            releases: vec![release(7, true)],
+            holds: vec!["paused".into()],
+            ..Facts::default()
+        };
+        let v = health(&f);
+        assert_eq!(v.level, Level::Warn);
+        assert_eq!(v.line, "app 1.0 build 7");
+        assert_eq!(v.open, "mason://release/7");
+        assert!(problems(&f).is_empty());
     }
 
     #[test]
@@ -533,8 +575,7 @@ mod tests {
         f.failed_tasks = vec![(12, 100)];
         f.stuck = 1;
         f.stuck_tasks = vec![(13, 200)];
-        f.release_failed = true;
-        f.release_build = 31;
+        f.releases = vec![release(31, false)];
     }
 
     #[test]
@@ -555,7 +596,7 @@ mod tests {
             ]
         );
         assert_eq!(p[2].tasks, vec![4, 5]);
-        assert_eq!(p[5].line, "The latest release build failed");
+        assert_eq!(p[5].line, "app 1.0 build 31");
         assert_eq!(p[3].line, "Task 12 failed");
         assert!(problems(&Facts::default()).is_empty());
         // Warn rules are not problems.
@@ -586,7 +627,7 @@ mod tests {
             ]
         );
         let mut g = f.clone();
-        g.release_build = 32;
+        g.releases = vec![release(32, false)];
         g.base_ref = "def5678".into();
         g.failed_tasks = vec![(12, 150)];
         let b = problems(&g);

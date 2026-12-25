@@ -201,12 +201,23 @@ pub fn is_base_red_refusal(r: &mason_core::BuildRecord) -> bool {
             .any(|e| e.contains("the base branch is red"))
 }
 
-fn refused_for_base_red(w: &World, project: &str, build: u64) -> bool {
-    w.releases.values().any(|r| {
-        r.build == build
-            && w.projects.get(&r.project).is_some_and(|p| p.name == project)
-            && is_base_red_refusal(r)
-    })
+/// `release` is the build record's id, as the problem's key carries it.
+fn refused_for_base_red(w: &World, release: u64) -> bool {
+    w.releases
+        .get(&mason_core::ReleaseId(release))
+        .is_some_and(is_base_red_refusal)
+}
+
+/// The words for a failed build that is being run again, or has a later build running.
+fn rebuilding(w: &World, release: u64) -> Option<String> {
+    let failed = w.releases.get(&mason_core::ReleaseId(release))?;
+    let open = w.releases.values().find(|r| {
+        r.project == failed.project
+            && r.train == failed.train
+            && r.build >= failed.build
+            && !r.finished()
+    })?;
+    Some(format!("Build {} is running", open.build))
 }
 
 /// Words for a red batch whose own cause search has not ended, from its recorded steps.
@@ -279,10 +290,13 @@ pub fn fix_state(d: &Daemon, w: &World, p: &Problem) -> Fix {
             let mut task = rel
                 .and_then(|r| crate::releases::fix::fix_task_of(w, r))
                 .map(|t| t.id.0);
-            if task.is_none() && rel.is_some_and(|r| refused_for_base_red(w, &project, r)) {
+            if task.is_none() && rel.is_some_and(|r| refused_for_base_red(w, r)) {
                 task = base_fix_task(d, w, &project);
             }
-            resolve(&fix_of_task(w, task))
+            resolve(&Seen {
+                retry: rel.and_then(|r| rebuilding(w, r)),
+                ..fix_of_task(w, task)
+            })
         }
         _ => resolve(&Seen::default()),
     }
