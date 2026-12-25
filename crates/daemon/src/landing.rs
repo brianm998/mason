@@ -7838,7 +7838,7 @@ impl Runner {
             // worktree setup (s312) after every assembly, as a task's worktree did. A setup
             // that fails is logged, not fatal: landing went without it before.
             if !resumed {
-                if let Err(e) = crate::jobs::setup_checkout(&def, &int_wt) {
+                if let Err(e) = crate::jobs::setup_own_checkout(&def, &int_wt) {
                     tracing::warn!(batch = batch_id, "{e}");
                 }
             }
@@ -16835,7 +16835,7 @@ impl Runner {
             lock: &lock,
             items: vec![(wt.clone(), branch.clone())],
         };
-        if let Err(e) = crate::jobs::setup_checkout(&inp.def, &wt) {
+        if let Err(e) = crate::jobs::setup_own_checkout(&inp.def, &wt) {
             tracing::warn!(batch = inp.batch_id, "{e}");
         }
         if !inp.floor {
@@ -17952,7 +17952,7 @@ impl Runner {
             };
             // A checkout made for a probe has the definition's worktree setup, as the batch's.
             if !set_up[slot].replace(true) {
-                if let Err(e) = crate::jobs::setup_checkout(def, wt) {
+                if let Err(e) = crate::jobs::setup_own_checkout(def, wt) {
                     tracing::warn!(batch = batch_id, "{e}");
                 }
             }
@@ -19529,7 +19529,7 @@ impl Runner {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::remove_worktree(&p.path, &wt);
         };
-        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+        if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
             tracing::warn!("post-land suites not run: {e}");
             cleanup();
             return None;
@@ -20336,7 +20336,7 @@ impl Runner {
                 return no(&why);
             }
         };
-        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+        if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
             drop_wt();
             return no(&format!("the revert's checkout could not be set up: {e}"));
         }
@@ -20466,7 +20466,7 @@ impl Runner {
                 return not_run("the suites could not be run (no checkout)".into());
             }
         }
-        if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+        if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
             tracing::warn!(batch = batch_id, "post-land suites not run: {e}");
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::remove_worktree(&p.path, &wt);
@@ -20667,7 +20667,7 @@ fn run_for_revert(
         )
         .map_err(|e| e.to_string())?;
     }
-    let result = crate::jobs::setup_checkout(def, &wt).and_then(|()| {
+    let result = crate::jobs::setup_own_checkout(def, &wt).and_then(|()| {
         // The slots of the suites that run here, ranked as a landing: the base is red.
         let here: Vec<String> = suites
             .iter()
