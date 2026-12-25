@@ -76,6 +76,12 @@ final class ReleaseBuildTests: XCTestCase {
         let c = ReleaseBuild.command(.rerunFailedJobs, v)
         guard case .release(let r)? = c.body else { return XCTFail("not a release command") }
         XCTAssertEqual(r.action, "retry"); XCTAssertEqual(r.id, "2")
+        let refused = Mason_V1_CommandResult.with { $0.id = "act:release_retry:release/app/scratch/retry/2:7"; $0.error = "GitHub refused the rerun: rate limited" }
+        XCTAssertEqual(ReleaseBuild.retryReply(refused)?.build, 2)
+        XCTAssertEqual(ReleaseBuild.retryReply(refused)?.text, "GitHub refused the rerun: rate limited")
+        let done = Mason_V1_CommandResult.with { $0.id = refused.id; $0.ok = true; $0.json = #"{"note":"a new build, build 3"}"# }
+        XCTAssertEqual(ReleaseBuild.retryReply(done)?.text, "a new build, build 3")
+        XCTAssertNil(ReleaseBuild.retryReply(.with { $0.id = "release-start" }))
         XCTAssertEqual(ReleaseBuild.command(.clearFailed, v).release.action, "clear-failed")
         XCTAssertEqual(ReleaseBuild.notesEdit(v, text: "hi").release.answer, "hi")
         XCTAssertEqual(ReleaseBuild.notesRegenerate(v, force: true).release.planAction, "force")

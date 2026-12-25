@@ -65,6 +65,14 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 impl Fixture {
+    /// The throwaway agents come before any real `claude` or `codex` of whoever runs the tests.
+    fn path(&self) -> std::ffi::OsString {
+        let mut dirs = vec![self._dir.path().join("home/.local/bin")];
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::join_paths(dirs).unwrap()
+    }
     fn mason(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_mason"))
             .args([
@@ -77,6 +85,7 @@ impl Fixture {
             .current_dir(&self.repo)
             .stdin(std::process::Stdio::null())
             .env("HOME", self._dir.path().join("home"))
+            .env("PATH", self.path())
             .output()
             .unwrap()
     }
@@ -94,6 +103,7 @@ impl Fixture {
             .stdin(std::process::Stdio::null())
             .env_remove("GITHUB_TOKEN")
             .env("HOME", self._dir.path().join("home"))
+            .env("PATH", self.path())
             .env("MASON_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()

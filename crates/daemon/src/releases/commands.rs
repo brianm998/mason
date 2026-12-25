@@ -15,14 +15,16 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
-use super::runner::{Drive, Job, Ledger, LockGuard, Locks, RunError, Runner};
+use super::runner::{
+    retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner,
+};
 use super::version::{config_in, Repo};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
 use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_engine::World;
-use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts, Retry};
+use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts};
 use mason_releases::tags::fill_tag;
 use mason_releases::Train;
 use serde_json::{json, Value};
@@ -751,14 +753,17 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
         d.release_cmds
             .refused(&key, "retry", "build in progress".into(), Some(r.build))
     })?;
-    let (decision, _) = c.runner.retry_plan(&job, r.build).map_err(|e| {
+    // The provider is asked before the reply, so the reply says what it did.
+    let asked = c.runner.ask_retry(&job, r.build).map_err(|e| {
         let why = e.to_string();
         d.release_cmds.note(&key, "retry", &why, Some(r.build));
         run_err(e)
     })?;
-    match decision {
-        Retry::Refused(why) => Err(d.release_cmds.refused(&key, "retry", why, Some(r.build))),
-        Retry::RerunSameTag => {
+    match asked {
+        Asked::Follow {
+            accepted,
+            not_rerun,
+        } => {
             let runner = c.runner.clone();
             let d2 = d.clone();
             let build = r.build;
@@ -767,7 +772,7 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
                 .spawn(move || {
                     let res = {
                         let _guard = guard;
-                        runner.retry_locked(&job, build)
+                        runner.run_begun(&job, build)
                     };
                     note_end(
                         &d2,
@@ -780,20 +785,47 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
             if let Err(e) = spawned {
                 return Err(Refusal::new(500, format!("cannot run the retry: {e}")));
             }
+            let (mode, mut note) = if accepted {
+                (
+                    "rerun",
+                    "the failed jobs run again into the kept tag and draft".to_string(),
+                )
+            } else {
+                (
+                    "recheck",
+                    "no job had failed, so none runs again; the run and the draft are \
+                     looked at again"
+                        .to_string(),
+                )
+            };
+            for line in not_rerun {
+                note = format!("{note}; {line}");
+            }
             Ok(json!({
-                "ok": true, "mode": "rerun", "id": r.id.0, "build": r.build,
-                "version": r.version, "tag": r.tag,
-                "note": "the failed jobs run again into the kept tag and draft",
+                "ok": true, "mode": mode, "id": r.id.0, "build": r.build,
+                "version": r.version, "tag": r.tag, "note": note,
             }))
         }
-        Retry::NewBuild { version, .. } => {
+        Asked::NewBuild { version, why } => {
             drop(guard);
             let job = Job {
                 version: Some(version),
+                trigger: retry_trigger(why.as_deref()),
                 ..job
             };
-            let mut out = begin(d, &c, job, "retry")?;
+            let mut out = begin(d, &c, job, "retry").map_err(|mut refusal| {
+                // A gate refused the new build: the reply still says why there was one.
+                if let Some(why) = &why {
+                    refusal.reason = format!("{why}; the new build failed: {}", refusal.reason);
+                }
+                refusal
+            })?;
             out["mode"] = json!("new-build");
+            let mut note = format!("a new build, build {}", out["build"]);
+            if let Some(why) = why {
+                note = format!("{note}: {why}");
+            }
+            out["note"] = json!(note);
             Ok(out)
         }
     }
