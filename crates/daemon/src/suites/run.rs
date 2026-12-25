@@ -837,9 +837,23 @@ fn run_hosted_resuming_unchecked(
             }
         }
     };
-    let exec = match (batch, place) {
+    // A task's run keeps to the slot of this machine its lease holds for it.
+    let kept = place
+        .filter(|(t, _)| {
+            t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot())
+        })
+        .and_then(|(t, suite)| {
+            let task = t.map(|t| t.0);
+            let p = crate::place::in_held_slot(&crate::place::facts_for(
+                d, project, task, suite,
+            ))?;
+            crate::place::note(project, task, &suite.name, "suite", &p);
+            Some(crate::remote::Executor::of_place(p))
+        });
+    let exec = match (kept, batch, place) {
+        (Some(here), ..) => here,
         // A landing batch's suite goes to the host that binds it (#3876).
-        (Some(b), Some((_, suite))) => {
+        (None, Some(b), Some((_, suite))) => {
             let red = cover
                 .rerun
                 .as_ref()
