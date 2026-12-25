@@ -16,7 +16,7 @@
 
 use mason_adapter_api::release_provider::{
     classify, only_for_want_of_a_runner, DeleteBy, DestinationState, FailedJob, Outcome,
-    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunRef, RunState, Visibility,
+    ReleaseProvider, ReleaseRef, RunEnd, RunEvidence, RunFailures, RunRef, RunState, Visibility,
     NEVER_GOT_A_RUNNER,
 };
 use mason_adapter_api::service::{ApiError, ErrorKind};
@@ -324,6 +324,53 @@ pub struct Runner {
 
 /// Polls of "no CI runs on it" (a sha just landed) before the wait gives up on runs appearing.
 const NO_RUNS_POLLS: u32 = 5;
+/// The steps that record what each destination and each failed job did (task 3758, decision
+/// 3627): `destinations:<name>` and `job:<name>`, done when it succeeded.
+pub const DEST_STEP: &str = "destinations:";
+pub const JOB_STEP: &str = "job:";
+/// The reason of such a step that did not upload, and of one that could not be told.
+pub const NOT_UPLOADED: &str = "not uploaded";
+pub const NOT_KNOWN: &str = "not known";
+
+/// What the ended run says each destination and failed job did, and what becomes of the ones an
+/// earlier attempt recorded: `None` is done, `Some` is the reason it is not.
+fn shipped(
+    r: &BuildRecord,
+    e: &RunEvidence,
+    failures: Option<&RunFailures>,
+) -> Vec<(String, Option<String>)> {
+    let mut want: Vec<(String, Option<String>)> = e
+        .destinations
+        .iter()
+        .map(|d| {
+            let why = match d.state {
+                DestinationState::Confirmed => None,
+                DestinationState::NotAttempted | DestinationState::Failed => Some(NOT_UPLOADED),
+                DestinationState::Unconfirmed => Some(NOT_KNOWN),
+            };
+            (format!("{DEST_STEP}{}", d.name), why.map(String::from))
+        })
+        .collect();
+    if e.run != RunEnd::Succeeded {
+        for j in failures.iter().flat_map(|f| &f.runs).flat_map(|x| &x.failed) {
+            let name = format!("{JOB_STEP}{}", j.name);
+            if !want.iter().any(|w| w.0 == name) {
+                let why = j.infra.clone().unwrap_or_else(|| "failed".into());
+                want.push((name, Some(why)));
+            }
+        }
+    }
+    let finished = e.run == RunEnd::Succeeded || failures.is_some();
+    for s in &r.steps {
+        let ours = s.name.starts_with(DEST_STEP) || s.name.starts_with(JOB_STEP);
+        if ours && s.state != ReleaseStepState::Done && !want.iter().any(|w| w.0 == s.name) {
+            let done = finished && s.name.starts_with(JOB_STEP);
+            want.push((s.name.clone(), (!done).then(|| NOT_KNOWN.into())));
+        }
+    }
+    want
+}
+
 /// Minutes before each rerun of jobs that never got a runner (task 3822): the first is asked
 /// for at once, and every one past the end of the list waits as long as the last.
 const RERUN_PAUSES_MIN: [u64; 5] = [0, 5, 10, 20, 30];
@@ -1344,6 +1391,43 @@ impl Runner {
             .all(|(id, was)| f.runs.iter().any(|x| x.id == *id && x.attempt > *was))
     }
 
+    /// Put [`shipped`] on record, before the outcome closes the record. Best effort: what is
+    /// not recorded is shown as not known.
+    fn record_shipped(&self, job: &Job, build: u64, e: &RunEvidence, run: &RunRef) {
+        let Ok(r) = self.record(job, build) else {
+            return;
+        };
+        let failures = (e.run != RunEnd::Succeeded)
+            .then(|| self.provider.failures(run).ok().flatten())
+            .flatten();
+        for (name, why) in shipped(&r, e, failures.as_ref()) {
+            let state = r.steps.iter().find(|s| s.name == name).map(|s| s.state);
+            let restart = match state {
+                None => true,
+                Some(ReleaseStepState::Started) => false,
+                Some(ReleaseStepState::Failed) if why.is_none() => true,
+                Some(_) => continue,
+            };
+            if restart {
+                let started = self.step_event(&r, &name, |project, train, build, step| {
+                    EventKind::ReleaseStepStarted {
+                        project,
+                        train,
+                        build,
+                        step,
+                    }
+                });
+                if started.is_err() {
+                    continue;
+                }
+            }
+            let _ = match why {
+                Some(why) => self.fail(job, build, &name, &why),
+                None => self.done(job, build, &name),
+            };
+        }
+    }
+
     /// The `build`, `destinations` and `draft` steps: follow the provider's run to its end.
     fn settle(&self, job: &Job, build: u64) -> Result<(), Stop> {
         let unconfirmed = |reason: String| Stop {
@@ -1565,6 +1649,7 @@ impl Runner {
         let class = classify(&evidence).unwrap_or(Outcome::Unconfirmed);
         let ended = ended_of(class, &evidence);
         let stop = |why: String| Stop { reason: why, ended };
+        let judged = (|| {
         if evidence.run != RunEnd::Succeeded {
             let mut why = format!("the build run ended {:?}", evidence.run);
             if let Some(jobs) = &runnerless {
@@ -1657,6 +1742,17 @@ impl Runner {
             ok("draft")?;
         }
         Ok(())
+        })();
+        // A build that ends well records nothing here, unless an earlier attempt did.
+        let earlier = self.record(job, build).is_ok_and(|r| {
+            r.steps
+                .iter()
+                .any(|s| s.name.starts_with(DEST_STEP) || s.name.starts_with(JOB_STEP))
+        });
+        if judged.is_err() || earlier {
+            self.record_shipped(job, build, &evidence, &run);
+        }
+        judged
     }
 
     /// Why a run that succeeded left the draft incomplete. A job mapped to `draft` that was

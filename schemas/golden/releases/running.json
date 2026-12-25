@@ -14,11 +14,7 @@
             "atMs": "1000",
             "id": "1"
           },
-          "drafts": {
-            "count": 1,
-            "newestVersion": "1.1.0",
-            "newestBuild": "2"
-          },
+          "drafts": {},
           "next": {
             "defaultVersion": "1.1.0",
             "build": "3",

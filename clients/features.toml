@@ -1412,7 +1412,7 @@ android = "todo"
 android_reason = "Not in the first Android phone app (stage 469): the Android module has no screen for it yet"
 
 [feature.releases-page]
-description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
+description = "The Releases page (#1691): one card per release train of the selected project, laid out like the Landing page: the counts (landed since public, since last build, in flight, waiting on you, each opening its list), the last public release, the drafts with publish-on-GitHub wording (ready builds only), a line for a failed or unconfirmed build saying what was and was not uploaded, which opens the build and also marks the sidebar row's dot, the next build, the triggers, Release now (on only when the daemon says so, else its reason) and a gear that opens the Pipeline editor on a configured project and is off, reading Not set up or Setting up, otherwise; phones show the read-only view"
 swift = "done"
 compose = "done"
 ios = "done"

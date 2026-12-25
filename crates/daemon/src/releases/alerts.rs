@@ -99,21 +99,8 @@ pub fn open_failure<'a>(w: &'a World, project: ProjectId, train: &str) -> Option
     head(w, project, train).filter(|r| failed(r) && r.visibility != ReleaseVisibility::Discarded)
 }
 
-/// The words of a failure, shared by the alert, the project card and the Releases card:
-/// project, train (unless it is the project's name), version, build, outcome and reason.
-pub fn line(w: &World, r: &BuildRecord) -> String {
-    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
-    let train = if r.train == name {
-        String::new()
-    } else {
-        format!(" {}", r.train)
-    };
-    let outcome = match r.outcome {
-        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
-        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
-        Some(ReleaseOutcome::Cancelled) => "cancelled",
-        _ => "failed",
-    };
+/// Why the build failed, on one line.
+pub fn reason_of(r: &BuildRecord) -> String {
     let reason = r
         .steps
         .iter()
@@ -129,7 +116,25 @@ pub fn line(w: &World, r: &BuildRecord) -> String {
             .replace("; ", ", "),
         None => reason.to_string(),
     };
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    reason.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words of a failure, shared by the alert, the project card and the Releases card:
+/// project, train (unless it is the project's name), version, build, outcome and reason.
+pub fn line(w: &World, r: &BuildRecord) -> String {
+    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
+    let train = if r.train == name {
+        String::new()
+    } else {
+        format!(" {}", r.train)
+    };
+    let outcome = match r.outcome {
+        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
+        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
+        Some(ReleaseOutcome::Cancelled) => "cancelled",
+        _ => "failed",
+    };
+    let reason = reason_of(r);
     let mut out = format!("{name}{train} {} build {} {outcome}", r.version, r.build);
     if !reason.is_empty() {
         out = format!("{out}: {reason}");
