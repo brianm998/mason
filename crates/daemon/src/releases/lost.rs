@@ -221,8 +221,8 @@ fn look(w: &World, r: &BuildRecord, now: u64, probe: &dyn Probe, s: &mut Seen) {
     };
     let lost = Verdict::Lost(format!("{} {said}", who(provider.as_ref())));
     let since = *s.ended_since.get_or_insert(now);
+    // An ended run is not newly called slow: what stood before stays.
     if now.saturating_sub(since) < GRACE_MS {
-        s.verdict = slow(w, r, now);
         return;
     }
     if let Some(at) = s.followed_at {

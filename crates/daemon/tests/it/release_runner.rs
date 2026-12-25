@@ -2197,7 +2197,8 @@ fn the_limit_is_three_times_the_trains_typical_build() {
     let at = abandoned(&rig);
     // Three ready builds of 90 minutes each.
     for build in 2..5 {
-        let start = at - 1000 * MIN;
+        // Later than every event so far: the log's time never goes back.
+        let start = at + 1000 * MIN * build;
         let (project, train) = (PROJECT, "scratch".to_string());
         for (t, kind) in [
             (start, created(build, "3.0.3")),
