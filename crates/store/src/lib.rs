@@ -7651,6 +7651,31 @@ impl Store {
         })
     }
 
+    /// [`Store::set_reported_model`] for a run with more than one session at once: the newest
+    /// row of `provider` that was asked for `model` and `effort`.
+    pub fn set_reported_model_of(
+        &self,
+        run: u64,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        reported: &str,
+    ) -> Result<(), StoreError> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let effort = effort.to_string();
+        let reported = reported.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE step_launches SET reported_model = ?5 WHERE run = ?1 AND seq = \
+                 (SELECT MAX(seq) FROM step_launches WHERE run = ?1 AND provider = ?2 \
+                 AND model = ?3 AND effort = ?4)",
+                params![run as i64, provider, model, effort, reported],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record a lost step host (once per host id; a repeat replaces the earlier row).
     pub fn record_host_loss(&self, row: HostLossRow) -> Result<(), StoreError> {
         self.write(move |c| {

@@ -2482,6 +2482,13 @@ pub struct AgentCfg {
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
+    /// `attempt_b_account`: the account the second develop attempt runs on (task 3796); the
+    /// first's when left out.
+    pub attempt_b_account: Option<String>,
+    /// `attempt_b_model`: its model; a named account without one uses its own tier mapping.
+    pub attempt_b_model: Option<String>,
+    /// `attempt_b_effort`: its effort.
+    pub attempt_b_effort: Option<String>,
     /// `llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).
     pub llm_policy: Option<crate::proxy::Policy>,
     /// `llm_routing` in the overlay: this project's routing mode over the daemon's (task 2192).
@@ -2901,6 +2908,23 @@ pub fn parse_agent_with(
             .as_bool()
             .ok_or_else(|| format!("{id}: `develop_attempts` is `true` or `false`"))?,
     };
+    let text_of = |k: &str, what: &str| match doc.get(k) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| Some(x.to_string()))
+            .ok_or_else(|| format!("{id}: `{k}` is {what}")),
+    };
+    let attempt_b_account = text_of("attempt_b_account", "the name of a providers.toml account")?;
+    if attempt_b_account.as_deref().is_some_and(|a| !valid_id(a)) {
+        return Err(format!(
+            "{id}: `attempt_b_account` is the name of a providers.toml account"
+        ));
+    }
+    let attempt_b_model = text_of("attempt_b_model", "a model name")?;
+    let attempt_b_effort = text_of("attempt_b_effort", "an effort")?;
     let llm_policy = match doc.get("llm_policy") {
         None => None,
         Some(v) => Some(
@@ -2936,6 +2960,9 @@ pub fn parse_agent_with(
         agents_deny,
         agents_explicit,
         develop_attempts,
+        attempt_b_account,
+        attempt_b_model,
+        attempt_b_effort,
         llm_policy,
         llm_routing,
         network_allow,
@@ -5198,6 +5225,67 @@ mod tests {
         assert!(off("[agent]\nuser_skils = false").is_err());
         assert!(off("agent = 1").is_err());
         assert!(!AgentCfg::default().user_skills_off);
+    }
+
+    #[test]
+    fn each_refused_value_of_the_second_attempts_keys_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "providers",
+            "[provider.cl]\nadapter = \"claude\"\nbilling = \"subscription\"\n\
+             [provider.cx]\nadapter = \"codex\"\nbilling = \"subscription\"\n",
+        );
+        let load = |extra: &str| {
+            write(
+                d.path(),
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n{extra}\n"),
+            );
+            load_project(d.path(), "p")
+        };
+        let ack = "agents_ack = [\"codex-without-guard-hook\"]\n";
+        let b = "attempt_b_account = \"cx\"\n";
+        let ok = load(&format!(
+            "{ack}{b}attempt_b_model = \"gpt-6.3-astra\"\nattempt_b_effort = \"high\""
+        ))
+        .unwrap()
+        .agent();
+        assert_eq!(ok.attempt_b_account.as_deref(), Some("cx"));
+        assert_eq!(ok.attempt_b_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(ok.attempt_b_effort.as_deref(), Some("high"));
+        let none = load("").unwrap().agent();
+        assert_eq!((none.attempt_b_account, none.attempt_b_model), (None, None));
+        for (extra, want) in [
+            (
+                "attempt_b_account = \"nope\"".to_string(),
+                "not in providers.toml",
+            ),
+            ("attempt_b_account = 3".to_string(), "providers.toml account"),
+            (b.to_string(), "codex-without-guard-hook"),
+            (format!("{b}agents_deny = [\"codex\"]"), "`agents_deny`"),
+            (format!("{b}agents = [\"claude\"]"), "`agents` does not list"),
+            (
+                format!("{ack}{b}accounts = [\"cl\"]"),
+                "not in `accounts`",
+            ),
+            (
+                "attempt_b_effort = \"enormous\"".to_string(),
+                "`attempt_b_effort`",
+            ),
+            (
+                format!("{ack}{b}attempt_b_model = \"opus\""),
+                "a claude model",
+            ),
+            (
+                "attempt_b_model = \"gpt-6.3-astra\"".to_string(),
+                "a codex model",
+            ),
+            ("attempt_b_model = \"\"".to_string(), "`attempt_b_model`"),
+        ] {
+            let e = load(&extra).unwrap_err();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
     }
 
     #[test]

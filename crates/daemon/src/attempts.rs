@@ -84,6 +84,78 @@ pub fn pick(all: &[Candidate]) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// What an attempt's sessions ran on (task 3796); all empty when nothing was launched.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Ran {
+    pub account: String,
+    pub provider: String,
+    /// The model asked for; empty when the CLI chose.
+    pub asked: String,
+    /// The model the CLI reported; empty when it said none.
+    pub reported: String,
+    pub effort: String,
+}
+
+impl Ran {
+    /// The model that ran, as far as it is known.
+    pub fn model(&self) -> &str {
+        if self.reported.is_empty() {
+            &self.asked
+        } else {
+            &self.reported
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "account": self.account,
+            "provider": self.provider,
+            "asked": self.asked,
+            "reported": self.reported,
+            "effort": self.effort,
+        })
+    }
+
+    /// Missing fields read as empty: records written before this had none.
+    pub fn from_json(v: &Value) -> Ran {
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+        Ran {
+            account: s("account"),
+            provider: s("provider"),
+            asked: s("asked"),
+            reported: s("reported"),
+            effort: s("effort"),
+        }
+    }
+}
+
+fn ran_file(dir: &Path, run: u64, name: &str) -> PathBuf {
+    dir.join(format!("attempt-ran-r{run}-{name}.json"))
+}
+
+/// What attempt `name` (`a` or `b`) of `run` last launched, kept for a restarted daemon: the
+/// run's launch rows do not say which attempt they belong to.
+pub fn ran(dir: &Path, run: u64, name: &str) -> Option<Ran> {
+    read_json(&ran_file(dir, run, name)).map(|v| Ran::from_json(&v))
+}
+
+pub fn save_ran(dir: &Path, run: u64, name: &str, ran: &Ran) {
+    write_json(&ran_file(dir, run, name), &ran.to_json());
+}
+
+pub fn drop_ran(dir: &Path, run: u64, name: &str) {
+    let _ = std::fs::remove_file(ran_file(dir, run, name));
+}
+
+/// The runs of the task in `dir` whose kept attempt was B (task 3796).
+pub fn kept_second(dir: &Path) -> Vec<u64> {
+    read(dir)
+        .iter()
+        .filter(|e| e["winner"] == "B")
+        .filter_map(|e| e["run"].as_u64())
+        .collect()
+}
+
 /// What one attempt did, for the record.
 #[derive(Debug, Clone)]
 pub struct Report {
@@ -92,6 +164,7 @@ pub struct Report {
     pub green: bool,
     /// Input, output and cache tokens of its sessions, as the provider reported them.
     pub tokens: u64,
+    pub ran: Ran,
 }
 
 /// Rounds saved: one when the attempt kept is green and attempt A, the one that stands for the
@@ -121,7 +194,8 @@ pub fn record(dir: &Path, run: u64, attempts: &[Report], winner: usize) -> std::
     let list: Vec<Value> = attempts
         .iter()
         .map(|a| {
-            json!({"name": a.name, "submitted": a.submitted, "green": a.green, "tokens": a.tokens})
+            json!({"name": a.name, "submitted": a.submitted, "green": a.green, "tokens": a.tokens,
+                "ran": a.ran.to_json()})
         })
         .collect();
     all.push(json!({
@@ -144,8 +218,15 @@ pub fn lines(dir: &Path) -> Vec<String> {
             let tokens: Vec<String> = list
                 .iter()
                 .map(|a| {
+                    let ran = Ran::from_json(&a["ran"]);
+                    let on = if ran.account.is_empty() {
+                        String::new()
+                    } else {
+                        let or = |s: &str| if s.is_empty() { "default" } else { s }.to_string();
+                        format!(" {} {} {}", ran.account, or(ran.model()), or(&ran.effort))
+                    };
                     format!(
-                        "{} {} tokens ({})",
+                        "{}{on} {} tokens ({})",
                         a["name"].as_str().unwrap_or("?"),
                         a["tokens"].as_u64().unwrap_or(0),
                         if a["green"] == true {
@@ -188,15 +269,17 @@ pub struct Verdict {
     pub finished_ms: u64,
     pub patch: String,
     pub tokens: u64,
+    pub ran: Ran,
     pub proposals: Vec<Value>,
 }
 
 /// What one attempt did, as the choice keeps it for the record.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Did {
     pub submitted: bool,
     pub green: bool,
     pub tokens: u64,
+    pub ran: Ran,
 }
 
 /// The attempt that was kept, written before the task's branch is changed: a daemon that stops
@@ -223,6 +306,7 @@ impl Verdict {
             "finished_ms": self.finished_ms,
             "patch": self.patch,
             "tokens": self.tokens,
+            "ran": self.ran.to_json(),
             "proposals": self.proposals,
         })
     }
@@ -237,6 +321,7 @@ impl Verdict {
             finished_ms: v["finished_ms"].as_u64()?,
             patch: v["patch"].as_str()?.to_string(),
             tokens: v["tokens"].as_u64()?,
+            ran: Ran::from_json(&v["ran"]),
             proposals: v["proposals"].as_array()?.clone(),
         })
     }
@@ -247,7 +332,10 @@ impl Choice {
         let attempts: Vec<Value> = self
             .attempts
             .iter()
-            .map(|a| json!({"submitted": a.submitted, "green": a.green, "tokens": a.tokens}))
+            .map(|a| {
+                json!({"submitted": a.submitted, "green": a.green, "tokens": a.tokens,
+                    "ran": a.ran.to_json()})
+            })
             .collect();
         json!({
             "winner": self.winner,
@@ -267,6 +355,7 @@ impl Choice {
                     submitted: a["submitted"].as_bool()?,
                     green: a["green"].as_bool()?,
                     tokens: a["tokens"].as_u64()?,
+                    ran: Ran::from_json(&a["ran"]),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -288,6 +377,7 @@ impl Choice {
                 submitted: a.submitted,
                 green: a.green,
                 tokens: a.tokens,
+                ran: a.ran.clone(),
             })
             .collect()
     }
@@ -458,12 +548,14 @@ mod tests {
                 submitted: true,
                 green: false,
                 tokens: 100,
+                ran: Ran::default(),
             },
             Report {
                 name: "B",
                 submitted: true,
                 green: true,
                 tokens: 250,
+                ran: Ran::default(),
             },
         ];
         assert!(!decided(dir.path(), 7));
