@@ -526,12 +526,73 @@ fn no_process_table_read_happens_after_the_command_has_exited() {
         linger: Duration::from_secs(7),
         heartbeat: Duration::from_millis(50),
     };
-    let host = std::thread::spawn(move || run_reading(cfg, table));
+    let host = std::thread::spawn(move || run_reading(cfg, table, || {}));
     wait_until("the first look", || READS.load(SeqCst) > 0);
     std::fs::write(&go, "").unwrap();
     host.join().unwrap().unwrap();
     assert!(dir.join("exit.kv").exists());
     assert_eq!(AFTER_EXIT.load(SeqCst), 1, "the last look and no other");
+}
+
+/// A config for a host run on a thread of this process, so its `accept` returns can be counted.
+fn in_process(dir: &Path, linger: Duration) -> HostConfig {
+    HostConfig {
+        dir: dir.to_path_buf(),
+        id: "a".into(),
+        cmd: vec!["sh".into(), "-c".into(), "echo late".into()],
+        cwd: None,
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        linger,
+        heartbeat: Duration::from_millis(50),
+    }
+}
+
+#[test]
+fn a_client_after_the_exit_is_served_and_its_release_ends_the_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+    let (_d, r) = root();
+    let dir = r.join("a");
+    // Far longer than the test may take: only the release can end this host.
+    let cfg = in_process(&dir, Duration::from_secs(3600));
+    let host = std::thread::spawn(move || {
+        run_reading(cfg, mason_platform::process::read_table, || {
+            ACCEPTS.fetch_add(1, SeqCst);
+        })
+    });
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    let mut c = connect(&dir.join("sock"));
+    let (bytes, rec, _) = drain(&mut c, 0);
+    assert_eq!((bytes.as_slice(), rec.code), (&b"late\n"[..], 0));
+    c.release().unwrap();
+    wait_until("the released host to end", || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert!(!dir.join("sock").exists(), "socket removed");
+    assert_eq!(
+        ACCEPTS.load(SeqCst),
+        2,
+        "the client and the host's own wake: no polling"
+    );
+}
+
+#[test]
+fn a_host_no_client_reaches_lingers_out_without_polling() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+    let (_d, r) = root();
+    let dir = r.join("a");
+    let cfg = in_process(&dir, Duration::from_millis(500));
+    let host = std::thread::spawn(move || {
+        run_reading(cfg, mason_platform::process::read_table, || {
+            ACCEPTS.fetch_add(1, SeqCst);
+        })
+    });
+    wait_until("the host to linger out", || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert!(dir.join("exit.kv").exists() && !dir.join("sock").exists());
+    assert_eq!(ACCEPTS.load(SeqCst), 1, "only the host's own wake");
 }
 
 #[test]

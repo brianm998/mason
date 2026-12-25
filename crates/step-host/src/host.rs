@@ -13,6 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -105,13 +106,18 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
     // Our own session: no controlling terminal, and the launcher's death or
     // terminal closing can't signal us. Fails harmlessly if already a leader.
     let _ = process::detach_session();
-    run_reading(cfg, process::read_table)
+    run_reading(cfg, process::read_table, || {})
 }
 
 /// [`run`] in the caller's own session, with the process table read by `table`, so a test can
-/// count the reads.
+/// count the reads, and `accepted` called each time the listener's `accept` returns, so a test can
+/// see that it is not polled.
 #[doc(hidden)]
-pub fn run_reading(cfg: HostConfig, table: fn() -> Vec<process::ProcEntry>) -> io::Result<()> {
+pub fn run_reading(
+    cfg: HostConfig,
+    table: fn() -> Vec<process::ProcEntry>,
+    accepted: fn(),
+) -> io::Result<()> {
     fs::create_dir_all(&cfg.dir)?;
     let sock_path = cfg.dir.join("sock");
     check_sock_path(&sock_path)?;
@@ -122,7 +128,6 @@ pub fn run_reading(cfg: HostConfig, table: fn() -> Vec<process::ProcEntry>) -> i
         .open(&journal_path)?;
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
-    listener.set_nonblocking(true)?;
 
     let (reader, writer) = io::pipe()?;
     let mut cmd = Command::new(&cfg.cmd[0]);
@@ -285,28 +290,35 @@ pub fn run_reading(cfg: HostConfig, table: fn() -> Vec<process::ProcEntry>) -> i
         thread::spawn(move || watch_tree(&s, table))
     });
 
-    // Accept loop; ends when the result has been collected or lingered out.
-    let mut exited_at: Option<Instant> = None;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let s = shared.clone();
-                thread::spawn(move || {
-                    let _ = serve(stream, &s);
-                });
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20))
-            }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
-        }
-        let g = lock(&shared);
-        if g.exit.is_some() {
-            let since = *exited_at.get_or_insert_with(Instant::now);
-            if g.release || since.elapsed() >= cfg.linger {
-                break;
-            }
-        }
+    // Connections are taken by a thread that blocks in `accept`, so an idle host does not wake.
+    let closing = Arc::new(AtomicBool::new(false));
+    // Never sent on: it disconnects when the accept thread ends.
+    let (accepting, accept_ended) = channel::<()>();
+    {
+        let s = shared.clone();
+        let closing = closing.clone();
+        thread::spawn(move || {
+            let _accepting = accepting;
+            accept_connections(&listener, &s, &closing, accepted);
+        });
+    }
+
+    // Wait for the command to exit, then until the result is collected or lingers out.
+    let g = shared
+        .cv
+        .wait_while(lock(&shared), |g| g.exit.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    drop(
+        shared
+            .cv
+            .wait_timeout_while(g, cfg.linger, |g| !g.release)
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    // A connection of our own gets the accept thread out of `accept`. The wait is bounded in
+    // case the path no longer leads to our listener; the thread then goes with the process.
+    closing.store(true, Ordering::SeqCst);
+    if UnixStream::connect(&sock_path).is_ok() {
+        let _ = accept_ended.recv_timeout(Duration::from_secs(1));
     }
     let _ = fs::remove_file(&sock_path);
     // The last look must be on disk before this process goes.
@@ -314,6 +326,27 @@ pub fn run_reading(cfg: HostConfig, table: fn() -> Vec<process::ProcEntry>) -> i
         let _ = t.join();
     }
     Ok(())
+}
+
+/// Serve each connection on its own thread until `closing` is set and `accept` returns.
+fn accept_connections(listener: &UnixListener, s: &Arc<Shared>, closing: &AtomicBool, seen: fn()) {
+    loop {
+        let next = listener.accept();
+        seen();
+        if closing.load(Ordering::SeqCst) {
+            break;
+        }
+        match next {
+            Ok((stream, _)) => {
+                let s = s.clone();
+                // A thread that cannot be started drops this connection, not the listener.
+                let _ = thread::Builder::new().spawn(move || {
+                    let _ = serve(stream, &s);
+                });
+            }
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
 }
 
 fn watch_tree(s: &Shared, table: fn() -> Vec<process::ProcEntry>) {
@@ -394,8 +427,6 @@ fn stop_child(s: &Shared, grace_ms: u32) {
 }
 
 fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
-    // BSD and macOS let an accepted socket inherit the listener's O_NONBLOCK.
-    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let version = match protocol::read_frame(&mut stream)? {
         Frame::Hello { min, max, .. } => match protocol::negotiate(min, max) {
@@ -425,7 +456,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
     stream.set_read_timeout(None)?;
     let mut rd = stream.try_clone()?;
     let (tx, rx) = channel::<u64>();
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
     {
         let s = s.clone();
         let closed = closed.clone();
@@ -446,7 +477,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
                     _ => break,
                 }
             }
-            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
             s.cv.notify_all();
         });
     }
@@ -475,7 +506,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
         // Decide what to send under the lock, send outside it.
         let mut g = lock(s);
         let next = loop {
-            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            if closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
             if g.size > off {
