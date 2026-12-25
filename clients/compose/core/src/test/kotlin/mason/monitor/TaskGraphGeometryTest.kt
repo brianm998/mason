@@ -433,4 +433,13 @@ class TaskGraphGeometryTest {
         assertEquals(GraphLayoutChoice.Auto, GraphLayoutChoice.of(null))
         assertEquals(GraphLayoutChoice.Auto, GraphLayoutChoice.of("nonsense"))
     }
+
+    @Test fun edgesOverTheFinalRectanglesAreTheViewsEdges() {
+        val v = fixture()
+        for (vertical in listOf(false, true)) {
+            val g = TaskGraphGeometry.of(v, 1.0, vertical)
+            val rects = v.nodes.associate { it.id to g.cardRect(it) }
+            assertEquals(g.edges(v), g.edges(v.edges, rects))
+        }
+    }
 }
