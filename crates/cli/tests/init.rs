@@ -291,6 +291,9 @@ fn sessions_alerts_none_and_the_landing_flag_are_applied() {
         "--no-prove",
         "--suites",
         "skip",
+        // The default agent is the first CLI on PATH; codex writes no resources.toml.
+        "--agent",
+        "claude",
         "--sessions",
         "4",
         "--alerts",
