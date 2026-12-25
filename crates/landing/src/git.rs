@@ -425,7 +425,10 @@ fn plain_git_dir(gitdir: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     let common = match read_small(&gitdir.join("commondir")) {
         Small::Missing => gitdir.to_path_buf(),
-        Small::Bytes(b) => gitdir.join(std::str::from_utf8(&b).ok()?.trim_end()),
+        // git strips line ends and nothing else: a trailing space is part of the name.
+        Small::Bytes(b) => {
+            gitdir.join(std::str::from_utf8(&b).ok()?.trim_end_matches(['\n', '\r']))
+        }
         Small::Other => return None,
     };
     // Where git would reject the directory and walk on up, this must not accept it: the
@@ -1889,6 +1892,35 @@ mod hygiene_tests {
             let why = vet_local_config(&inner).unwrap_err();
             assert!(why.contains("filter.z.clean"), "{name}: {why}");
         }
+    }
+
+    /// The config vetted must be the one git reads, whatever the names end in.
+    #[test]
+    fn a_common_directory_whose_name_ends_in_a_space_is_the_one_vetted() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["common", "common "] {
+            run(d.path(), &["init", "-q", "--bare", name]).unwrap();
+        }
+        append(
+            &d.path().join("common /config"),
+            "[filter \"w\"]\n\tclean = x\n",
+        );
+        let (wt, own) = (d.path().join("wt"), d.path().join("own"));
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(own.join("commondir"), "../common \n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../own\n").unwrap();
+        let read = proc::output(
+            command()
+                .args(["config", "--get", "filter.w.clean"])
+                .current_dir(&wt),
+            default_deadline(),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&read.stdout), "x\n", "git reads it");
+        let why = vet_local_config(&wt).unwrap_err();
+        assert!(why.contains("filter.w.clean"), "{why}");
     }
 
     #[test]
