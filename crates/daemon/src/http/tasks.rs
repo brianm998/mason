@@ -2599,24 +2599,29 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
             .split(',')
             .any(|x| x.trim().parse::<u64>().ok() == Some(id))
     };
-    // Alone in a batch that searches for the cause of a red: the search stops (#3577). With
-    // others, the task leaves the batch as below.
-    if let Some(b) = open.iter().find(|b| mine(b) && !b.tasks.contains(',')) {
+    // Alone in a red batch: the search stops (#3577). With others, the task leaves the batch as
+    // below.
+    if let Some(b) = open
+        .iter()
+        .find(|b| mine(b) && !b.tasks.contains(',') && matches!(b.phase.as_str(), "red" | "fixing"))
+    {
         let hunt = d
             .project_id_by_name(&project)
             .and_then(|p| d.landing.red_hunt(p, b.id));
-        if let Some(h) = hunt {
-            return match h.held {
-                None => format!(
-                    "marked; batch #{} stopped finding the cause; landing on the round-{} tree; {tail}",
-                    b.id, h.round
-                ),
-                Some(what) => format!(
-                    "marked; Land now does not pass {what}: batch #{} goes on finding the cause",
-                    b.id
-                ),
-            };
-        }
+        return match hunt.map(|h| (h.round, h.held)) {
+            Some((round, None)) => format!(
+                "marked; batch #{} stopped finding the cause; landing on the round-{round} tree; {tail}",
+                b.id
+            ),
+            Some((_, Some(what))) => format!(
+                "marked; Land now does not pass {what}: batch #{} goes on finding the cause",
+                b.id
+            ),
+            None => format!(
+                "marked; the batch #{} is red: it stops its split and lands when its search next looks; {tail}",
+                b.id
+            ),
+        };
     }
     if in_batch {
         // Land now is per task: with other members in the batch, this one leaves it and lands
