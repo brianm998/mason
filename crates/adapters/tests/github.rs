@@ -1716,6 +1716,53 @@ fn focus(g: &Gh) -> FocusVerdict {
         .unwrap()
 }
 
+/// What `unproven_jobs` says of one run with these jobs, `lint` being required.
+fn unproven(conclusion: &str, jobs: serde_json::Value) -> Vec<String> {
+    use serde_json::json;
+    let g = judged_gh(
+        json!([
+            {"method": "GET", "url": "/actions/runs?head_sha=sha1", "response": ok(json!({
+                "workflow_runs": [{"id": 5, "name": "pr-gate", "status": "completed",
+                    "conclusion": conclusion, "head_branch": "mason/ci/t-1"}]}))},
+            {"method": "GET", "url": "/actions/runs/5/jobs?filter=latest&per_page=100",
+                "response": ok(json!({ "jobs": jobs }))},
+            {"method": "GET", "url": "/commits/sha1/status",
+                "response": ok(json!({"state": "pending", "statuses": []}))}]),
+        false,
+    );
+    g.gh.unproven_jobs("sha1", "mason/ci/t-1", 0, &rule(None, &["lint"]))
+        .unwrap()
+}
+
+#[test]
+fn only_a_job_that_passed_or_skipped_itself_in_a_clean_run_is_proven() {
+    use serde_json::json;
+    let job = |name: &str, c: &str| json!({"name": name, "status": "completed", "conclusion": c});
+    assert!(unproven(
+        "success",
+        json!([job("lint", "success"), job("docs", "skipped")])
+    )
+    .is_empty());
+    // Beside a failed job a skip may be the failure's doing.
+    assert_eq!(
+        unproven(
+            "failure",
+            json!([
+                job("lint", "success"),
+                job("unit", "failure"),
+                job("e2e", "skipped"),
+                job("linux", "cancelled")
+            ])
+        ),
+        ["e2e", "linux", "unit"]
+    );
+    // A cancelled run may hold jobs never listed; a required job must have succeeded.
+    assert_eq!(
+        unproven("cancelled", json!([job("lint", "skipped")])),
+        ["lint", "pr-gate (the run did not finish)"]
+    );
+}
+
 #[test]
 fn a_focused_run_is_green_once_the_red_job_passed_whatever_else_is_running_or_red() {
     use serde_json::json;
