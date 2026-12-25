@@ -7,17 +7,37 @@
 //! assembled, so assembly needs no session. A refusal sends the task back to development with the
 //! conflict before any batch. Runs on its own thread, one pass per project at a time, so neither
 //! the prediction nor batch forming waits for a session.
+//!
+//! Without `agent_resolver` (#3910) the pass runs too, with the known resolvers only: a conflict
+//! they leave sends the task back at once.
 
 use crate::daemon::Daemon;
 use mason_core::ProjectId;
+use mason_landing::agent::{ConflictAgent, End, Request};
 use mason_landing::ahead::{self, Ahead};
 use mason_landing::config::LandingConfig;
 use std::sync::Arc;
 
+/// The agent of a project without `agent_resolver`: it starts no session and resolves nothing.
+#[derive(Debug)]
+struct NoResolver;
+
+impl ConflictAgent for NoResolver {
+    fn resolve(&self, _req: &Request<'_>) -> End {
+        End::Failed("the project has no conflict resolver".into())
+    }
+}
+
+/// Whether the pass runs for the project. A `resolver` command without `agent_resolver` merges at
+/// assembly only, so its tasks are left for it.
+pub(crate) fn applies(cfg: &LandingConfig) -> bool {
+    cfg.agent_resolver || cfg.resolver.is_none()
+}
+
 /// Start a pass over `todo` (task, pinned head) unless one runs for the project. `tip` is the
-/// base tip the prediction used. Does nothing without `agent_resolver`.
+/// base tip the prediction used.
 pub fn start(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: Vec<(u64, String)>) {
-    if !cfg.agent_resolver || todo.is_empty() {
+    if !applies(cfg) || todo.is_empty() {
         return;
     }
     let first = crate::landing::with_predict(d, pid, |st| !std::mem::replace(&mut st.ahead_running, true));
@@ -41,8 +61,10 @@ pub fn start(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, to
 
 fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &[(u64, String)]) {
     let Some(p) = d.project(pid) else { return };
-    let Some(agent) = crate::conflictagent::for_project(d, pid, cfg.agent_resolver) else {
-        return;
+    let session = crate::conflictagent::for_project(d, pid, cfg.agent_resolver);
+    let agent: &dyn ConflictAgent = match &session {
+        Some(s) => s,
+        None => &NoResolver,
     };
     // Resolutions of heads that no longer wait are dropped.
     for r in ahead::stale_refs(&p.path, todo) {
@@ -57,8 +79,13 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             .data_dir
             .join("ahead")
             .join(format!("{}-t{task}", p.id));
-        match ahead::resolve(&p.path, &dir, *task, head, tip, &cfg.json_union, &cfg.resolve, &agent) {
+        match ahead::resolve(&p.path, &dir, *task, head, tip, &cfg.json_union, &cfg.resolve, agent) {
             Ok(Ahead::Resolved(c)) => {
+                if !cfg.agent_resolver && !passes_gates(&p, cfg, *task, head, tip, &c) {
+                    let kept = mason_landing::batch::ahead_ref(*task, head);
+                    let _ = mason_landing::git::run(&p.path, &["update-ref", "-d", &kept]);
+                    continue;
+                }
                 tracing::info!(task, commit = %c, "conflict with the base resolved ahead");
                 d.landing.wake();
             }
@@ -71,4 +98,37 @@ fn pass(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, todo: &
             Err(e) => tracing::warn!(task, "resolving ahead: {e}"),
         }
     }
+}
+
+/// Assembly checks what the known resolvers merge (the dropped-line audit, protected paths and
+/// weakening), but merges a kept resolution cleanly and so checks nothing. A project without a
+/// resolver gained kept resolutions with #3910, so one is kept only if it passes those checks
+/// here; otherwise assembly resolves it again and decides.
+fn passes_gates(
+    p: &crate::config::ProjectCfg,
+    cfg: &LandingConfig,
+    task: u64,
+    head: &str,
+    tip: &str,
+    merged: &str,
+) -> bool {
+    let git = |args: &[&str]| mason_landing::git::run(&p.path, args);
+    let Ok(files) = mason_landing::predict::trial_merge(&p.path, head, tip) else {
+        return false;
+    };
+    let range = format!("{tip}..{merged}");
+    let mut args = vec!["diff", range.as_str(), "--"];
+    args.extend(files.iter().map(String::as_str));
+    let (Ok(diff), Ok(mb)) = (git(&args), git(&["merge-base", head, tip])) else {
+        return false;
+    };
+    let extra: Vec<String> = p.self_cfg.as_ref().map(|c| c.protect.clone()).unwrap_or_default();
+    let found = crate::protect::inspect(&files, &diff, &extra);
+    let kept = mason_landing::audit::audit(&p.path, mb.trim(), tip, head, None, merged, &[])
+        .is_ok_and(|lines| lines.iter().all(|l| cfg.resolve.is_generated_file(&l.file)));
+    let ok = found.clean() && kept;
+    if !ok {
+        tracing::info!(task, "resolution ahead left to assembly");
+    }
+    ok
 }
