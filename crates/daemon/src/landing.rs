@@ -8351,6 +8351,36 @@ impl Runner {
                         tests.retain(|t| !own.contains(t));
                         !tests.is_empty()
                     });
+                    // The same red in a batch with no task in common is neither batch's: the
+                    // base is not asked again (#3569).
+                    if !unexplained.is_empty() {
+                        let formed: Vec<u64> = ids.iter().chain(&members).copied().collect();
+                        let found = crate::cross_batch_red::settle(
+                            d,
+                            &crate::cross_batch_red::Batch {
+                                project: self.pid,
+                                project_name: &self.project().id,
+                                id: batch_id,
+                                base: &asm.base_tip,
+                                members: &formed,
+                                repo: &int_wt,
+                            },
+                            &unexplained,
+                            &errors,
+                            &r1.test_report.errors,
+                        );
+                        t.excuse(&found.excused);
+                        unexplained.retain(|suite, tests| {
+                            if let Some(done) = found.excused.get(suite) {
+                                tests.retain(|t| !done.iter().any(|(d, _)| d == t));
+                            }
+                            !tests.is_empty()
+                        });
+                        if !found.notes.is_empty() {
+                            base_note = found.notes.join("; ");
+                            self.say(&format!("batch #{batch_id}: {base_note}"));
+                        }
+                    }
                     if !unexplained.is_empty() {
                         let found = self.base_first(
                             &def,
@@ -8369,8 +8399,14 @@ impl Runner {
                         }
                         if let Some(found) = found {
                             t.excuse(&found.excused);
-                            base_note = found.note();
-                            self.say(&format!("batch #{batch_id}: {base_note}"));
+                            let line = found.note();
+                            self.say(&format!("batch #{batch_id}: {line}"));
+                            // What the other batches said stays in the note beside it.
+                            base_note = match base_note.starts_with("cross-batch:") {
+                                true if !line.is_empty() => format!("{base_note}; {line}"),
+                                true => base_note,
+                                false => line,
+                            };
                         }
                     }
                     let mut confirmed = None;
@@ -8817,6 +8853,15 @@ impl Runner {
                     .map_or(0, |i| i + 1);
                 ladder.insert(shortcut, None);
                 for step in ladder {
+                    // A later batch has shown the whole red is not this one's (#3569): verify
+                    // again, where the ledger now excuses it.
+                    if crate::cross_batch_red::take(d, &self.project().id, batch_id, &vr.failing) {
+                        self.say(&format!(
+                            "batch #{batch_id}: its red is also in a batch with no task in common; verifying again"
+                        ));
+                        limit += 1;
+                        continue 'outer;
+                    }
                     race_win!('outer);
                     capped!('outer);
                     // After a refused repair only the blame that runs nothing is left.

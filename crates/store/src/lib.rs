@@ -5898,6 +5898,31 @@ impl Store {
         })
     }
 
+    /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
+    /// other's change. `None` from `edit` leaves the value as it is.
+    pub fn edit_meta(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(new) = edit(old) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, new],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     /// Read the reporting payloads for a batch's named failures.
     pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
         self.read(move |c| batch_red_test_details(c, batch))
