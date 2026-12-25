@@ -615,9 +615,20 @@ fn room_tries() -> u32 {
 /// waiting: the node frees a slot only after it has cleaned up the job's leftovers.
 const SLOT_RELEASE_GRACE: Duration = Duration::from_secs(30);
 
+/// Does a job of a split run that no node took, for the reason `why`, ask again? A full node
+/// is waited for while another job of the run is out (`out`), or one ended a moment ago
+/// (`freeing`). A node that only looks unavailable (a missed or old status poll, a reading over
+/// a limit) is waited for only just after a job of the run ended on it (#3955): it was taking
+/// work then, and the wait is bounded.
+fn waits_for_slot(why: &str, out: usize, freeing: bool) -> bool {
+    let full = why.starts_with("no node had room");
+    (full && (out > 0 || freeing)) || (why == crate::node_exec::NOT_TAKING && freeing)
+}
+
 /// Run `jobs` on node `nid`, `width` at a time, and give the merged result. A job that finds the
-/// node full waits for room while one of this run's own jobs is out (and a node with no room for
-/// the first is [`Fail::Environmental`], as for an unsplit run, so the caller takes the next
+/// node full waits for room while one of this run's own jobs is out, and one that finds no node
+/// taking work waits only just after a job of the run ended ([`waits_for_slot`]) (a node with no
+/// room for the first is [`Fail::Environmental`], as for an unsplit run, so the caller takes the next
 /// place). Any job that cannot be had, or a stop, cancels the others.
 ///
 /// The check has one limit, `budget` (#2031): a job that starts gets what is left of it as its own
@@ -735,16 +746,14 @@ pub fn execute_split(
                             *last_end.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(Instant::now());
                         }
-                        // Room: another job of this run is out, so one will end and free a slot.
-                        let room = matches!(&r, Err(Fail::Environmental(w)) if w.starts_with("no node had room"));
-                        // Or a job of this run ended a moment ago and its slot is still being freed.
+                        // A job of this run ended a moment ago: its slot may still be being freed.
                         let freeing = last_end
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .is_some_and(|t| t.elapsed() < SLOT_RELEASE_GRACE);
-                        if room
-                            && (out_now.load(Ordering::SeqCst) > 0 || freeing)
-                            && waited < tries
+                        let wait = matches!(&r, Err(Fail::Environmental(w))
+                            if waits_for_slot(w, out_now.load(Ordering::SeqCst), freeing));
+                        if wait && waited < tries
                         {
                             waited += 1;
                             if let Some(w) = stop_all() {
@@ -1326,6 +1335,20 @@ pub fn out_of_time_note(
 
 #[cfg(test)]
 mod tests {
+    /// Which refusals a split run waits out between its shards (#3955).
+    #[test]
+    fn a_job_no_node_took_waits_for_the_node_of_the_run() {
+        use super::waits_for_slot as waits;
+        let full = "no node had room, a node is full: node b: all slots busy";
+        let away = crate::node_exec::NOT_TAKING;
+        assert!(waits(full, 1, false) && waits(full, 0, true));
+        assert!(waits(away, 0, true), "just after a shard ended");
+        // The first job, or long after the last one: the run goes to the next place.
+        assert!(!waits(full, 0, false) && !waits(away, 0, false));
+        assert!(!waits(away, 1, false));
+        assert!(!waits("node b no longer has the job", 1, true));
+    }
+
     #[test]
     fn hand_over_gives_the_unfinished_shards() {
         let all: Vec<u32> = (1..=8).collect();

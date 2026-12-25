@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.platform.LocalDensity
@@ -88,13 +90,21 @@ internal fun TaskCard(
     val density = LocalDensity.current.density
     val boxHeight = if (width == null) size.height(zoom) else fit.height
     val shape = RoundedCornerShape(6.dp)
+    // The fill blends to a new status colour. Keyed so that it never blends from another task's colour,
+    // across a reconnect or across a change of theme.
+    val motion = LocalMotion.current
+    val target = theme.graph(GraphTone.of(c.status), c.isWaiting)
+    val blended = if (motion.normal == 0) null else key(id, model?.viewsFrom, theme.dark) {
+        animateColorAsState(target, motion.normalSpec(), label = "card-fill")
+    }
     val tag = tagPrefix ?: "graph:card:$id"
     Column {
         Box(Modifier.onPointerEvent(PointerEventType.Enter) { overCard = true }.onPointerEvent(PointerEventType.Exit) { overCard = false }) {
             Column(
                 (if (width == null) Modifier.size(size.width(zoom).dp, size.height(zoom).dp) else Modifier.width(width))
                     .clip(shape)
-                    .background(theme.graph(GraphTone.of(c.status), c.isWaiting))
+                    // Read in the draw phase: a blend does not recompose the card.
+                    .drawBehind { drawRect(blended?.value ?: target) }
                     .let { if (selected) it.border(SidebarCard.RING.dp, theme.accent, shape) else it }
                     .clickable { open(id) }
                     .testTag(tag)

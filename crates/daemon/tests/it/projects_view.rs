@@ -6,6 +6,7 @@
 
 use crate::support;
 use mason_core::*;
+use mason_daemon::releases::accounting::{ProjectSnap, Snap};
 use mason_daemon::views::Ctx;
 use mason_protocol::{ProjectsView, ViewKind};
 use support::lw::*;
@@ -97,4 +98,90 @@ fn an_unchanged_view_is_the_same_view() {
     let w = world(CFG, &[]);
     w.task("t0", &[("x/0.txt", "1")]);
     assert_eq!(view_for(&w, "", &[]), view_for(&w, "", &[]));
+}
+
+/// Decision 3656: a failed release stands on an idle card, also while the next build runs,
+/// until a later build is ready or the owner discards it. Unconfirmed is a warning.
+#[test]
+fn a_release_failure_stands_on_an_idle_card_until_ready_or_discarded() {
+    let w = world(CFG, &[]);
+    let pid = *w.d.world().unwrap().projects.keys().next().unwrap();
+    let mut snap = ProjectSnap::default();
+    snap.trains.insert("app".into(), Snap::default());
+    w.d.release_accounts().put("scratch", snap);
+    let create = |build: u64| {
+        w.d.emit(EventKind::ReleaseBuildCreated {
+            project: pid,
+            train: "app".into(),
+            build,
+            version: "1.0.0".into(),
+            tag: format!("v1.0.0-{build}"),
+            base_sha: "abc".into(),
+            trigger: "owner".into(),
+            previous_build: None,
+            last_public: None,
+            landed: 0,
+            incoming: 0,
+            log_path: String::new(),
+        })
+        .unwrap();
+    };
+    let end = |build: u64, outcome: ReleaseOutcome| {
+        w.d.emit(EventKind::ReleaseOutcomeRecorded {
+            project: pid,
+            train: "app".into(),
+            build,
+            outcome,
+            errors: vec!["signing broke".into()],
+        })
+        .unwrap();
+    };
+    let card = || view_for(&w, "", &[]).cards.remove(0);
+
+    create(1);
+    end(1, ReleaseOutcome::FailedBeforeUpload);
+    let c = card();
+    assert!(!c.active);
+    let h = c.health.unwrap();
+    assert_eq!(h.level, "error");
+    assert!(
+        h.line.starts_with("scratch app 1.0.0 build 1 failed: signing broke ("),
+        "{}",
+        h.line
+    );
+    assert!(h.open.starts_with("mason://release/"), "{}", h.open);
+    assert_eq!(h.problems[0].fix_state, "none");
+
+    // The next build runs: the failure and the progress both show.
+    create(2);
+    let c = card();
+    let r = c.release.unwrap();
+    assert!(r.in_progress && r.failed);
+    let h = c.health.unwrap();
+    assert_eq!(h.level, "error");
+    assert!(h.line.contains("build 1 failed"), "{}", h.line);
+    assert_eq!(h.problems[0].fix_state, "fixing");
+    assert_eq!(h.problems[0].fix_line, "Build 2 is running");
+
+    end(2, ReleaseOutcome::Ready);
+    assert_eq!(card().health.unwrap().level, "ok");
+
+    create(3);
+    end(3, ReleaseOutcome::Unconfirmed);
+    let h = card().health.unwrap();
+    assert_eq!(h.level, "warn");
+    assert!(h.line.contains("build 3 unconfirmed"), "{}", h.line);
+    assert!(h.problems.is_empty());
+
+    w.d.emit(EventKind::ReleaseVisibilityChanged {
+        project: pid,
+        train: "app".into(),
+        build: 3,
+        visibility: ReleaseVisibility::Discarded,
+        observed: "discarded".into(),
+    })
+    .unwrap();
+    let c = card();
+    assert!(!c.active);
+    assert_eq!(c.health.unwrap().level, "ok");
 }
