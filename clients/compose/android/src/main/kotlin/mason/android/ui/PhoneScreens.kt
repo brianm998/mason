@@ -25,6 +25,8 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.monitor.ui.moveSpec
+import mason.monitor.ui.normalSpec
 import mason.v1.*
 
 /** One thing on the phone's first screen; [key] says what it is, not where it is. */
