@@ -8,7 +8,7 @@ MASON ran its own suites on a moved base (the post-land tier) but never looked a
 |---|---|---|
 | `enabled` | `false` | the switch |
 | `workflows` | all | workflow names to watch (the run's name) |
-| `exclude` | none | workflows whose baseline is kept but are never filed and never freeze (star: `["Gherkin"]`, its nightly owns those) |
+| `exclude` | none | workflow names that are no gate: their baseline is kept, but they are never filed, never freeze and are left off the project card (mason: `["mason-cache"]`; see the 3819 amendment) |
 | `gate` | none | `"workflow"` (every job in it) or `"workflow/job"`: a red acts at once |
 | `agreement` | `2` | distinct red runs, with no green between, before a non-gate job is filed |
 | `red_ticket_after` | `"3h"` | a job red this long with no open ticket naming it is filed |
@@ -31,6 +31,8 @@ The repository and token are not repeated: they come from the project's `[ci]` s
 **What is filed.** `<workflow>/<job> red on <base>`, owner trust, normal priority (urgent for the gate), a body with the run link, the sha, why it was filed and the last 60 lines of the failed job's log. The log is best effort: GitHub answers with a redirect to a signed address, which is read without the token; if it cannot be read the task says so.
 
 **The freeze: its own source, in the existing row.** A project has one freeze row. `landing.rs` (protected: guards) sets it when the post-land tier is red and *clears it whenever a post-land tier comes out green*, which would lift a CI freeze on any unrelated green. Rather than edit `landing.rs`, the store's freeze row carries a `source` (`post-land` or `ci`, migration 25). `set_freeze` and `clear_freeze` (what `landing.rs` calls) act only on `post-land` rows and never replace a `ci` row; `set_ci_freeze` and `clear_ci_freeze` do the same for `ci`. Landing already reads the row and lets only `fix_task` through, so a CI freeze needs nothing else there. The watch re-asserts its freeze on every pass while a gate job is red, so a post-land freeze that is cleared while the gate is still red gives way to it at the next look. If both are wanted, the one that came first is the one shown. The fix task is the task the watch filed (or found naming the job). If the watch is switched off, or `freeze_on_gate` is, the freeze it holds is lifted at the next pass.
+
+**Amended by 3819:** `exclude` also covers the project card's CI reading, for push runs and the full run: an excluded workflow does not colour it and is not rerun for want of a runner, and a commit whose only runs are excluded ones is passed over for the newest commit that has a counted run. So that a broken cache does not go unseen, `mason status` names an excluded workflow whose last 5 finished runs all failed (cancelled and skipped runs are passed over). The release gate does not read `exclude`.
 
 **Amended by 3610:** a gate job that is green in a run still going counts as "green on the base" for lifting the freeze.
 

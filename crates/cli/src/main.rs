@@ -7532,6 +7532,9 @@ fn print_ci_watch(project: &str, w: &Value) {
     if let Some(e) = w["error"].as_str() {
         println!("  CANNOT LOOK: {e}");
     }
+    for line in w["excluded_failing"].as_array().into_iter().flatten() {
+        println!("  {}", line.as_str().unwrap_or("?"));
+    }
     if let Some(f) = w["freeze"].as_object() {
         println!(
             "  LANDING FROZEN: {} (fix task #{})",

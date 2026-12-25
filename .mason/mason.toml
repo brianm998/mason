@@ -558,6 +558,8 @@ enabled = true
 gate = "CI"
 freeze_on_gate = false
 max_open_auto = 2
+# `mason-cache` only saves build caches for later runs and tests nothing (s3884).
+exclude = ["mason-cache"]
 
 # The check after each edit (s1645, decision 1635): rustfmt parses the file and the agent hears only
 # the syntax errors the edit added. `--check` prints formatting differences as `Diff in` lines, which

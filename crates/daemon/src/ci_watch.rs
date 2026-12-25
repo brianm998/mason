@@ -469,6 +469,8 @@ pub struct Saved {
     pub card: Option<crate::ci_card::Reading>,
     /// Reruns asked for runs whose jobs never got a runner (task 3814).
     pub reruns: Vec<crate::ci_rerun::Record>,
+    /// Excluded workflows that keep failing (task 3819).
+    pub excluded_failing: Vec<String>,
 }
 
 /// The newest CI run on the base branch: shown on a freeze as what may lift it.
@@ -540,7 +542,8 @@ pub fn encode(s: &Saved) -> String {
                    "running": f.running}))})
     });
     json!({"workflows": wfs, "filed": filed, "error": s.error, "checked_at": s.checked_at,
-           "latest": latest, "card": card, "reruns": crate::ci_rerun::encode(&s.reruns)})
+           "latest": latest, "card": card, "reruns": crate::ci_rerun::encode(&s.reruns),
+           "excluded_failing": s.excluded_failing})
     .to_string()
 }
 
@@ -573,6 +576,12 @@ pub fn decode(text: &str) -> Saved {
             }),
         }),
         reruns: crate::ci_rerun::decode(&v["reruns"]),
+        excluded_failing: v["excluded_failing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
         ..Saved::default()
     };
     for (w, wv) in v["workflows"].as_object().into_iter().flatten() {
@@ -866,6 +875,72 @@ pub fn freeze_evidence(d: &Daemon, project: &str) -> (String, String, Option<Lat
     (red.url, red.sha, s.latest)
 }
 
+/// The host as the card reads it: without the workflows `[watch.ci] exclude` names, so they
+/// colour nothing and are never rerun (task 3819). The release gate reads the host itself.
+struct WithoutExcluded<'a> {
+    inner: &'a dyn Source,
+    rules: &'a rules::Rules,
+}
+
+impl Source for WithoutExcluded<'_> {
+    fn runs(&self, branch: &str) -> Result<Vec<ActionsRun>, String> {
+        self.inner.runs(branch)
+    }
+    fn jobs(&self, run: u64) -> Result<Vec<ActionsJob>, String> {
+        self.inner.jobs(run)
+    }
+    fn log_tail(&self, job: u64) -> Option<String> {
+        self.inner.log_tail(job)
+    }
+    fn annotations(&self, job: u64) -> Option<String> {
+        self.inner.annotations(job)
+    }
+    fn commit_runs(&self, sha: &str) -> Result<Vec<CommitRun>, String> {
+        let mut set = self.inner.commit_runs(sha)?;
+        set.retain(|c| !self.rules.excluded(&c.workflow));
+        Ok(set)
+    }
+    fn red_jobs(&self, run: &str, workflow: &str) -> Vec<JobFailure> {
+        self.inner.red_jobs(run, workflow)
+    }
+    fn rerun_failed(&self, run: u64) -> Result<(), String> {
+        self.inner.rerun_failed(run)
+    }
+    fn job_labels(&self, run: u64, job: u64) -> Vec<String> {
+        self.inner.job_labels(run, job)
+    }
+}
+
+/// The sha and time of the newest push commit that has CI of its own: with exclusions, a commit
+/// whose only runs are excluded ones is passed over. `Some(None)`: there is no such commit.
+/// `None`: the host could not say.
+fn newest_push(
+    src: &dyn Source,
+    r: &rules::Rules,
+    which: &crate::releases::ci_read::Which,
+    runs: &[ActionsRun],
+) -> Option<Option<(String, u64)>> {
+    let mut push: Vec<&ActionsRun> = runs.iter().filter(|a| a.event == "push").collect();
+    push.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+    let mut seen = BTreeSet::new();
+    for a in push {
+        if !seen.insert(&a.sha) {
+            continue;
+        }
+        // Asked of the commit, not the list: its CI may still be running while an excluded
+        // run of it has finished.
+        if r.exclude.is_empty() || has_counted(&src.commit_runs(&a.sha).ok()?, which) {
+            return Some(Some((a.sha.clone(), a.created_ms)));
+        }
+    }
+    Some(None)
+}
+
+fn has_counted(set: &[CommitRun], which: &crate::releases::ci_read::Which) -> bool {
+    set.iter()
+        .any(|c| crate::releases::ci_read::counts(c, which))
+}
+
 /// The CI card's reading of the newest push commit, from one request for that commit's runs
 /// (and the jobs of its red and cancelled runs). `None` when the host could not say: the old
 /// reading stays and goes stale on its own. `release` are the release trains' workflow files,
@@ -879,11 +954,23 @@ fn read_card(
     reruns: &mut Vec<crate::ci_rerun::Record>,
     now: u64,
 ) -> Option<crate::ci_card::Reading> {
-    let listed = runs
+    let src = WithoutExcluded {
+        inner: src,
+        rules: r,
+    };
+    let src: &dyn Source = &src;
+    // An excluded full run is left out too; push runs stay, to count how far behind it is.
+    let runs: Vec<ActionsRun> = runs
         .iter()
-        .filter(|a| a.event == "push")
-        .max_by_key(|a| a.created_ms)
-        .map(|a| (a.sha.clone(), a.created_ms));
+        .filter(|a| a.event != "workflow_dispatch" || !r.excluded(&a.workflow))
+        .cloned()
+        .collect();
+    let runs = runs.as_slice();
+    let which = crate::releases::ci_read::Which {
+        only: r.workflows.clone(),
+        never: release.to_vec(),
+    };
+    let listed = newest_push(src, r, &which, runs)?;
     // A commit whose only finished run is being rerun has left the list: it stays the newest.
     let waiting = reruns
         .iter()
@@ -904,10 +991,6 @@ fn read_card(
         };
         return Some(with_full_run(src, release, runs, reruns, card, false, now));
     };
-    let which = crate::releases::ci_read::Which {
-        only: r.workflows.clone(),
-        never: release.to_vec(),
-    };
     let set = src.commit_runs(&newest).ok()?;
     let (mut sha, mut since, mut set) = (newest.clone(), newest_ms, set);
     let mut superseded = None;
@@ -926,6 +1009,9 @@ fn read_card(
             let Ok(prev) = src.commit_runs(&a.sha) else {
                 continue;
             };
+            if !r.exclude.is_empty() && !has_counted(&prev, &which) {
+                continue;
+            }
             let prev_excused = excused_runs(src, &prev, &which)?;
             if all_excused(&prev, &prev_excused, &which) {
                 continue;
@@ -1309,6 +1395,7 @@ pub fn pass(
         }
     }
     let mut recs: Vec<RunRec> = runs.iter().map(run_rec).collect();
+    saved.excluded_failing = rules::excluded_failing(r, &recs);
     for id in rules::needs_jobs(&saved.state, r, &recs) {
         let jobs = src.jobs(id)?;
         if let Some(rec) = recs.iter_mut().find(|x| x.id == id) {
@@ -2371,6 +2458,15 @@ pub fn view(d: &Daemon, pid: ProjectId) -> Value {
         "unconfirmed_text": held["unconfirmed_text"],
         "workflows": watched,
         "excluded": r.exclude,
+        "excluded_failing": s
+            .excluded_failing
+            .iter()
+            .filter(|w| r.excluded(w))
+            .map(|w| format!(
+                "excluded workflow {w} failed on its last {} finished runs",
+                rules::EXCLUDED_RED_RUNS
+            ))
+            .collect::<Vec<_>>(),
         "gate": r.gate,
         "freeze_on_gate": r.freeze_on_gate,
         "pending": pending,
