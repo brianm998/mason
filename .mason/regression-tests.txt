@@ -21,7 +21,7 @@
 -p mason-engine --test matrix -- every_state_and_event_pair
 -p mason-landing --lib -- git::deadline_tests::a_hung_git_is_killed_at_its_deadline
 -p mason-pipeline --bins -- definition::tests::no_tracked_file_but_the_definition_is_unmapped definition::tests::every_file_a_cargo_test_reads_maps_to_cargo_workspace remote::tests::a_swiftpm_project_gets_a_mac_runner_and_the_xcode_its_command_names doctor::tests::a_github_remote_without_a_tracker_is_a_note_not_a_failure doctor::tests::the_tracker_line_carries_the_intake_counts_and_a_shared_tracker_warns doctor::tests::the_tracker_line_names_the_import_rule_in_force
--p mason-pipeline --test init -- each_refusal_says_what_to_do_and_writes_nothing sessions_alerts_none_and_the_landing_flag_are_applied
+-p mason-pipeline --test init -- each_refusal_says_what_to_do_and_writes_nothing yes_runs_without_a_terminal_and_writes_the_branch_the_overlay_and_the_notes sessions_alerts_none_and_the_landing_flag_are_applied
 -p mason-pipeline --test remote_dispatch -- bogus_remote_command_names_all_four
 -p mason-scheduler --test properties -- a_request_behind_a_paused_one_names_it_and_the_reason_not_a_holder
 -p mason-scheduler --test runner_order -- a_younger_check_does_not_pass_an_older_test_step
