@@ -43,6 +43,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Which connection [taskGraph] came over, and the latest view of any kind: nothing animates across a reconnect. */
     var taskGraphFrom by mutableStateOf(0)
         private set
+    /** Which connection [sidebar] and [home] came over, for the same reason. */
+    var sidebarFrom by mutableStateOf(0)
+        private set
+    var homeFrom by mutableStateOf(0)
+        private set
     var viewsFrom by mutableStateOf(0)
         private set
     private var connections = 0
@@ -2129,8 +2134,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             header = it
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
+            homeFrom = connections
             home = it
             if (it.cpu != cpu) {
                 cpu = it.cpu

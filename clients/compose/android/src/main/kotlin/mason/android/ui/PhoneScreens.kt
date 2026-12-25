@@ -212,10 +212,18 @@ private fun HomeHosts(model: MonitorModel, home: HomeView, open: (Page) -> Unit)
                 Text(Hosts.title(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleSmall)
                 Text(Hosts.count(h), Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 val cards = Hosts.cards(h)
-                for (c in cards.tasks) {
-                    Column(Modifier.testTag("hosts:card:${h.name.ifEmpty { h.kind }}:${c.row.id}")) {
-                        TaskRowItem(c.row, model.accountCount) { open(Page.Task(c.row.id)) }
-                        for (r in c.runs) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 32.dp), style = MaterialTheme.typography.bodySmall)
+                // Keyed by host, so that a host's rows keep their state when the cards change places.
+                key(h.kind, h.name) {
+                    val shown = remember { RowMotion() }
+                    val keys = rowKeys(cards.tasks.map { it.row.id })
+                    shown.update(keys, model.project, model.homeFrom, LocalMotion.current)
+                    cards.tasks.forEachIndexed { i, c ->
+                        key(shown.generation, keys[i]) {
+                            Column(Modifier.movingRow(shown, keys[i]).testTag("hosts:card:${h.name.ifEmpty { h.kind }}:${c.row.id}")) {
+                                TaskRowItem(c.row, model.accountCount) { open(Page.Task(c.row.id)) }
+                                for (r in c.runs) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 32.dp), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
                 for (r in cards.other) Text(Hosts.runLine(r, now), Modifier.padding(horizontal = 16.dp, vertical = 2.dp), style = MaterialTheme.typography.bodySmall)
@@ -252,11 +260,18 @@ private fun SectionPage(model: MonitorModel, name: String, open: (Page) -> Unit)
             )
         }
     }
-    for (r in rows) {
-        TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) }
-        if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
-        val progress = SectionPages.suiteProgress(r)
-        if (progress.isNotEmpty()) Text(progress, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
+    val shown = remember(name) { RowMotion() }
+    val keys = rowKeys(rows.map { it.id })
+    shown.update(keys.takeIf { model.sidebar != null }, model.project, model.sidebarFrom, LocalMotion.current)
+    rows.forEachIndexed { i, r ->
+        key(name, shown.generation, keys[i]) {
+            Column(Modifier.movingRow(shown, keys[i])) {
+                TaskRowItem(r, model.accountCount) { open(Page.Task(r.id)) }
+                if (name == "landing") LandNowButton(model, LandNowTarget.Task(r.id), model.canAct && "land_now" in r.allowed_actions)
+                val progress = SectionPages.suiteProgress(r)
+                if (progress.isNotEmpty()) Text(progress, Modifier.padding(horizontal = 24.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
