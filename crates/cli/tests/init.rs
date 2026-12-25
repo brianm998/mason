@@ -65,6 +65,13 @@ fn fixture(files: &[(&str, &str)]) -> Fixture {
 }
 
 impl Fixture {
+    /// The process PATH with the stub agents first. `init` takes its default agent from PATH,
+    /// so without this a machine that has only `codex` on it gets codex.
+    fn path_with_stubs(&self) -> std::ffi::OsString {
+        let stubs = self._dir.path().join("home/.local/bin");
+        let rest = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(std::iter::once(stubs).chain(std::env::split_paths(&rest))).unwrap()
+    }
     fn mason(&self, args: &[&str]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_mason"))
             .args([
@@ -77,6 +84,7 @@ impl Fixture {
             .current_dir(&self.repo)
             .stdin(std::process::Stdio::null())
             .env("HOME", self._dir.path().join("home"))
+            .env("PATH", self.path_with_stubs())
             .output()
             .unwrap()
     }
@@ -94,6 +102,7 @@ impl Fixture {
             .stdin(std::process::Stdio::null())
             .env_remove("GITHUB_TOKEN")
             .env("HOME", self._dir.path().join("home"))
+            .env("PATH", self.path_with_stubs())
             .env("MASON_NO_OPEN", "1")
             .envs(env.iter().copied())
             .output()
@@ -646,7 +655,15 @@ fn adopt_registers_an_existing_mason_folder_and_never_writes_it() {
 #[test]
 fn remove_lists_first_then_deletes_what_is_ours_and_leaves_the_rest() {
     let f = fixture(&[("AGENTS.md", "# Mine\n\nKeep this.\n")]);
-    ok(&f.mason(&["init", "--yes", "--no-prove", "--suites", "skip"]));
+    ok(&f.mason(&[
+        "init",
+        "--yes",
+        "--no-prove",
+        "--suites",
+        "skip",
+        "--agent",
+        "claude",
+    ]));
     git(&f.repo, &["merge", "-q", "--ff-only", "mason/setup"]);
     assert!(f.repo.join(".mason").exists());
     // Without --yes: a list, exit 2, nothing changed.
