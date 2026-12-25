@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import MonitorCore
+import SwiftUI
+
+/// Task #3767: what the motion of a task list depends on. `ids` is the value the list animates
+/// on: which entries there are and in what order, never what a row says.
+struct SidebarMotionInput: Equatable {
+    var ids: [String]
+    /// Which sections are open, by state.
+    var open: [String: Bool]
+    /// The search text, and whether a search narrows the list.
+    var search: String
+    var searching: Bool
+    var project: String
+    /// `MonitorModel.sidebarEpoch`.
+    var epoch: UInt64
+}
+
+extension SidebarMotionInput {
+    /// The sidebar's list, as `entries` draws it.
+    @MainActor init(model: MonitorModel, entries: [SidebarEntry]) {
+        let sections = model.sidebar?.sections ?? []
+        self.init(
+            ids: entries.map(\.id),
+            open: Dictionary(sections.map { ($0.state, model.isExpanded($0)) }, uniquingKeysWith: { a, _ in a }),
+            search: model.search.text, searching: model.search.isActive,
+            project: model.project, epoch: model.sidebarEpoch)
+    }
+
+    /// The iPhone's Tasks tab: a header per section shown, then its rows while it is open or
+    /// being searched.
+    @MainActor init(model: MonitorModel, query: String, collapsed: Set<String>) {
+        var ids: [String] = []
+        var open: [String: Bool] = [:]
+        for sec in model.sidebar?.sections ?? [] {
+            open[sec.state] = !collapsed.contains(sec.state)
+            let rows = sec.rows.filter { PhoneSearch.matches($0, query: query) }
+            if !query.isEmpty && rows.isEmpty { continue }
+            ids.append(SidebarEntry.headerId(sec.state))
+            if !collapsed.contains(sec.state) || !query.isEmpty { ids += rows.map { "r:\($0.id)" } }
+        }
+        self.init(
+            ids: ids, open: open, search: query, searching: !query.isEmpty,
+            project: model.project, epoch: model.sidebarEpoch)
+    }
+}
+
+/// Decides, change by change, how a task list moves: it remembers the last input it saw.
+final class SidebarMotionMemory {
+    private var input: SidebarMotionInput?
+    private var animation: Animation?
+
+    /// The animation of the change to `new`; nil changes at once. Asking again for the same input
+    /// gives the same answer.
+    func step(_ new: SidebarMotionInput, motion: Motion) -> Animation? {
+        if let old = input, old != new {
+            animation = Self.animation(from: old, to: new, motion: motion)
+        }
+        input = new
+        return animation
+    }
+
+    private static func animation(from old: SidebarMotionInput, to new: SidebarMotionInput, motion: Motion) -> Animation? {
+        // Results follow typing at once; another project or a resent list is a new list.
+        if new.searching || old.search != new.search || old.project != new.project || old.epoch != new.epoch {
+            return nil
+        }
+        // The owner folded or unfolded a section.
+        if new.open.contains(where: { state, open in old.open[state].map { $0 != open } ?? false }) {
+            return motion.normal
+        }
+        guard old.ids != new.ids else { return nil }
+        return motion.move(count: moved(from: old.ids, to: new.ids))
+    }
+
+    /// The entries in both lists that changed their order. One that only shifts because another
+    /// entered, left or passed it is not counted.
+    static func moved(from old: [String], to new: [String]) -> Int {
+        new.difference(from: old).inferringMoves().insertions.reduce(0) { sum, change in
+            if case .insert(_, _, let from) = change, from != nil { return sum + 1 }
+            return sum
+        }
+    }
+}
