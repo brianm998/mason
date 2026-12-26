@@ -43,6 +43,14 @@ the key from step 3 can create cloud-managed distribution signing, confirm the t
 certificate and an App Store profile for the bundle id (the App record from step 2 must exist), then run the
 workflow by hand with `dry_run` on and check that the export step passes.
 
+## Archive has no push entitlement
+
+If the step "Check the push entitlement" is red, the archived app has no `aps-environment = production`, so iOS
+would never give it a push token. Check that `clients/swift/ios/project.yml` sets `CODE_SIGN_ENTITLEMENTS` under
+`settings: configs:` (XcodeGen ignores `configs:` anywhere else). If the archive step itself fails because the
+profile does not include `aps-environment`, turn on Push Notifications for the App ID, make the App Store profile
+again and update `IOS_PROVISION_PROFILE_BASE64`.
+
 ## Reading crash reports
 
 Crash reports that testers send from TestFlight (the "Share beta feedback" prompt after a crash) land in

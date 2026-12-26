@@ -644,9 +644,11 @@ fn record_ci_red(
         .put_test_reds(&p.id, &key, &tree, &names, now_ms());
 }
 
-/// The `~ledger` re-runs this process started: the fix task and when (ms). A re-run that is
-/// still running is not started twice, and one that settled nothing waits an hour.
-pub(super) static LEDGER_RERUNS: Mutex<Vec<(usize, u64, u64, bool)>> = Mutex::new(Vec::new());
+/// The `~ledger` re-runs a daemon started: `(fix task, when (ms), still running)`. A re-run that
+/// is still running is not started twice, and one that settled nothing waits an hour. Kept in the
+/// [`Daemon`], not by its address in a process-wide list: a later daemon can get the address of a
+/// dropped one (several run in one process in tests) and would take its record for its own.
+pub(crate) type LedgerReruns = Mutex<Vec<(u64, u64, bool)>>;
 
 pub(super) const LEDGER_RETRY_MS: u64 = 3_600_000;
 
@@ -687,18 +689,19 @@ pub fn owed_reruns(d: &Daemon) -> Vec<(u64, String, String)> {
 /// Start the re-run of `task`'s ledger entries on its own thread, unless one is running or (when
 /// not `fresh`) one was tried within the last hour. Whether a thread was started.
 pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> bool {
-    // One daemon's record: several run in one process in tests.
+    // Tells the daemons of one process apart in `LEDGER_GROUPS`, whose open groups live only
+    // while a thread holding the daemon runs.
     let me = Arc::as_ptr(d) as usize;
     {
-        let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut l = d.ledger_reruns.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        if let Some(r) = l.iter().find(|r| r.0 == me && r.1 == task.0) {
-            if r.3 || (!fresh && now.saturating_sub(r.2) < LEDGER_RETRY_MS) {
+        if let Some(r) = l.iter().find(|r| r.0 == task.0) {
+            if r.2 || (!fresh && now.saturating_sub(r.1) < LEDGER_RETRY_MS) {
                 return false;
             }
         }
-        l.retain(|r| !(r.0 == me && r.1 == task.0));
-        l.push((me, task.0, now, true));
+        l.retain(|r| r.0 != task.0);
+        l.push((task.0, now, true));
     }
     // A re-run of the same project already waiting for its lease takes this one along.
     let project = d
@@ -733,23 +736,23 @@ pub(super) fn start_ledger_rerun(d: &Arc<Daemon>, task: TaskId, fresh: bool) -> 
                 Err(e) => tracing::warn!(task = task.0, "ledger run: {e}"),
             }
             let tasks = ran.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut l = LEDGER_RERUNS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut l = d2.ledger_reruns.lock().unwrap_or_else(|e| e.into_inner());
             for t in &tasks {
-                if let Some(r) = l.iter_mut().find(|r| r.0 == me && r.1 == *t) {
-                    r.2 = now_ms();
-                    r.3 = false;
+                if let Some(r) = l.iter_mut().find(|r| r.0 == *t) {
+                    r.1 = now_ms();
+                    r.2 = false;
                 }
             }
             // Joined too late to be run: owed again on the next sweep.
-            l.retain(|r| !(r.0 == me && late.contains(&r.1) && !tasks.contains(&r.1)));
+            l.retain(|r| !late.contains(&r.0) || tasks.contains(&r.0));
         })
         .is_ok();
     if !started {
         LEDGER_GROUPS.close(me, &project);
-        LEDGER_RERUNS
+        d.ledger_reruns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|r| !(r.0 == me && r.1 == task.0));
+            .retain(|r| r.0 != task.0);
     }
     started
 }
