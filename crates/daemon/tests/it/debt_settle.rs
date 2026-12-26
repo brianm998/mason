@@ -66,10 +66,7 @@ fn world() -> (Scratch, Arc<Daemon>) {
 
 fn tip(d: &Arc<Daemon>) -> String {
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 /// An open `suite:checks` debt of task `task`, landed at the base tip.
