@@ -49,9 +49,15 @@ fn land(w: &W, title: &str, files: &[(&str, &str)]) {
     wait_for("it to land", 300, || w.landed(t));
 }
 
+/// A landed task does not mean its post-land run has been registered yet, so "nothing owed" alone
+/// is also true before the run starts: wait for the run's record too.
 fn run_over(w: &W) {
     wait_for("the post-land run to be over", 300, || {
-        w.d.store.postland_pending().unwrap().is_empty()
+        !w.d.store
+            .postland_runs(Some("scratch"), 0, u64::MAX)
+            .unwrap()
+            .is_empty()
+            && w.d.store.postland_pending().unwrap().is_empty()
     });
 }
 

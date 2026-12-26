@@ -218,8 +218,9 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     let gate = tempfile::tempdir().unwrap();
     let open = gate.path().join("open");
     let _open_on_exit = crate::support::OpenOnDrop(open.clone());
+    let started = gate.path().join("started");
     let explore = json!([
-        {"sh": crate::support::gate_loop(&open, "0.05")},
+        {"sh": format!("touch '{}'; {}", started.display(), crate::support::gate_loop(&open, "0.05"))},
         explore_turn()[0].clone()
     ]);
     let s = Scratch::new(
@@ -229,7 +230,9 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     ignore_target(&s);
     let d = start(&s);
     let t = file_task(&d, "Waits for its account");
-    wait_state(&d, t, State::Exploring, 60);
+    // The explore agent is running, past its own account lease: `Exploring` alone is also the
+    // state while it still waits for one, and the hold below would then stop it there.
+    wait_for("the explore agent to start", 60, || started.exists());
     // A held account: develop is entered and waits, with no agent running.
     let (status, body) = request(
         &d,

@@ -593,6 +593,12 @@ pub fn approved_names(p: &ProjectCfg, prefix: &str) -> Vec<String> {
     out
 }
 
+/// The environment an extension starts with: the allow-list every command the daemon runs
+/// gets ([`crate::runenv`]), plus the `env:` needs of its approved manifest.
+pub fn launch_env(needs: &[String]) -> Vec<(String, String)> {
+    crate::runenv::from_process(&[], needs)
+}
+
 /// An approved extension on the project's base commit that provides `what`
 /// (`adapter:tracker:acme`, `parser:junit`, `environment:vm`), ready to start: its
 /// approved bytes are written out and its manifest read. `Err` says why not, and
@@ -638,6 +644,7 @@ pub fn approved_provider(p: &ProjectCfg, what: &str) -> Result<(Launch, Manifest
                     .join("plugin-logs")
                     .join(format!("{}-{}.log", p.id, ext.dir)),
             ),
+            env: launch_env(&m.needs),
         },
         m.clone(),
     ))
@@ -839,6 +846,7 @@ pub fn plugin_job(c: &crate::jobs::Ctx) {
             c.task_dir()
                 .join(format!("plugin-{}-r{}.log", c.step.name, c.run.0)),
         ),
+        env: launch_env(&m.needs),
     };
     let limit = c
         .res

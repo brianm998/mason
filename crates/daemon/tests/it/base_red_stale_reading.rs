@@ -34,7 +34,7 @@ level = "unit"
 }
 
 fn tip(w: &W) -> String {
-    sh(&w.s.repo, &["rev-parse", "origin/main"])
+    crate::support::tip_of(&w.s.repo, "origin/main")
 }
 
 fn record(w: &W, tested: &str) -> String {

@@ -4,7 +4,10 @@
 //! re-test), a test-step suite, a script step. Built from nothing, from an allow-list, so that
 //! code an agent wrote into its worktree does not inherit the daemon's `SSH_AUTH_SOCK`,
 //! `GH_TOKEN` or a cloud key (s2923). A node's job uses the same base names
-//! ([`BASE_NAMES`], `node_run::job_env`).
+//! ([`BASE_NAMES`], `node_run::job_env`). Where the project turns its OS sandbox on, a command
+//! run on this machine is wrapped in it too ([`sandboxed_argv`], s3934).
+
+use mason_adapters::sandbox::{self, NetworkPolicy, SandboxPolicy};
 
 /// Variables copied from the parent when it has them (and they are not empty).
 pub const BASE_NAMES: [&str; 12] = [
@@ -91,6 +94,31 @@ pub fn clean_env(
 /// The daemon's own environment, for a command it runs here.
 pub fn from_process(given: &[(String, String)], needs: &[String]) -> Vec<(String, String)> {
     clean_env(&|k| std::env::var(k).ok(), given, needs)
+}
+
+/// `argv` under the sandbox of `policy`; unchanged without one. A sandbox whose binary is not
+/// installed, or which cannot enforce the project's allowlist, is an error: the command never
+/// runs unsandboxed. Under an allowlist `env` is pointed at the proxy.
+pub fn sandboxed_argv(
+    argv: Vec<String>,
+    env: &mut Vec<(String, String)>,
+    policy: Option<&SandboxPolicy>,
+) -> Result<Vec<String>, String> {
+    let Some(p) = policy else { return Ok(argv) };
+    sandbox::require_in(p.kind, std::env::var_os("PATH").as_deref())?;
+    let argv = sandbox::wrap_argv(argv, p)?;
+    if let NetworkPolicy::Proxy { port, .. } = &p.network {
+        let url = format!("http://127.0.0.1:{port}");
+        for k in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
+            env.retain(|(n, _)| n != k);
+            env.push((k.to_string(), url.clone()));
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            env.retain(|(n, _)| n != k);
+            env.push((k.to_string(), String::new()));
+        }
+    }
+    Ok(argv)
 }
 
 fn parent_names() -> Vec<String> {

@@ -484,6 +484,24 @@ impl Site {
         self.node_move = None;
         self
     }
+
+    /// The site of a run of `suite` (`None`: no suite describes it). A `github_only` suite, and
+    /// one whose own `runs_on` is a Windows or Linux runner this machine cannot stand in for,
+    /// never comes back here ([`Site::never_here`]). A runner the suite names is what it needs,
+    /// so [`Site::default_label_free`] does not hold for it.
+    pub fn for_suite(mut self, suite: Option<&mason_testing::Suite>) -> Site {
+        let Some(suite) = suite else { return self };
+        if let Some(r) = &suite.runs_on {
+            self.default_label_free = false;
+            if foreign_os(r, self.host_os) {
+                return self.never_here();
+            }
+        }
+        if suite.github_only {
+            return self.never_here();
+        }
+        self
+    }
 }
 
 /// Where and how a run is made.
@@ -501,8 +519,9 @@ pub struct Site {
     pub branch_workflows: bool,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
-    /// `favor-remote` (#833): a run still unpicked after this long comes back here when
-    /// `local_room` says this machine has room. `None`: it waits out `pickup_timeout`.
+    /// `favor-local` and `favor-remote` (#833): a run still unpicked after this long comes back
+    /// here when `local_room` says this machine has room. `None`: it waits out
+    /// `pickup_timeout`.
     pub spill_after: Option<Duration>,
     /// With `fallback_local`: a run that would come back here (at `spill_after` or when
     /// `pickup_timeout` has passed) does so only when this says there is room. Without one the
@@ -527,6 +546,10 @@ pub struct Site {
     /// The OS of this machine ([`crate::nodes::host_os`] in the daemon): a Windows or Linux run
     /// never falls back here when it differs. A field, so tests give the same answer anywhere.
     pub host_os: crate::nodes::Os,
+    /// `favor-local`: the project's default runner label says where a run goes once this
+    /// machine is full, not what it needs (as [`crate::place`] reads it), so a run on it comes
+    /// back whatever the label's OS. Off for a suite that names its own ([`Site::for_suite`]).
+    pub default_label_free: bool,
     pub gh: GitHub,
     pub clock: Arc<dyn Clock>,
     /// Seconds between looks at a run.
@@ -689,6 +712,8 @@ pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+/// How the reason of a run that came back after `spill_after` ends (#833).
+const SPILLED_HERE: &str = "(this machine has room, so it runs here)";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
 pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
@@ -767,8 +792,9 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         workflow: r.workflow,
         branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
-        // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
-        // task or project sets it or follows the global mode. Plain `remote` does not (#833).
+        // `favor-local` and `favor-remote` spill over to this machine after the pickup timeout
+        // (s812), whether the task or project sets it or follows the global mode. Plain
+        // `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
         fallback_local: falls_back_here(d, project, task),
         spill_after: None,
@@ -779,6 +805,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         resplit: None,
         test_env: r.test_env,
         host_os: crate::nodes::host_os(),
+        default_label_free: mode_of(d, project, task) == crate::place::Mode::FavorLocal,
         gh: GitHub::new(http, &r.api, &r.repo, token),
         clock: Arc::new(SystemClock),
         poll_s: 10,
@@ -793,10 +820,18 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
 
 /// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
 pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    use crate::place::Mode;
     !crate::place::coordinator_only(d)
-        && crate::place::task_choice(d, task)
-            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-            == crate::place::Mode::FavorRemote
+        && matches!(
+            mode_of(d, project, task),
+            Mode::FavorLocal | Mode::FavorRemote
+        )
+}
+
+/// The placement mode of a run of `project`: the task's own `run_on`, else the project's.
+fn mode_of(d: &Daemon, project: &str, task: Option<u64>) -> crate::place::Mode {
+    crate::place::task_choice(d, task)
+        .unwrap_or_else(|| crate::place::project_effective(d, project).0)
 }
 
 /// A flexible request for the runners of a sharded run. Where the run cannot come back to this
@@ -825,7 +860,7 @@ pub fn flexible_runners(
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
 /// (`fallback_local`) does so only when [`crate::place::no_room_for`] finds none of `uses`
 /// blocked here, so a run GitHub has not picked up is not sent to a machine that would hold it in
-/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). A `favor-remote` run
+/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). Such a run
 /// also comes back after `spill_after` instead of at the timeout, on the same condition.
 /// `covered`: the caller already holds those slots for this run (a landing batch, s911), so
 /// their use is not counted against it.
@@ -4014,13 +4049,13 @@ pub fn execute(
                         }
                     }
                     None if !timed_out => {
-                        // Favor-remote (#833): GitHub has not picked it up and this machine has
+                        // Favor-local and favor-remote (#833): GitHub has not picked it up and this machine has
                         // room, so it comes back now instead of waiting out the pickup timeout.
                         // The run is cancelled, its ref deleted and its units freed, as for a
                         // timeout.
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s (favor-remote: this machine has room, so it runs here)",
+                            "no runner picked up {} within {} s {SPILLED_HERE}",
                             st.ref_name,
                             waited / 1000
                         )));
@@ -8039,7 +8074,9 @@ fn run_or_fallback_inner(
         }
         Err(Fail::Environmental(why))
             if why.starts_with(NO_RESULT_INFRA)
-                || (site.fallback_local && foreign_os(&spec.runs_on, site.host_os)) =>
+                || (site.fallback_local
+                    && !site.default_label_free
+                    && foreign_os(&spec.runs_on, site.host_os)) =>
         {
             // This Mac never takes a Windows or Linux suite, and a run that found no place ends
             // here: its units go back and the caller records "no result (infrastructure)".
@@ -8377,9 +8414,9 @@ pub(crate) fn run_retrying_check(
             return Ok((None, notes));
         }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
-        // A favor-remote run that came back here on purpose (#833) is the placement mode's
-        // answer, not a miss to retry on GitHub.
-        if n == 0 && site.fallback_local && why.contains("(favor-remote:") {
+        // A run that came back here on purpose (#833) is the placement mode's answer, not a
+        // miss to retry on GitHub.
+        if n == 0 && site.fallback_local && why.contains(SPILLED_HERE) {
             said(&format!("{why}; running it on this Mac"));
             grant.give_back();
             return Ok((None, notes));
@@ -9337,6 +9374,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh,
                 "https://api.github.com",
@@ -11679,41 +11717,58 @@ mod tests {
     /// #833: a favor-remote run unpicked past `spill_after` comes back at once when this machine
     /// has room (cancelled on GitHub, ref deleted), not after the pickup timeout; without room it
     /// keeps waiting on GitHub and comes back when room appears (it is no longer sent back at the
-    /// timeout into a held queue); under plain `remote` it is not spilled. The fake clock drives
-    /// time; only outcomes are asserted.
+    /// timeout into a held queue); under plain `remote` it is not spilled. `favor-local` does the
+    /// same with the project's default Linux label on a Mac, and a suite that names Windows
+    /// stays on GitHub. The fake clock drives time; only outcomes are asserted.
     #[test]
     fn an_unpicked_favor_remote_run_comes_back_early_when_this_machine_has_room() {
         token();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
-        // (fallback, asks answered "no room" before room appears, comes back before the timeout?)
-        for (fallback, no_for, early, local) in [
-            (true, 0, true, true),
-            (true, 1000, false, true),
-            (false, 0, false, false),
+        use crate::nodes::Os;
+        let mut windows = mason_testing::Suite::new("w", "c", mason_testing::ParserKind::Tap);
+        windows.runs_on = Some("windows-2022".into());
+        // (fallback, favor-local on a Mac, the suite, asks answered "no room" before room
+        // appears, comes back before the timeout?, comes back?)
+        for (fallback, favor_local, suite, no_for, early, local) in [
+            (true, false, None, 0, true, true),
+            (true, false, None, 1000, false, true),
+            (false, false, None, 0, false, false),
+            (true, true, None, 0, true, true),
+            (true, true, Some(&windows), 0, false, false),
         ] {
+            let case = format!("{fallback} {favor_local} {} {no_for}", suite.is_some());
             let r = repo();
             let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), fallback);
             s.spill_after = Some(Duration::from_secs(30));
             s.local_room = Some(room_after(no_for).0);
+            if favor_local {
+                s.host_os = Os::Macos;
+                s.default_label_free = true;
+            }
+            let s = s.for_suite(suite);
             let logs = tempfile::tempdir().unwrap();
             let start = clk.now_ms();
             // Plain `remote` is not spilled and, with no fallback, ends at the timeout.
+            let mut run = spec("x9");
+            if let Some(r) = suite.and_then(|w| w.runs_on.clone()) {
+                run.runs_on = r;
+            }
             let out = run_or_fallback(
                 &s,
-                &spec("x9"),
+                &run,
                 logs.path(),
                 &give_up_after_many_looks(),
                 &Grant::test(),
             );
-            assert_eq!(matches!(out, Ok(None)), local, "{fallback} {no_for}");
+            assert_eq!(matches!(out, Ok(None)), local, "{case}");
             let waited = clk.now_ms() - start;
             assert_eq!(
                 waited < s.pickup_timeout.as_millis() as u64,
                 early,
-                "{fallback} {no_for}: {waited}"
+                "{case}: {waited}"
             );
             assert_eq!(gh.cancels.lock().unwrap().len(), 1);
             assert_eq!(refs(&r.bare), "");
@@ -13755,6 +13810,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh.clone(),
                 "https://api.github.com",

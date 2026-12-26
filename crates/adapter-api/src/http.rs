@@ -179,16 +179,20 @@ impl Default for Curl {
     }
 }
 
+/// The curl every caller runs: the system's where there is one, else `curl` from PATH (Windows).
+/// A `curl` found first on PATH may be an old one (MacPorts shipped 7.46), with no HTTP/2 and a
+/// CA list too old to verify GitHub's certificate.
+pub fn curl_program() -> &'static str {
+    if std::path::Path::new("/usr/bin/curl").exists() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    }
+}
+
 impl Curl {
-    /// The curl to run. One that speaks HTTP/2 is needed when `http2` is set, and a `curl` found
-    /// first on PATH may be an old one without it (MacPorts shipped 7.46, which answers
-    /// "Unsupported protocol"), so the system's is preferred then.
     fn program(&self) -> &'static str {
-        if self.http2 && std::path::Path::new("/usr/bin/curl").exists() {
-            "/usr/bin/curl"
-        } else {
-            "curl"
-        }
+        curl_program()
     }
 
     /// The config sent to curl on stdin: the URL, method, headers (the token among them) and
@@ -568,6 +572,22 @@ mod tests {
         assert_eq!(status, 304);
         assert_eq!(github_budget::quota_of(&h).unwrap().remaining, 3382);
         assert!(parse_head("").is_err());
+    }
+
+    #[test]
+    fn the_systems_curl_is_run_before_one_on_the_path() {
+        let want = if std::path::Path::new("/usr/bin/curl").exists() {
+            "/usr/bin/curl"
+        } else {
+            "curl"
+        };
+        for http2 in [false, true] {
+            let c = Curl {
+                http2,
+                ..Curl::default()
+            };
+            assert_eq!(c.program(), want, "http2 = {http2}");
+        }
     }
 
     #[test]
