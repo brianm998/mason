@@ -1134,9 +1134,7 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
-    if place.is_some_and(|(_, s)| s.github_only) {
-        site = site.never_here();
-    }
+    site = site.for_suite(place.map(|(_, s)| s));
     // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
     site.node_move = crate::nodes::queued_check_move(
         d,
@@ -1841,11 +1839,7 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
-        site.never_here()
-    } else {
-        site
-    };
+    let site = site.for_suite(Some(ps));
     // No node move for these: they are the shards the node had no room for, and the split
     // itself takes them back when it has (#2031).
     let rs_id = format!("{id}-g{round}");

@@ -7,23 +7,49 @@
 //! or waits for a slot also holds a presence lock (`procs/<pid>.lock`), and no process
 //! takes more than its share: `limit` divided by the processes present, rounded up.
 //! Without that, one test binary with many threads re-took every slot the moment it came
-//! free (its threads poll far more often than another binary's few), and the other
+//! free (its threads polled far more often than another binary's few), and the other
 //! binaries' tests sat idle until their patience ran out, holding their suites' test-suite
 //! slots the whole time.
+//!
+//! In one process only one thread looks at the lock files. The [`take`]s queue up, first come
+//! first served; the one at the head looks every [`LOOK_EMPTY`] (a process holding nothing)
+//! or [`LOOK_HOLDING`], and the others sleep on a condvar of their own until they are at the
+//! head. A slot this process lets go wakes the head at once. A blocking `flock` cannot do the
+//! looking: it waits for one file of the `limit`, not for any of them, and it cannot see this
+//! process's share grow when another process goes.
+//!
+//! A process that lets go a slot at or above an even split ([`yields`]) leaves it alone for
+//! [`YIELD`], longer than other processes' looks are apart, so that when `limit` does not
+//! divide evenly the odd slots move round instead of staying with whoever had them first.
+//! The files and locks are the same as older builds use, and both kinds may run at once.
 
 use nix::fcntl::{Flock, FlockArg};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// How often the head of the queue looks while its process holds no slot, and while it does.
+const LOOK_EMPTY: Duration = Duration::from_millis(25);
+const LOOK_HOLDING: Duration = Duration::from_millis(50);
+/// How long this process leaves a slot it let go to the others (see [`yields`]).
+const YIELD: Duration = Duration::from_millis(100);
+
+/// Whether a process that now holds `own` of `limit` slots, one just let go, leaves it to the
+/// other processes for a moment: only if others are present and it already has an even
+/// split, rounded down.
+pub fn yields(own: usize, limit: usize, procs: usize) -> bool {
+    procs > 1 && own >= limit / procs
+}
 
 /// One held slot; dropping it releases the lock and this process's claim on it.
 pub struct Held {
     dir: PathBuf,
     id: u64,
-    _lock: Flock<File>,
+    limit: usize,
+    lock: Option<Flock<File>>,
 }
 
 impl Held {
@@ -38,9 +64,16 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.unwatch();
+        // Unlock before the head of the queue is woken, so that it finds the slot free.
+        drop(self.lock.take());
         let mut st = state();
         let s = entry(&mut st, &self.dir);
         s.own = s.own.saturating_sub(1);
+        s.released += 1;
+        if yields(s.own, self.limit, s.procs_seen) {
+            s.yield_until = Some(Instant::now() + YIELD);
+        }
+        s.wake_head();
         drop(st);
         leave(&self.dir);
     }
@@ -92,6 +125,21 @@ struct DirState {
     /// this is above zero.
     users: usize,
     presence: Option<Flock<File>>,
+    /// The `take`s waiting here, oldest first, each with the condvar it sleeps on.
+    queue: VecDeque<(u64, Arc<Condvar>)>,
+    /// Slots this process has let go, ever: a head that sees it move looks again at once.
+    released: u64,
+    yield_until: Option<Instant>,
+    /// Processes present at the last look.
+    procs_seen: usize,
+}
+
+impl DirState {
+    fn wake_head(&self) {
+        if let Some((_, cv)) = self.queue.front() {
+            cv.notify_one();
+        }
+    }
 }
 
 static STATE: Mutex<Option<HashMap<PathBuf, DirState>>> = Mutex::new(None);
@@ -213,11 +261,13 @@ pub fn shared_dir() -> PathBuf {
 /// Take a free slot of `limit` in `dir` without waiting, or `None` when all are held or
 /// this process already holds its share.
 pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
+    LOOKS.with(|n| n.set(n.get() + 1));
     make_dir(dir).ok()?;
     enter(dir);
     let procs = present(dir);
     let mut st = state();
     let s = entry(&mut st, dir);
+    s.procs_seen = procs;
     let lock = if s.own < share(limit, procs) {
         lock_free_slot(dir, limit)
     } else {
@@ -232,7 +282,8 @@ pub fn try_take(dir: &Path, limit: usize) -> Option<Held> {
             Some(Held {
                 dir: dir.to_path_buf(),
                 id,
-                _lock: lock,
+                limit,
+                lock: Some(lock),
             })
         }
         None => {
@@ -517,20 +568,96 @@ pub fn hung_line(held_ms: u128, test: &str, secs: u64) -> String {
     format!("mason-world-hung {held_ms} {test} killed after {secs} s")
 }
 
+thread_local! {
+    static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times the calling thread has looked at the lock files for a slot.
+pub fn looks_on_this_thread() -> u64 {
+    LOOKS.with(std::cell::Cell::get)
+}
+
+/// How many `take`s of this process are waiting in `dir`.
+pub fn queued(dir: &Path) -> usize {
+    entry(&mut state(), dir).queue.len()
+}
+
+/// One `take`'s place in the queue; leaving it wakes whoever is then at the head.
+struct Turn {
+    dir: PathBuf,
+    id: u64,
+    wake: Arc<Condvar>,
+}
+
+impl Turn {
+    fn join(dir: &Path) -> Turn {
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let wake = Arc::new(Condvar::new());
+        entry(&mut state(), dir).queue.push_back((id, wake.clone()));
+        Turn {
+            dir: dir.to_path_buf(),
+            id,
+            wake,
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut st = state();
+        let s = entry(&mut st, &self.dir);
+        s.queue.retain(|(id, _)| *id != self.id);
+        s.wake_head();
+    }
+}
+
 /// Wait up to `patience` for a slot, counted as present the whole time so the processes
 /// holding slots leave this one its share. `None` after that: a test that holds one world
 /// and makes another could wait for ever if every slot were held that way, so it goes ahead.
+///
+/// The waits of one process are served in the order they came, and only the oldest looks at
+/// the lock files. The queue and the count of slots let go are read under the same mutex the
+/// condvars wait on, so no wakeup is lost between a look and the sleep after it.
 pub fn take(dir: &Path, limit: usize, patience: Duration) -> Option<Held> {
     let _waiting = join(dir);
     let end = Instant::now() + patience;
+    let turn = Turn::join(dir);
+    // Declared after `turn`, so dropped (unlocked) before it.
+    let mut st = state();
     loop {
-        if let Some(h) = try_take(dir, limit) {
-            return Some(h);
-        }
-        if Instant::now() >= end {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(250));
+        let now = Instant::now();
+        let s = entry(&mut st, dir);
+        let head = s.queue.front().is_some_and(|(id, _)| *id == turn.id);
+        let pause = if !head {
+            if now >= end {
+                return None;
+            }
+            end - now
+        } else if let Some(until) = s.yield_until.filter(|u| *u > now && now < end) {
+            until.min(end) - now
+        } else {
+            let released = s.released;
+            drop(st);
+            if let Some(h) = try_take(dir, limit) {
+                return Some(h);
+            }
+            let now = Instant::now();
+            st = state();
+            if now >= end {
+                return None;
+            }
+            let s = entry(&mut st, dir);
+            if s.released != released {
+                continue;
+            }
+            let look = if s.own == 0 { LOOK_EMPTY } else { LOOK_HOLDING };
+            look.min(end - now)
+        };
+        st = turn
+            .wake
+            .wait_timeout(st, pause)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
