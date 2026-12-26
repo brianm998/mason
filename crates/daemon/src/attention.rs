@@ -102,8 +102,9 @@ pub fn card_json(card: &Card, hash: &str) -> Value {
     v
 }
 
-/// The most characters an answer's context may have.
-pub const CONTEXT_MAX: usize = 2000;
+/// The most characters an answer's context may have: room for a pasted command output or crash
+/// report, and still inside the [`DECISIONS_PROMPT_MAX`] a prompt includes.
+pub const CONTEXT_MAX: usize = 20_000;
 
 /// `text` followed by the owner's context, labelled as the owner's words.
 pub fn with_context(text: &str, context: Option<&str>) -> String {
