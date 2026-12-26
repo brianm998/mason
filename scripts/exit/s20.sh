@@ -106,6 +106,10 @@ SH
 chmod +x "$root/ssh-shim"
 # (An environment may restrict git to file:// transports; this test needs ssh.)
 export SSH_SHIM_LOG="$root/ssh.log" GIT_SSH_COMMAND="$root/ssh-shim" GIT_ALLOW_PROTOCOL=file:ssh
+# The daemon reads the account's model catalogue from CODEX_HOME (else ~/.codex) and drops a
+# model it does not list, such as this ladder's two. An empty one: no catalogue, as on CI.
+export CODEX_HOME="$root/codex-home"
+mkdir -p "$CODEX_HOME"
 
 # The scripted Codex. Per invocation, in order, in the develop worktree:
 #   1 dies at once (a crash)  -> the ladder retries on the next model, a fresh session

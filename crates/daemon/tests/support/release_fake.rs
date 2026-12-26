@@ -46,6 +46,8 @@ struct State {
     lagging: Option<(RunEvidence, Option<Visibility>, Option<RunFailures>)>,
     cancels: u32,
     no_rerun: bool,
+    /// The provider cannot be asked what became of a run.
+    outage: bool,
     /// The errors the next `rerun_failed` calls answer, first first.
     rerun_errors: VecDeque<ApiError>,
     reruns: u32,
@@ -184,6 +186,11 @@ impl FakeRelease {
         let mut s = self.s.lock().unwrap();
         let e = s.evidence.as_mut().expect("script a scenario first");
         e.destinations = list.iter().map(|(n, st)| dest(n, *st)).collect();
+    }
+
+    /// `outcome` answers an outage until it is turned off.
+    pub fn outage(&self, on: bool) {
+        self.s.lock().unwrap().outage = on;
     }
 
     /// What `failures` reports now.
@@ -415,7 +422,14 @@ impl ReleaseProvider for FakeRelease {
             sha256: None,
         }])
     }
+    fn run_url(&self, run: &RunRef) -> Result<Option<String>, ApiError> {
+        self.known(run)?;
+        Ok(Some("https://forge.test/runs/1".into()))
+    }
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
+        if self.s.lock().unwrap().outage {
+            return Err(ApiError::new(ErrorKind::Unavailable, "the forge is down"));
+        }
         self.known(run)?;
         let mut e = self.evidence();
         if let Some(seen) = Self::draft_job_seen(&self.s.lock().unwrap()) {

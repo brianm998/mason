@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)] // Unix-only: signals, permission bits or unix sockets. Windows coverage comes with the later port tasks.
 
-use mason_step_host::client::{collect_to_file, ClientError, Event, HostClient};
-use mason_step_host::host::{run_reading, HostConfig, MAX_SOCK_PATH};
+use mason_step_host::client::{collect_to_file, stop_or_reap, ClientError, Event, HostClient};
+use mason_step_host::host::{check_sock_path, run_reading, sock_path, HostConfig, MAX_SOCK_PATH};
 use mason_step_host::launcher::{
     exit_signal, launching, launching_under, spawn_host, spawn_host_within, SpawnOptions, HOST_ERR,
     START_LIMIT,
@@ -1025,6 +1025,61 @@ fn a_socket_path_over_the_limit_is_refused_before_a_host_is_started() {
     assert!(e.contains("101 characters"), "{e}");
     assert!(e.contains(&sock.display().to_string()), "{e}");
     assert!(!marker.exists() && !r.exists(), "nothing was started");
+}
+
+/// The id shapes that did not fit under a data directory of 46 characters.
+const LONG_IDS: [&str; 4] = [
+    "redbase-lift-u1798263736554-exit-scripts-landing",
+    "outside-69d62b6e21-rerun-u-exit-scripts-landing",
+    "confirm-8688bc291e93-1798232265473-u-exit-scripts~confirm",
+    "b2281-post-bisect0-u1798215867983-swift-clients",
+];
+
+#[test]
+fn a_long_id_has_a_socket_that_fits_and_a_short_one_keeps_its_own() {
+    let hosts = PathBuf::from("/Users/abcde/Library/Application Support/mason/h");
+    assert_eq!(hosts.parent().unwrap().as_os_str().len(), 46);
+    let mut seen = std::collections::HashSet::new();
+    for id in LONG_IDS {
+        let dir = hosts.join(id);
+        assert!(check_sock_path(&dir.join("sock")).is_err(), "{id} fits");
+        let sock = sock_path(&dir);
+        check_sock_path(&sock).unwrap();
+        assert_eq!(sock.parent(), Some(hosts.as_path()), "{id}");
+        assert_eq!(sock_path(&dir), sock);
+        assert!(seen.insert(sock), "{id} shares a socket");
+    }
+    // A daemon built later must find the host this one started: the name never changes.
+    assert_eq!(
+        sock_path(&hosts.join(LONG_IDS[0])),
+        hosts.join(".s4e0b3f913757e1bf")
+    );
+    let short = hosts.join("t4066r21972-u-build");
+    assert_eq!(sock_path(&short), short.join("sock"));
+}
+
+#[test]
+fn hosts_with_long_ids_start_answer_and_leave_no_socket() {
+    let (_d, r) = root();
+    for id in LONG_IDS {
+        // Longer still, so that the id does not fit under a short temporary directory either.
+        let id = format!("{id}-{}", "x".repeat(MAX_SOCK_PATH));
+        let info = spawn_host(&opts(&r, &id, "echo hi")).unwrap();
+        assert_eq!(info.sock, sock_path(&info.dir));
+        assert_eq!(info.sock.parent(), Some(r.as_path()));
+        let (bytes, rec, _) = drain(&mut connect(&info.sock), 0);
+        assert_eq!((rec.code, bytes.as_slice()), (0, b"hi\n".as_slice()));
+    }
+    // A stop reaches the host by its directory alone, as after a daemon restart.
+    let id = "s".repeat(MAX_SOCK_PATH);
+    let info = spawn_host(&opts(&r, &id, "sleep 600")).unwrap();
+    assert!(stop_or_reap(&info.dir, 100, "test"));
+    // A killed host cannot unlink its socket: reaping it does.
+    let id = "k".repeat(MAX_SOCK_PATH);
+    let info = spawn_host(&opts(&r, &id, "sleep 600")).unwrap();
+    assert!(info.sock.exists());
+    assert!(reap_dir(&info.dir).host_killed);
+    assert!(!info.sock.exists(), "the socket was left behind");
 }
 
 #[test]
