@@ -73,7 +73,7 @@ pub(crate) fn confirm_scripts(
         .map_err(|e| e.to_string())?;
     }
     let result = (|| {
-        crate::jobs::setup_checkout(&def, &wt)?;
+        crate::jobs::setup_own_checkout(&def, &wt)?;
         let who = Who {
             d: d.clone(),
             task: None,
