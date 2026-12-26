@@ -673,6 +673,9 @@ fn candidates(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec) -> Vec<Candid
     let mut rows = d
         .nodes
         .usable(&cfg, &spec.project, &spec.suite, &spec.command, &needs);
+    // Never a node of another OS than the suite's `runs_on`: its result would be thrown away.
+    let runs_on = crate::nodes::runs_on_of(d, &spec.project, &spec.suite);
+    rows.retain(|r| crate::nodes::os_matches(&r.3, runs_on.as_deref()));
     // A run bound to one node goes there or nowhere (s1468).
     let want = match want.and_then(crate::place::only_for) {
         Some(nid) => {
@@ -949,7 +952,7 @@ pub fn start(
         cwd,
         base_ref,
         None,
-        false,
+        &Default::default(),
         &crate::gates::globs_of(&spec.env),
         &crate::remote::run_json(spec),
         &format!("mason run {} ({})", spec.id, spec.suite),
@@ -1043,16 +1046,25 @@ pub fn allowed_on_a_node(
             .suite(&spec.suite)
             .is_some_and(|s| s.github_only)
     });
-    if !github_only {
+    let approval = want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL);
+    if !github_only && !approval {
         return Ok(());
     }
-    let mut why = format!(
-        "`{}` runs only on GitHub (github_only), so no node is sent it",
-        spec.suite
-    );
-    if want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL) {
-        why = format!("{why}; it {}", crate::place::WAITS_FOR_WORKFLOW_APPROVAL);
-    }
+    let waits =
+        crate::place::waits_for_workflow_approval(crate::nodewait::task_of_run(&spec.id));
+    let why = if !github_only {
+        format!("no node can run `{}`, and it {waits}", spec.suite)
+    } else {
+        let why = format!(
+            "`{}` runs only on GitHub (github_only), so no node is sent it",
+            spec.suite
+        );
+        if approval {
+            format!("{why}; it {waits}")
+        } else {
+            why
+        }
+    };
     Err(Fail::Error(crate::remote::env_err(&why)))
 }
 

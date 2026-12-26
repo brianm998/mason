@@ -1173,6 +1173,12 @@ pub fn needs_of(d: &Daemon, project: &str, suite_name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The `runs_on` the project's definition gives the suite `suite_name`, if any.
+pub fn runs_on_of(d: &Daemon, project: &str, suite_name: &str) -> Option<String> {
+    let def = d.current_def(d.project_id_by_name(project)?);
+    def.testing.suite(suite_name)?.runs_on.clone()
+}
+
 /// Every need that a suite of a project that may use nodes names, in order: what each node is
 /// asked whether it has.
 pub fn wanted_needs(d: &Daemon, cfg: &NodesCfg) -> Vec<String> {
@@ -2392,6 +2398,7 @@ pub fn candidates_for(
         (g.paired.clone(), g.views.clone())
     };
     let needs = needs_of(d, project, suite_name);
+    let runs_on = runs_on_of(d, project, suite_name);
     let key = refusal_key(suite_name, command);
     let cands = rows
         .iter()
@@ -2402,8 +2409,9 @@ pub fn candidates_for(
                 crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls))
             });
             let status = v.and_then(|v| v.status.as_ref());
-            let covers = status.is_some_and(|s| covers_run(s, suite_name, command, &needs))
-                && !d.nodes.refused(&r.nid, project, key, now_ms());
+            let covers = status.is_some_and(|s| {
+                os_matches(s, runs_on.as_deref()) && covers_run(s, suite_name, command, &needs)
+            }) && !d.nodes.refused(&r.nid, project, key, now_ms());
             let free = status.map_or(0, |s| {
                 let max = s["jobs"]["max"].as_u64().unwrap_or(0);
                 let running = s["jobs"]["running"].as_u64().unwrap_or(0);

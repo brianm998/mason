@@ -12,6 +12,7 @@ pub mod downloads;
 pub mod drafts;
 pub mod fix;
 pub mod githost;
+pub mod lost;
 pub mod notes;
 pub mod plans;
 pub mod runner;
