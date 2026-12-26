@@ -174,9 +174,17 @@ pub fn refresh(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, waiting: &[
                         let n = waiting.iter().map(|w| &w.1).collect::<BTreeSet<_>>().len();
                         st.complete = st.waiting == waiting && cache.len() == n * (n + 1) / 2;
                         // Tasks predicted to conflict with the base are resolved while they wait.
+                        // Without a session (#3910) also those a known resolver should handle: its
+                        // merge can still fail, and then the task goes back at once.
                         return waiting
                             .iter()
-                            .filter(|(t, _)| st.base.contains_key(t))
+                            .filter(|(t, h)| {
+                                st.base.contains_key(t)
+                                    || (!cfg.agent_resolver
+                                        && cache
+                                            .get(h, AGAINST_BASE, &tip)
+                                            .is_some_and(|f| !f.is_empty()))
+                            })
                             .cloned()
                             .collect();
                     }

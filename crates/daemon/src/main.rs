@@ -346,6 +346,8 @@ fn main() {
             std::process::exit(1);
         }
     }
+    // `default_port` stands in for the built-in default in a test-config build only (s51).
+    let file_port = file_port.or_else(|| mason_daemon::testcfg::num("default_port"));
     cfg.port = mason_daemon::config::resolve_port(cli_port, file_port, demo);
     // LAN access: daemon.toml `[lan]`, or --lan. Off by default.
     cfg.lan = match mason_daemon::config::load_lan(&cfg.config_dir) {

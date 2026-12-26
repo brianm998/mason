@@ -12,6 +12,8 @@ use support::*;
 
 #[test]
 fn port_precedence() {
+    // The number itself: exit script s51 runs on another default, so it is pinned here.
+    assert_eq!(DEFAULT_PORT, 7423);
     assert_eq!(resolve_port(None, None, false), DEFAULT_PORT);
     assert_eq!(resolve_port(None, Some(9000), false), 9000);
     assert_eq!(resolve_port(Some(0), Some(9000), false), 0);
