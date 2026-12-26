@@ -4609,13 +4609,47 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
+        self.put_postland_hold_red(project, reason, fix, &[])
+    }
+
+    /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
+    /// for a suite that did not build.
+    pub fn put_postland_hold_red(
+        &self,
+        project: &str,
+        reason: &str,
+        fix: Option<u64>,
+        red: &[(String, String)],
+    ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
+        let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix) VALUES (?1,?2,?3)",
-                params![p, r, fix.map(|f| f as i64)],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
+                 VALUES (?1,?2,?3,?4)",
+                params![p, r, fix.map(|f| f as i64), red],
             )
             .map(|_| ())
+        })
+    }
+
+    /// What the project's kept post-land hold saw red; empty when it names nothing.
+    pub fn postland_hold_red(&self, project: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let red: Option<String> = c
+                .query_row(
+                    "SELECT red FROM postland_holds WHERE project = ?1",
+                    params![p],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(red
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
+                .collect())
         })
     }
 

@@ -5576,6 +5576,9 @@ pub(crate) fn run_over(
                 out.test_report.reds.extend(report.reds);
                 out.test_report.passes.extend(report.passes);
                 out.test_report.rerun_system.extend(report.rerun_system);
+                for (suite, errors) in report.errors {
+                    out.test_report.errors.entry(suite).or_default().extend(errors);
+                }
                 (res, full)
             }
         };
@@ -5613,9 +5616,14 @@ pub(crate) fn run_over(
                 notes,
                 results,
             } => {
-                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                // What ran and passed here may prove a post-land hold's red names (#3977),
+                // also in a suite that excused something else.
+                if !matches!(outcome, SuiteOutcome::NotSelected) {
                     let names = results.as_ref().map_or_else(Vec::new, passed_names);
-                    out.passed.insert(name.clone(), names);
+                    d.landing.note_ran(&p.id, &tree.tree, name, &names);
+                    if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                        out.passed.insert(name.clone(), names);
+                    }
                 }
                 out.notes.push(notes.join("; "))
             }
