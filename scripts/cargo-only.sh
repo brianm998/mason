@@ -160,22 +160,42 @@ with_args() {
   if [ -n "$a" ]; then printf 'cargo test %s%s\n' "$a" "${1#cargo test}"; else printf '%s\n' "$1"; fi
 }
 
-is_marked() { grep -qxF -- "$mark" "$1"; }
-code_of() { grep -vE '^[[:space:]]*(#|$)' "$1" || true; }
-cargo_lines() { code_of "$1" | grep -E -- "$cargo_re" || true; }
+# Reads FILE once, with builtins only: a process per line kept the kernel busy. Sets `marked` to 1 when
+# a whole line is the mark, and `code` to the lines that are neither blank nor comment. A file with a
+# NUL byte is never cargo-only (`read` would drop the byte). Blank and comment lines are found without
+# `=~`, which fails on a line holding invalid UTF-8.
+read_script() {
+  local l=
+  marked=0 code=
+  [ -f "$1" ] || { echo "cargo-only: $1: no such file" >&2; return 0; }
+  while IFS= read -r l || [ -n "$l" ]; do
+    [ "$l" != "$mark" ] || marked=1
+    [[ ${l%%'#'*} != *[![:space:]]* ]] || code+=$l$'\n'
+  done < "$1"
+  if [ -n "$code" ] && IFS= read -r -d '' l 2>/dev/null < "$1"; then code="Binary file $1 matches"; fi
+}
+is_marked() { local marked code; read_script "$1"; [ $marked -eq 1 ]; }
+cargo_lines() {
+  local marked code l
+  read_script "$1"
+  while IFS= read -r l; do
+    [[ $l =~ $cargo_re ]] && printf '%s\n' "$l"
+  done <<<"$code"
+  return 0
+}
 
 problems() {
-  local f=$1 l
-  is_marked "$f" || { echo "not marked"; return; }
-  [ -n "$(cargo_lines "$f")" ] || echo "no cargo test line"
+  local f=$1 l marked code cargo=0 more=
+  read_script "$f"
+  [ $marked -eq 1 ] || { echo "not marked"; return; }
   while IFS= read -r l; do
     [ -n "$l" ] || continue
-    printf '%s\n' "$l" | grep -qE -- "$cargo_re" && continue
-    printf '%s\n' "$l" | grep -qE -- "$other_re" && continue
-    echo "line is more than cargo test: $l"
-  done <<EOT
-$(code_of "$f")
-EOT
+    if [[ $l =~ $cargo_re ]]; then cargo=1
+    elif ! [[ $l =~ $other_re ]]; then more+="line is more than cargo test: $l"$'\n'
+    fi
+  done <<<"$code"
+  [ $cargo -eq 1 ] || echo "no cargo test line"
+  printf '%s' "$more"
 }
 
 # Words of a plain `cargo test` line split into the target selection (`key`: everything but the test
