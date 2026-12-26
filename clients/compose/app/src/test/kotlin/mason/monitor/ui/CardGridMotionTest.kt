@@ -22,7 +22,6 @@ import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.runComposeUiTest
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -170,6 +169,7 @@ class CardGridMotionTest {
         home = HomeView(stages = listOf(SidebarSection(state = "developing", title = "Developing", rows = rows(1, 2))))
     }
 
+    /** Folds and unfolds the list through the model: a click would move the hand-driven clock too. */
     private fun ComposeUiTest.fold(motion: Motion, after: ComposeUiTest.() -> Unit) {
         val m = home()
         mainClock.autoAdvance = false
@@ -180,11 +180,11 @@ class CardGridMotionTest {
         }
         settle()
         assertEquals(1, count("home:stage-card:developing:1"))
-        onNodeWithTag("home:stage:developing:toggle").performClick()
+        runOnUiThread { m.setHomeSectionExpanded("developing", false) }
         settle()
         after()
         assertEquals(0, count("home:stage-card:developing:1"))
-        onNodeWithTag("home:stage:developing:toggle").performClick()
+        runOnUiThread { m.setHomeSectionExpanded("developing", true) }
         settle()
         assertEquals(1, count("home:stage-card:developing:1"))
     }
