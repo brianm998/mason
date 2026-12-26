@@ -204,22 +204,16 @@ pub(crate) fn run_slice(
         .testing
         .suite(suite)
         .ok_or_else(|| format!("the definition has no suite `{suite}`"))?;
-    let mut s = whole.clone();
-    s.name = format!("{suite}~rolling");
-    s.min_tests = 0;
-    s.shards = 1;
-    s.shard_command = None;
-    s.timeout = Some(limit);
-    if macos {
-        s.runs_on = Some("macos-latest".into());
-    }
-    s.command = rerun_command(whole, names, false);
+    let s = slice_suite(whole, names, macos, limit);
+    // The pool the debts share keeps the size a debt payment gives it; a slice takes one unit.
+    let units =
+        crate::remote::remote_cfg(d, &p.id).map_or(DEFAULT_DEBT_UNITS, |r| r.debt_units);
     let at = AtTip {
         tip,
         dir,
         prefix: format!("rolling-{}-{}", &tip[..tip.len().min(12)], now_ms()),
         what: "debt running a slice of the rolling full test",
-        units: 1,
+        units,
     };
     at_tip(d, pid, &s.clone(), &at, |who, lock, wt, tree, logs| {
         match run_suite(who, &p.path, lock, &def, &s, wt, tree, &mut |_| {}) {
@@ -248,6 +242,27 @@ pub(crate) fn run_slice(
             SuiteRun::Gone => Err("stopped".into()),
         }
     })
+}
+
+/// `whole` cut down to the tests `names`: one GitHub runner of the system their rows name, whatever
+/// the project's placement mode is. On this machine the result would count for its own system, and
+/// a Linux row would never get a pass.
+fn slice_suite(whole: &Suite, names: &[String], macos: bool, limit: Duration) -> Suite {
+    let mut s = whole.clone();
+    s.name = format!("{}~rolling", whole.name);
+    s.min_tests = 0;
+    s.shards = 1;
+    s.shard_command = None;
+    s.timeout = Some(limit);
+    s.github_only = true;
+    let named_macos = s.runs_on.as_deref().is_some_and(|r| r.contains("macos"));
+    if macos && !named_macos {
+        s.runs_on = Some("macos-latest".into());
+    } else if s.runs_on.is_none() {
+        s.runs_on = Some("ubuntu-latest".into());
+    }
+    s.command = rerun_command(whole, names, false);
+    s
 }
 
 /// Take what one red run answered out of `remaining` into `out`. Returns whether it left scripts
@@ -327,4 +342,30 @@ fn script_blocks(dir: &Path) -> BTreeMap<String, String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3750: a slice runs on GitHub on its row's system under every placement mode, also where
+    /// `favor-local` keeps ordinary runs here with `overflow = false`.
+    #[test]
+    fn a_slice_goes_to_github_on_the_system_of_its_row() {
+        let mut whole = Suite::new("cw", "cargo test", mason_testing::ParserKind::Tap);
+        whole.shards = 4;
+        for (macos, runner) in [(false, "ubuntu-latest"), (true, "macos-latest")] {
+            let s = slice_suite(&whole, &["a".into()], macos, Duration::from_secs(60));
+            let mut f = crate::place::Facts::plain(crate::place::Mode::FavorLocal);
+            f.project_runs_on = Some("macos-15".into());
+            f.overflow = false;
+            f.suite_github_only = s.github_only;
+            f.suite_runs_on = s.runs_on.clone();
+            match crate::place::decide(&f) {
+                crate::place::Place::GitHub { runs_on, .. } => assert_eq!(runs_on, runner),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(s.shards, 1);
+        }
+    }
 }

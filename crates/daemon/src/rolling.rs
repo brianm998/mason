@@ -369,10 +369,11 @@ pub fn universe(
         if timed.is_empty() {
             out.extend(records.keys().filter(|i| i.group == grp).cloned());
         } else {
+            let macos = suite.runs_on.as_deref().is_some_and(|r| r.contains("macos"));
             out.extend(timed.into_iter().map(|name| Id {
                 group: grp.clone(),
                 name,
-                system: "linux".into(),
+                system: if macos { "macos" } else { "linux" }.into(),
             }));
         }
     }
