@@ -1,0 +1,9 @@
+.mason/mason.toml
+.mason/run.json
+crates/cli/src/main.rs
+crates/core/src/ci_watch.rs
+crates/daemon/src/ci_watch.rs
+crates/daemon/tests/it/project_ci_card.rs
+crates/daemon/tests/support/lw.rs
+docs/decisions/0149-base-branch-ci-watch.md
+docs/stages/s3884.md
