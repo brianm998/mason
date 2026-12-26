@@ -123,7 +123,18 @@ fn planted_hooks_and_config_commands_do_not_run_and_the_registered_ssh_does() {
     // The daemon's scratch folder goes with its test; the global config git is given stays,
     // so another test's git in this process never reads a file that is being deleted.
     let data_dir = w.s.data_dir.clone();
-    drop(w);
+    // Dropping a world only asks its daemon to stop: a landing job still in its follow-up, or
+    // a loop mid-pass, writes into the data dir, and a removal that runs beside it leaves the
+    // folder behind. So the scratch goes after the daemon and its threads have ended.
+    let threads = w.d.thread_probe();
+    let daemon = std::sync::Arc::downgrade(&w.d);
+    let W { s, d } = w;
+    d.shut_down();
+    drop(d);
+    wait_for("the daemon and its named threads to end", 60, || {
+        daemon.upgrade().is_none() && threads().is_empty()
+    });
+    drop(s);
     assert!(!data_dir.exists(), "the scratch is gone");
     let cmd = git::command();
     let given = cmd

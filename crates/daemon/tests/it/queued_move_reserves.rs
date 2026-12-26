@@ -166,6 +166,7 @@ fn follow_until(
         resplit: None,
         test_env: vec![],
         host_os: Os::Linux,
+        default_label_free: false,
         gh: GitHub::new(
             gh.clone(),
             "https://api.github.com",
