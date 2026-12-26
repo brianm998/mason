@@ -6041,6 +6041,22 @@ fn main() {
                         if off { "off" } else { "on" },
                         r["effect"].as_str().unwrap_or("")
                     );
+                    let covered: Vec<&str> = r["workflows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| w.as_str())
+                        .collect();
+                    if !covered.is_empty() {
+                        println!(
+                            "Workflow files approved as committed: {}",
+                            covered.join(", ")
+                        );
+                    } else if !off {
+                        println!(
+                            "No committed workflow change on its branch, so no workflow edit is approved"
+                        );
+                    }
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);
