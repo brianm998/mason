@@ -1367,7 +1367,7 @@ pub(crate) fn run_at_base_in(
         )
         .map_err(|_| NoBase::Failed)?;
     }
-    if let Err(e) = crate::schedule_place::setup_checkout(&c.d, &c.def, &wt) {
+    if let Err(e) = crate::schedule_place::setup_own_checkout(&c.d, &c.def, &wt) {
         tracing::warn!(task = c.task.0, "base check at {base}: {e}");
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(repo, &wt);

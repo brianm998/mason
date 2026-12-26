@@ -104,12 +104,23 @@ pub fn setup_refusal(def: &Definition) -> Option<String> {
 /// `jobs::setup_checkout`, except that a coordinator refuses a step that calls a build tool and
 /// names it and the definition.
 pub fn setup_checkout(d: &Daemon, def: &Definition, wt: &Path) -> Result<(), String> {
+    refuse_setup(d, def)?;
+    crate::jobs::setup_checkout(def, wt)
+}
+
+/// [`setup_checkout`] for a checkout MASON made for itself (`jobs::setup_own_checkout`).
+pub(crate) fn setup_own_checkout(d: &Daemon, def: &Definition, wt: &Path) -> Result<(), String> {
+    refuse_setup(d, def)?;
+    crate::jobs::setup_own_checkout(def, wt)
+}
+
+fn refuse_setup(d: &Daemon, def: &Definition) -> Result<(), String> {
     if crate::place::coordinator_only(d) {
         if let Some(why) = setup_refusal(def) {
             return Err(why);
         }
     }
-    crate::jobs::setup_checkout(def, wt)
+    Ok(())
 }
 
 /// How a command sent to a node ended.

@@ -3953,7 +3953,7 @@ fn make(
             .unwrap_or_default()
     });
     let def = d.current_def(pid);
-    let r = crate::jobs::setup_checkout(&def, &wt)
+    let r = crate::jobs::setup_own_checkout(&def, &wt)
         .map_err(JobError::Failed)
         .and_then(|()| {
             run_job(&Job {
