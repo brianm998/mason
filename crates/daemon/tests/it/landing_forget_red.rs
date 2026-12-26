@@ -11,7 +11,7 @@ use mason_core::*;
 use support::lw::*;
 use support::*;
 
-const TOML: &str =
+pub(crate) const TOML: &str =
     "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
 const NOW_TOML: &str =
     "window = \"600s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n";
@@ -31,7 +31,7 @@ echo "ok 1 - $n"
     )
 }
 
-fn reds(gate: &std::path::Path) -> usize {
+pub(crate) fn reds(gate: &std::path::Path) -> usize {
     std::fs::read_to_string(gate.join("reds")).map_or(0, |t| t.lines().count())
 }
 
@@ -68,7 +68,7 @@ fn post(
 }
 
 /// How many finished batches say they reused an earlier run.
-fn reusing_batches(w: &W) -> usize {
+pub(crate) fn reusing_batches(w: &W) -> usize {
     w.d.store
         .batches(Some("scratch"), 100)
         .unwrap()
@@ -77,7 +77,7 @@ fn reusing_batches(w: &W) -> usize {
         .count()
 }
 
-fn finished_batches(w: &W) -> usize {
+pub(crate) fn finished_batches(w: &W) -> usize {
     w.d.store
         .batches(Some("scratch"), 100)
         .unwrap()
@@ -88,7 +88,7 @@ fn finished_batches(w: &W) -> usize {
 
 /// One red task, sent back once by its first batch. Returns the world, the task, the gate dir and
 /// the number of red lines the first batch made.
-fn sent_back_once(toml: &str, now: bool) -> (W, TaskId, tempfile::TempDir, usize) {
+pub(crate) fn sent_back_once(toml: &str, now: bool) -> (W, TaskId, tempfile::TempDir, usize) {
     let gate = tempfile::tempdir().unwrap();
     let script = checks(gate.path());
     let w = world(toml, &[("checks.sh", &script)]);
