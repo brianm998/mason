@@ -95,13 +95,14 @@ fn a_lint_with_no_result_holds_the_batch_and_its_tasks_wait() {
     assert!(text.contains("no GitHub runner could take"), "{text}");
     assert_ne!(state_of(&w.d, t), State::Failed);
     assert!(w.sent_back(t).is_none());
-    assert!(
+    // The condition is raised before the batch's note is stored.
+    let noted = || {
         batch_notes(&w)
             .iter()
-            .any(|n| n.contains("waiting for the environment")),
-        "{:?}",
-        batch_notes(&w)
-    );
+            .any(|n| n.contains("waiting for the environment"))
+    };
+    wait_for("the batch note", 60, noted);
+    assert!(noted(), "{:?}", batch_notes(&w));
     mason_daemon::landing::inject_failure(&repo, "lint", None);
     wait_for("the task to land", 180, || w.landed(t));
     assert!(w.sent_back(t).is_none());

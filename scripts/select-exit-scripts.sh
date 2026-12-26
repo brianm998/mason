@@ -24,7 +24,9 @@ if grep -qx 'all' "$sel"; then
   printf '%s\n' "$all"
   exit 0
 fi
-grep -v '^#' "$sel" | grep -v '^[[:space:]]*$' | sort -u | while IFS= read -r s; do
+# In the file's order, each once: the daemon writes the change's own scripts first, and a run that
+# runs out of time must cut the last ones (#3879). Never sorted.
+grep -v '^#' "$sel" | grep -v '^[[:space:]]*$' | awk '!seen[$0]++' | while IFS= read -r s; do
   case "$s" in *-real.sh|*-manual.sh) continue ;; esac
   [ -e "$s" ] && echo "$s"
 done

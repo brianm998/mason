@@ -85,10 +85,26 @@ public enum OwnerStepsRules {
         return "Open instructions: \(n) step\(n == 1 ? "" : "s") on \(list) ›"
     }
 
-    /// The first step's command on one line, cut to `max` characters with an ellipsis; nil without steps.
+    /// A step with no command: work the owner does by hand, shown as text with nothing to copy.
+    public static func byHand(_ s: Mason_V1_OwnerStep) -> Bool {
+        s.run.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// With a step by hand, the chat about it is the dialog's prominent action.
+    public static func chatIsProminent(_ steps: [Mason_V1_OwnerStep]) -> Bool { steps.contains(where: byHand) }
+
+    /// The button on a step by hand.
+    public static let chatAboutStep = "Chat with an agent about this step"
+
+    /// The first message of the chat that button opens.
+    public static func chatMessage(_ index: Int, _ s: Mason_V1_OwnerStep) -> String {
+        "Help me with step \(index + 1): \(s.why)"
+    }
+
+    /// The first step's command (or, by hand, what to do) on one line, cut to `max` characters with an ellipsis; nil without steps.
     public static func preview(_ o: Mason_V1_CardOption, max: Int = 60) -> String? {
         guard let s = o.steps.first else { return nil }
-        let line = s.run.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        let line = (byHand(s) ? s.why : s.run).split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
             .joined(separator: " ")
         return line.count <= max ? line : String(line.prefix(max - 1)) + "…"
     }
@@ -100,7 +116,8 @@ public enum OwnerStepsRules {
 
     /// The command with its directory in front, as one line to paste: `cd <dir> && <run>`.
     public static func oneLine(_ s: Mason_V1_OwnerStep) -> String {
-        s.dir.isEmpty ? s.run : "cd \(OpenSession.shellQuote(s.dir)) && \(s.run)"
+        if byHand(s) { return s.why }
+        return s.dir.isEmpty ? s.run : "cd \(OpenSession.shellQuote(s.dir)) && \(s.run)"
     }
 }
 
@@ -182,7 +199,8 @@ public struct InstructionsState: Equatable, Sendable {
         var free = Array(steps.indices)
         var next: [StepProgress] = []
         for s in new {
-            if let at = free.firstIndex(where: { steps[$0].run == s.run && steps[$0].host == s.host && steps[$0].dir == s.dir }) {
+            if let at = free.firstIndex(where: { steps[$0].run == s.run && steps[$0].host == s.host && steps[$0].dir == s.dir
+                && (!OwnerStepsRules.byHand(s) || steps[$0].why == s.why) }) {
                 next.append(progress[free[at]])
                 free.remove(at: at)
             } else {

@@ -19,7 +19,8 @@ cleanup() {
   rm -rf "$root"
 }
 trap cleanup EXIT
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=$PWD/target/debug
 owner=${USER:-owner}
 m() { "$bin/mason" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
@@ -118,12 +119,15 @@ step='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "run_check", "args": {
 cat > "$root/script.json" <<JSON
 {"steps": {"develop": [$step, $step, $step, $step]}}
 JSON
+# The agent edits CI files and run.json, which a project without [self] holds for the owner
+# (decision 2343). Here the remote overlay keeps those edits off the runner, so the hold is off.
 cat > "$root/c/projects/alpha.toml" <<TOML
 path = "$root/repo"
 base = "main"
 remote = "origin"
 test = "false"
 claude_bin = "$bin/fake-claude"
+protect_minimal = false
 
 [agent_env]
 FAKE_CLAUDE_SCRIPT = "$root/script.json"

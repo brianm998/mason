@@ -6,7 +6,9 @@ cd "$(dirname "$0")/../.."
 python3 -I - <<'PY'
 import re,sys
 t=open('.github/workflows/mason-cache.yml').read()
-steps=re.split(r'\n      - ',t.split('    steps:\n',1)[1])
+# The `warm` job only: the jobs after it (`warm-swift`, #2896) have no lookup step of their own.
+warm=re.split(r'\n  (?=\S)',t.split('\n  warm:\n',1)[1])[0]
+steps=re.split(r'\n      - ',warm.split('    steps:\n',1)[1])
 steps=['- '+s if i==0 else s for i,s in enumerate(steps)]
 assert 'id: lookup' in t, 'no lookup id'
 li=[i for i,s in enumerate(steps) if 'id: lookup' in s]

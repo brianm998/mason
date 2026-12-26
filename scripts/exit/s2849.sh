@@ -7,5 +7,5 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 grep -q 'git_credentials' crates/daemon/src/views.rs
-grep -q 'ssh-remote' crates/daemon/src/http.rs
+grep -q 'ssh-remote' crates/daemon/src/http/projects.rs
 echo "OK s2849"

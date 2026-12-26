@@ -4,7 +4,8 @@
 # Structure checks only: s426 runs as its own shard entry, so it is not re-run here (#709).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-bash -n scripts/exit/s11.sh scripts/exit/s23.sh scripts/exit/s426.sh
+bash -n scripts/exit/s11.sh scripts/exit/s23.sh
+grep -q '^s426\.sh	cargo test ' docs/exit-scripts/deleted-cargo-only.tsv
 grep -q 'median' scripts/exit/s11.sh
 # no bare sleep in s23.sh except the 30 s takeover waits, the fake speech command and
 # the commented negative checks / the reload interval

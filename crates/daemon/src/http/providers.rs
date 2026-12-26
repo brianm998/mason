@@ -361,12 +361,15 @@ async fn provider_stats(
     let v = d
         .pool
         .run(move || {
-            let s = crate::provider_stats::view(&d2, now_ms() / 1000, days).ok_or_else(|| {
+            let unread = || {
                 fail(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "the store cannot be read",
                 )
-            })?;
+            };
+            let now = now_ms() / 1000;
+            let mut s = crate::provider_stats::view(&d2, now, days).ok_or_else(unread)?;
+            s.groups = crate::provider_stats::groups(&d2, now, days).ok_or_else(unread)?;
             let mut v = serde_json::to_value(&s)
                 .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             // Task 2102: how often the measured preference agreed with the proxy's choice.

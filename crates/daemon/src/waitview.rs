@@ -363,3 +363,112 @@ fn hold(i: &Inputs, m: &Maker) -> Option<QueueHold> {
         ..Default::default()
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mason_scheduler::{Ahead, Request};
+
+    fn wait(cause: WaitCause, blocker: Option<u64>) -> Wait {
+        Wait {
+            cause,
+            kind: None,
+            position: 1,
+            behind: vec![],
+            held_by: vec![],
+            blocker: blocker.map(|id| Ahead {
+                id,
+                label: "interactive `heavy`".into(),
+                exclusive: true,
+                steps: None,
+                cause: None,
+            }),
+            next_ahead: None,
+            thawed_ms: None,
+            thawed_compile: false,
+            reserve_lapsed_ms: None,
+            reserve_again_ms: None,
+            passed_by: 0,
+            pool: None,
+            runs_ahead: [0; 4],
+            aged: None,
+        }
+    }
+
+    /// The view of `waits`, each the step of task `10 + request id`, with request 1 an
+    /// exclusive lease in the queue.
+    fn view(waits: Vec<(u64, Wait)>) -> WaitsView {
+        let snap = Snapshot {
+            capacity: BTreeMap::new(),
+            used: BTreeMap::new(),
+            holders: vec![],
+            waiting: vec![Request {
+                id: 1,
+                rank: mason_scheduler::Rank::new(false, 0, 2, 0, 1, false),
+                needs: Needs::exclusive(),
+                label: "interactive `heavy`".into(),
+                since: 0,
+                expected_ms: None,
+                drains_compile: false,
+                hold_exempt: false,
+            }],
+        };
+        let step_tasks: HashMap<u64, u64> = waits.iter().map(|(r, _)| (*r, 10 + r)).collect();
+        let waits: BTreeMap<u64, Wait> = waits.into_iter().collect();
+        let leases = HashMap::from([(1, "/x/star".to_string())]);
+        build(&Inputs {
+            now: 60_000,
+            snap: &snap,
+            waits: &waits,
+            task_of: &step_tasks,
+            step_tasks: &step_tasks,
+            leases: &leases,
+        })
+    }
+
+    fn behind() -> Wait {
+        wait(WaitCause::Exclusive, Some(1))
+    }
+
+    fn cpu() -> Wait {
+        let c = WaitCause::Cpu {
+            busy_pct: 90,
+            max_pct: 75,
+        };
+        wait(c, None)
+    }
+
+    fn full() -> Wait {
+        let c = WaitCause::Full {
+            resource: "compile".into(),
+        };
+        wait(c, None)
+    }
+
+    #[test]
+    fn most_tasks_behind_one_exclusive_request_hold_the_queue() {
+        let v = view(vec![(2, behind()), (3, behind()), (4, full())]);
+        let hold = v.hold.expect("a hold");
+        assert_eq!(hold.kind, "exclusive-request");
+        assert_eq!(hold.waiting, 2);
+        assert!(hold.summary.ends_with("2 tasks wait behind it."));
+        let w = &v.tasks[&12];
+        assert_eq!(w.cause, "behind-exclusive");
+        assert_eq!(w.sentence, explain(&behind(), 60_000));
+        assert_eq!(v.leases.len(), 1);
+    }
+
+    #[test]
+    fn a_gate_holds_the_queue_only_for_more_than_half_and_at_least_two() {
+        let hold = view(vec![(2, cpu()), (3, cpu()), (4, full())]).hold;
+        let hold = hold.expect("a hold");
+        assert_eq!(hold.kind, "gate");
+        assert_eq!(hold.cause, "cpu");
+        assert_eq!(hold.waiting, 2);
+        // Half is not most, and one task is not a queue.
+        assert!(view(vec![(2, cpu()), (3, cpu()), (4, full()), (5, full())])
+            .hold
+            .is_none());
+        assert!(view(vec![(2, cpu())]).hold.is_none());
+    }
+}

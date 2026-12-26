@@ -67,10 +67,11 @@ fn the_silent_pass_restarts_a_reattached_step_with_no_job_behind_it() {
     let before = test_runs(&d, t);
     let now = late(&d);
     heartbeat_until(&d, t, now);
+    let snapshot = d.world().unwrap();
     assert_eq!(silent(&d, now), vec![t.0]);
     wait_for("the step to run again", 60, || test_runs(&d, t) > before);
-    // Once per attempt.
-    assert!(silent(&d, now + 3_600_000).is_empty());
+    // Once per attempt: the first attempt's snapshot gets nothing more.
+    assert!(mason_daemon::never_polled::silent_pass(&d, &snapshot, now).is_empty());
 }
 
 #[test]

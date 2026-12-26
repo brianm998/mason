@@ -180,8 +180,9 @@ pub struct TaskFact {
     /// The step is parked on a provider its owner paused: the full wait text
     /// (`waiting for <account>: paused by …`). Nothing is stuck; the owner lifts the pause.
     pub provider_pause: Option<String>,
-    /// A test step parked for the owner's approval of a gated diff: `<short sha> before its
-    /// tests: <why>`. It cannot progress until the owner acts, so it is no stuck:task.
+    /// A step parked for the owner's approval of a gated diff: `<short sha>: <why>`, with
+    /// `before its tests` after the sha for a test step. It cannot progress until the owner
+    /// acts, so it is no stuck:task or stuck:landing-queue.
     pub hold_on: Option<String>,
     /// The step waits for a slot that can never be granted (`can never start here: ...`): an
     /// operator config change ends it, so it is no stuck:task.
@@ -313,6 +314,18 @@ pub struct RoundFact {
     pub remote: Vec<String>,
     /// Open GitHub runs polled long ago, as (run id, poll age in ms).
     pub stale_polls: Vec<(String, u64)>,
+    /// Ids among `stale_polls` whose step has another run polled within the limit: a newer
+    /// check replaced them, so they are no finding.
+    pub replaced_polls: Vec<String>,
+}
+
+/// An unfinished landing batch and the landing tasks of its project that may stand behind it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenBatchFact {
+    pub batch: u64,
+    /// Since the batch last progressed or changed phase.
+    pub quiet_ms: u64,
+    pub tasks: Vec<u64>,
 }
 
 /// A project whose landing lane is frozen on a red base, with the landing tasks waiting on it.
@@ -348,6 +361,8 @@ pub struct Facts {
     pub rounds: Vec<RoundFact>,
     /// Frozen landing lanes and the landing tasks waiting on each.
     pub freezes: Vec<FreezeFact>,
+    /// Unfinished landing batches: while one progresses, none forms behind it.
+    pub open_batches: Vec<OpenBatchFact>,
     pub queued: u32,
     pub queued_oldest_ms: u64,
     pub running: u32,
@@ -355,6 +370,8 @@ pub struct Facts {
     pub paused: bool,
     /// Step hosts that are alive but silent: (task, silent ms).
     pub silent_hosts: Vec<(u64, u64)>,
+    /// Of those, the ones the sweep restarted as silent in the retry window: (task, restarts).
+    pub silent_restarts: Vec<(u64, u64)>,
     /// Slot waits: (task, slot, ms).
     pub slot_waits: Vec<(u64, String, u64)>,
     /// Urgent tasks holding a GitHub runner pool unit: (task, ms since the run went out). A full
@@ -793,7 +810,12 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             }
             // A GitHub run polled long ago is no longer counted as working: name it.
             if let Some(r) = round {
-                if let Some((run, age)) = r.stale_polls.first() {
+                let stale: Vec<&(String, u64)> = r
+                    .stale_polls
+                    .iter()
+                    .filter(|(id, _)| !r.replaced_polls.contains(id))
+                    .collect();
+                if let Some((run, age)) = stale.first() {
                     out.push(f(
                         format!("remote-run-poll-stale:{}", t.id),
                         "stuck",
@@ -803,7 +825,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                             t.id,
                             mins(*age)
                         ),
-                        r.stale_polls
+                        stale
                             .iter()
                             .map(|(id, a)| format!("run {id}: last polled {} min ago", mins(*a)))
                             .collect(),
@@ -817,14 +839,34 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                 None if t.state == "landing" => l.long_landing_min_ms.max(l.stuck_min_ms),
                 None => l.stuck_min_ms,
             };
+            // A queue behind a batch that progresses is waiting its turn. Behind a silent
+            // batch, or with none, it is reported.
+            let ahead = x
+                .open_batches
+                .iter()
+                .filter(|b| b.tasks.contains(&t.id))
+                .min_by_key(|b| b.quiet_ms);
             if t.queued_to_land
+                && ahead.is_none_or(|b| b.quiet_ms >= l.stuck_min_ms)
                 && !t.queue_held
+                && t.hold_on.is_none()
                 && t.state == "landing"
                 && t.in_state_ms > limit
                 && t.silent_ms >= l.stuck_min_ms
                 && !t.pool_wait
                 && !frozen
             {
+                let mut ev = vec![format!(
+                    "queued to land, no progress for {} min",
+                    mins(t.silent_ms)
+                )];
+                if let Some(b) = ahead {
+                    ev.push(format!(
+                        "batch #{} ahead has made no progress for {} min",
+                        b.batch,
+                        mins(b.quiet_ms)
+                    ));
+                }
                 out.push(f(
                     format!("stuck:landing-queue:{}", t.id),
                     "stuck",
@@ -835,10 +877,7 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
                         mins(t.in_state_ms),
                         mins(limit)
                     ),
-                    vec![format!(
-                        "queued to land, no progress for {} min",
-                        mins(t.silent_ms)
-                    )],
+                    ev,
                 ));
             }
             if t.grant_wait && t.in_state_ms > l.wait_ms {
@@ -935,12 +974,19 @@ pub fn judge(x: &Facts, l: &Limits) -> Vec<Finding> {
             l.host_silent_ms
         };
         if *ms > limit && !waiting {
+            let restarted = x
+                .silent_restarts
+                .iter()
+                .find(|(id, _)| id == t)
+                .map_or_else(String::new, |(_, n)| {
+                    format!("; restarted {n} times as silent in the retry window")
+                });
             out.push(f(
                 format!("stuck:host:{t}"),
                 "stuck",
                 Severity::Warn,
                 format!(
-                    "the step host of #{t} is alive but silent for {} min",
+                    "the step host of #{t} is alive but silent for {} min{restarted}",
                     mins(*ms)
                 ),
                 vec![],
@@ -1597,6 +1643,35 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_run_beside_a_polled_one_is_not_reported() {
+        let mut x = Facts {
+            tasks: vec![TaskFact {
+                id: 5,
+                state: "testing".into(),
+                is_step: true,
+                ..Default::default()
+            }],
+            rounds: vec![RoundFact {
+                task: 5,
+                stale_polls: vec![("987".into(), 28 * MIN)],
+                replaced_polls: vec!["987".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!keys(&judge(&x, &l())).contains(&"remote-run-poll-stale:5".to_string()));
+        // A stale run of another step is still named, without the replaced one.
+        x.rounds[0].stale_polls.push(("990".into(), 40 * MIN));
+        let out = judge(&x, &l());
+        let f = out
+            .iter()
+            .find(|f| f.key == "remote-run-poll-stale:5")
+            .expect("finding");
+        assert!(f.summary.contains("990"), "{}", f.summary);
+        assert_eq!(f.evidence.len(), 1, "{:?}", f.evidence);
+    }
+
+    #[test]
     fn stuck_long_names_open_remote_runs() {
         let mut x = Facts {
             tasks: vec![TaskFact {
@@ -1909,6 +1984,74 @@ mod tests {
         assert!(k.contains(&"stuck:task:9".to_string()));
         assert!(k.contains(&"stuck:long:9".to_string()));
         assert!(!k.contains(&"stuck:landing-queue:9".to_string()));
+        // Held for the owner's approval: an owner wait, not a queue with no batch forming.
+        t.queued_to_land = true;
+        t.hold_on = Some("303921c98a: touches .mason".into());
+        let k = run(&t);
+        assert!(k.contains(&"wait-owner:9".to_string()));
+        assert!(!k.contains(&"stuck:landing-queue:9".to_string()));
+    }
+
+    /// #9 queued to land for 12 hours behind the open batches given.
+    fn queued_behind(open_batches: Vec<OpenBatchFact>) -> Vec<Finding> {
+        let x = Facts {
+            tasks: vec![TaskFact {
+                id: 9,
+                state: "landing".into(),
+                is_step: true,
+                in_state_ms: 12 * H,
+                silent_ms: 12 * H,
+                queued_to_land: true,
+                ..Default::default()
+            }],
+            open_batches,
+            ..Default::default()
+        };
+        judge(&x, &l())
+    }
+
+    fn batch_ahead(quiet_ms: u64) -> OpenBatchFact {
+        OpenBatchFact {
+            batch: 2235,
+            quiet_ms,
+            tasks: vec![9],
+        }
+    }
+
+    #[test]
+    fn a_task_queued_behind_a_working_batch_is_not_stuck() {
+        let k = keys(&queued_behind(vec![batch_ahead(MIN)]));
+        assert!(!k.contains(&"stuck:landing-queue:9".to_string()), "{k:?}");
+        // One working batch is enough beside a silent one.
+        let k = keys(&queued_behind(vec![batch_ahead(5 * H), batch_ahead(MIN)]));
+        assert!(!k.contains(&"stuck:landing-queue:9".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn a_queue_with_no_batch_is_still_reported() {
+        let k = keys(&queued_behind(Vec::new()));
+        assert!(k.contains(&"stuck:landing-queue:9".to_string()), "{k:?}");
+        // Another project's batch is not ahead of it.
+        let other = OpenBatchFact {
+            tasks: vec![8],
+            ..batch_ahead(MIN)
+        };
+        let k = keys(&queued_behind(vec![other]));
+        assert!(k.contains(&"stuck:landing-queue:9".to_string()), "{k:?}");
+    }
+
+    #[test]
+    fn a_queue_behind_a_silent_batch_is_still_reported() {
+        let out = queued_behind(vec![batch_ahead(l().stuck_min_ms)]);
+        let f = out
+            .iter()
+            .find(|f| f.key == "stuck:landing-queue:9")
+            .expect("finding");
+        assert!(
+            f.evidence.iter().any(|e| e.contains("batch #2235")),
+            "{:?}",
+            f.evidence
+        );
     }
 
     #[test]

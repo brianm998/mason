@@ -16,8 +16,15 @@ use std::time::Duration;
 /// A daemon whose `gha` pool has 8 units besides whatever the daemon itself holds; that is the
 /// last number, so the tests count from it.
 fn world() -> (Scratch, Arc<Daemon>, u32) {
+    world_with_resources("")
+}
+
+fn world_with_resources(resources: &str) -> (Scratch, Arc<Daemon>, u32) {
     let s = Scratch::new("true", serde_json::json!({"steps": {}}));
     s.write_project("scratch", "true", "");
+    if !resources.is_empty() {
+        std::fs::write(s.config_dir.join("resources.toml"), resources).unwrap();
+    }
     let d = s.start();
     // No units are kept for landing, so work may take the whole pool.
     d.broker.set_landing_units(0);
@@ -27,19 +34,17 @@ fn world() -> (Scratch, Arc<Daemon>, u32) {
 }
 
 fn take(d: &Daemon, task: u64, label: &str, n: u32, flex: bool) -> Lease {
+    let rank = Rank::new(false, 3, 2, task, task, false);
+    take_ranked(d, task, rank, label, n, flex)
+}
+
+fn take_ranked(d: &Daemon, task: u64, rank: Rank, label: &str, n: u32, flex: bool) -> Lease {
     let mut needs = Needs::of(&[("gha", n)]);
     if flex {
         needs = needs.flexible();
     }
     d.broker
-        .acquire(
-            TaskId(task),
-            label,
-            Rank::new(false, 3, 2, task, task, false),
-            needs,
-            &|| true,
-            &mut |_| {},
-        )
+        .acquire(TaskId(task), label, rank, needs, &|| true, &mut |_| {})
         .expect("a lease")
 }
 
@@ -110,7 +115,10 @@ fn a_grant_below_the_minimum_gives_its_unit_back_while_it_waits() {
 
 #[test]
 fn landing_width_counts_only_units_held_below_landing() {
-    let (_s, d, _own) = world();
+    // The waiting request keeps free units set aside for `pool_reserve_max_s`, ten minutes by
+    // default, and the batch's own two below wait until it lapses. A second is enough: nothing
+    // here reads the reservation.
+    let (_s, d, _own) = world_with_resources("[order]\npool_reserve_max_s = 1\n");
     // Six units are held by a check and a request waits for more: the width still sees the
     // two free, where it used to see none because someone waited.
     let _check = take(&d, 900, "#900 check", 6, false);
@@ -125,7 +133,9 @@ fn landing_width_counts_only_units_held_below_landing() {
         2
     );
     // A landing batch's own units are not busy for the next wave.
-    let _own = take(&d, 901, "batch b1 lint", 2, false);
+    // It asks with a landing rank, so the waiting request's reservation does not hold it back.
+    let rank = Rank::new(false, 3, 2, 901, 901, false).landing();
+    let _own = take_ranked(&d, 901, rank, "batch b1 lint", 2, false);
     assert_eq!(
         mason_daemon::shard_width::width_now(&d, "ubuntu-latest", 4),
         2

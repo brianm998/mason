@@ -148,6 +148,19 @@ pub fn own_exit_scripts(wt: &Path, branch: &[String]) -> Vec<String> {
     v
 }
 
+/// Every runnable script under `wt`'s `scripts/exit/`, as sorted paths.
+pub fn runnable_exit_scripts(wt: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(wt.join("scripts/exit"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| format!("scripts/exit/{}", e.file_name().to_string_lossy()))
+        .filter(|p| is_runnable_exit(p))
+        .collect();
+    v.sort();
+    v
+}
+
 fn is_runnable_exit(p: &str) -> bool {
     p.starts_with("scripts/exit/")
         && p.ends_with(".sh")

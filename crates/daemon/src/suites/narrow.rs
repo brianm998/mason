@@ -607,7 +607,7 @@ pub fn narrow_exit_for_landing(suite: &Suite, list: &[String]) -> Result<(Suite,
     }
     let s = narrowed_exit_step(suite, list);
     let note = format!(
-        "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the nightly full run has the rest",
+        "{}: narrowed to {} script(s) (the batch's own, its reds and the map's picks); the post-land run has the rest",
         suite.name,
         list.len()
     );

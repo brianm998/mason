@@ -204,6 +204,9 @@ pub struct LandingConfig {
     pub ladder: Vec<Rung>,
     pub fix_max_lines: usize,
     pub fix_timeout: Duration,
+    /// `[on_red] cause_cap` (#3555, decision 3594): how long a red batch may look for its cause,
+    /// fix rounds included, from its first red. Then the suspects go back and the batch ends.
+    pub cause_cap: Duration,
     /// Successful repairs a batch may take (1 to 5): commits that passed the gate and were
     /// verified green. A failed attempt does not use this budget (see `fix_failures`).
     pub fix_attempts: usize,
@@ -331,6 +334,7 @@ impl Default for LandingConfig {
             ],
             fix_max_lines: 200,
             fix_timeout: Duration::from_secs(25 * 60),
+            cause_cap: Duration::from_secs(30 * 60),
             fix_attempts: 3,
             fix_failures: 3,
             fix_race: false,
@@ -900,6 +904,10 @@ fn parse_with(text: &str, lenient: bool) -> Result<LandingConfig, Vec<String>> {
                                     p.push("on_red.fix_timeout: must be a positive duration".into())
                                 }
                             },
+                            "cause_cap" => match item.as_str().and_then(parse_duration) {
+                                Some(t) if !t.is_zero() => c.cause_cap = t,
+                                _ => p.push("on_red.cause_cap: must be a positive duration".into()),
+                            },
                             "fix_attempts" => match item.as_integer() {
                                 Some(n @ 1..=5) => c.fix_attempts = n as usize,
                                 _ => p.push("on_red.fix_attempts: must be 1 to 5".into()),
@@ -1432,6 +1440,14 @@ ladder = ["rerun-failed", "blame-by-impact", "bisect", "ask"]
         assert_eq!(config.fix_attempts, 2);
         assert_eq!(config.fix_max_lines, 200);
         assert_eq!(config.fix_timeout, Duration::from_secs(25 * 60));
+        assert_eq!(config.cause_cap, Duration::from_secs(30 * 60));
+        let capped = parse("[on_red]\ncause_cap = \"10m\"").unwrap();
+        assert_eq!(capped.cause_cap, Duration::from_secs(600));
+        let err = parse("[on_red]\ncause_cap = \"0s\"").unwrap_err();
+        assert!(
+            err.iter().any(|e| e.contains("on_red.cause_cap")),
+            "{err:?}"
+        );
         for earlier in ["blame-by-impact", "bisect", "fix"] {
             let err = parse(&format!("[on_red]\nladder = [\"{earlier}\", \"fix\"]")).unwrap_err();
             assert!(err.iter().any(|e| e.contains("must precede")));

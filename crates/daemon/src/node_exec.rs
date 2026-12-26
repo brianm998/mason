@@ -673,6 +673,9 @@ fn candidates(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec) -> Vec<Candid
     let mut rows = d
         .nodes
         .usable(&cfg, &spec.project, &spec.suite, &spec.command, &needs);
+    // Never a node of another OS than the suite's `runs_on`: its result would be thrown away.
+    let runs_on = crate::nodes::runs_on_of(d, &spec.project, &spec.suite);
+    rows.retain(|r| crate::nodes::os_matches(&r.3, runs_on.as_deref()));
     // A run bound to one node goes there or nowhere (s1468).
     let want = match want.and_then(crate::place::only_for) {
         Some(nid) => {
@@ -844,10 +847,80 @@ pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> 
     }
 }
 
+/// How [`start`]'s answer begins when nothing took the job and a node was merely full.
+/// It starts "no node had room", which a split run (#1252) also reads.
+const FULL: &str = "no node had room, a node is full";
+
+/// [`start`]'s answer when no node would be asked: none is accepting by its last poll, and none
+/// of those is full.
+pub(crate) const NOT_TAKING: &str = "no node is taking work";
+
+/// Did [`start`] give up because a node was full? Such a run waits for a slot: it is not one of
+/// the failures [`MAX_ENV_FAILS`] counts. Pure.
+fn is_full(why: &str) -> bool {
+    why.starts_with(FULL)
+}
+
+/// Is a node that `tried` leaves out full by its last poll? A full node does not accept, so
+/// [`candidates`] has none of it: beside a broken node, or alone, it is still one to wait for.
+fn full_unasked(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec, tried: &[Candidate]) -> bool {
+    let (enabled, allowed, nodes) =
+        crate::nodes::candidates_for(d, &spec.project, &spec.suite, &spec.command);
+    let only = want.and_then(crate::place::only_for);
+    enabled
+        && allowed
+        && nodes.iter().any(|n| {
+            n.usable
+                && n.covers
+                && n.free == 0
+                && only.is_none_or(|o| o == n.nid)
+                && tried.iter().all(|c| c.nid != n.nid)
+        })
+}
+
+/// Jobs being sent or synced to a node, which the node does not list yet: data dir, node, job.
+type InSend = std::collections::BTreeMap<u64, (PathBuf, String, String)>;
+static SENDING: Mutex<InSend> = Mutex::new(InSend::new());
+static SEND_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, job `job` counts as on node `nid` ([`sending_to`]).
+pub struct Sending(u64);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Note that `job` is being sent to node `nid`, until the guard drops (#3887).
+pub fn sending(d: &Daemon, nid: &str, job: &str) -> Sending {
+    let n = SEND_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        n,
+        (d.cfg.data_dir.clone(), nid.to_string(), job.to_string()),
+    );
+    Sending(n)
+}
+
+/// The jobs of this daemon being sent to node `nid` now.
+pub fn sending_to(d: &Daemon, nid: &str) -> Vec<String> {
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|(dir, n, _)| *dir == d.cfg.data_dir && n == nid)
+        .map(|(_, _, job)| job.clone())
+        .collect()
+}
+
 /// Send `spec` to a node and have the job started there, leaving the record that a restart finds
 /// it by. `want`: the node the placement chose (tried first). `cwd`: the worktree the command
 /// would run in, which a snapshot is taken of. A node with no room is not a failure: the next is
-/// tried, and when none has room the run is [`Fail::Environmental`].
+/// tried, and when none takes the job the run is [`Fail::Environmental`]; [`is_full`] says whether
+/// a node was merely full.
 pub fn start(
     d: &Arc<Daemon>,
     want: Option<&str>,
@@ -856,18 +929,25 @@ pub fn start(
     base_ref: &str,
     dir: &Path,
 ) -> Result<Record, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _ = std::fs::create_dir_all(dir);
     let rec_path = record_path(dir, &spec.id);
     let jid = NodeJobId::for_run(&spec.id);
     let cands = candidates(d, want, spec);
     if cands.is_empty() {
-        return Err(Fail::Environmental("no node is taking work".into()));
+        if full_unasked(d, want, spec, &cands) {
+            return Err(Fail::Environmental(format!(
+                "{FULL}: every job slot is in use"
+            )));
+        }
+        return Err(Fail::Environmental(NOT_TAKING.into()));
     }
+    let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
         None,
-        false,
+        &Default::default(),
         &crate::gates::globs_of(&spec.env),
         &crate::remote::run_json(spec),
         &format!("mason run {} ({})", spec.id, spec.suite),
@@ -879,6 +959,7 @@ pub fn start(
         tracing::warn!(run = %spec.id, project = %spec.project, "base not sent: {base_ref} does not resolve here");
     }
     let mut why: Vec<String> = vec![];
+    let mut full_seen = false;
     'nodes: for c in &cands {
         // The record first: a daemon that dies from here on finds the run.
         let rec = Record {
@@ -918,6 +999,7 @@ pub fn start(
                 Ok(Started::Yes) => return Ok(rec),
                 Ok(Started::NoRoom(w)) => {
                     why.push(format!("node {}: {w}", c.name));
+                    full_seen = true;
                     continue 'nodes;
                 }
                 // The mirror lacks the commit after all: once more with the whole history.
@@ -937,10 +1019,48 @@ pub fn start(
         }
     }
     let _ = std::fs::remove_file(&rec_path);
-    Err(Fail::Environmental(format!(
-        "no node had room: {}",
-        why.join("; ")
-    )))
+    let head = if full_seen || full_unasked(d, want, spec, &cands) {
+        FULL
+    } else {
+        "no node had room"
+    };
+    Err(Fail::Environmental(format!("{head}: {}", why.join("; "))))
+}
+
+/// The last guard for a `github_only` suite (#3737): no node is sent it, whatever placed it.
+/// The refusal is an outage, never a verdict and never a fallback to this machine: the caller
+/// places the run again later, when the owner may have approved the workflow edit.
+pub fn allowed_on_a_node(
+    d: &Daemon,
+    want: Option<&str>,
+    spec: &RunSpec,
+) -> Result<(), Fail> {
+    let github_only = d.project_id_by_name(&spec.project).is_some_and(|p| {
+        d.current_def(p)
+            .testing
+            .suite(&spec.suite)
+            .is_some_and(|s| s.github_only)
+    });
+    let approval = want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL);
+    if !github_only && !approval {
+        return Ok(());
+    }
+    let waits =
+        crate::place::waits_for_workflow_approval(crate::nodewait::task_of_run(&spec.id));
+    let why = if !github_only {
+        format!("no node can run `{}`, and it {waits}", spec.suite)
+    } else {
+        let why = format!(
+            "`{}` runs only on GitHub (github_only), so no node is sent it",
+            spec.suite
+        );
+        if approval {
+            format!("{why}; it {waits}")
+        } else {
+            why
+        }
+    };
+    Err(Fail::Error(crate::remote::env_err(&why)))
 }
 
 /// Run `spec` on a node and give back its result: [`start`] it (or, after a restart, attach to
@@ -964,6 +1084,7 @@ pub fn execute(
     stop: &dyn Fn() -> Option<StopWhy>,
     live: &mut dyn FnMut(u64, &[u8]),
 ) -> Result<Outcome, Fail> {
+    allowed_on_a_node(d, want, spec)?;
     let _run = crate::nodewait::register(&spec.id, &spec.project, &spec.suite, now_ms());
     let Some(chosen) = want.and_then(crate::place::wait_for) else {
         return attempt(d, want, spec, cwd, base_ref, dir, stop, live);
@@ -982,7 +1103,10 @@ pub fn execute(
     let mut chosen = Some(chosen_node);
     let mut failed = 0u32;
     let mut said = false;
-    let mut waiting = Waiting::new(d, &spec.id);
+    // A cell: a try ends the wait as soon as a node has the job.
+    let waiting = std::cell::RefCell::new(Waiting::new(d, &spec.id));
+    // Refusals of a full node, which only slow the tries down.
+    let mut fulls = 0u32;
     // How long to leave the nodes alone after an attempt that gave nothing.
     let mut rest = Duration::ZERO;
     let mut since = std::time::Instant::now();
@@ -1012,18 +1136,31 @@ pub fn execute(
             None => no_room(d, spec),
         };
         if sent || (since.elapsed() >= rest && room.is_none()) {
-            waiting.end();
             let want = if only {
                 Some(chosen_node)
             } else {
                 chosen.take()
             };
-            match attempt(d, want, spec, cwd, base_ref, dir, stop, live) {
+            let started = || waiting.borrow_mut().end();
+            match attempt_noting(d, want, spec, cwd, base_ref, dir, stop, live, &started) {
                 Err(Fail::Environmental(why)) if is_base_failure(&why) => {
                     tracing::warn!(run = %spec.id, "{why}");
                     return Err(Fail::Error(crate::remote::env_err(&why)));
                 }
+                // The poll said a slot was free and another run had it first: a wait.
+                Err(Fail::Environmental(why)) if is_full(&why) => {
+                    if !said {
+                        said = true;
+                        tracing::info!(run = %spec.id, project = %spec.project, "waiting for a node: {why}");
+                    }
+                    waiting.borrow_mut().start(&crate::nodewait::Why::Full);
+                    // Doubling, up to 16 polls: a freed slot is not left idle for long.
+                    rest = step * (1u32 << fulls.min(4));
+                    fulls = fulls.saturating_add(1);
+                    since = std::time::Instant::now();
+                }
                 Err(Fail::Environmental(why)) => {
+                    waiting.borrow_mut().end();
                     tracing::warn!(run = %spec.id, "{why}; waiting for a node (this project has no GitHub setup)");
                     // Doubling, up to 64 polls.
                     rest = step * (1u32 << failed.min(6));
@@ -1041,7 +1178,7 @@ pub fn execute(
                 said = true;
                 tracing::info!(run = %spec.id, project = %spec.project, "waiting for a node: {}", why.text());
             }
-            waiting.start(&why);
+            waiting.borrow_mut().start(&why);
         }
         std::thread::sleep(step);
     }
@@ -1591,7 +1728,12 @@ pub fn follow(
             node_stop,
             &finished.output,
         );
-    let cut_off = !bound && (killed || is_no_result(finished.timed_out, &finished.output));
+    // A share job that finished a shard before its cut is not thrown away: its shards are kept
+    // and the rest given back (#3848).
+    let cut_share = finished.timed_out
+        && !crate::node_split::finished_shards(&finished.output).is_empty();
+    let cut_off =
+        !bound && !cut_share && (killed || is_no_result(finished.timed_out, &finished.output));
     // The end of a red run, kept beside the placement note: the node forgets the job once acked.
     if finished.code != 0 || finished.signal != 0 {
         let end = format!(

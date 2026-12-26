@@ -60,6 +60,20 @@ class DownloadsPageTest {
     }
 
     @Test
+    fun headerLineSumsTheSuspectCountOfShownReleases() {
+        val d = Downloads(
+            has_repo = true,
+            releases = listOf(
+                mason.v1.DownloadRelease(class_ = "train", total = 40, suspect = 16),
+                mason.v1.DownloadRelease(class_ = "train", total = 22, suspect = 8),
+                mason.v1.DownloadRelease(class_ = "other", total = 5, suspect = 5),
+            ),
+        )
+        assertEquals("62 downloads · 0 last 7 days · 0 last 30 days · +24 probable scan", DownloadsRules.headerLine(d, false))
+        assertEquals("67 downloads · 0 last 7 days · 0 last 30 days · +29 probable scan", DownloadsRules.headerLine(d, true))
+    }
+
+    @Test
     fun noBarIsDrawnBeforeTrackingBegan() {
         val d = golden("tracked-hidden-other")
         val early = DownloadBucket(start = "2026-11-23", macos = 50, total = 50)

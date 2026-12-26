@@ -955,6 +955,37 @@ mod tests {
     }
 
     #[test]
+    fn a_floored_flexible_waiter_waits_for_its_floor_and_sets_that_aside() {
+        // 8 shards that cannot finish on fewer than 4 runners, and one unit free.
+        let (mut l, mut held) = gha_ledger(19);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible().at_least(4), "#a", 0);
+        let b = l.submit(rank(1, 2, 2), gha(1), "#b", 0);
+        assert!(
+            l.schedule(1, None, None).grants.is_empty(),
+            "one unit is no use to it, and it is set aside for it"
+        );
+        for _ in 0..2 {
+            held.pop().map(|h| l.release(h));
+        }
+        assert!(l.schedule(2, None, None).grants.is_empty(), "3 free");
+        l.release(held.pop().unwrap());
+        let p = l.schedule(3, None, None);
+        assert_eq!(p.grants, vec![a]);
+        assert_eq!(p.flexed[&a]["gha"], 4);
+        assert!(l.is_waiting(b));
+    }
+
+    #[test]
+    fn a_floor_above_the_pool_limit_is_the_limit() {
+        let mut l = Ledger::new();
+        l.set_capacity("gha", 2, Kind::Pool);
+        let a = l.submit(rank(1, 1, 1), gha(8).flexible().at_least(4), "#a", 0);
+        let p = l.schedule(1, None, None);
+        assert_eq!(p.grants, vec![a]);
+        assert_eq!(p.flexed[&a]["gha"], 2);
+    }
+
+    #[test]
     fn a_flexible_waiter_held_by_another_resource_reserves_one_unit_not_its_most() {
         let mut l = Ledger::new();
         l.set_capacity("gha", 20, Kind::Pool);

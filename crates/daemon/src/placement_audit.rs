@@ -5,7 +5,8 @@
 //!
 //! It runs [`crate::place::decide`] on [`Facts`] built with a stand-in node, so the answer is the
 //! real decision, not a copy of it. It reads the suite definition and the project's `[remote_runs]`
-//! and nothing else: no node is asked, no GitHub is called, no run is recorded.
+//! and nothing else: no node is asked, no GitHub is called, no run is recorded. Beside them it
+//! lists, per suite and host, how many of the latest first runs were red (#3877).
 //!
 //! Assumed: mode `remote` (`mason remote on`, the mode a project uses when it wants its runs off
 //! the Mac), `[nodes] prefer = "nodes"`, no task choice, no failed setup check, no run-time
@@ -118,12 +119,68 @@ pub fn audit_view(d: &crate::Daemon, project: &str) -> Option<Value> {
             (s.clone(), device)
         })
         .collect();
-    Some(audit(
+    let mut report = audit(
         project,
         runs_on.as_deref(),
         crate::place::coordinator_only(d),
         &suites,
-    ))
+    );
+    let window = d.nodes.cfg(&d.cfg.config_dir).red_window;
+    report["first_runs"] = json!(first_runs_of(d, Some(project), None, window));
+    Some(report)
+}
+
+/// Per suite and host, the red count of the latest `window` first runs (all kept when `window`
+/// is 0), of one `project` and, with `node`, only the suites that ran on that node (their
+/// figures on the other hosts too).
+pub fn first_runs_of(
+    d: &crate::Daemon,
+    project: Option<&str>,
+    node: Option<&str>,
+    window: usize,
+) -> Vec<Value> {
+    let window = if window == 0 {
+        mason_store::FIRST_RUNS_KEPT as usize
+    } else {
+        window
+    };
+    let keys = d.store.first_run_keys().unwrap_or_default();
+    let names: std::collections::HashMap<String, String> = d
+        .store
+        .list_nodes()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| (r.nid, r.name))
+        .collect();
+    keys.iter()
+        .filter(|(p, s, _)| {
+            project.is_none_or(|x| x == p)
+                && node.is_none_or(|n| keys.iter().any(|(a, b, h)| a == p && b == s && h == n))
+        })
+        .map(|(p, s, h)| {
+            let runs = crate::placetimes::first_runs(d, p, s, h);
+            let r = crate::placetimes::reds(&runs, window);
+            json!({
+                "project": p,
+                "suite": s,
+                "host": names.get(h).unwrap_or(h),
+                "red": r.red,
+                "n": r.n,
+            })
+        })
+        .collect()
+}
+
+/// The text line of one [`first_runs_of`] row.
+pub fn first_run_line(r: &Value) -> String {
+    format!(
+        "  {} {} on {}: {} of the last {} red on the first run",
+        r["project"].as_str().unwrap_or("?"),
+        r["suite"].as_str().unwrap_or("?"),
+        r["host"].as_str().unwrap_or("?"),
+        r["red"],
+        r["n"]
+    )
 }
 
 /// The report as text lines: what stays on GitHub with its reason first, then what a node takes.
@@ -157,6 +214,10 @@ pub fn report_lines(report: &Value) -> Vec<String> {
             r["where"].as_str().unwrap_or("?"),
             r["text"].as_str().unwrap_or("?")
         ));
+    }
+    if let Some(runs) = report["first_runs"].as_array().filter(|a| !a.is_empty()) {
+        out.push("first runs:".into());
+        out.extend(runs.iter().map(first_run_line));
     }
     out
 }

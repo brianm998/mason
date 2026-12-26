@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(unix)] // Unix-only: signals, permission bits or unix sockets. Windows coverage comes with the later port tasks.
 
-use mason_step_host::client::{collect_to_file, ClientError, Event, HostClient};
-use mason_step_host::host::MAX_SOCK_PATH;
+use mason_step_host::client::{collect_to_file, stop_or_reap, ClientError, Event, HostClient};
+use mason_step_host::host::{check_sock_path, run_reading, sock_path, HostConfig, MAX_SOCK_PATH};
 use mason_step_host::launcher::{
     exit_signal, launching, launching_under, spawn_host, spawn_host_within, SpawnOptions, HOST_ERR,
     START_LIMIT,
@@ -494,6 +494,128 @@ fn an_uncollected_result_lingers_then_the_host_leaves() {
 }
 
 #[test]
+fn no_process_table_read_happens_after_the_command_has_exited() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    static AFTER_EXIT: AtomicUsize = AtomicUsize::new(0);
+    fn table() -> Vec<mason_platform::process::ProcEntry> {
+        if DIR.get().unwrap().join("exit.kv").exists() {
+            AFTER_EXIT.fetch_add(1, SeqCst);
+        }
+        READS.fetch_add(1, SeqCst);
+        mason_platform::process::read_table()
+    }
+    let (d, r) = root();
+    let dir = r.join("a");
+    DIR.set(dir.clone()).unwrap();
+    let go = d.path().join("go");
+    let cfg = HostConfig {
+        dir: dir.clone(),
+        id: "a".into(),
+        cmd: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("while [ ! -e '{}' ]; do sleep 0.05; done", go.display()),
+        ],
+        cwd: None,
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        // Several looks' worth: the host stays while its result is uncollected.
+        linger: Duration::from_secs(7),
+        heartbeat: Duration::from_millis(50),
+    };
+    let host = std::thread::spawn(move || run_reading(cfg, table, || {}));
+    wait_until("the first look", || READS.load(SeqCst) > 0);
+    std::fs::write(&go, "").unwrap();
+    host.join().unwrap().unwrap();
+    assert!(dir.join("exit.kv").exists());
+    assert_eq!(AFTER_EXIT.load(SeqCst), 1, "the last look and no other");
+}
+
+/// A config for a host run on a thread of this process, so its `accept` returns can be counted.
+fn in_process(dir: &Path, linger: Duration) -> HostConfig {
+    HostConfig {
+        dir: dir.to_path_buf(),
+        id: "a".into(),
+        cmd: vec!["sh".into(), "-c".into(), "echo late".into()],
+        cwd: None,
+        env: vec![],
+        clear_env: false,
+        stdin: None,
+        linger,
+        heartbeat: Duration::from_millis(50),
+    }
+}
+
+#[test]
+fn a_client_after_the_exit_is_served_and_its_release_ends_the_host() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+    let (_d, r) = root();
+    let dir = r.join("a");
+    // Far longer than the test may take: only the release can end this host.
+    let cfg = in_process(&dir, Duration::from_secs(3600));
+    let host = std::thread::spawn(move || {
+        run_reading(cfg, mason_platform::process::read_table, || {
+            ACCEPTS.fetch_add(1, SeqCst);
+        })
+    });
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    let mut c = connect(&dir.join("sock"));
+    let (bytes, rec, _) = drain(&mut c, 0);
+    assert_eq!((bytes.as_slice(), rec.code), (&b"late\n"[..], 0));
+    c.release().unwrap();
+    wait_until("the released host to end", || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert!(!dir.join("sock").exists(), "socket removed");
+    assert_eq!(
+        ACCEPTS.load(SeqCst),
+        2,
+        "the client and the host's own wake: no polling"
+    );
+}
+
+#[test]
+fn a_host_no_client_reaches_lingers_out_without_polling() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+    let (_d, r) = root();
+    let dir = r.join("a");
+    let cfg = in_process(&dir, Duration::from_millis(500));
+    let host = std::thread::spawn(move || {
+        run_reading(cfg, mason_platform::process::read_table, || {
+            ACCEPTS.fetch_add(1, SeqCst);
+        })
+    });
+    wait_until("the host to linger out", || host.is_finished());
+    host.join().unwrap().unwrap();
+    assert!(dir.join("exit.kv").exists() && !dir.join("sock").exists());
+    assert_eq!(ACCEPTS.load(SeqCst), 1, "only the host's own wake");
+}
+
+#[test]
+fn a_descendant_left_by_an_exited_command_is_still_recorded() {
+    let (_d, r) = root();
+    // Started after the host's first look and left before its second.
+    let script = "sleep 0.5; sleep 60 >/dev/null 2>&1 & echo $!";
+    let info = spawn_host(&opts(&r, "a", script)).unwrap();
+    let mut c = connect(&info.sock);
+    let (out, rec, _) = drain(&mut c, 0);
+    assert_eq!(rec.code, 0);
+    let left: u32 = String::from_utf8(out).unwrap().trim().parse().unwrap();
+    c.release().unwrap();
+    wait_until("the host to leave", || !pid_alive(info.host_pid));
+    let recorded = mason_step_host::registry::read_tree(&r.join("a"));
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(left as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    assert!(recorded.iter().any(|e| e.pid == left), "{recorded:?}");
+}
+
+#[test]
 fn a_command_that_cannot_start_is_a_result_not_a_crash() {
     let (_d, r) = root();
     let o = SpawnOptions::new(HOST, &r, "a", &["/no/such/binary"]);
@@ -905,6 +1027,61 @@ fn a_socket_path_over_the_limit_is_refused_before_a_host_is_started() {
     assert!(!marker.exists() && !r.exists(), "nothing was started");
 }
 
+/// The id shapes that did not fit under a data directory of 46 characters.
+const LONG_IDS: [&str; 4] = [
+    "redbase-lift-u1798263736554-exit-scripts-landing",
+    "outside-69d62b6e21-rerun-u-exit-scripts-landing",
+    "confirm-8688bc291e93-1798232265473-u-exit-scripts~confirm",
+    "b2281-post-bisect0-u1798215867983-swift-clients",
+];
+
+#[test]
+fn a_long_id_has_a_socket_that_fits_and_a_short_one_keeps_its_own() {
+    let hosts = PathBuf::from("/Users/abcde/Library/Application Support/mason/h");
+    assert_eq!(hosts.parent().unwrap().as_os_str().len(), 46);
+    let mut seen = std::collections::HashSet::new();
+    for id in LONG_IDS {
+        let dir = hosts.join(id);
+        assert!(check_sock_path(&dir.join("sock")).is_err(), "{id} fits");
+        let sock = sock_path(&dir);
+        check_sock_path(&sock).unwrap();
+        assert_eq!(sock.parent(), Some(hosts.as_path()), "{id}");
+        assert_eq!(sock_path(&dir), sock);
+        assert!(seen.insert(sock), "{id} shares a socket");
+    }
+    // A daemon built later must find the host this one started: the name never changes.
+    assert_eq!(
+        sock_path(&hosts.join(LONG_IDS[0])),
+        hosts.join(".s4e0b3f913757e1bf")
+    );
+    let short = hosts.join("t4066r21972-u-build");
+    assert_eq!(sock_path(&short), short.join("sock"));
+}
+
+#[test]
+fn hosts_with_long_ids_start_answer_and_leave_no_socket() {
+    let (_d, r) = root();
+    for id in LONG_IDS {
+        // Longer still, so that the id does not fit under a short temporary directory either.
+        let id = format!("{id}-{}", "x".repeat(MAX_SOCK_PATH));
+        let info = spawn_host(&opts(&r, &id, "echo hi")).unwrap();
+        assert_eq!(info.sock, sock_path(&info.dir));
+        assert_eq!(info.sock.parent(), Some(r.as_path()));
+        let (bytes, rec, _) = drain(&mut connect(&info.sock), 0);
+        assert_eq!((rec.code, bytes.as_slice()), (0, b"hi\n".as_slice()));
+    }
+    // A stop reaches the host by its directory alone, as after a daemon restart.
+    let id = "s".repeat(MAX_SOCK_PATH);
+    let info = spawn_host(&opts(&r, &id, "sleep 600")).unwrap();
+    assert!(stop_or_reap(&info.dir, 100, "test"));
+    // A killed host cannot unlink its socket: reaping it does.
+    let id = "k".repeat(MAX_SOCK_PATH);
+    let info = spawn_host(&opts(&r, &id, "sleep 600")).unwrap();
+    assert!(info.sock.exists());
+    assert!(reap_dir(&info.dir).host_killed);
+    assert!(!info.sock.exists(), "the socket was left behind");
+}
+
 #[test]
 fn a_secret_reaches_the_command_without_being_a_host_argument() {
     let (_d, r) = root();
@@ -950,4 +1127,41 @@ fn no_env_value_is_a_host_argument_and_host_kv_holds_none() {
     assert!(!args.contains("sentinel"), "{args}");
     let kv = std::fs::read_to_string(r.join("a").join("host.kv")).unwrap_or_default();
     assert!(!kv.contains("sentinel"), "{kv}");
+}
+
+#[test]
+fn a_dead_hosts_recorded_descendants_are_reaped_and_a_live_hosts_are_not() {
+    use mason_step_host::registry::{read_tree, reap_leftovers};
+    let (_d, r) = root();
+    let script = "perl -e '$|=1; setpgrp(0,0); print qq($$\\n); sleep 600' & wait";
+    let info = spawn_host(&opts(&r, "a", script)).unwrap();
+    let dir = r.join("a");
+    let mut c = connect(&info.sock);
+    c.attach(0).unwrap();
+    let mut out = vec![];
+    while !out.contains(&b'\n') {
+        if let Event::Data { bytes, .. } = c.next_event().unwrap() {
+            out.extend(bytes);
+        }
+    }
+    let escaped: u32 = String::from_utf8(out).unwrap().trim().parse().unwrap();
+    wait_until("the host to record it", || {
+        read_tree(&dir).iter().any(|e| e.pid == escaped)
+    });
+    // While the host runs, its tree is its own business.
+    assert_eq!(reap_leftovers(&dir, Duration::from_millis(100)), 0);
+    assert!(pid_alive(escaped));
+    // Kill the host without its stop path: the escaped process is reparented to init.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(info.host_pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    wait_until("the host to die", || {
+        !pid_alive(info.host_pid) || mason_step_host::registry::is_zombie(info.host_pid)
+    });
+    assert!(reap_leftovers(&dir, Duration::from_millis(500)) >= 1);
+    wait_until("the descendant to go", || {
+        !pid_alive(escaped) || mason_step_host::registry::is_zombie(escaped)
+    });
 }

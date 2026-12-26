@@ -97,6 +97,8 @@ pub(super) struct StepFacts {
     pub(super) cut: bool,
     /// The OS (and architecture) the runner said it ran on: `Linux/X64`, `macOS` for a node.
     pub(super) platform: Option<String>,
+    /// Of a cut split run: the output of the shards that passed by themselves.
+    pub(super) finished_output: String,
 }
 
 /// Runner counts of a sharded suite's run, `(granted, wanted)`: `None` for a suite of one shard.
@@ -109,9 +111,20 @@ pub(super) fn counts_of(shards: u32, granted: Option<u32>) -> Option<(u32, u32)>
     (shards > 1).then(|| (crate::remote::shards_granted(shards, granted), shards))
 }
 
+/// "same" or "other": the latest rerun of `suite` since `since` against the run that showed
+/// its red (#3876).
+pub(super) fn rerun_system(who: &Who, suite: &str, since: u64) -> Option<&'static str> {
+    who.rerun_on
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(suite)
+        .filter(|(at, ..)| *at >= since)
+        .and_then(|(_, _, system)| *system)
+}
+
 /// Record one phase of a suite in this test step's run (#1587): what the owner reads in
-/// `task show` to see where a long step went. Batches keep waits and reruns alongside their
-/// host-specific run segments.
+/// `task show` to see where a long step went. Batches keep waits, builds made apart from the
+/// run and reruns (with the host they ran on) alongside their host-specific run segments.
 pub(super) fn note_phase(
     who: &Who,
     suite: &str,
@@ -121,14 +134,31 @@ pub(super) fn note_phase(
     runners: Option<(u32, u32)>,
 ) {
     let Some((task, run)) = who.task else {
-        if matches!(phase, "wait" | "rerun") && end_ms >= start_ms {
-            crate::batch_suite::segment(
+        if matches!(phase, "wait" | "build" | "rerun") && end_ms >= start_ms {
+            let system = (phase == "rerun")
+                .then(|| rerun_system(who, suite, start_ms))
+                .flatten();
+            let ran_on = match phase {
+                // A build made apart from the run is made here (`run_build`).
+                "build" => Some("ran on this Mac".to_string()),
+                // A rerun that started no command (it passed in place) has no host.
+                "rerun" => who
+                    .rerun_on
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(suite)
+                    .filter(|(at, ..)| *at >= start_ms)
+                    .map(|(_, on, _)| on.clone()),
+                _ => None,
+            };
+            crate::batch_suite::hosted_segment(
                 &who.d.store,
                 &who.id_prefix,
                 suite,
                 phase,
                 end_ms - start_ms,
-                None,
+                ran_on.as_deref(),
+                system,
             );
         }
         return;
@@ -202,7 +232,12 @@ pub(super) fn discard_host(hosts: &Path, id: &str, log_dir: &Path) {
         if !dir.exists() {
             continue;
         }
-        if let Ok(mut h) = HostClient::connect(&dir.join("sock"), PREVIOUS, CURRENT, "daemon") {
+        if let Ok(mut h) = HostClient::connect(
+            &mason_step_host::host::sock_path(&dir),
+            PREVIOUS,
+            CURRENT,
+            "daemon",
+        ) {
             let _ = h.stop(1000);
         }
         let _ = mason_step_host::registry::reap_dir_by(&dir, "daemon");
@@ -536,6 +571,26 @@ pub(super) fn recover_attempts(who: &Who, tag: &str, suite: &str, want: &Wanted)
     }
 }
 
+/// Forget the runs on record for `suite`, under both its first attempt's ids and any later
+/// ones: their answer is used up, and the next run is made anew instead of reattaching.
+pub(super) fn forget_attempts(who: &Who, suite: &str) {
+    for tag in ["u", "r"] {
+        let path = attempts_file(who, tag, suite);
+        let mut ids: Vec<String> = read_attempts(&path).into_iter().map(|a| a.id).collect();
+        ids.push(format!("{}-{tag}-{suite}", who.id_prefix));
+        for id in ids {
+            crate::remote::cancel_record(
+                &who.d,
+                &who.log_dir.join(format!("{id}.remote")),
+                "superseded",
+            );
+            discard_host(&who.d.cfg.hosts_dir(), &id, &who.log_dir);
+            let _ = std::fs::remove_file(info_path(who, &id));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// One run as the restart decision sees it (see [`restart_decision`]).
 pub struct RestartRun<'a> {
     pub id: &'a str,
@@ -776,22 +831,64 @@ fn run_hosted_resuming_unchecked(
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
-    let exec = crate::remote::executor_observed(
-        d,
-        project,
-        crate::remote::Kind::Suite,
-        place,
-        |decision| {
-            if let Some((round, suite)) = batch_round.zip(watch) {
-                crate::batch_suite::placed(d, project, round, &suite.name, decision);
+    let batch = batch_of_run(id, place, cover);
+    let observe = |decision: &crate::place::Place| {
+        if let Some((round, suite)) = batch_round.zip(watch) {
+            crate::batch_suite::placed(d, project, round, &suite.name, decision);
+        }
+        if let (Some(round), Some((_, suite))) = (&cover.rerun, place) {
+            if batch.is_some() {
+                crate::batch_suite::rerun_placed(&d.store, round, &suite.name, decision.text());
             }
-        },
-    );
+        }
+    };
+    // A task's run keeps to the slot of this machine its lease holds for it.
+    let kept = place
+        .filter(|(t, _)| {
+            t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot())
+        })
+        .and_then(|(t, suite)| {
+            let task = t.map(|t| t.0);
+            let p = crate::place::in_held_slot(&crate::place::facts_for(
+                d, project, task, suite,
+            ))?;
+            crate::place::note(project, task, &suite.name, "suite", &p);
+            Some(crate::remote::Executor::of_place(p))
+        });
+    let exec = match (kept, batch, place) {
+        (Some(here), ..) => here,
+        // A landing batch's suite goes to the host that binds it (#3876).
+        (None, Some(b), Some((_, suite))) => {
+            let red = cover
+                .rerun
+                .as_ref()
+                .and_then(|_| crate::batch_suite::red_host(&d.store, b, &suite.name));
+            crate::remote::executor_batch_suite(
+                d,
+                project,
+                b,
+                suite,
+                red.as_ref(),
+                &|| !matches!(check(), Stop::No),
+                observe,
+            )
+        }
+        _ => crate::remote::executor_observed(
+            d,
+            project,
+            crate::remote::Kind::Suite,
+            place,
+            observe,
+        ),
+    };
     // Why a node cannot be sent the run at all (not a loss that a wait mends).
     let mut refused: Option<String> = None;
+    // The node's unit of a queued GitHub run that moved there (#3739).
+    let mut moved: Option<crate::remote::Reserved> = None;
     if exec.is_off_machine() {
         // The base's gate scripts travel in the snapshot (#2380).
         let env = crate::gates::remote_env(d, project, &env);
+        let node_env = with_slot_key(&env, batch);
         let build = place.and_then(|(_, s)| s.build.as_deref());
         let ran = match &exec {
             crate::remote::Executor::GitHub { runs_on } => {
@@ -821,6 +918,8 @@ fn run_hosted_resuming_unchecked(
                     cover.giver.clone(),
                     cover.runners,
                     cover.units_held(),
+                    &mut moved,
+                    place.map(|(_, s)| s),
                 )?
             }
             crate::remote::Executor::Node { nid, .. } => {
@@ -838,11 +937,11 @@ fn run_hosted_resuming_unchecked(
                     &check,
                     run,
                     watch,
-                    &env,
+                    &node_env,
                     nid,
                     &mut refused,
                     place,
-                    cover.giver.clone(),
+                    cover.giver.clone().map(lent_grant),
                 )?
             }
             crate::remote::Executor::Local => None,
@@ -853,10 +952,12 @@ fn run_hosted_resuming_unchecked(
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
         cover.release_units();
-        // GitHub gave a run back that waited too long for a runner (`favor-remote`): a node with
+        // GitHub gave a run back that waited too long for a runner (a placement that may come back): a node with
         // room takes it before this machine does.
         if matches!(exec, crate::remote::Executor::GitHub { .. }) {
-            if let Some(room) = crate::nodes::best_room(d, project, place.map(|(_, s)| s)) {
+            if let Some((nid, unit)) =
+                node_after_github(d, project, moved.take(), place.map(|(_, s)| s))
+            {
                 let build = place.and_then(|(_, s)| s.build.as_deref());
                 if let Some(ran) = run_on_node(
                     d,
@@ -870,11 +971,11 @@ fn run_hosted_resuming_unchecked(
                     &check,
                     run,
                     watch,
-                    &env,
-                    &room.nid,
+                    &node_env,
+                    &nid,
                     &mut refused,
                     place,
-                    None,
+                    unit,
                 )? {
                     return Ok(ran);
                 }
@@ -1046,12 +1147,32 @@ pub(super) fn off_machine_until_placed(
     use crate::remote as rm;
     let build = suite.and_then(|s| s.build.as_deref());
     let step = crate::node_exec::poll_interval();
+    let batch = batch_of_run(id, place, cover);
+    let node_env = with_slot_key(env, batch);
     let mut failed = 0u32;
     loop {
         if let Some(why) = refused.take() {
             return Err(rm::env_err(&why));
         }
-        let exec = rm::executor_for(d, project, rm::Kind::Suite, place);
+        let exec = match (batch, place) {
+            (Some(b), Some((_, suite))) => {
+                let red = cover
+                    .rerun
+                    .as_ref()
+                    .and_then(|_| crate::batch_suite::red_host(&d.store, b, &suite.name));
+                rm::executor_batch_suite(
+                    d,
+                    project,
+                    b,
+                    suite,
+                    red.as_ref(),
+                    &|| !matches!(check(), Stop::No),
+                    |_| {},
+                )
+            }
+            _ => rm::executor_for(d, project, rm::Kind::Suite, place),
+        };
+        let mut moved = None;
         let mut ran = match &exec {
             rm::Executor::GitHub { runs_on } => run_remote(
                 d,
@@ -1071,6 +1192,8 @@ pub(super) fn off_machine_until_placed(
                 cover.giver.clone(),
                 cover.runners,
                 cover.units_held(),
+                &mut moved,
+                place.map(|(_, s)| s),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d,
@@ -1084,11 +1207,11 @@ pub(super) fn off_machine_until_placed(
                 check,
                 run,
                 watch,
-                env,
+                &node_env,
                 nid,
                 refused,
                 place,
-                cover.giver.clone(),
+                cover.giver.clone().map(lent_grant),
             )?,
             rm::Executor::Local => None,
         };
@@ -1108,10 +1231,10 @@ pub(super) fn off_machine_until_placed(
             }
         }
         if ran.is_none() && refused.is_none() {
-            if let Some(room) = crate::nodes::best_room(d, project, suite) {
+            if let Some((nid, unit)) = node_after_github(d, project, moved.take(), suite) {
                 ran = run_on_node(
-                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch, env,
-                    &room.nid, refused, place, None,
+                    d, project, id, build, cmd, cwd, limit, log_dir, check, run, watch,
+                    &node_env, &nid, refused, place, unit,
                 )?;
             }
         }
@@ -1204,6 +1327,37 @@ pub(super) fn landing_batch(has_task: bool, id: &str) -> bool {
     !has_task && !id.starts_with("debt") && !id.starts_with("ledger")
 }
 
+/// The landing batch of a suite run `id` that its batch binds to a host (#3876): one no task
+/// owns, placed by its suite, and not a run of the base.
+fn batch_of_run(id: &str, place: Option<(Option<TaskId>, &Suite)>, cover: &Cover) -> Option<u64> {
+    let (task, suite) = place?;
+    (task.is_none() && !suite.base_run && !cover.base)
+        .then(|| crate::batch_home::batch_of(id))
+        .flatten()
+}
+
+/// `env` with the batch's slot key, so a node gives its suite the slot that built the batch.
+fn with_slot_key(env: &[(String, String)], batch: Option<u64>) -> Vec<(String, String)> {
+    let mut env = env.to_vec();
+    if let Some(b) = batch {
+        env.push(("MASON_SLOT_KEY".into(), crate::batch_home::slot_key(b)));
+    }
+    env
+}
+
+/// Where `ran` ran, to remember for the batch's reruns (#3876).
+pub(super) fn host_of_run(d: &Daemon, ran: &Ran) -> crate::batch_suite::RedHost {
+    use crate::batch_suite::RedHost;
+    let platform = ran.step.as_ref().and_then(|s| s.platform.as_deref());
+    let first = RedHost::of(ran.ran_on.as_deref(), platform, None);
+    match crate::nodes::os_of_name(d, &first.name) {
+        Some(os) if first.kind == crate::batch_suite::RedKind::Node => {
+            RedHost::of(ran.ran_on.as_deref(), platform, Some(&os))
+        }
+        _ => first,
+    }
+}
+
 /// A suite command run on GitHub Actions. `covered`: the caller holds this machine's slots for
 /// the run, so a fallback's room check does not count them against it. `Ok(None)`: it could not
 /// go remote and the project's `fallback` is `local`, so the caller runs it here. An outage or a missing runner is an `Err`
@@ -1227,6 +1381,8 @@ pub(super) fn run_remote(
     giver: Option<crate::sched::Giver>,
     runners: Option<u32>,
     units_held: bool,
+    moved: &mut Option<crate::remote::Reserved>,
+    placed: Option<&Suite>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let task = run.and_then(|r| d.world().ok().and_then(|w| w.task_of_open_run(r)));
@@ -1236,6 +1392,8 @@ pub(super) fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A build or a rerun watches no suite: the one it was placed for still says what it needs.
+    site = site.for_suite(placed.or(watch));
     // A run no runner picks up moves to a node that has room for it (#2523).
     site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
@@ -1391,7 +1549,10 @@ pub(super) fn run_remote(
     );
     Ok(
         match rm::run_or_fallback(&site, &spec, log_dir, &stop, &grant)? {
-            None => None,
+            None => {
+                *moved = site.node_move.as_ref().and_then(rm::NodeMove::take);
+                None
+            }
             Some(rm::Outcome::Stopped(why)) => Some(Ran {
                 code: -1,
                 signal: 9,
@@ -1429,6 +1590,26 @@ pub(super) fn run_remote(
     )
 }
 
+/// The grant of a lease the step keeps, for a run that may split on a node.
+fn lent_grant(g: crate::sched::Giver) -> crate::remote::Grant {
+    let held = g.held();
+    crate::remote::Grant::borrowed(Some(g), held)
+}
+
+/// Where a run GitHub gave back goes: the node whose unit its move holds (#3739), which keeps
+/// the unit for as long as the run is there, else the node with the most room.
+fn node_after_github(
+    d: &Arc<Daemon>,
+    project: &str,
+    moved: Option<crate::remote::Reserved>,
+    suite: Option<&Suite>,
+) -> Option<(String, Option<crate::remote::Grant>)> {
+    match moved {
+        Some(r) => Some((r.nid, Some(crate::remote::Grant::of(r.lease)))),
+        None => crate::nodes::best_room(d, project, suite).map(|r| (r.nid, None)),
+    }
+}
+
 /// A suite command run on a node: the same `Ran` a step host or a GitHub run gives, so the code
 /// that judges a run never knows where it was. `Ok(None)`: no node had room (or the one chosen
 /// went away), and the caller places it again: here, with the slots a local run holds, or, where
@@ -1452,7 +1633,7 @@ pub(super) fn run_on_node(
     nid: &str,
     refused: &mut Option<String>,
     place: Option<(Option<TaskId>, &Suite)>,
-    lent: Option<crate::sched::Giver>,
+    lent: Option<crate::remote::Grant>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let Some(base_ref) = rm::base_ref_of(d, project) else {
@@ -1534,10 +1715,7 @@ pub(super) fn run_on_node(
             };
             // The step's own lease holds the node's unit: a split run gives it back while only
             // GitHub shards are out (#2596).
-            let grant = lent.map(|g| {
-                let held = g.held();
-                rm::Grant::borrowed(Some(g), held)
-            });
+            let grant = lent;
             crate::hostedcheck::execute_on_node(
                 d,
                 &cs,
@@ -1615,7 +1793,22 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
             _ => 1,
         };
         (f.code, f.signal, f.output) = crate::shards::merge_judged(&f.parts, &count);
+        // The parts' outputs do not name the shards that never started: say them again.
+        let missing = f.missing.clone();
+        if f.timed_out {
+            crate::node_split::mark_not_run(&mut f, &missing);
+        }
     }
+    // The outputs of the shards of a cut run that passed by themselves (#3848).
+    let finished_output = if f.timed_out {
+        f.parts
+            .iter()
+            .filter(|p| p.code == 0 && p.signal == 0)
+            .map(|p| format!("{}\n", p.output))
+            .collect()
+    } else {
+        String::new()
+    };
     let step = StepFacts {
         has_result: !f.timed_out && f.parts.is_empty() && f.ran_ms.is_some(),
         phase: f.phase.clone(),
@@ -1624,6 +1817,7 @@ pub(super) fn remote_ran(mut f: crate::remote::Finished, suite: Option<&Suite>) 
         timeout_min: f.timeout_min,
         cut: f.timed_out,
         platform: f.platform.clone(),
+        finished_output,
     };
     Ran {
         code: f.code,
@@ -1670,6 +1864,15 @@ pub(super) fn run_hosted_once(
         tracing::info!(%id, "not attaching to the host: it was started for another tree or command");
         discard_host(&hosts, id, log_dir);
     }
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, cwd);
+    let egress = project.as_ref().map(|p| {
+        let task = env
+            .iter()
+            .find(|(k, _)| k == "MASON_TASK")
+            .and_then(|(_, v)| v.parse().ok());
+        crate::sandboxing::command_egress(d, p, task, id, log_dir)
+    });
     if !dir.join("host.kv").exists() {
         // The changed-exit-scripts runner is given the scripts the coverage map selects.
         let mut env = env;
@@ -1682,19 +1885,29 @@ pub(super) fn run_hosted_once(
             }
         }
         crate::exitcov::provide(cmd, cwd, id, &mut env);
+        // The run budget is this suite's own limit, the one the watcher below kills at, not
+        // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
+        // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+            limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            cwd,
+            vec!["sh".into(), "-c".into(), cmd.to_string()],
+            &mut env,
+            egress.as_ref(),
+        )
+        .map_err(HostedErr::Other)?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec!["sh".into(), "-c".into(), cmd.to_string()],
+            cmd: argv,
             cwd: Some(cwd.to_path_buf()),
-            // The run budget is this suite's own limit, the one the watcher below kills at, not
-            // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
-                limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
@@ -1839,10 +2052,13 @@ pub(super) fn run_hosted_once(
     let rec = match rec {
         Ok(r) => r,
         Err(ClientError::HostLost { .. }) => {
-            return Err(match mason_step_host::registry::lost_report(&dir) {
+            // The report first: it says whether the child outlived its host.
+            let rep = mason_step_host::registry::lost_report(&dir);
+            crate::jobs::reap_lost(&dir);
+            return Err(match rep {
                 Ok(rep) => HostedErr::Lost(Box::new(rep)),
                 Err(_) => HostedErr::Other("the command was lost (its host died)".into()),
-            })
+            });
         }
         Err(e) => {
             return Err(HostedErr::Other(format!(
@@ -2229,7 +2445,7 @@ pub(super) fn run_on_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
         tracing::warn!("baseline of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(c_repo, &wt);
@@ -2259,7 +2475,10 @@ pub(super) fn run_on_base(
             who.thresholds(),
             who.env.clone(),
             base_run_place(who, suite),
-            &who.cover,
+            &Cover {
+                base: true,
+                ..who.cover.clone()
+            },
         )
         .ok()?;
         if ran.stop != Stop::No {
@@ -2442,7 +2661,7 @@ pub(super) enum Rerun {
 
 /// The suite's `rerun` template with `{tests}` filled in; one test at a time (`serial`) adds
 /// libtest's `--test-threads=1` after a `--`, so a red that came from load shows as green.
-pub(super) fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
+pub(crate) fn rerun_command(suite: &Suite, tests: &[String], serial: bool) -> String {
     let Some(t) = &suite.rerun else {
         // The exit scripts rerun the named scripts, not the whole selection (#1962).
         if is_exit_runner(suite) {
@@ -2561,7 +2780,10 @@ fn rerun_tests_inner(
         who.thresholds(),
         who.env.clone(),
         who.place(suite),
-        &who.cover,
+        &Cover {
+            rerun: Some(who.id_prefix.clone()),
+            ..who.cover.clone()
+        },
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -2574,6 +2796,24 @@ fn rerun_tests_inner(
     if ran.stop != Stop::No {
         return Rerun::Unclear;
     }
+    if who.task.is_none() {
+        let on = ran.ran_on.clone();
+        // Did it run where the red came from (#3876)?
+        let system = crate::batch_home::batch_of(&who.id_prefix)
+            .and_then(|b| crate::batch_suite::red_host(&who.d.store, b, &suite.name))
+            .map(|first| first.compare(&host_of_run(&who.d, &ran)));
+        who.rerun_on
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                suite.name.clone(),
+                (
+                    now_ms(),
+                    on.unwrap_or_else(|| "ran on this Mac".into()),
+                    system,
+                ),
+            );
+    }
     // A test that hangs is still not green (s702): it stays on the list.
     if ran.timed_out {
         return Rerun::Ran(tests.to_vec());
@@ -2583,16 +2823,33 @@ fn rerun_tests_inner(
         // It ran nothing, so it proved nothing: not flaky. When it finished cleanly, the filter
         // selected nothing: the names cannot be rerun, which is an answer of its own.
         return if ran_clean(&ran) && suite.rerun.is_some() {
+            if let Some(report) = report {
+                report
+                    .absent
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .extend(tests.iter().cloned());
+            }
             Rerun::NoneSelected
         } else {
             Rerun::Unclear
         };
     }
     if let Some(report) = report {
+        if let Some(system) = rerun_system(who, &suite.name, 0) {
+            report
+                .rerun_system
+                .insert(suite.name.clone(), system.into());
+        }
         report_passes(report, suite, &j.results);
         let failed = j.results.failed_names();
         for (name, error) in failure_errors(&j.results, &j.output, &failed) {
             if crate::exhausted::ran(&name) {
+                report
+                    .errors
+                    .entry(suite.name.clone())
+                    .or_default()
+                    .push((reported_name(suite, &name), error.clone()));
                 report
                     .reds
                     .push(reported_red(suite, &name, id, &ran, &j.output, &error));
@@ -2662,6 +2919,7 @@ pub fn run_alone(
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -2692,7 +2950,9 @@ pub fn run_alone(
             || def
                 .testing
                 .suite(name)
-                .is_none_or(|su| !bound_for_github(d, &p.id, su))
+                .is_none_or(|su| {
+                    !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), su)
+                })
         {
             who.cover.release_units();
         }
@@ -2731,6 +2991,7 @@ pub fn run_alone(
             &suite,
             &who.members,
             &format!("batch {id_prefix}"),
+            true,
         ) {
             Some(Ok((lease, pool))) => {
                 own.cover = own.cover.clone().with_runner_pool(pool);
@@ -2746,15 +3007,23 @@ pub fn run_alone(
         if build {
             // On GitHub or a node the build is the first part of the suite's own run, as in a
             // test step: one made here would be thrown away.
-            let off = crate::remote::executor_for(
-                d,
-                &p.id,
-                crate::remote::Kind::Suite,
-                who.place(&suite),
-            )
-            .is_off_machine();
+            let on_node = crate::batch_home::batch_of(id_prefix).is_some_and(|b| {
+                let red = crate::batch_suite::red_host(&d.store, b, name);
+                crate::place::batch_suite_on_node(d, &p.id, b, &suite, red.as_ref())
+            });
+            let off = on_node
+                || crate::remote::executor_for(
+                    d,
+                    &p.id,
+                    crate::remote::Kind::Suite,
+                    who.place(&suite),
+                )
+                .is_off_machine();
             if let Some(b) = suite.build.as_deref().filter(|_| !off) {
-                match run_build(who, &suite, b, 0, wt) {
+                let build_start = now_ms();
+                let built = run_build(who, &suite, b, 0, wt);
+                note_phase(who, name, "build", build_start, now_ms(), None);
+                match built {
                     Built::Ok => {}
                     Built::Gone => {
                         red(&mut out, format!("{name}: stopped"));
@@ -3322,6 +3591,7 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let head = |rev: &str| git::run(&c.wt, &["rev-parse", rev]).map(|s| s.trim().to_string());
@@ -4472,7 +4742,7 @@ pub(super) fn run_new_tests_at_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(&c.def, &wt) {
         tracing::warn!("negative control of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&c.project.path, &wt);
@@ -5006,7 +5276,8 @@ pub(super) enum End {
     Ran {
         res: SuiteRun,
         full: bool,
-        report: crate::batch_red_tests::Report,
+        /// Boxed to keep the enum's variants near one size.
+        report: Box<crate::batch_red_tests::Report>,
     },
 }
 
@@ -5100,6 +5371,7 @@ pub(crate) fn run_over(
         reuse: None,
         stop: None,
         own_files: vec![],
+        rerun_on: Default::default(),
         cover: Cover::default(),
     };
     let _ = std::fs::create_dir_all(log_dir);
@@ -5153,7 +5425,7 @@ pub(crate) fn run_over(
         who.trust_base &= !who.candidate;
         who.cover = cover.of(def, name);
         // A suite that does not go to GitHub is not run under the batch's runner units.
-        if !bound_for_github(d, &p.id, suite) {
+        if !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), suite) {
             who.cover.release_units();
         }
         let mut left_out: Option<Suite> = None;
@@ -5185,7 +5457,8 @@ pub(crate) fn run_over(
             if (!who.fresh && proven(d, &tree, name)) || members.stop_running(d, name).is_some() {
                 None
             } else {
-                cover.runner_lease(d, &p.id, def, suite, members, &format!("batch {id_prefix}"))
+                let label = format!("batch {id_prefix}");
+                cover.runner_lease(d, &p.id, def, suite, members, &label, false)
             };
         if runners.is_some() {
             note_phase(&who, name, "wait", wait_from, now_ms(), None);
@@ -5270,7 +5543,11 @@ pub(crate) fn run_over(
         drop(runners);
         Prepared {
             notes,
-            end: End::Ran { res, full, report },
+            end: End::Ran {
+                res,
+                full,
+                report: Box::new(report),
+            },
         }
     };
     // Two suites side by side would both read the batch's runner units as held and run on the
@@ -5319,8 +5596,13 @@ pub(crate) fn run_over(
                 continue;
             }
             End::Ran { res, full, report } => {
+                let report = *report;
                 out.test_report.reds.extend(report.reds);
                 out.test_report.passes.extend(report.passes);
+                out.test_report.rerun_system.extend(report.rerun_system);
+                for (suite, errors) in report.errors {
+                    out.test_report.errors.entry(suite).or_default().extend(errors);
+                }
                 (res, full)
             }
         };
@@ -5358,9 +5640,14 @@ pub(crate) fn run_over(
                 notes,
                 results,
             } => {
-                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                // What ran and passed here may prove a post-land hold's red names (#3977),
+                // also in a suite that excused something else.
+                if !matches!(outcome, SuiteOutcome::NotSelected) {
                     let names = results.as_ref().map_or_else(Vec::new, passed_names);
-                    out.passed.insert(name.clone(), names);
+                    d.landing.note_ran(&p.id, &tree.tree, name, &names);
+                    if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                        out.passed.insert(name.clone(), names);
+                    }
                 }
                 out.notes.push(notes.join("; "))
             }

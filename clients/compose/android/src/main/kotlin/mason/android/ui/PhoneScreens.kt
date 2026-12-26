@@ -1,54 +1,110 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import mason.monitor.*
+import mason.monitor.ui.moveSpec
+import mason.monitor.ui.normalSpec
 import mason.v1.*
+
+/** One thing on the phone's first screen; [key] says what it is, not where it is. */
+sealed class PhoneSidebarItem(val key: String) {
+    data object Tiles : PhoneSidebarItem("tiles")
+    data class Link(val id: String, val title: String, val page: Page) : PhoneSidebarItem(id)
+    data class Header(val section: SidebarSection) : PhoneSidebarItem("h:${section.state}")
+    /** A task is in one section only, so its id is enough: a row that changes section moves. */
+    data class Row(val row: TaskRow) : PhoneSidebarItem("r:${row.id}")
+}
+
+/** The first screen's items in reading order (`PhoneLayout.sidebarOrder`, then the phone's own links). */
+fun phoneSidebarItems(model: MonitorModel): List<PhoneSidebarItem> = buildList {
+    for (block in PhoneLayout.sidebarOrder) when (block) {
+        PhoneBlock.Tiles -> add(PhoneSidebarItem.Tiles)
+        PhoneBlock.Home -> add(PhoneSidebarItem.Link("home", "Home", Page.Home))
+        PhoneBlock.Sections -> for (s in model.sidebar?.sections.orEmpty()) {
+            add(PhoneSidebarItem.Header(s))
+            if (model.isExpanded(s)) model.filteredRows(s).forEach { add(PhoneSidebarItem.Row(it)) }
+        }
+        PhoneBlock.Landing -> add(PhoneSidebarItem.Link("landing", "Landing", Page.Landing))
+        PhoneBlock.Usage -> add(PhoneSidebarItem.Link("usage", "LLM Providers", Page.Usage))
+    }
+    // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
+    add(PhoneSidebarItem.Link("releases", "Releases", Page.Releases))
+    add(PhoneSidebarItem.Link("projects", "Projects", Page.Projects))
+    add(PhoneSidebarItem.Link("timeline", "Timeline", Page.Timeline))
+}
 
 /** The sidebar, as the first screen: count tiles, Home, the state sections, Landing and Usage (`PhoneLayout.sidebarOrder`). */
 @Composable
 fun SidebarScreen(model: MonitorModel, push: (Page) -> Unit) {
-    val sections = model.sidebar?.sections.orEmpty()
-    LazyColumn(Modifier.fillMaxSize()) {
-        for (block in PhoneLayout.sidebarOrder) when (block) {
-            PhoneBlock.Tiles -> item(key = "tiles") {
-                LazyRow(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(model.header?.counts.orEmpty(), key = { it.state }) { c -> Tile(model, c, push) }
+    val entries = phoneSidebarItems(model)
+    val keys = entries.map { it.key }
+    val search = model.search
+    val motion = LocalMotion.current
+    val moves = sidebarListAnimates(motion, search)
+    val state = rememberLazyListState()
+    // Another project, connection or search is another list: it starts with nothing to move or fade.
+    key(model.sidebarListEpoch()) {
+        HoldScroll(state, keys, search.isActive)
+        LazyColumn(Modifier.fillMaxSize(), state = state) {
+            items(entries, key = { it.key }) { e ->
+                val item = if (moves) {
+                    Modifier.animateItem(fadeInSpec = motion.normalSpec(), placementSpec = motion.moveSpec(), fadeOutSpec = motion.normalSpec())
+                } else Modifier
+                Column(item.fillMaxWidth()) {
+                    when (e) {
+                        PhoneSidebarItem.Tiles -> LazyRow(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(model.header?.counts.orEmpty(), key = { it.state }) { c -> Tile(model, c, push) }
+                        }
+                        is PhoneSidebarItem.Link -> NavRow(e.title) { push(e.page) }
+                        is PhoneSidebarItem.Header -> {
+                            val s = e.section
+                            SectionHeader("${s.title.ifEmpty { s.state }} (${model.countText(s)})", model.isExpanded(s)) { model.toggle(s) }
+                        }
+                        is PhoneSidebarItem.Row -> TaskRowItem(e.row, model.accountCount) { push(Page.Task(e.row.id)) }
+                    }
                 }
             }
-            PhoneBlock.Home -> item(key = "home") { NavRow("Home") { push(Page.Home) } }
-            PhoneBlock.Sections -> {
-                for (s in sections) {
-                    item(key = "h:${s.state}") {
-                        val open = model.isExpanded(s)
-                        SectionHeader("${s.title.ifEmpty { s.state }} (${model.countText(s)})", open) { model.toggle(s) }
-                    }
-                    if (model.isExpanded(s)) {
-                        items(model.filteredRows(s), key = { "r:${s.state}:${it.id}" }) { r -> TaskRowItem(r, model.accountCount) { push(Page.Task(r.id)) } }
-                    }
-                }
-            }
-            PhoneBlock.Landing -> item(key = "landing") { NavRow("Landing") { push(Page.Landing) } }
-            PhoneBlock.Usage -> item(key = "usage") { NavRow("LLM Providers") { push(Page.Usage) } }
         }
-        // Not in `PhoneLayout.sidebarOrder`, which the conformance items hold equal to the Swift core's.
-        item(key = "releases") { NavRow("Releases") { push(Page.Releases) } }
-        item(key = "projects") { NavRow("Projects") { push(Page.Projects) } }
-        item(key = "timeline") { NavRow("Timeline") { push(Page.Timeline) } }
+    }
+}
+
+/**
+ * Keeps the view where it is when the row at its top moves away, instead of following the row. To be composed
+ * before the list, so that it is in force when the new [keys] are first measured.
+ */
+@Composable
+private fun HoldScroll(state: LazyListState, keys: List<String>, searching: Boolean) {
+    val last = remember { arrayOf(keys) }
+    remember(keys) {
+        val before = last[0]
+        last[0] = keys
+        Snapshot.withoutReadObservation {
+            val i = state.firstVisibleItemIndex
+            if (!searching && rowMovedAway(before, keys, i)) state.requestScrollToItem(i, state.firstVisibleItemScrollOffset)
+        }
     }
 }
 
@@ -80,9 +136,21 @@ fun NavRow(label: String, onClick: () -> Unit) {
 @Composable
 private fun SectionHeader(text: String, open: Boolean, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(if (open) "▾" else "▸", Modifier.padding(end = 8.dp))
+        Chevron(open, Modifier.padding(end = 8.dp))
         Text(text, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
     }
+}
+
+/** One chevron, turned down when the section is open; to a reader it is the two characters it always was. */
+@Composable
+private fun Chevron(open: Boolean, modifier: Modifier) {
+    val motion = LocalMotion.current
+    val target = chevronDegrees(open)
+    val turning = if (motion.normal == 0) null else animateFloatAsState(target, motion.normalSpec(), label = "chevron")
+    Text("▸", modifier
+        // Read in the draw phase: a turn does not recompose the row.
+        .graphicsLayer { rotationZ = turning?.value ?: target }
+        .clearAndSetSemantics { text = AnnotatedString(if (open) "▾" else "▸") })
 }
 
 @Composable
@@ -118,7 +186,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             is Page.Task -> TaskPage(model, page.id)
             Page.Landing -> LandingPage(model)
             Page.Landed -> Text("The landed page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
-            Page.Releases -> ReleasesPage(model)
+            Page.Releases -> ReleasesPage(model, onOpen)
             is Page.Release -> Text("A release build opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Downloads -> Text("The downloads page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Usage -> UsagePage(model, onOpen)
@@ -314,7 +382,7 @@ fun phoneReleases(model: MonitorModel): PhoneReleases? {
 
 /** The read-only Releases page (#1691, #2591): every project's cards, then a Not set up list; no Release now, gear or Set up button on a phone. */
 @Composable
-private fun ReleasesPage(model: MonitorModel) {
+private fun ReleasesPage(model: MonitorModel, open: (Page) -> Unit) {
     val pr = phoneReleases(model)
     if (pr == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     for (p in pr.problems) Text(p, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error)
@@ -323,6 +391,14 @@ private fun ReleasesPage(model: MonitorModel) {
         val n = pr.cards.count { it.project == c.project }
         Column(Modifier.testTag(Releases.cardId(c.project))) {
             Heading(Releases.label(c.project, t, n))
+            t.failure?.let { f ->
+                // The phone's scheme has no warning colour: an unconfirmed build takes the tertiary one.
+                val color = if (Releases.isWarning(f)) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
+                Column(Modifier.clickable { open(Page.Release(f.build?.id ?: 0L)) }.padding(horizontal = 16.dp).testTag(Releases.failureId(c.project))) {
+                    Text(f.line, color = color)
+                    Text(Releases.shippedText(f), color = color, style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Releases.buildingLine(t)?.let { Text(it, Modifier.padding(horizontal = 16.dp)) }
             Text(Releases.publicText(t), Modifier.padding(horizontal = 16.dp))
             t.counts?.let { k0 -> for (k in Releases.countKinds(k0)) Text("${k.n} ${k.title}", Modifier.padding(horizontal = 24.dp, vertical = 2.dp), style = MaterialTheme.typography.bodyMedium) }
@@ -342,6 +418,14 @@ private fun ReleasesPage(model: MonitorModel) {
 @Composable
 private fun UsagePage(model: MonitorModel, open: (Page) -> Unit) {
     model.home?.let { SessionTotalLine(it) }
+    if (model.canAct) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
+            OutlinedButton(onClick = { model.openProviderSettings() }, Modifier.testTag("providers:settings")) { Text("⚙") }
+        }
+    }
+    if (model.providerSettingsOpen) {
+        ProviderSettingsScreen(model) { p -> model.project = p; model.closeProviderSettings(); open(Page.Settings) }
+    }
     val u = model.usage
     if (u == null) { Text("Loading…", Modifier.padding(16.dp)); return }
     if (u.note.isNotEmpty()) Text(u.note, Modifier.padding(16.dp), style = MaterialTheme.typography.bodySmall)

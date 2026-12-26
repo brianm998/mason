@@ -28,14 +28,14 @@ impl Lane {
     }
 }
 
-/// The suites that run cargo: a task selecting none of them is client-only.
-pub const CARGO_SUITES: [&str; 6] = [
+/// The suites that prove Rust code: a task selecting none of them is client-only. Not every
+/// suite started through cargo is one: `client-conformance` only checks the client files (#3802).
+pub const CARGO_SUITES: [&str; 5] = [
     "cargo-workspace",
     "cargo-build",
     "cargo-unit",
     "clippy",
     "fmt",
-    "client-conformance",
 ];
 
 /// The lane of a task: `Clients` when it changes something outside its own new files, and each
@@ -113,12 +113,14 @@ impl Candidate {
 
 /// Why a waiting task is difficult to merge (#3052), or None for a clean one. `base` are the
 /// files a trial merge predicted a conflict over with the base tip, `semantic` says a semantic
-/// overlap was found (#2823), `conflicting` counts the waiting tasks it is predicted to conflict
-/// with, `files` is what its diff touches and `hotspots` the `[plan] hotspots` globs.
+/// overlap was found (#2823), `conflicting` has one entry for each waiting task it is predicted
+/// to conflict with, true when that task conflicts with the base itself (#3888: such a pair does
+/// not make a task that is clean against the base difficult), `files` is what its diff touches
+/// and `hotspots` the `[plan] hotspots` globs.
 pub fn difficult_reason(
     base: Option<&[String]>,
     semantic: bool,
-    conflicting: usize,
+    conflicting: &[bool],
     files: &BTreeSet<String>,
     hotspots: &[String],
 ) -> Option<String> {
@@ -128,6 +130,7 @@ pub fn difficult_reason(
     if semantic {
         return Some("overlaps another change in meaning".into());
     }
+    let conflicting = conflicting.iter().filter(|stale| !**stale).count();
     if conflicting >= 2 {
         return Some(format!("conflicts with {conflicting} waiting tasks"));
     }
@@ -1833,17 +1836,24 @@ mod tests {
             "crates/daemon/src/landing.rs".to_string(),
             "crates/core/src/**".into(),
         ];
-        let r = difficult_reason(Some(&["a.rs".to_string()]), false, 0, &none, &[]).unwrap();
+        let r = difficult_reason(Some(&["a.rs".to_string()]), false, &[], &none, &[]).unwrap();
         assert_eq!(r, "conflicts with the base in a.rs");
-        assert!(difficult_reason(None, true, 0, &none, &[]).is_some());
-        assert!(difficult_reason(None, false, 2, &none, &[]).is_some());
-        assert!(difficult_reason(None, false, 1, &none, &[]).is_none());
-        assert!(difficult_reason(None, false, 0, &files, &[]).is_none());
-        assert!(difficult_reason(None, false, 0, &files, &hot)
+        assert!(difficult_reason(None, true, &[], &none, &[]).is_some());
+        assert!(difficult_reason(None, false, &[false; 2], &none, &[]).is_some());
+        // Pairs whose other side conflicts with the base do not count.
+        assert!(difficult_reason(None, false, &[true, true], &none, &[]).is_none());
+        assert!(difficult_reason(None, false, &[false, true], &none, &[]).is_none());
+        assert_eq!(
+            difficult_reason(None, false, &[false, true, false], &none, &[]).unwrap(),
+            "conflicts with 2 waiting tasks"
+        );
+        assert!(difficult_reason(None, false, &[false], &none, &[]).is_none());
+        assert!(difficult_reason(None, false, &[], &files, &[]).is_none());
+        assert!(difficult_reason(None, false, &[], &files, &hot)
             .unwrap()
             .contains("hotspot"));
         let deep: BTreeSet<String> = ["crates/core/src/a/b.rs".to_string()].into();
-        assert!(difficult_reason(None, false, 0, &deep, &hot).is_some());
+        assert!(difficult_reason(None, false, &[], &deep, &hot).is_some());
     }
 
     fn listed(id: u64, files: &[&str], solo: bool) -> Candidate {
@@ -2136,6 +2146,15 @@ mod tests {
         );
         assert_eq!(lane_of([Some(sw.as_slice()), None]), Lane::Rust);
         assert_eq!(lane_of(std::iter::empty()), Lane::Rust);
+        let conformance = vec!["client-conformance".to_string()];
+        assert_eq!(
+            lane_of([Some(sw.as_slice()), Some(conformance.as_slice())]),
+            Lane::Clients
+        );
+        assert_eq!(
+            lane_of([Some(conformance.as_slice()), Some(cargo.as_slice())]),
+            Lane::Rust
+        );
     }
 
     #[test]

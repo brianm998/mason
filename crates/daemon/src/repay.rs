@@ -506,18 +506,46 @@ pub(crate) fn repay_job(c: &Ctx, debt: u64) {
     let Some(rank) = rank else {
         return c.fail("the task is gone".to_string());
     };
-    let run = crate::suites::RepayRun {
+    let mut run = crate::suites::RepayRun {
         task: c.task,
         rank: rank.repaying(),
         rev: fixed.then(|| head.clone()),
+        again: false,
     };
-    match crate::suites::pay_repay(d, debt, &run) {
+    // Only flaky or quarantined tests kept a run red: it is made again here, from test, with no
+    // develop round and no charged failure (#3534). What was green is kept.
+    let limit: u32 = std::env::var("MASON_REPAY_FLAKY_RETRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let mut retried = 0;
+    let paid = loop {
+        match crate::suites::pay_repay(d, debt, &run) {
+            Err(e) if e.starts_with(crate::suites::PAY_FLAKY) && retried < limit => {
+                retried += 1;
+                run.again = true;
+                let note = format!("{e} (retry {retried} of {limit})");
+                d.progress_report(c.run, |p, now| p.set_message(&note, now));
+            }
+            other => break other,
+        }
+    };
+    match paid {
         Ok(how) => closed_or_green(c, fixed, &how),
         Err(e) if e == crate::suites::PAY_CANCELLED => {}
         // Scripts that never started are no red: the debt stays open, no fix task is sent.
         Err(e) if e.starts_with(crate::suites::PAY_UNFINISHED) => {
             c.release_lease();
             c.fail(e);
+        }
+        // Still so after the retries: the task parks, naming the tests, rather than loop.
+        Err(e) if e.starts_with(crate::suites::PAY_FLAKY) => {
+            c.release_lease();
+            c.fail(format!(
+                "parked: {} repay runs in a row were red only on flaky or quarantined tests, \
+                 which need their own fix tasks.\n\n{e}",
+                retried + 1
+            ));
         }
         Err(e) if e.starts_with("still owed") => {
             // Red only on tests the known-red ledger holds with an open fix task: the task

@@ -2450,8 +2450,9 @@ message CiStatus {
   string sha = 4;
   // When the newest run was created, in ms; 0: not known.
   uint64 since_ms = 5;
-  // The newest finished full run on the base branch (task 3324): `green`, `red`, or empty when
-  // there is none. A red one makes `state` red.
+  // The newest finished full run on the base branch (task 3324): `green`, `red`, `settled` (a
+  // red one whose failures all passed later), or empty when there is none. A red one makes
+  // `state` red.
   string full_state = 6;
   string full_url = 7;
   string full_sha = 8;
@@ -2460,6 +2461,8 @@ message CiStatus {
   uint32 full_behind = 10;
   // A newer full run has not finished.
   bool full_running = 11;
+  // The full run's line, when the daemon words it (a `settled` one); empty: the client does.
+  string full_line = 12;
 }
 
 message ProjectReleaseCard {
@@ -2640,6 +2643,9 @@ message RedTest {
   // "parked" | "excused" | "flaky" | "unresolved"
   string outcome = 11;
   repeated uint64 parked_tasks = 12;
+  // The rerun against the run that showed the red: "same" or "other" host and operating system,
+  // "" when there was no rerun.
+  string rerun_system = 13;
 }
 
 message RedTestSuspect {
@@ -2756,6 +2762,8 @@ message BatchSuiteSegment {
   string phase = 1;
   uint64 duration_ms = 2;
   string host = 3;
+  // For a rerun: "same" or "other" host and operating system as the run that showed the red.
+  string system = 4;
 }
 
 message BatchMemberDetail {
@@ -2914,6 +2922,29 @@ message ProviderMeasured {
 message ProviderStats {
   uint32 days = 1;
   repeated ProviderMeasured providers = 2;
+  repeated ProviderGroup groups = 3; // by project, account, model and effort; /provider/stats only
+}
+
+// Task 3794: one (project, account, model, effort) group. A task counts for the group of its
+// first develop session, so a later escalation takes no credit and no blame. Not a controlled
+// comparison: the stronger models get the last rounds and the harder tasks.
+message ProviderGroup {
+  string project = 1;
+  string account = 2;
+  string model = 3;   // the reported name, else the asked one; "unknown" when neither is known
+  string effort = 4;  // "default": the CLI's own
+  uint32 tasks = 5;
+  uint32 landed = 6;
+  uint32 first_test_green = 7; // of tasks, the first green-or-red test outcome was green
+  uint32 first_try = 8;
+  uint32 red_checks = 9;
+  uint32 review_rejections = 10;
+  bool has_mean_develop = 11;
+  uint64 mean_develop_ms = 12;  // develop session time per task, all its rounds
+  bool has_tokens_per_landed = 13;
+  uint64 tokens_per_landed = 14; // input + output of the landed tasks' steps / landed
+  bool has_cost_per_landed = 15;
+  double cost_per_landed_usd = 16;
 }
 
 // One limit window. A window reported without a percentage has
@@ -3254,6 +3285,24 @@ message PlanProgress {
   string label = 3;
 }
 
+// A train's newest build that ended failed or unconfirmed, by the rule of its alert (task 3758).
+message ReleaseFailure {
+  ReleaseRef build = 1;
+  // `failed-before-upload`, `failed-after-upload` or `unconfirmed`.
+  string outcome = 2;
+  // The wording of the alert and the project card: project, version, build, outcome, reason.
+  string line = 3;
+  string reason = 4;
+  // When the last recorded step ended (ms since the epoch); 0 when unknown.
+  uint64 ended_ms = 5;
+  // Destination jobs that succeeded. Nothing else is said to be uploaded.
+  repeated string uploaded = 6;
+  // Jobs and destinations that did not finish.
+  repeated string not_uploaded = 7;
+  // Destinations whose upload could not be told either way.
+  repeated string not_known = 8;
+}
+
 message TrainReleases {
   string name = 1;
   SetupState setup = 2;
@@ -3274,6 +3323,8 @@ message TrainReleases {
   // Download numbers of this train's releases on GitHub; unset when the project has no
   // GitHub repo. Additive (D4).
   DownloadsSummary downloads = 14;
+  // Unset when the train has no open failure. It stays while a newer build runs.
+  ReleaseFailure failure = 15;
 }
 
 message ReleasesView {

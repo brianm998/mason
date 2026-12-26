@@ -40,6 +40,8 @@ struct SidebarToggleButton: View {
 /// then the other pages. `width` is the drawn width, already fitted to the window.
 struct SidebarPane: View {
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
+    @State private var memory = SidebarMotionMemory()
     let model: MonitorModel
     let width: CGFloat?
 
@@ -52,7 +54,10 @@ struct SidebarPane: View {
         #if DEBUG
         let _ = { Self.evaluations += 1 }()
         #endif
-        VStack(spacing: 0) {
+        let entries = model.sidebarEntries
+        let shape = SidebarMotionInput(model: model, entries: entries)
+        let animation = memory.step(shape, motion: motion)
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 #if os(macOS)
                 // The toggle has its own spot at the trailing end of the header row.
@@ -78,10 +83,12 @@ struct SidebarPane: View {
                                     .accessibilityIdentifier("search:no-results")
                             }.frame(maxWidth: .infinity).padding(theme.spacing)
                         }
-                        ForEach(model.sidebarEntries) { e in
-                            entry(e)
+                        ForEach(entries) { e in
+                            entry(e).transition(.opacity)
                         }
                     }
+                    // By the ids only: a row's new text does not animate the list.
+                    .animation(animation, value: shape.ids)
                     .frame(width: width, alignment: .leading)
                 }
                 // A new project is a new scroll view: top offset, no stale content-height estimate from the
@@ -146,6 +153,7 @@ struct SidebarPane: View {
         case .idle: return theme.muted
         case .running: return theme.accent
         case .failed: return theme.attention
+        case .unconfirmed: return theme.slow
         case .unconfigured: return theme.muted.opacity(0.4)
         }
     }
@@ -229,6 +237,7 @@ struct SearchBox: View {
 
 struct SectionHeader: View {
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
     let model: MonitorModel
     let section: SidebarSection
 
@@ -246,9 +255,9 @@ struct SectionHeader: View {
         let open = model.isExpanded(section)
         let count = model.countText(section)
         HStack(spacing: 0) {
-        Button { model.toggle(section) } label: {
+        Button { motion.run(motion.normal) { model.toggle(section) } } label: {
             HStack(spacing: theme.spacingSmall) {
-                Image(systemName: open ? "chevron.down" : "chevron.right").frame(width: theme.cell)
+                Image(systemName: "chevron.right").rotationEffect(.degrees(open ? 90 : 0)).frame(width: theme.cell)
                 StateIcon(state: section.state)
                 Text(section.title).font(theme.body(.semibold)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)

@@ -68,7 +68,7 @@ cleanup_lines() {
   echo 'command -v jq >/dev/null 2>&1 || true'
 }
 # MASON hands out the number of a task's exit script (s43); the agent reads it from its prompt.
-N=$(printf '%s' "$FAKE_PROMPT" | sed -n 's/.*your exit script is scripts\/exit\/s\([0-9]*\)\.sh.*/\1/p' | head -1)
+N=$(printf '%s' "$FAKE_PROMPT" | sed -n 's/.*the exit script scripts\/exit\/s\([0-9]*\)\.sh.*/\1/p' | head -1)
 case $(basename "$PWD") in
   0) cleanup_lines > scripts/exit/s$N.sh ;;
   1) cleanup_lines > scripts/exit/s$N.sh; echo "bash scripts/exit/s$N.sh" >> scripts/run-exit-scripts.sh ;;

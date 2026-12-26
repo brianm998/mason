@@ -7,8 +7,8 @@
 //! [`SandboxPolicy::deny_read`] (the owner's credentials, MASON's data and
 //! configuration, other projects' checkouts: see [`default_deny`]) less the
 //! carve-outs in [`SandboxPolicy::allow_read`] (the step's own paths, see
-//! [`step_carve_outs`]). The lists are empty unless a caller fills them: nothing
-//! does yet, so today's sandbox is still write-only (s2923). The network stays on
+//! [`step_carve_outs`]). The daemon fills both for every agent session whose
+//! project has a sandbox on (s3643); its own checks and suites are not wrapped. The network stays on
 //! (the agent has to reach its provider) unless the project asks for the
 //! allowlist (s1413): then `sandbox-exec` lets the agent reach only MASON's
 //! loopback proxy ([`crate::egress`]) and the step contract's socket.
@@ -21,6 +21,7 @@
 //! running unsandboxed.
 
 use crate::claude::AgentCommand;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,8 +139,24 @@ pub fn step_carve_outs(
 
 /// Is the sandbox's binary on `PATH`?
 pub fn available(kind: SandboxKind) -> bool {
+    available_in(kind, std::env::var_os("PATH").as_deref())
+}
+
+/// Is the sandbox's binary in one of the directories of `path_var` (a `PATH` value)?
+pub fn available_in(kind: SandboxKind, path_var: Option<&OsStr>) -> bool {
     let Some(b) = kind.binary() else { return true };
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(b).is_file()))
+    path_var.is_some_and(|p| std::env::split_paths(p).any(|d| d.join(b).is_file()))
+}
+
+/// The refusal for a sandbox whose binary is not in `path_var`, naming the binary.
+pub fn require_in(kind: SandboxKind, path_var: Option<&OsStr>) -> Result<(), String> {
+    match kind.binary() {
+        Some(b) if !available_in(kind, path_var) => Err(format!(
+            "the sandbox {kind:?} is configured but its binary `{b}` is not installed (not on \
+             PATH); nothing runs without it"
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The real path, where it exists.
@@ -195,6 +212,18 @@ pub fn sandbox_exec_profile(p: &SandboxPolicy) -> Result<String, String> {
     }
     for path in &p.allow_read {
         s.push_str(&format!("(allow file-read* {})\n", sbpl(path)?));
+    }
+    // A tool resolving a carve-out stats each directory above it (`realpath`, `getcwd`),
+    // also the denied ones: their metadata only, so their names and contents stay closed.
+    let above: std::collections::BTreeSet<&Path> = p
+        .allow_read
+        .iter()
+        .flat_map(|a| a.ancestors().skip(1))
+        .filter(|a| p.deny_read.iter().any(|d| a.starts_with(d)))
+        .collect();
+    for path in above {
+        let literal = sbpl(path)?.replacen("subpath", "literal", 1);
+        s.push_str(&format!("(allow file-read-metadata {literal})\n"));
     }
     match &p.network {
         NetworkPolicy::Open => {}
@@ -347,11 +376,7 @@ pub fn apply(
     policy: Option<&SandboxPolicy>,
 ) -> Result<AgentCommand, mason_adapter_api::AdapterError> {
     let Some(p) = policy else { return Ok(cmd) };
-    if !available(p.kind) {
-        return Err(mason_adapter_api::AdapterError::Other(format!(
-            "the sandbox {:?} is configured but its binary is not installed",
-            p.kind
-        )));
-    }
+    require_in(p.kind, std::env::var_os("PATH").as_deref())
+        .map_err(mason_adapter_api::AdapterError::Other)?;
     wrap(cmd, p).map_err(mason_adapter_api::AdapterError::Other)
 }

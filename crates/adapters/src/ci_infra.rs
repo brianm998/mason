@@ -5,6 +5,32 @@
 //! starpipe's `INFRA_LOG` plus the shutdown-signal and name-resolution phrases GitHub's
 //! hosted runners print; a project adds its own with `[ci] infra_patterns`.
 
+use mason_adapter_api::service::JobFailure;
+
+/// The reason for a job cancelled before any step of it ran.
+pub const NEVER_GOT_A_RUNNER: &str = "never got a runner";
+
+/// Whether a job's annotations hold GitHub's own word that no runner took it. A job cancelled
+/// by a concurrency group has no steps either, so the missing steps alone do not say it.
+pub fn not_acquired(annotations: &str) -> bool {
+    annotations
+        .to_lowercase()
+        .contains("not acquired by runner")
+}
+
+/// A red whose every failed job is infrastructure: it says nothing about the change.
+pub fn all_infra(jobs: &[JobFailure]) -> bool {
+    !jobs.is_empty() && jobs.iter().all(|j| j.infra.is_some())
+}
+
+/// A red whose every failed job never got a runner: rerunning those jobs alone is enough.
+pub fn all_never_got_a_runner(jobs: &[JobFailure]) -> bool {
+    !jobs.is_empty()
+        && jobs
+            .iter()
+            .all(|j| j.infra.as_deref() == Some(NEVER_GOT_A_RUNNER))
+}
+
 /// Lower-case substrings; a log is matched case-insensitively.
 pub const DEFAULT_PATTERNS: &[&str] = &[
     "runner lost",
@@ -49,7 +75,7 @@ pub fn judge(
     match conclusion {
         "timed_out" => return Some("timed out".into()),
         "startup_failure" => return Some("failed to start".into()),
-        "cancelled" if !steps_run => return Some("never got a runner".into()),
+        "cancelled" if !steps_run => return Some(NEVER_GOT_A_RUNNER.into()),
         "cancelled" => return Some("cancelled".into()),
         _ => {}
     }

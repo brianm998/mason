@@ -728,8 +728,11 @@ pub fn run_at(d: &Arc<Daemon>, project: &ProjectCfg, spec: &Spec, now: u64) -> S
     } else if spec.kind == "ci" {
         let (say, decided) = crate::ci_schedule::run(d, project, spec, &mut row, now);
         if !decided {
-            // Only a followed run moved: the schedule did not run again.
-            row.last_run = before.0;
+            // Only a followed run moved, or the start was deferred: the schedule did not run
+            // again. A followed run cancelled for task work has already left it due.
+            if row.last_run == now {
+                row.last_run = before.0;
+            }
             row.runs = before.1;
         }
         say
@@ -1035,7 +1038,7 @@ pub(crate) fn checkout_base(
         return Err(format!("could not check out {}: {e}", project.base_ref()));
     }
     if let Some(pid) = d.project_id_by_name(&project.id) {
-        if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
+        if let Err(e) = crate::schedule_place::setup_own_checkout(d, &d.current_def(pid), &wt) {
             mason_landing::git::remove_worktree(&project.path, &wt);
             return Err(e);
         }

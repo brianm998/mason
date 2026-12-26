@@ -2,6 +2,13 @@
 package mason.android.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
@@ -16,6 +23,10 @@ import mason.monitor.MonitorModel
 import mason.monitor.Page
 import mason.monitor.PhoneNav
 import mason.monitor.PhoneScreen
+import mason.monitor.ShownRows
+import mason.monitor.bannerKey
+import mason.monitor.distinctRows
+import mason.monitor.ui.normalSpec
 
 /** The app: the pairing screen until a daemon is paired, then the phone monitor. */
 @Composable
@@ -74,18 +85,43 @@ private fun TopBar(model: MonitorModel, nav: PhoneNav, onBack: () -> Unit, onSet
     )
 }
 
+/** A banner's text and the page it opens (empty: none). */
+data class PhoneBanner(val text: String, val target: String)
+
+/** The phone's banners now, each under a key that stays while the row is about the same thing. */
+fun phoneBannerRows(model: MonitorModel): List<Pair<String, PhoneBanner>> = distinctRows(
+    if (!model.connected) listOf("connection" to PhoneBanner(if (model.reconnecting) "Connection lost. Reconnecting…" else "Connecting…", ""))
+    else model.header?.banners.orEmpty().filter { it.level != "info" }.map { bannerKey(it) to PhoneBanner(it.text, it.target) },
+)
+
+/** A row slides open as it arrives and shut as it goes; see [ShownRows] for when nothing animates. */
 @Composable
 private fun Banners(model: MonitorModel) {
-    val texts = buildList {
-        if (!model.connected) add(if (model.reconnecting) "Connection lost. Reconnecting…" else "Connecting…")
-        else {
-            model.header?.banners?.filter { it.level != "info" }?.forEach { add(it.text) }
+    val motion = LocalMotion.current
+    val holder = remember { ShownRows<PhoneBanner>() }
+    Column {
+        holder.update(phoneBannerRows(model), model.headerStamp, motion.normal > 0).forEach { row ->
+            key(row.key) {
+                val state = remember(holder.generation) { MutableTransitionState(!row.entering) }
+                state.targetState = !row.leaving
+                AnimatedVisibility(
+                    state,
+                    enter = expandVertically(motion.normalSpec()) + fadeIn(motion.normalSpec()),
+                    exit = shrinkVertically(motion.normalSpec()) + fadeOut(motion.normalSpec()),
+                ) { BannerRow(model, row.value) }
+                if (row.leaving) LaunchedEffect(state.isIdle, state.currentState) {
+                    if (state.isIdle && !state.currentState) holder.drop(row.key)
+                }
+            }
         }
     }
-    for (t in texts) {
-        Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
-            Text(t, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
-        }
+}
+
+@Composable
+private fun BannerRow(model: MonitorModel, banner: PhoneBanner) {
+    val open = if (banner.target.isEmpty()) Modifier else Modifier.clickable { model.open(banner.target) }
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth().then(open)) {
+        Text(banner.text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyMedium)
     }
 }
 

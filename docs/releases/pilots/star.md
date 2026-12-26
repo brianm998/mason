@@ -4,7 +4,7 @@ Part of the releases series (design record #1682). Star releases from `release_g
 pushes an annotated `release/X.Y.Z` tag; two workflows then build and fill a draft. This page is
 the hand list of Star's gaps, the steps for the owner's live setup run, and how to compare the
 session's gap list with the hand list. The in-repo rehearsal case is
-`crates/daemon/tests/it/release_setup_star_like.rs` (exit script `scripts/exit/s2157.sh`). Its fixture
+`crates/daemon/tests/it/release_setup_star_like.rs` (run by the cargo-workspace suite). Its fixture
 is synthesized; the Star repository was not read to write it.
 
 ## The hand list

@@ -61,7 +61,8 @@ public enum DownloadsRules {
         s.total = rs.reduce(0) { $0 + $1.total }
         s.last7D = rs.reduce(0) { $0 + $1.last7D }
         s.last30D = rs.reduce(0) { $0 + $1.last30D }
-        return ReleaseDownloads.line(s)
+        let suspect = rs.reduce(0) { $0 + $1.suspect }
+        return ReleaseDownloads.counts(s) + (suspect > 0 ? " · +\(suspect) probable scan" : "")
     }
 
     public static func trackingLine(_ d: Mason_V1_Downloads) -> String? {

@@ -206,6 +206,114 @@ fn log_is_append_only() {
     assert_eq!(s.last_seq().unwrap(), 1);
 }
 
+/// Keeps the text of every error-level event.
+#[derive(Clone, Default)]
+struct Errors(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Errors {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::ERROR
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?} ", f.name()));
+            }
+        }
+        let mut t = Text(String::new());
+        e.record(&mut t);
+        self.0.lock().unwrap().push(t.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn meta(s: &Store, key: &'static str) -> Option<String> {
+    s.read(move |c| {
+        c.query_row("SELECT max(value) FROM meta WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_write_that_fails_half_way_changes_nothing() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let errors = Errors::default();
+    let r = tracing::subscriber::with_default(errors.clone(), || {
+        s.write(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES ('half', '1')", [])?;
+            c.execute("INSERT INTO no_such_table VALUES (1)", [])
+        })
+    });
+    assert!(matches!(r, Err(StoreError::Sqlite(_))), "{r:?}");
+    assert_eq!(meta(&s, "half"), None);
+
+    let logged = errors.0.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("store.rs:"), "{logged:?}");
+    assert!(logged[0].contains("no_such_table"), "{logged:?}");
+
+    // The writer is left outside any transaction, so the next write lands.
+    s.edit_meta("half", |_| Some("2".into())).unwrap();
+    assert_eq!(meta(&s, "half").as_deref(), Some("2"));
+}
+
+#[test]
+fn a_write_closure_with_its_own_transaction_still_commits() {
+    let (_d, p) = db();
+    {
+        let s = Store::open(&p).unwrap();
+        s.write(|c| {
+            c.execute_batch(
+                "SAVEPOINT own;
+                 INSERT INTO meta(key, value) VALUES ('own', '1');
+                 RELEASE own",
+            )
+        })
+        .unwrap();
+        // Store methods that used to open a transaction or a savepoint themselves.
+        s.edit_meta("edited", |_| Some("1".into())).unwrap();
+        s.note_passing("suite", &["a".into()], 1).unwrap();
+        assert!(s.reserve_number(1, "decision", 0, 9, 1).unwrap().is_some());
+        let card = |id| Some(format!("card {id}"));
+        s.add_diagnosis_with_card(1, "v", "", "open", (1, 1), card)
+            .unwrap();
+        s.put_conflict_predictions("tip", vec![("a".into(), "b".into(), vec![])], 1)
+            .unwrap();
+        s.rename_project("p", "q").unwrap();
+    }
+    // Committed, not only visible to the connection that wrote it.
+    let raw = Connection::open(&p).unwrap();
+    for table in [
+        "seen_passing",
+        "number_reservations",
+        "diagnoses",
+        "conflict_predictions",
+    ] {
+        let n: i64 = raw
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "{table}");
+    }
+    let n: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key IN ('own', 'edited')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
 #[test]
 fn a_write_that_never_committed_is_gone_after_reopen() {
     let (_d, p) = db();
@@ -965,6 +1073,8 @@ fn migration_17_applies_to_a_version_16_database() {
     assert_eq!(s.attempts_between(Some("web"), 0, 200).unwrap().len(), 1);
     assert_eq!(s.attempts_between(Some("web"), 0, 201).unwrap().len(), 2);
     assert_eq!(s.attempts_between(None, 0, 1000).unwrap().len(), 3);
+    // `u64::MAX` means no upper end, not the -1 a plain cast gives
+    assert_eq!(s.attempts_between(None, 0, u64::MAX).unwrap().len(), 3);
     let both = s.attempts_between(Some("web"), 0, 1000).unwrap();
     assert_eq!(both[0].signature, both[1].signature);
     assert_eq!(s.attempt_projects().unwrap(), vec!["api", "web"]);
@@ -1298,6 +1408,88 @@ fn a_base_red_entry_keeps_its_error_and_expires_once() {
         .unwrap()
         .iter()
         .any(|(t, _)| t == "own"));
+    // Once that quarantine has expired, a base red replaces it and it excuses as base.
+    s.put_quarantine("unit", "gone", "brian", 10, "x", 1)
+        .unwrap();
+    assert!(s
+        .ledger_seen_red_with("unit", "gone", "base", "b3", 20, "boom 3", "proj", 1_000)
+        .unwrap());
+    assert!(s
+        .ledger_base_reds("unit", 30)
+        .unwrap()
+        .contains(&("gone".to_string(), "boom 3".to_string())));
+}
+
+#[test]
+fn a_base_red_replaces_an_expired_owner_quarantine() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    s.put_quarantine("unit", "a::b", "brian", 100, "slow", 10)
+        .unwrap();
+    s.put_flaky_quarantine("unit", "c::d", "mason", 100, "flaky", "note", 10)
+        .unwrap();
+    // At its expiry the quarantine is over, and the base red takes its place.
+    assert!(s
+        .ledger_seen_red_with("unit", "a::b", "base", "b1", 100, "boom", "proj", 1_000)
+        .unwrap());
+    // The record with no error text follows the same rule.
+    assert!(s
+        .ledger_seen_red("unit", "c::d", "base", "b2", 200)
+        .unwrap());
+    let rows = s.ledger().unwrap();
+    let r = &rows[0];
+    assert_eq!(
+        (r.source.as_str(), r.first_base.as_str(), r.owner.as_str()),
+        ("base", "b1", "mason")
+    );
+    assert_eq!(
+        (r.first_error.as_str(), r.project.as_str(), r.expires_at),
+        ("boom", "proj", 1_000)
+    );
+    let r = &rows[1];
+    assert_eq!(
+        (r.source.as_str(), r.first_base.as_str(), r.note.as_str()),
+        ("base", "b2", "")
+    );
+    assert_eq!(
+        s.ledger_base_reds("unit", 300).unwrap(),
+        vec![
+            ("a::b".to_string(), "boom".to_string()),
+            ("c::d".to_string(), String::new())
+        ]
+    );
+}
+
+#[test]
+fn a_base_red_leaves_an_unexpired_owner_quarantine_and_an_expired_base_entry_alone() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    s.put_quarantine("unit", "own", "brian", 1_000, "slow", 10)
+        .unwrap();
+    s.put_flaky_quarantine("unit", "flake", "mason", 1_000, "flaky", "note", 10)
+        .unwrap();
+    assert!(s
+        .ledger_seen_red_with("unit", "old", "base", "b1", 10, "boom", "proj", 100)
+        .unwrap());
+    for test in ["own", "flake", "old"] {
+        assert!(!s
+            .ledger_seen_red_with("unit", test, "base", "b2", 500, "late", "proj", 9_000)
+            .unwrap());
+    }
+    let rows = s.ledger().unwrap();
+    let kept: Vec<_> = rows
+        .iter()
+        .map(|r| (r.test.as_str(), r.source.as_str(), r.expires_at))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            ("flake", "flaky", 1_000),
+            ("old", "base", 100),
+            ("own", "owner", 1_000)
+        ]
+    );
+    assert!(s.ledger_base_reds("unit", 500).unwrap().is_empty());
 }
 
 #[test]

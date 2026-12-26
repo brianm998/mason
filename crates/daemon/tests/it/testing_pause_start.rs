@@ -129,7 +129,20 @@ fn an_until_empty_pause_fast_tracks_entering_tasks_and_a_batch_runs_no_suite() {
         "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"alpha\"]\n[[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n",
         &[("checks.sh", &checks)],
     );
-    let p = start(&w, "landing", "until_empty", &[]).unwrap();
+    // A pause that forms batches of three, so the three tasks go at once with no window.
+    let p = testing_pause::start_sized(
+        &w.d,
+        pid(&w),
+        "landing",
+        "until_empty",
+        &[],
+        2,
+        "queue is long",
+        &owner(&w),
+        mason_daemon::daemon::now_ms(),
+        3,
+    )
+    .unwrap();
     let t: Vec<TaskId> = (0..3)
         .map(|i| w.task(&format!("t{i}"), &[(&format!("x/{i}.txt"), "1")]))
         .collect();

@@ -108,6 +108,42 @@ fn young_root_without_lock_is_left_alone() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A test daemon runs in its job's process group. When its root is gone, another job's sweep
+/// stops that daemon alone, not the job (`sh -c 'cargo test ...'`) that leads the group.
+#[test]
+fn a_sweep_spares_the_job_whose_group_an_orphan_is_in() {
+    let root = fresh_root();
+    let notes = tempfile::tempdir().unwrap();
+    let pid_file = notes.path().join("pid");
+    // The root reaches the job by environment, so only the orphan's command line names it.
+    let mut job = GroupChild::spawn(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "/bin/sh -c 'sleep 600; :' sh --data-dir \"$ORPHAN_ROOT\" & \
+                 echo $! > \"$PID_FILE.tmp\"; mv \"$PID_FILE.tmp\" \"$PID_FILE\"; \
+                 wait; touch \"$PID_FILE.gone\"; sleep 600; :",
+            ])
+            .env("ORPHAN_ROOT", &root)
+            .env("PID_FILE", &pid_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    wait_until("the orphan to start", || pid_file.exists());
+    std::fs::remove_dir_all(&root).unwrap();
+    sweep_now();
+    let gone = notes.path().join("pid.gone");
+    wait_until("the orphan to be stopped", || {
+        gone.exists() || job.try_wait().unwrap().is_some()
+    });
+    assert!(
+        job.try_wait().unwrap().is_none(),
+        "the sweep killed the job that leads the orphan's group"
+    );
+    job.kill_group();
+}
+
 #[test]
 fn blocking_loop_ends_when_its_test_is_gone() {
     let dir = fresh_root();

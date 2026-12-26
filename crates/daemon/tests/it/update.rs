@@ -197,7 +197,11 @@ pub(crate) fn wait_status(s: &Scratch, what: &str, secs: u64, f: impl Fn(&Value)
 }
 
 pub(crate) fn start(s: &Scratch) -> Masond {
-    let mut m = s.masond(&["--managed", "--healthy-after-ms", "1500"], &[]);
+    // The planner looks every 30 s in production; a test that waits for it to act need not.
+    let mut m = s.masond(
+        &["--managed", "--healthy-after-ms", "1500"],
+        &[("TEST_CONFIG:update_plan_tick_ms", "200")],
+    );
     s.wait_daemon(&mut m);
     m
 }

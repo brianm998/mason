@@ -53,6 +53,11 @@ fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
         .find(|b| {
             b.finished_at.is_none() && b.tasks.split(',').any(|x| x.trim().parse() == Ok(t.id.0))
         })?;
+    Some(quiet_of(d, p.id.as_str(), &b, now))
+}
+
+/// Since batch `b` last progressed or changed phase.
+fn quiet_of(d: &Daemon, project: &str, b: &mason_store::BatchRow, now: u64) -> u64 {
     let entered = d
         .store
         .batch_phase_rows(b.id)
@@ -64,8 +69,33 @@ fn batch_quiet_ms(d: &Daemon, t: &Task, now: u64) -> Option<u64> {
         .split(',')
         .filter_map(|x| x.trim().parse().ok())
         .collect();
-    let live = crate::batch_progress::collect(d, p.id.as_str(), b.id, &members, entered, &[]);
-    Some(now.saturating_sub(live.last_progress_ms.max(entered)))
+    let live = crate::batch_progress::collect(d, project, b.id, &members, entered, &[]);
+    now.saturating_sub(live.last_progress_ms.max(entered))
+}
+
+/// The unfinished batches of each project with a landing task, each with those tasks
+/// (`landing` is (project, task)).
+fn open_batches(d: &Daemon, landing: &[(String, u64)], now: u64) -> Vec<health::OpenBatchFact> {
+    let projects: std::collections::BTreeSet<&str> =
+        landing.iter().map(|(p, _)| p.as_str()).collect();
+    let mut out = Vec::new();
+    for project in projects {
+        let tasks: Vec<u64> = landing
+            .iter()
+            .filter(|(p, _)| p == project)
+            .map(|(_, id)| *id)
+            .collect();
+        for b in d.store.batches(Some(project), 50).unwrap_or_default() {
+            if b.finished_at.is_none() {
+                out.push(health::OpenBatchFact {
+                    batch: b.id,
+                    quiet_ms: quiet_of(d, project, &b, now),
+                    tasks: tasks.clone(),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Silence of a land step: its own, or the batch's when that is shorter.
@@ -228,6 +258,37 @@ pub fn ci_progress_since(c: &crate::batch_ci::CiNow, entered_ms: u64) -> u64 {
     }
 }
 
+/// The approval a step parked for a gated diff waits for (selfguard `wait_for_owner`): a test
+/// step before its tests, or a landing.
+fn hold_text(state: State, head: &str, reasons: &str) -> Option<String> {
+    let before = match state {
+        State::Testing => " before its tests",
+        State::Landing => "",
+        _ => return None,
+    };
+    let head = mason_core::full_test::short(head);
+    Some(format!("{head}{before}: {reasons}"))
+}
+
+#[cfg(test)]
+mod hold_text_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_test_or_land_step_names_its_approval() {
+        let text = |s| hold_text(s, "303921c98a0f", "touches .mason");
+        assert_eq!(
+            text(State::Testing).as_deref(),
+            Some("303921c98a before its tests: touches .mason")
+        );
+        assert_eq!(
+            text(State::Landing).as_deref(),
+            Some("303921c98a: touches .mason")
+        );
+        assert_eq!(text(State::Developing), None);
+    }
+}
+
 /// A land batch in `verifying` or `red` is running its suites (same phases as the monitor's
 /// batch phase); its step host is silent for long by design.
 fn suites_running(state: State, phase: &str) -> bool {
@@ -373,6 +434,10 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
+                let restarts = crate::never_polled::silent_restarts(d, t.id.0, now);
+                if restarts > 0 {
+                    x.silent_restarts.push((t.id.0, restarts as u64));
+                }
             }
             // Held for the owner's approval: the same test as views.rs `pending_hold`.
             let pending = d
@@ -382,14 +447,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 .flatten()
                 .filter(|h| h.approved_by.is_none());
             let held = pending.is_some();
-            // A test step parked before its tests for a gated diff (selfguard `wait_for_owner`).
-            let hold_on = pending.filter(|_| t.state == State::Testing).map(|h| {
-                format!(
-                    "{} before its tests: {}",
-                    mason_core::full_test::short(&h.head),
-                    h.reasons
-                )
-            });
+            let hold_on = pending.and_then(|h| hold_text(t.state, &h.head, &h.reasons));
             let runs = d.store.check_runs(t.id.0).unwrap_or_default();
             let attempt = w
                 .step_runs
@@ -419,6 +477,11 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                     .into_iter()
                     .map(|(id, _, age)| (id, age))
                     .collect(),
+                replaced_polls: crate::remote_runs::replaced_polls_of(
+                    &d.cfg.hosts_dir(),
+                    t.id.0,
+                    now,
+                ),
             });
             // A landing's CI time in which jobs completed; only a CI started in this landing
             // state counts.
@@ -531,6 +594,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             x.slot_waits.push((t.id.0, r, ms));
         }
     }
+    x.open_batches = open_batches(d, &landing_ids, now);
     // Free slots: nothing that could start is waiting on a resource, and nothing runs.
     x.free_slots = x.running == 0 && waits.is_empty();
     x.paused = !d.store.pauses(now).unwrap_or_default().is_empty();

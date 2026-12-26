@@ -12,13 +12,16 @@ use mason_core::*;
 use mason_daemon::{fallback, Daemon};
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 const H: u64 = 3_600_000;
 
 fn world() -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "diagnose = false\n");
-    let d = s.start();
+    // The background auto-retry pass runs `ttl_pass` and `fix_task_pass` on the real clock; on a
+    // loaded machine a test outlives the default 30 s tick, so it is put out of reach.
+    let d = s.start_with(|c| c.auto_retry_tick = Duration::from_secs(3600));
     // Nothing runs by itself: the test drives the state.
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     (s, d)

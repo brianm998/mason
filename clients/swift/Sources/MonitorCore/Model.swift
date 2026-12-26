@@ -89,6 +89,21 @@ public final class MonitorModel {
     public var timeline: Mason_V1_TimelineView?
     /// The task dependency graph (#2092), laid out by the daemon; sent only while Home or the graph page shows.
     public var taskGraph: TaskGraphView?
+    /// Which connection `taskGraph` came over (#3762): it changes with the first graph after a
+    /// reconnect, which the graph places without motion.
+    public private(set) var taskGraphEpoch: UInt64 = 0
+    @ObservationIgnored private var welcomes: UInt64 = 0
+    /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
+    /// after a reconnect, which the card grids place without motion.
+    public private(set) var homeEpoch: UInt64 = 0
+    public private(set) var sidebarEpoch: UInt64 = 0
+    @ObservationIgnored private var heldSidebarEpoch: UInt64 = 0
+    /// Counts the changes of the sidebar's list that are placed without motion (#3767): the first
+    /// sidebar or release trains after a reconnect or a project change, and what changed while
+    /// the window was hidden. Unlike `sidebarEpoch` it does not say which connection.
+    public private(set) var sidebarListEpoch: UInt64 = 0
+    @ObservationIgnored private var sidebarListWelcome: UInt64 = 0
+    @ObservationIgnored private var releasesWelcome: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -115,6 +130,8 @@ public final class MonitorModel {
     public var releaseCleanupList: [String]?
     /// What the last cleanup said.
     public var releaseCleanupResult: String?
+    /// The daemon's answer to the last retry of a release build, by build id.
+    public var releaseRetryReplies: [UInt64: String] = [:]
     public var usage: UsageView? {
         didSet {
             // Task 2180: kept apart so rows redraw on a change of count, not on every usage update.
@@ -210,6 +227,12 @@ public final class MonitorModel {
     /// The LLM routing mode (`GET /llm/routing`), empty until the daemon has said (or if it is older).
     public var providerRouting = ""
     public var providerNotice: String?
+    /// The Provider settings dialog (task #3314): open or not, the account tab, each account's
+    /// mapping view (`GET /providers/<name>/models`) and the note of the last model choice.
+    public var providerSettingsOpen = false
+    public var providerSettingsAccount = ""
+    public var providerModels: [String: Mason_V1_ProviderModelsView] = [:]
+    public var providerModelNote: String?
     /// The daemon's refusal of a click on "Move to another provider", by task: shown on that
     /// task's row until the next sidebar poll replaces it.
     public var moveRefusals: [UInt64: String] = [:]
@@ -1816,6 +1839,7 @@ public final class MonitorModel {
     public func refreshProviders() {
         raw("GET", "/providers", id: "prov-list")
         raw("GET", "/llm/routing", id: "prov-routing-get")
+        if providerSettingsOpen { refreshProviderModels() }
     }
     public func setProviderRouting(_ m: String) {
         guard canAct else { return }
@@ -1996,7 +2020,14 @@ public final class MonitorModel {
 
     private func publishHeld() {
         if let h = heldHeader { heldHeader = nil; if header != h { header = h } }
-        if let x = heldSidebar { heldSidebar = nil; if sidebar != x { sidebar = x } }
+        if let x = heldSidebar {
+            heldSidebar = nil
+            if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            if sidebar != x {
+                sidebarListEpoch &+= 1
+                sidebar = x
+            }
+        }
         if !heldProgressOrder.isEmpty {
             let batch = heldProgressOrder
             heldProgressOrder = []
@@ -2103,6 +2134,7 @@ public final class MonitorModel {
             noteRestarting(r)
         case .welcome(let w)?:
             // Serving again: a restart announced before is over.
+            welcomes &+= 1
             clearRestarting()
             if !connected { connected = true }
             if reconnecting { reconnecting = false }
@@ -2196,16 +2228,24 @@ public final class MonitorModel {
             noteMonitorBuild()
         case .sidebar(let x)?:
             if !moveRefusals.isEmpty { moveRefusals = [:] }
+            let firstList = sidebar == nil || sidebarListWelcome != welcomes
+            sidebarListWelcome = welcomes
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
                 heldSidebar = nil
-                if sidebar != x { sidebar = x }
+                if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
+                if sidebar != x {
+                    if firstList { sidebarListEpoch &+= 1 }
+                    sidebar = x
+                }
             } else {
                 heldSidebar = x
+                heldSidebarEpoch = welcomes
             }
             noteAttention(x)
             settleAfterView()
         case .home(let x)?:
+            if homeEpoch != welcomes { homeEpoch = welcomes }
             if home != x { home = x }
             cpu.update(x)
         case .cpuHistory(let x)?:
@@ -2228,8 +2268,16 @@ public final class MonitorModel {
             settleProblems(x)
         case .timeline(let x)?: if timeline != x { timeline = x }
         case .testingPauseOptions(let x)?: noteTestingPauseOptions(x)
-        case .taskGraph(let x)?: if taskGraph != x { taskGraph = x }
-        case .releases(let x)?: if releases != x { releases = x }
+        case .taskGraph(let x)?:
+            if taskGraphEpoch != welcomes { taskGraphEpoch = welcomes }
+            if taskGraph != x { taskGraph = x }
+        case .releases(let x)?:
+            let firstTrains = releases == nil || releasesWelcome != welcomes
+            releasesWelcome = welcomes
+            if releases != x {
+                if firstTrains || !visible { sidebarListEpoch &+= 1 }
+                releases = x
+            }
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.
             if x.by == downloadsBy, x.other == downloadsOther, downloads != x { downloads = x }
@@ -2266,8 +2314,10 @@ public final class MonitorModel {
         if r.id.hasPrefix("np-") { handleNewProject(result: r) }
         if r.id.hasPrefix("release-") { handleReleases(r) }
         if r.id.hasPrefix("prov-") { handleProviders(r) }
+        if r.id.hasPrefix("prov-models:") || r.id.hasPrefix("act:set_tier_model:") || r.id.hasPrefix("act:set_provider_label:") { handleProviderModels(r) }
         if r.id.hasPrefix("standing-") { handleStanding(r) }
         handleReleaseCleanup(result: r)
+        handleReleaseRetry(result: r)
         if r.id.hasPrefix("publish:"), r.ok { publishPreview = PublishPreview(json: r.json) }
         if r.id.hasPrefix("session:"), let task = UInt64(r.id.dropFirst("session:".count)) {
             switch OpenSession.decide(ok: r.ok, json: r.json, error: r.error) {

@@ -6,10 +6,15 @@
 //! scripts/exit/s1801.sh) each injected failure point including `kill -9` mid-build.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
-use mason_adapter_api::release_provider::{ReleaseProvider, ReleaseRef, Visibility};
+use mason_adapter_api::release_provider::{
+    AttemptedRun, FailedJob, ReleaseProvider, ReleaseRef, RunFailures, Visibility,
+    NEVER_GOT_A_RUNNER,
+};
+use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_daemon::releases::ci_read::CiReading;
 use mason_daemon::releases::githost::{GitHost, Judge};
+use mason_daemon::releases::lost::{Followed, Probe, Warning, Watch};
 use mason_daemon::releases::runner::*;
 use mason_engine::World;
 use mason_landing::git;
@@ -17,6 +22,7 @@ use mason_releases::release_run::Ci;
 use mason_releases::{Plan, Train};
 use mason_store::Store;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +47,9 @@ workflows = [{ file = ".github/workflows/release.yml", required = true }]
 "#;
 
 const PROJECT: ProjectId = ProjectId(1);
+const MINUTE: u64 = 60_000;
+/// Where the fake clock starts.
+const START: u64 = 1_800_000_000_000;
 
 fn gi(dir: &Path, args: &[&str]) -> String {
     git::run(dir, args).unwrap_or_else(|e| panic!("{e}"))
@@ -106,6 +115,8 @@ struct Spy {
     inner: GitHost,
     fake: Arc<FakeRelease>,
     log: Arc<Mutex<Vec<String>>>,
+    /// The fake clock of the wait for a runner; each tick of a pause adds a minute.
+    clock: Arc<AtomicU64>,
 }
 
 impl Host for Spy {
@@ -124,7 +135,19 @@ impl Host for Spy {
     fn ci_reading(&self, sha: &str) -> Result<CiReading, String> {
         self.inner.ci_reading(sha)
     }
-    fn ci_pause(&self) {}
+    fn ci_pause(&self, _cancelled: &dyn Fn() -> bool) {}
+    fn workflow_files(&self, sha: &str) -> Vec<(String, String)> {
+        self.inner.workflow_files(sha)
+    }
+    fn registration_file(&self) -> String {
+        "projects/scratch.toml".into()
+    }
+    fn now_ms(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+    fn rest(&self, _tick: Duration) {
+        self.clock.fetch_add(MINUTE, Ordering::SeqCst);
+    }
     fn secret_missing(&self, t: &Train) -> Result<Option<String>, String> {
         self.inner.secret_missing(t)
     }
@@ -154,6 +177,9 @@ impl Host for Spy {
         ));
         self.inner.push_tag(tag, sha)
     }
+    fn tag_out(&self, tag: &str) -> Result<bool, String> {
+        self.inner.tag_out(tag)
+    }
     fn delete_tag(&self, tag: &str) -> Result<(), String> {
         self.inner.delete_tag(tag)
     }
@@ -168,6 +194,7 @@ struct Rig {
     stub: Arc<Stub>,
     fake: Arc<FakeRelease>,
     spy_log: Arc<Mutex<Vec<String>>>,
+    clock: Arc<AtomicU64>,
     runner: Runner,
     train: Train,
     _tmp: Option<tempfile::TempDir>,
@@ -180,6 +207,7 @@ fn build_runner(
     fake: &Arc<FakeRelease>,
     hook: Arc<dyn Fn(&str) + Send + Sync>,
     wait: Duration,
+    clock: &Arc<AtomicU64>,
 ) -> (Runner, Arc<Mutex<Vec<String>>>) {
     let log = Arc::new(Mutex::new(vec![]));
     let inner = GitHost {
@@ -198,6 +226,7 @@ fn build_runner(
         inner,
         fake: fake.clone(),
         log: log.clone(),
+        clock: clock.clone(),
     };
     let provider: Arc<dyn ReleaseProvider> = fake.clone();
     (
@@ -274,7 +303,8 @@ impl Rig {
     ) -> Rig {
         let stub = stub();
         let fake = Arc::new(FakeRelease::new());
-        let (runner, spy_log) = build_runner(root, &store, &stub, &fake, hook, wait);
+        let clock = Arc::new(AtomicU64::new(START));
+        let (runner, spy_log) = build_runner(root, &store, &stub, &fake, hook, wait, &clock);
         Rig {
             root: root.to_path_buf(),
             origin: root.join("origin.git"),
@@ -284,6 +314,7 @@ impl Rig {
             stub,
             fake,
             spy_log,
+            clock,
             runner,
             train: train(),
             _tmp: None,
@@ -614,6 +645,7 @@ fn nothing_is_decided_while_the_run_is_in_progress() {
         &rig.fake,
         Arc::new(|_: &str| {}),
         Duration::from_millis(60),
+        &rig.clock,
     );
     rig.fake.script(Scenario::Running);
     let fin = runner.start(&rig.job()).unwrap();
@@ -664,8 +696,46 @@ fn a_retry_the_provider_cannot_rerun_takes_the_next_build_number() {
     // The first build's tag is where it was: a pushed tag is never moved.
     assert_eq!(rig.tags(), ["v3.0.4-1", "v3.0.4-2"]);
     let recs = rig.records();
+    assert_eq!(
+        recs[1].trigger,
+        "retry: fake cannot rerun build 1: this provider cannot run failed jobs again"
+    );
     assert_eq!(recs[0].outcome, Some(ReleaseOutcome::FailedAfterUpload));
     assert_eq!(recs[0].visibility, ReleaseVisibility::Failed);
+}
+
+#[test]
+fn a_retry_refused_for_a_passing_reason_changes_nothing_and_works_later() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.runner.start(&rig.job()).unwrap();
+    let before = rig.records();
+    let creates = rig.fake.create_calls();
+    let limited = ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+    for (kind, say) in [
+        (limited, "rate limited, try again in 21 min"),
+        (ErrorKind::Unavailable, "unavailable (no answer)"),
+        (ErrorKind::Auth, "not authorised (no answer)"),
+    ] {
+        rig.fake.fail_next_rerun(kind, "no answer");
+        let e = rig.runner.retry(&rig.job(), 1).unwrap_err();
+        let RunError::Refused(why) = e else {
+            panic!("{e:?}")
+        };
+        assert!(why.starts_with("fake refused the rerun: "), "{why}");
+        assert!(why.contains(say), "{why}");
+        assert_eq!(rig.records(), before, "nothing was recorded");
+    }
+    assert_eq!(rig.tags(), ["v3.0.4-1"]);
+    assert_eq!(rig.fake.create_calls(), creates, "no draft");
+    // The provider answers again: the same build, tag and draft.
+    rig.fake.script_after_rerun(Scenario::Ready);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, fin.tag.as_str()), (1, "v3.0.4-1"));
+    assert_eq!((rig.records().len(), rig.fake.reruns()), (1, 1));
 }
 
 #[test]
@@ -1108,6 +1178,129 @@ fn no_runs_for_good_gives_up_after_a_few_looks() {
     assert_eq!(*rig.stub.reads.lock().unwrap(), 7);
 }
 
+const DRAFT_LIMITED: mason_adapter_api::service::ErrorKind =
+    mason_adapter_api::service::ErrorKind::RateLimited {
+        retry_after_s: Some(1247),
+    };
+
+#[test]
+fn a_rate_limited_draft_is_waited_for_then_the_build_goes_on() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::Ready);
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.create_calls(), 3);
+    let t = texts.lock().unwrap().clone();
+    let waits = t.iter().filter(|l| l.starts_with("waiting to create the draft"));
+    assert_eq!(waits.count(), 1, "{t:?}");
+}
+
+#[test]
+fn a_draft_refused_past_the_bound_or_by_an_outage_fails() {
+    use mason_adapter_api::service::ErrorKind;
+    for (kind, calls) in [(DRAFT_LIMITED, 3), (ErrorKind::Unavailable, 1)] {
+        let mut rig = Rig::new();
+        rig.train.ci_wait.max_minutes = 2;
+        for _ in 0..5 {
+            rig.fake.fail_next_create(kind.clone());
+        }
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        expect_before_upload(&rig, &fin, "push", "the draft could not be created");
+        assert_eq!(rig.fake.create_calls(), calls);
+    }
+}
+
+/// The rig's runner asks for the cancel of build 1 when it reaches `point`.
+fn cancel_at(rig: &Rig, point: &'static str) -> Runner {
+    let locks = rig.runner.locks.clone();
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == point {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    runner
+}
+
+/// Cancelled with nothing tagged, drafted or left bumped.
+fn expect_cancelled_untagged(rig: &Rig, fin: &Finished) {
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert!(rig.tags().is_empty(), "{:?}", rig.tags());
+    assert!(rig.local_tags().is_empty());
+    assert!(rig.fake.drafts_created().is_empty());
+    assert_eq!(rig.on_origin("VERSION"), "0.1.0");
+}
+
+#[test]
+fn an_owner_cancel_ends_the_wait_for_the_draft() {
+    let rig = Rig::new();
+    rig.fake.fail_next_create(DRAFT_LIMITED);
+    let fin = cancel_at(&rig, "step:push").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(rig.fake.create_calls(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn an_owner_cancel_ends_the_gates_wait() {
+    let rig = Rig::new();
+    script(&rig, (0..10).map(|_| going()).collect());
+    let fin = cancel_at(&rig, "gate:waiting").start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 1);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    assert!(
+        gate.reason.contains("while the gate waited for CI"),
+        "{}",
+        gate.reason
+    );
+}
+
+#[test]
+fn a_cancel_before_the_bump_stops_the_build() {
+    let rig = Rig::new();
+    script(&rig, vec![going()]);
+    let locks = rig.runner.locks.clone();
+    *rig.stub.on_ci.lock().unwrap() = Some(Box::new(move || {
+        locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+    }));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 2);
+    let r = rig.records().pop().unwrap();
+    assert!(!r.runs.iter().any(|x| x.step == "bump"), "{r:?}");
+}
+
+#[test]
+fn a_cancel_on_record_stops_a_resumed_gate() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    if let EventKind::ReleaseBuildCreated { base_sha, .. } = &mut start {
+        *base_sha = sha;
+    }
+    let step = |step: &str| EventKind::ReleaseStepStarted {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: step.into(),
+    };
+    for kind in [start, step("gate"), marker("cancel-asked", "owner")] {
+        rig.runner.ledger.emit(kind).unwrap();
+    }
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    expect_cancelled_untagged(&rig, &fin);
+    assert_eq!(*rig.stub.reads.lock().unwrap(), 0);
+}
+
 #[test]
 fn the_rerun_record_survives_a_restart() {
     use mason_daemon::releases::ci_read::{load_requested, save_requested};
@@ -1190,4 +1383,869 @@ fn a_rule_file_that_is_not_utf8_fails_the_bump_naming_it() {
         step.reason
     );
     assert_eq!(rig.raw_on_origin("VERSION"), bad, "left untouched");
+}
+
+// ---- task 3734: jobs that never got a GitHub runner are rerun ----
+
+/// The djukebox run's shape at `attempt`: these jobs failed, each with its reason.
+fn failed_jobs(attempt: u32, jobs: &[(&str, Option<&str>)]) -> RunFailures {
+    RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt,
+            failed: jobs
+                .iter()
+                .map(|(name, infra)| FailedJob {
+                    name: (*name).into(),
+                    infra: infra.map(String::from),
+                    fills_draft: *name == "upload",
+                })
+                .collect(),
+        }],
+    }
+}
+
+const RUNNERLESS: [(&str, Option<&str>); 2] = [
+    ("iOS App", Some(NEVER_GOT_A_RUNNER)),
+    ("Server", Some(NEVER_GOT_A_RUNNER)),
+];
+
+fn rerun_marks(r: &BuildRecord) -> Vec<&str> {
+    r.runs
+        .iter()
+        .filter(|x| x.step == "auto-rerun")
+        .map(|x| x.run_id.as_str())
+        .collect()
+}
+
+#[test]
+fn runnerless_jobs_are_rerun_and_the_build_goes_on_to_ready() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    // The old attempt is still shown for a few looks: its end is not taken for the new one.
+    rig.fake.lag_reruns(3);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(rerun_marks(&r), ["900 attempt 2"]);
+    let t = texts.lock().unwrap().clone();
+    assert!(
+        t.iter()
+            .any(|l| l == "iOS App, Server never got a runner; rerunning, attempt 2"),
+        "{t:?}"
+    );
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[test]
+fn a_real_failure_or_a_job_that_ran_is_not_rerun() {
+    for other in [None, Some("cancelled")] {
+        let rig = Rig::new();
+        rig.fake.script(Scenario::FailedAfterUpload);
+        rig.fake.set_failures(failed_jobs(
+            1,
+            &[("iOS App", Some(NEVER_GOT_A_RUNNER)), ("Server", other)],
+        ));
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+        assert_eq!(rig.fake.reruns(), 0, "{other:?}");
+    }
+}
+
+// ---- task 3806: the upload job fails because an asset's job never ran ----
+
+const E2E_AND_UPLOAD: [(&str, Option<&str>); 2] = [
+    ("macos-tarball-e2e", Some(NEVER_GOT_A_RUNNER)),
+    ("upload", None),
+];
+
+#[test]
+fn a_draft_job_that_failed_for_a_runnerless_job_is_rerun_with_it() {
+    let mut rig = Rig::new();
+    let texts = recording(&mut rig);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &E2E_AND_UPLOAD));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(2, &[]));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    let t = texts.lock().unwrap().clone();
+    assert!(
+        t.iter()
+            .any(|l| l == "macos-tarball-e2e never got a runner; rerunning, attempt 2"),
+        "{t:?}"
+    );
+}
+
+#[test]
+fn a_draft_job_alone_or_beside_another_failure_is_not_rerun() {
+    let runnerless = ("macos-tarball-e2e", Some(NEVER_GOT_A_RUNNER));
+    for jobs in [
+        vec![("upload", None)],
+        vec![runnerless, ("upload", None), ("linux-package", None)],
+        vec![runnerless, ("upload", None), ("testflight", None)],
+    ] {
+        let rig = Rig::new();
+        rig.fake.script(Scenario::FailedAfterUpload);
+        rig.fake.set_failures(failed_jobs(1, &jobs));
+        let fin = rig.runner.start(&rig.job()).unwrap();
+        assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+        assert_eq!(rig.fake.reruns(), 0, "{jobs:?}");
+    }
+}
+
+/// Records when, on the fake clock and in minutes from its start, each rerun was asked for.
+struct RerunTimes(Arc<dyn Ledger>, Arc<AtomicU64>, Arc<Mutex<Vec<u64>>>);
+
+impl Ledger for RerunTimes {
+    fn emit(&self, kind: EventKind) -> Result<(), String> {
+        if let EventKind::ReleaseProviderRunAttached { step, .. } = &kind {
+            if step == "auto-rerun" {
+                let at = (self.1.load(Ordering::SeqCst) - START) / MINUTE;
+                self.2.lock().unwrap().push(at);
+            }
+        }
+        self.0.emit(kind)
+    }
+    fn world(&self) -> Result<Arc<World>, String> {
+        self.0.world()
+    }
+}
+
+fn rerun_times(rig: &mut Rig) -> Arc<Mutex<Vec<u64>>> {
+    let times = Arc::new(Mutex::new(vec![]));
+    rig.runner.ledger = Arc::new(RerunTimes(
+        rig.runner.ledger.clone(),
+        rig.clock.clone(),
+        times.clone(),
+    ));
+    times
+}
+
+/// Attempt 1 and the attempts after it, up to `last`, end with `jobs` failed.
+fn fails_through(rig: &Rig, sc: Scenario, jobs: &[(&str, Option<&str>)], last: u32) {
+    rig.fake.script(sc);
+    rig.fake.set_failures(failed_jobs(1, jobs));
+    for attempt in 2..=last {
+        rig.fake.script_attempt(sc, failed_jobs(attempt, jobs));
+    }
+}
+
+fn build_reason(rig: &Rig) -> String {
+    let r = rig.records().pop().unwrap();
+    r.steps.iter().find(|s| s.name == "build").unwrap().reason.clone()
+}
+
+fn entries<'a>(r: &'a BuildRecord, step: &str) -> Vec<&'a str> {
+    r.runs
+        .iter()
+        .filter(|x| x.step == step)
+        .map(|x| x.run_id.as_str())
+        .collect()
+}
+
+#[test]
+fn a_failing_draft_job_is_rerun_for_the_whole_window() {
+    let mut rig = Rig::new();
+    rig.train.runner_wait.max_minutes = 20;
+    fails_through(&rig, Scenario::FailedBeforeUpload, &E2E_AND_UPLOAD, 4);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 3);
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: macos-tarball-e2e never got a runner in 20 min, 4 attempts"
+    );
+}
+
+#[test]
+fn runnerless_on_four_attempts_then_a_success_is_ready() {
+    let mut rig = Rig::new();
+    let times = rerun_times(&mut rig);
+    fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 4);
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(5, &[]));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 4);
+    assert_eq!(rig.fake.runs_started(), 5, "one run and four reruns of its failed jobs");
+    assert_eq!(*times.lock().unwrap(), [0, 5, 15, 35]);
+}
+
+#[test]
+fn the_pauses_between_reruns_are_5_10_20_30_30_minutes() {
+    let mut rig = Rig::new();
+    let times = rerun_times(&mut rig);
+    fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 6);
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(7, &[]));
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(*times.lock().unwrap(), [0, 5, 15, 35, 65, 95]);
+}
+
+#[test]
+fn runnerless_for_the_whole_window_fails_once_after_it_and_names_the_jobs() {
+    let mut rig = Rig::new();
+    rig.train.runner_wait.max_minutes = 60;
+    let times = rerun_times(&mut rig);
+    fails_through(&rig, Scenario::FailedBeforeUpload, &RUNNERLESS, 5);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    // The fifth attempt ends at 35; its pause would end at 65, so nothing more is asked.
+    assert_eq!(*times.lock().unwrap(), [0, 5, 15, 35]);
+    assert_eq!(rig.clock.load(Ordering::SeqCst), START + 60 * MINUTE);
+    assert_eq!(
+        build_reason(&rig),
+        "the build run ended Failed: iOS App, Server never got a runner in 1 h, 5 attempts"
+    );
+    assert_eq!(rig.records().len(), 1);
+    let w = rig.store.world().unwrap();
+    assert!(w.tasks.is_empty(), "no fix task");
+}
+
+#[test]
+fn a_window_of_zero_minutes_reruns_nothing() {
+    let mut rig = Rig::new();
+    rig.train.runner_wait.max_minutes = 0;
+    fails_through(&rig, Scenario::FailedBeforeUpload, &RUNNERLESS, 1);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedBeforeUpload, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+    assert!(
+        build_reason(&rig).ends_with("never got a runner, on attempt 1"),
+        "{}",
+        build_reason(&rig)
+    );
+}
+
+#[test]
+fn while_it_waits_the_build_says_for_what_and_until_when() {
+    let mut rig = Rig::new();
+    fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 2);
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(3, &[]));
+    let seen = Arc::new(Mutex::new(vec![]));
+    let (said, store) = (seen.clone(), rig.store.clone());
+    rig.runner.hook = Arc::new(move |p: &str| {
+        if p == "resting" {
+            let w = store.world().unwrap();
+            let r = w.releases.values().next().unwrap().clone();
+            let shown = mason_daemon::releases::record_json(&w, &r);
+            let step = shown["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "build")
+                .unwrap()
+                .clone();
+            said.lock().unwrap().push((
+                step["reason"].as_str().unwrap().to_string(),
+                r.notes.clone(),
+                r.finished(),
+            ));
+        }
+    });
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let (reason, note, finished) = seen.lock().unwrap()[0].clone();
+    assert!(
+        reason.starts_with("Waiting for a GitHub runner: iOS App, Server (attempt 3, until "),
+        "{reason}"
+    );
+    assert_eq!(note, reason);
+    assert!(!finished, "the build stays running");
+}
+
+#[test]
+fn an_owner_cancel_during_a_pause_ends_the_build() {
+    let rig = Rig::new();
+    fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 3);
+    let locks = rig.runner.locks.clone();
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == "resting" {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    let fin = runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    let after = rig.clock.load(Ordering::SeqCst) - START;
+    assert!(after < 5 * MINUTE, "the pause was not sat out: {after}");
+}
+
+#[test]
+fn an_owner_retry_opens_a_new_window() {
+    let mut rig = Rig::new();
+    rig.train.runner_wait.max_minutes = 10;
+    let times = rerun_times(&mut rig);
+    fails_through(&rig, Scenario::FailedAfterUpload, &RUNNERLESS, 3);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 2);
+    // The owner's rerun is attempt 4; no runner again, then one.
+    rig.fake
+        .script_attempt(Scenario::FailedAfterUpload, failed_jobs(4, &RUNNERLESS));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(5, &[]));
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(*times.lock().unwrap(), [0, 5, 10], "asked at once again");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(entries(&r, "runner-wait-since").len(), 2);
+}
+
+/// A build a daemon left after asking for the rerun of attempt 1.
+fn left_after_rerun(rig: &Rig) {
+    left_after_push(rig);
+    let emit = |k| rig.runner.ledger.emit(k).unwrap();
+    let step = |name: &str| (PROJECT, "scratch".to_string(), 1, name.to_string());
+    let (project, train, build, s) = step("push");
+    emit(EventKind::ReleaseStepDone {
+        project,
+        train,
+        build,
+        step: s,
+    });
+    let (project, train, build, s) = step("build");
+    emit(EventKind::ReleaseStepStarted {
+        project,
+        train,
+        build,
+        step: s,
+    });
+    let r = rig.records().pop().unwrap();
+    let sha = r.runs.iter().find(|x| x.step == "bump").unwrap();
+    let run = rig
+        .fake
+        .start(&ReleaseRef {
+            version: r.version.clone(),
+            build: 1,
+            sha: sha.run_id.clone(),
+            tag: r.tag.clone(),
+        })
+        .unwrap();
+    emit(EventKind::ReleaseProviderRunAttached {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: "build".into(),
+        provider: "fake".into(),
+        run_id: run.0,
+        url: String::new(),
+    });
+    emit(marker("runner-wait-since", &START.to_string()));
+    emit(marker("auto-rerun", "900 attempt 2"));
+}
+
+fn marker(step: &str, run_id: &str) -> EventKind {
+    EventKind::ReleaseProviderRunAttached {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: step.into(),
+        provider: "fake".into(),
+        run_id: run_id.into(),
+        url: String::new(),
+    }
+}
+
+#[test]
+fn a_restart_after_a_rerun_request_does_not_ask_again() {
+    let rig = Rig::new();
+    left_after_rerun(&rig);
+    // The forge has not shown attempt 2 yet: the first looks still give attempt 1's end.
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let looks = Arc::new(Mutex::new(0));
+    let (seen, fake) = (looks.clone(), rig.fake.clone());
+    let (runner, _) = build_runner(
+        &rig.root,
+        &rig.store,
+        &rig.stub,
+        &rig.fake,
+        Arc::new(move |p: &str| {
+            if p == "polling" {
+                let mut n = seen.lock().unwrap();
+                *n += 1;
+                if *n == 4 {
+                    fake.script(Scenario::Ready);
+                    fake.set_failures(failed_jobs(2, &[]));
+                }
+            }
+        }),
+        Duration::from_secs(5),
+        &rig.clock,
+    );
+    let t = rig.train.clone();
+    let out = runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(entries(&r, "runner-wait-since"), [START.to_string()]);
+}
+
+#[test]
+fn a_restart_during_a_pause_keeps_the_window_and_the_pause() {
+    let mut rig = Rig::new();
+    left_after_rerun(&rig);
+    // Attempt 2 ended runnerless a minute in; the daemon went down four minutes short of the
+    // rerun, and comes back two minutes in.
+    rig.runner
+        .ledger
+        .emit(marker("runner-wait-next", &format!("3 {}", START + 6 * MINUTE)))
+        .unwrap();
+    rig.clock.store(START + 2 * MINUTE, Ordering::SeqCst);
+    let times = rerun_times(&mut rig);
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake.set_failures(failed_jobs(2, &RUNNERLESS));
+    rig.fake.script_attempt(Scenario::Ready, failed_jobs(3, &[]));
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 1);
+    assert_eq!(*times.lock().unwrap(), [6]);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(entries(&r, "runner-wait-since"), [START.to_string()]);
+}
+
+#[test]
+fn an_owner_cancel_is_never_followed_by_a_rerun() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::Running);
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let (locks, fake) = (rig.runner.locks.clone(), rig.fake.clone());
+    let mut runner = rig.runner.clone();
+    runner.hook = Arc::new(move |p: &str| {
+        if p == "polling" && fake.cancels() == 0 {
+            locks.ask_cancel(&build_key(PROJECT, "scratch", 1));
+        }
+    });
+    let fin = runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+
+    // The cancel is on record, so a restart that lost the flag does not rerun either.
+    let rig = Rig::new();
+    left_after_push(&rig);
+    rig.runner
+        .ledger
+        .emit(marker("cancel-asked", "owner"))
+        .unwrap();
+    rig.fake.set_failures(failed_jobs(1, &RUNNERLESS));
+    let r = rig.records().pop().unwrap();
+    rig.fake
+        .start(&ReleaseRef {
+            version: r.version.clone(),
+            build: 1,
+            sha: r.runs.iter().find(|x| x.step == "bump").unwrap().run_id.clone(),
+            tag: r.tag.clone(),
+        })
+        .unwrap();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Cancelled, "{fin:?}");
+    assert_eq!(rig.fake.reruns(), 0);
+}
+
+/// The rig's base holds `release.yml` with these job names; the fake maps `mapped` to `draft`.
+fn mapped_rig(workflow: &str, mapped: &str) -> Rig {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.repo.join(".github/workflows")).unwrap();
+    std::fs::write(rig.repo.join(".github/workflows/release.yml"), workflow).unwrap();
+    gi(&rig.repo, &["add", "."]);
+    gi(&rig.repo, &["commit", "-q", "-m", "workflow"]);
+    gi(&rig.repo, &["push", "-q", "origin", "main"]);
+    rig.fake.set_mapping(&[(mapped, "draft")]);
+    rig.fake.set_jobs(&["Upload installers"]);
+    rig.fake.script(Scenario::Ready);
+    rig
+}
+
+const WORKFLOW: &str = "jobs:\n  upload:\n    name: Upload installers\n    steps:\n      - name: Attach\n";
+
+#[test]
+fn a_draft_name_no_workflow_has_refuses_before_the_tag() {
+    let rig = mapped_rig(WORKFLOW, "Publish Release (draft)");
+    let head = gi(&rig.origin, &["rev-parse", "main"]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    expect_before_upload(&rig, &fin, "releasable", "Publish Release (draft)");
+    let reason = &fin.errors[0];
+    for want in ["`[release.steps]`", "projects/scratch.toml", "Upload installers"] {
+        assert!(reason.contains(want), "{reason}");
+    }
+    assert_eq!(gi(&rig.origin, &["rev-parse", "main"]), head, "no bump");
+    assert_eq!(rig.fake.create_calls(), 0);
+}
+
+#[test]
+fn an_unreadable_workflow_does_not_refuse() {
+    let rig = mapped_rig("jobs: {}\n", "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    // Read, the same stale name is told in the notes and refuses nothing.
+    let rig = mapped_rig(WORKFLOW, "Upload installers");
+    rig.fake
+        .set_mapping(&[("Upload installers", "draft"), ("Gone", "build")]);
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    let notes = rig.records().pop().unwrap().notes;
+    assert!(notes.contains("\"Gone\""), "{notes}");
+}
+
+/// A build whose workflows are green and whose mapping names no job that ran. The workflow is
+/// not understood, so the build is not refused before it starts.
+fn draft_unseen_rig() -> (Rig, Finished) {
+    let rig = mapped_rig("jobs: {}\n", "Publish Release (draft)");
+    let fin = rig.runner.start(&rig.job()).unwrap();
+    (rig, fin)
+}
+
+#[test]
+fn a_green_run_without_the_draft_job_says_which_names_matched_nothing() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    let r = rig.records().pop().unwrap();
+    assert_eq!(Rig::step_state(&r, "draft"), Some(ReleaseStepState::Failed));
+    let reason = &r.steps.iter().find(|s| s.name == "draft").unwrap().reason;
+    for want in [
+        "\"Publish Release (draft)\"",
+        "Upload installers",
+        "projects/scratch.toml",
+        &format!("mason release retry {}", r.id.0),
+    ] {
+        assert!(reason.contains(want), "{reason}");
+    }
+}
+
+#[test]
+fn a_retry_after_the_mapping_is_corrected_is_ready_without_a_new_run() {
+    let (rig, fin) = draft_unseen_rig();
+    assert_eq!(fin.outcome, ReleaseOutcome::FailedAfterUpload, "{fin:?}");
+    rig.fake.set_mapping(&[("Upload installers", "draft")]);
+    let fin = rig.runner.retry(&rig.job(), 1).unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!((fin.build, rig.records().len()), (1, 1));
+    assert_eq!((rig.fake.runs_started(), rig.fake.reruns()), (1, 0));
+}
+
+#[test]
+fn a_cancel_after_an_unrecorded_tag_push_is_left_to_the_run() {
+    let rig = Rig::new();
+    let sha = gi(&rig.repo, &["rev-parse", "main"]).trim().to_string();
+    let mut start = created(1, "3.0.4");
+    let mut tag = String::new();
+    if let EventKind::ReleaseBuildCreated {
+        base_sha, tag: t, ..
+    } = &mut start
+    {
+        *base_sha = sha.clone();
+        tag = t.clone();
+    }
+    rig.runner.ledger.emit(start).unwrap();
+    for (step, done) in [
+        ("releasable", true),
+        ("gate", true),
+        ("version", true),
+        ("bump", true),
+        ("push", false),
+    ] {
+        let (project, train, step) = (PROJECT, "scratch".to_string(), step.to_string());
+        rig.runner
+            .ledger
+            .emit(EventKind::ReleaseStepStarted {
+                project,
+                train: train.clone(),
+                build: 1,
+                step: step.clone(),
+            })
+            .unwrap();
+        if done {
+            rig.runner
+                .ledger
+                .emit(EventKind::ReleaseStepDone {
+                    project,
+                    train,
+                    build: 1,
+                    step,
+                })
+                .unwrap();
+        }
+    }
+    rig.runner
+        .ledger
+        .emit(marker("cancel-asked", "owner"))
+        .unwrap();
+    // The restart came after the tag went out and before it was recorded.
+    gi(&rig.repo, &["tag", &tag, &sha]);
+    gi(&rig.repo, &["push", "-q", "origin", &tag]);
+    rig.fake
+        .create_draft(&ReleaseRef {
+            version: "3.0.4".into(),
+            build: 1,
+            sha,
+            tag: tag.clone(),
+        })
+        .unwrap();
+    rig.fake.script(Scenario::Ready);
+    let t = rig.train.clone();
+    let out = rig.runner.resume(PROJECT, &resume_job(&t));
+    let fin = out.into_iter().next().unwrap().unwrap();
+    assert_eq!(fin.outcome, ReleaseOutcome::Ready, "{fin:?}");
+    assert_eq!(rig.tags(), [tag]);
+}
+
+// Task 3759: the watchdog over open records. The clock is the `now` each pass is given, the
+// provider is the fake, and nothing waits.
+
+const MIN: u64 = 60_000;
+
+/// The watchdog's outside: the fake provider, and a follow that either drives the build on
+/// with the rig's runner, as a restart does, or cannot.
+struct Watched<'a> {
+    rig: &'a Rig,
+    follows: std::cell::Cell<u32>,
+    drives: bool,
+}
+
+impl Probe for Watched<'_> {
+    fn provider(&self, _r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
+        Some(self.rig.fake.clone())
+    }
+    fn follow(&self, r: &BuildRecord) -> Followed {
+        self.follows.set(self.follows.get() + 1);
+        if !self.drives {
+            return Followed::Cannot("no such train".into());
+        }
+        let job = self.rig.job();
+        let _g = self.rig.runner.lock(&job).unwrap();
+        self.rig.runner.run_begun(&job, r.build).unwrap();
+        Followed::Started
+    }
+}
+
+fn watched(rig: &Rig, drives: bool) -> Watched<'_> {
+    Watched {
+        rig,
+        follows: Default::default(),
+        drives,
+    }
+}
+
+/// A build an earlier thread left at `build` with a run the provider knows. Returns the time
+/// its running counts from: its creation, moved on by what the gate took.
+fn abandoned(rig: &Rig) -> u64 {
+    let begun = rig.runner.begin(&rig.job()).unwrap();
+    let (build, tag) = (begun.build, begun.tag.clone());
+    drop(begun);
+    let run = rig
+        .fake
+        .start(&ReleaseRef {
+            version: "3.0.4".into(),
+            build,
+            sha: "abc".into(),
+            tag,
+        })
+        .unwrap();
+    for kind in [
+        EventKind::ReleaseStepStarted {
+            project: PROJECT,
+            train: "scratch".into(),
+            build,
+            step: "build".into(),
+        },
+        EventKind::ReleaseProviderRunAttached {
+            project: PROJECT,
+            train: "scratch".into(),
+            build,
+            step: "build".into(),
+            provider: "fake".into(),
+            run_id: run.0,
+            url: String::new(),
+        },
+    ] {
+        rig.runner.ledger.emit(kind).unwrap();
+    }
+    let r = rig.records().pop().unwrap();
+    let gate = r.steps.iter().find(|s| s.name == "gate").unwrap();
+    r.created_at.0 + (gate.ended_at.unwrap().0 - gate.started_at.0)
+}
+
+fn look(rig: &Rig, watch: &Watch, probe: &Watched, at: u64) -> Vec<Warning> {
+    let w = rig.store.world().unwrap();
+    watch.pass(&w, at, probe);
+    watch.warnings(&w)
+}
+
+#[test]
+fn a_build_whose_run_ended_unfollowed_is_followed_again_and_the_outcome_settles_it() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let (watch, probe) = (Watch::default(), watched(&rig, true));
+    for later in [0, 5 * MIN] {
+        assert_eq!(look(&rig, &watch, &probe, at + later), vec![]);
+        assert_eq!(probe.follows.get(), 0, "inside the grace period");
+    }
+    assert_eq!(look(&rig, &watch, &probe, at + 10 * MIN), vec![]);
+    assert_eq!(probe.follows.get(), 1);
+    let r = rig.records().pop().unwrap();
+    assert_eq!(r.outcome, Some(ReleaseOutcome::FailedBeforeUpload));
+}
+
+#[test]
+fn a_build_that_cannot_be_followed_is_flagged_lost_until_an_outcome_is_recorded() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    look(&rig, &watch, &probe, at);
+    let found = look(&rig, &watch, &probe, at + 10 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let x = &found[0];
+    assert!(x.lost);
+    assert_eq!(
+        x.line,
+        "scratch 3.0.4 build 1: MASON lost track of this build; fake says it failed"
+    );
+    assert_eq!(
+        x.detail,
+        format!(
+            "Run `mason release watch {}`. The run: https://forge.test/runs/1",
+            x.id.0
+        )
+    );
+    // The watchdog decided nothing about the build.
+    let r = rig.records().pop().unwrap();
+    assert_eq!(r.outcome, None);
+    assert_eq!(rig.fake.reruns(), 0);
+    assert_eq!(rig.fake.cancels(), 0);
+    assert!(rig.fake.deleted().is_empty());
+
+    rig.runner
+        .ledger
+        .emit(EventKind::ReleaseOutcomeRecorded {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            outcome: ReleaseOutcome::FailedBeforeUpload,
+            errors: vec![],
+        })
+        .unwrap();
+    assert_eq!(look(&rig, &watch, &probe, at + 15 * MIN), vec![]);
+}
+
+#[test]
+fn a_provider_outage_flags_nothing() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.outage(true);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    for later in [0, 20 * MIN, 600 * MIN] {
+        assert_eq!(look(&rig, &watch, &probe, at + later), vec![]);
+    }
+    assert_eq!(probe.follows.get(), 0);
+    // Back again: the grace period starts at the first answer.
+    rig.fake.outage(false);
+    assert_eq!(look(&rig, &watch, &probe, at + 700 * MIN).len(), 0);
+    assert_eq!(look(&rig, &watch, &probe, at + 710 * MIN).len(), 1);
+}
+
+#[test]
+fn a_build_waiting_at_the_gate_is_not_flagged() {
+    let rig = Rig::new();
+    rig.runner.ledger.emit(created(1, "3.0.4")).unwrap();
+    rig.runner
+        .ledger
+        .emit(EventKind::ReleaseStepStarted {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            step: "gate".into(),
+        })
+        .unwrap();
+    let at = rig.records()[0].created_at.0;
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 600 * MIN), vec![]);
+}
+
+#[test]
+fn a_build_still_going_past_the_limit_is_flagged_slow() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    rig.fake.script(Scenario::Running);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 179 * MIN), vec![]);
+    let found = look(&rig, &watch, &probe, at + 360 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].lost);
+    assert_eq!(found[0].line, "scratch 3.0.4 build 1 has been running for 6 h");
+    assert_eq!(probe.follows.get(), 0);
+}
+
+#[test]
+fn the_limit_is_three_times_the_trains_typical_build() {
+    let rig = Rig::new();
+    let at = abandoned(&rig);
+    // Three ready builds of 90 minutes each.
+    for build in 2..5 {
+        // Later than every event so far: the log's time never goes back.
+        let start = at + 1000 * MIN * build;
+        let (project, train) = (PROJECT, "scratch".to_string());
+        for (t, kind) in [
+            (start, created(build, "3.0.3")),
+            (
+                start,
+                EventKind::ReleaseStepStarted {
+                    project,
+                    train: train.clone(),
+                    build,
+                    step: "build".into(),
+                },
+            ),
+            (
+                start + 90 * MIN,
+                EventKind::ReleaseStepDone {
+                    project,
+                    train: train.clone(),
+                    build,
+                    step: "build".into(),
+                },
+            ),
+            (
+                start + 90 * MIN,
+                EventKind::ReleaseOutcomeRecorded {
+                    project,
+                    train: train.clone(),
+                    build,
+                    outcome: ReleaseOutcome::Ready,
+                    errors: vec![],
+                },
+            ),
+        ] {
+            rig.store
+                .append(Event {
+                    at: Timestamp(t),
+                    kind,
+                })
+                .unwrap();
+        }
+    }
+    rig.fake.script(Scenario::Running);
+    let (watch, probe) = (Watch::default(), watched(&rig, false));
+    assert_eq!(look(&rig, &watch, &probe, at + 200 * MIN), vec![]);
+    let found = look(&rig, &watch, &probe, at + 300 * MIN);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].line,
+        "scratch 3.0.4 build 1 has been running for 5 h, usually 1 h 30 min"
+    );
 }

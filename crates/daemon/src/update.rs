@@ -258,16 +258,21 @@ impl UpdateCfg {
     }
 }
 
-/// True when this `masond` was installed from a package: it is not inside a cargo `target`
+/// True when this `masond` was installed from a package: it is not inside a cargo build
 /// directory (a source build, whose updates build from source). A daemon that runs from
 /// `runtimes/<version>/` of a packaged install is packaged too.
 pub fn is_packaged() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    !exe.ancestors().any(|a| {
-        a.file_name().is_some_and(|n| n == "target")
-            && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+    std::env::current_exe().is_ok_and(|exe| !in_build_dir(&exe))
+}
+
+/// Is `exe` in a cargo build directory: a workspace's `target`, or one of any other name
+/// (`--target-dir`), which cargo marks with `.rustc_info.json`? Taken for packaged, every daemon
+/// a test starts from such a directory asked GitHub for the newest release.
+fn in_build_dir(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|a| {
+        a.join(".rustc_info.json").is_file()
+            || (a.file_name().is_some_and(|n| n == "target")
+                && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
     })
 }
 
@@ -3139,7 +3144,33 @@ fn blocking_batches(d: &Daemon, since_ms: u64) -> Vec<mason_store::BatchRow> {
     let busy: Vec<String> = live.iter().map(|b| b.project.clone()).collect();
     live.into_iter()
         .filter(|b| takeover_waits_for(b, &busy, since_ms))
+        // A batch the new daemon reopens from its record is not waited for or abandoned (#3556).
+        .filter(|b| {
+            let r = d.store.batch_resume(b.id).ok().flatten();
+            !crate::reopen::survives_restart(b, r.as_ref())
+        })
         .collect()
+}
+
+/// The running batches the new daemon reopens after this takeover, as `<project> #<id> (<phase>)`.
+fn resumed_batches(d: &Daemon) -> Vec<String> {
+    live_batches(d)
+        .iter()
+        .filter(|b| {
+            let r = d.store.batch_resume(b.id).ok().flatten();
+            crate::reopen::survives_restart(b, r.as_ref())
+        })
+        .map(|b| batch_line(d, b))
+        .collect()
+}
+
+/// What a takeover says about the batches it resumes.
+fn resumed_text(resumed: &[String]) -> String {
+    if resumed.is_empty() {
+        String::new()
+    } else {
+        format!("; resumed by the new daemon from their records: {}", resumed.join(", "))
+    }
 }
 
 fn batch_line(d: &Daemon, b: &mason_store::BatchRow) -> String {
@@ -3471,13 +3502,22 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d.landing.wait_idle_once(Duration::from_secs(1));
                 continue;
             }
+            let resumed = resumed_batches(d);
             done(d);
             crate::takeover_cost::drain_end(false, false, &[]);
+            if !resumed.is_empty() {
+                say(
+                    d,
+                    "taking over",
+                    &format!("nothing is abandoned{}", resumed_text(&resumed)),
+                );
+            }
             return finish_drain(d, cur);
         }
         let lines: Vec<String> = blocking.iter().map(|b| batch_line(d, b)).collect();
         let all: Vec<String> = checks.iter().chain(&lines).cloned().collect();
         crate::takeover_cost::drain_saw(&all);
+        let resumed_now = resumed_batches(d);
         let abandons = if all.is_empty() {
             "a running batch".into()
         } else {
@@ -3502,7 +3542,8 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d,
                 "taking over",
                 &format!(
-                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}{}",
+                    "the owner chose Update now; taking over without waiting, which abandons: {abandons}{}{}",
+                    resumed_text(&resumed_now),
                     if building.is_some() { "; the replacement being built is dropped" } else { "" }
                 ),
             );
@@ -3561,8 +3602,9 @@ fn drain_loop(d: &Arc<Daemon>, cap: Duration, held: Option<&str>) -> Option<Stri
                 d,
                 "taking over",
                 &format!(
-                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}",
+                    "the wait of {}s is over; taking over anyway{after}, which abandons: {abandons}{}",
                     cap.as_secs(),
+                    resumed_text(&resumed_now),
                 ),
             );
             return finish_drain(d, cur);
@@ -5623,6 +5665,23 @@ mod tests {
         assert!(!update_promoted(false, Duration::ZERO, max));
         assert!(!update_promoted(false, Duration::from_secs(1799), max));
         assert!(update_promoted(false, Duration::from_secs(1800), max));
+    }
+
+    #[test]
+    fn a_build_directory_of_any_name_is_not_a_packaged_install() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = |dir: &str| {
+            let d = t.path().join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            d.join("masond")
+        };
+        let (own, named) = (exe("src/target/debug"), exe("cache/mason-b1/debug/deps"));
+        let installed = exe("data/runtimes/1.2.3");
+        std::fs::write(t.path().join("src/Cargo.toml"), "").unwrap();
+        std::fs::write(t.path().join("cache/mason-b1/.rustc_info.json"), "{}").unwrap();
+        assert!(in_build_dir(&own));
+        assert!(in_build_dir(&named), "a --target-dir of another name");
+        assert!(!in_build_dir(&installed));
     }
 
     #[test]

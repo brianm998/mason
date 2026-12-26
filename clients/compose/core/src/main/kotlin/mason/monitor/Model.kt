@@ -24,7 +24,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             headerState = v
             prunePauseCollapse()
         }
+    /** The connection and project of the header last received: banners do not animate across a change of either. */
+    var headerStamp by mutableStateOf<Pair<Int, String>?>(null)
+        private set
     var sidebar by mutableStateOf<SidebarView?>(null)
+    /** Which connection [sidebar] and [releases] came over: the sidebar animates nothing across a reconnect. */
+    var sidebarFrom by mutableStateOf(0)
+        private set
+    var releasesFrom by mutableStateOf(0)
+        private set
     var home by mutableStateOf<HomeView?>(null)
     /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
     var projectCards by mutableStateOf<mason.v1.ProjectsView?>(null)
@@ -40,6 +48,12 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var diskHistory by mutableStateOf<mason.v1.DiskHistory?>(null)
     /** The latest task graph (#2093); null until it arrives and after the project selection changes. */
     var taskGraph by mutableStateOf<mason.v1.TaskGraphView?>(null)
+    /** Which connection [taskGraph] came over, and the latest view of any kind: nothing animates across a reconnect. */
+    var taskGraphFrom by mutableStateOf(0)
+        private set
+    var viewsFrom by mutableStateOf(0)
+        private set
+    private var connections = 0
 
     /** The latest landed tasks, one column per project; null until it arrives and after the project selection changes. */
     var landed by mutableStateOf<mason.v1.LandedView?>(null)
@@ -76,6 +90,8 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var releaseCleanupList by mutableStateOf<List<String>?>(null)
     /** What the last cleanup said. */
     var releaseCleanupResult by mutableStateOf<String?>(null)
+    /** The daemon's answer to the last retry of a release build, by build id. */
+    var releaseRetryReplies by mutableStateOf(mapOf<Long, String>())
     var usage by mutableStateOf<UsageView?>(null)
     /** How many LLM accounts exist; task rows name their account only when this is above one. */
     val accountCount: Int get() = ProviderServing.accounts(usage?.providers.orEmpty())
@@ -84,6 +100,11 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     var providerPolicy by mutableStateOf("")
     var providerRouting by mutableStateOf("")
     var providerNotice by mutableStateOf<String?>(null)
+    /** The Provider settings dialog: open or not, and each account's model view as last read. */
+    var providerSettingsOpen by mutableStateOf(false)
+    val providerModels = androidx.compose.runtime.mutableStateMapOf<String, ProviderModels>()
+    /** What the last mapping edit said (the effort it dropped), shown in the dialog. */
+    var providerSettingsNote by mutableStateOf<String?>(null)
     /** The daemon's refusal of a click on "Move to another provider", by task: shown on that task's row until the next sidebar replaces it. */
     val moveRefusals = androidx.compose.runtime.mutableStateMapOf<Long, String>()
     var editor by mutableStateOf<EditorView?>(null)
@@ -1640,6 +1661,31 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         if (canAct && ProviderRouting.isKnown(m)) raw("POST", "/llm/routing", id = "prov-routing-set", json = ProviderRouting.body(m))
     }
 
+    /** Open the Provider settings dialog and read every account's models view. */
+    fun openProviderSettings() {
+        if (!canAct) return
+        providerSettingsNote = null
+        providerSettingsOpen = true
+        usage?.providers.orEmpty().map { it.name }.distinct().forEach { refreshProviderModels(it) }
+    }
+
+    fun closeProviderSettings() { providerSettingsOpen = false }
+
+    fun refreshProviderModels(account: String) { raw("GET", "/providers/$account/models", id = "prov-models:$account") }
+
+    /** Choose [model] ("" = the built-in table) for one cell of [adapter]'s mapping, shared by every account of it. */
+    fun setTierModel(adapter: String, tier: String, level: String, model: String): Boolean {
+        if (!canAct) return false
+        providerSettingsNote = null
+        return send(Command(id = "prov-tier:$adapter/$tier/$level", set_tier_model = SetTierModel(adapter_ = adapter, tier = tier, level = level, model = model)))
+    }
+
+    /** The name an account is shown under; empty clears it. */
+    fun setProviderLabel(name: String, label: String): Boolean {
+        if (!canAct) return false
+        return send(Command(id = "prov-label:$name", set_provider_label = SetProviderLabel(name = name, label = label.trim())))
+    }
+
     fun pauseProvider(name: String) { if (canAct) raw("POST", "/providers/$name/pause", id = "prov-pause", json = "{}") }
     fun resumeProvider(name: String) { if (canAct) raw("POST", "/providers/$name/resume", id = "prov-resume", json = "{}") }
 
@@ -1708,7 +1754,19 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             } catch (e: org.json.JSONException) { }
             "prov-routing-set" -> if (r.ok) refreshProviders() else providerNotice = r.error
             "prov-policy" -> if (r.ok) refreshProviders() else providerNotice = r.error
-            else -> {
+            else -> if (r.id.startsWith("prov-models:")) {
+                val account = r.id.removePrefix("prov-models:")
+                if (r.ok) ProviderModels.parse(r.json)?.let { providerModels[account] = it } else providerSettingsNote = r.error
+            } else if (r.id.startsWith("prov-tier:")) {
+                if (!r.ok) providerSettingsNote = r.error else {
+                    val o = try { org.json.JSONObject(r.json) } catch (e: org.json.JSONException) { null }
+                    providerSettingsNote = o?.optString("note")?.takeIf { it.isNotEmpty() }
+                    val adapter = r.id.removePrefix("prov-tier:").substringBefore('/')
+                    providerModels.values.filter { it.adapter == adapter }.map { it.account }.forEach { refreshProviderModels(it) }
+                }
+            } else if (r.id.startsWith("prov-label:")) {
+                if (!r.ok) providerSettingsNote = r.error
+            } else {
                 val task = if (r.id.startsWith("prov-move:")) r.id.removePrefix("prov-move:").toLongOrNull() else null
                 if (task != null) {
                     if (r.ok) moveRefusals.remove(task) else moveRefusals[task] = r.error
@@ -1918,6 +1976,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             // Serving again: a restart announced before is over.
             clearRestarting()
             connected = true; refusedStatus = null
+            connections++
             reconnecting = false
             announcer.connectionRestored()
             pending = emptyMap()
@@ -2031,6 +2090,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
                 if (r.ok && r.id == "remote-save") raw("GET", "/remote", id = "remote")
             }
             handleReleaseCleanup(r)
+            handleReleaseRetry(r)
             if (r.id.startsWith("publish:") && r.ok) publishPreview = PublishPreview.parse(r.json)
             if (r.id.startsWith("onboard-")) onboardingResult(r)
             if (r.id.startsWith("np-")) newProjectResult(r)
@@ -2072,11 +2132,13 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         // A view computed for another filter (a rebuild in flight when the picker changed, or
         // one resumed after a reconnect) is dropped.
         scopeOf(v)?.let { if (it != projectState) return }
+        viewsFrom = connections
         v.header_?.let {
             header = it
+            headerStamp = connections to projectState
             noteMonitorBuild()
         }
-        v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
+        v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }
         v.home?.let {
             home = it
             if (it.cpu != cpu) {
@@ -2094,12 +2156,15 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         v.disk_history?.let { noteDisk(it) }
         v.landing?.let { landing = it }
         v.testing_pause_options?.let { noteTestingPauseOptions(it) }
-        v.task_graph?.let { if (taskGraph != it) taskGraph = it }
+        v.task_graph?.let {
+            taskGraphFrom = connections
+            if (taskGraph != it) taskGraph = it
+        }
         v.landed?.let { if (landed != it) landed = it }
         v.projects?.let { if (projectCards != it) projectCards = it; settleProblems(it) }
         v.diagnosis?.let(::noteDiagnosis)
         v.timeline?.let { if (timeline != it) timeline = it }
-        v.releases?.let { if (releases != it) releases = it }
+        v.releases?.let { releasesFrom = connections; if (releases != it) releases = it }
         // Only the width and switch the page asked for; a view for another pair is dropped.
         v.downloads?.let { if (it.by_ == downloadsBy && it.other == downloadsOther && downloads != it) downloads = it }
         // Only the build the page shows; a view for another id is dropped.

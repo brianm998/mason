@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Stage 2508 exit test: the standing approval of protected file changes, with a real masond in
-# `holds = "owner"` mode and the fake agent. Grant it for one hour; two tasks that each touch a
-# protected file land without a question; revoke it; a third task waits for the owner.
+# `holds = "owner"` mode and the fake agent. Grant it for one hour; an agent's run cannot turn it
+# off; two tasks that each touch a protected file land without a question; revoke it; a third task waits for the owner.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s2508.XXXXXX); daemon=""
@@ -49,7 +49,16 @@ git -C "$root/repo" checkout -q -b owner-work
 
 # The scripted agent makes a different change per task (the directory is named after the task).
 mkdir -p "$root/c/projects"
-turn='{"sh": "case $(basename \"$PWD\") in 0) mkdir -p crates/testing/src; echo changed > crates/testing/src/verdict.rs;; 1) echo \"// changed\" > crates/daemon/src/protect.rs;; 2) mkdir -p .github/workflows; echo changed > .github/workflows/x.yml;; esac; git add -A && git -c user.name=t -c user.email=t@t commit -qm change"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}'
+# Task 0's agent first tries to turn the standing approval off with its own run token.
+cat > "$root/agent-off.sh" <<SH
+[ -n "\$MASON_RUN_TOKEN" ] || exit 0
+if "$PWD/$bin/mason" --data-dir "$root/d" --config-dir "$root/c" approve-protected-always --project mason --off >"$root/agent-off.out" 2>&1; then
+  echo off > "$root/agent-off.rc"
+else
+  echo refused > "$root/agent-off.rc"
+fi
+SH
+turn='{"sh": "[ $(basename \"$PWD\") != 0 ] || sh '"$root"'/agent-off.sh"}, {"sh": "case $(basename \"$PWD\") in 0) mkdir -p crates/testing/src; echo changed > crates/testing/src/verdict.rs;; 1) echo \"// changed\" > crates/daemon/src/protect.rs;; 2) mkdir -p .github/workflows; echo changed > .github/workflows/x.yml;; esac; git add -A && git -c user.name=t -c user.email=t@t commit -qm change"}, {"call": {"tool": "submit_change", "args": {"summary": "done", "head": "$HEAD"}}}'
 echo "{\"steps\": {\"develop\": [[$turn]]}}" > "$root/script.json"
 cat > "$root/c/projects/mason.toml" <<TOML
 path = "$root/repo"
@@ -71,11 +80,15 @@ echo "== 1. grant the standing approval for one hour"
 m approve-protected-always --project mason --status | grep -q "no standing approval"
 m approve-protected-always --project mason --for 1h | grep -q "allowed"
 m approve-protected-always --project mason --status | grep -q "ends in"
-if MASON_AS=mallory m approve-protected-always --project mason --off 2>/dev/null; then echo "a non-owner turned it off" >&2; exit 1; fi
 
 echo "== 2. two protected-file tasks land without a question"
 m task add "edit a verdict" --project mason --explored --body "x" >/dev/null   # 0
 wait_state 0 landed 120
+# The daemon takes who calls from the credential, never from a name (decision 2272): the
+# agent's run token is the non-owner here.
+[ "$(cat "$root/agent-off.rc" 2>/dev/null)" = refused ] || { echo "the agent was not refused turning it off" >&2; cat "$root/agent-off.out" >&2 || true; exit 1; }
+grep -qi "owner" "$root/agent-off.out" || { echo "the refusal does not name the owner:" >&2; cat "$root/agent-off.out" >&2; exit 1; }
+m approve-protected-always --project mason --status | grep -q "ends in" || { echo "the standing approval went off" >&2; exit 1; }
 m task add "edit the rules" --project mason --explored --body "x" >/dev/null   # 1
 wait_state 1 landed 120
 echo "tasks #0 and #1 landed without waiting for the owner"

@@ -567,8 +567,9 @@ fn narrow_with_old(
         let mut line = crate::affected::summary(&bins);
         if let Some(c) = &cov {
             line.push_str(&format!(
-                "; {}",
-                crate::covmap::age_note(c, now, crate::covmap::stale_count(c, &read))
+                "; {}; {}",
+                crate::covmap::age_note(c, now, crate::covmap::stale_count(c, &read)),
+                crate::covmap::counts_note(c)
             ));
         }
         notes.insert(0, line);
@@ -736,7 +737,10 @@ pub struct Wants {
 /// The first of `paths` that no coverage pick can place or that reaches every target: a root
 /// manifest or lock, `build.rs`, a package manifest, `.mason/**`, a migration, or a file outside
 /// `crates/` that is not docs, text or client source.
-pub fn whole_run_why(paths: &[String]) -> Option<String> {
+///
+/// A path that a non-catch-all pattern of the project's `[impact]` map names is placed (it selects
+/// the suites that pattern lists), so "outside every package" does not apply to it (#3535).
+pub fn whole_run_why(paths: &[String], impact: Option<&mason_testing::model::ImpactMap>) -> Option<String> {
     paths.iter().find_map(|p| {
         let file = p.rsplit('/').next().unwrap_or(p);
         let why = if crate::affected::reaches_all(p, "") {
@@ -751,6 +755,7 @@ pub fn whole_run_why(paths: &[String]) -> Option<String> {
         } else if p.contains("migrations") {
             "is a migration"
         } else if !crate::affected::ignorable(p)
+            && !impact.is_some_and(|m| impact_names(m, p))
             && !p.starts_with("crates/")
             && !p.starts_with("clients/")
             && !p.starts_with(".mason/")
@@ -763,11 +768,29 @@ pub fn whole_run_why(paths: &[String]) -> Option<String> {
     })
 }
 
+/// Does a non-catch-all pattern of `map` name `path`? Empty lists count: they place the path with
+/// no suite.
+fn impact_names(map: &mason_testing::model::ImpactMap, path: &str) -> bool {
+    map.entries
+        .iter()
+        .chain(&map.overrides)
+        .any(|(g, _)| !matches!(g.as_str(), "**" | "*" | "**/*") && mason_testing::glob::matches(g, path))
+}
+
+/// The `[impact]` map of the definition in `wt`, when it has one that parses.
+fn impact_map_of(wt: &Path) -> Option<mason_testing::model::ImpactMap> {
+    let text = std::fs::read_to_string(wt.join(".mason/mason.toml")).ok()?;
+    // Any plugin step type: only the map is read here, and the definition was validated elsewhere.
+    let def = mason_definition::parse_with(&text, mason_definition::Plugins::Any).ok()?;
+    Some(def.testing.impact)
+}
+
 /// [`Wants`] for a change to `paths` in `wt`.
 pub fn wants_for(wt: &Path, paths: &[String]) -> Wants {
+    let map = impact_map_of(wt);
     Wants {
         c0: first_c0_path(wt, paths),
-        whole: whole_run_why(paths),
+        whole: whole_run_why(paths, map.as_ref()),
     }
 }
 
@@ -956,6 +979,59 @@ mod tests {
         changed_packages(d.path(), &paths)
     }
 
+    /// Decision 1656 rule 6 (was `scripts/exit/s665.sh`): a changed file outside a crate's
+    /// `src/` cannot be placed by function, so with no coverage map the binaries it can reach run
+    /// whole. `Cargo.lock` gives no narrowing at all.
+    #[test]
+    fn a_file_outside_src_runs_the_binaries_it_can_reach_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(
+            &r.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        );
+        for c in ["a", "b"] {
+            write(
+                &r.join(format!("crates/{c}/Cargo.toml")),
+                &format!("[package]\nname = \"{c}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            );
+            write(&r.join(format!("crates/{c}/src/lib.rs")), "");
+        }
+        for (file, body) in [
+            ("crates/a/tests/support/mod.rs", ""),
+            ("crates/a/tests/uses_support.rs", "mod support;\n#[test]\nfn t() {}\n"),
+            ("crates/a/tests/plain.rs", "#[test]\nfn t() {}\n"),
+            (
+                "crates/b/tests/reads_data.rs",
+                "#[test]\nfn t() { include_str!(\"../../../data.toml\"); }\n",
+            ),
+            ("crates/b/tests/other.rs", "#[test]\nfn t() {}\n"),
+            ("data.toml", "x = 1\n"),
+        ] {
+            write(&r.join(file), body);
+        }
+        let ok = std::process::Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline", "-q"])
+            .current_dir(r)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        mason_landing::git::run(r, &["init", "-q"]).unwrap();
+        mason_landing::git::run(r, &["add", "-A"]).unwrap();
+        let narrowed = |path: &str| {
+            narrow_for(r, &[path.to_string()], true, false, false, "")
+                .map(|n| n.describe())
+                .unwrap()
+        };
+        let support = narrowed("crates/a/tests/support/mod.rs");
+        assert!(support.contains("-p a"), "{support}");
+        assert!(!support.contains("-p b"), "{support}");
+        let data = narrowed("data.toml");
+        assert!(data.contains("-p a") && data.contains("-p b"), "{data}");
+        let lock = narrow_for(r, &["Cargo.lock".to_string()], true, false, false, "");
+        assert_eq!(lock, Err("`Cargo.lock` changed".to_string()));
+    }
+
     #[test]
     fn a_change_under_a_crate_selects_it_and_its_dependents_only() {
         let d = fixture();
@@ -1131,6 +1207,54 @@ mod tests {
         assert_eq!(effective_level(testing(L::None, false), &w).level, L::None);
     }
 
+    fn level_of(d: &Path, p: &str) -> mason_core::testing_level::TestingLevel {
+        use mason_core::testing_level::TestingLevel as L;
+        effective_level(testing(L::Medium, false), &wants_for(d, &[p.to_string()])).level
+    }
+
+    fn with_map(map: &str) -> tempfile::TempDir {
+        let d = level_fixture();
+        // A definition needs a schema and a first step to parse at all.
+        let head = "schema = 1\nstart = \"s\"\n[step.s]\ntype = \"landing\"\ncategory = \"landing\"\n";
+        write(&d.path().join(".mason/mason.toml"), &format!("{head}{map}"));
+        d
+    }
+
+    const MAP: &str = "[impact]\n\".github/**\" = [\"a\"]\n\"schemas/**\" = [\"a\"]\n\"DJukeboxClient/**\" = [\"b\"]\n\".gitignore\" = []\n";
+
+    #[test]
+    fn a_path_the_impact_map_names_does_not_widen_to_full() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        for p in [".github/workflows/ci.yml", "schemas/mason.proto", ".gitignore"] {
+            assert_eq!(level_of(d.path(), p), L::Medium, "{p}");
+        }
+        // MASON's own definition is read and places the paths the ticket named.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let map = impact_map_of(&repo).expect("this repository's definition parses");
+        for p in [".github/workflows/ci.yml", "schemas/mason.proto"] {
+            assert_eq!(whole_run_why(&[p.to_string()], Some(&map)), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_a_crates_layout_keeps_the_filed_level_for_mapped_sources() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        assert_eq!(level_of(d.path(), "DJukeboxClient/Sources/App.swift"), L::Medium);
+    }
+
+    #[test]
+    fn an_unmapped_path_outside_every_package_still_widens_to_full() {
+        use mason_core::testing_level::TestingLevel as L;
+        let d = with_map(MAP);
+        assert_eq!(level_of(d.path(), "Makefile"), L::Full);
+        assert_eq!(level_of(d.path(), "tools/x.py"), L::Full);
+        // A catch-all pattern does not place anything.
+        let d = with_map("[impact]\n\"**\" = [\"a\"]\n");
+        assert_eq!(level_of(d.path(), "Makefile"), L::Full);
+    }
+
     #[test]
     fn override_keeps_the_filed_level() {
         use mason_core::testing_level::TestingLevel as L;
@@ -1281,7 +1405,7 @@ mod tests {
         crate::covmap::set_dir(dir);
     }
 
-    /// The entry point `scripts/exit/s665.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it
+    /// The entry point `scripts/exit/s703.sh` drives: with `MASON_NARROW_PROBE_ROOT` set it
     /// narrows `MASON_NARROW_PROBE_PATHS` (space separated) in that workspace as the test step
     /// does and prints one `NARROW: ...` line. Without it, nothing happens.
     #[test]

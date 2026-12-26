@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 fn tracker_section(extra: &str) -> String {
-    format!("[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"queued\"\n{extra}")
+    format!("[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"queued\"\nowner_logins = [\"octo-owner\"]\n{extra}")
 }
 
 fn item(n: u64, author: &str, labels: &[&str]) -> Item {
@@ -56,7 +56,7 @@ fn intake_alerts(d: &Arc<Daemon>) -> Vec<String> {
 #[test]
 fn an_old_unlabelled_outsider_issue_is_a_candidate_with_its_facts() {
     let (_s, d, pid) = start("");
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = "octo-owner".to_string();
     let mut old = item(512, "stranger", &["question"]);
     old.url = "https://example.test/o/r/issues/512".into();
     let items = vec![item(1, &owner, &[]), old, item(2, "stranger", &["mason"])];
@@ -91,7 +91,7 @@ fn ignore_labels_filter_and_count_but_never_list() {
 #[test]
 fn bots_are_filtered_and_an_owner_issue_under_require_label_is_a_candidate() {
     let (_s, d, pid) = start("");
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = "octo-owner".to_string();
     let items = vec![
         item(3, "dependabot[bot]", &[]),
         item(4, &owner, &[]),
@@ -451,7 +451,7 @@ fn the_intake_page_reads_candidates_imports_with_their_brief_and_blocked_issues(
     let d = s.start();
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     let pid = d.project_id_by_name("scratch").unwrap();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = "octo-owner".to_string();
     // #1 is imported (labelled), #2 is an outsider candidate.
     let items = vec![
         item(1, &owner, &["mason"]),

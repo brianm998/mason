@@ -100,11 +100,7 @@
             "total": "151",
             "trackingSinceMs": "1796040000000"
           },
-          "drafts": {
-            "count": 1,
-            "newestBuild": "1",
-            "newestVersion": "1.0.0"
-          },
+          "drafts": {},
           "name": "scratch",
           "phase": "running",
           "plan": {},

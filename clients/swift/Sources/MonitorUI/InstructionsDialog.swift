@@ -74,12 +74,20 @@ struct InstructionsDialog: View {
             Button("Close") { model.closeInstructions() }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityIdentifier("instructions-close")
-            Button(s.steps.isEmpty ? "Done" : "Send") { model.sendInstructionsAnswer() }
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(!s.canSend)
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("instructions-done")
+            // With a step by hand, that step's chat button is the prominent one.
+            if OwnerStepsRules.chatIsProminent(s.steps) {
+                send(s).buttonStyle(.bordered)
+            } else {
+                send(s).buttonStyle(.borderedProminent)
+            }
         }
+    }
+
+    private func send(_ s: InstructionsState) -> some View {
+        Button(s.steps.isEmpty ? "Done" : "Send") { model.sendInstructionsAnswer() }
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!s.canSend)
+            .accessibilityIdentifier("instructions-done")
     }
 }
 
@@ -123,7 +131,7 @@ struct InstructionsSteps: View {
                     VStack(alignment: .leading, spacing: theme.spacingSmall) {
                         ForEach(Array(p.steps.enumerated()), id: \.offset) { i, s in
                             Text("\(i + 1). \(OwnerStepsRules.hostName(s.host)): \(OwnerStepsRules.oneLine(s))")
-                                .font(theme.mono()).foregroundStyle(theme.muted)
+                                .font(OwnerStepsRules.byHand(s) ? theme.small() : theme.mono()).foregroundStyle(theme.muted)
                                 .textSelection(.enabled)
                         }
                     }
@@ -153,16 +161,28 @@ struct InstructionStepView: View {
             if !step.dir.isEmpty {
                 Text("in \(step.dir)").font(theme.mono()).foregroundStyle(theme.muted).textSelection(.enabled)
             }
-            CodeBox(model: model, text: step.run, copyId: "instructions-step:\(index):copy")
-            HStack(spacing: theme.spacing) {
-                Button("Copy as one line") { (model.copier ?? copyToPasteboard)(OwnerStepsRules.oneLine(step)) }
-                    .accessibilityIdentifier("instructions-step:\(index):copy-line")
-            }
-            if !step.why.isEmpty {
-                Text(step.why).font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+            if OwnerStepsRules.byHand(step) {
+                Text(step.why).font(theme.body()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("instructions-step:\(index):by-hand")
+            } else {
+                CodeBox(model: model, text: step.run, copyId: "instructions-step:\(index):copy")
+                HStack(spacing: theme.spacing) {
+                    Button("Copy as one line") { (model.copier ?? copyToPasteboard)(OwnerStepsRules.oneLine(step)) }
+                        .accessibilityIdentifier("instructions-step:\(index):copy-line")
+                }
+                if !step.why.isEmpty {
+                    Text(step.why).font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+                }
             }
             if !step.expect.isEmpty {
                 Text("Expect: \(step.expect)").font(theme.small()).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            if OwnerStepsRules.byHand(step) {
+                Button(OwnerStepsRules.chatAboutStep) {
+                    model.writeToStepsChat(OwnerStepsRules.chatMessage(index, step))
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("instructions-step:\(index):chat")
             }
             HStack(spacing: theme.spacing) {
                 toggle("Done", .done)

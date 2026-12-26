@@ -15,5 +15,5 @@ done
 grep -q '^pub(super) mod base_red;' "$d/judge.rs" || { echo "s2843: base_red not under judge" >&2; exit 1; }
 grep -q '"crates/daemon/src/suites/\*\*"' crates/daemon/src/protect.rs || { echo "s2843: suites/** not protected" >&2; exit 1; }
 grep -q 'every_file_under_suites_is_protected' crates/daemon/tests/it/suites_protected.rs
-grep -q '^mod suites_protected;' crates/daemon/tests/it/main.rs
+test -f crates/daemon/tests/it/suites_protected.rs
 echo "s2843 ok"

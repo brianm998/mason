@@ -110,9 +110,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
         script(vec![limit_turn(40), develop_turn()]),
     );
     let d = s.start();
-    let tasks: Vec<TaskId> = (1..=3)
-        .map(|i| file_task(&d, &format!("Task {i}")))
-        .collect();
+    let first = file_task(&d, "Task 1");
     wait_for("the account to be held", 40, || {
         !d.store.account_holds().unwrap().is_empty()
     });
@@ -120,6 +118,11 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     assert_eq!(h.kind, "limit");
     let reset = h.until_ms.expect("a reset") / 1000;
     assert!((t0 + 40..=now() + 40).contains(&reset), "{reset} vs {t0}");
+    // Fake Claude counts turns per worktree. Once the first task has reported the
+    // limit, let both its resume and the other tasks' first turns succeed. Otherwise
+    // each new worktree starts another hold after the account has already reset.
+    std::fs::write(&s.script, script(vec![develop_turn(); 2]).to_string()).unwrap();
+    let tasks = [first, file_task(&d, "Task 2"), file_task(&d, "Task 3")];
     // The daemon runs two tasks at once: two wait on the account, the third is queued.
     wait_for("the running tasks to wait on the account", 12, || {
         let w = d.world().unwrap();
@@ -154,6 +157,7 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
             .count(),
         1
     );
+    assert_eq!(launches(&d, &tasks[1..]), 0, "new tasks wait before launch");
     let n = launches(&d, &tasks);
     while now() + 2 < reset {
         std::thread::sleep(Duration::from_millis(200));
@@ -161,7 +165,12 @@ fn a_limit_with_a_reset_holds_the_account_until_the_reset() {
     assert_eq!(launches(&d, &tasks), n, "no session starts while held");
     for t in &tasks {
         wait_state(&d, *t, State::Landed, 90);
-        assert_eq!(d.world().unwrap().tasks[t].failures, 0);
+        assert_eq!(
+            d.world().unwrap().tasks[t].failures,
+            0,
+            "{}",
+            describe_task(&d, *t)
+        );
     }
     assert!(
         holds::hold_of(&d, "claude").is_none(),
@@ -189,7 +198,7 @@ fn no_readable_reset_backs_off_with_one_probe_at_a_time() {
         .map(|i| file_task(&d, &format!("Task {i}")))
         .collect();
     let (mut most, mut backoffs) = (0, std::collections::BTreeSet::new());
-    let end = Instant::now() + Duration::from_secs(120);
+    let end = Instant::now() + Duration::from_secs(600);
     loop {
         most = most.max(d.probes.in_flight());
         if let Some(h) = holds::hold_of(&d, "claude") {

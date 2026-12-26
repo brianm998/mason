@@ -516,16 +516,9 @@ pub(super) fn known_red_names(
     let mut names: Vec<String> = vec![];
     for s in &def.testing.suites {
         names.extend(
-            crate::knownred::known_for(&d.store, &s.name)
+            crate::knownred::known_at(&d.store, &s.name, "")
                 .into_iter()
                 .map(|k| k.test),
-        );
-        names.extend(
-            d.store
-                .ledger_base_reds(&s.name, now_ms())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(t, _)| t),
         );
     }
     if let Some(r) = report {
@@ -643,6 +636,67 @@ pub(super) fn failing_at_base(
     AtBase::Unknown
 }
 
+/// `held` are quarantined tests that failed this run and its rerun. Those on probation whose fix
+/// `base` contains are run alone at `base`; each that fails there too is the fix's regression
+/// ([`crate::autoquarantine::regressed`]). The run at the base tells a fix that broke the test
+/// from a change under test that did.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probation_at_base(
+    who: &Who,
+    c_repo: &Path,
+    def: &Definition,
+    suite: &Suite,
+    base: &str,
+    lock: &crate::daemon::RepoLock,
+    dev: Option<&Dev>,
+    template: &str,
+    held: &[String],
+) {
+    let Some(pid) = who.d.project_id_by_name(&who.project) else {
+        return;
+    };
+    let Some(p) = who.d.project(pid) else { return };
+    let fixed: Vec<(String, u64, String)> = held
+        .iter()
+        .filter_map(|t| {
+            let fix = crate::autoquarantine::fix_on_probation(
+                &who.d.store,
+                &suite.name,
+                t,
+                now_ms(),
+            )?;
+            let merge = super::branch_merge(c_repo, &p.branch(fix), base)?;
+            Some((t.clone(), fix, merge))
+        })
+        .collect();
+    if fixed.is_empty() {
+        return;
+    }
+    let names: Vec<String> = fixed.iter().map(|f| f.0.clone()).collect();
+    let AtBase::Failing(failing) = failing_at_base(
+        who, c_repo, def, suite, base, lock, dev, template, &names,
+    ) else {
+        return;
+    };
+    for (test, fix, merge) in &fixed {
+        let Some((_, error)) = failing.iter().find(|f| &f.0 == test) else {
+            continue;
+        };
+        crate::autoquarantine::regressed(
+            &who.d,
+            pid,
+            &crate::autoquarantine::Regression {
+                suite: &suite.name,
+                test,
+                base,
+                fix: *fix,
+                merge,
+                error,
+            },
+        );
+    }
+}
+
 /// The base check's command for named tests: the template with every crash boundary visited, so
 /// a sampled boundary is run, not skipped (#3283).
 pub(super) fn base_check_command(template: &str, tests: &[String]) -> String {
@@ -749,6 +803,13 @@ pub(super) fn failure_errors(
             (t.clone(), err)
         })
         .collect()
+}
+
+/// The first error libtest's output gives for `test`, empty when it has none.
+pub fn libtest_error(output: &str, test: &str) -> String {
+    failure_errors(&Results::default(), output, &[test.to_string()])
+        .pop()
+        .map_or(String::new(), |(_, e)| e)
 }
 
 pub(super) fn reported_name(suite: &Suite, name: &str) -> String {
@@ -1381,7 +1442,7 @@ pub(super) fn red_excuse(
     if tests.is_empty() || !is_anc(&p.path, landed, &base) {
         return None;
     }
-    let known = crate::knownred::known_for(&d.store, suite);
+    let known = crate::knownred::known_at(&d.store, suite, &base);
     let (new, excused) = crate::knownred::split(&tests, &known);
     if task_touched(p, landed, tip, &tests).is_some() {
         return None;

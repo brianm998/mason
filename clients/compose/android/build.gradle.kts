@@ -23,6 +23,9 @@ android {
         versionName = providers.gradleProperty("mason.version").getOrElse("0.0.0")
     }
     buildFeatures { compose = true }
+    // The graph's motion is one copy, compiled here and in the desktop app (under :core, so that
+    // a change to it runs the Android checks).
+    sourceSets.getByName("main").java.srcDir("../core/src/ui/kotlin")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -47,6 +50,8 @@ dependencies {
     val bom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(bom)
     implementation("androidx.compose.runtime:runtime")
+    implementation("androidx.compose.animation:animation-core")
+    implementation("androidx.compose.animation:animation")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
