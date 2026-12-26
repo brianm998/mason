@@ -224,6 +224,9 @@ pub struct LandingConfig {
     /// `agent_resolver = true` (task 2099): a conflict the known resolvers leave goes to a short
     /// light-tier session, gated by the marker check and the dropped-line audit, before the task
     /// is deferred or sent back to development. A `resolver` command takes precedence.
+    /// `false` (the default, task 3910): no session starts. A waiting task whose conflict with
+    /// the base the known resolvers and `json_union` leave goes back to development at once
+    /// (unless a `resolver` command is set, which tries at assembly).
     pub agent_resolver: bool,
     /// `append_only = [paths]` (task 2373): files that may only grow. A change must keep the
     /// base's lines first and unchanged (comments and blank lines aside), or it is sent back.
