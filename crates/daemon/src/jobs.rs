@@ -2070,8 +2070,8 @@ fn prepare_locked(c: &Ctx) -> Result<Option<String>, git::GitError> {
     }
 }
 
-/// Whether a git failure is the environment's (a deadline passed, a lock is held) and not a
-/// verdict on the task or the repository.
+/// Whether a git failure is the environment's (a deadline passed, a lock is held, another
+/// worktree is half made) and not a verdict on the task or the repository.
 pub(crate) fn environmental(e: &git::GitError) -> bool {
     if e.timed_out {
         return true;
@@ -2080,6 +2080,11 @@ pub(crate) fn environmental(e: &git::GitError) -> bool {
     s.contains("index.lock")
         || s.contains("packed-refs.lock")
         || s.contains("another git process")
+        // `git worktree add` reads every linked worktree's admin files, and one that another
+        // `git worktree add` has made but not yet written fails the read (#4139).
+        || (s.contains("failed to read")
+            && s.contains("worktrees/")
+            && (s.contains("/commondir") || s.contains("/gitdir")))
         || (s.contains(".lock") && (s.contains("file exists") || s.contains("unable to create")))
 }
 
@@ -12234,6 +12239,13 @@ mod tests {
             "error: cannot lock ref: Unable to create 'packed-refs.lock': File exists",
             false
         )));
+        for file in ["commondir", "gitdir"] {
+            assert!(environmental(&e(
+                &format!("fatal: failed to read .git/worktrees/w/{file}: Undefined error: 0"),
+                false
+            )));
+        }
+        assert!(!environmental(&e("fatal: failed to read .git/config", false)));
         assert!(!environmental(&e("fatal: not a git repository", false)));
         assert!(!environmental(&e(
             "error: pathspec 'x' did not match",

@@ -96,7 +96,11 @@ fn read_tree(root: &Path, dirs: &[&str]) -> BTreeMap<PathBuf, Entry> {
         let meta = std::fs::symlink_metadata(&path).unwrap();
         if meta.is_dir() {
             for e in std::fs::read_dir(&path).unwrap() {
-                todo.push(rel.join(e.unwrap().file_name()));
+                let name = e.unwrap().file_name();
+                // `git init`'s example hooks do nothing, and every world wrote 28 of them.
+                if !name.as_encoded_bytes().ends_with(b".sample") {
+                    todo.push(rel.join(name));
+                }
             }
             out.insert(rel, Entry::Dir);
         } else {

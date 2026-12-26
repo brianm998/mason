@@ -220,6 +220,143 @@ pub fn prune_objects(dir: &Path, now_ms: u64) -> usize {
     n
 }
 
+/// How many incremental directories of one crate name and kind (compiled or check-only) stay.
+///
+/// Cargo never removes `debug/incremental/<crate>-<hash>` of a hash it no longer uses, and the
+/// hash changes with the package version, the toolchain, the features and the profile. Looked at
+/// on 2026-12-26: `mason_daemon` in a landing slot had nine compiled directories, the library
+/// with and without `test-config` and its test harness, once for each of three generations of
+/// hashes; a build directory that also runs clippy holds the same three again, check-only. So
+/// three of each kind are live. Removing one too many costs only that the next compile of that
+/// unit is not incremental: cargo's freshness does not look at this directory.
+pub const INCREMENTAL_KEEP: usize = 3;
+
+/// One `debug/incremental/<crate>-<hash>` directory.
+#[derive(Debug, Clone)]
+pub struct Incremental {
+    /// The directory's name.
+    pub name: String,
+    /// It holds object files: a compile that generated code, not a check.
+    pub compiled: bool,
+    /// The newest modification in it.
+    pub newest_ms: u64,
+}
+
+/// `<crate>` of `<crate>-<hash>`, or `None` for a name that is not of that form.
+fn incremental_crate(name: &str) -> Option<&str> {
+    let (krate, hash) = name.rsplit_once('-')?;
+    (!krate.is_empty() && hash.len() >= 8 && hash.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(krate)
+}
+
+/// Which incremental directories are stale: of each crate name and kind, all but the
+/// [`INCREMENTAL_KEEP`] newest, and of those none modified within the grace period.
+pub fn stale_incremental(dirs: &[Incremental], now_ms: u64) -> Vec<String> {
+    let mut groups: std::collections::BTreeMap<(&str, bool), Vec<&Incremental>> =
+        Default::default();
+    for d in dirs {
+        if let Some(krate) = incremental_crate(&d.name) {
+            groups.entry((krate, d.compiled)).or_default().push(d);
+        }
+    }
+    let mut out = vec![];
+    for mut g in groups.into_values() {
+        g.sort_by(|a, b| (b.newest_ms, &b.name).cmp(&(a.newest_ms, &a.name)));
+        out.extend(
+            g.into_iter()
+                .skip(INCREMENTAL_KEEP)
+                .filter(|d| now_ms.saturating_sub(d.newest_ms) >= OBJECT_GRACE_MS)
+                .map(|d| d.name.clone()),
+        );
+    }
+    out
+}
+
+fn modified_ms(m: &std::fs::Metadata) -> u64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The incremental directory at `path`: its newest modification and whether it was compiled.
+fn read_incremental(name: String, path: &Path) -> Incremental {
+    let mut d = Incremental {
+        name,
+        compiled: false,
+        newest_ms: std::fs::symlink_metadata(path).map_or(0, |m| modified_ms(&m)),
+    };
+    for session in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        let Ok(m) = session.metadata() else { continue };
+        d.newest_ms = d.newest_ms.max(modified_ms(&m));
+        if m.is_dir() && !d.compiled {
+            d.compiled = std::fs::read_dir(session.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|f| f.path().extension().is_some_and(|x| x == "o"));
+        }
+    }
+    d
+}
+
+/// Take the stale incremental directories (see [`stale_incremental`]) out of the build directory
+/// `dir`: they are renamed into one directory beside it, which `remove` is given once (it must
+/// not block). Symlinks are never followed or moved. Returns how many were taken.
+pub fn prune_incremental(dir: &Path, now_ms: u64, remove: &mut dyn FnMut(PathBuf)) -> usize {
+    let debug = dir.join("debug");
+    let incremental = debug.join("incremental");
+    let real = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    if !(real(&debug) && real(&incremental)) {
+        return 0;
+    }
+    let names: Vec<String> = std::fs::read_dir(&incremental)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    // Only a crate with more than the number kept is looked into.
+    let mut count: std::collections::BTreeMap<&str, usize> = Default::default();
+    for n in names.iter().filter_map(|n| incremental_crate(n)) {
+        *count.entry(n).or_default() += 1;
+    }
+    let dirs: Vec<Incremental> = names
+        .iter()
+        .filter(|n| incremental_crate(n).is_some_and(|c| count[c] > INCREMENTAL_KEEP))
+        .map(|n| read_incremental(n.clone(), &incremental.join(n)))
+        .collect();
+    let stale = stale_incremental(&dirs, now_ms);
+    if stale.is_empty() {
+        return 0;
+    }
+    let Some(aside) = aside_of(dir, "incremental-", now_ms) else {
+        return 0;
+    };
+    if let Err(e) = std::fs::create_dir(&aside) {
+        eprintln!("cannot create {}: {e}", aside.display());
+        return 0;
+    }
+    let mut n = 0;
+    for name in stale {
+        match std::fs::rename(incremental.join(&name), aside.join(&name)) {
+            Ok(()) => n += 1,
+            Err(e) => eprintln!("cannot move {name} out of {}: {e}", incremental.display()),
+        }
+    }
+    remove(aside);
+    n
+}
+
+/// A name beside `dir` that the leftover removal finds again after a restart, not yet used.
+fn aside_of(dir: &Path, what: &str, now_ms: u64) -> Option<PathBuf> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Some(dir.with_file_name(format!("{ASIDE}{what}{name}-{now_ms}-{n}")))
+}
+
 /// Prune the build directory of `task` before one of its suite builds, if the project names one.
 pub fn prune_task_objects(d: &Daemon, p: &ProjectCfg, task: u64, now_ms: u64) {
     if let Some(Ok(dir)) = target(d, p, task) {
@@ -291,7 +428,16 @@ pub fn prepare_dir(
         return Prepared::Absent;
     };
     if sz <= limit {
-        return Prepared::Pruned(prune_objects(dir, now_ms));
+        // Objects first: an object is a hard link of one in `incremental`.
+        let objects = prune_objects(dir, now_ms);
+        let n = prune_incremental(dir, now_ms, remove);
+        if n > 0 {
+            eprintln!(
+                "pruned {n} stale incremental directories in {}",
+                dir.display()
+            );
+        }
+        return Prepared::Pruned(objects);
     }
     let name = dir
         .file_name()
@@ -406,6 +552,209 @@ pub fn prepare_for_build(d: &Daemon, p: &ProjectCfg, cwd: &Path, now_ms: u64) {
             d.broker.note(now_ms, text);
         }
     }
+}
+
+/// What a directory beside the tasks' build directories is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildKind {
+    /// A task's (its number).
+    Task,
+    /// `<project>-b<slot>`, `<project>-post<slot>` or `<project>-postland`.
+    Landing,
+    /// `base-r<run>`: a comparison run's.
+    Comparison(u64),
+    /// `wt` or `base-<suite>`: known, and shared.
+    Shared,
+    /// A name MASON does not know: counted, never touched.
+    Unknown,
+}
+
+impl BuildKind {
+    /// The word `mason disk` totals it under.
+    pub fn word(self) -> &'static str {
+        match self {
+            BuildKind::Task => "task",
+            BuildKind::Landing => "landing slot",
+            BuildKind::Comparison(_) => "comparison run",
+            BuildKind::Shared | BuildKind::Unknown => "other",
+        }
+    }
+}
+
+fn digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// What the build directory named `name` is, for the projects `projects`.
+pub fn build_kind(name: &str, projects: &[&str]) -> BuildKind {
+    if digits(name).is_some() {
+        return BuildKind::Task;
+    }
+    if let Some(run) = name.strip_prefix("base-r").and_then(digits) {
+        return BuildKind::Comparison(run);
+    }
+    let landing = projects.iter().any(|p| {
+        name.strip_prefix(p)
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|r| {
+                r == "postland"
+                    || r.strip_prefix("post")
+                        .or_else(|| r.strip_prefix('b'))
+                        .and_then(digits)
+                        .is_some()
+            })
+    });
+    if landing {
+        BuildKind::Landing
+    } else if name == "wt" || name.starts_with("base-") {
+        BuildKind::Shared
+    } else {
+        BuildKind::Unknown
+    }
+}
+
+/// One build directory on this machine.
+#[derive(Debug, Clone)]
+pub struct BuildDir {
+    pub project_id: ProjectId,
+    pub project: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: BuildKind,
+    pub modified_ms: u64,
+}
+
+/// Every build directory under the projects' `task_cache` parents, each once. A child that is a
+/// symlink, a file or a directory renamed aside is not one.
+pub fn build_dirs(d: &Daemon) -> Vec<BuildDir> {
+    let projects = d.projects();
+    let ids: Vec<&str> = projects.values().map(|p| p.id.as_str()).collect();
+    let mut parents = BTreeSet::new();
+    let mut out = vec![];
+    for (pid, p) in &projects {
+        let Some(parent) = shared_parent(p) else {
+            continue;
+        };
+        if !parents.insert(parent.clone()) {
+            continue;
+        }
+        for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            out.push(BuildDir {
+                project_id: *pid,
+                project: p.id.clone(),
+                kind: build_kind(&name, &ids),
+                path: e.path(),
+                modified_ms: e.metadata().map_or(0, |m| modified_ms(&m)),
+                name,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+/// Is the comparison run `run` over: known, not its task's open run, and with no job?
+pub fn run_is_over(d: &Daemon, w: &mason_engine::World, run: u64) -> bool {
+    let id = StepRunId(run);
+    w.step_runs
+        .get(&id)
+        .is_some_and(|r| w.open_run(r.task) != Some(id) && !d.has_job_for_run(id))
+}
+
+/// Remove the build directory of a build that ran in `cwd` (a throwaway checkout): renamed aside
+/// now, so a later build of the same name starts in its own, and removed in the background.
+pub fn remove_build_of(d: &Daemon, p: &ProjectCfg, cwd: &Path) -> bool {
+    let Some(dir) = build_dir_for(d, p, cwd) else {
+        return false;
+    };
+    remove_build_dir(&dir)
+}
+
+/// Rename the build directory `dir` aside and remove it in the background. A symlink stays.
+pub(crate) fn remove_build_dir(dir: &Path) -> bool {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let Some(aside) = aside_of(dir, "", crate::daemon::now_ms()) else {
+        return false;
+    };
+    match std::fs::rename(dir, &aside) {
+        Ok(()) => {
+            remove_aside_in_background(aside);
+            true
+        }
+        Err(e) => {
+            eprintln!("cannot rename {} aside: {e}", dir.display());
+            false
+        }
+    }
+}
+
+/// The sweep's part for comparison runs: the build directory of each `base-r<run>` whose run is
+/// over goes. Also queues what a restart left renamed aside. Returns how many were removed.
+pub fn sweep_runs(d: &Daemon, w: &mason_engine::World) -> usize {
+    for parent in d
+        .projects()
+        .values()
+        .filter_map(|p| shared_parent(p))
+        .collect::<BTreeSet<_>>()
+    {
+        resume_removals(&parent);
+    }
+    build_dirs(d)
+        .into_iter()
+        .filter(|b| match b.kind {
+            BuildKind::Comparison(run) => run_is_over(d, w, run) && remove_build_dir(&b.path),
+            _ => false,
+        })
+        .count()
+}
+
+/// Prune the incremental data of every build directory nothing is building in (a build prunes
+/// its own before it starts, see [`prepare_for_build`]). Unknown names are left. Returns the
+/// directories pruned from, with how many went from each.
+pub fn prune_idle_builds(d: &Daemon, now_ms: u64) -> Vec<(PathBuf, usize)> {
+    let mut out = vec![];
+    for b in build_dirs(d) {
+        let busy = match b.kind {
+            BuildKind::Unknown => true,
+            BuildKind::Task => digits(&b.name).is_some_and(|t| d.has_job_for_task(TaskId(t))),
+            BuildKind::Comparison(run) => d.has_job_for_run(StepRunId(run)),
+            BuildKind::Landing => {
+                let running = d.landing.running_slots(b.project_id);
+                b.name
+                    .rsplit(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .and_then(digits)
+                    .is_some_and(|n| running.iter().any(|s| *s as u64 == n))
+            }
+            BuildKind::Shared => false,
+        };
+        if busy {
+            continue;
+        }
+        let n = prune_incremental(&b.path, now_ms, &mut remove_aside_in_background);
+        if n > 0 {
+            eprintln!(
+                "pruned {n} stale incremental directories in {}",
+                b.path.display()
+            );
+            out.push((b.path, n));
+        }
+    }
+    out
 }
 
 /// The shared build directories under the project's `task_cache` parent (every one whose name is
@@ -1461,6 +1810,93 @@ mod tests {
         let got = seed_from(&dest, "abc", &[("abc".into(), src)], &bad);
         assert_eq!(got, Seeded::Failed("no clones here".into()));
         assert!(!dest.exists() && !r.path().join(".7.seeding").exists());
+    }
+
+    /// An incremental directory `name` last touched at `at_ms`, with an object file when
+    /// `compiled`.
+    fn incr(build: &Path, name: &str, compiled: bool, at_ms: u64) {
+        let dir = build.join("debug/incremental").join(name);
+        let session = dir.join("s-aaaa-bbbb-cccc");
+        std::fs::create_dir_all(&session).unwrap();
+        touch(&session, "dep-graph.bin", at_ms);
+        if compiled {
+            touch(&session, "unit.o", at_ms);
+        }
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(at_ms);
+        for d in [&session, &dir] {
+            std::fs::File::open(d).unwrap().set_modified(at).unwrap();
+        }
+    }
+
+    /// The three newest of a crate and kind stay (a library with two feature sets and its test
+    /// harness), check-only ones are counted apart, and one touched within the grace period
+    /// stays however many are newer. A build about to start prunes them.
+    #[test]
+    fn stale_incremental_directories_go_and_live_variants_stay() {
+        let t = tempfile::tempdir().unwrap();
+        let now = 100 * 24 * H;
+        let dir = t.path().join("mason-b0");
+        std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
+        for i in 1..=5u64 {
+            incr(&dir, &format!("mason_daemon-compiled{i}"), true, now - (10 - i) * H);
+        }
+        for i in 1..=4u64 {
+            incr(&dir, &format!("mason_daemon-checked0{i}"), false, now - (10 - i) * H);
+        }
+        for i in 1..=4u64 {
+            incr(&dir, &format!("busy-compiled0{i}"), true, now - 1000 - i);
+        }
+        incr(&dir, "mason_core-onlyone01", true, now - 90 * H);
+        incr(&dir, "not a crate dir", true, now - 90 * H);
+        let mut removed = vec![];
+        let r = prepare_dir(&dir, now, DEPS_LIMIT_BYTES, &|_| Some(4096), &mut |p| {
+            removed.push(p)
+        });
+        assert_eq!(r, Prepared::Pruned(0));
+        assert_eq!(removed.len(), 1, "one removal for the whole directory");
+        assert_eq!(removed[0].parent(), Some(t.path()));
+        assert_eq!(
+            names(&removed[0]),
+            [
+                "mason_daemon-checked01",
+                "mason_daemon-compiled1",
+                "mason_daemon-compiled2"
+            ]
+        );
+        assert_eq!(names(&dir.join("debug/incremental")).len(), 15 - 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_incremental_directory_is_left() {
+        let t = tempfile::tempdir().unwrap();
+        let now = 100 * 24 * H;
+        let other = t.path().join("elsewhere");
+        for i in 1..=5u64 {
+            incr(&other, &format!("k-compiled{i}"), true, now - (10 - i) * H);
+        }
+        let dir = t.path().join("7");
+        std::fs::create_dir_all(dir.join("debug")).unwrap();
+        std::os::unix::fs::symlink(other.join("debug/incremental"), dir.join("debug/incremental"))
+            .unwrap();
+        assert_eq!(prune_incremental(&dir, now, &mut |_| panic!()), 0);
+        assert_eq!(names(&other.join("debug/incremental")).len(), 5);
+    }
+
+    #[test]
+    fn build_directories_are_told_apart_by_name() {
+        let k = |n: &str| build_kind(n, &["mason", "star"]);
+        assert_eq!(k("4143"), BuildKind::Task);
+        for n in ["mason-b0", "star-post12", "mason-postland"] {
+            assert_eq!(k(n), BuildKind::Landing, "{n}");
+        }
+        assert_eq!(k("base-r91"), BuildKind::Comparison(91));
+        for n in ["wt", "base-cargo-workspace"] {
+            assert_eq!(k(n), BuildKind::Shared, "{n}");
+        }
+        for n in ["tmp", "zz-incr0", "mason-bx", "other-b1", "mason"] {
+            assert_eq!(k(n), BuildKind::Unknown, "{n}");
+        }
     }
 
     #[test]

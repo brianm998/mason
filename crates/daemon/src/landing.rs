@@ -603,9 +603,15 @@ fn red_proved(
     (suite, test): &(String, String),
 ) -> bool {
     let red = def.testing.suite(suite);
-    if red.is_some_and(|s| {
-        crate::suites::built_on_tree(&d.store, project, def, s, tree).is_some()
-    }) {
+    // An exit-script run selects its scripts inside the command, so its complete listing says
+    // nothing of one script: that one has to be seen passing.
+    let selects = red.is_some_and(crate::suites::is_exit_runner)
+        && crate::suites::is_script_id(crate::suites::exit_id(test));
+    if !selects
+        && red.is_some_and(|s| {
+            crate::suites::built_on_tree(&d.store, project, def, s, tree).is_some()
+        })
+    {
         return true;
     }
     if test.is_empty() {
@@ -643,6 +649,51 @@ fn red_proved(
         })
 }
 
+/// The names of `red` not proved green on `commit`'s tree ([`red_proved`]).
+pub(crate) fn unproved_red(
+    d: &Daemon,
+    project: &crate::config::ProjectCfg,
+    def: &mason_definition::Definition,
+    commit: &str,
+    red: &[(String, String)],
+) -> Vec<(String, String)> {
+    let tree = git::run(&project.path, &["rev-parse", &format!("{commit}^{{tree}}")])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let ran = d.landing.ran_on(&project.id, &tree);
+    red.iter()
+        .filter(|n| !red_proved(d, &project.id, def, &tree, &ran, n))
+        .cloned()
+        .collect()
+}
+
+/// Keep only `left` of a hold's red names, when it is still the hold `from` was read from: one
+/// lifted or widened meanwhile stays as it is. Under the landing lock, so a lift cannot be
+/// undone.
+pub(crate) fn narrow_hold(
+    d: &Daemon,
+    pid: ProjectId,
+    project: &str,
+    from: &PostLandHold,
+    left: Vec<(String, String)>,
+) {
+    {
+        let mut g = d.landing.lock();
+        let Some(now) = g.postland_holds.get_mut(&pid) else {
+            return;
+        };
+        if now.reason != from.reason || now.red != from.red {
+            return;
+        }
+        let _ = d
+            .store
+            .put_postland_hold_red(project, &now.reason, now.fix, &left);
+        now.red = left;
+    }
+    d.landing.wake();
+    d.poke();
+}
+
 /// Keep `hold` as the project's post-land hold, in the store and in memory.
 fn put_hold(d: &Daemon, pid: ProjectId, project: &str, hold: PostLandHold) {
     let _ = d
@@ -667,16 +718,7 @@ fn lift_proved(
     let Some(hold) = d.landing.post_land_hold(pid) else {
         return;
     };
-    let tree = git::run(&project.path, &["rev-parse", &format!("{commit}^{{tree}}")])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let ran = d.landing.ran_on(&project.id, &tree);
-    let left: Vec<(String, String)> = hold
-        .red
-        .iter()
-        .filter(|n| !red_proved(d, &project.id, def, &tree, &ran, n))
-        .cloned()
-        .collect();
+    let left = unproved_red(d, project, def, commit, &hold.red);
     let shown = || {
         left.iter()
             .map(|(s, t)| if t.is_empty() { s } else { t }.as_str())
@@ -1299,10 +1341,11 @@ impl Landing {
     /// End the project's post-land hold in memory and in the store (the owner's lift and the
     /// base-red lift); `true` if there was one. Wakes the queue.
     pub fn lift_post_land_hold_stored(&self, d: &Daemon, p: ProjectId) -> bool {
-        let was = self.lift_post_land_hold(p);
+        // The store first: whoever sees the hold gone from memory finds it gone there too.
         if let Some(name) = d.project(p).map(|x| x.id.clone()) {
             let _ = d.store.clear_postland_hold(&name);
         }
+        let was = self.lift_post_land_hold(p);
         if was {
             self.wake();
             d.poke();

@@ -1263,6 +1263,19 @@ fn spot_words(c: &Ctx, spot: &Spot) -> String {
     }
 }
 
+/// Removes the build directory of the throwaway checkout `wt` when dropped.
+struct DropBuild<'a> {
+    d: &'a crate::daemon::Daemon,
+    p: &'a crate::config::ProjectCfg,
+    wt: std::path::PathBuf,
+}
+
+impl Drop for DropBuild<'_> {
+    fn drop(&mut self) {
+        crate::taskcache::remove_build_of(self.d, self.p, &self.wt);
+    }
+}
+
 /// How long a base check bound to a node waits for the node to take it.
 const NODE_ROOM_WAIT: Duration = Duration::from_secs(600);
 
@@ -1357,6 +1370,13 @@ pub(crate) fn run_at_base_in(
     });
     let repo = &c.project.path;
     let wt = c.task_dir().join(format!("base-r{}", c.run.0));
+    // However the run ends, what it built goes: nothing builds in this checkout again, and each
+    // such directory is gigabytes.
+    let _build = DropBuild {
+        d: &c.d,
+        p: &c.project,
+        wt: wt.clone(),
+    };
     let lock = c.d.repo_lock(c.project_id);
     {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1387,6 +1407,11 @@ pub(crate) fn run_at_base_in(
                 *v = wt.to_string_lossy().into_owned();
             }
         }
+        // This build starts in an empty directory and is thrown away: incremental data only
+        // costs it (5.2 GB against 2.7 GB for the same build time, s4083). Never 1, which
+        // sccache refuses.
+        env.retain(|(k, _)| k != "CARGO_INCREMENTAL");
+        env.push(("CARGO_INCREMENTAL".into(), "0".into()));
         // With the project's sandbox on, the run starts like every other command of a check:
         // from the allow-list, inside the profile (s3934). Without it, as it always has.
         let sandboxed = c.project.agent().sandbox != mason_adapters::sandbox::SandboxKind::None;
