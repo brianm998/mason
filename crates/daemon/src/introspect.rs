@@ -185,6 +185,9 @@ impl ProjectCfg {
 pub struct Runtime {
     /// The jobs running now, by name, with when each was claimed (ms).
     pub running: Mutex<BTreeMap<String, u64>>,
+    /// The runs asked for by hand and started on their own thread, oldest first, so the caller
+    /// can ask how one ended. In memory: a restart ends the run too.
+    pub(crate) manual: Mutex<Vec<ManualRun>>,
     /// Tasks whose shadow routing comparison was logged (task 2102).
     pub(crate) shadow_seen: Mutex<BTreeSet<u64>>,
     /// The last cycle's summary, for the Health page.
@@ -196,6 +199,92 @@ pub struct Runtime {
     pub(crate) triggers: Mutex<BTreeMap<String, (String, bool)>>,
     /// The one-line outlook of each release schedule, by row name (task 1699).
     pub(crate) outlooks: Mutex<BTreeMap<String, String>>,
+}
+
+/// How many hand-started runs are remembered.
+const MANUAL_KEPT: usize = 32;
+
+/// One run asked for by hand, told apart from others by its name and when it was claimed.
+#[derive(Clone, Debug)]
+pub struct ManualRun {
+    pub name: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    /// What the job said when it ended.
+    pub said: String,
+    pub failed: bool,
+}
+
+/// The hand-started runs, as `GET /schedules` lists them.
+pub fn manual_runs(d: &Daemon) -> Value {
+    d.intro
+        .manual
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|r| {
+            json!({"name": r.name, "started_at": r.started_at, "finished_at": r.finished_at,
+                   "said": r.said, "failed": r.failed})
+        })
+        .collect()
+}
+
+fn note_started(d: &Daemon, name: &str, started_at: u64) {
+    let mut runs = d.intro.manual.lock().unwrap_or_else(|e| e.into_inner());
+    while runs.len() >= MANUAL_KEPT {
+        // A run still going is never forgotten.
+        match runs.iter().position(|r| r.finished_at.is_some()) {
+            Some(i) => runs.remove(i),
+            None => break,
+        };
+    }
+    runs.push(ManualRun {
+        name: name.to_string(),
+        started_at,
+        finished_at: None,
+        said: String::new(),
+        failed: false,
+    });
+}
+
+fn note_finished(d: &Daemon, name: &str, started_at: u64, said: String) {
+    let mut runs = d.intro.manual.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = runs
+        .iter_mut()
+        .find(|r| r.name == name && r.started_at == started_at)
+    {
+        r.finished_at = Some(now_ms());
+        r.failed = job_failed(&said);
+        r.said = said;
+    }
+}
+
+/// Does this sentence from a job say that it did not do its work?
+fn job_failed(said: &str) -> bool {
+    [
+        "failed",
+        "could not",
+        "the job panicked",
+        "cancelled",
+        "no such project",
+        "the schedule is no longer configured",
+        "not started:",
+        "not a ",
+    ]
+    .iter()
+    .any(|p| said.starts_with(p))
+        // A `suites` full test that ran and went red.
+        || (said.starts_with("ran ") && said.contains(": red ("))
+}
+
+/// `45s`, `3m 20s`, `2h 5m`.
+fn for_how_long(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
 }
 
 // ---- the tick ----------------------------------------------------------------------------
@@ -302,23 +391,33 @@ pub fn tick(d: &Arc<Daemon>) {
                 let _ = d.store.put_schedule(&row);
             }
         }
-        spawn_job(d, name, job);
+        spawn_job(d, name, job, None);
     }
 }
 
 /// Run a claimed job on its own thread and release the claim when it ends, however it ends.
-fn spawn_job(d: &Arc<Daemon>, name: String, job: Job) {
+/// `manual` is the start time of a run asked for by hand, whose end is then recorded. False when
+/// no thread could be started (the claim is released).
+fn spawn_job(d: &Arc<Daemon>, name: String, job: Job, manual: Option<u64>) -> bool {
     let d2 = d.clone();
     let name2 = name.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("job-{name}"))
         .spawn(move || {
-            let _guard = crate::whole_every::ClaimGuard {
+            let claim = crate::whole_every::ClaimGuard {
                 d: d2.clone(),
                 key: name2.clone(),
             };
             let _caller = mason_adapter_api::github_budget::as_caller("schedule");
-            guarded(&d2, &name2, || run_job(&d2, &name2, &job));
+            let said = guarded(&d2, &name2, || {
+                d2.crash.panic_point("schedule-job");
+                run_job(&d2, &name2, &job)
+            });
+            // Released before the end is published: who sees the run over can start the next.
+            drop(claim);
+            if let Some(at) = manual {
+                note_finished(&d2, &name2, at, said);
+            }
         });
     if spawned.is_err() {
         tracing::warn!("could not start a recurring job");
@@ -328,18 +427,25 @@ fn spawn_job(d: &Arc<Daemon>, name: String, job: Job) {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&name);
     }
+    spawned.is_ok()
 }
 
-/// Run `f`; a panic in it is recorded as the job's last status instead of unwinding.
-fn guarded(d: &Daemon, name: &str, f: impl FnOnce() -> String) {
-    let Some(said) = catch_job(name, f) else {
-        return;
+/// Run `f` and return what it said; a panic in it is recorded as the job's last status
+/// instead of unwinding.
+fn guarded(d: &Daemon, name: &str, f: impl FnOnce() -> String) -> String {
+    let mut said = String::new();
+    let Some(panicked) = catch_job(name, || {
+        said = f();
+        String::new()
+    }) else {
+        return said;
     };
     if let Ok(Some(mut row)) = d.store.schedule(name) {
-        row.last_status = said;
+        row.last_status = panicked.clone();
         row.last_run = now_ms();
         let _ = d.store.put_schedule(&row);
     }
+    panicked
 }
 
 /// `Some("the job panicked: <msg>")` when `f` panicked, logged as an error.
@@ -395,12 +501,18 @@ enum Job {
 }
 
 pub fn claim(d: &Daemon, name: &str) -> bool {
+    claim_at(d, name).is_ok()
+}
+
+/// Claim `name` and say when; `Err` holds when the claim that is in the way was taken.
+fn claim_at(d: &Daemon, name: &str) -> Result<u64, u64> {
     let mut running = d.intro.running.lock().unwrap_or_else(|e| e.into_inner());
-    if running.contains_key(name) {
-        return false;
+    if let Some(since) = running.get(name) {
+        return Err(*since);
     }
-    running.insert(name.to_string(), now_ms());
-    true
+    let now = now_ms();
+    running.insert(name.to_string(), now);
+    Ok(now)
 }
 
 /// One alert for each job whose claim is older than three times its interval: a thread that
@@ -507,11 +619,79 @@ pub fn run_now_as(
     trigger: &str,
     force: bool,
 ) -> Result<String, String> {
+    match accept(d, name, trigger, force)? {
+        Accepted::Done(said) => Ok(said),
+        Accepted::Claimed(job, _) => {
+            let _claim = crate::whole_every::ClaimGuard {
+                d: d.clone(),
+                key: name.to_string(),
+            };
+            Ok(run_job(d, name, &job))
+        }
+    }
+}
+
+/// What became of a request to run a job by hand.
+pub enum Started {
+    /// Over before the answer (the review files its task, the coverage map takes the request).
+    Done(String),
+    /// Running on its own thread; [`manual_runs`] says how it ends.
+    Running {
+        started_at: u64,
+        /// The job's own log, when it has one.
+        log: Option<std::path::PathBuf>,
+    },
+}
+
+/// As [`run_now_forced`], but a job that takes time is started on its own thread and this
+/// returns at once. Everything that can be refused is refused here.
+pub fn start_now(d: &Arc<Daemon>, name: &str, force: bool) -> Result<Started, String> {
+    let (job, started_at) = match accept(d, name, mason_core::full_test::MANUAL, force)? {
+        Accepted::Done(said) => return Ok(Started::Done(said)),
+        Accepted::Claimed(job, at) => (job, at),
+    };
+    let mut log = None;
+    if let Job::Schedule(p, s) = &job {
+        let spec = d
+            .project_id_by_name(p)
+            .and_then(|pid| d.project(pid))
+            .and_then(|pc| {
+                crate::release_schedule::all_specs(pc)
+                    .into_iter()
+                    .find(|x| &x.name == s)
+                    .map(|x| (pc.id.clone(), x))
+            });
+        if let Some((project, spec)) = spec {
+            // So that `schedule list` shows it running before the tick has ever seen it.
+            ensure_row(d, name, &project, &spec.kind, spec.every_ms, started_at);
+            if spec.kind == "command" {
+                log = Some(crate::command_schedule::log_path(d, &project, &spec.name));
+            }
+        }
+    }
+    note_started(d, name, started_at);
+    if !spawn_job(d, name.to_string(), job, Some(started_at)) {
+        let said = "could not start a thread for the job".to_string();
+        note_finished(d, name, started_at, said.clone());
+        return Err(said);
+    }
+    Ok(Started::Running { started_at, log })
+}
+
+enum Accepted {
+    Done(String),
+    /// The job is claimed: run it, then release the claim.
+    Claimed(Job, u64),
+}
+
+/// Check a request to run `name` and claim the job.
+fn accept(d: &Arc<Daemon>, name: &str, trigger: &str, force: bool) -> Result<Accepted, String> {
     if name == crate::review::ROW {
-        return crate::review::file(d, now_ms()).map(|t| format!("review task #{} filed", t.0));
+        return crate::review::file(d, now_ms())
+            .map(|t| Accepted::Done(format!("review task #{} filed", t.0)));
     }
     if name == crate::covmap::ROW {
-        return crate::covmap::request(d);
+        return crate::covmap::request(d).map(Accepted::Done);
     }
     if name.starts_with("analyst:") {
         return Err("the analyst is now the pipeline review: use `mason review run`".into());
@@ -536,19 +716,20 @@ pub fn run_now_as(
             return Err(format!("no schedule {name:?}; see `mason schedule list`"));
         }
     }
-    if !claim(d, name) {
-        return Err(format!("{name} is already running"));
-    }
+    let now = now_ms();
+    let started_at = claim_at(d, name).map_err(|since| {
+        // Callers look for the ending of this sentence.
+        format!(
+            "{name}, started {} ago, is already running",
+            for_how_long(now.saturating_sub(since))
+        )
+    })?;
     d.intro
         .triggers
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(name.to_string(), (trigger.into(), force));
-    let _claim = crate::whole_every::ClaimGuard {
-        d: d.clone(),
-        key: name.to_string(),
-    };
-    Ok(run_job(d, name, &job))
+    Ok(Accepted::Claimed(job, started_at))
 }
 
 // ---- the recorded data -------------------------------------------------------------------
@@ -2209,6 +2390,12 @@ pub fn health(d: &Daemon) -> Value {
     let now = now_ms();
     let rows = d.store.schedules().unwrap_or_default();
     let here = crate::schedule_place::here_by_opt_in(d);
+    let running = d
+        .intro
+        .running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let sched: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -2217,6 +2404,7 @@ pub fn health(d: &Daemon) -> Value {
                     "runs on this Mac although it only coordinates: runs_here = true"),
                 "name": r.name, "project": r.project, "kind": r.kind, "every_ms": r.every_ms,
                 "last_run": r.last_run,
+                "running_for_ms": running.get(&r.name).map(|at| now.saturating_sub(*at)),
                 "next_run": if r.name == crate::review::ROW {
                     json!(crate::review::next_run(d, now))
                 } else {
@@ -2289,6 +2477,24 @@ mod tests {
     #[test]
     fn a_panicking_job_is_caught_and_named() {
         assert_eq!(catch_job("j", || "fine".into()), None);
+        for said in [
+            "failed: exit 1 in 3s",
+            "could not fetch: no route",
+            "the job panicked: boom",
+            "cancelled while waiting for its resources",
+            "ran 2 suite(s) on abc: red (1 green, 1 red)",
+        ] {
+            assert!(job_failed(said), "{said}");
+        }
+        for said in [
+            "ok in 240s",
+            "skipped: nothing matching if_changed changed since abc",
+            "not dispatched: already green",
+            "ran 2 suite(s) on abc: green (2 green, 0 red)",
+            "2 failing now, 2 already in the baseline, 0 new; filed nothing",
+        ] {
+            assert!(!job_failed(said), "{said}");
+        }
         let said = catch_job("j", || panic!("boom {}", 1)).unwrap();
         assert_eq!(said, "the job panicked: boom 1");
         assert_eq!(

@@ -245,25 +245,10 @@ pub fn remote_cfg(d: &Daemon, project: &str) -> Option<RemoteCfg> {
 /// The project whose repository `cwd` belongs to (a worktree of it), for a seam that is not
 /// told the project.
 pub fn project_of(d: &Daemon, cwd: &Path) -> Option<String> {
-    let key = |p: &Path| -> Option<PathBuf> {
-        let o = git::command_in(p)
-            .args(["rev-parse", "--git-common-dir"])
-            .current_dir(p)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        let full = if Path::new(&t).is_absolute() {
-            PathBuf::from(t)
-        } else {
-            p.join(t)
-        };
-        std::fs::canonicalize(&full).ok().or(Some(full))
-    };
-    let mine = key(cwd)?;
+    let mine = git::common_dir(cwd)?;
     d.projects()
         .values()
-        .find(|p| key(&p.path).as_ref() == Some(&mine))
+        .find(|p| git::common_dir(&p.path).as_ref() == Some(&mine))
         .map(|p| p.id.clone())
 }
 
