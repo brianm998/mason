@@ -257,7 +257,7 @@ impl MailTransport for CurlMail {
         write_private(&file, r.message.as_bytes()).map_err(|e| MailError::Failed(e.to_string()))?;
         let result = (|| {
             let cfg = curl_config(r, &file.display().to_string()).map_err(MailError::Failed)?;
-            let mut child = Command::new("curl")
+            let mut child = Command::new(crate::http::curl_program())
                 .args(["--max-time", &self.timeout_s.to_string(), "-K", "-"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())

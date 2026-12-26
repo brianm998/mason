@@ -23,6 +23,7 @@ static NO_KNOWN: mason_landing::resolve::Resolvers = mason_landing::resolve::Res
 };
 
 fn sh(cwd: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
 }
 

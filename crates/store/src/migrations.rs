@@ -1619,6 +1619,9 @@ const STEPS: &[&str] = &[
          at_ms   INTEGER NOT NULL
      );
      CREATE INDEX first_runs_key ON first_runs(project, suite, host, at_ms);",
+    // (#3977) What a post-land hold saw red, one `suite<TAB>test` line each (an empty test: the
+    // suite did not build). Empty on a hold from before this step. Additive.
+    "ALTER TABLE postland_holds ADD COLUMN red TEXT NOT NULL DEFAULT '';",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

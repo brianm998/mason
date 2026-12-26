@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! #3977: a post-land hold keeps what was red, and lifts only when each of those names was
+//! proved green. Real git, real suites, the real coordinator; no timing is asserted.
+//!
+//! `integration` prints the TAP lines of a file outside the tree: `batch` in a landing batch's
+//! checkout (on a `mason/` branch), `post` in a post-land or lift run.
+
+use crate::support::lw::*;
+use crate::support::*;
+use mason_core::*;
+use mason_daemon::Daemon;
+use std::path::PathBuf;
+
+const RED: &str = "1..1\nnot ok 1 - s1336\n";
+const TWO_RED: &str = "1..2\nnot ok 1 - s1336\nnot ok 2 - s2\n";
+const OTHER: &str = "1..1\nok 1 - other\n";
+
+fn toml() -> String {
+    "mode = \"direct\"\nwindow = \"1s\"\nmax_size = 4\nverify = \"after\"\n\
+     [[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n\
+     [[tier]]\nname = \"lint\"\nsuites = [\"lint\"]\n"
+        .to_string()
+}
+
+fn checks() -> String {
+    CHECKS.replacen(
+        "echo \"1..1\"\n",
+        r#"if [ "$n" = integration ] && [ -f state.integration ]; then
+  d="$(cat state.integration)"
+  case "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" in mason/*) f="$d/batch";; *) f="$d/post";; esac
+  cat "$f"; if grep -q '^not ok' "$f"; then exit 1; fi; exit 0
+fi
+echo "1..1"
+"#,
+        1,
+    )
+}
+
+/// The directory outside the tree that says what `integration` prints.
+struct Says(PathBuf);
+
+impl Says {
+    fn new(batch: &str, post: &str) -> Says {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("says-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let says = Says(dir);
+        says.set("batch", batch);
+        says.set("post", post);
+        says
+    }
+
+    fn set(&self, which: &str, tap: &str) {
+        std::fs::write(self.0.join(which), tap).unwrap();
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Says {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pid(d: &Daemon) -> ProjectId {
+    d.project_id_by_name("scratch").unwrap()
+}
+
+fn red_of(d: &Daemon) -> Vec<(String, String)> {
+    d.landing()
+        .post_land_hold(pid(d))
+        .map(|h| h.red)
+        .unwrap_or_default()
+}
+
+fn named(tests: &[&str]) -> Vec<(String, String)> {
+    tests
+        .iter()
+        .map(|t| ("integration".to_string(), t.to_string()))
+        .collect()
+}
+
+fn land(w: &W, title: &str, files: &[(&str, &str)]) {
+    let t = w.task(title, files);
+    wait_for("it to land", 300, || w.landed(t));
+}
+
+fn run_over(d: &Daemon) {
+    wait_for("the post-land run to be over", 300, || {
+        d.store.postland_pending().unwrap().is_empty()
+    });
+}
+
+/// A world held after a landing whose post-land run printed `post`.
+fn held_world(says: &Says) -> W {
+    let c = checks();
+    let w = world_built(&toml(), &[("checks.sh", c.as_str())]);
+    land(&w, "breaks it", &[("state.integration", says.path())]);
+    wait_for("the hold", 300, || !red_of(&w.d).is_empty());
+    run_over(&w.d);
+    w
+}
+
+/// Two landings one after the other: when the second is on the base, the first's batch is over,
+/// with whatever it does to the hold.
+fn land_two_more(w: &W) {
+    land(w, "another", &[("one.more", "1")]);
+    land(w, "and another", &[("two.more", "1")]);
+}
+
+#[test]
+fn a_verified_batch_that_did_not_run_the_red_script_keeps_the_hold() {
+    let says = Says::new(OTHER, RED);
+    let w = held_world(&says);
+    assert_eq!(red_of(&w.d), named(&["s1336"]));
+    // The ledger keeps how it failed and whose it is.
+    let entry = w
+        .d
+        .store
+        .ledger()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.suite == "integration" && e.test == "s1336")
+        .expect("the red is in the known-red record");
+    assert_eq!(entry.project, "scratch");
+    assert!(!entry.first_error.is_empty());
+
+    land_two_more(&w);
+    assert_eq!(red_of(&w.d), named(&["s1336"]), "still held");
+    assert_eq!(
+        w.d.store.postland_hold_red("scratch").unwrap(),
+        named(&["s1336"])
+    );
+}
+
+#[test]
+fn a_run_that_passes_the_red_script_lifts_the_hold() {
+    let says = Says::new(OTHER, TWO_RED);
+    let w = held_world(&says);
+    assert_eq!(red_of(&w.d), named(&["s1336", "s2"]));
+
+    // One of the two proved: the other is still held.
+    says.set("batch", "1..1\nok 1 - s1336\n");
+    land(&w, "fixes one", &[("fix.one", "1")]);
+    wait_for("one name to be left", 300, || red_of(&w.d) == named(&["s2"]));
+
+    says.set("batch", "1..1\nok 1 - s2\n");
+    land(&w, "fixes the other", &[("fix.two", "1")]);
+    wait_for("the hold to lift", 300, || {
+        w.d.landing().post_land_hold(pid(&w.d)).is_none()
+    });
+    assert!(w.d.store.postland_holds().unwrap().is_empty());
+}
+
+#[test]
+fn a_range_with_nothing_to_run_keeps_the_hold() {
+    let says = Says::new(OTHER, RED);
+    let w = held_world(&says);
+    // A commit that changes no file selects no suite.
+    let pusher = w.s.repo.parent().unwrap().join("pusher");
+    sh(&pusher, &["pull", "-q", "origin", "main"]);
+    sh(&pusher, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    sh(&pusher, &["push", "-q", "origin", "HEAD:main"]);
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    let tip = sh(&w.s.repo, &["rev-parse", "origin/main"]);
+
+    let W { s, d } = w;
+    d.store
+        .add_postland_pending("scratch", 9001, tip.trim())
+        .unwrap();
+    d.shut_down();
+    let d2 = s.start();
+    run_over(&d2);
+    assert!(
+        d2.store
+            .postland_runs(Some("scratch"), 0, u64::MAX >> 1)
+            .unwrap()
+            .iter()
+            .any(|r| r.tip == tip.trim() && r.detail == "no suite to run"),
+        "the range selected nothing"
+    );
+    assert_eq!(red_of(&d2), named(&["s1336"]), "still held");
+}
+
+#[test]
+fn the_hold_is_in_place_before_the_bisect_runs() {
+    let says = Says::new(OTHER, RED);
+    let c = checks();
+    let w = world_built(&toml(), &[("checks.sh", c.as_str())]);
+    let gate = says.0.join("gate");
+    let entered = says.0.join("gate.entered");
+    // Two landings that owe one post-land run: the bisect runs the first, which has no
+    // `one.txt` and so waits at the gate.
+    w.s.push_files(
+        &[
+            ("state.integration", says.path()),
+            ("gate.integration", gate.to_str().unwrap()),
+        ],
+        "first",
+    );
+    w.s.push_files(&[("one.txt", "1")], "second");
+    sh(&w.s.repo, &["fetch", "-q", "origin"]);
+    let first = sh(&w.s.repo, &["rev-parse", "origin/main~1"]);
+    let second = sh(&w.s.repo, &["rev-parse", "origin/main"]);
+    std::fs::write(&gate, "x").unwrap();
+
+    let W { s, d } = w;
+    d.store
+        .add_postland_pending("scratch", 9001, first.trim())
+        .unwrap();
+    d.store
+        .add_postland_pending("scratch", 9002, second.trim())
+        .unwrap();
+    d.shut_down();
+    let d2 = s.start();
+    wait_for("the bisect to run", 300, || entered.exists());
+    assert_eq!(red_of(&d2), named(&["s1336"]), "held while it bisects");
+    assert_eq!(
+        d2.store.postland_hold_red("scratch").unwrap(),
+        named(&["s1336"])
+    );
+    std::fs::remove_file(&gate).unwrap();
+    run_over(&d2);
+    let hold = d2.landing().post_land_hold(pid(&d2)).unwrap();
+    assert!(
+        hold.reason.contains("after batch #9001"),
+        "refined with the culprit: {}",
+        hold.reason
+    );
+}
+
+#[test]
+fn the_red_names_survive_a_restart() {
+    let says = Says::new(OTHER, RED);
+    let w = held_world(&says);
+    let W { s, d } = w;
+    d.shut_down();
+    let d2 = s.start();
+    assert_eq!(red_of(&d2), named(&["s1336"]));
+    let w = W { s, d: d2 };
+    land_two_more(&w);
+    assert_eq!(red_of(&w.d), named(&["s1336"]), "still held");
+}

@@ -13,6 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -63,6 +64,8 @@ struct St {
     eof: bool,
     exit: Option<ExitRecord>,
     release: bool,
+    /// The step's process tree as last looked at.
+    tree: process::TreeSnapshot,
 }
 
 struct Shared {
@@ -103,7 +106,18 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
     // Our own session: no controlling terminal, and the launcher's death or
     // terminal closing can't signal us. Fails harmlessly if already a leader.
     let _ = process::detach_session();
+    run_reading(cfg, process::read_table, || {})
+}
 
+/// [`run`] in the caller's own session, with the process table read by `table`, so a test can
+/// count the reads, and `accepted` called each time the listener's `accept` returns, so a test can
+/// see that it is not polled.
+#[doc(hidden)]
+pub fn run_reading(
+    cfg: HostConfig,
+    table: fn() -> Vec<process::ProcEntry>,
+    accepted: fn(),
+) -> io::Result<()> {
     fs::create_dir_all(&cfg.dir)?;
     let sock_path = cfg.dir.join("sock");
     check_sock_path(&sock_path)?;
@@ -114,7 +128,6 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
         .open(&journal_path)?;
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
-    listener.set_nonblocking(true)?;
 
     let (reader, writer) = io::pipe()?;
     let mut cmd = Command::new(&cfg.cmd[0]);
@@ -270,48 +283,97 @@ pub fn run(cfg: HostConfig) -> io::Result<()> {
 
     // Record the step's process tree on disk as it grows, so that if this host dies without
     // running its stop path, the daemon can still find what the step left running (the
-    // descendants are reparented to init and cannot be found by parent pid then).
-    if child_pid > 0 {
-        let dir = cfg.dir.clone();
+    // descendants are reparented to init and cannot be found by parent pid then). Ends with one
+    // more look once the command has exited.
+    let tree_thread = (child_pid > 0).then(|| {
+        let s = shared.clone();
+        thread::spawn(move || watch_tree(&s, table))
+    });
+
+    // Connections are taken by a thread that blocks in `accept`, so an idle host does not wake.
+    let closing = Arc::new(AtomicBool::new(false));
+    // Never sent on: it disconnects when the accept thread ends.
+    let (accepting, accept_ended) = channel::<()>();
+    {
+        let s = shared.clone();
+        let closing = closing.clone();
         thread::spawn(move || {
-            let mut tree = process::TreeSnapshot::take(child_pid, &[]);
-            let mut written = Vec::new();
-            loop {
-                if tree.entries() != written {
-                    written = tree.entries().to_vec();
-                    crate::registry::write_tree(&dir, &written);
-                }
-                thread::sleep(TREE_EVERY);
-                tree.refresh();
-            }
+            let _accepting = accepting;
+            accept_connections(&listener, &s, &closing, accepted);
         });
     }
 
-    // Accept loop; ends when the result has been collected or lingered out.
-    let mut exited_at: Option<Instant> = None;
+    // Wait for the command to exit, then until the result is collected or lingers out.
+    let g = shared
+        .cv
+        .wait_while(lock(&shared), |g| g.exit.is_none())
+        .unwrap_or_else(|e| e.into_inner());
+    drop(
+        shared
+            .cv
+            .wait_timeout_while(g, cfg.linger, |g| !g.release)
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    // A connection of our own gets the accept thread out of `accept`. The wait is bounded in
+    // case the path no longer leads to our listener; the thread then goes with the process.
+    closing.store(true, Ordering::SeqCst);
+    if UnixStream::connect(&sock_path).is_ok() {
+        let _ = accept_ended.recv_timeout(Duration::from_secs(1));
+    }
+    let _ = fs::remove_file(&sock_path);
+    // The last look must be on disk before this process goes.
+    if let Some(t) = tree_thread {
+        let _ = t.join();
+    }
+    Ok(())
+}
+
+/// Serve each connection on its own thread until `closing` is set and `accept` returns.
+fn accept_connections(listener: &UnixListener, s: &Arc<Shared>, closing: &AtomicBool, seen: fn()) {
     loop {
-        match listener.accept() {
+        let next = listener.accept();
+        seen();
+        if closing.load(Ordering::SeqCst) {
+            break;
+        }
+        match next {
             Ok((stream, _)) => {
-                let s = shared.clone();
-                thread::spawn(move || {
+                let s = s.clone();
+                // A thread that cannot be started drops this connection, not the listener.
+                let _ = thread::Builder::new().spawn(move || {
                     let _ = serve(stream, &s);
                 });
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20))
-            }
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
-        let g = lock(&shared);
-        if g.exit.is_some() {
-            let since = *exited_at.get_or_insert_with(Instant::now);
-            if g.release || since.elapsed() >= cfg.linger {
-                break;
-            }
-        }
     }
-    let _ = fs::remove_file(&sock_path);
-    Ok(())
+}
+
+fn watch_tree(s: &Shared, table: fn() -> Vec<process::ProcEntry>) {
+    let mut tree = process::TreeSnapshot::take_from(&table(), s.child_pid, &[]);
+    let mut written = Vec::new();
+    loop {
+        if tree.entries() != written {
+            written = tree.entries().to_vec();
+            crate::registry::write_tree(&s.cfg.dir, &written);
+        }
+        let mut g = lock(s);
+        g.tree = tree.clone();
+        let (g, _) =
+            s.cv.wait_timeout_while(g, TREE_EVERY, |g| g.exit.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+        let exited = g.exit.is_some();
+        drop(g);
+        if exited {
+            break;
+        }
+        tree.refresh_from(&table());
+    }
+    tree.finish_from(&table());
+    if tree.entries() != written {
+        crate::registry::write_tree(&s.cfg.dir, tree.entries());
+    }
+    lock(s).tree = tree;
 }
 
 fn write_heartbeat(cfg: &HostConfig) {
@@ -329,7 +391,16 @@ fn stop_child(s: &Shared, grace_ms: u32) {
     // Note the tree before signalling: once the child dies its descendants are
     // reparented to init and can no longer be found by parent pid, and one that
     // moved to its own process group is not reached by the group signal.
-    let mut tree = process::TreeSnapshot::take(pg, &[]);
+    // A child that has already exited is not looked up again: its pid may name another process.
+    let (exited, recorded) = {
+        let g = lock(s);
+        (g.exit.is_some(), g.tree.clone())
+    };
+    let mut tree = if exited {
+        recorded
+    } else {
+        process::TreeSnapshot::take(pg, &[])
+    };
     let _ = process::signal_group(pg, Signal::Term);
     tree.signal(Signal::Term);
     let deadline = Instant::now() + Duration::from_millis(u64::from(grace_ms));
@@ -356,8 +427,6 @@ fn stop_child(s: &Shared, grace_ms: u32) {
 }
 
 fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
-    // BSD and macOS let an accepted socket inherit the listener's O_NONBLOCK.
-    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let version = match protocol::read_frame(&mut stream)? {
         Frame::Hello { min, max, .. } => match protocol::negotiate(min, max) {
@@ -387,7 +456,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
     stream.set_read_timeout(None)?;
     let mut rd = stream.try_clone()?;
     let (tx, rx) = channel::<u64>();
-    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
     {
         let s = s.clone();
         let closed = closed.clone();
@@ -408,7 +477,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
                     _ => break,
                 }
             }
-            closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
             s.cv.notify_all();
         });
     }
@@ -437,7 +506,7 @@ fn serve(mut stream: UnixStream, s: &Arc<Shared>) -> Result<(), ProtoError> {
         // Decide what to send under the lock, send outside it.
         let mut g = lock(s);
         let next = loop {
-            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+            if closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
             if g.size > off {

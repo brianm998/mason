@@ -108,10 +108,7 @@ fn base_commit(s: &Scratch, date: Option<&str>) -> String {
 
 fn tip(d: &Arc<Daemon>) -> String {
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 fn debt(d: &Arc<Daemon>, t: TaskId, scope: &str) -> u64 {

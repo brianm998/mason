@@ -174,7 +174,14 @@ fn land_now_keeps_results_and_runs_only_the_missing_minimum() {
     // The green regression run is kept; only the own test was missing.
     assert_eq!(count(&p.log, "regression"), 1, "{:?}", lines(&p.log));
     assert_eq!(named(&p.log), vec!["added_one"]);
-    assert_eq!(count(&p.log, "alpha"), 1, "{:?}", lines(&p.log));
+    // The landing ran `alpha` once, in its own checkout: the run Land now stopped. What it
+    // stopped is owed after the merge and runs from other checkouts whenever their threads get
+    // to it, so a count of every run would depend on when the log is read.
+    let by_landing = lines(&p.log)
+        .iter()
+        .filter(|l| l.starts_with("alpha-in scratch-b"))
+        .count();
+    assert_eq!(by_landing, 1, "{:?}", lines(&p.log));
 }
 
 #[test]
