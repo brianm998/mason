@@ -51,7 +51,8 @@ git add -A; git -c user.name=t -c user.email=t@t commit -qm "prove MASON works"
 SH
 turn='[{"sh": "sh '"$root"'/agent.sh"}, {"call": {"tool": "submit_change", "args": {"summary": "added the file", "head": "$HEAD"}}}]'
 echo '{"steps": {"develop": ['"$turn,$turn,$turn"']}}' > "$root/script.json"
-printf '#!/bin/sh\nFAKE_CLAUDE_SCRIPT=%s exec %s "$@"\n' "$root/script.json" "$bin/fake-claude" > "$root/claude"
+# Both paths are quoted: the checkout's path may hold a space.
+printf '#!/bin/sh\nFAKE_CLAUDE_SCRIPT="%s" exec "%s" "$@"\n' "$root/script.json" "$bin/fake-claude" > "$root/claude"
 chmod +x "$root/claude"
 
 # masond is already running and has never heard of either project.
@@ -80,12 +81,12 @@ id=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
 [ -n "$id" ] || fail "no proof task was filed"
 echo "$out" | grep -q 'Monitor:' || fail "no word on the monitor"
 echo "$out" | grep -q 'Where to change what you chose' || fail "no summary of where choices live"
-# What the develop step said: task show's JSON and the run's files, for a failure.
+# Why the develop step failed: its exit code and what its process wrote, from the step host.
 why() {
-  echo "--- why the task failed" >&2
-  m second task show "$id" --json >&2 || true
-  find "$root/d/t" "$root/d/h" -type f \( -name '*.log' -o -name '*.jsonl' -o -name '*.txt' -o -name '*.kv' -o -name '*.json' -o -name 'stderr*' \) 2>/dev/null |
-    while IFS= read -r f; do echo "--- ${f#"$root"/}" >&2; tail -n 15 "$f" | cut -c1-600 >&2; done
+  for f in "$root"/d/h/*/exit.kv "$root"/d/h/*/journal; do
+    [ -f "$f" ] || continue
+    echo "--- ${f#"$root"/}" >&2; tail -n 15 "$f" | cut -c1-600 >&2
+  done
 }
 end=$((SECONDS + 240)); state=""
 until [ "$state" = landed ]; do

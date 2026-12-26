@@ -79,6 +79,20 @@ fn a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on() {
     w.d.landing().set_draining(false);
 }
 
+/// Not a test of its own: exit script s675 runs it with `MASON_S675_HOLD` set and kills it with
+/// SIGKILL while the blocking world is live. Without the variable it does nothing.
+#[test]
+fn a_held_world_waits_to_be_killed() {
+    if std::env::var_os("MASON_S675_HOLD").is_none() {
+        return;
+    }
+    let (w, _never) = blocked_world();
+    w.task("one", &[("x/one.txt", "1")]);
+    running(&w);
+    // Ends a run whose script lost it; the script kills it long before.
+    std::thread::sleep(Duration::from_secs(1800));
+}
+
 #[test]
 fn a_failed_takeover_lets_landing_resume() {
     let w = world(LANDING, &[]);
