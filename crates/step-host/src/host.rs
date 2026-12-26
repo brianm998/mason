@@ -22,6 +22,34 @@ use std::time::{Duration, Instant};
 /// Longest socket path we accept (macOS limits `sun_path` to 104 bytes).
 pub const MAX_SOCK_PATH: usize = 100;
 
+/// Where the host whose directory is `dir` (`<root>/<id>`) listens. Every binder and every
+/// client asks here, so it depends on nothing but the path: a restarted or newer daemon finds the
+/// same socket. It is `<dir>/sock`; when that is over [`MAX_SOCK_PATH`] (a long id), it is
+/// `<root>/.s<16 hex digits>`, a hash of the id, so its length does not grow with the id. When
+/// not even that fits, `<dir>/sock` is returned for [`check_sock_path`] to refuse.
+pub fn sock_path(dir: &Path) -> PathBuf {
+    let plain = dir.join("sock");
+    if plain.as_os_str().len() <= MAX_SOCK_PATH {
+        return plain;
+    }
+    let (Some(root), Some(id)) = (dir.parent(), dir.file_name()) else {
+        return plain;
+    };
+    // FNV-1a, written out: `DefaultHasher` may change with the toolchain, and this may not.
+    let hash = id
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let short = root.join(format!(".s{hash:016x}"));
+    if short.as_os_str().len() <= MAX_SOCK_PATH {
+        short
+    } else {
+        plain
+    }
+}
+
 /// How often a host looks at its step's process tree and records it.
 const TREE_EVERY: Duration = Duration::from_secs(2);
 
@@ -119,7 +147,7 @@ pub fn run_reading(
     accepted: fn(),
 ) -> io::Result<()> {
     fs::create_dir_all(&cfg.dir)?;
-    let sock_path = cfg.dir.join("sock");
+    let sock_path = sock_path(&cfg.dir);
     check_sock_path(&sock_path)?;
     let journal_path = cfg.dir.join("journal");
     let journal = OpenOptions::new()
