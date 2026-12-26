@@ -1106,7 +1106,9 @@ pub fn select_budgeted(
 /// [`crate::covtext::residue_only_new_items`]) selects no test by itself, where otherwise it
 /// selects every test that ran any function of the file. And a directory target reached only by
 /// edits of its own existing modules runs those modules and the ones that use them, without its
-/// pending, stale and never-measured tests (decision 3675). The landing batch asks without it.
+/// pending, stale and never-measured tests (decision 3675). Elsewhere a stale test, one that ran
+/// code changed since the map was made, is judged by the coverage last measured for it: it runs
+/// only when the change reaches that (decision 3675, amended). The landing batch asks without it.
 #[allow(clippy::too_many_arguments)]
 pub fn select_with(
     pkgs: &[Pkg],
@@ -1201,6 +1203,9 @@ pub(crate) fn select_inner(
     // Per binary, the bare names of the tests those edits added or changed: as substring
     // filters they would match other modules' tests too, and the module filter holds them.
     let mut own_tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Binaries that a changed function without any recorded coverage can reach: which tests run
+    // it is not known, so their stale tests run (see the stale rule below).
+    let mut unrecorded: BTreeSet<String> = BTreeSet::new();
     for path in changed {
         if ignorable(path) && !map_knows(cov, path) {
             continue;
@@ -1411,6 +1416,18 @@ pub(crate) fn select_inner(
                     .collect()
             })
             .unwrap_or_default();
+        // A function the base already had and the map does not know was added since the map, or
+        // no test ran it then. (A test function runs by its own name.)
+        if let (Some(ch), Old::Text(t)) = (&change, &before) {
+            let had = crate::covtext::fn_hashes(t);
+            if ch.fns.iter().any(|n| {
+                had.contains_key(n)
+                    && !ch.tests.contains(n)
+                    && !c.fn_hashes.contains_key(&crate::covmap::fn_key(path, n))
+            }) {
+                unrecorded.extend(candidates.iter().map(|b| b.1.clone()));
+            }
+        }
         // A change outside the functions that comes to named items picks the tests that ran code
         // naming them, where it would pick every test that ran any function of the file.
         let mut item_keys: Option<(BTreeSet<String>, String)> = None;
@@ -1620,8 +1637,9 @@ pub(crate) fn select_inner(
         }
     }
     // What the map cannot vouch for runs along with whatever it picks in a binary: tests it
-    // listed but did not finish measuring, and tests whose own text differs from the one it
-    // measured.
+    // listed but did not finish measuring, and tests that ran code changed since. A task's own
+    // checks (`fine`) judge the latter by their last known coverage, which the picks above used:
+    // on a busy base nearly every test is stale within one landing. The landing batch runs them.
     if let Some(c) = cov {
         let cur = crate::covmap::Current::new(read);
         for (_, id, _) in &all_bins {
@@ -1650,7 +1668,9 @@ pub(crate) fn select_inner(
             a.names.extend(pending);
             a.because("tests the map did not finish measuring", fresh);
             let mut stale: Vec<String> = vec![];
-            if c.legacy() {
+            if fine && !c.legacy() && !unrecorded.contains(id) {
+                // Last known coverage stands.
+            } else if c.legacy() {
                 stale.extend(legacy_stale(c, id, pkgs, &dirs));
             } else {
                 for name in c.tests_of_bin(id) {
@@ -2641,6 +2661,43 @@ mod tests {
                 "fine={fine}"
             );
         }
+    }
+
+    #[test]
+    fn a_stale_test_runs_for_a_task_only_when_its_last_coverage_reaches_the_change() {
+        const SHAPES: &str = "crates/leaf/src/shapes.rs";
+        let mut fx = Fx::new();
+        let map = fx.map();
+        // Since the map, the base changed `zzz` (so its test is stale) and gained `later`.
+        let other = "crates/leaf/src/other_mod.rs";
+        let landed = fx.base[other].replacen("fn zzz() {", "fn zzz() {\n    let _ = 3;", 1);
+        assert_ne!(landed, fx.base[other]);
+        let shapes = format!("{}fn later() {{\n    1;\n}}\n", fx.base[SHAPES]);
+        for (p, t) in [(other, &landed), (SHAPES, &shapes)] {
+            fx.base.insert(p.into(), t.clone());
+            fx.files.insert(p.into(), t.clone());
+        }
+        let area = "-p leaf --lib -- shapes::tests::area_works";
+        let lib = |fx: &Fx, fine: bool| -> Vec<String> {
+            let mut l = fx.lines_fine(&[SHAPES], Some(&map), fine);
+            l.retain(|l| l.contains("-p leaf --lib") || l == "-p leaf");
+            l
+        };
+        // The task changes `area`: its checks leave the stale test out, the landing batch does not.
+        fx.edit(SHAPES, &shapes.replace("    1\n", "    5\n"));
+        assert_eq!(lib(&fx, true), [area]);
+        let strict = lib(&fx, false);
+        assert_ne!(strict, [area], "landing also runs the stale test");
+        // The task also changes `later`, whose coverage nobody measured: the checks are strict too.
+        fx.edit(
+            SHAPES,
+            &shapes.replace("    1\n", "    5\n").replace("    1;", "    11;"),
+        );
+        assert_eq!(lib(&fx, true), strict);
+        // The task changes `zzz` itself: its stale test runs by the coverage last measured.
+        fx.edit(other, &landed.replace("let _ = 3", "let _ = 4"));
+        let own = fx.lines_fine(&[other], Some(&map), true);
+        assert!(own.iter().any(|l| l.contains("zzz_works")), "{own:?}");
     }
 
     #[test]
