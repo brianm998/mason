@@ -52,6 +52,11 @@ public enum LandingCards {
         return (busy, waiting)
     }
 
+    /// "develop red at 0123456789: 2 tests (fix #7, #9)" (#3572), or nil when nothing is known red.
+    public static func developRed(_ c: Mason_V1_ProjectLanding) -> String? {
+        c.developRed.isEmpty ? nil : c.developRed
+    }
+
     // MARK: masond update drain (#2048)
 
     /// The card header's "not forming: held for the masond update (since 18:48)", or nil when
