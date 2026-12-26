@@ -1412,24 +1412,32 @@ pub fn record_slowdown(
     let now = now_ms();
     let card_args = a.clone();
     let task = f.task;
+    // The files are written inside the row's write, so no reader finds the pending card
+    // before `facts.json` and `answer.json` are whole.
+    let diagnoses = d.cfg.data_dir.join("diagnoses");
+    let facts = facts.clone();
+    // The row keeps the facts text, which the card's page shows; `answer.json` leaves it to
+    // `facts.json`.
+    let args = a.to_string();
+    if let Some(o) = a.as_object_mut() {
+        o.remove("facts");
+    }
     let id = d
         .store
         .add_diagnosis_with_card(
             task,
             &verdict,
-            &a.to_string(),
+            &args,
             "pending",
             (now, f.at),
-            move |id| crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string()),
+            move |id| {
+                let dir = diagnoses.join(id.to_string());
+                save_json(&dir, "facts.json", &facts);
+                save_json(&dir, "answer.json", &a);
+                crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
+            },
         )
         .ok()?;
-    let dir = diagnosis_dir(d, id);
-    save_json(&dir, "facts.json", facts);
-    if let Some(o) = a.as_object_mut() {
-        // The facts text is in facts.json; the answer is the card as submitted and stored.
-        o.remove("facts");
-    }
-    save_json(&dir, "answer.json", &a);
     d.poke();
     Some(id)
 }

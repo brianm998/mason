@@ -39,7 +39,7 @@ category = "landing"
 
 [suite.full]
 command = "echo RAN-FULL >> $EV; echo 'test full ... ok'"
-rerun = "echo RAN-FILTERED {tests} >> $EV; echo 'test filtered ... ok'"
+rerun = "echo RAN-FILTERED --exact {tests} >> $EV; echo 'test filtered ... ok'"
 parser = "regex"
 pass_regex = '^test (.+) \.\.\. ok$'
 fail_regex = '^test (.+) \.\.\. FAILED$'
@@ -52,6 +52,9 @@ when = ["development", "test_step"]
 [impact]
 "crates/**" = ["full"]
 "#;
+
+const LIB: &str =
+    "#[test]\nfn real_one() {}\nmod inner {\n    #[test]\n    fn nested_one() {}\n}\n";
 
 const COMMIT: &str = "git add -A && git -c user.name=t -c user.email=t@t commit -qm change";
 
@@ -71,7 +74,7 @@ fn run(filters: &[&str]) -> Vec<String> {
     s.push_files(
         &[
             (".mason/mason.toml", def.as_str()),
-            ("crates/a/src/lib.rs", "#[test]\nfn real_one() {}\n"),
+            ("crates/a/src/lib.rs", LIB),
         ],
         "project setup",
     );
@@ -102,4 +105,22 @@ fn a_filter_that_names_no_test_never_starts_the_filtered_run() {
 fn a_filter_that_names_a_test_still_runs() {
     let ev = run(&["real_one"]);
     assert!(ev.iter().any(|e| e.starts_with("RAN-FILTERED")), "{ev:?}");
+}
+
+/// #3846: `--exact` matches only a full test path, so a bare name runs without it.
+#[test]
+fn a_bare_name_is_not_run_with_exact() {
+    let filtered = |filter: &str| {
+        run(&[filter])
+            .into_iter()
+            .find(|e| e.starts_with("RAN-FILTERED"))
+            .expect("the filtered run")
+    };
+    let bare = filtered("nested_one");
+    assert!(
+        !bare.contains("--exact") && bare.ends_with(" nested_one"),
+        "{bare}"
+    );
+    let full = filtered("inner::nested_one");
+    assert!(full.ends_with("--exact inner::nested_one"), "{full}");
 }
