@@ -9180,7 +9180,8 @@ impl Store {
     /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
     /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
     /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
-    /// error and project the entry lacks.
+    /// error and project the entry lacks. An owner or flaky quarantine that has expired excuses
+    /// nothing, so it counts as absent and the new entry replaces it (decision 3718).
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_seen_red_with(
         &self,
@@ -9202,6 +9203,10 @@ impl Store {
             project.to_string(),
         );
         let written = self.write(move |c| {
+            c.execute(
+                "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
+                params![s, t, now_ms as i64],
+            )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
                  first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
