@@ -182,11 +182,13 @@ pub fn ci(p: &ProjectCfg) -> Result<Option<Ci>, String> {
                     trigger,
                     status,
                     cancel,
+                    rerun,
                     cwd,
                 } => Arc::new(CommandCi {
                     trigger: trigger.clone(),
                     status: status.clone(),
                     cancel: cancel.clone(),
+                    rerun: rerun.clone(),
                     cwd: cwd.clone(),
                 }),
             };

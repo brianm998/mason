@@ -6,7 +6,10 @@
 //! them (a `workflow_dispatch` of each, or nothing when the tag push the workflows listen to
 //! is the start), then finds each workflow's run by **file, `head_sha`, tag ref and start
 //! time**, never by the tag name alone: a reused tag name would otherwise latch onto an old
-//! red run. Jobs and steps are mapped onto the release steps through the train's table;
+//! red run. Only a run of the train's own trigger is followed (task 3735): a
+//! `workflow_dispatch` run for a dispatched train, a `push` run for a tag-fired one. A
+//! workflow that keeps both triggers also has a run of the other kind, which says nothing
+//! about the build. Jobs and steps are mapped onto the release steps through the train's table;
 //! `::release-step` lines in a finished job's log are read for display only and decide
 //! nothing. Required workflows decide the evidence, best-effort ones only add warnings.
 //!
@@ -269,20 +272,36 @@ impl GitHubRelease {
         }
     }
 
-    /// The run of each workflow of the train for this build: on the tag, at the sha, created
-    /// no earlier than the start (less the slack). The newest such run.
+    /// The event of the runs that are this train's builds.
+    fn event(&self) -> &'static str {
+        if self.train.dispatch {
+            "workflow_dispatch"
+        } else {
+            "push"
+        }
+    }
+
+    /// Every run of `file` for this build, newest first: on the tag, at the sha, created no
+    /// earlier than the start (less the slack), started by the tag push or by a dispatch.
+    fn runs_of(&self, file: &str, r: &Run) -> Result<Vec<WorkflowRun>, ApiError> {
+        let mut runs = self.gh.workflow_file_runs(file, &r.tag)?;
+        runs.retain(|x| {
+            x.sha == r.sha
+                && matches!(x.event.as_str(), "push" | "workflow_dispatch")
+                && x.created_ms + SLACK_MS >= r.since_ms
+        });
+        Ok(runs)
+    }
+
+    /// The run of each workflow of the train for this build: the newest of [`Self::runs_of`]
+    /// with the train's event. A run of the other event is not seen.
     fn seen(&self, r: &Run) -> Result<Vec<Seen>, ApiError> {
         let mut out = vec![];
         for wf in &self.train.workflows {
             let run = self
-                .gh
-                .workflow_file_runs(&wf.file, &r.tag)?
+                .runs_of(&wf.file, r)?
                 .into_iter()
-                .find(|x| {
-                    x.sha == r.sha
-                        && matches!(x.event.as_str(), "push" | "workflow_dispatch")
-                        && x.created_ms + SLACK_MS >= r.since_ms
-                });
+                .find(|x| x.event == self.event());
             let jobs = match &run {
                 Some(x) => self.gh.remote_run_jobs(x.id)?,
                 None => vec![],
@@ -349,7 +368,7 @@ impl GitHubRelease {
         let Some(text) = self.gh.job_annotations(job) else {
             return false;
         };
-        let is = text.to_lowercase().contains("not acquired by runner");
+        let is = crate::ci_infra::not_acquired(&text);
         if let Ok(mut c) = self.unacquired.lock() {
             c.insert(job, is);
         }
@@ -374,6 +393,37 @@ impl GitHubRelease {
         )
     }
 
+    /// The jobs of a run that did not succeed or skip, as the runner judges them.
+    fn failed_of(&self, s: &Seen) -> Vec<FailedJob> {
+        let mut failed: Vec<FailedJob> = s
+            .jobs
+            .iter()
+            .filter(|j| Self::unsuccessful(j))
+            .map(|j| FailedJob {
+                name: j.name.clone(),
+                infra: self.reason_of(j),
+                fills_draft: self.train.step_of(&j.name) == Some("draft"),
+            })
+            .collect();
+        // A rerun also runs the dependants of a failed job: after a destination upload ran in
+        // this run, the draft job is not taken for a mere consequence.
+        if failed.iter().any(|j| j.fills_draft) && self.destination_ran(&s.jobs) {
+            failed.iter_mut().for_each(|j| j.fills_draft = false);
+        }
+        failed
+    }
+
+    /// A job a runner took started a destination upload.
+    fn destination_ran(&self, jobs: &[ActionJob]) -> bool {
+        jobs.iter()
+            .filter(|j| self.reason_of(j).as_deref() != Some(NEVER_GOT_A_RUNNER))
+            .any(|j| {
+                self.items(std::slice::from_ref(j))
+                    .iter()
+                    .any(|i| i.step.starts_with("destinations") && i.started)
+            })
+    }
+
     /// How a workflow's run ended. One GitHub calls `cancelled` only because no runner took its
     /// jobs did not end by anyone's cancel: it failed.
     fn end_of_seen(&self, s: &Seen) -> Option<RunEnd> {
@@ -381,9 +431,7 @@ impl GitHubRelease {
         if end != RunEnd::Cancelled {
             return Some(end);
         }
-        let mut failed = s.jobs.iter().filter(|j| Self::unsuccessful(j)).peekable();
-        let runnerless = failed.peek().is_some()
-            && failed.all(|j| self.reason_of(j).as_deref() == Some(NEVER_GOT_A_RUNNER));
+        let runnerless = only_for_want_of_a_runner(&self.failed_of(s));
         Some(if runnerless { RunEnd::Failed } else { end })
     }
 
@@ -783,6 +831,39 @@ impl ReleaseProvider for GitHubRelease {
         Ok(out)
     }
 
+    fn check_step_names(&self, workflows: &[(String, String)]) -> Option<NameCheck> {
+        Some(crate::workflow_names::check(&self.train, workflows))
+    }
+
+    fn draft_unseen(&self, run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        let seen = self.seen(&Run::parse(run)?)?;
+        let is_draft = |i: &Item| i.step == "draft";
+        if seen
+            .iter()
+            .filter(|s| s.wf.required)
+            .any(|s| self.items(&s.jobs).iter().any(is_draft))
+        {
+            return Ok(None);
+        }
+        let mapped = self
+            .train
+            .steps
+            .iter()
+            .filter(|(_, v)| v == "draft")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let jobs = seen
+            .iter()
+            .flat_map(|s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+                    .map(|j| format!("{} / {}", s.wf.file, j.name))
+            })
+            .collect();
+        Ok(Some(DraftUnseen { mapped, jobs }))
+    }
+
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
         let r = Run::parse(run)?;
         Ok(self.evidence_of(&self.seen(&r)?))
@@ -795,17 +876,12 @@ impl ReleaseProvider for GitHubRelease {
             let Some(x) = &s.run else { continue };
             let mut failed = vec![];
             if Self::end_of(x).is_some_and(|e| e != RunEnd::Succeeded) {
-                for j in s.jobs.iter().filter(|j| Self::unsuccessful(j)) {
-                    failed.push(FailedJob {
-                        name: j.name.clone(),
-                        infra: self.reason_of(j),
-                    });
-                }
+                failed = self.failed_of(&s);
                 // A run that failed with no failed job is not one to rerun.
                 if failed.is_empty() {
                     failed.push(FailedJob {
                         name: s.wf.file.clone(),
-                        infra: None,
+                        ..FailedJob::default()
                     });
                 }
             }
@@ -819,35 +895,65 @@ impl ReleaseProvider for GitHubRelease {
     }
 
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
+        let done = self.rerun_reporting(run)?;
+        match done.refused.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(done.run),
+        }
+    }
+
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
         let r = Run::parse(run)?;
+        let mut accepted = false;
+        let mut refused = vec![];
         for s in self.seen(&r)? {
-            if self.end_of_seen(&s) == Some(RunEnd::Failed) {
-                if let Some(x) = &s.run {
-                    self.gh.rerun_failed(x.id)?;
-                }
+            if self.end_of_seen(&s) != Some(RunEnd::Failed) {
+                continue;
+            }
+            let Some(x) = &s.run else { continue };
+            match self.gh.rerun_failed(x.id) {
+                Ok(()) => accepted = true,
+                // One is running already: the others are still asked for, and this is told.
+                Err(e) if accepted => refused.push((s.wf.file.clone(), e)),
+                Err(e) => return Err(e),
             }
         }
-        Ok(run.clone())
+        Ok(Rerun {
+            run: run.clone(),
+            accepted,
+            refused,
+        })
     }
 
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError> {
         let r = Run::parse(run)?;
         let mut any = false;
-        for s in self.seen(&r)? {
-            if let Some(x) = s.run.filter(|x| x.status != "completed") {
-                self.gh.cancel_run(x.id)?;
-                any = true;
+        let mut failed = None;
+        // Every unfinished run of the build, the other event's too: a tag push run of a
+        // dispatched train must not be left going. One that cannot be cancelled (it ended
+        // meanwhile) does not keep the others running.
+        for w in &self.train.workflows {
+            for x in self.runs_of(&w.file, &r)? {
+                if x.status == "completed" {
+                    continue;
+                }
+                match self.gh.cancel_run(x.id) {
+                    Ok(()) => any = true,
+                    Err(e) => failed = failed.or(Some(e)),
+                }
             }
         }
-        Ok(any)
+        failed.map_or(Ok(any), Err)
     }
 
-    /// The newest run of any train workflow on the tag. It has no start time to go by, so a
-    /// reused tag can still be answered with an old run: the caller holds the sha.
+    /// The newest run of the train's event of any train workflow on the tag. It has no start
+    /// time to go by, so a reused tag can still be answered with an old run: the caller holds
+    /// the sha.
     fn resume(&self, tag: &str) -> Result<Option<RunRef>, ApiError> {
         let mut newest: Option<WorkflowRun> = None;
         for w in &self.train.workflows {
-            if let Some(x) = self.gh.workflow_file_runs(&w.file, tag)?.into_iter().next() {
+            let runs = self.gh.workflow_file_runs(&w.file, tag)?;
+            if let Some(x) = runs.into_iter().find(|x| x.event == self.event()) {
                 if newest.as_ref().is_none_or(|n| x.id > n.id) {
                     newest = Some(x);
                 }
@@ -958,10 +1064,12 @@ impl ReleaseProvider for GitHubRelease {
                     sha: sha.into(),
                     since_ms: 0,
                 };
-                if self.seen(&run)?.iter().any(|s| s.run.is_some()) {
-                    return Err(invalid(format!(
-                        "a run of {tag} exists: its draft is not deleted as never started"
-                    )));
+                for w in &self.train.workflows {
+                    if !self.runs_of(&w.file, &run)?.is_empty() {
+                        return Err(invalid(format!(
+                            "a run of {tag} exists: its draft is not deleted as never started"
+                        )));
+                    }
                 }
             }
         }

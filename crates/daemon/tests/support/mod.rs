@@ -9,6 +9,8 @@ pub mod lw;
 pub mod release_fake;
 #[cfg(unix)]
 pub mod slots;
+#[cfg(unix)]
+pub mod template;
 
 /// Milliseconds of each network-retry wait, for in-process and subprocess daemons alike.
 pub const TEST_NETWORK_BACKOFF_MS: u64 = 20;
@@ -105,7 +107,9 @@ pub fn helper_path(target: &Path, name: &str, built: bool) -> Result<Option<Path
 /// The variables to drop from a nested `cargo`, given the names of the current environment.
 /// Cargo and `scripts/test-shard.py` set these for a test binary; `ring`'s build script declares
 /// `rerun-if-env-changed` for `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, so a nested build that
-/// kept them reruns it and rebuilds rustls and everything above it. `CARGO`, `CARGO_HOME`,
+/// kept them reruns it and rebuilds rustls and everything above it. It watches `OUT_DIR` too, which
+/// cargo sets for the tests of a package with a build script (`mason-daemon`): a nested build that
+/// kept it leaves the next cargo call, which has none, to rebuild again. `CARGO`, `CARGO_HOME`,
 /// `CARGO_TARGET_DIR`, `CARGO_BUILD_*` and the like are kept: the nested build needs them.
 /// A copy lives in `crates/adapters/tests/common/mod.rs`; keep the two in step.
 pub fn nested_cargo_env_removals<I, S>(names: I) -> Vec<String>
@@ -125,6 +129,7 @@ where
                     | "CARGO_PRIMARY_PACKAGE"
                     | "CARGO_TARGET_TMPDIR"
                     | "RUSTC_BOOTSTRAP"
+                    | "OUT_DIR"
             ) || n.starts_with("CARGO_PKG_")
                 || n.starts_with("CARGO_BIN_")
         })
@@ -200,6 +205,9 @@ pub struct Scratch {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub script: PathBuf,
+    /// The starting repositories this world's were copied from.
+    #[cfg(unix)]
+    seed: Arc<template::Snapshot>,
     daemons: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>>,
     /// Held for as long as this scratch world lives (declared last, so released last).
     _slot: Option<Slot>,
@@ -310,7 +318,44 @@ pub const TASK_SCRIPT_COMMIT: &str = "echo hello > hello.txt && echo task > uniq
 pub const UNIQUE_COMMIT: &str = TASK_SCRIPT_COMMIT;
 
 pub fn sh(cwd: &Path, args: &[&str]) -> String {
+    git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The repositories a scratch world starts with, made by git under `root`: a bare `o.git`
+/// and its clone `repo`, one commit on `main`, fetched, the clone on another branch.
+fn make_starting_repos(root: &Path) {
+    let origin = root.join("o.git");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&origin).unwrap();
+    sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+    sh(root, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
+    sh(&repo, &["checkout", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README"), "scratch\n").unwrap();
+    sh(&repo, &["add", "-A"]);
+    sh(&repo, &["commit", "-q", "-m", "init"]);
+    sh(&repo, &["push", "-q", "origin", "main"]);
+    // As a daemon's first fetch leaves it (see [`Scratch::prefetch`]).
+    sh(&repo, &["fetch", "-q", "--prune", "origin"]);
+    // The owner's checkout sits on another branch, as it would while MASON works.
+    sh(&repo, &["checkout", "-q", "-b", "owner-work"]);
+}
+
+/// [`make_starting_repos`], run once for many worlds.
+#[cfg(unix)]
+fn starting_repos() -> Arc<template::Snapshot> {
+    static MADE: template::Cache = template::Cache::new();
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    MADE.get("").unwrap_or_else(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("mason-test-repos-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        make_starting_repos(&root);
+        MADE.put("", template::Snapshot::read(&root, &["o.git", "repo"]))
+    })
 }
 
 impl Drop for Scratch {
@@ -740,13 +785,15 @@ pub mod orphans {
             if !dead.contains(&root) || p.pid <= 1 || p.pid == me {
                 continue;
             }
+            // Only a group the process leads is killed whole. A test daemon runs in its job's
+            // group, led by the `sh` of another job's whole test run on the same machine.
             for c in table.iter().filter(|c| c.ppid == p.pid) {
-                if c.pgid > 1 && c.pgid != my_group {
+                if c.pgid == c.pid && c.pgid != my_group {
                     let _ = killpg(Pid::from_raw(c.pgid), Signal::SIGKILL);
                 }
                 let _ = kill(Pid::from_raw(c.pid), Signal::SIGKILL);
             }
-            if p.pgid > 1 && p.pgid != my_group {
+            if p.pgid == p.pid && p.pgid != my_group {
                 let _ = killpg(Pid::from_raw(p.pgid), Signal::SIGKILL);
             }
             let _ = kill(Pid::from_raw(p.pid), Signal::SIGKILL);
@@ -813,16 +860,14 @@ impl Scratch {
         let origin = r.join("o.git");
         let repo = r.join("repo");
         let git_started = Instant::now();
-        std::fs::create_dir_all(&origin).unwrap();
-        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
-        sh(&r, &["clone", "-q", origin.to_str().unwrap(), "repo"]);
-        sh(&repo, &["checkout", "-q", "-b", "main"]);
-        std::fs::write(repo.join("README"), "scratch\n").unwrap();
-        sh(&repo, &["add", "-A"]);
-        sh(&repo, &["commit", "-q", "-m", "init"]);
-        sh(&repo, &["push", "-q", "origin", "main"]);
-        // The owner's checkout sits on another branch, as it would while MASON works.
-        sh(&repo, &["checkout", "-q", "-b", "owner-work"]);
+        #[cfg(unix)]
+        let seed = {
+            let seed = starting_repos();
+            seed.write(&r);
+            seed
+        };
+        #[cfg(not(unix))]
+        make_starting_repos(&r);
         report_phase("git", git_started.elapsed().as_millis());
 
         let config_dir = r.join("c");
@@ -836,6 +881,8 @@ impl Scratch {
             config_dir,
             data_dir: r.join("d"),
             script: script_path,
+            #[cfg(unix)]
+            seed,
             daemons: Default::default(),
             _slot: slot,
             _owner: owner,
@@ -890,12 +937,18 @@ impl Scratch {
         // A batch held for want of a network looks again after this long (15 s in production);
         // tests that hold one would wait it out (#2890).
         c.network_probe = Duration::from_millis(200);
+        // A push that meets no network is tried again after this long (30 s in production).
+        c.outage_step = Duration::from_millis(200);
         c
     }
 
     /// What a daemon that ran before would already have fetched: startup reads the
     /// remote-tracking refs as they are and does no network (the watcher fetches).
     pub fn prefetch(&self) {
+        #[cfg(unix)]
+        if template::fetched_already(&self.repo, &self.origin) {
+            return;
+        }
         // Only a remote on this disk: a test that points origin at a network
         // address (a silent listener) means to leave it unanswered.
         let url = git::run(&self.repo, &["config", "remote.origin.url"])
@@ -921,6 +974,7 @@ impl Scratch {
         self.prefetch();
         let mut c = self.config();
         f(&mut c);
+        git::keep_global_config();
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
@@ -938,6 +992,32 @@ impl Scratch {
     /// Commit files to the remote's `main`, as somebody else would (a landed
     /// change to `.mason/`, a new source file, ...), without touching our clone.
     pub fn push_files(&self, files: &[(&str, &str)], msg: &str) {
+        // The first push to an untouched origin does the same whoever makes it: one is
+        // made by git, and the others get its files. Anything a test has changed first (a
+        // hook, a branch, a running daemon) takes git's way.
+        #[cfg(unix)]
+        {
+            static MADE: template::Cache = template::Cache::new();
+            let root = self.repo.parent().unwrap();
+            let untouched = !root.join("pusher").exists()
+                && self.daemons.lock().unwrap().is_empty()
+                && self.seed.unchanged(root, "o.git");
+            if untouched {
+                let key = format!("{} {msg:?} {files:?}", self.seed.id);
+                match MADE.get(&key) {
+                    Some(made) => made.write(root),
+                    None => {
+                        self.push_files_with_git(files, msg);
+                        MADE.put(&key, template::Snapshot::read(root, &["o.git", "pusher"]));
+                    }
+                }
+                return;
+            }
+        }
+        self.push_files_with_git(files, msg);
+    }
+
+    fn push_files_with_git(&self, files: &[(&str, &str)], msg: &str) {
         let dir = self.repo.parent().unwrap().join("pusher");
         if !dir.exists() {
             sh(
@@ -967,6 +1047,23 @@ impl Scratch {
             .map(String::from)
             .collect()
     }
+}
+
+/// The commit a full or `origin/...` ref of the clone at `repo` points at: read from its
+/// ref files, and asked of git only when they do not plainly say.
+pub fn tip_of(repo: &Path, name: &str) -> String {
+    #[cfg(unix)]
+    {
+        let full = match name.strip_prefix("origin/") {
+            Some(branch) => format!("refs/remotes/origin/{branch}"),
+            None => name.to_string(),
+        };
+        let read = template::read_ref(&repo.join(".git"), &full);
+        if let Some(id) = read.filter(|id| !id.starts_with("ref: ")) {
+            return id;
+        }
+    }
+    sh(repo, &["rev-parse", name])
 }
 
 /// Lifetime guard for an in-process daemon fixture with its own temporary directory.
@@ -1037,6 +1134,8 @@ const STEP_ENV: &[&str] = &[
     "MASON_EXIT_PASSES",
     "MASON_EXIT_REPEAT",
     "MASON_EXIT_SHARD",
+    "MASON_EXIT_JOBS",
+    "MASON_EXIT_ONLY",
     "MASON_EXIT_SCRIPT_LIMIT_S",
     "MASON_RUN_BUDGET_S",
     "MASON_RUN_BUDGET_MARGIN_S",

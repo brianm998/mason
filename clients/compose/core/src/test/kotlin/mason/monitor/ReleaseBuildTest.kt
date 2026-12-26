@@ -82,6 +82,12 @@ class ReleaseBuildTest {
         val c = ReleaseBuild.command(ReleaseBuild.Action.RerunFailedJobs, v).release!!
         assertEquals("retry", c.action)
         assertEquals("2", c.id)
+        val id = "act:release_retry:release/app/scratch/retry/2:7"
+        val refused = mason.v1.CommandResult(id = id, error = "GitHub refused the rerun: rate limited")
+        assertEquals(2L to "GitHub refused the rerun: rate limited", ReleaseBuild.retryReply(refused))
+        val done = mason.v1.CommandResult(id = id, ok = true, json = """{"note":"a new build, build 3"}""")
+        assertEquals(2L to "a new build, build 3", ReleaseBuild.retryReply(done))
+        assertNull(ReleaseBuild.retryReply(mason.v1.CommandResult(id = "release-start")))
         assertEquals("clear-failed", ReleaseBuild.command(ReleaseBuild.Action.ClearFailed, v).release!!.action)
         assertEquals("hi", ReleaseBuild.notesEdit(v, "hi").release!!.answer)
         assertEquals("force", ReleaseBuild.notesRegenerate(v, true).release!!.plan_action)

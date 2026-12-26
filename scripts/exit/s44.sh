@@ -32,7 +32,7 @@ gh_issues() {  # issue objects as arguments
   for i in "$@"; do out="$out$sep$i"; sep=","; done
   printf '%s]\n' "$out" > "$root/gh/issues.json.tmp"; mv "$root/gh/issues.json.tmp" "$root/gh/issues.json"
 }
-refresh() { m task refresh 0 >/dev/null; sleep 1; }  # task #0 is the owner's seed task
+refresh() { m task refresh 0 >/dev/null; }  # task #0 is the owner's seed task; the look is done when it returns
 self_line() { m self | grep '^self:'; }
 M='[{"name": "mason"}]'
 
@@ -87,6 +87,8 @@ per_week = 3
 kind = "github"
 api = "http://127.0.0.1:$port"
 repo = "o/r"
+# Who on the tracker is the owner: --owner is another name space.
+owner_logins = ["$owner"]
 token = "env:FAKE_GITHUB_TOKEN"
 interval_s = 300
 # Imports start proposed by default (since b14ad6a); the cap is on work taken in.

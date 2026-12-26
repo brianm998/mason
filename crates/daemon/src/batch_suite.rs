@@ -95,6 +95,139 @@ pub(crate) fn plan(
     });
 }
 
+/// Where a run that showed a batch's red ran (#3876): a rerun goes there first, and a pass
+/// somewhere else is recorded as such.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedHost {
+    pub kind: RedKind,
+    /// The node's name, "GitHub" or "this Mac".
+    pub name: String,
+    /// "macOS", "Linux", "Windows", or empty when the run did not say.
+    pub os: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedKind {
+    Node,
+    Github,
+    Mac,
+}
+
+impl RedHost {
+    /// Where a run ran, from its `ran on` text and the OS it reported.
+    pub fn of(ran_on: Option<&str>, platform: Option<&str>, node_os: Option<&str>) -> RedHost {
+        let text = ran_on.unwrap_or("ran on this Mac");
+        let name = host_of(text);
+        let kind = if text.contains("ran on node ") {
+            RedKind::Node
+        } else if name == "GitHub" {
+            RedKind::Github
+        } else {
+            RedKind::Mac
+        };
+        let os = match kind {
+            RedKind::Node => node_os.or(platform),
+            RedKind::Github => platform.or_else(|| {
+                let label = runner_of(text);
+                ["windows", "ubuntu", "linux", "macos"]
+                    .into_iter()
+                    .find(|p| label.starts_with(p))
+            }),
+            RedKind::Mac => Some("macOS"),
+        };
+        let os = os.unwrap_or_default().to_ascii_lowercase();
+        let os = if os.starts_with("windows") {
+            "Windows"
+        } else if os.starts_with("ubuntu") || os.starts_with("linux") {
+            "Linux"
+        } else if os.starts_with("mac") {
+            "macOS"
+        } else {
+            ""
+        };
+        RedHost {
+            kind,
+            name,
+            os: os.into(),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let kind = match self.kind {
+            RedKind::Node => "node",
+            RedKind::Github => "github",
+            RedKind::Mac => "mac",
+        };
+        serde_json::json!({"kind": kind, "name": self.name, "os": self.os}).to_string()
+    }
+
+    fn from_json(text: &str) -> Option<RedHost> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        Some(RedHost {
+            kind: match v["kind"].as_str()? {
+                "node" => RedKind::Node,
+                "github" => RedKind::Github,
+                "mac" => RedKind::Mac,
+                _ => return None,
+            },
+            name: v["name"].as_str()?.to_string(),
+            os: v["os"].as_str()?.to_string(),
+        })
+    }
+
+    /// "same" when `again` ran on this host and OS, else "other".
+    pub fn compare(&self, again: &RedHost) -> &'static str {
+        let os = self.os.is_empty() || again.os.is_empty() || self.os == again.os;
+        if self.kind == again.kind && self.name == again.name && os {
+            "same"
+        } else {
+            "other"
+        }
+    }
+}
+
+fn red_key(batch: u64, suite: &str) -> String {
+    format!("batch_red_host:{batch}:{suite}")
+}
+
+/// The host of the latest run of `suite` that showed batch `batch` a red.
+pub fn red_host(store: &Store, batch: u64, suite: &str) -> Option<RedHost> {
+    store
+        .read(|c| {
+            c.query_row(
+                "SELECT value FROM meta WHERE key=?1",
+                [red_key(batch, suite)],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .ok()
+        .and_then(|v| RedHost::from_json(&v))
+}
+
+pub fn set_red_host(store: &Store, batch: u64, suite: &str, host: &RedHost) {
+    let key = red_key(batch, suite);
+    let value = host.to_json();
+    if let Err(error) = store.write(move |c| {
+        c.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES (?1,?2)",
+            [key, value],
+        )?;
+        Ok(())
+    }) {
+        tracing::warn!(batch,%error,"could not save the host of a batch's red");
+    }
+}
+
+/// Where a suite's rerun was placed, and why, on its round's row.
+pub fn rerun_placed(store: &Store, round: &str, suite: &str, text: String) {
+    edit(store, round, suite, move |r| {
+        if !r.placed.is_empty() {
+            r.placed.push('\n');
+        }
+        r.placed.push_str(&format!("rerun: {text}"));
+    });
+}
+
 pub fn placed(d: &Daemon, project: &str, round: &str, suite: &str, place: &Place) {
     if crate::sweep::parse_batch_host_id(round).is_none() {
         return;
@@ -129,6 +262,27 @@ pub fn placed(d: &Daemon, project: &str, round: &str, suite: &str, place: &Place
     edit(&d.store, round, suite, move |r| r.placed = text);
 }
 
+/// Says of the batch's suite that the run `id`, queued on GitHub, also waits for `node` (#3885).
+pub(crate) fn also_waits(store: &Store, id: &str, suite: &str, node: &str) {
+    let Some(batch) = crate::sweep::parse_batch_host_id(id) else {
+        return;
+    };
+    // The run's id begins with its round's.
+    let Some(round) = read(store, batch)
+        .into_iter()
+        .filter(|r| r.suite == suite && id.starts_with(&format!("{}-", r.round)))
+        .map(|r| r.round)
+        .max_by_key(String::len)
+    else {
+        return;
+    };
+    let said = format!("also waiting for node {node}");
+    edit(store, &round, suite, move |r| {
+        let kept = r.placed.split("; also waiting for node ").next();
+        r.placed = format!("{}; {said}", kept.unwrap_or_default());
+    });
+}
+
 pub fn segment(
     store: &Store,
     round: &str,
@@ -142,35 +296,99 @@ pub fn segment(
     edit(store, round, suite, move |r| {
         let mut host = String::new();
         if let Some(text) = actual {
-            r.runner = runner_of(&text);
-            r.started_ms = crate::daemon::now_ms().saturating_sub(ms);
-            host = text
-                .strip_prefix("ran on node ")
-                .and_then(|s| s.split_whitespace().next())
-                .map(|s| s.trim_end_matches(',').to_string())
-                .unwrap_or_else(|| {
-                    if text.contains("GitHub") {
-                        "GitHub".into()
-                    } else {
-                        "this Mac".into()
-                    }
-                });
-            r.actual = format!("{text}; took {}", placetimes::span(ms));
+            host = ran(r, &text, ms);
         }
-        if let Some(prev) = r
-            .segments
-            .last_mut()
-            .filter(|s| phase == "wait" && s.phase == "wait")
-        {
-            prev.duration_ms = prev.duration_ms.saturating_add(ms);
-        } else {
-            r.segments.push(BatchSuiteSegment {
-                phase,
-                duration_ms: ms,
-                host,
-            });
+        push(r, phase, ms, host);
+    });
+}
+
+/// A batch's run of a suite, `span_ms` long (#3825). When the runner said both how long its
+/// command ran (`run_s`) and how long it built and ran (`total_s`), the build is a `build`
+/// segment and the rest a `run` segment: the two add up to `span_ms`. Else, and when the build
+/// does not fit in the span, the whole span is `run`: the split is never guessed.
+pub fn run_segments(
+    store: &Store,
+    round: &str,
+    suite: &str,
+    span_ms: u64,
+    run_s: Option<u64>,
+    total_s: Option<u64>,
+    ran_on: &str,
+) {
+    let build_ms = run_s
+        .zip(total_s)
+        .and_then(|(run, total)| total.checked_sub(run))
+        .map(|s| s.saturating_mul(1000))
+        .filter(|ms| *ms > 0 && *ms <= span_ms);
+    let ran_on = ran_on.to_owned();
+    edit(store, round, suite, move |r| {
+        let host = ran(r, &ran_on, span_ms);
+        if let Some(build) = build_ms {
+            push(r, "build".into(), build, host.clone());
+        }
+        push(r, "run".into(), span_ms - build_ms.unwrap_or(0), host);
+    });
+}
+
+/// A segment on the host a `ran on` text names (a build made apart from the run, a rerun),
+/// which leaves what the report says of the suite's own run as it is. `None`: no host ran it.
+pub fn hosted_segment(
+    store: &Store,
+    round: &str,
+    suite: &str,
+    phase: &str,
+    ms: u64,
+    ran_on: Option<&str>,
+    system: Option<&str>,
+) {
+    let phase = phase.to_owned();
+    let host = ran_on.map(host_of).unwrap_or_default();
+    let system = system.unwrap_or_default().to_string();
+    edit(store, round, suite, move |r| {
+        push(r, phase, ms, host);
+        if let Some(s) = r.segments.last_mut() {
+            s.system = system;
         }
     });
+}
+
+/// Sets what the report says of the suite's run, and returns its host.
+fn ran(r: &mut BatchSuiteRun, text: &str, ms: u64) -> String {
+    r.runner = runner_of(text);
+    r.started_ms = crate::daemon::now_ms().saturating_sub(ms);
+    r.actual = format!("{text}; took {}", placetimes::span(ms));
+    host_of(text)
+}
+
+fn push(r: &mut BatchSuiteRun, phase: String, ms: u64, host: String) {
+    if let Some(prev) = r
+        .segments
+        .last_mut()
+        .filter(|s| phase == "wait" && s.phase == "wait")
+    {
+        prev.duration_ms = prev.duration_ms.saturating_add(ms);
+    } else {
+        r.segments.push(BatchSuiteSegment {
+            phase,
+            duration_ms: ms,
+            host,
+            system: String::new(),
+        });
+    }
+}
+
+/// The host a run's `ran on` text names: a node's name, "GitHub" or "this Mac".
+fn host_of(text: &str) -> String {
+    text.strip_prefix("ran on node ")
+        .and_then(|s| s.split_whitespace().next())
+        .map(|s| s.trim_end_matches(',').to_string())
+        .unwrap_or_else(|| {
+            if text.contains("GitHub") {
+                "GitHub".into()
+            } else {
+                "this Mac".into()
+            }
+        })
 }
 
 /// The runner label a run's `ran on` text names: GitHub's `runs-on` label, a node's name, or

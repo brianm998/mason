@@ -153,6 +153,52 @@ pub fn lift_by_baselines(d: &Arc<Daemon>) {
     }
 }
 
+/// The file that says the one-time drop of [`drop_github_only_reds`] has been done.
+const DROPPED: &str = "github-only-base-reds.dropped";
+
+/// Once, at start (#3737): forget the base profiles of `github_only` suites that are not green.
+/// Before, such a suite could run on a node, which its command refuses, and that red was kept as
+/// the base's. A row does not say where it was made, so every one that is not green goes; the
+/// next red that needs one runs the base again. A green cannot have come from a node. With no
+/// such suite loaded nothing is marked done, so a later start looks again.
+pub fn drop_github_only_reds(d: &Daemon) {
+    let marker = d.cfg.data_dir.join(DROPPED);
+    if marker.exists() {
+        return;
+    }
+    let suites: std::collections::BTreeSet<String> = d
+        .projects()
+        .keys()
+        .flat_map(|p| {
+            d.current_def(*p)
+                .testing
+                .suites
+                .iter()
+                .filter(|s| s.github_only)
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if suites.is_empty() {
+        return;
+    }
+    for suite in &suites {
+        match d.store.drop_red_baseline_profiles(suite) {
+            Ok(n) if n > 0 => {
+                tracing::info!(%suite, rows = n, "dropped the base reds of a github_only suite")
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(%suite, "cannot drop its base reds, trying again next start: {e}");
+                return;
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(&marker, "") {
+        tracing::warn!("cannot write {}: {e}", marker.display());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

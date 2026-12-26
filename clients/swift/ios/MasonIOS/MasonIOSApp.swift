@@ -22,6 +22,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         Task { @MainActor in await Self.push?.didRegister(deviceToken: token) }
     }
 
+    func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        Task { @MainActor in Self.push?.didFailToRegister(error) }
+    }
+
     /// In the foreground: a banner only when the item is not already on screen.
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification) async -> UNNotificationPresentationOptions {
         await MainActor.run {
@@ -65,7 +69,9 @@ struct MasonIOSApp: App {
             fingerprint: { session.paired?.fingerprint },
             requestRegistration: {
                 UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
-                    if ok { DispatchQueue.main.async { UIApplication.shared.registerForRemoteNotifications() } }
+                    Task { @MainActor in
+                        if ok { UIApplication.shared.registerForRemoteNotifications() } else { AppDelegate.push?.permissionDenied() }
+                    }
                 }
             })
         session.push = push
@@ -96,6 +102,8 @@ struct MasonIOSApp: App {
             .onOpenURL { url in
                 if session.state == .unpaired { pairing.open(url: url) }
             }
+            // Last, so that the sheets above get it too.
+            .motionEnabled()
         }
         .onChange(of: phase, initial: true) { _, p in
             if p == .active { session.activate(); Task { await push.sendIfChanged() } } else if p == .background { session.deactivate() }

@@ -21,5 +21,5 @@ printf 'all\n' > "$tmp/all"
 got=$(MASON_EXIT_SELECTION_FILE="$tmp/all" bash scripts/select-exit-scripts.sh 2>/dev/null)
 echo "$got" | grep -qx 'scripts/exit/s1358.sh' && [ "$(echo "$got" | wc -l)" -gt 100 ] || { echo "s1358 FAIL: all did not print every script" >&2; exit 1; }
 
-cargo test -q -p mason-daemon --lib greenreuse::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || cargo test -q -p mason-daemon --lib greenreuse::
 echo "OK s1358"

@@ -69,7 +69,11 @@ fn express_ends_by_itself_when_landing_is_empty_and_runs_the_one_full_test() {
     let w = world(WORLD, &[("checks.sh", CHECKS)]);
     let p = on(&w);
     let t = w.task("t0", &[("x/0.txt", "1")]);
-    wait_for("it to land", 240, || w.landed(t));
+    // Close the window instead of waiting it out: express's batch is never full with one task.
+    wait_for("it to land", 240, || {
+        let _ = mason_daemon::landing::close_window(&w.d, pid(&w), &owner(&w));
+        w.landed(t)
+    });
     testing_pause::refresh(&w.d, pid(&w));
     let status = testing_pause::status_json(&w.d, pid(&w));
     assert_eq!(status["state"], "ended", "{status}");

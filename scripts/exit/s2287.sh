@@ -18,7 +18,7 @@ need=(
   s2287_a_narrowed_suite_with_workspace_and_a_group_is_refused
 )
 for t in "${need[@]}"; do
-  grep -qE "^test suites::narrow_batch_tests::${t} \.\.\. ok$" "$tmp/out" || { echo "did not run or did not pass: $t" >&2; exit 1; }
+  grep -qE "^test suites::narrow::narrow_batch_tests::${t} \.\.\. ok$" "$tmp/out" || { echo "did not run or did not pass: $t" >&2; exit 1; }
   echo "ok: $t"
 done
 echo "s2287 OK"

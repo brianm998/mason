@@ -10,7 +10,7 @@ use std::path::Path;
 /// (file stem, why it stays apart)
 const KEEP_APART: &[(&str, &str)] = &[
     ("daemon_threads", "counts the threads of its own process"),
-    ("early_exit_demo", "a failing scenario for s545, enabled by MASON_EARLY_EXIT_DEMO"),
+    ("early_exit_demo", "its own target since s545; folding it into `it` would rename the test"),
     ("exit_runner_budget", "std only, does not link the daemon"),
     ("fold_recheck_beats", "batch promote/beat state is process-wide, keyed by batch id"),
     ("git_blips", "stub git on PATH, sets MASON_GIT, process-wide SERIAL and STUB"),

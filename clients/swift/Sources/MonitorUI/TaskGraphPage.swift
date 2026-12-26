@@ -85,33 +85,60 @@ struct TaskBadgeView: View {
     }
 }
 
-/// The edges of a graph, all in one layer.
+/// The edges of a graph, one view each, so each can follow its cards (task #3762).
 struct TaskGraphEdges: View {
     @Environment(\.theme) var theme
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
+    /// The part of the canvas in view; nil until measured (all edges build).
+    var visible: CGRect?
+
+    struct Item: Identifiable {
+        let id: GraphItemID
+        let shape: TaskGraphEdgeShape
+        let kind: String
+    }
+
+    /// The edges with both ends among the nodes whose box meets the visible rect plus the cards'
+    /// margin. Pure.
+    static func edgesToBuild(_ graph: TaskGraphView, geometry g: TaskGraphGeometry, visible: CGRect?) -> [Item] {
+        var origins: [UInt64: CGPoint] = [:]
+        for n in graph.nodes { origins[n.id] = g.cardRect(n).origin }
+        let area = visible?.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+        return graph.identifiedEdges.compactMap { id, e in
+            guard let a = origins[e.from], let b = origins[e.to] else { return nil }
+            let shape = TaskGraphEdgeShape(part: .line, geometry: g, from: a, to: b, arc: e.arc)
+            if let area, !shape.bounds.intersects(area) { return nil }
+            return Item(id: id, shape: shape, kind: e.kind)
+        }
+    }
 
     var body: some View {
-        Canvas { ctx, _ in
-            let color = edgeColor(theme)
-            for e in geometry.edges(of: graph) {
-                var line = Path()
-                line.move(to: e.start)
-                if let c = e.control { line.addQuadCurve(to: e.end, control: c) } else { line.addLine(to: e.end) }
-                // A file hold is dashed: same colour, width and arrowhead as a blocker, but it is
-                // a wait that lapses by itself, not a dependency.
-                let style = e.isHold
-                    ? StrokeStyle(lineWidth: 1.5, dash: holdDash)
-                    : e.isWait
-                        ? StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
-                        : StrokeStyle(lineWidth: 1.5)
-                ctx.stroke(line, with: .color(color), style: style)
-                var head = Path()
-                head.move(to: e.end); head.addLine(to: e.wingA); head.addLine(to: e.wingB); head.closeSubpath()
-                ctx.fill(head, with: .color(color))
+        let color = edgeColor(theme)
+        let size = geometry.canvasSize
+        ZStack(alignment: .topLeading) {
+            ForEach(Self.edgesToBuild(graph, geometry: geometry, visible: visible)) { item in
+                var head = item.shape
+                head.part = .head
+                return ZStack(alignment: .topLeading) {
+                    item.shape.stroke(color, style: Self.style(item.kind))
+                    head.fill(color)
+                }
+                .transition(.opacity)
             }
         }
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
         .allowsHitTesting(false)
+    }
+
+    /// A file hold is dashed: same colour, width and arrowhead as a blocker, but it is a wait that
+    /// lapses by itself, not a dependency. A diagnosis wait is dotted.
+    static func style(_ kind: String) -> StrokeStyle {
+        switch kind {
+        case GraphEdgeKind.hold: return StrokeStyle(lineWidth: 1.5, dash: holdDash)
+        case GraphEdgeKind.wait: return StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: waitDash)
+        default: return StrokeStyle(lineWidth: 1.5)
+        }
     }
 }
 
@@ -154,7 +181,7 @@ struct TaskGraphHeadingCells: View {
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
-            ForEach(Array(graph.zones.enumerated()), id: \.offset) { _, z in
+            ForEach(graph.identifiedZones, id: \.id) { _, _, z in
                 let r = g.zoneRect(first: Int(z.firstSlot), last: Int(z.lastSlot))
                 ZoneHeading(state: z.state, text: zoneHeadingLabel(z.title, z.count))
                     .frame(width: r.width, height: r.height, alignment: .topLeading)
@@ -173,6 +200,7 @@ struct TaskGraphHeadingCells: View {
             }
         }
         .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: model?.taskGraphEpoch ?? 0)
     }
 }
 
@@ -181,11 +209,12 @@ struct TaskGraphBandCells: View {
     @Environment(\.theme) var theme
     let graph: TaskGraphView
     let geometry: TaskGraphGeometry
+    var epoch: UInt64 = 0
 
     var body: some View {
         let g = geometry
         ZStack(alignment: .topLeading) {
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { _, b in
+            ForEach(graph.identifiedBands, id: \.id) { _, _, b in
                 let r = g.bandLabelRect(firstLane: Int(b.firstLane), lastLane: graph.groups.isEmpty ? nil : Int(b.lastLane))
                 Text(bandTitle(b.priority)).font(theme.small()).foregroundStyle(theme.muted).lineLimit(1)
                     .frame(width: r.width, height: r.height, alignment: .leading)
@@ -193,7 +222,7 @@ struct TaskGraphBandCells: View {
                     .accessibilityIdentifier("graph:band:\(b.priority)")
             }
             // The board layout's group labels sit after the band labels' column.
-            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+            ForEach(graph.identifiedGroups, id: \.id) { _, i, grp in
                 let r = g.groupLabelRect(firstLane: Int(grp.firstLane), lastLane: Int(grp.lastLane))
                 Text(groupTitle(grp)).font(theme.small()).foregroundStyle(theme.muted)
                     .lineLimit(g.vertical ? 3 : 6)
@@ -203,6 +232,7 @@ struct TaskGraphBandCells: View {
             }
         }
         .frame(width: g.canvasSize.width, height: g.canvasSize.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: epoch)
     }
 }
 
@@ -252,13 +282,14 @@ struct TaskGraphBandLabels: View {
     var size: TaskCardSize = .s
     var vertical = false
     var scroll: CGPoint = .zero
+    var epoch: UInt64 = 0
     @Environment(\.theme) var theme
 
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
         if g.bandStripExtent > 0 {
             PinnedStrip(leading: !vertical, extent: g.bandStripExtent, shift: g.pinnedShift(scroll: scroll, headings: false)) {
-                TaskGraphBandCells(graph: graph, geometry: g)
+                TaskGraphBandCells(graph: graph, geometry: g, epoch: epoch)
             }
         }
     }
@@ -275,7 +306,8 @@ struct TaskGraphPinnedLayers: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            TaskGraphBandLabels(graph: graph, size: size, vertical: vertical, scroll: scroll)
+            TaskGraphBandLabels(graph: graph, size: size, vertical: vertical, scroll: scroll,
+                                epoch: model?.taskGraphEpoch ?? 0)
             TaskGraphHeadings(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll, openLanded: openLanded)
         }
     }
@@ -312,9 +344,9 @@ struct TaskGraphCanvas: View {
         ZStack(alignment: .topLeading) {
             if labels {
                 TaskGraphHeadingCells(model: model, graph: graph, geometry: g, openLanded: openLanded)
-                TaskGraphBandCells(graph: graph, geometry: g)
+                TaskGraphBandCells(graph: graph, geometry: g, epoch: model?.taskGraphEpoch ?? 0)
             }
-            ForEach(Array(graph.zones.enumerated()), id: \.offset) { i, z in
+            ForEach(graph.identifiedZones, id: \.id) { _, i, z in
                 if i > 0 {
                     separator(vertical ? CGRect(x: m, y: g.separatorY(beforeSlot: Int(z.firstSlot)), width: size.width - m, height: 1)
                                        : CGRect(x: g.separatorX(beforeSlot: Int(z.firstSlot)), y: m, width: 1, height: size.height - m))
@@ -325,12 +357,12 @@ struct TaskGraphCanvas: View {
                                    : CGRect(x: g.separatorX(beforeSlot: g.slotCount), y: m, width: 1, height: size.height - m))
             }
             // A group rule at a band's first lane is left to the band's own, darker rule.
-            ForEach(Array(graph.groups.enumerated()), id: \.offset) { i, grp in
+            ForEach(graph.identifiedGroups, id: \.id) { _, i, grp in
                 if i > 0 && !graph.bands.contains(where: { $0.firstLane == grp.firstLane }) {
                     separator(g.groupRuleRect(firstLane: Int(grp.firstLane)))
                 }
             }
-            ForEach(Array(graph.bands.enumerated()), id: \.offset) { i, b in
+            ForEach(graph.identifiedBands, id: \.id) { _, i, b in
                 if i > 0 {
                     if graph.groups.isEmpty {
                         separator(vertical ? CGRect(x: g.bandSeparatorX(firstLane: Int(b.firstLane)), y: m, width: 1, height: size.height - 2 * m)
@@ -340,16 +372,22 @@ struct TaskGraphCanvas: View {
                     }
                 }
             }
-            TaskGraphEdges(graph: graph, geometry: g).frame(width: size.width, height: size.height)
+            TaskGraphEdges(graph: graph, geometry: g, visible: visible)
             ForEach(Self.cardsToBuild(graph.nodes, geometry: g, visible: visible), id: \.id) { n in
                 let r = g.cardRect(n)
                 EquatableGraphCard(value: GraphCardValue(node: n, cells: model?.restingCells(task: n.id) ?? [], size: self.size),
                                    model: model, open: open)
                     .equatable()
+                    // The card's own animations (its colour) must not retime its move.
+                    .geometryGroup()
                     .offset(x: r.minX, y: r.minY)
+                    .transition(.opacity)
+                    // A card fading out stays above the edges.
+                    .zIndex(1)
             }
         }
         .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .graphLayoutMotion(graph, epoch: model?.taskGraphEpoch ?? 0)
     }
 
     /// A band rule: longer and darker than a group rule.

@@ -342,6 +342,7 @@ fn stats(rows: &[(&str, u32, u32)]) -> ProviderStats {
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     }
 }
 

@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 cargo test -q -p mason-store --test test_greens -- --exact \
   credited_returns_greens_and_not_the_red \
   another_host_kind_tree_or_definition_credits_nothing \
@@ -23,4 +24,5 @@ cargo test -q -p mason-daemon --lib -- --exact \
 cargo test -q -p mason-daemon --test it -- --exact \
   evidence_retry::the_second_run_on_a_tree_receives_the_first_runs_passed_names_as_its_skip_list \
   evidence_retry::a_test_seen_red_on_the_tree_runs_again
+fi
 python3 -I scripts/tests/test_shard_skip.py

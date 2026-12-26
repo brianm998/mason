@@ -63,7 +63,7 @@ fn needs(j: &Job, caps: &[u32; 5]) -> Needs {
     Needs {
         exclusive: j.exclusive,
         amounts,
-        flex: false,
+        ..Default::default()
     }
 }
 
@@ -1016,7 +1016,7 @@ fn draining(holder_estimate: Option<u64>) -> (Ledger, u64) {
         Needs {
             exclusive: true,
             amounts: BTreeMap::new(),
-            flex: false,
+            ..Default::default()
         },
         "exclusive",
         50,

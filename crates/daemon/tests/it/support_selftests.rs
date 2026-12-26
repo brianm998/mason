@@ -20,6 +20,27 @@ fn the_floor_comes_from_the_variable_and_is_900_without_it() {
     assert_eq!(min_wait_secs(), floor_from(set.as_deref()));
 }
 
+/// The test above, in a child of this binary with the variable set and unset (was s779): only
+/// that shows the real helper reads the environment.
+#[test]
+fn the_floor_variable_reaches_a_real_wait() {
+    for floor in [Some("180"), None] {
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([
+            "--exact",
+            "support_selftests::the_floor_comes_from_the_variable_and_is_900_without_it",
+        ]);
+        match floor {
+            Some(v) => child.env("MASON_TEST_MIN_WAIT_S", v),
+            None => child.env_remove("MASON_TEST_MIN_WAIT_S"),
+        };
+        let out = child.output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{floor:?}: {said}");
+        assert!(said.contains("1 passed"), "{floor:?}: {said}");
+    }
+}
+
 #[test]
 fn a_wait_that_gives_up_names_the_floor_it_was_given() {
     let r = wait_loop(

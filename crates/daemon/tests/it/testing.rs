@@ -1037,8 +1037,10 @@ fn a_debt_is_paid_by_a_green_that_skipped_a_quarantined_test_and_the_test_is_nam
     wait_state(&d, t, State::Landed, 120);
     // Landing runs the debt once on its own thread (s426); let that finish, then put the debt
     // back as it was when nothing could pay it.
+    // The queued payment must be over too: taken after the reset, it would run the suite whole.
     wait_for("the landing's own run of the debt", 60, || {
-        d.store.debts(Some(t.0), false).unwrap()[0].status == "paid"
+        let debt = &d.store.debts(Some(t.0), false).unwrap()[0];
+        debt.status == "paid" && d.debt_pay_queue.position(debt.id).is_none()
     });
     d.store
         .write(|c| {
@@ -1051,7 +1053,12 @@ fn a_debt_is_paid_by_a_green_that_skipped_a_quarantined_test_and_the_test_is_nam
         })
         .unwrap();
     record_skip_green_at_tip(&d, &["net::flaky_dns"]);
-    assert_eq!(mason_daemon::suites::settle_debts(&d), 1);
+    // One settling pass runs at a time: a call made while the landing's is still running
+    // returns at once having closed nothing.
+    wait_for("the skip-green to pay the debt", 60, || {
+        mason_daemon::suites::settle_debts(&d);
+        d.store.debts(Some(t.0), false).unwrap()[0].status == "paid"
+    });
     let how = d.store.debts(Some(t.0), false).unwrap()[0].how.clone();
     assert!(how.contains("net::flaky_dns"), "{how}");
 }
@@ -1372,10 +1379,7 @@ fn runs_of(log: &std::path::Path) -> usize {
 fn base_tip(d: &Arc<mason_daemon::Daemon>) -> String {
     let pid = d.project_id_by_name("scratch").unwrap();
     let p = d.project(pid).unwrap().clone();
-    mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 /// The task landed; its debts are put back as owed with no green on record.

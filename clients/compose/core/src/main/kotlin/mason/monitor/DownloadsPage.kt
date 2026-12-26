@@ -61,9 +61,11 @@ object DownloadsRules {
         if (!d.has_repo) return null
         val rs = shown(d, other)
         val total = rs.sumOf { it.total }
-        if (total == 0L) return "no downloads yet"
+        val sum = rs.sumOf { it.suspect }
+        val suspect = if (sum > 0) " · +$sum probable scan" else ""
+        if (total == 0L) return "no downloads yet$suspect"
         val noun = if (total == 1L) "download" else "downloads"
-        return "$total $noun · ${rs.sumOf { it.last_7d }} last 7 days · ${rs.sumOf { it.last_30d }} last 30 days"
+        return "$total $noun · ${rs.sumOf { it.last_7d }} last 7 days · ${rs.sumOf { it.last_30d }} last 30 days$suspect"
     }
 
     fun trackingLine(d: Downloads): String? = if (d.tracking_since.isEmpty()) null else "tracking since ${d.tracking_since}"

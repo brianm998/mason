@@ -2,6 +2,7 @@
 
 //! The owner's commands on the release runner (task 1698, decision 1823): start (and its dry
 //! run), cancel, retry, watch, clear-failed, and the read of the last refused or failed attempt.
+//! `spawn_resume` follows, at daemon start, the builds a restart cut off (task 3733).
 //! The HTTP routes in `http.rs` and the protocol arm in `ws.rs` both end here; each route has
 //! checked that the caller is the owner before it calls in.
 //!
@@ -14,18 +15,20 @@
 
 use super::ci_read::{self, CiReading, Which};
 use super::githost::{GitHost, Judge};
-use super::runner::{Drive, Job, Ledger, Locks, RunError, Runner};
+use super::runner::{
+    retry_trigger, Asked, Drive, Job, Ledger, LockGuard, Locks, RunError, Runner,
+};
 use super::version::{config_in, Repo};
 use crate::Daemon;
 use mason_adapter_api::release_provider::{DeleteBy, ReleaseProvider, ReleaseRef};
 use mason_adapter_api::service::ErrorKind;
 use mason_core::*;
 use mason_engine::World;
-use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts, Retry};
+use mason_releases::release_run::{gate, releasable, version_gate, Ci, GateFacts};
 use mason_releases::tags::fill_tag;
 use mason_releases::Train;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -143,6 +146,22 @@ impl Service {
     }
 }
 
+/// The workflow files of the project's release trains (`.mason/release.toml` at the base):
+/// their runs are never the branch's CI. Empty when there is no readable configuration.
+pub fn release_workflows(p: &crate::config::ProjectCfg) -> Vec<String> {
+    let Ok(cfg) = config_in(&Repo::from(p)) else {
+        return vec![];
+    };
+    cfg.trains
+        .iter()
+        .filter_map(|t| match &t.provider {
+            mason_releases::Provider::Github(g) => Some(g),
+            _ => None,
+        })
+        .flat_map(|g| g.workflows.iter().map(|w| w.file.clone()))
+        .collect()
+}
+
 /// MASON's own judgements for a project's runner.
 pub struct DaemonJudge {
     pub d: Arc<Daemon>,
@@ -150,6 +169,12 @@ pub struct DaemonJudge {
 }
 
 impl Judge for DaemonJudge {
+    fn registration_file(&self) -> Option<String> {
+        let p = self.d.project(self.pid)?;
+        let file = p.config_dir.join("projects").join(format!("{}.toml", p.id));
+        Some(file.display().to_string())
+    }
+
     fn base_red(&self) -> Result<bool, String> {
         let w = self.d.world().map_err(|e| e.to_string())?;
         let reds = self.d.store.base_reds().map_err(|e| e.to_string())?;
@@ -183,15 +208,7 @@ impl Judge for DaemonJudge {
                 }
             }
         }
-        if let Ok(cfg) = config_in(&Repo::from(p)) {
-            for t in &cfg.trains {
-                if let mason_releases::Provider::Github(g) = &t.provider {
-                    which
-                        .never
-                        .extend(g.workflows.iter().map(|w| w.file.clone()));
-                }
-            }
-        }
+        which.never = release_workflows(p);
         let adapter = match crate::services::ci(p) {
             Ok(a) => a,
             Err(e) => {
@@ -632,7 +649,8 @@ fn dry_run(c: &Ctx, job: &Job, plan: &mason_releases::Plan, w: &World) -> Value 
             "gate": "gate",
             "ok": true,
             "reason": format!(
-                "CI is still running: the build will wait up to {} min",
+                "CI is {}: the build will wait up to {} min",
+                reading.why,
                 c.train.ci_wait.max_minutes
             ),
         }));
@@ -741,14 +759,17 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
         d.release_cmds
             .refused(&key, "retry", "build in progress".into(), Some(r.build))
     })?;
-    let (decision, _) = c.runner.retry_plan(&job, r.build).map_err(|e| {
+    // The provider is asked before the reply, so the reply says what it did.
+    let asked = c.runner.ask_retry(&job, r.build).map_err(|e| {
         let why = e.to_string();
         d.release_cmds.note(&key, "retry", &why, Some(r.build));
         run_err(e)
     })?;
-    match decision {
-        Retry::Refused(why) => Err(d.release_cmds.refused(&key, "retry", why, Some(r.build))),
-        Retry::RerunSameTag => {
+    match asked {
+        Asked::Follow {
+            accepted,
+            not_rerun,
+        } => {
             let runner = c.runner.clone();
             let d2 = d.clone();
             let build = r.build;
@@ -757,7 +778,7 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
                 .spawn(move || {
                     let res = {
                         let _guard = guard;
-                        runner.retry_locked(&job, build)
+                        runner.run_begun(&job, build)
                     };
                     note_end(
                         &d2,
@@ -770,20 +791,47 @@ pub fn retry(d: &Arc<Daemon>, id: &str, ci_override: Option<&str>) -> Out {
             if let Err(e) = spawned {
                 return Err(Refusal::new(500, format!("cannot run the retry: {e}")));
             }
+            let (mode, mut note) = if accepted {
+                (
+                    "rerun",
+                    "the failed jobs run again into the kept tag and draft".to_string(),
+                )
+            } else {
+                (
+                    "recheck",
+                    "no job had failed, so none runs again; the run and the draft are \
+                     looked at again"
+                        .to_string(),
+                )
+            };
+            for line in not_rerun {
+                note = format!("{note}; {line}");
+            }
             Ok(json!({
-                "ok": true, "mode": "rerun", "id": r.id.0, "build": r.build,
-                "version": r.version, "tag": r.tag,
-                "note": "the failed jobs run again into the kept tag and draft",
+                "ok": true, "mode": mode, "id": r.id.0, "build": r.build,
+                "version": r.version, "tag": r.tag, "note": note,
             }))
         }
-        Retry::NewBuild { version, .. } => {
+        Asked::NewBuild { version, why } => {
             drop(guard);
             let job = Job {
                 version: Some(version),
+                trigger: retry_trigger(why.as_deref()),
                 ..job
             };
-            let mut out = begin(d, &c, job, "retry")?;
+            let mut out = begin(d, &c, job, "retry").map_err(|mut refusal| {
+                // A gate refused the new build: the reply still says why there was one.
+                if let Some(why) = &why {
+                    refusal.reason = format!("{why}; the new build failed: {}", refusal.reason);
+                }
+                refusal
+            })?;
             out["mode"] = json!("new-build");
+            let mut note = format!("a new build, build {}", out["build"]);
+            if let Some(why) = why {
+                note = format!("{note}: {why}");
+            }
+            out["note"] = json!(note);
             Ok(out)
         }
     }
@@ -812,33 +860,126 @@ pub fn watch(d: &Arc<Daemon>, id: &str) -> Out {
     if r.finished() {
         return Ok(json!({"ok": true, "driving": false, "record": super::record_json(&w, &r)}));
     }
-    let c = ctx(d, r.project, Some(&r.train))?;
-    let job = job_of(&c, &r, "watch");
-    let driving = match c.runner.lock(&job) {
-        // A thread already follows it.
-        Err(_) => false,
-        Ok(guard) => {
-            let runner = c.runner.clone();
+    let driving = match take(d, &r, "watch")? {
+        None => false,
+        Some(f) => {
             let d2 = d.clone();
-            let build = r.build;
-            let key = (r.project.0, r.train.clone());
-            let spawned = std::thread::Builder::new()
+            std::thread::Builder::new()
                 .name("release-watch".into())
-                .spawn(move || {
-                    let res = {
-                        let _guard = guard;
-                        runner.run_begun(&job, build)
-                    };
-                    note_end(&d2, &key, "watch", build, res);
-                });
-            spawned.is_ok()
+                .spawn(move || f.run(&d2, "watch"))
+                .is_ok()
         }
     };
     Ok(json!({"ok": true, "driving": driving, "record": super::record_json(&w, &r)}))
 }
 
-/// Delete the draft a `failed-after-upload` build kept (never its tag). Its jobs can no longer
-/// be run again afterwards, so a retry starts a new build.
+/// An unfinished build taken over to be followed. Its lock is held until [`Follow::run`] ends.
+struct Follow {
+    runner: Runner,
+    job: Job,
+    guard: LockGuard,
+    build: u64,
+}
+
+impl Follow {
+    /// Drive the build from its record to an end and note how it ended.
+    fn run(self, d: &Arc<Daemon>, kind: &str) {
+        let res = {
+            let _guard = self.guard;
+            self.runner.run_begun(&self.job, self.build)
+        };
+        let key = (self.job.project.0, self.job.train.name.clone());
+        note_end(d, &key, kind, self.build, res);
+    }
+}
+
+/// Take over the unfinished build `r`, for `watch` and for the daemon's start. `None`: its lock
+/// is held (a thread follows it, or another build on the same bump branch), or it has ended.
+fn take(d: &Arc<Daemon>, r: &BuildRecord, trigger: &str) -> Result<Option<Follow>, Refusal> {
+    let c = ctx(d, r.project, Some(&r.train))?;
+    let job = job_of(&c, r, trigger);
+    let Ok(guard) = c.runner.lock(&job) else {
+        return Ok(None);
+    };
+    // Whoever held the lock a moment ago may have ended it.
+    if world(d)?.releases.get(&r.id).is_none_or(|r| r.finished()) {
+        return Ok(None);
+    }
+    Ok(Some(Follow {
+        runner: c.runner,
+        job,
+        guard,
+        build: r.build,
+    }))
+}
+
+/// Between two looks at the builds a restart left that are not followed yet.
+const RESUME_EVERY: Duration = Duration::from_secs(5);
+
+fn open_builds(d: &Daemon) -> Option<BTreeSet<ReleaseId>> {
+    let w = d.world().ok()?;
+    let open = w.releases.iter().filter(|(_, r)| !r.finished());
+    Some(open.map(|(id, _)| *id).collect())
+}
+
+/// On daemon start: follow every build an earlier daemon left without an outcome, each on its
+/// own thread, so a long one holds up no other train. No build is started here; each goes on
+/// from its record. One that cannot be taken yet (its train or provider cannot be read, or its
+/// lock is held) is tried again until it has ended. The loop stops when none is left.
+pub fn spawn_resume(d: &Arc<Daemon>) {
+    // Read before returning, so that only what the earlier daemon left is in the list.
+    let mut open = open_builds(d);
+    let mut said: BTreeMap<ReleaseId, String> = BTreeMap::new();
+    crate::bg::spawn_loop(d, "release-resume", move |weak| {
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        if open.is_none() {
+            open = open_builds(&d);
+        }
+        if let (Some(open), Ok(w)) = (open.as_mut(), d.world()) {
+            open.retain(|id| w.releases.get(id).is_some_and(|r| !r.finished()));
+            for r in open.iter().filter_map(|id| w.releases.get(id)) {
+                let f = match take(&d, r, "resume") {
+                    Ok(Some(f)) => f,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        // Said once per reason, not on every look.
+                        if said.get(&r.id) != Some(&e.reason) {
+                            tracing::warn!(
+                                train = %r.train,
+                                build = r.build,
+                                "cannot follow the release build yet: {}",
+                                e.reason
+                            );
+                            said.insert(r.id, e.reason);
+                        }
+                        continue;
+                    }
+                };
+                tracing::info!(train = %r.train, build = r.build, "following the release build");
+                let d2 = d.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("release-follow".into())
+                    .spawn(move || f.run(&d2, "resume"));
+                if let Err(e) = spawned {
+                    tracing::warn!("cannot follow the release build: {e}");
+                }
+            }
+            if open.is_empty() {
+                return false;
+            }
+        }
+        drop(d);
+        crate::bg::sleep(RESUME_EVERY);
+        true
+    });
+}
+
+/// Discard a failed build. The train's current failure, when it failed before upload or is
+/// unconfirmed, is only marked: nothing on GitHub is deleted. Otherwise the draft the newest
+/// `failed-after-upload` build kept is deleted (never its tag); its jobs can no longer be run
+/// again, so a retry starts a new build.
 pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out {
     let pid = project_of(d, project)?;
     let c = ctx(d, pid, train)?;
@@ -855,28 +996,47 @@ pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out 
         .runner
         .lock(&job)
         .map_err(|_| Refusal::conflict("build in progress"))?;
-    let target = w
-        .releases
-        .values()
-        .filter(|r| {
-            r.project == pid
-                && r.train == c.train.name
-                && r.outcome == Some(ReleaseOutcome::FailedAfterUpload)
-                && r.visibility != ReleaseVisibility::Discarded
-        })
-        .max_by_key(|r| r.build)
-        .ok_or_else(|| Refusal::conflict("no failed-after-upload build keeps a draft to clear"))?;
-    match c.runner.provider.delete_draft(&target.tag, DeleteBy::Owner) {
-        Ok(()) => {}
-        // Gone already: the record catches up.
-        Err(e) if e.kind == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(Refusal::conflict(format!(
-                "the draft of {} was not deleted: {e}",
-                target.tag
-            )))
+    let marked_only = super::alerts::open_failure(&w, pid, &c.train.name).filter(|r| {
+        matches!(
+            r.outcome,
+            Some(ReleaseOutcome::FailedBeforeUpload | ReleaseOutcome::Unconfirmed)
+        )
+    });
+    let (target, observed, note) = if let Some(target) = marked_only {
+        (
+            target,
+            "the owner cleared the failed build; nothing on GitHub was deleted",
+            "the build is discarded; nothing on GitHub was deleted",
+        )
+    } else {
+        let target = w
+            .releases
+            .values()
+            .filter(|r| {
+                r.project == pid
+                    && r.train == c.train.name
+                    && r.outcome == Some(ReleaseOutcome::FailedAfterUpload)
+                    && r.visibility != ReleaseVisibility::Discarded
+            })
+            .max_by_key(|r| r.build)
+            .ok_or_else(|| Refusal::conflict("no failed or unconfirmed build to clear"))?;
+        match c.runner.provider.delete_draft(&target.tag, DeleteBy::Owner) {
+            Ok(()) => {}
+            // Gone already: the record catches up.
+            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Refusal::conflict(format!(
+                    "the draft of {} was not deleted: {e}",
+                    target.tag
+                )))
+            }
         }
-    }
+        (
+            target,
+            "the owner cleared the failed build; its draft is deleted, its tag stays",
+            "the draft is deleted and the tag stays; a retry starts a new build",
+        )
+    };
     c.runner
         .ledger
         .emit(EventKind::ReleaseVisibilityChanged {
@@ -884,15 +1044,11 @@ pub fn clear_failed(d: &Arc<Daemon>, project: &str, train: Option<&str>) -> Out 
             train: c.train.name.clone(),
             build: target.build,
             visibility: ReleaseVisibility::Discarded,
-            observed: "the owner cleared the failed build; its draft is deleted, its tag stays"
-                .into(),
+            observed: observed.into(),
         })
         .map_err(|e| Refusal::new(500, e))?;
     d.release_cmds.forget(&key);
-    Ok(json!({
-        "ok": true, "build": target.build, "tag": target.tag,
-        "note": "the draft is deleted and the tag stays; a retry starts a new build",
-    }))
+    Ok(json!({"ok": true, "build": target.build, "tag": target.tag, "note": note}))
 }
 
 /// The last refused or failed attempt of one train (`attempt`, or null), or of every train of

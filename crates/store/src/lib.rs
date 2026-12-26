@@ -179,6 +179,10 @@ pub struct BaseRedWait {
     pub at_ms: u64,
 }
 
+/// The most runs [`Store::record_first_run`] keeps of each kind, and so the largest
+/// `[nodes] red_window`.
+pub const FIRST_RUNS_KEPT: i64 = 50;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredEvent {
     pub seq: u64,
@@ -424,6 +428,10 @@ pub struct CiRecord {
     pub floor: u64,
     /// Empty until the trigger named the run.
     pub run: String,
+    /// Reruns of jobs that never got a runner made by this wait.
+    pub reruns: u32,
+    /// The run attempts it asked to rerun, `run:attempt,...`.
+    pub asked: String,
 }
 
 /// A member a batch held back: `deferred` to the next batch or `ejected` (sent back).
@@ -436,6 +444,21 @@ pub struct HeldBackRow {
     pub mates: String,
 }
 
+/// How one post-land run ended (#3878).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostlandRun {
+    pub project: String,
+    /// The ids of the batches it ran for, comma separated; empty for an outside push.
+    pub batches: String,
+    pub tip: String,
+    /// `range`, `owed`, `tier` or `outside`.
+    pub kind: String,
+    /// `green`, `red`, `unfinished` or `no_result`.
+    pub outcome: String,
+    pub detail: String,
+    pub at_ms: u64,
+}
+
 /// One entry of a batch into a landing step (`mason_core::landing_step`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchStepRow {
@@ -446,7 +469,8 @@ pub struct BatchStepRow {
     pub entered_at: u64,
     /// `None` while the step is open.
     pub left_at: Option<u64>,
-    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    /// `done`, `failed`, `interrupted`, `skipped`; for `post_land`, how the run ended
+    /// (`green`, `red`, `unfinished`, `no_result`); for `ended`, how the batch ended.
     pub outcome: String,
 }
 
@@ -566,23 +590,6 @@ impl StandingApproval {
     /// Is it in force at `now_ms`? An expired grant counts as none.
     pub fn live_at(&self, now_ms: u64) -> bool {
         self.expires_at.is_none_or(|e| now_ms < e)
-    }
-}
-
-/// The owner's lift of the nightly-red admission hold in one project (#2425). It always ends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NightlyLift {
-    pub project: u64,
-    pub by: String,
-    pub reason: String,
-    pub at: u64,
-    pub expires_at: u64,
-}
-
-impl NightlyLift {
-    /// Is it in force at `now_ms`? An expired lift counts as none.
-    pub fn live_at(&self, now_ms: u64) -> bool {
-        now_ms < self.expires_at
     }
 }
 
@@ -2695,6 +2702,72 @@ impl Store {
         })
     }
 
+    /// How one run of `suite` on `host` ended (#3877): `outcome` 0 green, 1 red then passed on
+    /// rerun, 2 red. `first` is false for a rerun, bisect half or base run. The newest
+    /// [`FIRST_RUNS_KEPT`] of each kind are kept per project, suite and host.
+    pub fn record_first_run(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        outcome: u8,
+        first: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO first_runs(project, suite, host, outcome, first, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![p, s, h, i64::from(outcome), i64::from(first), now_ms as i64],
+            )?;
+            c.execute(
+                "DELETE FROM first_runs WHERE project = ?1 AND suite = ?2 AND host = ?3 \
+                 AND first = ?4 AND rowid NOT IN (SELECT rowid FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND first = ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT ?5)",
+                params![p, s, h, i64::from(first), FIRST_RUNS_KEPT],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The kept runs of `suite` on `host` as `(outcome, first, at_ms)`, newest first (#3877).
+    pub fn first_runs(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+    ) -> Result<Vec<(u8, bool, u64)>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT outcome, first, at_ms FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 ORDER BY at_ms DESC, rowid DESC",
+            )?;
+            let rows = st.query_map(params![p, s, h], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.clamp(0, 2) as u8,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The `(project, suite, host)` of every first run kept (#3877).
+    pub fn first_run_keys(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT project, suite, host FROM first_runs WHERE first = 1 \
+                 ORDER BY project, suite, host",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
     /// [`Store::record_placement_time`] with the number of tests the run picked (0: the whole
     /// suite, or not known) (#3010).
     #[allow(clippy::too_many_arguments)]
@@ -3154,6 +3227,34 @@ impl Store {
             )?;
             let rows = q.query_map(params![p, t], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
+    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    pub fn green_rows_of(
+        &self,
+        project: &str,
+        tests: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if tests.is_empty() {
+            return Ok(vec![]);
+        }
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.read(move |c| {
+            let marks = vec!["?"; t.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
+                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
+                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                    AND r.at_ms >= g.at_ms)"
+            ))?;
+            let args = std::iter::once(&p).chain(t.iter());
+            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })?;
             rows.collect()
         })
@@ -4313,6 +4414,19 @@ impl Store {
         })
     }
 
+    /// Forget every base profile of `suite` that is not green, and give how many went. Green
+    /// rows and the partial rows of ordinary runs stay.
+    pub fn drop_red_baseline_profiles(&self, suite: &str) -> Result<usize, StoreError> {
+        let s = suite.to_string();
+        self.write(move |c| {
+            c.execute(
+                "DELETE FROM baselines WHERE suite = ?1 AND complete = 1
+                 AND (red != 0 OR vacuous != 0 OR build_error != '')",
+                params![s],
+            )
+        })
+    }
+
     /// The profile of a suite at a base commit, if one was recorded with every field.
     pub fn baseline_profile(
         &self,
@@ -4349,13 +4463,47 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
+        self.put_postland_hold_red(project, reason, fix, &[])
+    }
+
+    /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
+    /// for a suite that did not build.
+    pub fn put_postland_hold_red(
+        &self,
+        project: &str,
+        reason: &str,
+        fix: Option<u64>,
+        red: &[(String, String)],
+    ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
+        let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix) VALUES (?1,?2,?3)",
-                params![p, r, fix.map(|f| f as i64)],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
+                 VALUES (?1,?2,?3,?4)",
+                params![p, r, fix.map(|f| f as i64), red],
             )
             .map(|_| ())
+        })
+    }
+
+    /// What the project's kept post-land hold saw red; empty when it names nothing.
+    pub fn postland_hold_red(&self, project: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let red: Option<String> = c
+                .query_row(
+                    "SELECT red FROM postland_holds WHERE project = ?1",
+                    params![p],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(red
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
+                .collect())
         })
     }
 
@@ -4379,6 +4527,58 @@ impl Store {
                     r.get(1)?,
                     r.get::<_, Option<i64>>(2)?.map(|f| f as u64),
                 ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Record how one post-land run ended (#3878).
+    pub fn add_postland_run(&self, run: &PostlandRun) -> Result<(), StoreError> {
+        let r = run.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    r.project,
+                    r.batches,
+                    r.tip,
+                    r.kind,
+                    r.outcome,
+                    r.detail,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The post-land runs recorded in `[from, to)`, of one project or all, oldest first.
+    pub fn postland_runs(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<PostlandRun>, StoreError> {
+        let p = project.map(String::from);
+        let clamp = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+        let (from, to) = (clamp(from), clamp(to));
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT project, batches, tip, kind, outcome, detail, at_ms FROM postland_runs
+                 WHERE (?1 IS NULL OR project = ?1) AND at_ms >= ?2 AND at_ms < ?3
+                 ORDER BY rowid",
+            )?;
+            let rows = q.query_map(params![p, from, to], |r| {
+                Ok(PostlandRun {
+                    project: r.get(0)?,
+                    batches: r.get(1)?,
+                    tip: r.get(2)?,
+                    kind: r.get(3)?,
+                    outcome: r.get(4)?,
+                    detail: r.get(5)?,
+                    at_ms: r.get::<_, i64>(6)? as u64,
+                })
             })?;
             rows.collect()
         })
@@ -5760,6 +5960,31 @@ impl Store {
         })
     }
 
+    /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
+    /// other's change. `None` from `edit` leaves the value as it is.
+    pub fn edit_meta(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(new) = edit(old) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, new],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
     /// Read the reporting payloads for a batch's named failures.
     pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
         self.read(move |c| batch_red_test_details(c, batch))
@@ -6076,8 +6301,30 @@ impl Store {
         let (s, n, r) = (sha.to_string(), ref_name.to_string(), run.to_string());
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO batch_ci(batch, sha, ref_name, floor, run, at) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(batch, sha) DO UPDATE SET
+                    ref_name = excluded.ref_name, floor = excluded.floor,
+                    run = excluded.run, at = excluded.at",
                 params![batch as i64, s, n, floor as i64, r, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Keep how many reruns the CI wait of the batch's commit `sha` has made and which run
+    /// attempts it asked for (#3800). Nothing without a [`Store::put_batch_ci`] record.
+    pub fn put_batch_ci_reruns(
+        &self,
+        batch: u64,
+        sha: &str,
+        reruns: u32,
+        asked: &str,
+    ) -> Result<(), StoreError> {
+        let (s, a) = (sha.to_string(), asked.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE batch_ci SET reruns = ?3, asked = ?4 WHERE batch = ?1 AND sha = ?2",
+                params![batch as i64, s, reruns, a],
             )
             .map(|_| ())
         })
@@ -6088,13 +6335,15 @@ impl Store {
         let s = sha.to_string();
         self.read(move |c| {
             c.query_row(
-                "SELECT ref_name, floor, run FROM batch_ci WHERE batch = ?1 AND sha = ?2",
+                "SELECT ref_name, floor, run, reruns, asked FROM batch_ci WHERE batch = ?1 AND sha = ?2",
                 params![batch as i64, s],
                 |r| {
                     Ok(CiRecord {
                         ref_name: r.get(0)?,
                         floor: r.get::<_, i64>(1)? as u64,
                         run: r.get(2)?,
+                        reruns: r.get(3)?,
+                        asked: r.get(4)?,
                     })
                 },
             )
@@ -6795,61 +7044,6 @@ impl Store {
         })
     }
 
-    /// Lift the nightly-red admission hold of a project until `expires_at` (#2425). A new lift
-    /// replaces the one there.
-    pub fn set_nightly_lift(
-        &self,
-        project: u64,
-        who: &str,
-        reason: &str,
-        now_ms: u64,
-        expires_at: u64,
-    ) -> Result<(), StoreError> {
-        let (w, r) = (who.to_string(), reason.to_string());
-        self.write(move |c| {
-            c.execute(
-                "INSERT OR REPLACE INTO nightly_lifts(project, by, reason, at, expires_at) VALUES (?1,?2,?3,?4,?5)",
-                params![project as i64, w, r, now_ms as i64, expires_at as i64],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// End a project's nightly lift; true if there was one.
-    pub fn clear_nightly_lift(&self, project: u64) -> Result<bool, StoreError> {
-        self.write(move |c| {
-            Ok(c.execute(
-                "DELETE FROM nightly_lifts WHERE project = ?1",
-                params![project as i64],
-            )? > 0)
-        })
-    }
-
-    /// The project's nightly lift if it is live at `now_ms`.
-    pub fn nightly_lift(
-        &self,
-        project: u64,
-        now_ms: u64,
-    ) -> Result<Option<NightlyLift>, StoreError> {
-        let l = self.read(move |c| {
-            c.query_row(
-                "SELECT project, by, reason, at, expires_at FROM nightly_lifts WHERE project = ?1",
-                params![project as i64],
-                |r| {
-                    Ok(NightlyLift {
-                        project: r.get::<_, i64>(0)? as u64,
-                        by: r.get(1)?,
-                        reason: r.get(2)?,
-                        at: r.get::<_, i64>(3)? as u64,
-                        expires_at: r.get::<_, i64>(4)? as u64,
-                    })
-                },
-            )
-            .optional()
-        })?;
-        Ok(l.filter(|l| l.live_at(now_ms)))
-    }
-
     /// Record a testing pause (#2811); returns its id.
     #[allow(clippy::too_many_arguments)]
     pub fn start_testing_pause(
@@ -7539,6 +7733,31 @@ impl Store {
                 "UPDATE step_launches SET reported_model = ?2 WHERE run = ?1 AND seq = \
                  (SELECT MAX(seq) FROM step_launches WHERE run = ?1)",
                 params![run as i64, model],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// [`Store::set_reported_model`] for a run with more than one session at once: the newest
+    /// row of `provider` that was asked for `model` and `effort`.
+    pub fn set_reported_model_of(
+        &self,
+        run: u64,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        reported: &str,
+    ) -> Result<(), StoreError> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let effort = effort.to_string();
+        let reported = reported.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE step_launches SET reported_model = ?5 WHERE run = ?1 AND seq = \
+                 (SELECT MAX(seq) FROM step_launches WHERE run = ?1 AND provider = ?2 \
+                 AND model = ?3 AND effort = ?4)",
+                params![run as i64, provider, model, effort, reported],
             )?;
             Ok(())
         })
@@ -8638,6 +8857,38 @@ impl Store {
         })
     }
 
+    /// Replace a wrong landed commit `old` of a debt by `commit` (empty: not known). With
+    /// `reopen`, a paid debt that was not closed as moot is opened again in the same write, with
+    /// that text as its `last_result`. `false`: the debt no longer holds `old`.
+    pub fn correct_debt_landed(
+        &self,
+        id: u64,
+        old: &str,
+        commit: &str,
+        reopen: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let (old, commit) = (old.to_string(), commit.to_string());
+        let why = reopen.map(str::to_string);
+        let changed = self.write(move |c| {
+            let n = c.execute(
+                "UPDATE debts SET landed = ?3 WHERE id = ?1 AND landed = ?2",
+                params![id as i64, old, commit],
+            )?;
+            if let Some(why) = why.filter(|_| n > 0) {
+                c.execute(
+                    "UPDATE debts SET status = 'open', paid_at = 0, how = '', last_result = ?2
+                     WHERE id = ?1 AND status = 'paid' AND last_result != 'moot'",
+                    params![id as i64, why],
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if changed && reopen.is_some() {
+            self.debts_changed();
+        }
+        Ok(changed)
+    }
+
     /// A run tried an open debt and its suite was red.
     pub fn debt_tried(&self, id: u64, now_ms: u64) -> Result<(), StoreError> {
         self.write(move |c| {
@@ -8989,6 +9240,18 @@ impl Store {
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.set_freeze_from("known-red-ceiling", project, reason, fix_task, now_ms)
+    }
+
+    /// Set who an entry MASON added is from (never an owner's quarantine).
+    pub fn ledger_set_owner(&self, suite: &str, test: &str, owner: &str) -> Result<(), StoreError> {
+        let (s, t, o) = (suite.to_string(), test.to_string(), owner.to_string());
+        self.write(move |c| {
+            c.execute(
+                "UPDATE quarantine SET owner = ?3 WHERE suite = ?1 AND test = ?2 AND source NOT IN ('owner', 'flaky')",
+                params![s, t, o],
+            )
+            .map(|_| ())
+        })
     }
 
     /// Set the fix task of a ledger entry (and clear the note).

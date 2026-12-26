@@ -167,18 +167,24 @@ fn union_lands_with_one_fix_commit_and_no_split() {
     both_landed(&w, a, b);
 }
 
-#[test]
-fn weakening_the_test_in_a_red_union_is_refused_and_splits() {
-    let w = fixture(agent("git rm tests/batch.rs"), false, false);
-    pair(&w, "left");
+/// A repair the gate refuses ends the hunt (#3555): nothing is split, both members go back.
+fn refused_ends_the_hunt(edit: &str, why: &str) {
+    let w = fixture(agent(edit), false, false);
+    let (a, b) = pair(&w, "left");
     wait_for("the refused batch to finish", 180, || {
-        !outcomes(&w).is_empty() && batch(&w).finished_at.is_some()
+        w.sent_back(a).is_some() && w.sent_back(b).is_some() && batch(&w).finished_at.is_some()
     });
     let row = batch(&w);
+    assert_eq!(outcomes(&w).len(), 1);
     assert_eq!(outcomes(&w)[0]["outcome"], "refused by gate");
-    assert!(row.note.contains("removed"), "{}", row.note);
-    assert!(!w.d.store.batch_splits(row.id).unwrap().is_empty());
-    assert!(w.on_main("tests/batch.rs"));
+    assert!(row.note.contains(why), "{}", row.note);
+    assert!(w.d.store.batch_splits(row.id).unwrap().is_empty());
+    assert!(w.on_main("tests/batch.rs") && !w.on_main("repair"));
+}
+
+#[test]
+fn weakening_the_test_in_a_red_union_is_refused_and_ends_the_hunt() {
+    refused_ends_the_hunt("git rm tests/batch.rs", "removed");
 }
 
 fn check_fallback(edit: &str, outcome: &str, why: &str) {
@@ -199,9 +205,8 @@ fn check_fallback(edit: &str, outcome: &str, why: &str) {
 
 #[test]
 fn even_a_green_fix_cannot_touch_protected_paths() {
-    check_fallback(
+    refused_ends_the_hunt(
         "echo repaired > repair && echo '# comment' >> .mason/mason.toml",
-        "refused by gate",
         "protected path .mason/mason.toml",
     );
 }

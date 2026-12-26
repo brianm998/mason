@@ -102,8 +102,9 @@ pub fn card_json(card: &Card, hash: &str) -> Value {
     v
 }
 
-/// The most characters an answer's context may have.
-pub const CONTEXT_MAX: usize = 2000;
+/// The most characters an answer's context may have: room for a pasted command output or crash
+/// report, and still inside the [`DECISIONS_PROMPT_MAX`] a prompt includes.
+pub const CONTEXT_MAX: usize = 20_000;
 
 /// `text` followed by the owner's context, labelled as the owner's words.
 pub fn with_context(text: &str, context: Option<&str>) -> String {
@@ -1222,6 +1223,13 @@ fn cause_key(r: &mason_store::LedgerRow) -> String {
     }
 }
 
+/// Does `known_red_max` count the entry? An unexpired base-red one, except one the exit-script
+/// coverage job put there (task 3745): no landing caused it lately and it has a fix task, so
+/// dozens of old failures becoming visible at once must not freeze landing.
+fn counts_toward_ceiling(r: &mason_store::LedgerRow, now: u64) -> bool {
+    r.source == "base" && r.expires_at > now && r.owner != crate::exitcov_reds::LEDGER_OWNER
+}
+
 /// Unexpired base-red ledger entries per project name that count toward `known_red_max`, as
 /// `(causes, tests)`: tests sharing a fix task (or, without one, a `first_error` signature) are
 /// one cause (#3171). An entry from before the ledger kept its project is placed by
@@ -1237,7 +1245,7 @@ pub fn known_red_tally(
         Default::default();
     let mut tests: std::collections::BTreeMap<String, usize> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
-        if r.source != "base" || r.expires_at <= now {
+        if !counts_toward_ceiling(&r, now) {
             continue;
         }
         if let Some(n) = entry_project_name(d, w, &r) {
@@ -1278,7 +1286,7 @@ pub fn known_red_owed(
 ) -> std::collections::BTreeMap<String, (usize, usize)> {
     let mut out: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for r in d.store.ledger().unwrap_or_default() {
-        if r.source != "base" || r.expires_at <= now {
+        if !counts_toward_ceiling(&r, now) {
             continue;
         }
         let (Some(at), Some(n)) = (owed_landed_at(w, &r), entry_project_name(d, w, &r)) else {
@@ -2003,6 +2011,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::testing_pause::alerts(d));
     out.extend(crate::testing_pause_suggest::alerts(d));
     out.extend(crate::ci_schedule::cut_off_alerts(d));
+    out.extend(crate::ci_rerun::alerts(d));
     out.extend(crate::command_schedule::alerts(d));
     out.extend(crate::introspect::alerts(d));
     out.extend(silent_alerts(d));
@@ -2146,6 +2155,10 @@ fn fetch_alerts(d: &Daemon) -> Vec<(String, String, String)> {
                 return None;
             }
             let p = d.project(pid)?;
+            // A refused SSH key has its own, earlier alert (`ssh-refused:`).
+            if crate::ssh_keys::ssh_refusal(&err).is_some() {
+                return None;
+            }
             // A refusal of credentials has one alert and one fix, whether a push or a fetch met it.
             if let Some(a) = mason_landing::git::auth_failure(&err) {
                 if crate::ssh_keys::held(d, &p.id) {

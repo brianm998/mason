@@ -31,6 +31,7 @@ wait_for() {  # SECONDS WHAT CMD...
 }
 has_alert() { m alerts | grep -q -- "$1"; }
 lacks_alert() { ! m alerts | grep -q -- "$1"; }
+holder_named() { m alerts | grep "Git work is stuck" | grep -q "held by admin.rs:"; }
 
 git init -q --bare -b main "$root/origin.git"
 git clone -q "$root/origin.git" "$root/repo" 2>/dev/null
@@ -70,7 +71,8 @@ echo "   mason alerts shows: $(m alerts | grep 'Task #0 failed')"
 
 echo "== 2. the stuck alert appears and names the holder"
 wait_for 30 "the stuck alert" has_alert "Git work is stuck"
-m alerts | grep "Git work is stuck" | grep -q "held by http.rs" || fail "the holder is not named"
+# The alert can show before the pass knows the holder.
+wait_for 30 "the holder to be named" holder_named
 echo "   $(m alerts | grep 'Git work is stuck')"
 
 echo "== 3. it clears when the lock is released"

@@ -155,6 +155,7 @@ pub const ROUTES: &[(&str, &str, Rule)] = &[
     ("GET", "/node/jobs", Read),
     ("POST", "/node/doctor", OwnerOnly),
     ("GET", "/nodes", Read),
+    ("GET", "/nodes/load", Read),
     ("POST", "/nodes/add", LocalOnly),
     ("POST", "/nodes/update", LocalOnly),
     ("POST", "/nodes/remove", LocalOnly),

@@ -4,7 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."/..
 ui=clients/compose/app/src/main/kotlin/mason/monitor/ui
-grep -q 'HostsSection(' "$ui/Pages.kt"
+grep -q 'HostsContent(' "$ui/Pages.kt"
+grep -q 'HostsSection(model)' "$ui/HostsSection.kt"
 grep -q 'TaskCard(' "$ui/HostsSection.kt"
 grep -q 'Hosts.cards(' "$ui/HostsSection.kt"
 grep -q 'hosts:card:' "$ui/HostsSection.kt"

@@ -936,6 +936,19 @@ pub struct Opts {
     pub past_budget: bool,
 }
 
+/// Was a launch refused only because the task closed and its directory went with it? A cancel
+/// while the diagnosis starts removes the worktree it was to run in; the refusal says nothing
+/// about the agent CLI, and holding the project for it would stop every claim for
+/// [`crate::agentbin::TRANSIENT_HOLD`].
+fn closed_under_it(d: &Daemon, task: TaskId, wt: &std::path::Path) -> bool {
+    !wt.exists()
+        && d.world().is_ok_and(|w| {
+            w.tasks
+                .get(&task)
+                .is_some_and(|t| matches!(t.state, State::Canceled | State::Landed))
+        })
+}
+
 /// [`start`] with its options.
 pub fn start_with(d: &Arc<Daemon>, task: TaskId, run: StepRunId, opts: Opts) -> Result<(), String> {
     let manual = opts.manual;
@@ -1217,7 +1230,9 @@ fn diagnose(
     // A session that never started looked at nothing: it spends no budget and says nothing
     // about the task (s1287).
     if let Some(said) = crate::agentbin::could_not_start(&report.end) {
-        crate::agentbin::launch_failed(d, c.project_id, said);
+        if !closed_under_it(d, task, wt) {
+            crate::agentbin::launch_failed(d, c.project_id, said);
+        }
         return;
     }
     // Rung one of the ladder: a crash, a lost host or the deadline is tried once more at another
@@ -1234,7 +1249,9 @@ fn diagnose(
             match attempt(spec2, "alt") {
                 Ok(r) => {
                     if let Some(said) = crate::agentbin::could_not_start(&r.end) {
-                        crate::agentbin::launch_failed(d, c.project_id, said);
+                        if !closed_under_it(d, task, wt) {
+                            crate::agentbin::launch_failed(d, c.project_id, said);
+                        }
                         return;
                     }
                     report = r;

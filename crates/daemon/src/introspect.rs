@@ -294,7 +294,10 @@ pub fn tick(d: &Arc<Daemon>) {
         // Mark it run now, so a slow job is not started a second time.
         // (A followed CI run is looked at again and again: that is not the schedule running.)
         if let Ok(Some(mut row)) = d.store.schedule(&name) {
-            if own && row.follow.is_empty() {
+            // A full-CI schedule marks itself (`schedule::run_at`) only when it has decided:
+            // marked here, a deferred start would not be asked again until it next fell due.
+            let decides = matches!(&job, Job::Schedule(..)) && row.kind == "ci";
+            if own && !decides && row.follow.is_empty() {
                 row.last_run = now;
                 let _ = d.store.put_schedule(&row);
             }

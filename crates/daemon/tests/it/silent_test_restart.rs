@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A test step open past `stuck_min` with no run open and no wait is restarted by the sweep, once
-//! (#3078). The clock is driven: the pass takes `now`, so nothing here waits for a duration.
+//! per attempt and at most four times per task in the retry window (#3078, #3740). The clock is driven: the pass takes `now`, so nothing here waits for a duration.
 
 use crate::support;
 use mason_core::*;
@@ -96,27 +96,76 @@ fn a_test_step_waiting_for_a_runner_is_left_alone() {
     assert_eq!(state_of(&d, t), State::Testing);
 }
 
+/// Restart the silent step and wait until the run that replaces it is open.
+fn restart(d: &Arc<Daemon>, t: TaskId, now: u64) {
+    let run = d.world().unwrap().open_run(t).unwrap();
+    assert_eq!(pass(d, now), vec![t.0]);
+    wait_for("the step to run again", 60, || {
+        d.world().unwrap().open_run(t).is_some_and(|id| id != run)
+            && state_of(d, t) == State::Testing
+    });
+}
+
 #[test]
-fn a_second_silence_in_the_same_attempt_is_left_to_health() {
+fn a_second_silent_attempt_is_restarted_too() {
     let (_s, d, t, _gate) = testing();
     let now = late(&d);
-    assert_eq!(pass(&d, now), vec![t.0]);
-    let after_first = test_runs(&d, t);
-    wait_for("the step to run again", 60, || {
-        test_runs(&d, t) > after_first - 1 && state_of(&d, t) == State::Testing
-    });
-    let again = pass(&d, now + 2 * 3_600_000);
-    assert!(again.is_empty());
+    restart(&d, t, now);
+    restart(&d, t, now + 2 * 3_600_000);
+    assert_eq!(
+        said(&d, t, now),
+        vec![mason_daemon::never_polled::SILENT_REASON.to_string(); 2]
+    );
+}
+
+#[test]
+fn the_same_attempt_is_restarted_once() {
+    let (_s, d, t, _gate) = testing();
+    let now = late(&d);
+    // The sweep's snapshot from before the restart still shows the first attempt open.
+    let snapshot = d.world().unwrap();
+    restart(&d, t, now);
+    let after = test_runs(&d, t);
+    assert!(mason_daemon::never_polled::silent_pass(&d, &snapshot, now).is_empty());
+    assert_eq!(test_runs(&d, t), after);
+    assert_eq!(said(&d, t, now).len(), 1);
+    // Not a refused restart: the sweep does not ask for one.
+    assert!(d
+        .store
+        .interventions(0)
+        .unwrap()
+        .iter()
+        .all(|i| i.kind != "silent_restart_refused"));
+}
+
+#[test]
+fn the_cap_leaves_the_task_to_stuck_host() {
+    let (_s, d, t, _gate) = testing();
+    let now = late(&d);
+    for _ in 0..mason_daemon::never_polled::SILENT_CAP {
+        restart(&d, t, now);
+    }
+    let runs = test_runs(&d, t);
+    assert!(pass(&d, now).is_empty());
+    assert_eq!(test_runs(&d, t), runs);
     assert_eq!(state_of(&d, t), State::Testing);
+    assert_eq!(said(&d, t, now).len(), 4);
+    // The step host's job may still be starting.
+    wait_for("the silent step in the health facts", 60, || {
+        !mason_daemon::health::gather(&d, now).silent_restarts.is_empty()
+    });
+    let gathered = mason_daemon::health::gather(&d, now);
     let x = mason_core::health::Facts {
         silent_hosts: vec![(t.0, 3 * 3_600_000)],
+        silent_restarts: gathered.silent_restarts,
         ..Default::default()
     };
-    assert!(
-        mason_core::health::judge(&x, &mason_core::health::Limits::default())
-            .iter()
-            .any(|f| f.key == format!("stuck:host:{}", t.0))
-    );
+    let found = mason_core::health::judge(&x, &mason_core::health::Limits::default());
+    let stuck = found
+        .iter()
+        .find(|f| f.key == format!("stuck:host:{}", t.0))
+        .unwrap();
+    assert!(stuck.summary.contains("restarted 4 times"), "{}", stuck.summary);
 }
 
 /// The automatic restart is not the owner's: `Retried { auto: true }`, no owner note kept and no

@@ -87,6 +87,7 @@ fn site(wt: &Path) -> Site {
         resplit: None,
         test_env: vec![],
         host_os: Os::Linux,
+        default_label_free: false,
         gh: GitHub::new(
             Arc::new(NoHttp),
             "https://api.github.com",
@@ -122,6 +123,7 @@ fn spec(id: &str) -> RunSpec {
         shard_lists: vec![],
         shard_command: None,
         partial_lists: false,
+        keep_delivered: false,
         shards_wanted: 0,
         width: 0,
         first: vec![],

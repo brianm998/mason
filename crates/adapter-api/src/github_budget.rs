@@ -10,6 +10,10 @@
 //!
 //! * A refusal for the quota waits for the reset: while the record says the quota is used up
 //!   and the reset is ahead, nothing is sent ([`wait_s`]).
+//! * GitHub can keep two `core` windows at once (2026-12-22: `/rate_limit` said 339 of 5000
+//!   used while ordinary requests were refused in a window resetting 192 s earlier). The other
+//!   live windows are kept beside the record: one that keeps refusing stops the sending too,
+//!   and the fullest one paces the callers.
 //! * A caller stretches its interval when the recent rate would use the quota up before the
 //!   reset ([`paced_interval`], [`paced`]); the account-wide counter and CI history first.
 //! * Each caller's calls are counted, charged (any answer but 304) and not ([`snapshot`]).
@@ -32,6 +36,8 @@ const RESET_JITTER_S: u64 = 120;
 /// own, before they replace it while the record's window is live and no `/rate_limit` read
 /// vouches for it ([`Budget::record`]).
 const AGREE: u32 = 3;
+/// The most live windows kept beside the record.
+const SEEN_MAX: usize = 4;
 /// How often `GET /rate_limit` (free: it is not charged to the quota) is read, in seconds.
 const AUTH_EVERY_S: u64 = 300;
 /// The soonest a read is tried again after an attempt, failed or not, in seconds.
@@ -136,10 +142,21 @@ struct Totals {
     charged: u64,
 }
 
+/// A live window as the answers named it, whatever the record holds.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    q: Quota,
+    /// Refusals of this window since the last answered request.
+    refusals: u32,
+    /// [`AGREE`] of them came: nothing is sent until the window's reset.
+    refusing: bool,
+}
+
 /// The quota and what each caller has spent. Pure: the clock is passed in.
 #[derive(Default)]
 pub struct Budget {
     core: Option<Quota>,
+    seen: Vec<Seen>,
     /// Recent calls: (second, caller, charged), oldest first.
     events: VecDeque<(u64, String, bool)>,
     totals: BTreeMap<String, Totals>,
@@ -209,7 +226,9 @@ impl Budget {
         let t = self.totals.entry(caller.to_string()).or_default();
         t.calls += 1;
         t.charged += charged as u64;
-        let Some(new) = quota_of(headers) else {
+        let quota = quota_of(headers);
+        self.see(now_s, status, quota);
+        let Some(new) = quota else {
             return;
         };
         let Some(old) = self.core.filter(|q| q.reset > now_s) else {
@@ -237,6 +256,62 @@ impl Budget {
         } else {
             self.cand = Some((cand, n));
         }
+    }
+
+    /// Keep each live window as last answered, and count its refusals for the quota. Answers
+    /// arrive from many threads in any order: any answered request starts the count again, but
+    /// a window already refusing stays so until its reset, whatever an earlier request's late
+    /// answer (or a `/rate_limit` read) says.
+    fn see(&mut self, now_s: u64, status: u16, quota: Option<Quota>) {
+        self.seen.retain(|s| s.q.reset > now_s);
+        let refused = matches!(status, 403 | 429) && quota.is_some_and(|q| q.remaining == 0);
+        if !refused {
+            self.seen.iter_mut().for_each(|s| s.refusals = 0);
+        }
+        let Some(new) = quota.filter(|q| q.reset > now_s) else {
+            return;
+        };
+        let i = match self.seen.iter().position(|s| same_window(&s.q, &new)) {
+            Some(i) => {
+                self.seen[i].q = merge(&self.seen[i].q, &new);
+                i
+            }
+            None => {
+                if self.seen.len() >= SEEN_MAX {
+                    let oldest = (0..self.seen.len())
+                        .min_by_key(|&i| (self.seen[i].refusing, self.seen[i].q.reset));
+                    self.seen.swap_remove(oldest.unwrap_or_default());
+                }
+                self.seen.push(Seen {
+                    q: new,
+                    refusals: 0,
+                    refusing: false,
+                });
+                self.seen.len() - 1
+            }
+        };
+        if refused {
+            let s = &mut self.seen[i];
+            s.refusals = s.refusals.saturating_add(1);
+            s.refusing |= s.refusals >= AGREE;
+        }
+    }
+
+    /// The used-up window that ends last: the record's with nothing left, or one that keeps
+    /// refusing.
+    fn used_up(&self, now_s: u64) -> Option<Quota> {
+        self.core
+            .filter(|q| q.remaining == 0)
+            .into_iter()
+            .chain(self.seen.iter().filter(|s| s.refusing).map(|s| s.q))
+            .filter(|q| q.reset > now_s)
+            .max_by_key(|q| q.reset)
+            .map(|q| Quota { remaining: 0, ..q })
+    }
+
+    /// The record itself, while its window has not ended.
+    fn record_quota(&self, now_s: u64) -> Option<Quota> {
+        self.core.filter(|q| q.reset > now_s)
     }
 
     fn authority_fresh(&self, now_s: u64) -> bool {
@@ -272,7 +347,7 @@ impl Budget {
         {
             return false;
         }
-        let due = self.quota(now_s).is_none()
+        let due = self.record_quota(now_s).is_none()
             || self
                 .auth_at
                 .is_none_or(|t| now_s.saturating_sub(t) >= AUTH_EVERY_S);
@@ -292,16 +367,15 @@ impl Budget {
         }
     }
 
-    /// The quota, while its window has not ended.
+    /// The used-up window when there is one, else the record's while it has not ended.
     pub fn quota(&self, now_s: u64) -> Option<Quota> {
-        self.core.filter(|q| q.reset > now_s)
+        self.used_up(now_s).or_else(|| self.record_quota(now_s))
     }
 
     /// Seconds until the reset when the quota is used up and the reset is ahead: nothing may be
     /// sent until then. At least 1.
     pub fn wait_s(&self, now_s: u64) -> Option<u64> {
-        let q = self.quota(now_s)?;
-        (q.remaining == 0).then(|| (q.reset - now_s).max(1))
+        self.used_up(now_s).map(|q| (q.reset - now_s).max(1))
     }
 
     /// Charged requests per second over the last [`WINDOW_S`] (less when the record is
@@ -327,10 +401,13 @@ impl Budget {
 
     /// `base_s`, stretched for the budget.
     pub fn paced(&self, now_s: u64, base_s: u64, prio: Priority) -> u64 {
-        match self.quota(now_s) {
-            Some(q) => paced_interval(&q, now_s, base_s, self.charged_rate(now_s), prio),
-            None => base_s,
-        }
+        let rate = self.charged_rate(now_s);
+        self.quota(now_s)
+            .into_iter()
+            .chain(self.seen.iter().map(|s| s.q).filter(|q| q.reset > now_s))
+            .map(|q| paced_interval(&q, now_s, base_s, rate, prio))
+            .max()
+            .unwrap_or(base_s)
     }
 
     /// Charged requests of the last [`WINDOW_S`] by caller, the most first.
@@ -752,6 +829,109 @@ mod tests {
         let q = b.quota(NOW + 3).unwrap();
         assert_eq!((q.remaining, q.reset), (4367, REAL));
         assert_eq!(b.snapshot(NOW + 3)["callers"][0]["calls"], 4);
+    }
+
+    /// Measured 2026-12-22: `/rate_limit` said 339 of 5000 used, reset 1797999983, while
+    /// `/repos/...` and `/actions/runs` answered 403 with nothing left, reset 1797999791.
+    const READ: u64 = 1_797_999_983;
+    const USED_UP: u64 = 1_797_999_791;
+    const THEN: u64 = 1_797_998_000;
+
+    fn read_2026_12_22() -> Quota {
+        Quota {
+            limit: 5000,
+            remaining: 4661,
+            reset: READ,
+            used: Some(339),
+        }
+    }
+
+    #[test]
+    fn a_window_that_keeps_refusing_stops_the_sending_whatever_rate_limit_says() {
+        let mut b = Budget::new();
+        b.note_authoritative(THEN, read_2026_12_22());
+        for i in 0..2 {
+            b.record("ci-watch", THEN + i, 403, &hdrs(5000, 0, USED_UP));
+        }
+        assert_eq!(b.wait_s(THEN + 2), None);
+        b.record("remote-run", THEN + 2, 429, &hdrs(5000, 0, USED_UP + 1));
+        let now = THEN + 3;
+        assert_eq!(b.wait_s(now), Some(USED_UP + 1 - now));
+        // A later read does not clear it, nor does the late answer of an earlier request.
+        b.note_authoritative(now, read_2026_12_22());
+        b.record("a", now, 200, &hdrs(5000, 12, USED_UP));
+        assert_eq!(b.wait_s(now), Some(USED_UP + 1 - now));
+        let v = b.snapshot(now);
+        assert_eq!(v["exhausted"], true);
+        assert_eq!(v["remaining"], 0);
+        assert_eq!(v["reset_ms"], (USED_UP + 1) * 1000);
+        assert_eq!(b.quota(now).unwrap().remaining, 0);
+        // At its reset everything goes on.
+        let after = USED_UP + 1;
+        assert_eq!(b.wait_s(after), None);
+        let v = b.snapshot(after);
+        assert_eq!(v["exhausted"], false);
+        assert_eq!(v["reset_ms"], READ * 1000);
+        assert_eq!(b.paced(after, 30, Priority::Collect), 30);
+    }
+
+    #[test]
+    fn an_answered_request_starts_the_count_of_refusals_again() {
+        let mut b = Budget::new();
+        b.note_authoritative(THEN, read_2026_12_22());
+        let refuse = |b: &mut Budget| b.record("a", THEN, 403, &hdrs(5000, 0, USED_UP));
+        refuse(&mut b);
+        refuse(&mut b);
+        b.record("a", THEN, 200, &hdrs(5000, 4660, READ));
+        refuse(&mut b);
+        refuse(&mut b);
+        assert_eq!(b.wait_s(THEN), None);
+        // An answer without quota headers is one too.
+        b.record("a", THEN, 404, &[]);
+        refuse(&mut b);
+        refuse(&mut b);
+        assert_eq!(b.wait_s(THEN), None);
+        refuse(&mut b);
+        assert_eq!(b.wait_s(THEN), Some(USED_UP - THEN));
+    }
+
+    #[test]
+    fn one_odd_endpoint_refused_among_answered_ones_stops_nothing() {
+        let mut b = Budget::new();
+        b.note_authoritative(THEN, read_2026_12_22());
+        for i in 0..20 {
+            b.record("odd", THEN + i, 403, &hdrs(5000, 0, USED_UP));
+            b.record("a", THEN + i, 200, &hdrs(5000, 4600 - i, READ));
+        }
+        assert_eq!(b.wait_s(THEN + 20), None);
+        assert_eq!(b.snapshot(THEN + 20)["exhausted"], false);
+        // Nor do refusals that name no quota, or another resource's.
+        let mut search = hdrs(30, 0, USED_UP);
+        search.retain(|(k, _)| k != "x-ratelimit-resource");
+        search.push(("x-ratelimit-resource".into(), "search".into()));
+        for _ in 0..5 {
+            b.record("a", THEN + 20, 403, &[]);
+            b.record("a", THEN + 20, 403, &search);
+        }
+        assert_eq!(b.wait_s(THEN + 20), None);
+    }
+
+    #[test]
+    fn pacing_follows_the_fuller_used_window() {
+        let mut b = Budget::new();
+        b.note_authoritative(THEN, read_2026_12_22());
+        // 1 request/s against the read window's thousands: the normal interval.
+        for t in 0..600 {
+            b.record("remote-run", THEN + t, 200, &hdrs(5000, 4661, READ));
+        }
+        let now = THEN + 600;
+        assert_eq!(b.paced(now, 30, Priority::Collect), 30);
+        // The other window has 100 left for the 1191 s to its reset.
+        b.record("a", now, 200, &hdrs(5000, 100, USED_UP));
+        assert_eq!(b.wait_s(now), None);
+        assert_eq!(b.quota(now).unwrap().reset, READ);
+        assert!(b.paced(now, 30, Priority::Collect) >= 300);
+        assert_eq!(b.paced(USED_UP, 30, Priority::Collect), 30);
     }
 
     #[test]

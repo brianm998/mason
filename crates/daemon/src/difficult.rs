@@ -28,8 +28,11 @@ pub fn start(d: &Arc<Daemon>, pid: ProjectId, cfg: &LandingConfig, tip: &str, to
     let spawned = std::thread::Builder::new()
         .name("resolve-ahead".into())
         .spawn(move || {
-            pass(&worker, pid, &cfg, &tip, &todo);
-            crate::landing::with_predict(&worker, pid, |st| st.ahead_running = false);
+            let done = || crate::landing::with_predict(&worker, pid, |st| st.ahead_running = false);
+            crate::bg::guarded(&worker, "resolving ahead", done, || {
+                pass(&worker, pid, &cfg, &tip, &todo);
+                done();
+            });
         });
     if spawned.is_err() {
         crate::landing::with_predict(d, pid, |st| st.ahead_running = false);

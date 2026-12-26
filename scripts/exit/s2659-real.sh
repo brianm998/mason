@@ -20,4 +20,4 @@ daemon=$!
 until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
 out=$(m resources --json | python3 -I -c "import json,sys; c=json.load(sys.stdin)['cpu']; print(c.get('source'), c.get('busy_pct'))")
 [ "$out" = "file 37" ] || { echo "FAILED: expected 'file 37', got '$out'" >&2; exit 1; }
-echo "OK s2659-real"
+echo "RESULT s2659-real: ok (MASON_TEST_CONFIG read, the old variable ignored)"
