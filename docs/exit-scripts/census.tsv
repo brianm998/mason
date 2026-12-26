@@ -168,7 +168,7 @@ s154.sh	e2e	run 1 success success ;; run 2 failure failure ;; run 3 failure fail
 s155.sh	e2e	-	other first ;; other first: holding llm:claude ;; "pipeline": "other" ;; other pipeline: other first: holding llm:claude	y	n	-	-
 s1550.sh	cargo+text	-p mason-daemon --lib pacing::tests:: -- --quiet ;; -p mason-daemon --test it pacing:: -- --quiet	pace_hold ;; pace_resume ;; pace_resume ;; pacing_hold\|pace_hold	n	n	-	-
 s1551.sh	cargo+text	-p mason-landing --lib plan::tests 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
-s1552.sh	cargo+text	-p mason-daemon --lib base_fix_body 2>&1 | grep 'test result: ok' || { echo "FAILED: base_fix_body" >&2; exit 1; } ;; -p mason-daemon --lib an_open_task_naming 2>&1 | grep 'test result: ok' || { echo "FAILED: covering" >&2; exit 1; }	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1552.sh	cargo+text	-p mason-daemon --lib base_fix_body 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&2;  ;; -p mason-daemon --lib an_open_task_naming 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1556.sh	text-lint	-	fn split_not_run ;; DELETE FROM flaky WHERE test LIKE '%(not run:%'	n	n	-	-
 s1562.sh	cargo+text	-p mason-adapters an_upload_without_hidden_files_is_flagged	include-hidden-files: true	n	n	-	-
 s1568.sh	cargo+text	-p mason-store --test store a_diagnosis_added_with_its_card 2>&1 | tail -5 | grep 'test result: ok'	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
@@ -194,9 +194,9 @@ s1623.sh	cargo+text	-p mason-daemon --lib early_red 2>&1 | grep 'test result: ok
 s1626.sh	e2e	-	-	y	n	-	-
 s1628.sh	e2e	-	$pat ;; no account "nope"	n	n	-	-
 s1631.sh	cargo+text	-p mason-conformance --test ci_gates	^      max_macos_runners:	n	n	-	calls repo gate: bash scripts/check-workflows.sh
-s1632.sh	cargo+text	-p mason-store --test store persistent_reds_since_for 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: store q ;; -p mason-daemon --lib red_rows_are_the_projects_own 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: diagcause	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1632.sh	cargo+text	-p mason-store --test store persistent_reds_since_for 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { printf '% ;; -p mason-daemon --lib red_rows_are_the_projects_own 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { printf '%s\	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1634.sh	cargo+text	-p mason-daemon --test it credits_account:: ;; -p mason-daemon --lib credit_cycles_start_on_the_cycle_day ;; -p mason-adapters --lib credit	^# Stage 1634	n	n	-	mentions docs/stages
-s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1 | grep 'test result: ok' || { echo "FAILED: selection unit tests" >&2; exit 1; } ;; -p mason-daemon --test it proxy:: -- --skip expired_hold_proxy:: 2>&1 | grep 'test result: ok. 3 passed' || { echo "FAIL	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1635.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&2; echo " ;; -p mason-daemon --test it proxy:: -- --skip expired_hold_proxy:: 2>&1) && grep 'test result: ok. 3 passed' <<<"$out" ||	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1636.sh	e2e	-	not available	y	n	-	-
 s1637.sh	e2e	-p mason-adapters --lib codex::	usage limit is reached ;; 3:00 pm	n	n	-	-
 s1639.sh	e2e	-p mason-adapters --lib antigravity:: ;; -p mason-adapters --test antigravity the_usage_probe_reads_the_weekly_window ;; run ok o1 ;; run lim o2 ;; run out o3	result: PASS ;; 3h12m5s ;; log	n	n	-	mentions docs/stages; cargo via helper function
@@ -216,7 +216,7 @@ s1667.sh	e2e	-p mason-daemon --lib -- --exact "$t" 2>&1) || { echo "$out" >&2; e
 s1668.sh	e2e	-p mason-daemon --lib -- --exact "exitcov::tests::$t" 2>&1) || { echo "$out" >&2; fail "$t"; }	^scripts/	n	n	-	-
 s1669.sh	e2e	-	mason-workspace-hack	n	n	-	hand-checked
 s167.sh	e2e	-	-	y	n	-	-
-s1670.sh	cargo+text	-p mason-daemon --lib -- triageguard second_stage 2>&1 | grep 'test result: ok' || { echo "FAILED: unit tests" >&2; exit ;; -p mason-daemon --test it second_stage 2>&1 | grep 'test result: ok' || { echo "FAILED: second_stage integration tests"	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1670.sh	cargo+text	-p mason-daemon --lib -- triageguard second_stage 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" |  ;; -p mason-daemon --test it second_stage 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1671.sh	e2e	-	waiting for your approval ;; approve protected file changes on ;; approve protected file changes on	y	n	-	-
 s1674.sh	e2e	-	topBarMascotMinSide: CGFloat = 48 ;; TOP_BAR_MASCOT_MIN: Dp = 48.dp ;; min(illustration, bar) ;; minOf(illustration, bar) ;; TopBarProviders(model: model) ;; ForEach(chips) ;; fun TopBarProviders(cards: List<TopBarProvider> ;; TopBarProvider.cards(	n	n	-	-
 s1675.sh	e2e	-	release create	n	n	-	calls repo gate: bash scripts/check-spdx.sh
@@ -231,7 +231,7 @@ s17-real.sh	e2e	-	state=running	y	n	-	-
 s17.sh	e2e	-p mason-daemon --lib protect 2>&1 | grep 'test result' ;; -p mason-daemon --test it selfguard:: 2>&1 | grep 'test result'	waiting for your approval ;; waiting for your approval ;; waiting for your approval ;; task #0 .*WAITING FOR YOU.*crates/testing/src/verdict.rs ;; task #1 .*WAITING FOR YOU.*removed assertion at crates/engine/tests/matrix.rs ;; waits for your approval ;; task #1 ;; task #3	y	n	-	tests MASON_TESTS_ALREADY_RAN
 s1706.sh	wrapper	-	-	n	n	-	-
 s1711.sh	e2e	-	MascotPicture(id: "nothing_landing" ;; l.queue.isEmpty ;; MascotPicture("nothing_landing"	n	n	-	-
-s1717.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1 | grep 'test result: ok' || { echo "FAILED: policy unit tests" >&2; exit 1; } ;; -p mason-daemon --test it llm_policy:: 2>&1 | grep 'test result: ok. 3 passed' || { echo "FAILED: fiscal restraint waits	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
+s1717.sh	cargo+text	-p mason-daemon --lib proxy:: 2>&1) && grep 'test result: ok' <<<"$out" || { printf '%s\n' "$out" | tail -30 >&2; echo " ;; -p mason-daemon --test it llm_policy:: 2>&1) && grep 'test result: ok. 3 passed' <<<"$out" || { printf '%s\n' "$out" | t	-	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1718.sh	e2e	-	-	n	n	-	-
 s1719.sh	e2e	-p mason-daemon --lib -- --exact "exitcov::tests::$t" 2>&1) || { echo "$out" >&2; fail "$t"; } ;; -p mason-daemon --lib -- --exact "greenreuse::tests::$t" 2>&1) || { echo "$out" >&2; fail "$t"; } ;; -p mason-daemon --test it run_check_own_exits 2>&1) || { echo "$out" >&2; fail "run_check_own_exits"; }	^scripts/ ;; ^scripts/ ;; exit-scripts: 1 script(s): your own (s2). The test step runs the same; the scripts your change may affect run in the landing batch. ;; all ;; exit-scripts: not run here, your change adds or edits no exit script; the test step runs none either, and the landing batch runs the ones it may affect.	n	n	-	tests MASON_TESTS_ALREADY_RAN
 s1722.sh	cargo+text	-p mason-releases ;; -p mason-daemon --test it release_version ;; -p mason-pipeline --lib a_version_answer	-	n	n	-	mentions docs/stages; calls repo gate: bash scripts/check-pure.sh crates/releases/src
@@ -258,7 +258,7 @@ s1801.sh	cargo+text	-p mason-daemon --test it release_runner::exit_ -- --test-th
 s1809.sh	text-lint	-	crate::statetools::attach(&contract, d)	n	n	-	-
 s1822.sh	text-lint	-	stop_leftovers	n	n	-	-
 s1823.sh	e2e	-p mason-daemon --lib node_run::tests::a_job_with_a_key ;; -p mason-daemon --lib node_run::tests::the_slot_map ;; -p mason-daemon --lib node_run::tests::a_jobs_kind_key ;; -p mason-daemon --test it node_warm_slots	-	n	n	-	-
-s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: $2" >&2; cargo test "${args[@]}" ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
+s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { echo "FAILED: $2" >&2; printf '%s\ ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s19.sh	e2e	-p mason-plugins 2>&1 | grep 'test result' | head -3 ;; -p mason-definition --test plugins 2>&1 | grep 'test result'	$2 ;; ^migration-check  unapproved ;; "x-plugin": "migration-check" ;; check-two (migration-check) ;; ^junit-parser  refused ;; needs protocol 3 ;; check ;; needs approval	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib
 s191.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-version.sh || fail=1
 s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	-
@@ -796,7 +796,7 @@ s65.sh	e2e	-	^self: ;; 0/1 open ;; no issues waiting ;; #403 ;; relink ;; no iss
 s651.sh	cargo+text	-p mason-daemon --lib ten_compiles_behind_a_waiting_exclusive_lease_all_name_it >/dev/null 2>&1; then	-	n	n	-	-
 s655.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s656.sh	wrapper	-	0620 ;; 0630 ;; s627	n	n	-	-
-s66.sh	e2e	-	$dir ;; host lost .test. \(re-run once on a fresh host\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record	y	n	-	-
+s66.sh	e2e	-	$root/masond.log ;; WARN|ERROR|host|task=$1 ;; $dir ;; host lost .test. \(re-run once on a fresh host\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record	y	n	-	-
 s660.sh	cargo+text	-p mason-adapters --test codex --test conformance --test mcp	^#!\[cfg(unix)\]	n	n	-	-
 s661.sh	e2e	-	-	n	n	-	-
 s662.sh	e2e	-	-	n	n	-	-
