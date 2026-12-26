@@ -32,10 +32,6 @@ on:
         description: "Most macOS runners each macOS matrix of the full run uses at once (max-parallel)"
         type: string
         default: "2"
-      exit_weights:
-        description: "Measured exit-script times, sNNN:seconds,... (MASON fills it in)"
-        type: string
-        default: ""
 
 # A newer push to the same ref cancels the older run, except on develop. The
 # full run has its own group, so a landing never cancels it (decision 0447).
@@ -272,29 +268,14 @@ jobs:
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       count: ${{ steps.plan.outputs.count }}
-      macos_shards: ${{ steps.plan.outputs.macos_shards }}
-      macos_count: ${{ steps.plan.outputs.macos_count }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # The times MASON measured (#3750); they override weights.txt, the same in every job.
-      - if: inputs.exit_weights != ''
-        env:
-          EXIT_WEIGHTS: ${{ inputs.exit_weights }}
-        run: printf '%s\n' "$EXIT_WEIGHTS" | tr ',' '\n' | tr ':' ' ' > scripts/exit/weights.measured.txt
-        shell: bash
       - id: plan
         run: |
           n=$(MASON_EXIT_SHARDS_FOR=4200 bash scripts/run-exit-scripts.sh)
           echo "count=$n" >> "$GITHUB_OUTPUT"
           echo "shards=[$(seq -s, 1 "$n")]" >> "$GITHUB_OUTPUT"
           echo "exit scripts: $n shards"
-          # macOS runs only the listed scripts (#3750), sized by weight too; they take about
-          # 1.5 times as long there, so each shard holds less.
-          list=$(awk '/^s[0-9]/ { printf "scripts/exit/%s.sh ", $1 }' scripts/exit/macos-only.txt)
-          m=$(MASON_EXIT_SELECTED="$list" MASON_EXIT_SHARDS_MIN=1 MASON_EXIT_SHARDS_FOR=2800 bash scripts/run-exit-scripts.sh)
-          echo "macos_count=$m" >> "$GITHUB_OUTPUT"
-          echo "macos_shards=[$(seq -s, 1 "$m")]" >> "$GITHUB_OUTPUT"
-          echo "exit scripts on macOS: $m shards"
 
   exit-scripts:
     # Waits for the `test` job (decision 2751): its names answer the cargo lines of the scripts.
@@ -312,12 +293,6 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # The times MASON measured (#3750); they override weights.txt, the same in every job.
-      - if: inputs.exit_weights != ''
-        env:
-          EXIT_WEIGHTS: ${{ inputs.exit_weights }}
-        run: printf '%s\n' "$EXIT_WEIGHTS" | tr ',' '\n' | tr ':' ' ' > scripts/exit/weights.measured.txt
-        shell: bash
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The Linux legs' passing test names, one file; none when an artifact is missing (the
       # scripts then run whole).
@@ -377,31 +352,20 @@ jobs:
   # The macOS legs of the two jobs above, full run only (decision 0204).
   exit-scripts-macos:
     if: github.event_name == 'workflow_dispatch' && inputs.macos
-    needs: exit-plan
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_macos_runners || '256') }}
       matrix:
-        shard: ${{ fromJSON(needs.exit-plan.outputs.macos_shards) }}
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: macos-latest
     # 90, as exit-scripts: the 3600 s per-script limit must fire first (decision 1064).
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # The times MASON measured (#3750); they override weights.txt, the same in every job.
-      - if: inputs.exit_weights != ''
-        env:
-          EXIT_WEIGHTS: ${{ inputs.exit_weights }}
-        run: printf '%s\n' "$EXIT_WEIGHTS" | tr ',' '\n' | tr ':' ' ' > scripts/exit/weights.measured.txt
-        shell: bash
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: |
-          MASON_EXIT_SELECTED=$(awk '/^s[0-9]/ { printf "scripts/exit/%s.sh ", $1 }' scripts/exit/macos-only.txt)
-          export MASON_EXIT_SELECTED
-          bash scripts/run-exit-scripts.sh
-        shell: bash
+      - run: bash scripts/run-exit-scripts.sh
         env:
-          MASON_EXIT_SHARD: "${{ matrix.shard }}/${{ needs.exit-plan.outputs.macos_count }}"
+          MASON_EXIT_SHARD: "${{ matrix.shard }}/10"
           MASON_TESTS_ALREADY_RAN: "1"
           MASON_SKIP_SWIFT: "1"
           MASON_SKIP_COMPOSE: "1"
