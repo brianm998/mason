@@ -972,7 +972,6 @@ fn spawn(
     args: &[&str],
     limit: Duration,
 ) -> Result<Vec<u8>, GitError> {
-    count_spawn(at);
     let err = |code, stderr: String, timed_out| GitError {
         args: args.iter().map(|s| s.to_string()).collect(),
         code,
@@ -983,6 +982,12 @@ fn spawn(
     let _held = lock
         .as_ref()
         .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    // Vetted again here, after the wait for the lock: a fetch can be held up as long as the one
+    // before it, and the config is writable by agents all that time.
+    if let Err(why) = vet_local_config(cwd) {
+        return Err(err(None, why, false));
+    }
+    count_spawn(at);
     let mut cmd = command();
     cmd.args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
         .args(["-c", "commit.gpgsign=false", "-c", "core.editor=true"]);
@@ -1850,6 +1855,48 @@ mod hygiene_tests {
             assert!(vet_local_config(&at).is_ok(), "{}", at.display());
         }
         assert_eq!(spawns_on_this_thread(""), before);
+    }
+
+    #[test]
+    fn a_config_made_unsafe_while_a_fetch_waits_for_the_lock_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q", "--bare", "origin.git"]).unwrap();
+        run(d.path(), &["clone", "-q", "origin.git", "repo"]).unwrap();
+        let repo = d.path().join("repo");
+
+        // With the config unchanged, the two vets of a call start no git: one launch, the fetch.
+        run(&repo, &["fetch", "-q"]).unwrap();
+        let before = spawns_on_this_thread("");
+        run(&repo, &["fetch", "-q"]).unwrap();
+        assert_eq!(spawns_on_this_thread(""), before + 1);
+
+        let lock = fetch_lock(&repo);
+        let held = lock.lock().unwrap();
+        // This handle and the registry's.
+        assert_eq!(std::sync::Arc::strong_count(&lock), 2);
+        let at = repo.clone();
+        let waiting = std::thread::spawn(move || {
+            let here = line!() + 1;
+            let got = run(&at, &["fetch", "-q"]);
+            (got, spawns_on_this_thread(&format!("{}:{here}", file!())))
+        });
+        // A third handle: the call is past the first vet and about to wait for the lock.
+        while std::sync::Arc::strong_count(&lock) < 3 {
+            assert!(
+                !waiting.is_finished(),
+                "the fetch did not wait for the lock"
+            );
+            std::thread::yield_now();
+        }
+        append(
+            &repo.join(".git/config"),
+            "[filter \"late\"]\n\tclean = touch /tmp/never\n",
+        );
+        drop(held);
+        let (got, started) = waiting.join().unwrap();
+        let e = got.expect_err("the config was not vetted after the wait");
+        assert!(e.stderr.contains("filter.late.clean"), "{}", e.stderr);
+        assert_eq!(started, 0, "git was started for the fetch");
     }
 
     #[test]
