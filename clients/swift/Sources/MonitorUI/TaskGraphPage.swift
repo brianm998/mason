@@ -402,11 +402,15 @@ struct TaskGraphCanvas: View {
 
 /// Task #2145: "-" and "+" (card size, `TaskCardSizeControls`) and rotate (orientation), small bordered icon buttons in a row.
 struct TaskGraphControls: View {
+    @Environment(\.motion) private var motion
     let model: MonitorModel
 
     var body: some View {
+        // A rotate or a new size moves every card (task #3765).
+        let animation = motion.move(count: model.taskGraph?.nodes.count ?? 0)
         HStack(spacing: 6) {
-            TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph")
+            TaskCardSizeControls(model: model, view: "graph", legacyScaleKey: MonitorModel.GraphKeys.scale, idPrefix: "graph",
+                                 animation: animation)
             Picker("Layout", selection: Binding(get: { model.taskGraphLayout }, set: { model.setTaskGraphLayout($0) })) {
                 ForEach(TaskGraphLayoutChoice.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -415,7 +419,7 @@ struct TaskGraphControls: View {
             .accessibilityLabel("Graph layout")
             .accessibilityIdentifier("graph:layout")
             let vertical = model.taskGraphVertical
-            Button { model.toggleTaskGraphVertical() } label: {
+            Button { motion.run(animation) { model.toggleTaskGraphVertical() } } label: {
                 Image(systemName: vertical ? "rectangle.landscape.rotate" : "rectangle.portrait.rotate")
             }
             .help(vertical ? "Show the graph horizontally" : "Show the graph vertically")
@@ -450,28 +454,25 @@ struct TaskGraphPage: View {
             .padding([.horizontal, .top], pad)
             .padding(.bottom, shown || !compact ? theme.spacing : 0)
             .frame(maxWidth: .infinity)
-            if let g = graph, shown, model.taskGraphVertical {
-                // Vertical: the graph scrolls down and sideways inside the page, never widening it.
-                GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: true,
-                              fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
-                              openLanded: { model.go(.landed) })
-                    .padding(.horizontal, pad)
-                hidden(g)
-            } else {
-                RestoringScroll(model: model, ready: graph != nil) {
-                    VStack(alignment: .leading, spacing: theme.spacing) {
-                        if let g = graph, shown {
-                            GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: false,
-                                          fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
-                                          openLanded: { model.go(.landed) })
-                            hidden(g)
-                        } else {
-                            Text("Nothing to show").font(theme.body()).foregroundStyle(theme.muted)
-                                .accessibilityIdentifier("graph:empty")
-                        }
+            // One tree for both orientations, so a rotate keeps every card's identity (task #3765).
+            // Vertical: the graph scrolls down and sideways inside the page, never widening it, and
+            // the page itself holds still. Horizontal: the page scrolls, and its position is kept.
+            let upright = shown && model.taskGraphVertical
+            RestoringScroll(model: model, ready: graph != nil, scrolls: !upright) {
+                VStack(alignment: .leading, spacing: upright ? 0 : theme.spacing) {
+                    if let g = graph, shown {
+                        GraphScroller(model: model, graph: g, size: model.taskGraphSize, vertical: upright,
+                                      fresh: model.history.restore <= 0, pinch: compact, open: { model.go(.task($0)) },
+                                      openLanded: { model.go(.landed) })
+                            .padding(.horizontal, upright ? pad : 0)
+                        hidden(g)
+                    } else {
+                        Text("Nothing to show").font(theme.body()).foregroundStyle(theme.muted)
+                            .accessibilityIdentifier("graph:empty")
                     }
-                    .padding([.horizontal, .bottom], pad)
                 }
+                .padding(.horizontal, upright ? 0 : pad)
+                .padding(.bottom, upright ? 0 : pad)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -507,46 +508,57 @@ struct GraphScroller: View {
     let open: (UInt64) -> Void
     var openLanded: () -> Void = {}
     @Environment(\.theme) var theme
+    @Environment(\.motion) private var motion
     private static let space = "graph-scroll"
     @State private var placed = false
-    @State private var nearOrigin: String?
+    /// The slot nearest the scroll origin, and the layout it was read in.
+    @State private var origin: (slot: Int, shape: Shape)?
     /// The loaded window of the canvas: moves only when the viewport leaves it, so a scroll does
     /// not rebuild the canvas on every frame.
-    @State private var loaded: CGRect?
+    @State private var loaded: LoadedWindow?
     /// How far the graph is scrolled; the pinned labels follow it along their own length.
     @State private var scroll: CGPoint = .zero
 
+    /// What a loaded window was measured in: after a rotate or a new size it says nothing.
+    private struct Shape: Equatable { var vertical: Bool; var size: TaskCardSize }
+    private struct Viewport: Equatable { var rect: CGRect; var shape: Shape }
+    private struct LoadedWindow { var rect: CGRect; var shape: Shape }
+
     var body: some View {
         let g = TaskGraphGeometry(graph, vertical: vertical, textZoom: theme.scale, size: size)
+        let shape = Shape(vertical: vertical, size: size)
+        // Until the new layout is measured every card is built, so none is dropped and made again.
+        let visible = loaded.flatMap { $0.shape == shape ? $0.rect : nil }
         ScrollViewReader { proxy in
             ScrollView([.horizontal, .vertical]) {
                 TaskGraphCanvas(model: model, graph: graph, size: size, vertical: vertical, labels: false,
-                                open: open, openLanded: openLanded, visible: loaded)
+                                open: open, openLanded: openLanded, visible: visible)
                     .background(GeometryReader { p in
                         Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
                     })
-                    .onGeometryChange(for: CGRect.self) { proxy in
-                        // The viewport in canvas coordinates.
-                        let content = proxy.frame(in: .scrollView)
-                        let view = proxy.bounds(of: .scrollView) ?? .zero
-                        return CGRect(x: view.minX - content.minX, y: view.minY - content.minY,
-                                      width: view.width, height: view.height)
+                    .onGeometryChange(for: Viewport.self) { proxy in
+                        // The viewport in canvas coordinates: `bounds(of:)` already answers in them.
+                        Viewport(rect: proxy.bounds(of: .scrollView) ?? .zero, shape: shape)
                     } action: { view in
-                        guard view.width > 0, view.height > 0 else { return }
-                        if let l = loaded, l.contains(view) { return }
-                        loaded = view.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin)
+                        guard view.rect.width > 0, view.rect.height > 0 else { return }
+                        // A new layout's first offsets say nothing until `keep` has put the slot back.
+                        if origin == nil || origin?.shape == view.shape {
+                            let along = view.shape.vertical ? view.rect.minY : view.rect.minX
+                            origin = (g.slot(atOrigin: along), view.shape)
+                        }
+                        if let l = loaded, l.shape == view.shape, l.rect.contains(view.rect) { return }
+                        loaded = LoadedWindow(rect: view.rect.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin),
+                                              shape: view.shape)
                     }
                     .background(alignment: .topLeading) {
                         // One anchor per slot, since cards are placed by offset.
-                        if vertical {
-                            VStack(spacing: 0) {
-                                anchors(g, length: g.slotStep, vertical: true)
-                            }.scrollTargetLayout().padding(.top, TaskGraphGeometry.margin + g.gutter)
-                        } else {
-                            HStack(spacing: 0) {
-                                anchors(g, length: g.slotStep, vertical: false)
-                            }.scrollTargetLayout().padding(.leading, TaskGraphGeometry.margin + g.gutter)
+                        // `AnyLayout` keeps the anchors themselves through a rotate.
+                        let row = vertical ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+                        row {
+                            anchors(g, length: g.slotStep, vertical: vertical)
                         }
+                        .scrollTargetLayout()
+                        .padding(vertical ? .top : .leading, TaskGraphGeometry.margin + g.gutter)
                     }
             }
             .coordinateSpace(name: Self.space)
@@ -555,19 +567,20 @@ struct GraphScroller: View {
                 TaskGraphPinnedLayers(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll,
                                       openLanded: openLanded)
             }
-            .scrollPosition(id: $nearOrigin, anchor: vertical ? .top : .leading)
             .simultaneousGesture(MagnifyGesture().onEnded { v in
                 guard pinch, let model else { return }
                 let n = TaskGraphPinch.steps(scale: Double(v.magnification))
-                if n != 0 { model.stepTaskCardSize(view: "graph", up: n > 0, legacyScaleKey: MonitorModel.GraphKeys.scale) }
+                if n == 0 { return }
+                motion.run(motion.move(count: graph.nodes.count)) {
+                    model.stepTaskCardSize(view: "graph", up: n > 0, legacyScaleKey: MonitorModel.GraphKeys.scale)
+                }
             })
             .task(id: graph.nodes.count) {
                 guard fresh, !placed, let s = graph.openingSlot else { return }
                 placed = true
                 proxy.scrollTo("graph-slot-\(s)", anchor: vertical ? .top : .leading)
             }
-            .onChange(of: size) { _, _ in keep(proxy) }
-            .onChange(of: vertical) { _, _ in keep(proxy) }
+            .onChange(of: shape) { _, new in keep(proxy, shape: new) }
         }
     }
 
@@ -578,10 +591,17 @@ struct GraphScroller: View {
         }
     }
 
-    /// Brings the remembered slot back to the origin once the new layout is in place.
-    private func keep(_ proxy: ScrollViewProxy) {
-        guard let id = nearOrigin else { return }
-        DispatchQueue.main.async { proxy.scrollTo(id, anchor: vertical ? .top : .leading) }
+    /// Brings the remembered slot back to the origin, moving with the cards.
+    private func keep(_ proxy: ScrollViewProxy, shape: Shape) {
+        guard let slot = origin?.slot else { return }
+        let animation = motion.move(count: graph.nodes.count)
+        // On the next turn, once the new layout is in place.
+        DispatchQueue.main.async {
+            origin = (slot, shape)
+            motion.run(animation) {
+                proxy.scrollTo("graph-slot-\(slot)", anchor: shape.vertical ? .top : .leading)
+            }
+        }
     }
 }
 
