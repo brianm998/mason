@@ -155,7 +155,7 @@ fn follow_until(
         remote: "origin".into(),
         base_ref: "origin/main".into(),
         workflow: "mason-run.yml".into(),
-        branch_workflows: false,
+        branch_workflows: Default::default(),
         pickup_timeout: Duration::from_secs(36_000),
         fallback_local: false,
         spill_after: None,
