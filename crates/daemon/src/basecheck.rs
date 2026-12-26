@@ -1381,22 +1381,53 @@ pub(crate) fn run_at_base_in(
         };
         let out = std::fs::File::create(&log).map_err(|_| NoBase::Failed)?;
         let err = out.try_clone().map_err(|_| NoBase::Failed)?;
-        let mut command = Command::new("sh");
+        let mut env = step_env_pairs(c);
+        for (k, v) in env.iter_mut() {
+            if k == "MASON_WORKTREE" {
+                *v = wt.to_string_lossy().into_owned();
+            }
+        }
+        // With the project's sandbox on, the run starts like every other command of a check:
+        // from the allow-list, inside the profile (s3934). Without it, as it always has.
+        let sandboxed = c.project.agent().sandbox != mason_adapters::sandbox::SandboxKind::None;
+        let id = format!("t{}r{}-base", c.task.0, c.run.0);
+        let egress = crate::sandboxing::command_egress(
+            &c.d,
+            &c.project,
+            Some(c.task.0),
+            &id,
+            &c.task_dir(),
+        );
+        if sandboxed {
+            env = crate::runenv::from_process(
+                &env,
+                &crate::runenv::needs_of_suites(suite),
+            );
+        }
+        let argv = vec!["sh".to_string(), "-c".into(), pty_wrap(c.step.pty, &full)];
+        let argv = crate::sandboxing::confine(
+            &c.d,
+            Some(&c.project),
+            &wt,
+            argv,
+            &mut env,
+            Some(&egress),
+        )
+        .map_err(|e| {
+            tracing::warn!(task = c.task.0, "base check: {e}");
+            NoBase::Failed
+        })?;
+        let mut command = Command::new(&argv[0]);
         command
-            .arg("-c")
-            .arg(pty_wrap(c.step.pty, &full))
+            .args(&argv[1..])
             .current_dir(&wt)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
-        for (k, v) in step_env_pairs(c) {
-            let v = if k == "MASON_WORKTREE" {
-                wt.to_string_lossy().into_owned()
-            } else {
-                v
-            };
-            command.env(k, v);
+        if sandboxed {
+            command.env_clear();
         }
+        command.envs(env);
         let mut child =
             mason_platform::process::spawn_group(&mut command).map_err(|_| NoBase::Failed)?;
         let limit = c
