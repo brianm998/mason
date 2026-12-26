@@ -625,7 +625,7 @@ fn is_encrypted(path: &Path) -> bool {
 fn account_fingerprints(owner: &str) -> Option<Vec<String>> {
     let base = std::env::var("MASON_GITHUB_URL").unwrap_or_else(|_| "https://github.com".into());
     let o = proc::output(
-        Command::new("curl")
+        Command::new(mason_adapter_api::http::curl_program())
             .args(["-fsS", "--max-time", "10"])
             .arg(format!("{base}/{owner}.keys")),
         TOOL_TIMEOUT,

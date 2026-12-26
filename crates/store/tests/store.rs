@@ -206,6 +206,114 @@ fn log_is_append_only() {
     assert_eq!(s.last_seq().unwrap(), 1);
 }
 
+/// Keeps the text of every error-level event.
+#[derive(Clone, Default)]
+struct Errors(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Errors {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::ERROR
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?} ", f.name()));
+            }
+        }
+        let mut t = Text(String::new());
+        e.record(&mut t);
+        self.0.lock().unwrap().push(t.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn meta(s: &Store, key: &'static str) -> Option<String> {
+    s.read(move |c| {
+        c.query_row("SELECT max(value) FROM meta WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_write_that_fails_half_way_changes_nothing() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let errors = Errors::default();
+    let r = tracing::subscriber::with_default(errors.clone(), || {
+        s.write(|c| {
+            c.execute("INSERT INTO meta(key, value) VALUES ('half', '1')", [])?;
+            c.execute("INSERT INTO no_such_table VALUES (1)", [])
+        })
+    });
+    assert!(matches!(r, Err(StoreError::Sqlite(_))), "{r:?}");
+    assert_eq!(meta(&s, "half"), None);
+
+    let logged = errors.0.lock().unwrap().clone();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("store.rs:"), "{logged:?}");
+    assert!(logged[0].contains("no_such_table"), "{logged:?}");
+
+    // The writer is left outside any transaction, so the next write lands.
+    s.edit_meta("half", |_| Some("2".into())).unwrap();
+    assert_eq!(meta(&s, "half").as_deref(), Some("2"));
+}
+
+#[test]
+fn a_write_closure_with_its_own_transaction_still_commits() {
+    let (_d, p) = db();
+    {
+        let s = Store::open(&p).unwrap();
+        s.write(|c| {
+            c.execute_batch(
+                "SAVEPOINT own;
+                 INSERT INTO meta(key, value) VALUES ('own', '1');
+                 RELEASE own",
+            )
+        })
+        .unwrap();
+        // Store methods that used to open a transaction or a savepoint themselves.
+        s.edit_meta("edited", |_| Some("1".into())).unwrap();
+        s.note_passing("suite", &["a".into()], 1).unwrap();
+        assert!(s.reserve_number(1, "decision", 0, 9, 1).unwrap().is_some());
+        let card = |id| Some(format!("card {id}"));
+        s.add_diagnosis_with_card(1, "v", "", "open", (1, 1), card)
+            .unwrap();
+        s.put_conflict_predictions("tip", vec![("a".into(), "b".into(), vec![])], 1)
+            .unwrap();
+        s.rename_project("p", "q").unwrap();
+    }
+    // Committed, not only visible to the connection that wrote it.
+    let raw = Connection::open(&p).unwrap();
+    for table in [
+        "seen_passing",
+        "number_reservations",
+        "diagnoses",
+        "conflict_predictions",
+    ] {
+        let n: i64 = raw
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "{table}");
+    }
+    let n: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key IN ('own', 'edited')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
 #[test]
 fn a_write_that_never_committed_is_gone_after_reopen() {
     let (_d, p) = db();
