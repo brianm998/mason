@@ -245,6 +245,12 @@ public struct TaskGraphGeometry: Equatable, Sendable {
                         : CGRect(x: a, y: b, width: cardW, height: cardH)
     }
 
+    /// The slot nearest the origin of a graph scrolled `offset` along its slot axis.
+    public func slot(atOrigin offset: CGFloat) -> Int {
+        let slot = ((offset - slotOrigin) / slotStep).rounded()
+        return min(max(Int(slot), 0), max(slotCount - 1, 0))
+    }
+
     public func cardRect(_ n: Mason_V1_GraphNode) -> CGRect { cardRect(slot: Int(n.slot), lane: Int(n.lane)) }
 
     public var canvasSize: CGSize {

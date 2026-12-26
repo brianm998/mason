@@ -2599,13 +2599,29 @@ pub fn land_now_outcome(d: &Daemon, id: u64, in_batch: bool) -> String {
             .split(',')
             .any(|x| x.trim().parse::<u64>().ok() == Some(id))
     };
-    if let Some(b) = open.iter().find(|b| mine(b)) {
-        if matches!(b.phase.as_str(), "red" | "parked") {
-            return format!(
-                "the batch #{} is red; Land now cannot land it until the split finds the culprit: the green part lands as the split proves it, otherwise wait for the split",
+    // Alone in a red batch: the search stops (#3577). With others, the task leaves the batch as
+    // below.
+    if let Some(b) = open
+        .iter()
+        .find(|b| mine(b) && !b.tasks.contains(',') && matches!(b.phase.as_str(), "red" | "fixing"))
+    {
+        let hunt = d
+            .project_id_by_name(&project)
+            .and_then(|p| d.landing.red_hunt(p, b.id));
+        return match hunt.map(|h| (h.round, h.held)) {
+            Some((round, None)) => format!(
+                "marked; batch #{} stopped finding the cause; landing on the round-{round} tree; {tail}",
                 b.id
-            );
-        }
+            ),
+            Some((_, Some(what))) => format!(
+                "marked; Land now does not pass {what}: batch #{} goes on finding the cause",
+                b.id
+            ),
+            None => format!(
+                "marked; the batch #{} is red: it stops its split and lands when its search next looks; {tail}",
+                b.id
+            ),
+        };
     }
     if in_batch {
         // Land now is per task: with other members in the batch, this one leaves it and lands
@@ -2708,7 +2724,7 @@ async fn land_override(
         let d2 = d.clone();
         let who2 = who.clone();
         let reason2 = reason.clone();
-        let tasks = d
+        let mark = d
             .pool
             .run(move || {
                 let batch = d2
@@ -2728,20 +2744,21 @@ async fn land_override(
                             format!("task #{id} is in no running batch"),
                         )
                     })?;
-                let tasks = super::landing::land_now_whole_batch(&d2, batch.id, &who2)?;
+                let mark =
+                    super::landing::land_now_whole_batch(&d2, batch.id, &who2, &reason2)?;
                 if skip_minimum {
-                    for t in &tasks {
+                    for t in &mark.tasks {
                         record_minimum_bypass(&d2, *t, &who2, &reason2)
                             .map_err(|(code, msg)| fail(code, msg))?;
                     }
                 }
-                Ok::<_, (StatusCode, Json<Value>)>(tasks)
+                Ok::<_, (StatusCode, Json<Value>)>(mark)
             })
             .await
             .map_err(pool_err)??;
         return Ok(Json(json!({
-            "debt": null, "applied": true, "tasks": tasks,
-            "note": format!("marked the whole batch ({} tasks); it stops its remaining testing and lands; the stopped suites run after the merge, as debts", tasks.len()),
+            "debt": null, "debts": mark.debts, "applied": true, "tasks": mark.tasks,
+            "note": mark.note,
         }))
         .into_response());
     }
