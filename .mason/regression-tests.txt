@@ -67,3 +67,4 @@
 -p mason-daemon --test it -- real_checks_names::every_real_script_the_checklist_names_exists
 -p mason-daemon --test it -- process::the_cli_drives_a_task_from_filing_to_landing
 -p mason-daemon --test it -- exit_e2e_lib::e2e_root_stays_short_under_a_long_tmpdir
+-p mason-daemon --test it -- git_hygiene::planted_hooks_and_config_commands_do_not_run_and_the_registered_ssh_does
