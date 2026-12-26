@@ -1889,7 +1889,9 @@ struct TaskCardGridView<Card: View>: View {
                         card(r, pageWidth > 0 ? pageWidth : size.box(zoom: theme.scale).width, size).transition(.opacity)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                // minWidth 0: without it the frame never gets narrower than its cards, which have the
+                // last measured width, so a narrower list would not be seen.
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: size.box(zoom: theme.scale).width, maximum: size.box(zoom: theme.scale).width), spacing: TaskCardGrid.gap, alignment: .topLeading)],
                           alignment: .leading, spacing: TaskCardGrid.gap) {
