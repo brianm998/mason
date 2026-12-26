@@ -1622,6 +1622,46 @@ const STEPS: &[&str] = &[
     // (#3977) What a post-land hold saw red, one `suite<TAB>test` line each (an empty test: the
     // suite did not build). Empty on a hold from before this step. Additive.
     "ALTER TABLE postland_holds ADD COLUMN red TEXT NOT NULL DEFAULT '';",
+    // (#3976) `test_greens` stored compactly: each key (project, definition hash, tree, host
+    // kind) and each test name once, with integer ids, and the greens as ids in a WITHOUT ROWID
+    // table. `last_ms` is the newest `at_ms` of the greens that name an id, so an id older than
+    // the retention has no green left. The live rows are copied over (`NOT INDEXED`: one
+    // sequential read of the old table instead of a lookup per row); the old table is dropped.
+    "ALTER TABLE test_greens RENAME TO test_greens_old;
+     DROP INDEX test_greens_at;
+     CREATE TABLE test_green_keys (
+         id        INTEGER PRIMARY KEY,
+         project   TEXT NOT NULL,
+         def_hash  TEXT NOT NULL,
+         tree      TEXT NOT NULL,
+         host_kind TEXT NOT NULL,
+         last_ms   INTEGER NOT NULL,
+         UNIQUE (project, def_hash, tree, host_kind)
+     );
+     CREATE TABLE test_green_names (
+         id      INTEGER PRIMARY KEY,
+         name    TEXT NOT NULL UNIQUE,
+         last_ms INTEGER NOT NULL
+     );
+     CREATE TABLE test_greens (
+         key_id  INTEGER NOT NULL,
+         name_id INTEGER NOT NULL,
+         task    INTEGER NOT NULL DEFAULT 0,
+         at_ms   INTEGER NOT NULL,
+         PRIMARY KEY (key_id, name_id)
+     ) WITHOUT ROWID;
+     INSERT INTO test_green_keys (project, def_hash, tree, host_kind, last_ms)
+         SELECT project, def_hash, tree, host_kind, MAX(at_ms) FROM test_greens_old NOT INDEXED
+         GROUP BY project, def_hash, tree, host_kind;
+     INSERT INTO test_green_names (name, last_ms)
+         SELECT test, MAX(at_ms) FROM test_greens_old NOT INDEXED GROUP BY test;
+     INSERT INTO test_greens (key_id, name_id, task, at_ms)
+         SELECT k.id, n.id, o.task, o.at_ms FROM test_greens_old o NOT INDEXED
+         CROSS JOIN test_green_keys k ON k.project = o.project AND k.def_hash = o.def_hash
+             AND k.tree = o.tree AND k.host_kind = o.host_kind
+         CROSS JOIN test_green_names n ON n.name = o.test;
+     CREATE INDEX test_greens_at ON test_greens(at_ms);
+     DROP TABLE test_greens_old;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
