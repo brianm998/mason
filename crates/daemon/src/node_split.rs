@@ -622,7 +622,7 @@ const SLOT_RELEASE_GRACE: Duration = Duration::from_secs(30);
 /// work then, and the wait is bounded.
 fn waits_for_slot(why: &str, out: usize, freeing: bool) -> bool {
     let full = why.starts_with("no node had room");
-    (full && (out > 0 || freeing)) || (why == crate::node_exec::NOT_TAKING && freeing)
+    (full && (out > 0 || freeing)) || (why.starts_with(crate::node_exec::NOT_TAKING) && freeing)
 }
 
 /// Run `jobs` on node `nid`, `width` at a time, and give the merged result. A job that finds the
@@ -1343,6 +1343,7 @@ mod tests {
         let away = crate::node_exec::NOT_TAKING;
         assert!(waits(full, 1, false) && waits(full, 0, true));
         assert!(waits(away, 0, true), "just after a shard ended");
+        assert!(waits(&format!("{away} (b: lost)"), 0, true));
         // The first job, or long after the last one: the run goes to the next place.
         assert!(!waits(full, 0, false) && !waits(away, 0, false));
         assert!(!waits(away, 1, false));
