@@ -7,6 +7,9 @@
 //! change adds or renames, and the `it` modules) and the exit script ids. The lookup is lenient on
 //! purpose (substring, module paths loose): a filter wrongly dropped would be worse than one that
 //! still queues.
+//!
+//! A suite's `rerun` has `--exact`, which only a full test path matches, so [`for_exact`] keeps it
+//! only when every filter is one (#3846).
 
 use std::path::Path;
 
@@ -15,6 +18,9 @@ use std::path::Path;
 pub struct Known {
     pub path: Vec<String>,
     pub name: String,
+    /// The name libtest gives the test, read from the file path and the inline `mod`s. A best
+    /// guess: `#[path]` and macros are not followed.
+    pub full: String,
 }
 
 /// What the worktree can name.
@@ -117,12 +123,46 @@ fn path_of(rel: &str) -> Vec<String> {
     v
 }
 
+/// The module path a file's tests have inside their test binary: what follows `src/` (less `bin/`),
+/// or what follows the target's own name under `tests/`.
+fn modules_of(path: &[String]) -> Vec<String> {
+    let Some(at) = path.iter().rposition(|p| p == "src" || p == "tests") else {
+        return path.to_vec();
+    };
+    let skip = match (path[at].as_str(), path.get(at + 1).map(String::as_str)) {
+        ("tests", _) => 1,
+        (_, Some("bin")) => 2,
+        _ => 0,
+    };
+    path.iter().skip(at + 1 + skip).cloned().collect()
+}
+
+/// The name of the inline module a line opens (`mod tests {`).
+fn opens_mod(t: &str) -> Option<&str> {
+    let t = t.strip_suffix('{')?.trim_end();
+    let (vis, name) = t.rsplit_once("mod ")?;
+    let vis = vis.trim();
+    let is_vis = vis.is_empty() || vis == "pub" || (vis.starts_with("pub(") && vis.ends_with(')'));
+    let ident = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    (is_vis && ident).then_some(name)
+}
+
 /// The `#[test]` fns of one file.
 pub fn scan_file(rel: &str, text: &str, out: &mut Vec<Known>) {
     let path = path_of(rel);
+    let outer = modules_of(&path);
+    // The open inline modules, each with its indent: rustfmt closes one at the same indent.
+    let mut mods: Vec<(usize, String)> = vec![];
     let mut pending = false;
     for line in text.lines() {
         let t = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if let Some(m) = opens_mod(t) {
+            mods.retain(|(i, _)| *i < indent);
+            mods.push((indent, m.to_string()));
+        } else if t == "}" && mods.last().is_some_and(|(i, _)| *i == indent) {
+            mods.pop();
+        }
         let is_attr = t.starts_with("#[test") || t.starts_with("#[tokio::test");
         if is_attr {
             pending = true;
@@ -135,9 +175,17 @@ pub fn scan_file(rel: &str, text: &str, out: &mut Vec<Known>) {
                     .take_while(|c| c.is_alphanumeric() || *c == '_')
                     .collect();
                 if !name.is_empty() {
+                    let full = outer
+                        .iter()
+                        .chain(mods.iter().map(|(_, m)| m))
+                        .chain([&name])
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join("::");
                     out.push(Known {
                         path: path.clone(),
                         name,
+                        full,
                     });
                     pending = false;
                     continue;
@@ -171,6 +219,9 @@ pub fn universe(root: &Path) -> Universe {
 /// name or any module of its path; a `a::b` path matches when its last part is in the fn name and
 /// each earlier part is in a module of the path (or is `tests`).
 fn matches_known(filter: &str, k: &Known) -> bool {
+    if k.full.contains(filter) {
+        return true;
+    }
     let module_only = filter.ends_with("::");
     let f = filter.trim_end_matches("::");
     if f.is_empty() {
@@ -227,6 +278,42 @@ pub fn nearest(filter: &str, u: &Universe) -> Vec<String> {
     scored.sort();
     scored.dedup_by(|a, b| a.1 == b.1);
     scored.into_iter().take(3).map(|(_, n)| n).collect()
+}
+
+/// A filter that is in no full name is also run as the tests it loosely matches, up to this many.
+const MAX_EXPANDED: usize = 100;
+
+/// What to pass a `rerun` command that has `--exact`: whether to keep the flag, and the filters.
+/// It stays only when every filter is a full test path, so an exact request does not widen.
+/// Without it libtest matches by substring; a filter that is a substring of no full name
+/// (`jobs::foo` for `jobs::tests::foo`) also gets the full names it matches. The filter itself is
+/// always passed, so a full name guessed wrongly loses nothing.
+pub fn for_exact(filters: &[String], u: &Universe) -> (bool, Vec<String>) {
+    let exact = filters
+        .iter()
+        .filter(|f| !f.starts_with('-'))
+        .all(|f| u.tests.iter().any(|k| k.full == *f));
+    if exact {
+        return (true, filters.to_vec());
+    }
+    let mut out = filters.to_vec();
+    for f in filters.iter().filter(|f| !f.starts_with('-')) {
+        if u.tests.iter().any(|k| k.full.contains(f.as_str())) {
+            continue;
+        }
+        let mut names: Vec<String> = u
+            .tests
+            .iter()
+            .filter(|k| matches_known(f, k))
+            .map(|k| k.full.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.len() <= MAX_EXPANDED {
+            out.extend(names);
+        }
+    }
+    (false, out)
 }
 
 /// Split `filters` by what they name. A flag (`--exact`) passes through to cargo.
@@ -324,6 +411,21 @@ mod tests {
         assert_eq!(resolve(&s(&["narrow::"]), &u).cargo.len(), 1);
         assert_eq!(resolve(&s(&["jobs::foo_bar"]), &u).cargo.len(), 1);
         assert_eq!(resolve(&s(&["nosuchmod::"]), &u).unknown.len(), 1);
+    }
+
+    #[test]
+    fn exact_stays_only_for_full_paths() {
+        let u = world();
+        for full in ["jobs::t::foo_bar", "narrow::it_narrows"] {
+            assert_eq!(for_exact(&s(&[full]), &u), (true, s(&[full])));
+        }
+        for part in ["foo_bar", "jobs::", "t::foo_bar"] {
+            assert_eq!(for_exact(&s(&[part]), &u), (false, s(&[part])));
+        }
+        assert_eq!(
+            for_exact(&s(&["jobs::foo_bar"]), &u),
+            (false, s(&["jobs::foo_bar", "jobs::t::foo_bar"]))
+        );
     }
 
     #[test]
