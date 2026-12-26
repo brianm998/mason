@@ -180,3 +180,105 @@ fn a_lift_while_the_fix_is_developing_adds_the_note_and_cancels_nothing() {
     // A second pass adds nothing.
     assert!(fix_moot::sweep(&d).is_empty());
 }
+
+const SCRIPT: &str = "scripts/exit/s1.sh";
+
+/// Commit `msg` with the index as it is, push it to the base and return its hash.
+fn land(s: &Scratch, msg: &str) -> String {
+    let sha = commit(s, msg);
+    sh(&s.repo, &["push", "-q", "origin", "HEAD:main"]);
+    sha
+}
+
+fn land_script(s: &Scratch) -> String {
+    std::fs::create_dir_all(s.repo.join("scripts/exit")).unwrap();
+    std::fs::write(s.repo.join(SCRIPT), "exit 1\n").unwrap();
+    sh(&s.repo, &["add", SCRIPT]);
+    land(s, "add s1")
+}
+
+fn delete_script(s: &Scratch) -> String {
+    sh(&s.repo, &["rm", "-q", SCRIPT]);
+    land(s, "drop s1")
+}
+
+/// A fix task for the script `s1`, red at `base`.
+fn file_script_fix(d: &Arc<mason_daemon::Daemon>, base: &str, later: bool) -> TaskId {
+    let t = file_fix(d, base, later);
+    let task = task_of(d, t);
+    d.emit(EventKind::TrackerEdited {
+        task: t,
+        title: format!("s1 fails on {}", &base[..10]),
+        body: fix_body(base).replace(T, "s1"),
+        priority: task.priority,
+    })
+    .unwrap();
+    t
+}
+
+/// A script fix whose agent committed `change`, held in the land step.
+fn landing_script_fix(change: &str) -> (Scratch, Arc<mason_daemon::Daemon>, TaskId, String) {
+    let develop = json!([
+        {"sh": format!(
+            "{change} && git add -A && git -c user.name=t -c user.email=t@t commit -qm fix"
+        )},
+        {"call": {"tool": "submit_change", "args": {"summary": "fixed s1", "head": "$HEAD"}}}
+    ]);
+    let s = Scratch::new(
+        "true",
+        json!({"steps": {"explore": [explore_turn()], "develop": [develop]}}),
+    );
+    let base = land_script(&s);
+    let d = s.start();
+    mason_daemon::attention::pause(&d, "", "landing", "brian", 3600).unwrap();
+    let t = file_script_fix(&d, &base, false);
+    wait_state(&d, t, State::Landing, 120);
+    (s, d, t, base)
+}
+
+#[test]
+fn a_fix_task_whose_script_develop_deleted_is_cancelled_while_landing() {
+    let (s, d, t, _) = landing_script_fix(
+        "echo 'exit 0' > scripts/exit/s1.sh && mkdir -p docs/stages && echo n > docs/stages/s1.md",
+    );
+    assert!(fix_moot::sweep(&d).is_empty(), "the script is still there");
+    let gone = delete_script(&s);
+    assert_eq!(fix_moot::sweep(&d), vec![t.0]);
+    assert_eq!(state_of(&d, t), State::Canceled);
+    let body = task_of(&d, t).body;
+    assert!(body.contains(&fix_moot::deleted_line("s1", &gone)), "{body}");
+    let rows = d.store.interventions(0).unwrap();
+    assert!(
+        rows.iter()
+            .any(|i| i.kind == "fix_moot" && i.reason.contains(&gone)),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn a_fix_task_with_other_changes_is_told_and_not_cancelled() {
+    let (s, d, t, _) = landing_script_fix("echo hello > hello.txt");
+    let gone = delete_script(&s);
+    assert_eq!(fix_moot::sweep(&d), vec![t.0]);
+    let task = task_of(&d, t);
+    assert_eq!(task.state, State::Landing);
+    let line = fix_moot::deleted_line("s1", &gone);
+    assert!(task.body.contains(&line), "{}", task.body);
+    let note = std::fs::read_to_string(d.task_dir(t).join("retry-note.txt")).unwrap();
+    assert!(note.contains(&gone), "{note}");
+    assert!(fix_moot::sweep(&d).is_empty(), "told once");
+}
+
+#[test]
+fn a_script_that_still_exists_settles_nothing() {
+    let (s, d) = start();
+    let a = land_script(&s);
+    land(&s, "later");
+    let t = file_script_fix(&d, &a, true);
+    assert!(fix_moot::sweep(&d).is_empty());
+    assert_eq!(state_of(&d, t), State::Queued);
+    // Once it goes, the queued task is cancelled.
+    delete_script(&s);
+    assert_eq!(fix_moot::sweep(&d), vec![t.0]);
+    assert_eq!(state_of(&d, t), State::Canceled);
+}
