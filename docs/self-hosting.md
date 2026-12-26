@@ -65,6 +65,19 @@ no limits apply. Release it with `mason task approve N`, in advance with
 A registration key `protect_minimal = false` turns this off for a project (the old behaviour).
 Once the daemon updates, expect these alerts in projects that edit those paths.
 
+## Runners: GitHub-hosted only
+
+A test (`crates/daemon/tests/it/sr05_runner_labels.rs`) refuses a workflow or a `runs_on` in `.mason/mason.toml` that names anything but the hosted labels it lists: a custom label, a runner group, or a reusable workflow from another repository. A new hosted label is added to that list in the same change.
+
+Four workflows are dispatch-only (`workflow_dispatch` and no other trigger): `mason-run.yml`, `release.yml`, `ios-testflight.yml` and `ios-crashes.yml`. A fork cannot dispatch them. `mason-run.yml` alone takes its runner from an input, so anyone with write access can dispatch it with any label.
+
+The test cannot stop an outside pull request: GitHub runs the pull request's own copy of its workflows, and the same pull request can edit the test. Only repository settings do, and the owner sets them on GitHub (MASON does not read or change them):
+
+1. Settings > Actions > Runners: register no self-hosted runner for this repository. This is the setting that enforces it: with no runner, no label or group has anything to run on. In an organization, also set every runner group (organization Settings > Actions > Runner groups) to not allow public repositories, or to leave this repository out.
+2. Settings > Actions > General, fork pull request approval: require approval for all external contributors, and read a pull request's `.github/**` changes before approving its run.
+3. Settings > Actions > General, "Workflow permissions": read repository contents only.
+4. In a private repository, under "Fork pull request workflows": send neither write tokens nor secrets to fork pull requests.
+
 ## Limits
 
 Open self-tasks, tasks filed per week, and agent steps per period (the cap on spend: token cost is not recorded yet, so steps are what is counted) each have a limit in `[self]`. Filing past a limit is refused with the number and the limit, by the command line, the API and the tracker import (an issue left unimported is looked at again later). `mason self` shows where each stands. The urgent fix task the landing freeze files is not counted: restoring the base comes first.

@@ -34,6 +34,7 @@ base_url="${MASON_RELEASE_URL:-https://github.com/brianm998/mason/releases}"
 PUBKEY_PLACEHOLDER="REPLACE_WITH_MINISIGN_PUBLIC_KEY"
 PINNED_PUBKEY="RWSydaji62CqiiGQAgLcX0jy5Cjp708BIue2n9pDPU9hl+OwX+k0t6Go"
 BINS="mason masond step-host mason-mcp"
+VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
 IDENTITY="mason: command-line client for the MASON pipeline"
 
 die() { echo "install: $*" >&2; exit 1; }
@@ -74,6 +75,20 @@ fetch() {  # URL DEST
     file://*) cp "${1#file://}" "$2" ;;
     *) command -v curl >/dev/null 2>&1 || die "need curl"; curl -fsSL "$1" -o "$2" ;;
   esac
+}
+
+# Is X.Y.Z version $1 older than $2? A pre-release suffix is ignored.
+older() {
+  local IFS=. i x y
+  local -a a b
+  read -r -a a <<< "${1%%-*}"
+  read -r -a b <<< "${2%%-*}"
+  for i in 0 1 2; do
+    x=$((10#${a[$i]:-0})); y=$((10#${b[$i]:-0}))
+    [ "$x" -lt "$y" ] && return 0
+    [ "$x" -gt "$y" ] && return 1
+  done
+  return 1
 }
 
 # Is the `mason` that would run first this program? Asked of the binary, not guessed from its name.
@@ -185,22 +200,19 @@ t=$(target)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/mason-install.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
-if [ "$version" = latest ]; then
+asked=$version
+if [ "$asked" = latest ]; then
   case "$base_url" in
-    file://*) die "with a file:// release, give --version" ;;
+    file://*) release_dir="$base_url" ;;
     *) release_dir="$base_url/latest/download" ;;
   esac
-  archive="mason-$t.tar.gz"
 else
   case "$base_url" in
     file://*) release_dir="$base_url" ;;
     *) release_dir="$base_url/download/v$version" ;;
   esac
-  archive="mason-$version-$t.tar.gz"
 fi
 
-say "downloading $archive"
-fetch "$release_dir/$archive" "$tmp/$archive" || die "could not download $release_dir/$archive"
 fetch "$release_dir/SHA256SUMS" "$tmp/SHA256SUMS" || die "could not download $release_dir/SHA256SUMS; refusing to install what cannot be checked"
 
 # The signature comes first: nothing in SHA256SUMS is believed until it verifies.
@@ -225,6 +237,27 @@ else
     || die "SIGNATURE CHECK FAILED for SHA256SUMS. Nothing was installed"
   say "signature ok (minisign)"
 fi
+
+# For latest, the version is the one the checked SHA256SUMS names, and it may not be older than
+# the mason already in the prefix. An explicit --version is taken as asked.
+if [ "$asked" = latest ]; then
+  named=$(awk -v s="-$t.tar.gz" '{ n = $2; sub(/^\*/, "", n)
+      if (index(n, "mason-") == 1 && length(n) > 6 + length(s) && substr(n, length(n) - length(s) + 1) == s)
+        print substr(n, 7, length(n) - 6 - length(s)) }' "$tmp/SHA256SUMS")
+  [[ "$named" =~ $VERSION_RE ]] || die "SHA256SUMS does not name one mason-<version>-$t.tar.gz; refusing to install latest"
+  version=$named
+  have=""
+  if [ -x "$prefix/bin/mason" ]; then
+    have=$("$prefix/bin/mason" --version 2>/dev/null | awk 'NR == 1 { print $2 }') || have=""
+  fi
+  if [[ "$have" =~ $VERSION_RE ]] && older "$version" "$have"; then
+    die "the latest signed release is $version, older than the installed $have; refusing. Give --version $version to install it anyway"
+  fi
+fi
+
+archive="mason-$version-$t.tar.gz"
+say "downloading $archive"
+fetch "$release_dir/$archive" "$tmp/$archive" || die "could not download $release_dir/$archive"
 
 want=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' "$tmp/SHA256SUMS" | head -n 1)
 [ -n "$want" ] || die "SHA256SUMS has no entry for $archive; refusing to install"
