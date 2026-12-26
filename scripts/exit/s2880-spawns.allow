@@ -46,7 +46,7 @@ crates/daemon/src/progress.rs	1	existing before #2926; not audited: wrap in catc
 crates/daemon/src/provider_api.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/recovery.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/refine.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/releases/commands.rs	4	a follow thread holds only its LockGuard, released on unwind; the older: existing before #2926, not audited
+crates/daemon/src/releases/commands.rs	5	a follow thread holds only its LockGuard, released on unwind; the older: existing before #2926, not audited
 crates/daemon/src/releases/plans.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/releases/version.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/releases/visibility.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
