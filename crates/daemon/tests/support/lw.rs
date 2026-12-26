@@ -35,7 +35,7 @@ if [ "$n" = integration ] && [ -n "$(find . -name stale.a -not -path "./.git/*")
 echo "ok 1 - $n"
 "#;
 
-fn def() -> String {
+pub fn def() -> String {
     let mut s = String::from(
         r#"schema = 1
 start = "develop"

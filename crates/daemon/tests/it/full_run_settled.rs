@@ -2,13 +2,14 @@
 
 //! Task 3818: a red full run is retested only where it failed, and the card stops being red once
 //! every failure has passed on a commit that holds its fix. The CI host is a fake and the passes
-//! are the records a test run writes. No timing is asserted: the watch is given its clock.
+//! are the records a test run writes, or a real known-red rerun's. No timing is asserted: the
+//! watch is given its clock.
 
 use crate::support;
 use mason_adapter_api::service::{CommitRun, JobFailure};
 use mason_adapters::github::{ActionsJob, ActionsRun};
 use mason_core::ci_watch::Rules;
-use mason_core::{EventKind, Priority, TaskId};
+use mason_core::{EventKind, Priority, TaskId, TrustSource};
 use mason_daemon::ci_watch::{pass, Source};
 use mason_daemon::releases::ci_read::{judge_runs, Which};
 use mason_daemon::views::Ctx;
@@ -442,4 +443,170 @@ fn a_failure_with_no_fix_task_that_fails_again_stays_red_with_a_fix_filed() {
     assert!(t.w.d.world().unwrap().tasks.contains_key(&fix));
     let c = t.card();
     assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
+}
+
+/// File the fix of `a::b` from the full run and wait for it to land.
+fn land_fix(t: &T) -> TaskId {
+    let fix = t.w.task_with("a::b fails", &[("x/fix.txt", "1")], |w, id| {
+        w.d.emit(EventKind::TrackerEdited {
+            task: id,
+            title: "a::b fails".into(),
+            body: format!("Run: {URL}1\nCommit: {}\n\n- `a::b`\n", t.red),
+            priority: Priority::Normal,
+        })
+        .unwrap();
+    });
+    wait_for("the fix to land", 240, || t.w.landed(fix));
+    let (tip, _) = head(&t.w);
+    t.push_run(&tip);
+    fix
+}
+
+/// The known-red entry of `a::b`.
+fn entry(t: &T) -> Option<mason_store::LedgerRow> {
+    let rows = t.w.d.store.ledger().unwrap();
+    rows.into_iter().find(|r| r.test == "a::b")
+}
+
+fn no_greens(t: &T) -> bool {
+    let names = ["a::b".to_string()];
+    t.w.d.store.green_rows_of("scratch", &names).unwrap().is_empty()
+}
+
+#[test]
+fn a_landed_fix_whose_rerun_on_this_mac_passes_clears_the_card() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);
+    land_fix(&t);
+    // The first look enters the test for the rerun.
+    assert_eq!(t.card().state, "red");
+    wait_for("the rerun to lift the entry", 240, || entry(&t).is_none());
+    let c = t.card();
+    assert_eq!(c.full_state, "settled", "{}", c.line);
+    // The rerun is proof for the card only.
+    assert!(no_greens(&t));
+}
+
+#[test]
+fn a_rerun_that_passed_before_a_restart_still_clears_the_card() {
+    let mut t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);
+    land_fix(&t);
+    assert_eq!(t.card().state, "red");
+    wait_for("the rerun to lift the entry", 240, || entry(&t).is_none());
+    t.w.d.shut_down();
+    t.w.d = t.w.s.start();
+    let c = t.card();
+    assert_eq!(c.full_state, "settled", "{}", c.line);
+}
+
+/// `alpha` for a rerun that answers nothing of `a::b`: skipped, so not run.
+const SKIPPED: &str = "#!/bin/sh\necho \"1..2\"\necho \"ok 1 - a::b # SKIP\"\necho \"ok 2 - a::z\"\n";
+
+#[test]
+fn an_entry_that_leaves_the_ledger_without_a_pass_clears_nothing() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", SKIPPED)]);
+    land_fix(&t);
+    assert_eq!(t.card().state, "red");
+    wait_for("the rerun to end", 240, || {
+        !t.w.d.store.ledger_runs_since(0).unwrap().is_empty()
+    });
+    // Removed by hand, as an owner or an expiry would.
+    let row = entry(&t).expect("a test that did not run stays in the ledger");
+    t.w.d.store.remove_quarantine(&row.suite, &row.test).unwrap();
+    let c = t.card();
+    assert_eq!(c.state, "red", "{}", c.line);
+    assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
+}
+
+#[test]
+fn a_rerun_that_passed_on_a_commit_without_the_fix_clears_nothing() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);
+    // Another task lands and owns the entry: its rerun passes before the run's fix exists.
+    let other = t.w.task("other", &[("x/other.txt", "1")]);
+    wait_for("it to land", 240, || t.w.landed(other));
+    let (before, _) = head(&t.w);
+    let now = mason_daemon::daemon::now_ms();
+    t.w.d
+        .store
+        .ledger_seen_red_with(
+            "alpha",
+            "a::b",
+            "base",
+            &t.red,
+            now,
+            "e",
+            "scratch",
+            now + mason_store::KNOWN_RED_TTL_MS,
+        )
+        .unwrap();
+    t.w.d.store.ledger_set_fix("alpha", "a::b", other.0).unwrap();
+    mason_daemon::suites::resume_owed_reruns(&t.w.d);
+    wait_for("the rerun to lift the entry", 240, || entry(&t).is_none());
+    let kept = t.w.d.store.meta("ledger_passes:scratch").unwrap().unwrap();
+    assert!(kept.contains(&before), "{kept}");
+    land_fix(&t);
+    let c = t.card();
+    assert_eq!(c.state, "red", "{}", c.line);
+    assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
+}
+
+/// An exit runner that runs out of time before `s2` the first time, and finds `s2` red once it
+/// is asked alone. The base run in between passes, so the red is not excused.
+const OUT_OF_TIME: &str = r#"#!/bin/sh
+case "$MASON_EXIT_ONLY" in
+  *s1.sh*)
+    if [ ! -f "$(cat seen.path)" ]; then
+      : > "$(cat seen.path)"
+      echo "1..2"; echo "ok 1 - s1"; echo "not ok 2 - s2 (not run: out of time)"; exit 1
+    fi
+    echo "1..2"; echo "ok 1 - s1"; echo "ok 2 - s2" ;;
+  *) echo "1..1"; echo "not ok 1 - s2"; exit 1 ;;
+esac
+"#;
+
+#[test]
+fn a_script_passed_before_an_exit_rerun_ran_out_of_time_is_kept() {
+    let header = "[suite.alpha]\ncommand = \"sh checks.sh alpha\"\n";
+    let definition = def();
+    assert!(definition.contains(header));
+    let definition = definition.replacen(
+        header,
+        "[suite.alpha]\ncommand = \"sh run-changed-exit-scripts.sh\"\n",
+        1,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let t = world_red_files(
+        ONE_TEST,
+        &[
+            (".mason/mason.toml", &definition),
+            ("run-changed-exit-scripts.sh", OUT_OF_TIME),
+            ("seen.path", seen.to_str().unwrap()),
+            ("scripts/exit/s1.sh", "exit 0\n"),
+            ("scripts/exit/s2.sh", "exit 0\n"),
+        ],
+    );
+    // Filed, never claimed: the rerun here is the only one.
+    mason_daemon::attention::pause(&t.w.d, "", "claims", "test", 3600).unwrap();
+    let fix = file_task_as(&t.w.d, "the fix", "x", true, TrustSource::Owner, false);
+    let now = mason_daemon::daemon::now_ms();
+    for test in ["s1", "s2"] {
+        t.w.d
+            .store
+            .ledger_seen_red_with(
+                "alpha",
+                test,
+                "base",
+                &t.red,
+                now,
+                "e",
+                "scratch",
+                now + mason_store::KNOWN_RED_TTL_MS,
+            )
+            .unwrap();
+        t.w.d.store.ledger_set_fix("alpha", test, fix.0).unwrap();
+    }
+    let report = mason_daemon::suites::ledger_run(&t.w.d, fix).unwrap();
+    assert!(report.contains("not run (out of time), continuing"), "{report}");
+    let kept = t.w.d.store.meta("ledger_passes:scratch").unwrap().unwrap();
+    assert!(kept.contains("\"s1\"") && !kept.contains("\"s2\""), "{kept}");
 }
