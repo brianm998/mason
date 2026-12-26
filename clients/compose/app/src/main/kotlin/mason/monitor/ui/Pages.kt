@@ -134,6 +134,8 @@ internal fun Section(
     expanded: Boolean? = null,
     onToggle: (() -> Unit)? = null,
     count: String? = null,
+    /** A foldable section with nothing in it has no gap below its header. */
+    empty: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val theme = LocalTheme.current
@@ -163,7 +165,8 @@ internal fun Section(
             // Task #2222: a page's own controls ('-' and '+') at the top right.
             if (trailing != null) { Spacer(Modifier.weight(1f)); trailing() }
         }
-        content()
+        // The fold is here, around the call: a fold inside [content] does not outlive the toggle.
+        if (expanded == null) content() else FoldingContent(expanded, gap = if (empty) 0.dp else theme.spacing) { content() }
     }
 }
 
@@ -172,9 +175,9 @@ internal fun Section(
  * folded it is not composed. With motion off it is there or gone at once.
  */
 @Composable
-private fun FoldingContent(open: Boolean, gap: Dp, content: @Composable () -> Unit) {
+private fun FoldingContent(open: Boolean, gap: Dp, content: @Composable ColumnScope.() -> Unit) {
     val motion = LocalMotion.current
-    val body: @Composable () -> Unit = { Column(Modifier.padding(top = gap)) { content() } }
+    val body: @Composable () -> Unit = { Column(Modifier.padding(top = gap), content = content) }
     if (motion.normal == 0) {
         if (open) body()
         return
@@ -306,13 +309,11 @@ fun HomePage(model: MonitorModel) {
             if (open) share = openLists
             Section(st.title, st.state, open = Page.sectionPage(st.state)?.let { p -> { model.go(p) } },
                 trailing = if (open) { { TaskCardSizeControls(model, view, idPrefix = "home:cards:${st.state}", fallback = TaskCardGrid.HOME_DEFAULT, autoDefault = true) } } else null,
-                expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}",
+                expanded = open, onToggle = { model.setHomeSectionExpanded(st.state, !open) }, count = "${st.rows.size}", empty = st.rows.isEmpty(),
                 modifier = Modifier.testTag("home:stage:${st.state}")) {
-                FoldingContent(open, gap = if (st.rows.isEmpty()) 0.dp else theme.spacing) {
-                    StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = share, minRows = 2) { r, size ->
-                        Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
-                            TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
-                        }
+                StageCardGrid(st.rows, model, view, TaskCardGrid.HOME_DEFAULT, share = share, minRows = 2) { r, size ->
+                    Box(Modifier.testTag("home:stage-card:${st.state}:${r.id}")) {
+                        TaskCard(TaskCardContent.of(r, canAct = false), size, model = model, open = { model.go(Page.Task(it)) })
                     }
                 }
             }
