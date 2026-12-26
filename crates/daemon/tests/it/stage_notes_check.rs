@@ -127,6 +127,40 @@ fn marked_scripts_are_cargo_only_and_no_unmarked_one_could_be() {
 }
 
 #[test]
+fn odd_lines_of_a_marked_script_are_judged_line_by_line() {
+    let tmp = std::env::temp_dir().join(format!("cargo-only-odd-{}.sh", std::process::id()));
+    let judge = |body: &[u8]| {
+        std::fs::write(&tmp, body).unwrap();
+        problems(&tmp)
+    };
+    // Blank lines, comments (one holds a byte that is not UTF-8), allowed lines, no final newline.
+    let good = b"# mason: cargo-only\n\n \t\n\t# c \\\n  # \xff\nset -euo pipefail\n\
+        cd \"$(dirname \"$0\")/../..\"\necho \"h\xc3\xa9 ; |\"\ncargo test -p a \"b c\"";
+    assert_eq!(judge(good), "");
+    for line in [
+        "cargo test x ",
+        " cargo test x",
+        "cargo test\tx",
+        "cargo test x \\",
+        "cargo test x # c",
+        "cargo test \"$x\"",
+        "cargo test x; ls",
+        "x # c",
+    ] {
+        assert_eq!(
+            judge(format!("# mason: cargo-only\ncargo test z\n{line}").as_bytes()),
+            // `problems` trims what the script printed.
+            format!("line is more than cargo test: {line}").trim_end(),
+        );
+    }
+    assert_eq!(judge(b"# mason: cargo-only\n"), "no cargo test line");
+    assert_eq!(judge(b""), "not marked");
+    assert_eq!(judge(b"# mason: cargo-only \ncargo test z\n"), "not marked");
+    assert!(judge(b"# mason: cargo-only\ncargo test z\0\n").contains("Binary file"));
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 fn no_exit_script_still_greps_the_stage_note_summary() {
     let mut bad = Vec::new();
     for s in exit_scripts() {

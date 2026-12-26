@@ -206,9 +206,19 @@ fn release_card(
         .values()
         .filter(|r| Some(r.project) == pid)
         .collect();
+    // A build MASON has lost track of is not said to be building (task 3759).
+    let warnings: Vec<crate::releases::lost::Warning> = ctx
+        .d
+        .release_cmds
+        .lost
+        .warnings(ctx.w)
+        .into_iter()
+        .filter(|x| Some(x.project) == pid)
+        .collect();
     if let Some(r) = records
         .iter()
         .filter(|r| !r.finished() && r.cancel_reason.is_empty())
+        .filter(|r| !warnings.iter().any(|x| x.lost && x.id == r.id))
         .max_by_key(|r| r.id)
     {
         out.in_progress = true;
@@ -232,14 +242,22 @@ fn release_card(
         .collect();
     current.sort_by_key(|r| std::cmp::Reverse(r.id));
     let now = crate::daemon::now_ms();
-    let failures: Vec<ReleaseFailure> = current
+    let mut failures: Vec<ReleaseFailure> = warnings
         .into_iter()
-        .map(|r| ReleaseFailure {
+        .rev()
+        .map(|x| ReleaseFailure {
+            build: x.id.0,
+            unconfirmed: true,
+            line: x.line,
+        })
+        .chain(current.into_iter().map(|r| ReleaseFailure {
             build: r.id.0,
             unconfirmed: r.outcome == Some(mason_core::ReleaseOutcome::Unconfirmed),
             line: crate::releases::alerts::card_line(ctx.w, ctx.d.landing(), r, now),
-        })
+        }))
         .collect();
+    // Errors before warnings; within each, the order above.
+    failures.sort_by_key(|f| f.unconfirmed);
     if let Some(f) = failures.first() {
         out.latest = f.line.clone();
     }

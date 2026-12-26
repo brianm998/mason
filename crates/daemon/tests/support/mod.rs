@@ -208,7 +208,7 @@ pub struct Scratch {
     /// The starting repositories this world's were copied from.
     #[cfg(unix)]
     seed: Arc<template::Snapshot>,
-    daemons: std::sync::Mutex<Vec<std::sync::Weak<Daemon>>>,
+    daemons: std::sync::Mutex<Vec<Started>>,
     /// Held for as long as this scratch world lives (declared last, so released last).
     _slot: Option<Slot>,
     /// The root's `owner.lock`, held while this world lives.
@@ -358,15 +358,58 @@ fn starting_repos() -> Arc<template::Snapshot> {
     })
 }
 
+/// A daemon this world started, and the probe of its threads, which outlives it.
+struct Started {
+    daemon: std::sync::Weak<Daemon>,
+    threads: Box<dyn Fn() -> Vec<String> + Send>,
+}
+
+/// How long a world's end waits for its daemons' threads. A thread that outlasts it leaves the
+/// root for a later sweep, at worst.
+const THREADS_PATIENCE: Duration = Duration::from_secs(20);
+
+/// Wait until no thread that can still write into a world is running. The request pools'
+/// threads are left out: they end only when the daemon itself is dropped, which a test that
+/// still holds it has not done.
+fn wait_for_threads(started: &[Started]) {
+    let end = Instant::now() + THREADS_PATIENCE;
+    loop {
+        let busy: Vec<String> = started
+            .iter()
+            .flat_map(|s| (s.threads)())
+            .filter(|n| !n.starts_with("blocking-") && !n.starts_with("views-"))
+            .collect();
+        if busy.is_empty() {
+            return;
+        }
+        if Instant::now() >= end {
+            eprintln!("mason-test: daemon threads still running at the world's end: {busy:?}");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Drop for Scratch {
     /// Step hosts outlive their daemon by design, so a test's temp dir going away
     /// would leave them (and their agents) running for ever. Runs on a panic too.
     fn drop(&mut self) {
-        let daemons = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
-        for daemon in daemons.iter().filter_map(std::sync::Weak::upgrade) {
+        let started = self.daemons.get_mut().unwrap_or_else(|e| e.into_inner());
+        for daemon in started.iter().filter_map(|s| s.daemon.upgrade()) {
             daemon.shut_down();
         }
+        // The hosts first, so the jobs that follow them end; again once the threads are gone,
+        // for a host one of them was still launching.
         kill_hosts(&self.data_dir);
+        wait_for_threads(started);
+        kill_hosts(&self.data_dir);
+        // Removed here, not by `TempDir`: that gives up on the first thing that is written
+        // while it works, says nothing, and may already have taken `owner.lock`.
+        #[cfg(unix)]
+        {
+            orphans::remove_world(self.root.path());
+            self.root.disable_cleanup(true);
+        }
     }
 }
 
@@ -560,9 +603,13 @@ pub mod orphans {
     /// themselves are signalled, never a group: an orphan's group may still hold a live
     /// test's process. Returns how many it signalled.
     pub fn sweep_leftovers(min_age: std::time::Duration) -> usize {
+        let _one_sweep = SweepGuard::take();
+        stop_leftovers(min_age)
+    }
+
+    fn stop_leftovers(min_age: std::time::Duration) -> usize {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
-        let _one_sweep = SweepGuard::take();
         let pids = leaked_fixtures(&process_table(), min_age);
         for pid in &pids {
             let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
@@ -594,6 +641,37 @@ pub mod orphans {
     /// How old a root without `owner.lock` must be before it counts as left over: an older
     /// test binary (made before locks) may still be running in a younger one.
     const LOCKLESS_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+    /// The same for what is left of a world (see [`world_remains`]): longer than any test runs.
+    const REMAINS_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+    /// Whether `root`, which has no `owner.lock`, is what a removed world left: it is named as
+    /// [`super::Scratch`] names its root (`ms` and six characters, so not a test's own
+    /// `msgate…` directory) and holds nothing, or something only a world holds. A world takes
+    /// its lock before it makes anything, so such a root has had its lock removed.
+    fn world_remains(root: &Path) -> bool {
+        let named = root.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.len() == 8 && n.starts_with("ms") && n.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+        if !named {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return false;
+        };
+        let mut empty = true;
+        for e in entries.flatten() {
+            empty = false;
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if ["d", "c", "repo", "o.git"].contains(&name.as_ref())
+                || name.starts_with("script.json")
+            {
+                return true;
+            }
+        }
+        empty
+    }
 
     /// The scratch root's ownership: an exclusive `flock` on `<root>/owner.lock`, held for
     /// the scratch's life. The kernel drops it when the process dies, however it dies.
@@ -664,8 +742,8 @@ pub mod orphans {
         Alive,
         /// Its owner is gone: stop what runs under it, then remove it.
         Dead,
-        /// No lock and over a day old (an older test binary's): removed only if no process
-        /// references it, and nothing is stopped.
+        /// No lock, and either what a world left or over a day old (an older test binary's):
+        /// removed only if no process references it, and nothing is stopped.
         Stale,
     }
 
@@ -674,35 +752,57 @@ pub mod orphans {
             Lock::Held => Fate::Alive,
             Lock::Free => Fate::Dead,
             Lock::Starting | Lock::Missing if age(root) > LOCKLESS_AGE => Fate::Stale,
+            Lock::Missing if age(root) > REMAINS_AGE && world_remains(root) => Fate::Stale,
             Lock::Starting | Lock::Missing => Fate::Alive,
         }
     }
 
-    /// Remove a dead root, its `owner.lock` last: a removal cut short (the test binary ended)
+    /// Remove a dead root, its `owner.lock` last and only once the rest is gone: a removal
+    /// cut short (the test binary ended) or one that failed (something was written meanwhile)
     /// leaves a free lock with a pid in it, so the next sweep still knows the root is dead.
     fn remove_root(root: &Path) {
         let lock = root.join("owner.lock");
+        let mut emptied = true;
         for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
             let path = e.path();
             if path == lock {
                 continue;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                let _ = std::fs::remove_dir_all(&path);
+            let removed = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&path)
             } else {
-                let _ = std::fs::remove_file(&path);
-            }
+                std::fs::remove_file(&path)
+            };
+            emptied &= match removed {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
         }
-        let _ = std::fs::remove_file(&lock);
-        let _ = std::fs::remove_dir(root);
+        if emptied {
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_dir(root);
+        }
     }
 
-    /// Stop step hosts and test daemons whose scratch root is gone or whose owner is gone
-    /// (with their children and the groups those lead), then remove the dead roots, and
-    /// lock-less roots over a day old that no process references. A root whose lock is held
-    /// is never touched.
-    pub fn sweep_now() {
-        for root in sweep_processes() {
+    /// Remove a world's root, trying again while something is still being written into it (a
+    /// killed host's last beat, a git its daemon had started). One that stays keeps its lock,
+    /// for a sweep.
+    pub fn remove_world(root: &Path) {
+        for _ in 0..100 {
+            remove_root(root);
+            if !root.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("mason-test: {} could not be removed", root.display());
+    }
+
+    /// The sweep of `roots` alone, done before it returns: what a test of the sweep calls, so
+    /// that it neither waits for nor depends on what else is in `/tmp`.
+    pub fn sweep_these(roots: &[&Path]) {
+        let _one_sweep = SweepGuard::take();
+        for root in sweep_processes(Some(roots), true) {
             remove_root(&root);
         }
     }
@@ -716,42 +816,107 @@ pub mod orphans {
     );
 
     impl SweepGuard {
-        fn take() -> SweepGuard {
+        fn mutex() -> &'static std::sync::Mutex<()> {
             static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let m = M.lock().unwrap_or_else(|e| e.into_inner());
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open("/tmp/.mason-test-sweep.lock")
-                .ok()
+            &M
+        }
+
+        fn take() -> SweepGuard {
+            let m = Self::mutex().lock().unwrap_or_else(|e| e.into_inner());
+            let file = lock_file("/tmp/.mason-test-sweep.lock")
                 .and_then(|f| Flock::lock(f, FlockArg::LockExclusive).ok());
             SweepGuard(m, file)
         }
+
+        /// The guard if nobody is sweeping now.
+        fn try_take() -> Option<SweepGuard> {
+            let m = Self::mutex().try_lock().ok()?;
+            let file = try_lock("/tmp/.mason-test-sweep.lock")?;
+            Some(SweepGuard(m, Some(file)))
+        }
     }
 
-    /// Stop what runs under dead roots, as `sweep_now`, and return the roots to remove.
-    fn sweep_processes() -> Vec<PathBuf> {
+    fn lock_file(path: &str) -> Option<File> {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()
+    }
+
+    fn try_lock(path: &str) -> Option<Flock<File>> {
+        Flock::lock(lock_file(path)?, FlockArg::LockExclusiveNonblock).ok()
+    }
+
+    /// How long after one test binary's sweep the next one starts without its own.
+    const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Whether the last sweep, marked by `stamp`'s time, is at least `every` ago; if so the
+    /// mark is renewed. One `stat` for a process that need not sweep, so a runner that starts
+    /// a process per test does not scan `/tmp` for each.
+    pub fn sweep_due(stamp: &Path, every: std::time::Duration) -> bool {
+        let fresh = std::fs::metadata(stamp)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a < every);
+        if !fresh {
+            let _ = std::fs::write(stamp, std::process::id().to_string());
+        }
+        !fresh
+    }
+
+    /// The names of the `/tmp/ms*` entries any command line mentions, under either spelling
+    /// of `/tmp`. Read once, so that looking a root up does not go through the table again.
+    fn referenced(table: &[Proc]) -> std::collections::HashSet<&str> {
+        let mut names = std::collections::HashSet::new();
+        for p in table {
+            for (at, _) in p.command.match_indices("/tmp/ms") {
+                let rest = &p.command[at + "/tmp/".len()..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(rest.len());
+                names.insert(&rest[..end]);
+            }
+        }
+        names
+    }
+
+    /// Stop what runs under dead roots, and return the roots to remove: the dead ones and,
+    /// with `with_stale`, the lock-less ones nothing references. `only` limits the sweep to
+    /// those roots. The caller holds the [`SweepGuard`].
+    fn sweep_processes(only: Option<&[&Path]>, with_stale: bool) -> Vec<PathBuf> {
         use nix::sys::signal::{kill, killpg, Signal};
         use nix::unistd::{getpgrp, getpid, Pid};
-        let _one_sweep = SweepGuard::take();
         let table = process_table();
+        let used = referenced(&table);
+        let wanted = |root: &Path| only.is_none_or(|o| o.contains(&root));
         let (me, my_group) = (getpid().as_raw(), getpgrp().as_raw());
         let mut dead: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut stale: Vec<PathBuf> = Vec::new();
-        let tmp = std::fs::read_dir("/tmp").into_iter().flatten().flatten();
-        for e in tmp {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with("ms") || name.len() <= 2 {
-                continue;
-            }
-            let root = e.path();
-            if !root.is_dir() {
-                continue;
-            }
+        let roots: Vec<PathBuf> = match only {
+            Some(o) => o
+                .iter()
+                .filter(|r| r.is_dir())
+                .map(|r| r.to_path_buf())
+                .collect(),
+            None => std::fs::read_dir("/tmp")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("ms") && name.len() > 2
+                })
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect(),
+        };
+        for root in roots {
             match fate(&root) {
                 Fate::Alive => {}
                 Fate::Dead => {
@@ -759,13 +924,8 @@ pub mod orphans {
                     seen.insert(root);
                 }
                 Fate::Stale => {
-                    // Referenced by any process, under either spelling of /tmp: left alone.
-                    let a = format!("{}/", root.display());
-                    let b = format!("/private{a}");
-                    let used = table
-                        .iter()
-                        .any(|p| p.command.contains(&a) || p.command.contains(&b));
-                    if !used {
+                    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if with_stale && !used.contains(name) {
                         stale.push(root);
                     }
                 }
@@ -773,7 +933,7 @@ pub mod orphans {
         }
         for p in &table {
             if let Some(root) = scratch_root_of(&p.command) {
-                if !root.exists() {
+                if wanted(&root) && !root.exists() {
                     dead.insert(root);
                 }
             }
@@ -802,16 +962,29 @@ pub mod orphans {
         stale
     }
 
-    /// The sweep, once per test binary, before its first world. Processes are stopped before
-    /// the first world starts; the roots, which can be many and large, are removed on a
-    /// thread of their own, so no test waits for the disk.
+    /// The sweep, once per test binary, before its first world, and not at all when another
+    /// binary is sweeping or did within [`SWEEP_EVERY`]. Processes are stopped before the
+    /// first world starts; the roots, which can be many and large, are removed on a thread of
+    /// their own, so no test waits for the disk. One process at a time removes lock-less
+    /// roots, so that a large backlog is not gone through by every binary at once.
     pub fn sweep_orphans() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            sweep_leftovers(LEFTOVER_AGE);
-            let roots = sweep_processes();
+            let Some(one_sweep) = SweepGuard::try_take() else {
+                return;
+            };
+            if !sweep_due(Path::new("/tmp/.mason-test-sweep.stamp"), SWEEP_EVERY) {
+                return;
+            }
+            stop_leftovers(LEFTOVER_AGE);
+            let reaping = try_lock("/tmp/.mason-test-reap.lock");
+            let roots = sweep_processes(None, reaping.is_some());
+            drop(one_sweep);
             if !roots.is_empty() {
-                std::thread::spawn(move || roots.iter().for_each(|r| remove_root(r)));
+                std::thread::spawn(move || {
+                    let _one_reaper = reaping;
+                    roots.iter().for_each(|r| remove_root(r));
+                });
             }
         });
     }
@@ -928,6 +1101,9 @@ impl Scratch {
         // Tests file their tasks one after another and expect them in one batch: the window
         // stays whole unless a test is about the early formation (#731).
         c.landing_window_always = true;
+        // The world is deleted with the test, so its commits need not reach the disk: each
+        // synced one cost about 45 KB of writes, against 12 KB unsynced.
+        c.relaxed_store_sync = true;
         // A push the remote's hook rejects counts as transient ("remote rejected", #772), and
         // the landing tries it again after each wait of the production backoff (10 + 30 + 90 s).
         // That wait, once per failure, was the ~131 s the tests that reject pushes spent
@@ -978,7 +1154,10 @@ impl Scratch {
         let d = timed("daemon_start", || Daemon::start(c).expect("daemon starts"));
         DAEMON_STARTED.with(|s| s.set(Some(Instant::now())));
         let weak = Arc::downgrade(&d);
-        self.daemons.lock().unwrap().push(weak.clone());
+        self.daemons.lock().unwrap().push(Started {
+            daemon: weak.clone(),
+            threads: Box::new(d.thread_probe()),
+        });
         sample_live_daemons(weak);
         // Admission waits for the first definitions pass; a test that files work and looks at
         // admission right away would otherwise be looking at that wait.
@@ -1714,6 +1893,7 @@ impl Scratch {
         // The daemon's gate readings come from the test config, a file the `test-config` build
         // reads. A test overrides a key with an `env` entry named `TEST_CONFIG:<key>`.
         let mut lines = format!("cpu_file={}\ndisk_file={}\n", cpu.display(), disk.display());
+        lines.push_str("store_sync=off\n");
         for (k, v) in env {
             if let Some(key) = k.strip_prefix("TEST_CONFIG:") {
                 lines.push_str(&format!("{key}={v}\n"));

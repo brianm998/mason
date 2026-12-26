@@ -887,7 +887,26 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     push_runtimes(d, &cfg);
 }
 
-/// Does a node need the runtime `mine`? It is not running it, does not hold it (installed, and
+/// Ask the paired node `nid` for its status now, between the poller's passes, for a run that
+/// finds its view unusable (#4105). Only an answer replaces the view: a request that fails
+/// counts nothing towards losing the node, which stays the poller's to judge.
+pub(crate) fn poll_now(d: &Arc<Daemon>, nid: &str) {
+    let cfg = load_nodes(&d.cfg.config_dir).unwrap_or_default();
+    let Some(row) = paired(d).into_iter().find(|r| r.nid == nid) else {
+        return;
+    };
+    let Ok(identity) = d.nodes.identity(d) else {
+        return;
+    };
+    let needs = wanted_needs(d, &cfg);
+    let v = crate::node_client::block_on(poll_one(d, &cfg, &row, identity, &needs));
+    if v.failures == 0 {
+        set_capacity(d, nid, &v, cfg.lost_after_polls);
+        d.nodes.set_view(nid, v);
+    }
+}
+
+/// Does a node need the runtime `mine`? It is not running it,does not hold it (installed, and
 /// waiting to take over) and is of an architecture there is a build for. Its protocol does not
 /// matter: `PUT /node/runtime` is how a node on another protocol is brought up to date, so a
 /// protocol bump must not strand it (s1122). Pure.
@@ -1171,6 +1190,12 @@ pub fn needs_of(d: &Daemon, project: &str, suite_name: &str) -> Vec<String> {
                 .map(|s| s.needs.clone())
         })
         .unwrap_or_default()
+}
+
+/// The `runs_on` the project's definition gives the suite `suite_name`, if any.
+pub fn runs_on_of(d: &Daemon, project: &str, suite_name: &str) -> Option<String> {
+    let def = d.current_def(d.project_id_by_name(project)?);
+    def.testing.suite(suite_name)?.runs_on.clone()
 }
 
 /// Every need that a suite of a project that may use nodes names, in order: what each node is
@@ -2392,6 +2417,7 @@ pub fn candidates_for(
         (g.paired.clone(), g.views.clone())
     };
     let needs = needs_of(d, project, suite_name);
+    let runs_on = runs_on_of(d, project, suite_name);
     let key = refusal_key(suite_name, command);
     let cands = rows
         .iter()
@@ -2402,8 +2428,9 @@ pub fn candidates_for(
                 crate::nodewait::takes_work(&state_of(v, cfg.lost_after_polls))
             });
             let status = v.and_then(|v| v.status.as_ref());
-            let covers = status.is_some_and(|s| covers_run(s, suite_name, command, &needs))
-                && !d.nodes.refused(&r.nid, project, key, now_ms());
+            let covers = status.is_some_and(|s| {
+                os_matches(s, runs_on.as_deref()) && covers_run(s, suite_name, command, &needs)
+            }) && !d.nodes.refused(&r.nid, project, key, now_ms());
             let free = status.map_or(0, |s| {
                 let max = s["jobs"]["max"].as_u64().unwrap_or(0);
                 let running = s["jobs"]["running"].as_u64().unwrap_or(0);

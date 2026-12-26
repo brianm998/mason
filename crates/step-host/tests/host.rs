@@ -550,6 +550,42 @@ fn in_process(dir: &Path, linger: Duration) -> HostConfig {
 }
 
 #[test]
+fn a_host_stops_heartbeating_once_the_exit_is_on_disk() {
+    let (_d, r) = root();
+    let mut o = opts(&r, "a", "echo x");
+    o.heartbeat = Duration::from_millis(20);
+    let info = spawn_host(&o).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    // A host that still beats puts the file back within 20 ms of each removal, so only one
+    // that has stopped leaves it gone for a second.
+    wait_until("the heartbeat to stop", || {
+        let _ = std::fs::remove_file(dir.join("hb"));
+        std::thread::sleep(Duration::from_secs(1));
+        !dir.join("hb").exists()
+    });
+    assert!(pid_alive(info.host_pid), "the host waits to be collected");
+    let rec = collect_to_file(&dir, &dir.join("rx"), &dir.join("ex")).unwrap();
+    assert_eq!(rec.output_len, 2);
+}
+
+#[test]
+fn a_finished_host_whose_directory_is_removed_leaves_at_once() {
+    let (_d, r) = root();
+    let mut o = opts(&r, "a", "echo x");
+    // Far longer than the test may take: only the missing directory can end this host.
+    o.linger = Duration::from_secs(3600);
+    let info = spawn_host(&o).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || dir.join("exit.kv").exists());
+    // A beat in flight can put a file back while the directory is being removed.
+    wait_until("the directory to go", || {
+        std::fs::remove_dir_all(&dir).is_ok()
+    });
+    wait_until("the host to leave", || !pid_alive(info.host_pid));
+}
+
+#[test]
 fn a_client_after_the_exit_is_served_and_its_release_ends_the_host() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
