@@ -42,7 +42,7 @@ fn windows_check_value(key: &str) -> String {
 fn suite() -> Suite {
     let mut s = Suite::new(
         "windows-check",
-        windows_check_value("command"),
+        &windows_check_value("command"),
         ParserKind::Regex,
     );
     s.pass_regex = Some(windows_check_value("pass_regex"));
