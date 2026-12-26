@@ -155,6 +155,9 @@ pub static KEYS: &[K] = &[
     k("max_retries", "models", Int(0, 5), "1", Plain, Step),
     k("escalate_model", "models", Str, "\"opus\"", Plain, Step),
     k("develop_attempts", "models", Bool, "false", Plain, Step),
+    k("attempt_b_account", "models", Str, "null", Plain, Step),
+    k("attempt_b_model", "models", Str, "null", Plain, Step),
+    k("attempt_b_effort", "models", Str, "null", Plain, Step),
     k(
         "llm_policy",
         "models",
@@ -438,6 +441,7 @@ pub static KEYS: &[K] = &[
         Plain,
         Live,
     ),
+    k("remote_runs.overflow", "runs", Bool, "true", Plain, Live),
     k("remote_runs.test_env.*", "runs", Str, "null", Plain, Live),
     // -- Services
     k("host.kind", "services", Str, "null", Plain, Live),
@@ -970,6 +974,9 @@ fn effective_special(cfg: &crate::config::ProjectCfg, path: &str, legacy: &Value
         "accounts" => json!(agent.accounts),
         "escalate_model" => json!(agent.escalate_model),
         "develop_attempts" => json!(agent.develop_attempts),
+        "attempt_b_account" => json!(agent.attempt_b_account),
+        "attempt_b_model" => json!(agent.attempt_b_model),
+        "attempt_b_effort" => json!(agent.attempt_b_effort),
         "llm_policy" => json!(agent.llm_policy.map(|p| p.name())),
         "llm_routing" => json!(agent.llm_routing.map(|p| p.name())),
         "max_retries" => json!(agent.max_retries),

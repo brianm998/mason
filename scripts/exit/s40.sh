@@ -26,7 +26,8 @@ root=$(mktemp -d /tmp/mason-s40.XXXXXX); daemon=""
 cleanup() { [ -n "$daemon" ] && kill -9 "$daemon" 2>/dev/null || true; rm -rf "$root"; }
 trap cleanup EXIT
 
-cargo build -q --features mason-daemon/test-config -p mason-daemon -p mason-conformance
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config -p mason-daemon -p mason-conformance
 bin=target/debug
 
 # Run cargo test; on a failure (or a run that prints no result) show everything it said.
@@ -37,9 +38,9 @@ tests() {  # PATTERN CARGO-TEST-ARGS...
 }
 
 echo "== 1. answers, approvals and rejections through the protocol"
-tests "test result|FAILED|panicked" -p mason-daemon --test it approvals::
-tests "test result|FAILED|panicked" -p mason-daemon --test it an_answer_carries_the_card_hash
-TESTS_LINES=1 tests "test result" -p mason-conformance
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || tests "test result|FAILED|panicked" -p mason-daemon --test it approvals::
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || tests "test result|FAILED|panicked" -p mason-daemon --test it an_answer_carries_the_card_hash
+[ -n "${MASON_TESTS_ALREADY_RAN:-}" ] || TESTS_LINES=1 tests "test result" -p mason-conformance
 
 echo "== 2. the owner is offered the buttons and a non-owner sees the card and none"
 rm -rf "$root/d"; mkdir -p "$root/d"

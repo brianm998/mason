@@ -837,9 +837,23 @@ fn run_hosted_resuming_unchecked(
             }
         }
     };
-    let exec = match (batch, place) {
+    // A task's run keeps to the slot of this machine its lease holds for it.
+    let kept = place
+        .filter(|(t, _)| {
+            t.is_some() && cover.giver.as_ref().is_some_and(|g| g.holds_local_slot())
+        })
+        .and_then(|(t, suite)| {
+            let task = t.map(|t| t.0);
+            let p = crate::place::in_held_slot(&crate::place::facts_for(
+                d, project, task, suite,
+            ))?;
+            crate::place::note(project, task, &suite.name, "suite", &p);
+            Some(crate::remote::Executor::of_place(p))
+        });
+    let exec = match (kept, batch, place) {
+        (Some(here), ..) => here,
         // A landing batch's suite goes to the host that binds it (#3876).
-        (Some(b), Some((_, suite))) => {
+        (None, Some(b), Some((_, suite))) => {
             let red = cover
                 .rerun
                 .as_ref()
@@ -900,6 +914,7 @@ fn run_hosted_resuming_unchecked(
                     cover.runners,
                     cover.units_held(),
                     &mut moved,
+                    place.map(|(_, s)| s),
                 )?
             }
             crate::remote::Executor::Node { nid, .. } => {
@@ -932,7 +947,7 @@ fn run_hosted_resuming_unchecked(
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
         cover.release_units();
-        // GitHub gave a run back that waited too long for a runner (`favor-remote`): a node with
+        // GitHub gave a run back that waited too long for a runner (a placement that may come back): a node with
         // room takes it before this machine does.
         if matches!(exec, crate::remote::Executor::GitHub { .. }) {
             if let Some((nid, unit)) =
@@ -1173,6 +1188,7 @@ pub(super) fn off_machine_until_placed(
                 cover.runners,
                 cover.units_held(),
                 &mut moved,
+                place.map(|(_, s)| s),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d,
@@ -1361,6 +1377,7 @@ pub(super) fn run_remote(
     runners: Option<u32>,
     units_held: bool,
     moved: &mut Option<crate::remote::Reserved>,
+    placed: Option<&Suite>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let task = run.and_then(|r| d.world().ok().and_then(|w| w.task_of_open_run(r)));
@@ -1370,6 +1387,8 @@ pub(super) fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A build or a rerun watches no suite: the one it was placed for still says what it needs.
+    site = site.for_suite(placed.or(watch));
     // A run no runner picks up moves to a node that has room for it (#2523).
     site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
@@ -5557,6 +5576,9 @@ pub(crate) fn run_over(
                 out.test_report.reds.extend(report.reds);
                 out.test_report.passes.extend(report.passes);
                 out.test_report.rerun_system.extend(report.rerun_system);
+                for (suite, errors) in report.errors {
+                    out.test_report.errors.entry(suite).or_default().extend(errors);
+                }
                 (res, full)
             }
         };
@@ -5594,9 +5616,14 @@ pub(crate) fn run_over(
                 notes,
                 results,
             } => {
-                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                // What ran and passed here may prove a post-land hold's red names (#3977),
+                // also in a suite that excused something else.
+                if !matches!(outcome, SuiteOutcome::NotSelected) {
                     let names = results.as_ref().map_or_else(Vec::new, passed_names);
-                    out.passed.insert(name.clone(), names);
+                    d.landing.note_ran(&p.id, &tree.tree, name, &names);
+                    if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                        out.passed.insert(name.clone(), names);
+                    }
                 }
                 out.notes.push(notes.join("; "))
             }

@@ -99,21 +99,44 @@ pub fn open_failure<'a>(w: &'a World, project: ProjectId, train: &str) -> Option
     head(w, project, train).filter(|r| failed(r) && r.visibility != ReleaseVisibility::Discarded)
 }
 
-/// The words of a failure, shared by the alert, the project card and the Releases card:
-/// project, train (unless it is the project's name), version, build, outcome and reason.
-pub fn line(w: &World, r: &BuildRecord) -> String {
-    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
-    let train = if r.train == name {
-        String::new()
-    } else {
-        format!(" {}", r.train)
-    };
-    let outcome = match r.outcome {
-        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
-        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
-        Some(ReleaseOutcome::Cancelled) => "cancelled",
-        _ => "failed",
-    };
+/// The failure the project card shows: the alert's build, also while its failed jobs are run
+/// again into the same tag (the record then has no outcome).
+pub fn current_failure<'a>(
+    w: &'a World,
+    project: ProjectId,
+    train: &str,
+) -> Option<&'a BuildRecord> {
+    head(w, project, train)
+        .filter(|r| (failed(r) || retrying(r)) && r.visibility != ReleaseVisibility::Discarded)
+}
+
+/// The card's words for `r`: the alert's line and when it failed (`now` decides whether the
+/// date is shown). A build being run again has lost its reason from the record, so the line of
+/// the alert kept for it speaks while there is one.
+pub fn card_line(w: &World, landing: &Landing, r: &BuildRecord, now: u64) -> String {
+    let kept = (!r.finished())
+        .then(|| {
+            let key = format!("landing:{}:{}", r.project.0, key(r));
+            let found = landing.attention().into_iter().find(|a| a.0 == key)?;
+            found.2.lines().next().map(str::to_string)
+        })
+        .flatten();
+    let at = r
+        .steps
+        .iter()
+        .find(|s| s.state == ReleaseStepState::Failed)
+        .and_then(|s| s.ended_at)
+        .or_else(|| r.steps.iter().filter_map(|s| s.ended_at).max_by_key(|t| t.0))
+        .unwrap_or(r.created_at);
+    format!(
+        "{} ({})",
+        kept.unwrap_or_else(|| line(w, r)),
+        crate::ci_schedule::when_text(at.0, now)
+    )
+}
+
+/// Why the build failed, on one line.
+pub fn reason_of(r: &BuildRecord) -> String {
     let reason = r
         .steps
         .iter()
@@ -129,7 +152,25 @@ pub fn line(w: &World, r: &BuildRecord) -> String {
             .replace("; ", ", "),
         None => reason.to_string(),
     };
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    reason.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words of a failure, shared by the alert, the project card and the Releases card:
+/// project, train (unless it is the project's name), version, build, outcome and reason.
+pub fn line(w: &World, r: &BuildRecord) -> String {
+    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
+    let train = if r.train == name {
+        String::new()
+    } else {
+        format!(" {}", r.train)
+    };
+    let outcome = match r.outcome {
+        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
+        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
+        Some(ReleaseOutcome::Cancelled) => "cancelled",
+        _ => "failed",
+    };
+    let reason = reason_of(r);
     let mut out = format!("{name}{train} {} build {} {outcome}", r.version, r.build);
     if !reason.is_empty() {
         out = format!("{out}: {reason}");

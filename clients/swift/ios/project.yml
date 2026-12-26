@@ -51,12 +51,14 @@ targets:
         CODE_SIGN_STYLE: $(MASON_IOS_SIGN_STYLE)
         "CODE_SIGN_IDENTITY[sdk=iphoneos*]": $(MASON_IOS_SIGN_IDENTITY)
         PROVISIONING_PROFILE_SPECIFIER: $(MASON_IOS_PROFILE_SPECIFIER)
-    # Push environment per configuration: Debug is sandbox, Release is production (PushEnv.current).
-    configs:
-      Debug:
-        CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Debug.entitlements
-      Release:
-        CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Release.entitlements
+      # Push environment per configuration: Debug is sandbox, Release is production (PushEnv.current).
+      # `configs` must stay inside `settings`: XcodeGen ignores it elsewhere without a word, and the
+      # app is then signed without push. `make ios` and `make ios-release` check the result.
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: MasonIOS/MasonIOS-Release.entitlements
   # Provide an application lifecycle for UIKit without running Mason startup in CI.
   MasonIOSTestHost:
     type: application

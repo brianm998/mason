@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Exit scripts deleted because the cargo-workspace run (or a manifest row) replaces them (#2882).
-s117
-s244
 s1059
+s117
+s1287
 s1321
 s1323
+s1343
 s1471
+s1752
+s244
 s807

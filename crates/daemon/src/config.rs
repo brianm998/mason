@@ -2441,6 +2441,10 @@ pub struct AgentCfg {
     /// The project's preferred adapter: the first of `agents` (task 2195), or `provider`.
     /// Everything outside the task flow that needs one adapter reads this.
     pub provider: Provider,
+    /// `provider`, but only when the project file itself states it (`provider` or an explicit
+    /// `agents`): the provider proxy tries its accounts first, ahead of the owner's account
+    /// priority. "Preferred" is not "only"; `agents_deny` is how to say "only" (decision 3639).
+    pub preferred: Option<Provider>,
     /// `agents` in the overlay: every adapter the project's steps may run on, preferred first.
     /// Never empty in a parsed config; the single `provider` is a list of one.
     pub agents: Vec<Provider>,
@@ -2482,6 +2486,13 @@ pub struct AgentCfg {
     /// `develop_attempts = true`: after a repeated red, two develop sessions run side by
     /// side and the first green one is kept (task 1392; off by default).
     pub develop_attempts: bool,
+    /// `attempt_b_account`: the account the second develop attempt runs on (task 3796); the
+    /// first's when left out.
+    pub attempt_b_account: Option<String>,
+    /// `attempt_b_model`: its model; a named account without one uses its own tier mapping.
+    pub attempt_b_model: Option<String>,
+    /// `attempt_b_effort`: its effort.
+    pub attempt_b_effort: Option<String>,
     /// `llm_policy` in the overlay: this project's spend policy over the daemon's (task 1642).
     pub llm_policy: Option<crate::proxy::Policy>,
     /// `llm_routing` in the overlay: this project's routing mode over the daemon's (task 2192).
@@ -2507,7 +2518,9 @@ pub fn default_network_hosts(provider: Provider) -> Vec<String> {
 }
 
 /// The daemon-wide provider defaults: `[agents] default` and `[agents] deny` of `daemon.toml`.
-/// A project's own `provider` and `agents_deny` override them.
+/// A project's own `provider` and `agents_deny` override them. `default` only picks among the
+/// adapters; unlike a project's own `provider` it does not move an account ahead of the
+/// owner's `priority`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDefaults {
     /// `[agents] default` of `daemon.toml`: the default provider of a project that names none.
@@ -2618,7 +2631,8 @@ pub fn load_agents_defaults(config_dir: &std::path::Path) -> Result<AgentDefault
 /// What the agent keys of the project file say (tasks 2195, 3150): the adapters its steps may
 /// run on, preferred first, the acknowledgements, the denied adapters and whether `agents` was
 /// given. Without `agents` every registered adapter but the denied ones is allowed, the default
-/// first (`provider`, else the daemon's `[agents] default`, else `claude`). With it the list is an
+/// first (`provider`, else the daemon's `[agents] default`, else `claude`). "Preferred" means
+/// tried first, not "only": deny the others with `agents_deny` for that. With it the list is an
 /// explicit narrowing: refused for an empty or repeated list, an unknown adapter, `provider`
 /// disagreeing with the first entry, an entry also in `agents_deny`, and any later entry whose
 /// adapter lacks the command guard hook (a Claude step runs under MASON's guard, such a step only
@@ -2832,6 +2846,7 @@ pub fn parse_agent_with(
     let (agents, agents_ack, agents_deny, agents_explicit) =
         parse_agents(id, doc, chosen.is_some().then_some(provider), defaults)?;
     let provider = agents[0];
+    let preferred = (agents_explicit || chosen.is_some()).then_some(provider);
     let account = match doc.get("account") {
         None => None,
         Some(v) => Some(
@@ -2901,6 +2916,23 @@ pub fn parse_agent_with(
             .as_bool()
             .ok_or_else(|| format!("{id}: `develop_attempts` is `true` or `false`"))?,
     };
+    let text_of = |k: &str, what: &str| match doc.get(k) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| Some(x.to_string()))
+            .ok_or_else(|| format!("{id}: `{k}` is {what}")),
+    };
+    let attempt_b_account = text_of("attempt_b_account", "the name of a providers.toml account")?;
+    if attempt_b_account.as_deref().is_some_and(|a| !valid_id(a)) {
+        return Err(format!(
+            "{id}: `attempt_b_account` is the name of a providers.toml account"
+        ));
+    }
+    let attempt_b_model = text_of("attempt_b_model", "a model name")?;
+    let attempt_b_effort = text_of("attempt_b_effort", "an effort")?;
     let llm_policy = match doc.get("llm_policy") {
         None => None,
         Some(v) => Some(
@@ -2936,11 +2968,15 @@ pub fn parse_agent_with(
         agents_deny,
         agents_explicit,
         develop_attempts,
+        attempt_b_account,
+        attempt_b_model,
+        attempt_b_effort,
         llm_policy,
         llm_routing,
         network_allow,
         user_skills_off: parse_user_skills_off(id, doc)?,
         provider,
+        preferred,
         escalate_model,
         account,
         accounts,
@@ -3206,6 +3242,10 @@ pub struct RemoteCfg {
     pub test_env: Vec<(String, String)>,
     /// `prefer = "nodes" | "github"`: overrides `[nodes] prefer` for this project (#2029).
     pub prefer: Option<Prefer>,
+    /// `overflow = false`: under `favor-local` a busy or held machine never sends a run to
+    /// GitHub; it waits here (a node may still take it). `github_only` suites and suites whose
+    /// own `runs_on` needs an OS this Mac lacks still go. Default `true`.
+    pub overflow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3773,6 +3813,12 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             remote_queue_max: int(t, "remote_queue_max", 4) as u32,
             fallback_local,
             mode,
+            overflow: match t.get("overflow") {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    format!("{id}: `[remote_runs] overflow` is `true` or `false`")
+                })?,
+            },
             prefer: match get(t, "prefer").as_deref() {
                 None => None,
                 Some("nodes") => Some(Prefer::Nodes),
@@ -5088,6 +5134,9 @@ mod tests {
         // A provider that agrees with the first entry is fine; the preferred one needs no ack.
         let a = agents_of("provider = \"codex\"\nagents = [\"codex\", \"claude\"]").unwrap();
         assert_eq!(a.provider, Provider::Codex);
+        // Only a preference the project states counts as one.
+        assert_eq!(a.preferred, Some(Provider::Codex));
+        assert_eq!(agents_of("").unwrap().preferred, None);
     }
 
     #[test]
@@ -5198,6 +5247,67 @@ mod tests {
         assert!(off("[agent]\nuser_skils = false").is_err());
         assert!(off("agent = 1").is_err());
         assert!(!AgentCfg::default().user_skills_off);
+    }
+
+    #[test]
+    fn each_refused_value_of_the_second_attempts_keys_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "providers",
+            "[provider.cl]\nadapter = \"claude\"\nbilling = \"subscription\"\n\
+             [provider.cx]\nadapter = \"codex\"\nbilling = \"subscription\"\n",
+        );
+        let load = |extra: &str| {
+            write(
+                d.path(),
+                "p",
+                &format!("path=\"/r\"\nbase=\"m\"\ntest=\"t\"\n{extra}\n"),
+            );
+            load_project(d.path(), "p")
+        };
+        let ack = "agents_ack = [\"codex-without-guard-hook\"]\n";
+        let b = "attempt_b_account = \"cx\"\n";
+        let ok = load(&format!(
+            "{ack}{b}attempt_b_model = \"gpt-6.3-astra\"\nattempt_b_effort = \"high\""
+        ))
+        .unwrap()
+        .agent();
+        assert_eq!(ok.attempt_b_account.as_deref(), Some("cx"));
+        assert_eq!(ok.attempt_b_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(ok.attempt_b_effort.as_deref(), Some("high"));
+        let none = load("").unwrap().agent();
+        assert_eq!((none.attempt_b_account, none.attempt_b_model), (None, None));
+        for (extra, want) in [
+            (
+                "attempt_b_account = \"nope\"".to_string(),
+                "not in providers.toml",
+            ),
+            ("attempt_b_account = 3".to_string(), "providers.toml account"),
+            (b.to_string(), "codex-without-guard-hook"),
+            (format!("{b}agents_deny = [\"codex\"]"), "`agents_deny`"),
+            (format!("{b}agents = [\"claude\"]"), "`agents` does not list"),
+            (
+                format!("{ack}{b}accounts = [\"cl\"]"),
+                "not in `accounts`",
+            ),
+            (
+                "attempt_b_effort = \"enormous\"".to_string(),
+                "`attempt_b_effort`",
+            ),
+            (
+                format!("{ack}{b}attempt_b_model = \"opus\""),
+                "a claude model",
+            ),
+            (
+                "attempt_b_model = \"gpt-6.3-astra\"".to_string(),
+                "a codex model",
+            ),
+            ("attempt_b_model = \"\"".to_string(), "`attempt_b_model`"),
+        ] {
+            let e = load(&extra).unwrap_err();
+            assert!(e.contains(want), "{extra}: {e}");
+        }
     }
 
     #[test]
@@ -5513,6 +5623,19 @@ mod tests {
         for bad in ["red_window = 51", "red_share = 2", "red_retry = -1"] {
             let e = parse_nodes(&format!("[nodes]\n{bad}\n")).unwrap_err();
             assert!(e.contains("nodes.red_"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_projects_overflow_is_read_and_must_be_a_bool() {
+        let f = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"origin\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
+        let read = |extra: &str| parse_project("p", &format!("{f}{extra}"));
+        assert!(read("").unwrap().services.remote.unwrap().overflow);
+        assert!(read("overflow=true\n").unwrap().services.remote.unwrap().overflow);
+        assert!(!read("overflow=false\n").unwrap().services.remote.unwrap().overflow);
+        for bad in ["overflow=\"false\"\n", "overflow=0\n"] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains("`[remote_runs] overflow`"), "{e}");
         }
     }
 

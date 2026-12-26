@@ -16,6 +16,7 @@ struct Fx {
 }
 
 fn sh(cwd: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     git::run(cwd, args).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -115,6 +116,24 @@ fn ensure_worktree_is_idempotent_and_finds_an_existing_branch_again() {
     assert!(!fx.wt.exists());
     git::ensure_worktree(&fx.repo, &fx.wt, "mason/t1", "origin/main").unwrap();
     assert_eq!(git::rev_parse(&fx.wt, "HEAD").unwrap(), tip);
+}
+
+#[test]
+fn a_worktree_whose_git_directory_is_gone_is_made_again_on_its_branch() {
+    let fx = Fx::new();
+    git::ensure_worktree(&fx.repo, &fx.wt, "mason/t1", "origin/main").unwrap();
+    let tip = commit_file(&fx.wt, "x", "1", "x");
+    std::fs::write(fx.wt.join("unsaved.txt"), "keep me").unwrap();
+    let name = fx.wt.file_name().unwrap().to_string_lossy().to_string();
+    std::fs::remove_dir_all(fx.repo.join(".git/worktrees").join(&name)).unwrap();
+    git::ensure_worktree(&fx.repo, &fx.wt, "mason/t1", "origin/main").unwrap();
+    assert_eq!(git::rev_parse(&fx.wt, "HEAD").unwrap(), tip);
+    sh(&fx.wt, &["status", "--porcelain"]);
+    let aside = fx.wt.with_file_name(format!("{name}.broken-0"));
+    assert_eq!(
+        std::fs::read_to_string(aside.join("unsaved.txt")).unwrap(),
+        "keep me"
+    );
 }
 
 #[test]

@@ -26,6 +26,8 @@ pub const PAUSE_OWNER: &str = "masond:push-auth";
 /// How long the hold lasts if nobody answers.
 const HOLD_SECS: u64 = 7 * 24 * 3600;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a remote may refuse the SSH key before the owner is told.
+pub const SSH_REFUSAL_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// What GitHub called us, per project: the alert's words. The pause row is the fact; this is
 /// only what it says about it.
@@ -94,9 +96,93 @@ pub fn alert_text(d: &Daemon, project: &str, seen_as: Option<&str>, landing_held
     format!("{project}: GitHub refused the push: {saw}{belongs}.{held} Choose the SSH key.")
 }
 
-/// The `push-auth:<project>` alerts that are true now: a hold, with what the host said.
+/// Put the keys whose passphrases the Keychain holds back into the SSH agent, which a reboot
+/// empties. Never asks for anything (no `SSH_ASKPASS`, no stdin), and a failure is only logged.
+/// `MASON_SSH_ADD` replaces `/usr/bin/ssh-add` (the one on `PATH` may not know the Apple flags).
+pub fn load_keychain_at_start() {
+    let bin = std::env::var_os("MASON_SSH_ADD").unwrap_or_else(|| "/usr/bin/ssh-add".into());
+    if let Err(e) = load_keychain_with(Path::new(&bin)) {
+        tracing::warn!(error = %e, "cannot load the Keychain's SSH keys");
+    }
+}
+
+/// [`load_keychain_at_start`] with the `ssh-add` to run.
+pub fn load_keychain_with(ssh_add: &Path) -> Result<(), String> {
+    let o = proc::output(
+        Command::new(ssh_add)
+            .arg("--apple-load-keychain")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSH_ASKPASS_REQUIRE"),
+        TOOL_TIMEOUT,
+    )
+    .map_err(|e| format!("ssh-add did not finish: {e:?}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "ssh-add --apple-load-keychain failed: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
+}
+
+/// Is `err` an SSH remote refusing the key? An https refusal is not: no SSH key helps it.
+pub fn ssh_refusal(err: &str) -> Option<git::AuthFailure> {
+    let l = err.to_ascii_lowercase();
+    let by_ssh = l.contains("permission denied (publickey")
+        || (l.contains(" denied to ") && !l.contains("https://"));
+    git::auth_failure(err).filter(|_| by_ssh)
+}
+
+pub fn refusal_alert_key(project: &str) -> String {
+    format!("ssh-refused:{project}")
+}
+
+/// The `ssh-refused:<project>` alerts at `now`: an SSH remote has refused fetches for
+/// [`SSH_REFUSAL_AFTER`]. A project whose landing hold or SSH switch already asks for a key has
+/// that alert instead.
+pub fn refusal_alerts(d: &Daemon, now: u64) -> Vec<(String, String, String)> {
+    let pending = d
+        .pending_ssh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut out: Vec<_> = d
+        .fetch_failing()
+        .into_iter()
+        .filter(|(_, since, _)| {
+            now.saturating_sub(*since) >= SSH_REFUSAL_AFTER.as_millis() as u64
+        })
+        .filter_map(|(pid, _, err)| {
+            let refusal = ssh_refusal(&err)?;
+            let p = d.project(pid)?;
+            if held(d, &p.id) || pending.contains(&p.id) {
+                return None;
+            }
+            let saw = refusal
+                .seen_as
+                .map_or(String::new(), |u| format!(" (it saw {u})"));
+            Some((
+                refusal_alert_key(&p.id),
+                "needs_you".to_string(),
+                format!(
+                    "{0}: the remote refuses the SSH key{saw}, so fetches fail and work waits. \
+                     Load the key with `ssh-add --apple-use-keychain <key>`, or choose another \
+                     with `mason ssh-key use <path> --project {0}`.",
+                    p.id
+                ),
+            ))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The `push-auth:<project>` alerts that are true now (a hold, with what the host said), and the
+/// other alerts about keys and credentials.
 pub fn alerts(d: &Daemon) -> Vec<(String, String, String)> {
     let mut out = upgrade_alerts(d);
+    out.extend(refusal_alerts(d, now_ms()));
     out.extend(crate::https_credentials::alerts());
     out.extend(credential_alerts(d));
     for project in d
@@ -539,7 +625,7 @@ fn is_encrypted(path: &Path) -> bool {
 fn account_fingerprints(owner: &str) -> Option<Vec<String>> {
     let base = std::env::var("MASON_GITHUB_URL").unwrap_or_else(|_| "https://github.com".into());
     let o = proc::output(
-        Command::new("curl")
+        Command::new(mason_adapter_api::http::curl_program())
             .args(["-fsS", "--max-time", "10"])
             .arg(format!("{base}/{owner}.keys")),
         TOOL_TIMEOUT,

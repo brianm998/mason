@@ -39,8 +39,16 @@ e2e_cleanup() {
 }
 
 # e2e_root NAME: set E2E_ROOT to a new temporary directory and clean up on exit.
+# Under /tmp, not $TMPDIR: daemons put unix sockets below it (a node's is root +
+# /nd/node/hosts/<16 hex>/sock), which must stay within 100 characters, and macOS's TMPDIR alone is
+# about 50 (stage s3967). A root over 60 characters is removed and refused.
 e2e_root() {
-  E2E_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mason-${1:-e2e}.XXXXXX")
+  E2E_ROOT=$(mktemp -d "/tmp/mason-${1:-e2e}.XXXXXX")
+  if [ "${#E2E_ROOT}" -gt 60 ]; then
+    echo "e2e_root: $E2E_ROOT is too long for a unix socket path" >&2
+    rm -rf "$E2E_ROOT"
+    return 1
+  fi
   trap e2e_cleanup EXIT
 }
 

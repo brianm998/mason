@@ -49,6 +49,8 @@ pub struct Daemon {
     pub(crate) known_red_max: Mutex<BTreeMap<String, usize>>,
     /// `ledger_rerun_grace` of each project as the last pass read it, in ms.
     pub(crate) known_red_grace: Mutex<BTreeMap<String, u64>>,
+    /// The `~ledger` re-runs this daemon started.
+    pub(crate) ledger_reruns: crate::suites::LedgerReruns,
     /// The answers `mason report` and `mason digest` are served from (F2).
     pub report_rollup: Arc<crate::report::Rollup>,
     /// `[order] unblock_credit_s` in ms (0: off), read at start.
@@ -462,6 +464,7 @@ impl Daemon {
             store,
             known_red_max: Mutex::default(),
             known_red_grace: Mutex::default(),
+            ledger_reruns: Mutex::default(),
             registry: std::sync::RwLock::new(registry),
             pool: Pool::with_workers("blocking", 4, 64, |t| shutdown.track(t)),
             view_pool: Pool::with_workers("views", 4, 64, |t| shutdown.track(t)),
@@ -1981,6 +1984,7 @@ impl Daemon {
             // A task that already has an account keeps it: provider sessions do not move.
             resume_on,
             adapters,
+            prefer: agent.preferred,
             pin: agent.account,
             allowed: agent.accounts,
             policy: self.llm_policy_for(t.project),

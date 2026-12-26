@@ -81,6 +81,18 @@ fn a_rerun_lost_before_it_ran_is_started_again_once_and_lifts_the_entry() {
     assert!(mason_daemon::suites::resume_owed_reruns(&w.d).is_empty());
 }
 
+/// Each daemon here is dropped before the next starts, so the next can get its address, and each
+/// has the fix under the same task id. A record of one's re-run held the next one's back for an
+/// hour, and its entry was never lifted.
+#[test]
+fn a_dropped_daemons_rerun_does_not_hold_back_the_next_daemons() {
+    for _ in 0..3 {
+        let (w, _fix) = owed_world(TOML, &["t_one"]);
+        mason_daemon::suites::resume_owed_reruns(&w.d);
+        wait_for("the entry to be lifted", 240, || entries(&w) == 0);
+    }
+}
+
 #[test]
 fn a_running_ledger_rerun_is_counted_in_the_takeover_cost() {
     let w = world_rerun(TOML, &[]);

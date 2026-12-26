@@ -21,6 +21,7 @@ struct Fixture {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     let o = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
@@ -187,8 +188,12 @@ fn on_setup(f: &Fixture, path: &str) -> Option<String> {
 #[test]
 fn yes_runs_without_a_terminal_and_writes_the_branch_the_overlay_and_the_notes() {
     let f = fixture(&[]);
+    // Detection reads PATH alone, so without `--agent` a CLI installed on the machine running
+    // the test picks the agent. The fake in the fixture's ~/.local/bin is still what is found.
     let out = ok(&f.mason(&[
         "init",
+        "--agent",
+        "claude",
         "--workflow",
         "solo",
         "--yes",
@@ -295,8 +300,11 @@ fn every_flag_changes_what_is_written() {
 #[test]
 fn sessions_alerts_none_and_the_landing_flag_are_applied() {
     let f = fixture(&[("AGENTS.md", "# Agents\n")]);
+    // Named so the machine's PATH cannot pick it: `claude = 4` is asserted below.
     ok(&f.mason(&[
         "init",
+        "--agent",
+        "claude",
         "--yes",
         "--no-prove",
         "--suites",
@@ -659,7 +667,15 @@ fn adopt_registers_an_existing_mason_folder_and_never_writes_it() {
 #[test]
 fn remove_lists_first_then_deletes_what_is_ours_and_leaves_the_rest() {
     let f = fixture(&[("AGENTS.md", "# Mine\n\nKeep this.\n")]);
-    ok(&f.mason(&["init", "--yes", "--no-prove", "--suites", "skip"]));
+    ok(&f.mason(&[
+        "init",
+        "--yes",
+        "--no-prove",
+        "--suites",
+        "skip",
+        "--agent",
+        "claude",
+    ]));
     git(&f.repo, &["merge", "-q", "--ff-only", "mason/setup"]);
     assert!(f.repo.join(".mason").exists());
     // Without --yes: a list, exit 2, nothing changed.

@@ -883,6 +883,7 @@ dependencies = [
 name = "mason-landing"
 version = "0.1.2"
 dependencies = [
+ "libc",
  "mason-platform",
  "mason-workspace-hack",
  "proptest",
@@ -1020,6 +1021,7 @@ dependencies = [
  "mason-workspace-hack",
  "rusqlite",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

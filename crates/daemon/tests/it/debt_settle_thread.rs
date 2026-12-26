@@ -141,10 +141,7 @@ fn world() -> (Scratch, Arc<Daemon>, ProjectId) {
 fn tip(d: &Arc<Daemon>) -> String {
     let pid = d.project_id_by_name("scratch").unwrap();
     let p = d.project(pid).unwrap().clone();
-    mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 /// An open `suite:checks` debt of a task that landed `landed` (empty: not known yet).

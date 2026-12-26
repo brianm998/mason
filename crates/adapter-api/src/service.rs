@@ -114,6 +114,10 @@ pub fn classify_at(
 
 // ---- conditional polling -----------------------------------------------------------
 
+/// The longest wait after an outage ([`ErrorKind::Unavailable`]), so that recovery is noticed
+/// within minutes. A poll with a long interval keeps its first retry, twice the interval.
+const OUTAGE_BACKOFF_S: u64 = 300;
+
 /// What one poll found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observed {
@@ -208,11 +212,17 @@ impl Poller {
             }
             Observed::Failed(e) => {
                 self.failures += 1;
+                let cap = match e.kind {
+                    ErrorKind::Unavailable => self
+                        .max_backoff_s
+                        .min(OUTAGE_BACKOFF_S.max(self.interval_s.saturating_mul(2))),
+                    _ => self.max_backoff_s,
+                };
                 let exp = self
                     .interval_s
                     .max(1)
                     .saturating_mul(1u64 << self.failures.min(20))
-                    .min(self.max_backoff_s);
+                    .min(cap);
                 let wait = match e.kind {
                     // The service said how long; never come back sooner.
                     ErrorKind::RateLimited {
@@ -822,6 +832,24 @@ pub trait BuildSystemAdapter: Send + Sync {
     ) -> Result<(CiVerdict, Option<CiHeld>), ApiError> {
         self.verdict(run, git_ref, floor, rule).map(|v| (v, None))
     }
+    /// The jobs of the runs behind a red verdict that are not proven green, by name (red ones
+    /// included): every job that did not end `success`, or `skipped` by the workflow's own
+    /// conditions, every job `rule` requires that did not succeed, and whatever stands for jobs
+    /// that may never have been listed (a run that did not finish). Read right after the
+    /// verdict. Empty only when everything passed. A system that cannot tell refuses, and the
+    /// caller takes nothing as proven; that is the default.
+    fn unproven_jobs(
+        &self,
+        _run: &str,
+        _git_ref: &str,
+        _floor: u64,
+        _rule: &CiRule,
+    ) -> Result<Vec<String>, ApiError> {
+        Err(ApiError::new(
+            ErrorKind::Invalid,
+            "this CI system cannot say how each job ended",
+        ))
+    }
     /// Job counts per workflow, for display. Systems that cannot say answer empty.
     fn progress(&self, _run: &str) -> Result<CiProgress, ApiError> {
         Ok(CiProgress::default())
@@ -1011,6 +1039,34 @@ mod tests {
             panic!()
         };
         assert_eq!(until, 1900, "never sooner than the service said");
+    }
+
+    #[test]
+    fn an_outage_waits_minutes_at_most_and_a_rate_limit_as_long_as_it_takes() {
+        // The wait after each of `n` failures in a row, each asked when the last wait ends.
+        fn waits(interval_s: u64, kind: ErrorKind, n: usize) -> Vec<u64> {
+            let mut p = Poller::new(interval_s);
+            let mut now = 0;
+            (0..n)
+                .map(|_| {
+                    let e = ApiError::new(kind.clone(), "x");
+                    let PollEvent::Backoff { until, .. } = p.observe(now, Observed::Failed(e))
+                    else {
+                        panic!()
+                    };
+                    let wait = until - now;
+                    now = until;
+                    wait
+                })
+                .collect()
+        }
+        let down = waits(20, ErrorKind::Unavailable, 8);
+        assert_eq!(down, [40, 80, 160, 300, 300, 300, 300, 300]);
+        // A long interval is never asked more often than its first retry was.
+        assert_eq!(waits(600, ErrorKind::Unavailable, 3), [1200, 1200, 1200]);
+        let told = |s| ErrorKind::RateLimited { retry_after_s: s };
+        assert_eq!(waits(20, told(Some(1800)), 1), [1800]);
+        assert_eq!(waits(20, told(None), 9).last(), Some(&3600));
     }
 
     #[test]

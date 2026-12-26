@@ -48,24 +48,31 @@ pub fn volume_name(mount: &Path) -> String {
     #[cfg(unix)]
     {
         if mount == Path::new("/") {
-            if let Ok(rd) = std::fs::read_dir("/Volumes") {
-                let mut names: Vec<String> = rd
-                    .flatten()
-                    .filter(|e| std::fs::canonicalize(e.path()).is_ok_and(|c| c == Path::new("/")))
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect();
-                names.sort();
-                if let Some(n) = names.into_iter().next() {
-                    return n;
-                }
-            }
-            return "/".into();
+            return link_to_root(Path::new("/Volumes"), |p| std::fs::read_link(p).ok())
+                .unwrap_or_else(|| "/".into());
         }
     }
     mount
         .to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_string()
+}
+
+/// The first name, in order, of an entry of `dir` that is a symlink to `/`, read by `resolve`
+/// (`read_link`). Nothing but a symlink is looked up: the other entries of `/Volumes` are mount
+/// points, and a `stat` or `canonicalize` of one hangs in the kernel while its disk does not
+/// answer, whether or not MASON uses that disk. An entry's type comes from the directory listing
+/// (`d_type`); std would `lstat` an entry the file system gave no type, which APFS, holding
+/// `/Volumes`, never does.
+#[cfg(unix)]
+fn link_to_root(dir: &Path, resolve: impl Fn(&Path) -> Option<PathBuf>) -> Option<String> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        .filter(|e| resolve(&e.path()).is_some_and(|to| to == Path::new("/")))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .min()
 }
 
 /// The real volume, by `statvfs` (`GetDiskFreeSpaceExW` on Windows).
@@ -481,6 +488,32 @@ mod tests {
     #[test]
     fn a_mount_is_named_by_its_last_component() {
         assert_eq!(volume_name(Path::new("/Volumes/sp")), "sp");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_symlink_is_looked_up_for_the_startup_disks_name() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        // Stand-ins for mounted disks: looking one of these up could hang.
+        std::fs::create_dir(t.path().join("A disk")).unwrap();
+        std::fs::write(t.path().join("a file"), "").unwrap();
+        symlink(t.path().join("A disk"), t.path().join("Also a disk")).unwrap();
+        symlink("/", t.path().join("Startup")).unwrap();
+        symlink("/", t.path().join("Zweite")).unwrap();
+        let asked = Mutex::new(Vec::new());
+        let got = link_to_root(t.path(), |p| {
+            asked.lock().unwrap().push(p.to_path_buf());
+            std::fs::read_link(p).ok()
+        });
+        assert_eq!(got.as_deref(), Some("Startup"));
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort();
+        let links = ["Also a disk", "Startup", "Zweite"].map(|n| t.path().join(n));
+        assert_eq!(asked, links);
+        std::fs::remove_file(t.path().join("Startup")).unwrap();
+        std::fs::remove_file(t.path().join("Zweite")).unwrap();
+        assert_eq!(link_to_root(t.path(), |p| std::fs::read_link(p).ok()), None);
     }
 
     #[cfg(unix)]
