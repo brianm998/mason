@@ -77,6 +77,9 @@ fn world(body: &str, rerun_sh: &str) -> (Scratch, Arc<mason_daemon::Daemon>, Tas
         ],
         "project setup",
     );
+    // No recovery session: the fake agent gives no verdict, and the ladder would then send a
+    // failed task back to develop while a test reads it.
+    s.write_project("scratch", "false", "diagnose = false");
     let d = s.start_with(|c| {
         c.env_retry = Duration::from_millis(200);
         c.auto_retry_delays = vec![];
@@ -147,6 +150,14 @@ fn a_base_rerun_that_never_finishes_fails_the_step_outside_the_code() {
     let rerun = "if [ -f u.txt ]; then echo '1..1'; echo 'not ok 1 - other::bad'; fi\nexit 1\n";
     let (_s, d, t, _runs) = world(body, rerun);
     wait_state(&d, t, State::Failed, 120);
+    // With no automatic retry, the failure goes to recovery at once. Wait for its decision, so
+    // nothing can move the task while it is read below.
+    let recoveries = || d.store.recoveries(Some(t.0)).unwrap();
+    wait_for("recovery to decide on the failure", 120, || {
+        !recoveries().is_empty()
+    });
+    let decided = recoveries();
+    assert!(decided.iter().all(|r| r.decision == "waiting"), "{decided:?}");
     let task = task_of(&d, t);
     assert_eq!(task.failure_class, Some(FailClass::Outside), "{task:?}");
     let why = task.failure.clone().unwrap_or_default();
