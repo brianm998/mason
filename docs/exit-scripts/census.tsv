@@ -258,7 +258,7 @@ s1801.sh	cargo+text	-p mason-daemon --test it release_runner::exit_ -- --test-th
 s1809.sh	text-lint	-	crate::statetools::attach(&contract, d)	n	n	-	-
 s1822.sh	text-lint	-	stop_leftovers	n	n	-	-
 s1823.sh	e2e	-p mason-daemon --lib node_run::tests::a_job_with_a_key ;; -p mason-daemon --lib node_run::tests::the_slot_map ;; -p mason-daemon --lib node_run::tests::a_jobs_kind_key ;; -p mason-daemon --test it node_warm_slots	-	n	n	-	-
-s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1 | grep 'test result: ok. 1 passed' || { echo "FAILED: $2" >&2; cargo test "${args[@]}" ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
+s183.sh	e2e	"${args[@]}" -- --exact "$2" 2>&1) && grep 'test result: ok. 1 passed' <<<"$out" || { echo "FAILED: $2" >&2; tail -30 << ;; run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it ;; run mason-pipeline doctor::tests::star_example_has_a_cheap_batch_tier_the_impact_map_narrows ;; run mason-pipeline doctor::tests::doctor_warns_when_a_ci_or_pr_mode_has_no_batch_tier	-	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
 s19.sh	e2e	-p mason-plugins 2>&1 | grep 'test result' | head -3 ;; -p mason-definition --test plugins 2>&1 | grep 'test result'	$2 ;; ^migration-check  unapproved ;; "x-plugin": "migration-check" ;; check-two (migration-check) ;; ^junit-parser  refused ;; needs protocol 3 ;; check ;; needs approval	y	n	-	tests MASON_TESTS_ALREADY_RAN; sources scripts/lib
 s191.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/tests/release-version.sh || fail=1
 s192.sh	e2e	-p mason-pipeline service::	$masond	n	n	-	-
@@ -796,7 +796,7 @@ s65.sh	e2e	-	^self: ;; 0/1 open ;; no issues waiting ;; #403 ;; relink ;; no iss
 s651.sh	cargo+text	-p mason-daemon --lib ten_compiles_behind_a_waiting_exclusive_lease_all_name_it >/dev/null 2>&1; then	-	n	n	-	-
 s655.sh	wrapper	-	-	n	n	-	calls repo gate: bash scripts/check-spdx.sh
 s656.sh	wrapper	-	0620 ;; 0630 ;; s627	n	n	-	-
-s66.sh	e2e	-	$dir ;; host lost .test. \(re-run once on a fresh host\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record	y	n	-	-
+s66.sh	e2e	-	$root/masond.log ;; WARN|ERROR|host|task=$1 ;; $dir ;; host lost .test. \(re-run once on a fresh host\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record	y	n	-	-
 s660.sh	cargo+text	-p mason-adapters --test codex --test conformance --test mcp	^#!\[cfg(unix)\]	n	n	-	-
 s661.sh	e2e	-	-	n	n	-	-
 s662.sh	e2e	-	-	n	n	-	-
