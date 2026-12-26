@@ -279,6 +279,7 @@ pub fn sweep_once(d: &Arc<Daemon>) -> Vec<String> {
     // it is housekeeping, not a missed event, so it files nothing.
     crate::taskcache::sweep(d, &w);
     crate::taskcache::sweep_own(d, &w);
+    crate::taskcache::sweep_runs(d, &w);
 
     // 4b2. Worktrees and build output nothing needs any more (s1145). Housekeeping: it files
     // nothing, and what it cannot remove it leaves for the next pass.

@@ -945,6 +945,7 @@ impl ReaderPool {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             c.pragma_update(None, "busy_timeout", 5000)?;
+            temp_in_memory(&c)?;
             v.push(c);
         }
         Ok(ReaderPool {
@@ -1007,7 +1008,18 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
         });
     }
     migrations::migrate_to(&mut conn, migrations::SCHEMA_VERSION)?;
+    // After the migrations: one that builds an index over the whole log should still spill.
+    temp_in_memory(&conn)?;
     Ok(conn)
+}
+
+/// Keep SQLite's sorter and temporary B-trees in memory (stage s4084). With the
+/// default they spill to a temporary file once they pass the page cache, so a view the
+/// monitors poll, whose query sorts a few megabytes, wrote that much to the SSD every time.
+/// Nothing durable is in them.
+fn temp_in_memory(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
 }
 
 /// `PRAGMA quick_check` on the database file at `path`: empty when it is sound, else the
@@ -1691,6 +1703,31 @@ impl Store {
             path,
             shared,
         })
+    }
+
+    /// Stop syncing the writer's commits to disk. For test worlds only, which are deleted when
+    /// their test ends: a commit still survives the process being killed, but not the machine
+    /// going down. A live store keeps `synchronous=FULL`.
+    pub fn relax_durability(&self) -> Result<(), StoreError> {
+        let (rtx, rrx) = channel();
+        // Not through `write`: the pragma cannot change inside a transaction.
+        self.tx
+            .send(Cmd::Write(Box::new(move |c| {
+                let _ = rtx.send(c.pragma_update(None, "synchronous", "OFF"));
+            })))
+            .map_err(|_| StoreError::WriterGone)?;
+        Ok(rrx.recv().map_err(|_| StoreError::WriterGone)??)
+    }
+
+    /// The writer's `PRAGMA synchronous` (0 off, 2 full).
+    pub fn synchronous(&self) -> Result<i64, StoreError> {
+        let (rtx, rrx) = channel();
+        self.tx
+            .send(Cmd::Write(Box::new(move |c| {
+                let _ = rtx.send(c.query_row("PRAGMA synchronous", [], |r| r.get(0)));
+            })))
+            .map_err(|_| StoreError::WriterGone)?;
+        Ok(rrx.recv().map_err(|_| StoreError::WriterGone)??)
     }
 
     /// When a write first failed for want of disk, if none has succeeded since.
@@ -6119,6 +6156,17 @@ impl Store {
         })
     }
 
+    /// One `meta` value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_string();
+        self.read(move |c| {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })
+    }
+
     /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
     /// other's change. `None` from `edit` leaves the value as it is.
     pub fn edit_meta(
@@ -9956,6 +10004,29 @@ mod published_world_tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("store.db")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn the_daemons_connections_sort_in_memory_not_in_temporary_files() {
+        fn temp_store(c: &Connection) -> i64 {
+            c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap()
+        }
+        const MEMORY: i64 = 2;
+        let (_d, s) = open();
+        assert_eq!(s.write(|c| Ok(temp_store(c))).unwrap(), MEMORY, "writer");
+        // Every reader of the pool, held at once so each is a different one.
+        let readers: Vec<_> = (0..READERS).map(|_| s.reader.get()).collect();
+        for (i, c) in readers.iter().enumerate() {
+            assert_eq!(temp_store(c), MEMORY, "reader {i}");
+        }
+    }
+
+    #[test]
+    fn a_store_syncs_every_commit_unless_it_is_told_not_to() {
+        let (_d, s) = open();
+        assert_eq!(s.synchronous().unwrap(), 2, "FULL");
+        s.relax_durability().unwrap();
+        assert_eq!(s.synchronous().unwrap(), 0, "OFF");
     }
 
     #[test]
