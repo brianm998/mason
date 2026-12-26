@@ -441,6 +441,7 @@ impl Registry {
             if fs::create_dir_all(&done).is_err() || fs::rename(&dir, done.join(&name)).is_err() {
                 continue;
             }
+            remove_outside_socket(&dir);
             let input = self.root.join(format!("{name}.in"));
             if input.exists() {
                 let _ = fs::rename(&input, done.join(format!("{name}.in")));
@@ -890,8 +891,18 @@ pub fn reap_dir_by(dir: &Path, who: &str) -> Reaped {
             }
         }
         reap_leftovers(dir, LEFTOVER_GRACE);
+        remove_outside_socket(dir);
     }
     out
+}
+
+/// Remove the socket of the host of `dir` when it lies outside `dir` (a long id, see
+/// [`crate::host::sock_path`]): it does not go with the directory, and a killed host leaves it.
+fn remove_outside_socket(dir: &Path) {
+    let sock = crate::host::sock_path(dir);
+    if sock.parent() != Some(dir) {
+        let _ = fs::remove_file(sock);
+    }
 }
 
 /// Whether the host of `dir` may still be running: its pid is alive, is not a zombie, and is a

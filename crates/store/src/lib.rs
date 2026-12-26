@@ -884,6 +884,9 @@ struct Shared {
     /// Bumped after every write that adds an open debt or closes one, so a reader holding a
     /// copy of the open set knows whether it is still the open set.
     debt_epoch: AtomicU64,
+    /// Bumped after every write to the known-red ledger that can excuse a red (s3879), so a
+    /// batch judging one knows to read the ledger again.
+    ledger_epoch: AtomicU64,
     /// The open debts as `(id, task, scope)`, with the epoch they were read at.
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
@@ -9076,13 +9079,15 @@ impl Store {
             owner.to_string(),
             reason.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9106,14 +9111,16 @@ impl Store {
             reason.to_string(),
             note.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64, n],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     pub fn remove_quarantine(&self, suite: &str, test: &str) -> Result<usize, StoreError> {
@@ -9141,6 +9148,12 @@ impl Store {
             })?;
             rows.collect()
         })
+    }
+
+    /// Grows with every write that adds or renews a known-red entry. A reader that kept the
+    /// value from before it read the ledger knows when to read again.
+    pub fn ledger_epoch(&self) -> u64 {
+        self.shared.ledger_epoch.load(Ordering::SeqCst)
     }
 
     /// Note that `test` was seen red at `base`, with no error recorded and the default expiry.
@@ -9189,36 +9202,30 @@ impl Store {
             first_error.to_string(),
             project.to_string(),
         );
-        self.write(move |c| {
-            // A savepoint, not a transaction: it nests if the write is already inside one.
-            c.execute_batch("SAVEPOINT ledger_red")?;
-            let r = (|| {
-                c.execute(
-                    "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
-                    params![s, t, now_ms as i64],
-                )?;
-                let n = c.execute(
-                    "UPDATE quarantine SET last_seen_ms = ?3, \
-                     first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
-                     project = CASE WHEN project = '' THEN ?5 ELSE project END \
-                     WHERE suite = ?1 AND test = ?2",
-                    params![s, t, now_ms as i64, e, p],
-                )?;
-                if n == 0 {
-                    c.execute(
-                        "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
-                         VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
-                        params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
-                    )?;
-                }
-                c.execute_batch("RELEASE ledger_red")?;
-                Ok(n == 0)
-            })();
-            if r.is_err() {
-                let _ = c.execute_batch("ROLLBACK TO ledger_red; RELEASE ledger_red");
+        let written = self.write(move |c| {
+            c.execute(
+                "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
+                params![s, t, now_ms as i64],
+            )?;
+            let n = c.execute(
+                "UPDATE quarantine SET last_seen_ms = ?3, \
+                 first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
+                 project = CASE WHEN project = '' THEN ?5 ELSE project END \
+                 WHERE suite = ?1 AND test = ?2",
+                params![s, t, now_ms as i64, e, p],
+            )?;
+            if n > 0 {
+                return Ok(false);
             }
-            r
-        })
+            c.execute(
+                "INSERT INTO quarantine(suite, test, owner, expires_at, reason, at, source, first_base, last_seen_ms, first_error, project) \
+                 VALUES (?1,?2,'mason',?6,'red at the merge base',?3,?4,?5,?3,?7,?8)",
+                params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
+            )
+            .map(|_| true)
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.

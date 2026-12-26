@@ -93,6 +93,11 @@ public final class MonitorModel {
     /// reconnect, which the graph places without motion.
     public private(set) var taskGraphEpoch: UInt64 = 0
     @ObservationIgnored private var welcomes: UInt64 = 0
+    /// Which connection `home` and `sidebar` came over (#3769): each changes with its first view
+    /// after a reconnect, which the card grids place without motion.
+    public private(set) var homeEpoch: UInt64 = 0
+    public private(set) var sidebarEpoch: UInt64 = 0
+    @ObservationIgnored private var heldSidebarEpoch: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -2009,7 +2014,11 @@ public final class MonitorModel {
 
     private func publishHeld() {
         if let h = heldHeader { heldHeader = nil; if header != h { header = h } }
-        if let x = heldSidebar { heldSidebar = nil; if sidebar != x { sidebar = x } }
+        if let x = heldSidebar {
+            heldSidebar = nil
+            if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            if sidebar != x { sidebar = x }
+        }
         if !heldProgressOrder.isEmpty {
             let batch = heldProgressOrder
             heldProgressOrder = []
@@ -2213,13 +2222,16 @@ public final class MonitorModel {
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
                 heldSidebar = nil
+                if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
                 if sidebar != x { sidebar = x }
             } else {
                 heldSidebar = x
+                heldSidebarEpoch = welcomes
             }
             noteAttention(x)
             settleAfterView()
         case .home(let x)?:
+            if homeEpoch != welcomes { homeEpoch = welcomes }
             if home != x { home = x }
             cpu.update(x)
         case .cpuHistory(let x)?:
