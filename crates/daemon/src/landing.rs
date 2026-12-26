@@ -6888,8 +6888,9 @@ fn failing_errors(red: &crate::suites::OverRun) -> String {
                         .find(|r| r.suite == *suite && r.name == *test)
                         .map(|r| r.first_failure_line.as_str())
                 })
-                .filter(|e| !e.is_empty());
-            let Some(error) = error else { continue };
+                .filter(|e| !e.is_empty())
+                // A bare `not ok` line says nothing more, and the test is still named.
+                .unwrap_or("(its run read no error text)");
             if shown == 20 {
                 return out;
             }
