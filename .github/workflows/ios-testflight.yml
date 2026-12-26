@@ -178,6 +178,19 @@ jobs:
             MASON_IOS_BUNDLE_ID="$IOS_BUNDLE_ID" \
             MARKETING_VERSION="${{ steps.ver.outputs.short }}" \
             CURRENT_PROJECT_VERSION="${{ steps.ver.outputs.build }}"
+      - name: Check the push entitlement
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          # Without it iOS never gives the app a push token, and nothing else in the build fails.
+          app="$RUNNER_TEMP/MasonIOS.xcarchive/Products/Applications/MasonIOS.app"
+          codesign -d --entitlements - --xml "$app" > "$RUNNER_TEMP/entitlements.plist"
+          env=$(plutil -extract aps-environment raw -o - "$RUNNER_TEMP/entitlements.plist") || env=""
+          if [ "$env" != production ]; then
+            echo "::error::the archived app's aps-environment is '${env:-missing}', not production: check CODE_SIGN_ENTITLEMENTS in clients/swift/ios/project.yml and Push Notifications in the provisioning profile"
+            exit 1
+          fi
+          echo "aps-environment=$env"
       - name: Keep the dSYMs
         if: steps.mode.outputs.signed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

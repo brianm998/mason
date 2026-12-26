@@ -23,6 +23,18 @@ pub struct Launch {
     pub run: Vec<String>,
     /// Where stderr goes (appended). `None`: dropped.
     pub log: Option<PathBuf>,
+    /// The whole environment of the process: nothing is inherited from this one.
+    pub env: Vec<(String, String)>,
+}
+
+/// Enough to find an interpreter and run, for a caller outside the daemon (the conformance
+/// kit): the named variables of this process that are set and not empty.
+pub fn minimal_env() -> Vec<(String, String)> {
+    ["PATH", "HOME", "TMPDIR", "LANG", "USER", "LOGNAME"]
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v)))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
 }
 
 #[derive(Debug)]
@@ -75,6 +87,8 @@ impl Plugin {
         let mut child = Command::new(program)
             .args(&l.run[1..])
             .current_dir(&l.dir)
+            .env_clear()
+            .envs(l.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(stderr)

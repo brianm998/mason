@@ -29,6 +29,7 @@ fn launch(name: &str) -> (Launch, mason_plugins::Manifest) {
             dir,
             run: m.run.clone(),
             log: None,
+            env: host::minimal_env(),
         },
         m,
     )
