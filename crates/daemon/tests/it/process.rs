@@ -55,7 +55,8 @@ fn the_cli_drives_a_task_from_filing_to_landing() {
     let j: Value = serde_json::from_str(&s.mason_ok(&["status", "--json"])).unwrap();
     assert_eq!(j["tasks"]["landed"], 1);
     assert_eq!(j["bugs"], 0);
-    assert_eq!(j["event_loop_stalls"], 0);
+    // Reported, not zero: a busy machine stalls the loop (s3908). loop_labels covers recording.
+    assert!(j["event_loop_stalls"].is_u64(), "{j}");
     assert_eq!(sh(&s.origin, &["show", "main:hello.txt"]), "hello");
 }
 

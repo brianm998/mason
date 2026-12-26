@@ -24,7 +24,12 @@ final class ProjectViewTests: XCTestCase {
     }
 
     func testToneForInactiveOkWarnAndError() {
-        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "error")), .inactive)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false)), .inactive)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "warn")), .warn)
+        XCTAssertEqual(ProjectCardTone.of(card(active: false, level: "error")), .error)
+        // The band follows `active`, which the content carries apart from the tone.
+        XCTAssertFalse(ProjectCardContent(card(active: false, level: "error"), canAct: true).active)
+        XCTAssertTrue(ProjectCardContent(card(), canAct: true).active)
         XCTAssertEqual(ProjectCardTone.of(card()), .ok)
         XCTAssertEqual(ProjectCardTone.of(card(level: "warn")), .warn)
         XCTAssertEqual(ProjectCardTone.of(card(level: "error")), .error)
@@ -177,6 +182,11 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(c.fullLink?.absoluteString, "https://github.com/o/r/actions/runs/9")
         XCTAssertTrue(c.fullTone.redBackground)
         XCTAssertEqual(CiCardContent(ci("green")).fullLine, "")
+        // A settled run is worded by the daemon and is neither red nor green.
+        s.fullState = "settled"; s.fullLine = "Full run on a1ad6d7 was red"
+        let settled = CiCardContent(s)
+        XCTAssertEqual(settled.fullLine, "Full run on a1ad6d7 was red")
+        XCTAssertEqual(settled.fullTone, .unknown)
     }
 
     func testCiCardAgeAndCardWithoutCiField() {

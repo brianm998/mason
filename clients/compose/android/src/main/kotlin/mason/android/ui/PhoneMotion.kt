@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
-import androidx.compose.animation.core.EaseInOut
-import androidx.compose.animation.core.FiniteAnimationSpec
-import androidx.compose.animation.core.snap
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import mason.monitor.Motion
+import mason.monitor.ui.animatePlacement
+import mason.monitor.ui.distinctKeys
+import mason.monitor.ui.moveSpec
+import mason.monitor.ui.normalSpec
 
 /** Off by default; see [Motion]. */
 internal val LocalMotion = compositionLocalOf { Motion() }
@@ -22,12 +27,66 @@ internal fun PhoneMotionEnabled(animatorScale: Float, content: @Composable () ->
     CompositionLocalProvider(LocalMotion provides phoneMotion(animatorScale), content = content)
 }
 
-internal fun <T> Motion.fastSpec(): FiniteAnimationSpec<T> = timed(fast)
+/** A task row's identity: its task id, told apart by occurrence if a list repeats one. */
+internal typealias RowKey = Pair<Long, Int>
 
-internal fun <T> Motion.normalSpec(): FiniteAnimationSpec<T> = timed(normal)
+internal fun rowKeys(ids: List<Long>): List<RowKey> = distinctKeys(ids)
 
-/** For [count] items changing place at once. */
-internal fun <T> Motion.moveSpec(count: Int = 1): FiniteAnimationSpec<T> = timed(move(count))
+/** How many of the rows that stay are at another position in [after] than in [before]. */
+internal fun rowsMoved(before: List<RowKey>, after: List<RowKey>): Int {
+    val was = before.withIndex().associate { (i, k) -> k to i }
+    return after.withIndex().count { (i, k) -> was[k]?.let { it != i } == true }
+}
 
-private fun <T> timed(milliseconds: Int): FiniteAnimationSpec<T> =
-    if (milliseconds > 0) tween(milliseconds, easing = EaseInOut) else snap()
+/**
+ * What one list of task rows animates (#3782). [update] takes each list as drawn. Nothing animates
+ * on the first list, on another project's or on the first one of a new connection: [generation]
+ * changes then, so that the rows are composed anew.
+ */
+internal class RowMotion {
+    private var keys: List<RowKey>? = null
+    private var project = ""
+    private var connection = 0
+    private var added: Set<RowKey> = emptySet()
+
+    var generation = 0
+        private set
+    /** Rows slide to their new places. */
+    var slide = false
+        private set
+    /** The rows that changed position in the latest list. */
+    var moved = 0
+        private set
+
+    /** [next] is null while there is no list yet; the one after it is a first list. */
+    fun update(next: List<RowKey>?, project: String, connection: Int, motion: Motion) {
+        val last = keys.takeIf { project == this.project && connection == this.connection }
+        keys = next
+        this.project = project
+        this.connection = connection
+        if (next == null || last == null) {
+            generation++
+            slide = false
+            moved = 0
+            added = emptySet()
+            return
+        }
+        moved = rowsMoved(last, next)
+        slide = motion.move(moved) > 0
+        added = if (motion.normal > 0) next.toSet() - last.toSet() else emptySet()
+    }
+
+    /** A row composed now fades in. */
+    fun fades(key: RowKey): Boolean = key in added
+}
+
+/** One task's row in [shown]: it slides when its place changes, and fades in when it is new. */
+@Composable
+internal fun Modifier.movingRow(shown: RowMotion, key: RowKey): Modifier {
+    val motion = LocalMotion.current
+    // Decided once, when the row is first composed.
+    val alpha = remember { Animatable(if (shown.fades(key)) 0f else 1f) }
+    LaunchedEffect(alpha) { if (alpha.value != 1f) alpha.animateTo(1f, motion.normalSpec()) }
+    val moved = shown.moved
+    return animatePlacement(shown.slide) { motion.moveSpec(moved) }.graphicsLayer { this.alpha = alpha.value }
+}

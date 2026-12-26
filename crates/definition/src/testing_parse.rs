@@ -297,7 +297,10 @@ pub fn parse(doc: &DocumentMut, out: &mut Vec<Problem>) -> Testing {
                 },
                 "build" => s.build = string(v, &path, out),
                 "level" => s.level = string(v, &path, out).unwrap_or_default(),
-                "uses" => s.uses = uses(v, &path, out),
+                "uses" => {
+                    s.uses = uses(v, &path, out);
+                    s.uses_declared = true;
+                }
                 "env" => s.env = string(v, &path, out).unwrap_or_default(),
                 "results_file" => s.results_file = string(v, &path, out),
                 "rerun" => s.rerun = string(v, &path, out),

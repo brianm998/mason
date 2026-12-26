@@ -111,7 +111,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         remote: "origin".into(),
         base_ref: "origin/main".into(),
         workflow: "mason-run.yml".into(),
-        branch_workflows: false,
+        branch_workflows: Default::default(),
         pickup_timeout: Duration::from_secs(1200),
         fallback_local: false,
         spill_after: None,
@@ -125,6 +125,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         })),
         test_env: vec![],
         host_os: Os::Linux,
+        default_label_free: false,
         gh: GitHub::new(
             Arc::new(NoHttp),
             "https://api.github.com",

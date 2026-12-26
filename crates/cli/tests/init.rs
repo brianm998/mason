@@ -21,6 +21,7 @@ struct Fixture {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
+    mason_landing::git::quiet_test_repos();
     let o = Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
         .args(args)
@@ -666,7 +667,15 @@ fn adopt_registers_an_existing_mason_folder_and_never_writes_it() {
 #[test]
 fn remove_lists_first_then_deletes_what_is_ours_and_leaves_the_rest() {
     let f = fixture(&[("AGENTS.md", "# Mine\n\nKeep this.\n")]);
-    ok(&f.mason(&["init", "--yes", "--no-prove", "--suites", "skip"]));
+    ok(&f.mason(&[
+        "init",
+        "--yes",
+        "--no-prove",
+        "--suites",
+        "skip",
+        "--agent",
+        "claude",
+    ]));
     git(&f.repo, &["merge", "-q", "--ff-only", "mason/setup"]);
     assert!(f.repo.join(".mason").exists());
     // Without --yes: a list, exit 2, nothing changed.

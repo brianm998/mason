@@ -673,6 +673,9 @@ fn candidates(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec) -> Vec<Candid
     let mut rows = d
         .nodes
         .usable(&cfg, &spec.project, &spec.suite, &spec.command, &needs);
+    // Never a node of another OS than the suite's `runs_on`: its result would be thrown away.
+    let runs_on = crate::nodes::runs_on_of(d, &spec.project, &spec.suite);
+    rows.retain(|r| crate::nodes::os_matches(&r.3, runs_on.as_deref()));
     // A run bound to one node goes there or nowhere (s1468).
     let want = match want.and_then(crate::place::only_for) {
         Some(nid) => {
@@ -848,6 +851,10 @@ pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> 
 /// It starts "no node had room", which a split run (#1252) also reads.
 const FULL: &str = "no node had room, a node is full";
 
+/// [`start`]'s answer when no node would be asked: none is accepting by its last poll, and none
+/// of those is full.
+pub(crate) const NOT_TAKING: &str = "no node is taking work";
+
 /// Did [`start`] give up because a node was full? Such a run waits for a slot: it is not one of
 /// the failures [`MAX_ENV_FAILS`] counts. Pure.
 fn is_full(why: &str) -> bool {
@@ -933,14 +940,14 @@ pub fn start(
                 "{FULL}: every job slot is in use"
             )));
         }
-        return Err(Fail::Environmental("no node is taking work".into()));
+        return Err(Fail::Environmental(NOT_TAKING.into()));
     }
     let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
         None,
-        false,
+        &Default::default(),
         &crate::gates::globs_of(&spec.env),
         &crate::remote::run_json(spec),
         &format!("mason run {} ({})", spec.id, spec.suite),
@@ -1034,16 +1041,25 @@ pub fn allowed_on_a_node(
             .suite(&spec.suite)
             .is_some_and(|s| s.github_only)
     });
-    if !github_only {
+    let approval = want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL);
+    if !github_only && !approval {
         return Ok(());
     }
-    let mut why = format!(
-        "`{}` runs only on GitHub (github_only), so no node is sent it",
-        spec.suite
-    );
-    if want.and_then(crate::place::wait_for) == Some(crate::place::AWAITS_APPROVAL) {
-        why = format!("{why}; it {}", crate::place::WAITS_FOR_WORKFLOW_APPROVAL);
-    }
+    let waits =
+        crate::place::waits_for_workflow_approval(crate::nodewait::task_of_run(&spec.id));
+    let why = if !github_only {
+        format!("no node can run `{}`, and it {waits}", spec.suite)
+    } else {
+        let why = format!(
+            "`{}` runs only on GitHub (github_only), so no node is sent it",
+            spec.suite
+        );
+        if approval {
+            format!("{why}; it {waits}")
+        } else {
+            why
+        }
+    };
     Err(Fail::Error(crate::remote::env_err(&why)))
 }
 

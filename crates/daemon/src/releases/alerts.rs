@@ -5,8 +5,10 @@
 //! through the same attention table the landing alerts use, so it reaches the monitor by
 //! `attention::alerts_now` without a line in that protected file; the routing of kind `release`
 //! (`mason_core::notify`) takes it to sound, speech and the phone. `sync` raises what is true
-//! now and clears what is not.
+//! now and clears what is not. A build MASON has lost track of, or one running far too long
+//! (task 3759, [`super::lost`]), has its own alert, `release-lost:<build id>`.
 
+use super::lost::Watch;
 use crate::landing::Landing;
 use mason_core::*;
 use mason_engine::World;
@@ -24,6 +26,11 @@ pub const RUN_FAILED: &str = "the build run ended Failed";
 /// The alert key of a build.
 pub fn key(r: &BuildRecord) -> String {
     format!("release:{}", r.id.0)
+}
+
+/// The key of the lost or slow warning of a build.
+pub fn lost_key(r: &BuildRecord) -> String {
+    format!("release-lost:{}", r.id.0)
 }
 
 /// The key of the "the fix loop stopped" alert of a build.
@@ -99,21 +106,44 @@ pub fn open_failure<'a>(w: &'a World, project: ProjectId, train: &str) -> Option
     head(w, project, train).filter(|r| failed(r) && r.visibility != ReleaseVisibility::Discarded)
 }
 
-/// The words of a failure, shared by the alert, the project card and the Releases card:
-/// project, train (unless it is the project's name), version, build, outcome and reason.
-pub fn line(w: &World, r: &BuildRecord) -> String {
-    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
-    let train = if r.train == name {
-        String::new()
-    } else {
-        format!(" {}", r.train)
-    };
-    let outcome = match r.outcome {
-        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
-        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
-        Some(ReleaseOutcome::Cancelled) => "cancelled",
-        _ => "failed",
-    };
+/// The failure the project card shows: the alert's build, also while its failed jobs are run
+/// again into the same tag (the record then has no outcome).
+pub fn current_failure<'a>(
+    w: &'a World,
+    project: ProjectId,
+    train: &str,
+) -> Option<&'a BuildRecord> {
+    head(w, project, train)
+        .filter(|r| (failed(r) || retrying(r)) && r.visibility != ReleaseVisibility::Discarded)
+}
+
+/// The card's words for `r`: the alert's line and when it failed (`now` decides whether the
+/// date is shown). A build being run again has lost its reason from the record, so the line of
+/// the alert kept for it speaks while there is one.
+pub fn card_line(w: &World, landing: &Landing, r: &BuildRecord, now: u64) -> String {
+    let kept = (!r.finished())
+        .then(|| {
+            let key = format!("landing:{}:{}", r.project.0, key(r));
+            let found = landing.attention().into_iter().find(|a| a.0 == key)?;
+            found.2.lines().next().map(str::to_string)
+        })
+        .flatten();
+    let at = r
+        .steps
+        .iter()
+        .find(|s| s.state == ReleaseStepState::Failed)
+        .and_then(|s| s.ended_at)
+        .or_else(|| r.steps.iter().filter_map(|s| s.ended_at).max_by_key(|t| t.0))
+        .unwrap_or(r.created_at);
+    format!(
+        "{} ({})",
+        kept.unwrap_or_else(|| line(w, r)),
+        crate::ci_schedule::when_text(at.0, now)
+    )
+}
+
+/// Why the build failed, on one line.
+pub fn reason_of(r: &BuildRecord) -> String {
     let reason = r
         .steps
         .iter()
@@ -129,12 +159,35 @@ pub fn line(w: &World, r: &BuildRecord) -> String {
             .replace("; ", ", "),
         None => reason.to_string(),
     };
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = format!("{name}{train} {} build {} {outcome}", r.version, r.build);
+    reason.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words of a failure, shared by the alert, the project card and the Releases card:
+/// project, train (unless it is the project's name), version, build, outcome and reason.
+pub fn line(w: &World, r: &BuildRecord) -> String {
+    let outcome = match r.outcome {
+        Some(ReleaseOutcome::FailedAfterUpload) => "failed after upload",
+        Some(ReleaseOutcome::Unconfirmed) => "unconfirmed",
+        Some(ReleaseOutcome::Cancelled) => "cancelled",
+        _ => "failed",
+    };
+    let reason = reason_of(r);
+    let mut out = format!("{} {outcome}", title(w, r));
     if !reason.is_empty() {
         out = format!("{out}: {reason}");
     }
     out
+}
+
+/// Which build: project, train (unless it is the project's name), version and build number.
+pub fn title(w: &World, r: &BuildRecord) -> String {
+    let name = w.projects.get(&r.project).map_or("", |p| p.name.as_str());
+    let train = if r.train == name {
+        String::new()
+    } else {
+        format!(" {}", r.train)
+    };
+    format!("{name}{train} {} build {}", r.version, r.build)
 }
 
 /// The project id in an alert key `landing:<project>:release[-fix]:<build id>`.
@@ -150,7 +203,7 @@ pub fn target_of_key(key: &str) -> Option<String> {
 fn release_key_of(key: &str) -> Option<(u64, u64)> {
     let mut parts = key.strip_prefix("landing:")?.split(':');
     let project = parts.next()?.parse().ok()?;
-    matches!(parts.next()?, "release" | "release-fix").then_some(())?;
+    matches!(parts.next()?, "release" | "release-fix" | "release-lost").then_some(())?;
     Some((project, parts.next()?.parse().ok()?))
 }
 
@@ -184,6 +237,24 @@ pub fn sync(w: &World, landing: &Landing) {
     }
 }
 
+/// Raise the warning of each build the watchdog flags and clear the others.
+pub fn sync_lost(w: &World, landing: &Landing, watch: &Watch) {
+    let flagged = watch.warnings(w);
+    for r in w.releases.values() {
+        match flagged.iter().find(|x| x.id == r.id) {
+            Some(x) => {
+                let text = format!("{}\n{}", x.line, x.detail);
+                landing.raise(r.project, &lost_key(r), KIND, &text);
+            }
+            None => landing.clear(r.project, &lost_key(r)),
+        }
+    }
+}
+
+/// How often the watchdog looks. It asks a provider far less often
+/// ([`super::lost::ASK_EVERY_MS`]).
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Keep the alerts true: look now, so that a restart raises what stood before the first pass
 /// over the alert table (which would otherwise clear it and announce it again), then every few
 /// seconds.
@@ -198,7 +269,17 @@ pub fn spawn(d: &std::sync::Arc<crate::Daemon>) {
         };
         if let Ok(w) = d.world() {
             sync(&w, d.landing());
+            sync_lost(&w, d.landing(), &d.release_cmds.lost);
         }
+        true
+    });
+    // Its own loop: a slow provider must not hold up the alerts above.
+    crate::bg::spawn_loop(d, "release-watchdog", move |weak| {
+        crate::bg::sleep(WATCH_EVERY);
+        let Some(d) = weak.upgrade() else {
+            return false;
+        };
+        super::commands::watch_lost(&d);
         true
     });
 }

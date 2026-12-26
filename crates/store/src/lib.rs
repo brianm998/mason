@@ -26,7 +26,9 @@ pub mod timings;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -882,6 +884,9 @@ struct Shared {
     /// Bumped after every write that adds an open debt or closes one, so a reader holding a
     /// copy of the open set knows whether it is still the open set.
     debt_epoch: AtomicU64,
+    /// Bumped after every write to the known-red ledger that can excuse a red (s3879), so a
+    /// batch judging one knows to read the ledger again.
+    ledger_epoch: AtomicU64,
     /// The open debts as `(id, task, scope)`, with the epoch they were read at.
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
@@ -940,6 +945,7 @@ impl ReaderPool {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             c.pragma_update(None, "busy_timeout", 5000)?;
+            temp_in_memory(&c)?;
             v.push(c);
         }
         Ok(ReaderPool {
@@ -1002,7 +1008,18 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
         });
     }
     migrations::migrate_to(&mut conn, migrations::SCHEMA_VERSION)?;
+    // After the migrations: one that builds an index over the whole log should still spill.
+    temp_in_memory(&conn)?;
     Ok(conn)
+}
+
+/// Keep SQLite's sorter and temporary B-trees in memory (stage s4084). With the
+/// default they spill to a temporary file once they pass the page cache, so a view the
+/// monitors poll, whose query sorts a few megabytes, wrote that much to the SSD every time.
+/// Nothing durable is in them.
+fn temp_in_memory(conn: &Connection) -> Result<(), StoreError> {
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
 }
 
 /// `PRAGMA quick_check` on the database file at `path`: empty when it is sound, else the
@@ -1423,6 +1440,19 @@ fn projected_seq(conn: &Connection) -> Result<u64, StoreError> {
     Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
+/// Run one [`Store::write`] closure all or nothing. Immediate, so a closure that reads before
+/// it writes cannot lose the write lock in between.
+fn in_transaction<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    // Dropping the transaction without the commit rolls it back.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let v = f(&tx)?;
+    tx.commit()?;
+    Ok(v)
+}
+
 /// Drop and rewrite every projection from the log, in one transaction.
 fn rebuild(conn: &mut Connection) -> Result<Arc<World>, StoreError> {
     let tx = conn.transaction()?;
@@ -1675,6 +1705,31 @@ impl Store {
         })
     }
 
+    /// Stop syncing the writer's commits to disk. For test worlds only, which are deleted when
+    /// their test ends: a commit still survives the process being killed, but not the machine
+    /// going down. A live store keeps `synchronous=FULL`.
+    pub fn relax_durability(&self) -> Result<(), StoreError> {
+        let (rtx, rrx) = channel();
+        // Not through `write`: the pragma cannot change inside a transaction.
+        self.tx
+            .send(Cmd::Write(Box::new(move |c| {
+                let _ = rtx.send(c.pragma_update(None, "synchronous", "OFF"));
+            })))
+            .map_err(|_| StoreError::WriterGone)?;
+        Ok(rrx.recv().map_err(|_| StoreError::WriterGone)??)
+    }
+
+    /// The writer's `PRAGMA synchronous` (0 off, 2 full).
+    pub fn synchronous(&self) -> Result<i64, StoreError> {
+        let (rtx, rrx) = channel();
+        self.tx
+            .send(Cmd::Write(Box::new(move |c| {
+                let _ = rtx.send(c.query_row("PRAGMA synchronous", [], |r| r.get(0)));
+            })))
+            .map_err(|_| StoreError::WriterGone)?;
+        Ok(rrx.recv().map_err(|_| StoreError::WriterGone)??)
+    }
+
     /// When a write first failed for want of disk, if none has succeeded since.
     pub fn full_since(&self) -> Option<u64> {
         Some(self.shared.full_since.load(Ordering::SeqCst)).filter(|t| *t > 0)
@@ -1845,19 +1900,30 @@ impl Store {
 
     /// Run `f` as a write on the single writer thread and return its result.
     /// For writes that are not events: definitions, overrides, and the like.
+    ///
+    /// `f` runs in one transaction: committed when it returns `Ok`, rolled back when it
+    /// returns `Err`. So `f` must not `BEGIN` one of its own (a `SAVEPOINT` nests), nor run
+    /// what SQLite refuses inside a transaction (`VACUUM`). A failure is logged here, with
+    /// the caller's location, because many callers drop the result.
+    #[track_caller]
     pub fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        let at = std::panic::Location::caller();
         let (rtx, rrx) = channel();
         self.tx
             .send(Cmd::Write(Box::new(move |c| {
-                let _ = rtx.send(f(c));
+                let _ = rtx.send(in_transaction(c, f));
             })))
             .map_err(|_| StoreError::WriterGone)?;
         rrx.recv()
             .map_err(|_| StoreError::WriterGone)?
-            .map_err(StoreError::from)
+            .map_err(|e| {
+                // A log line only: recording a bug is itself a store write.
+                tracing::error!(%at, error = %e, "a store write failed; nothing was written");
+                StoreError::from(e)
+            })
     }
 
     /// The build records in the table, oldest first, optionally of one project and train.
@@ -2145,10 +2211,9 @@ impl Store {
     pub fn rename_project(&self, old: &str, new: &str) -> Result<usize, StoreError> {
         let (old, new) = (old.to_string(), new.to_string());
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
             let names: Vec<String> = {
-                let mut st = tx.prepare(
+                let mut st = c.prepare(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
                 )?;
                 let rows = st.query_map([], |r| r.get::<_, String>(0))?;
@@ -2157,7 +2222,7 @@ impl Store {
             let mut changed = 0;
             for n in names {
                 let cols: Vec<(String, String)> = {
-                    let mut ti = tx.prepare(&format!("PRAGMA table_info({})", quote(&n)))?;
+                    let mut ti = c.prepare(&format!("PRAGMA table_info({})", quote(&n)))?;
                     let rows = ti.query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?;
                     rows.collect::<rusqlite::Result<_>>()?
                 };
@@ -2165,26 +2230,25 @@ impl Store {
                     .iter()
                     .any(|(col, ty)| col == "project" && ty.eq_ignore_ascii_case("TEXT"))
                 {
-                    changed += tx.execute(
+                    changed += c.execute(
                         &format!("UPDATE {} SET project = ?2 WHERE project = ?1", quote(&n)),
                         params![old, new],
                     )?;
                 }
             }
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE meta SET key = ?2 WHERE key = ?1",
                 params![format!("def:{old}"), format!("def:{new}")],
             )?;
             let (po, pn) = (format!("paused:{old}:"), format!("paused:{new}:"));
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE alerts SET key = ?2 || substr(key, length(?1) + 1) WHERE substr(key, 1, length(?1)) = ?1",
                 params![po, pn],
             )?;
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE schedules SET name = ?2 WHERE name = ?1",
                 params![format!("analyst:{old}"), format!("analyst:{new}")],
             )?;
-            tx.commit()?;
             Ok(changed)
         })
     }
@@ -3227,6 +3291,34 @@ impl Store {
             )?;
             let rows = q.query_map(params![p, t], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
+    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    pub fn green_rows_of(
+        &self,
+        project: &str,
+        tests: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if tests.is_empty() {
+            return Ok(vec![]);
+        }
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.read(move |c| {
+            let marks = vec!["?"; t.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
+                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
+                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                    AND r.at_ms >= g.at_ms)"
+            ))?;
+            let args = std::iter::once(&p).chain(t.iter());
+            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })?;
             rows.collect()
         })
@@ -4435,13 +4527,47 @@ impl Store {
         reason: &str,
         fix: Option<u64>,
     ) -> Result<(), StoreError> {
+        self.put_postland_hold_red(project, reason, fix, &[])
+    }
+
+    /// [`Store::put_postland_hold`] with what was red (#3977): `(suite, test)`, the test empty
+    /// for a suite that did not build.
+    pub fn put_postland_hold_red(
+        &self,
+        project: &str,
+        reason: &str,
+        fix: Option<u64>,
+        red: &[(String, String)],
+    ) -> Result<(), StoreError> {
         let (p, r) = (project.to_string(), reason.to_string());
+        let red: String = red.iter().map(|(s, t)| format!("{s}\t{t}\n")).collect();
         self.write(move |c| {
             c.execute(
-                "INSERT OR REPLACE INTO postland_holds(project, reason, fix) VALUES (?1,?2,?3)",
-                params![p, r, fix.map(|f| f as i64)],
+                "INSERT OR REPLACE INTO postland_holds(project, reason, fix, red) \
+                 VALUES (?1,?2,?3,?4)",
+                params![p, r, fix.map(|f| f as i64), red],
             )
             .map(|_| ())
+        })
+    }
+
+    /// What the project's kept post-land hold saw red; empty when it names nothing.
+    pub fn postland_hold_red(&self, project: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let p = project.to_string();
+        self.read(move |c| {
+            let red: Option<String> = c
+                .query_row(
+                    "SELECT red FROM postland_holds WHERE project = ?1",
+                    params![p],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(red
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(s, t)| (s.to_string(), t.to_string()))
+                .collect())
         })
     }
 
@@ -4743,32 +4869,19 @@ impl Store {
     ) -> Result<u64, StoreError> {
         let (v, a, s) = (verdict.to_string(), args.to_string(), status.to_string());
         self.write(move |c| {
-            c.execute_batch("SAVEPOINT diag_card")?;
-            let r = (|| {
+            c.execute(
+                "INSERT INTO diagnoses(task, at_ms, verdict, args, status, failed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![task as i64, now_ms as i64, v, a, s, failed_at as i64],
+            )?;
+            let id = c.last_insert_rowid() as u64;
+            if let Some(text) = card(id) {
                 c.execute(
-                    "INSERT INTO diagnoses(task, at_ms, verdict, args, status, failed_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![task as i64, now_ms as i64, v, a, s, failed_at as i64],
+                    "UPDATE diagnoses SET card = ?2 WHERE id = ?1",
+                    params![id as i64, text],
                 )?;
-                let id = c.last_insert_rowid() as u64;
-                if let Some(text) = card(id) {
-                    c.execute(
-                        "UPDATE diagnoses SET card = ?2 WHERE id = ?1",
-                        params![id as i64, text],
-                    )?;
-                }
-                Ok(id)
-            })();
-            match r {
-                Ok(id) => {
-                    c.execute_batch("RELEASE diag_card")?;
-                    Ok(id)
-                }
-                Err(e) => {
-                    let _ = c.execute_batch("ROLLBACK TO diag_card; RELEASE diag_card");
-                    Err(e)
-                }
             }
+            Ok(id)
         })
     }
 
@@ -5085,9 +5198,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let (s, t) = (suite.to_string(), tests.to_vec());
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             {
-                let mut st = tx.prepare(
+                let mut st = c.prepare(
                     "INSERT INTO seen_passing(suite, test, at) VALUES (?1,?2,?3)
                      ON CONFLICT(suite, test) DO UPDATE SET at = excluded.at",
                 )?;
@@ -5095,7 +5207,7 @@ impl Store {
                     st.execute(params![s, name, now_ms as i64])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -5898,6 +6010,41 @@ impl Store {
         })
     }
 
+    /// One `meta` value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_string();
+        self.read(move |c| {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })
+    }
+
+    /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
+    /// other's change. `None` from `edit` leaves the value as it is.
+    pub fn edit_meta(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.write(move |c| {
+            let old: Option<String> = c
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(new) = edit(old) {
+                c.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, new],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Read the reporting payloads for a batch's named failures.
     pub fn batch_red_tests(&self, batch: u64) -> Result<Vec<String>, StoreError> {
         self.read(move |c| batch_red_test_details(c, batch))
@@ -5910,10 +6057,9 @@ impl Store {
         edit: impl FnOnce(Vec<String>) -> Vec<(String, String, String)> + Send + 'static,
     ) -> Result<(), StoreError> {
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let rows = edit(batch_red_test_details(&tx, batch)?);
+            let rows = edit(batch_red_test_details(c, batch)?);
             {
-                let mut put = tx.prepare(
+                let mut put = c.prepare(
                     "INSERT INTO batch_red_tests(batch, suite, name, detail) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(batch, suite, name) DO UPDATE SET detail = excluded.detail",
                 )?;
@@ -5921,7 +6067,7 @@ impl Store {
                     put.execute(params![batch as i64, suite, name, detail])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -6890,6 +7036,43 @@ impl Store {
         })
     }
 
+    /// Record the workflow files `who` approved for a task, replacing what was recorded before.
+    /// `None`: nothing is approved (there was no workflow change, or the approval was turned off).
+    pub fn set_workflow_approval(
+        &self,
+        task: u64,
+        content: Option<&str>,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (w, content) = (who.to_string(), content.map(str::to_string));
+        self.write(move |c| {
+            match &content {
+                Some(content) => c.execute(
+                    "INSERT OR REPLACE INTO workflow_approvals(task, content, by, at) VALUES (?1,?2,?3,?4)",
+                    params![task as i64, content, w, now_ms as i64],
+                )?,
+                None => c.execute(
+                    "DELETE FROM workflow_approvals WHERE task = ?1",
+                    params![task as i64],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    /// The workflow files approved for a task and who approved them.
+    pub fn workflow_approval(&self, task: u64) -> Result<Option<(String, String)>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT content, by FROM workflow_approvals WHERE task = ?1",
+                params![task as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
     /// Turn on the owner's standing approval of protected-file changes for a project (#2496).
     /// `expires_at` is a wall-clock time in ms, or `None` until the owner turns it off. A new
     /// grant replaces the one there.
@@ -7323,8 +7506,7 @@ impl Store {
     ) -> Result<Option<ReservationRow>, StoreError> {
         let k = kind.to_string();
         let got = self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let have: Option<i64> = tx
+            let have: Option<i64> = c
                 .query_row(
                     "SELECT number FROM number_reservations WHERE task = ?1 AND kind = ?2",
                     params![task as i64, k],
@@ -7333,14 +7515,13 @@ impl Store {
                 .optional()?;
             if have.is_some() {
                 // A task that comes back (retried, restarted) keeps what it had.
-                tx.execute(
+                c.execute(
                     "UPDATE number_reservations SET released = 0 WHERE task = ?1 AND kind = ?2",
                     params![task as i64, k],
                 )?;
-                tx.commit()?;
                 return Ok(true);
             }
-            let top: i64 = tx.query_row(
+            let top: i64 = c.query_row(
                 "SELECT COALESCE(MAX(number), 0) FROM number_reservations WHERE kind = ?1",
                 params![k],
                 |r| r.get(0),
@@ -7349,11 +7530,10 @@ impl Store {
             if n > ceiling as i64 {
                 return Ok(false);
             }
-            tx.execute(
+            c.execute(
                 "INSERT INTO number_reservations(task, kind, number, released, at) VALUES (?1,?2,?3,0,?4)",
                 params![task as i64, k, n, now_ms as i64],
             )?;
-            tx.commit()?;
             Ok(true)
         })?;
         if !got {
@@ -7401,8 +7581,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let p = p.clone();
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO step_progress(run, task, step, unit, done, done_src, total, \
                  total_src, message, lines, bytes, marks, last_output_ms, started_ms, updated_at, max_gap_ms, tokens) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
@@ -7426,12 +7605,12 @@ impl Store {
                     tokens_text(&p.tokens)
                 ],
             )?;
-            tx.execute(
+            c.execute(
                 "DELETE FROM step_progress_subs WHERE run = ?1",
                 params![p.run as i64],
             )?;
             for s in &p.subs {
-                tx.execute(
+                c.execute(
                     "INSERT INTO step_progress_subs(run, name, unit, done, done_src, total, total_src) \
                      VALUES (?1,?2,?3,?4,?5,?6,?7)",
                     params![
@@ -7445,7 +7624,7 @@ impl Store {
                     ],
                 )?;
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -7646,6 +7825,31 @@ impl Store {
                 "UPDATE step_launches SET reported_model = ?2 WHERE run = ?1 AND seq = \
                  (SELECT MAX(seq) FROM step_launches WHERE run = ?1)",
                 params![run as i64, model],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// [`Store::set_reported_model`] for a run with more than one session at once: the newest
+    /// row of `provider` that was asked for `model` and `effort`.
+    pub fn set_reported_model_of(
+        &self,
+        run: u64,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        reported: &str,
+    ) -> Result<(), StoreError> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let effort = effort.to_string();
+        let reported = reported.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE step_launches SET reported_model = ?5 WHERE run = ?1 AND seq = \
+                 (SELECT MAX(seq) FROM step_launches WHERE run = ?1 AND provider = ?2 \
+                 AND model = ?3 AND effort = ?4)",
+                params![run as i64, provider, model, effort, reported],
             )?;
             Ok(())
         })
@@ -8028,8 +8232,7 @@ impl Store {
         let part = part.to_string();
         self.write(move |c| {
             let n = |x: Option<u64>| x.map(|v| v as i64);
-            let tx = c.unchecked_transaction()?;
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO usage_run_parts(attempt, part, task, project, step, account, \
                  model, input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -8052,7 +8255,7 @@ impl Store {
                 ],
             )?;
             // SUM over only NULLs is NULL: a figure no run reported stays unreported.
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO usage_runs(attempt, task, project, step, account, model, \
                  input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, SUM(input), SUM(output), SUM(cache_read), \
@@ -8068,7 +8271,6 @@ impl Store {
                     u.adapter
                 ],
             )?;
-            tx.commit()?;
             Ok(())
         })
     }
@@ -8350,10 +8552,9 @@ impl Store {
     /// or its count differs from the latest stored row. Returns how many were written.
     pub fn record_download_snapshot(&self, rows: Vec<DownloadRow>) -> Result<usize, StoreError> {
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             let mut n = 0;
             for r in &rows {
-                let last: Option<i64> = tx
+                let last: Option<i64> = c
                     .query_row(
                         "SELECT count FROM release_downloads
                          WHERE project = ?1 AND repo = ?2 AND asset_id = ?3
@@ -8365,7 +8566,7 @@ impl Store {
                 if last == Some(r.count as i64) {
                     continue;
                 }
-                tx.execute(
+                c.execute(
                     "INSERT INTO release_downloads(project, repo, release_id, tag, published_at,
                         asset_id, asset_name, count, seen_at)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -8383,7 +8584,6 @@ impl Store {
                 )?;
                 n += 1;
             }
-            tx.commit()?;
             Ok(n)
         })
     }
@@ -8625,9 +8825,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tip = base_tip.to_string();
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             {
-                let mut insert = tx.prepare(
+                let mut insert = c.prepare(
                     "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
@@ -8635,7 +8834,7 @@ impl Store {
                     insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -8965,13 +9164,15 @@ impl Store {
             owner.to_string(),
             reason.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8995,14 +9196,16 @@ impl Store {
             reason.to_string(),
             note.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64, n],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     pub fn remove_quarantine(&self, suite: &str, test: &str) -> Result<usize, StoreError> {
@@ -9032,6 +9235,12 @@ impl Store {
         })
     }
 
+    /// Grows with every write that adds or renews a known-red entry. A reader that kept the
+    /// value from before it read the ledger knows when to read again.
+    pub fn ledger_epoch(&self) -> u64 {
+        self.shared.ledger_epoch.load(Ordering::SeqCst)
+    }
+
     /// Note that `test` was seen red at `base`, with no error recorded and the default expiry.
     pub fn ledger_seen_red(
         &self,
@@ -9056,7 +9265,8 @@ impl Store {
     /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
     /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
     /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
-    /// error and project the entry lacks.
+    /// error and project the entry lacks. An owner or flaky quarantine that has expired excuses
+    /// nothing, so it counts as absent and the new entry replaces it (decision 3718).
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_seen_red_with(
         &self,
@@ -9077,7 +9287,11 @@ impl Store {
             first_error.to_string(),
             project.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
+            c.execute(
+                "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
+                params![s, t, now_ms as i64],
+            )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
                  first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
@@ -9094,7 +9308,9 @@ impl Store {
                 params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
             )
             .map(|_| true)
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.
@@ -9642,6 +9858,29 @@ mod published_world_tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("store.db")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn the_daemons_connections_sort_in_memory_not_in_temporary_files() {
+        fn temp_store(c: &Connection) -> i64 {
+            c.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap()
+        }
+        const MEMORY: i64 = 2;
+        let (_d, s) = open();
+        assert_eq!(s.write(|c| Ok(temp_store(c))).unwrap(), MEMORY, "writer");
+        // Every reader of the pool, held at once so each is a different one.
+        let readers: Vec<_> = (0..READERS).map(|_| s.reader.get()).collect();
+        for (i, c) in readers.iter().enumerate() {
+            assert_eq!(temp_store(c), MEMORY, "reader {i}");
+        }
+    }
+
+    #[test]
+    fn a_store_syncs_every_commit_unless_it_is_told_not_to() {
+        let (_d, s) = open();
+        assert_eq!(s.synchronous().unwrap(), 2, "FULL");
+        s.relax_durability().unwrap();
+        assert_eq!(s.synchronous().unwrap(), 0, "OFF");
     }
 
     #[test]

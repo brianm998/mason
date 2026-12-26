@@ -51,6 +51,7 @@ pub(crate) fn file_plan(args: Value) -> Value {
 }
 
 pub(crate) fn world(plan_turns: Vec<Value>) -> T {
+    crate::newproject::throwaway_agents();
     let s = Scratch::new(
         "true",
         json!({"steps": {"newproject": design_turns(), "newproject_plan": plan_turns}}),

@@ -1619,6 +1619,17 @@ const STEPS: &[&str] = &[
          at_ms   INTEGER NOT NULL
      );
      CREATE INDEX first_runs_key ON first_runs(project, suite, host, at_ms);",
+    // (#3977) What a post-land hold saw red, one `suite<TAB>test` line each (an empty test: the
+    // suite did not build). Empty on a hold from before this step. Additive.
+    "ALTER TABLE postland_holds ADD COLUMN red TEXT NOT NULL DEFAULT '';",
+    // The workflow files a person approved for a task (decision 2019, amended 2026-12-25): one
+    // `mode blob path` line each (`D path` for a deletion), as the branch changed them then.
+    "CREATE TABLE workflow_approvals (
+         task    INTEGER PRIMARY KEY,
+         content TEXT NOT NULL,
+         by      TEXT NOT NULL,
+         at      INTEGER NOT NULL
+     );",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;

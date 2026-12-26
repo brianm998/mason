@@ -337,7 +337,7 @@ mason: command-line client for the MASON pipeline
   mason release cancel <id|tag>       stop a running build
   mason release retry <id|tag> [--ci-override REASON]   rerun the failed jobs into the kept draft, or build the version again
   mason release watch <id|tag> [--json]   follow a build
-  mason release clear-failed <project> [--train T]   delete the drafts of builds that failed after upload; tags stay
+  mason release clear-failed <project> [--train T]   discard a failed build (after upload: its draft is deleted); tags stay
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
@@ -518,6 +518,25 @@ fn or_die<T>(r: Result<T, CallError>) -> T {
 /// typed, and `1 3` arrives as two words and is joined with a space.
 fn answer_text(words: &[String]) -> String {
     words.join(" ")
+}
+
+/// What `land-now` and `force` print: the debts recorded, if any, then what happens now.
+fn land_override_reply(r: &Value) -> String {
+    let debts: Vec<u64> = match r["debts"].as_array() {
+        Some(v) => v.iter().filter_map(Value::as_u64).collect(),
+        None => r["debt"].as_u64().into_iter().collect(),
+    };
+    let note = r["note"].as_str().unwrap_or("");
+    if debts.is_empty() {
+        return note.to_string();
+    }
+    let ids = debts
+        .iter()
+        .map(|d| format!("#{d}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let word = if debts.len() == 1 { "Debt" } else { "Debts" };
+    format!("{word} {ids} recorded. {note}")
 }
 
 fn task_id(a: &mut Args) -> u64 {
@@ -5788,11 +5807,7 @@ fn main() {
                             &format!("/tasks/{id}/{sub}"),
                             Some(&json!({"reason": reason, "batch": whole, "skip_minimum": bare})),
                         ));
-                        println!(
-                            "Debt #{} recorded. {}",
-                            r["debt"],
-                            r["note"].as_str().unwrap_or("")
-                        );
+                        println!("{}", land_override_reply(&r));
                     }
                 }
                 "refresh" => {
@@ -6017,6 +6032,22 @@ fn main() {
                         if off { "off" } else { "on" },
                         r["effect"].as_str().unwrap_or("")
                     );
+                    let covered: Vec<&str> = r["workflows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| w.as_str())
+                        .collect();
+                    if !covered.is_empty() {
+                        println!(
+                            "Workflow files approved as committed: {}",
+                            covered.join(", ")
+                        );
+                    } else if !off {
+                        println!(
+                            "No committed workflow change on its branch, so no workflow edit is approved"
+                        );
+                    }
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);

@@ -218,8 +218,9 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     let gate = tempfile::tempdir().unwrap();
     let open = gate.path().join("open");
     let _open_on_exit = crate::support::OpenOnDrop(open.clone());
+    let started = gate.path().join("started");
     let explore = json!([
-        {"sh": crate::support::gate_loop(&open, "0.05")},
+        {"sh": format!("touch '{}'; {}", started.display(), crate::support::gate_loop(&open, "0.05"))},
         explore_turn()[0].clone()
     ]);
     let s = Scratch::new(
@@ -229,7 +230,9 @@ fn a_waiting_developing_task_loses_idle_build_output_and_keeps_its_sources() {
     ignore_target(&s);
     let d = start(&s);
     let t = file_task(&d, "Waits for its account");
-    wait_state(&d, t, State::Exploring, 60);
+    // The explore agent is running, past its own account lease: `Exploring` alone is also the
+    // state while it still waits for one, and the hold below would then stop it there.
+    wait_for("the explore agent to start", 60, || started.exists());
     // A held account: develop is entered and waits, with no agent running.
     let (status, body) = request(
         &d,
@@ -309,6 +312,50 @@ fn low_disk_space_trims_without_waiting_and_a_dry_run_only_lists() {
     assert_eq!(done["items"][0]["action"], "trim", "{done}");
     assert!(!target.exists());
     assert!(wt.join("hello.txt").exists());
+}
+
+/// An incremental directory last touched a day ago.
+fn old_incremental(build: &std::path::Path, name: &str) {
+    let dir = build.join("debug/incremental").join(name);
+    let session = dir.join("s-aaaa");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("unit.o"), "x").unwrap();
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    for p in [&session.join("unit.o"), &session, &dir] {
+        std::fs::File::open(p).unwrap().set_modified(at).unwrap();
+    }
+}
+
+#[test]
+fn low_on_disk_stale_incremental_data_goes_before_a_tasks_build_output() {
+    let s = long_develop();
+    let cache = s.root.path().join("cache");
+    s.write_project(
+        "scratch",
+        "true",
+        &format!("task_cache = \"{}/{{task}}\"", cache.display()),
+    );
+    let disk = FakeDisk::new_gb(500);
+    let d = s.start_with(|c| c.disk = Some(disk.clone()));
+    let t = running(&s, &d);
+    let (wt, _) = worktree(&d, t);
+    cancel_keeping_the_branch(&d, t);
+    let target = plant_target(&wt);
+    let incremental = cache.join(t.0.to_string()).join("debug/incremental");
+    for i in 1..=4 {
+        old_incremental(
+            &cache.join(t.0.to_string()),
+            &format!("mason_daemon-compiled{i}"),
+        );
+    }
+    let kept = || std::fs::read_dir(&incremental).unwrap().count();
+
+    disk.set_gb(30); // above the floor of 20, under twice it
+    worktrees::pass(&d, now_ms());
+    assert_eq!(kept(), 3, "the stale one goes first");
+    assert!(target.exists(), "the build output waits for the next pass");
+    worktrees::pass(&d, now_ms());
+    assert!(!target.exists(), "still short of space: now it goes");
 }
 
 #[test]

@@ -23,6 +23,7 @@
 //! is added and `deny.toml` stays as it is. Only three named members are extracted, and only
 //! if they are regular files, because the zip is the runner's output and so untrusted.
 
+use crate::submit::BranchWorkflows;
 use crate::config::{ProjectCfg, RemoteCfg};
 use crate::daemon::{now_ms, Daemon};
 use mason_adapter_api::github_budget::{self, Priority};
@@ -484,6 +485,24 @@ impl Site {
         self.node_move = None;
         self
     }
+
+    /// The site of a run of `suite` (`None`: no suite describes it). A `github_only` suite, and
+    /// one whose own `runs_on` is a Windows or Linux runner this machine cannot stand in for,
+    /// never comes back here ([`Site::never_here`]). A runner the suite names is what it needs,
+    /// so [`Site::default_label_free`] does not hold for it.
+    pub fn for_suite(mut self, suite: Option<&mason_testing::Suite>) -> Site {
+        let Some(suite) = suite else { return self };
+        if let Some(r) = &suite.runs_on {
+            self.default_label_free = false;
+            if foreign_os(r, self.host_os) {
+                return self.never_here();
+            }
+        }
+        if suite.github_only {
+            return self.never_here();
+        }
+        self
+    }
 }
 
 /// Where and how a run is made.
@@ -498,11 +517,12 @@ pub struct Site {
     pub workflow: String,
     /// The branch's own changes to workflow files run, not the base's (a submitted branch whose
     /// protected changes the owner approved, decision 2019; see [`snapshot_with`]).
-    pub branch_workflows: bool,
+    pub branch_workflows: crate::submit::BranchWorkflows,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
-    /// `favor-remote` (#833): a run still unpicked after this long comes back here when
-    /// `local_room` says this machine has room. `None`: it waits out `pickup_timeout`.
+    /// `favor-local` and `favor-remote` (#833): a run still unpicked after this long comes back
+    /// here when `local_room` says this machine has room. `None`: it waits out
+    /// `pickup_timeout`.
     pub spill_after: Option<Duration>,
     /// With `fallback_local`: a run that would come back here (at `spill_after` or when
     /// `pickup_timeout` has passed) does so only when this says there is room. Without one the
@@ -527,6 +547,10 @@ pub struct Site {
     /// The OS of this machine ([`crate::nodes::host_os`] in the daemon): a Windows or Linux run
     /// never falls back here when it differs. A field, so tests give the same answer anywhere.
     pub host_os: crate::nodes::Os,
+    /// `favor-local`: the project's default runner label says where a run goes once this
+    /// machine is full, not what it needs (as [`crate::place`] reads it), so a run on it comes
+    /// back whatever the label's OS. Off for a suite that names its own ([`Site::for_suite`]).
+    pub default_label_free: bool,
     pub gh: GitHub,
     pub clock: Arc<dyn Clock>,
     /// Seconds between looks at a run.
@@ -689,6 +713,8 @@ pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+/// How the reason of a run that came back after `spill_after` ends (#833).
+const SPILLED_HERE: &str = "(this machine has room, so it runs here)";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
 pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
@@ -763,12 +789,15 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
     Some(Site {
         cwd: cwd.to_path_buf(),
         remote,
-        base_ref,
+        base_ref: base_ref.clone(),
         workflow: r.workflow,
-        branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
+        branch_workflows: task.map_or_else(Default::default, |t| {
+            crate::submit::branch_workflows(d, t, cwd, &base_ref)
+        }),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
-        // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
-        // task or project sets it or follows the global mode. Plain `remote` does not (#833).
+        // `favor-local` and `favor-remote` spill over to this machine after the pickup timeout
+        // (s812), whether the task or project sets it or follows the global mode. Plain
+        // `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
         fallback_local: falls_back_here(d, project, task),
         spill_after: None,
@@ -779,6 +808,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         resplit: None,
         test_env: r.test_env,
         host_os: crate::nodes::host_os(),
+        default_label_free: mode_of(d, project, task) == crate::place::Mode::FavorLocal,
         gh: GitHub::new(http, &r.api, &r.repo, token),
         clock: Arc::new(SystemClock),
         poll_s: 10,
@@ -793,10 +823,18 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
 
 /// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
 pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    use crate::place::Mode;
     !crate::place::coordinator_only(d)
-        && crate::place::task_choice(d, task)
-            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-            == crate::place::Mode::FavorRemote
+        && matches!(
+            mode_of(d, project, task),
+            Mode::FavorLocal | Mode::FavorRemote
+        )
+}
+
+/// The placement mode of a run of `project`: the task's own `run_on`, else the project's.
+fn mode_of(d: &Daemon, project: &str, task: Option<u64>) -> crate::place::Mode {
+    crate::place::task_choice(d, task)
+        .unwrap_or_else(|| crate::place::project_effective(d, project).0)
 }
 
 /// A flexible request for the runners of a sharded run. Where the run cannot come back to this
@@ -825,7 +863,7 @@ pub fn flexible_runners(
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
 /// (`fallback_local`) does so only when [`crate::place::no_room_for`] finds none of `uses`
 /// blocked here, so a run GitHub has not picked up is not sent to a machine that would hold it in
-/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). A `favor-remote` run
+/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). Such a run
 /// also comes back after `spill_after` instead of at the timeout, on the same condition.
 /// `covered`: the caller already holds those slots for this run (a landing batch, s911), so
 /// their use is not counted against it.
@@ -2202,11 +2240,92 @@ pub fn snapshot(
     snapshot_with(wt, base_ref, workflow, false, run_json, message)
 }
 
+/// The `diff-tree --raw` lines of `.github/workflows` between `from` and `to`.
+const WORKFLOW_DIFF: [&str; 4] = ["diff-tree", "-r", "--no-renames", "--raw"];
+
+/// What a `diff-tree --raw` listing of the workflows holds, one line per file: `mode blob path`,
+/// or `D path`. The old side is left out, so a base that moved under the same files reads the same.
+fn workflow_lines(raw: &str) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        // ":100644 100644 <old> <new> M\t<path>"
+        let Some((meta, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let f: Vec<&str> = meta.trim_start_matches(':').split_whitespace().collect();
+        let (Some(mode), Some(sha), Some(kind)) = (f.get(1), f.get(3), f.get(4)) else {
+            continue;
+        };
+        if kind.starts_with('D') {
+            out.push_str(&format!("D {name}\n"));
+        } else {
+            out.push_str(&format!("{mode} {sha} {name}\n"));
+        }
+    }
+    out
+}
+
+/// The workflow files the commit `rev` changes since its merge base with `base_ref`, as
+/// [`workflow_lines`]. Empty: none.
+pub(crate) fn workflow_content_at(repo: &Path, base_ref: &str, rev: &str) -> Result<String, String> {
+    let mb = git::run(repo, &["merge-base", base_ref, rev]).map_err(|e| e.to_string())?;
+    let mut args = WORKFLOW_DIFF.to_vec();
+    args.extend([mb.trim(), rev, "--", ".github/workflows"]);
+    let raw = git::run(repo, &args).map_err(|e| e.to_string())?;
+    Ok(workflow_lines(&raw))
+}
+
+/// [`workflow_content_at`] of what a snapshot of the worktree `wt` would hold, its uncommitted
+/// and untracked files included. The worktree and its index are not touched.
+pub(crate) fn workflow_content(wt: &Path, base_ref: &str) -> Result<String, String> {
+    with_temp_index(|index| {
+        let g = |args: &[&str]| git_in(wt, index, args, None);
+        g(&["read-tree", "HEAD"])?;
+        // `add` refuses a path that is neither on disk nor in the index.
+        if wt.join(".github/workflows").exists() {
+            g(&["add", "-A", "--", ".github/workflows"])?;
+        } else {
+            g(&[
+                "rm",
+                "-r",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--",
+                ".github/workflows",
+            ])?;
+        }
+        let tree = g(&["write-tree"])?;
+        let mb = g(&["merge-base", base_ref, "HEAD"])?;
+        let mut args = WORKFLOW_DIFF.to_vec();
+        args.extend([mb.as_str(), tree.as_str(), "--", ".github/workflows"]);
+        Ok(workflow_lines(&g(&args)?))
+    })
+}
+
+/// `f` with the path of an index file of its own, removed afterwards.
+fn with_temp_index<T>(f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "mason-snapshot-{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let r = f(&tmp.join("index"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    r
+}
+
+/// Starts the refusal of a snapshot whose workflow files are not the ones approved.
+const WORKFLOWS_MOVED: &str = "the branch's workflow files changed since they were approved";
+
 /// [`snapshot`], and with `branch_workflows` the workflow files the branch itself changed
 /// (added, edited or deleted since its merge base with `base_ref`) are kept as the branch has
 /// them, so a workflow fix is proven by its own run. Every other workflow file is still the base
 /// branch's, and a kept one that runs on `mason/run/**` is refused like a base one. Only for a
-/// submitted branch whose protected changes the owner approved (decision 2019).
+/// task whose protected changes a person approved (decision 2019).
 pub fn snapshot_with(
     wt: &Path,
     base_ref: &str,
@@ -2219,7 +2338,11 @@ pub fn snapshot_with(
         wt,
         base_ref,
         workflow,
-        branch_workflows,
+        &if branch_workflows {
+            BranchWorkflows::Branch
+        } else {
+            BranchWorkflows::Base
+        },
         &[],
         run_json,
         message,
@@ -2234,28 +2357,19 @@ pub fn snapshot_gated(
     wt: &Path,
     base_ref: &str,
     workflow: Option<&str>,
-    branch_workflows: bool,
+    branch_workflows: &BranchWorkflows,
     gates: &[String],
     run_json: &str,
     message: &str,
 ) -> Result<String, String> {
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!(
-        "mason-snapshot-{}-{}-{}",
-        std::process::id(),
-        now_ms(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    ));
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let index = tmp.join("index");
-    let r = (|| {
-        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, &index, args, stdin);
+    with_temp_index(|index| {
+        let g = |args: &[&str], stdin: Option<&[u8]>| git_in(wt, index, args, stdin);
         g(&["read-tree", "HEAD"], None)?;
         // Everything a local run would see: modified, deleted, new and untracked files (not the
         // ignored ones, which a local run's checkout does not carry either).
         g(&["add", "-A"], None)?;
         // What the branch has of workflows, before the base's replace them.
-        let branch_tree = if branch_workflows && workflow.is_some() {
+        let branch_tree = if *branch_workflows != BranchWorkflows::Base && workflow.is_some() {
             Some(g(&["write-tree"], None)?)
         } else {
             None
@@ -2384,6 +2498,13 @@ pub fn snapshot_gated(
                 ],
                 None,
             )?;
+            // The very listing that is kept below is the one checked against the approval.
+            if let BranchWorkflows::Approved(approved) = branch_workflows {
+                let now = workflow_lines(&changes);
+                if !now.is_empty() && now != *approved {
+                    return Err(format!("{WORKFLOWS_MOVED}; the run is placed again"));
+                }
+            }
             for line in changes.lines() {
                 // ":100644 100644 <old> <new> M\t<path>"
                 let Some((meta, name)) = line.split_once('\t') else {
@@ -2506,9 +2627,7 @@ pub fn snapshot_gated(
         }
         let tree = g(&["write-tree"], None)?;
         g(&["commit-tree", &tree, "-p", "HEAD", "-m", message], None)
-    })();
-    let _ = std::fs::remove_dir_all(&tmp);
-    r
+    })
 }
 
 // ---- the record -------------------------------------------------------------------------------
@@ -3756,13 +3875,13 @@ pub fn execute(
                 &site.cwd,
                 &site.base_ref,
                 Some(&site.workflow),
-                site.branch_workflows,
+                &site.branch_workflows,
                 &crate::gates::globs_of(&spec.env),
                 &run_json(spec),
                 &format!("mason run {} ({})", spec.id, spec.suite),
             )
             .map_err(|e| {
-                if e.contains("the base branch") {
+                if e.contains("the base branch") || e.starts_with(WORKFLOWS_MOVED) {
                     Fail::Environmental(e)
                 } else {
                     Fail::Error(format!("cannot snapshot the worktree: {e}"))
@@ -4014,13 +4133,13 @@ pub fn execute(
                         }
                     }
                     None if !timed_out => {
-                        // Favor-remote (#833): GitHub has not picked it up and this machine has
+                        // Favor-local and favor-remote (#833): GitHub has not picked it up and this machine has
                         // room, so it comes back now instead of waiting out the pickup timeout.
                         // The run is cancelled, its ref deleted and its units freed, as for a
                         // timeout.
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s (favor-remote: this machine has room, so it runs here)",
+                            "no runner picked up {} within {} s {SPILLED_HERE}",
                             st.ref_name,
                             waited / 1000
                         )));
@@ -8039,7 +8158,9 @@ fn run_or_fallback_inner(
         }
         Err(Fail::Environmental(why))
             if why.starts_with(NO_RESULT_INFRA)
-                || (site.fallback_local && foreign_os(&spec.runs_on, site.host_os)) =>
+                || (site.fallback_local
+                    && !site.default_label_free
+                    && foreign_os(&spec.runs_on, site.host_os)) =>
         {
             // This Mac never takes a Windows or Linux suite, and a run that found no place ends
             // here: its units go back and the caller records "no result (infrastructure)".
@@ -8377,9 +8498,9 @@ pub(crate) fn run_retrying_check(
             return Ok((None, notes));
         }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
-        // A favor-remote run that came back here on purpose (#833) is the placement mode's
-        // answer, not a miss to retry on GitHub.
-        if n == 0 && site.fallback_local && why.contains("(favor-remote:") {
+        // A run that came back here on purpose (#833) is the placement mode's answer, not a
+        // miss to retry on GitHub.
+        if n == 0 && site.fallback_local && why.contains(SPILLED_HERE) {
             said(&format!("{why}; running it on this Mac"));
             grant.give_back();
             return Ok((None, notes));
@@ -9324,7 +9445,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: fallback,
             spill_after: None,
@@ -9337,6 +9458,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh,
                 "https://api.github.com",
@@ -9521,7 +9643,7 @@ mod tests {
             &r.wt,
             "origin/main",
             Some("mason-run.yml"),
-            false,
+            &BranchWorkflows::Base,
             &["scripts/*.sh".to_string()],
             "{}",
             "m",
@@ -11679,41 +11801,58 @@ mod tests {
     /// #833: a favor-remote run unpicked past `spill_after` comes back at once when this machine
     /// has room (cancelled on GitHub, ref deleted), not after the pickup timeout; without room it
     /// keeps waiting on GitHub and comes back when room appears (it is no longer sent back at the
-    /// timeout into a held queue); under plain `remote` it is not spilled. The fake clock drives
-    /// time; only outcomes are asserted.
+    /// timeout into a held queue); under plain `remote` it is not spilled. `favor-local` does the
+    /// same with the project's default Linux label on a Mac, and a suite that names Windows
+    /// stays on GitHub. The fake clock drives time; only outcomes are asserted.
     #[test]
     fn an_unpicked_favor_remote_run_comes_back_early_when_this_machine_has_room() {
         token();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
-        // (fallback, asks answered "no room" before room appears, comes back before the timeout?)
-        for (fallback, no_for, early, local) in [
-            (true, 0, true, true),
-            (true, 1000, false, true),
-            (false, 0, false, false),
+        use crate::nodes::Os;
+        let mut windows = mason_testing::Suite::new("w", "c", mason_testing::ParserKind::Tap);
+        windows.runs_on = Some("windows-2022".into());
+        // (fallback, favor-local on a Mac, the suite, asks answered "no room" before room
+        // appears, comes back before the timeout?, comes back?)
+        for (fallback, favor_local, suite, no_for, early, local) in [
+            (true, false, None, 0, true, true),
+            (true, false, None, 1000, false, true),
+            (false, false, None, 0, false, false),
+            (true, true, None, 0, true, true),
+            (true, true, Some(&windows), 0, false, false),
         ] {
+            let case = format!("{fallback} {favor_local} {} {no_for}", suite.is_some());
             let r = repo();
             let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), fallback);
             s.spill_after = Some(Duration::from_secs(30));
             s.local_room = Some(room_after(no_for).0);
+            if favor_local {
+                s.host_os = Os::Macos;
+                s.default_label_free = true;
+            }
+            let s = s.for_suite(suite);
             let logs = tempfile::tempdir().unwrap();
             let start = clk.now_ms();
             // Plain `remote` is not spilled and, with no fallback, ends at the timeout.
+            let mut run = spec("x9");
+            if let Some(r) = suite.and_then(|w| w.runs_on.clone()) {
+                run.runs_on = r;
+            }
             let out = run_or_fallback(
                 &s,
-                &spec("x9"),
+                &run,
                 logs.path(),
                 &give_up_after_many_looks(),
                 &Grant::test(),
             );
-            assert_eq!(matches!(out, Ok(None)), local, "{fallback} {no_for}");
+            assert_eq!(matches!(out, Ok(None)), local, "{case}");
             let waited = clk.now_ms() - start;
             assert_eq!(
                 waited < s.pickup_timeout.as_millis() as u64,
                 early,
-                "{fallback} {no_for}: {waited}"
+                "{case}: {waited}"
             );
             assert_eq!(gh.cancels.lock().unwrap().len(), 1);
             assert_eq!(refs(&r.bare), "");
@@ -13742,7 +13881,7 @@ mod tests {
             remote: "origin".into(),
             base_ref: "origin/main".into(),
             workflow: "mason-run.yml".into(),
-            branch_workflows: false,
+            branch_workflows: Default::default(),
             pickup_timeout: Duration::from_secs(1200),
             fallback_local: false,
             spill_after: None,
@@ -13755,6 +13894,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh.clone(),
                 "https://api.github.com",

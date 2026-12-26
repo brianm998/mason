@@ -23,6 +23,8 @@ struct ScrollMetrics: Equatable {
 final class ScrollHandle {
     weak var clip: NSClipView?
     var token: NSObjectProtocol?
+    /// False while the page holds still: its offset is then not the history's.
+    var reports = true
     var onOffset: (CGFloat) -> Void = { _ in }
 
     var offset: CGFloat { clip?.bounds.origin.y ?? 0 }
@@ -38,7 +40,7 @@ final class ScrollHandle {
         sv.contentView.postsBoundsChangedNotifications = true
         token = NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if let self { self.onOffset(self.offset) } }
+            MainActor.assumeIsolated { if let self, self.reports { self.onOffset(self.offset) } }
         }
     }
 
@@ -66,7 +68,7 @@ private final class ScrollHandle {
 }
 #endif
 
-private struct RestoreKey: Equatable { var ready: Bool; var tall: Bool }
+private struct RestoreKey: Equatable { var ready: Bool; var tall: Bool; var scrolls: Bool }
 
 private struct ScrollMetricsKey: PreferenceKey {
     static let defaultValue = ScrollMetrics()
@@ -78,9 +80,13 @@ private struct ScrollMetricsKey: PreferenceKey {
 /// when `ready` (the content has arrived), only if the owner has not scrolled meanwhile, clamped
 /// to what is there. Later updates never move it again. The main view gives it a fresh identity
 /// on every visit.
+///
+/// With `scrolls` false the content is held at the view's height, nothing is reported or restored,
+/// and the content keeps its identity when `scrolls` changes (task #3765).
 struct RestoringScroll<Content: View>: View {
     let model: MonitorModel
     var ready: Bool = true
+    var scrolls: Bool = true
     @ViewBuilder var content: () -> Content
 
     @State private var target: Double
@@ -91,9 +97,10 @@ struct RestoringScroll<Content: View>: View {
     private static var space: String { "mason.scroll" }
     private static var marker: String { "mason.scroll.restore" }
 
-    init(model: MonitorModel, ready: Bool = true, @ViewBuilder content: @escaping () -> Content) {
+    init(model: MonitorModel, ready: Bool = true, scrolls: Bool = true, @ViewBuilder content: @escaping () -> Content) {
         self.model = model
         self.ready = ready
+        self.scrolls = scrolls
         self.content = content
         let t = model.history.restore
         _target = State(initialValue: t)
@@ -104,6 +111,7 @@ struct RestoringScroll<Content: View>: View {
         ScrollViewReader { proxy in
             ScrollView {
                 content()
+                    .containerRelativeFrame(scrolls ? [] : .vertical, alignment: .topLeading)
                     #if canImport(AppKit)
                     .background(ScrollProbe(handle: handle))
                     #endif
@@ -129,7 +137,12 @@ struct RestoringScroll<Content: View>: View {
             }
             .coordinateSpace(name: Self.space)
             #if canImport(AppKit)
+            .onChange(of: scrolls) { _, on in
+                handle.reports = on
+                if !on { handle.scroll(to: 0) }
+            }
             .onAppear {
+                handle.reports = scrolls
                 handle.onOffset = { y in
                     if settled || y >= 1 { model.reportScroll(Double(y)) }
                 }
@@ -139,11 +152,11 @@ struct RestoringScroll<Content: View>: View {
                 if let height = m.heightChange(from: contentHeight) { contentHeight = height }
                 #if !canImport(AppKit)
                 handle.offset = m.offset
-                if settled || m.offset >= 1 { model.reportScroll(Double(m.offset)) }
+                if scrolls, settled || m.offset >= 1 { model.reportScroll(Double(m.offset)) }
                 #endif
             }
-            .task(id: RestoreKey(ready: ready, tall: contentHeight > CGFloat(target))) {
-                guard ready, !settled else { return }
+            .task(id: RestoreKey(ready: ready, tall: contentHeight > CGFloat(target), scrolls: scrolls)) {
+                guard ready, scrolls, !settled else { return }
                 // Let the content lay out, then put the page back unless the owner has scrolled.
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 if Task.isCancelled { return }

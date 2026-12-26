@@ -720,6 +720,20 @@ impl ReleaseProvider for GitHubRelease {
         Ok(any.then(|| run.to_ref()))
     }
 
+    fn run_url(&self, run: &RunRef) -> Result<Option<String>, ApiError> {
+        let r = Run::parse(run)?;
+        for wf in &self.train.workflows {
+            let found = self
+                .runs_of(&wf.file, &r)?
+                .into_iter()
+                .find(|x| x.event == self.event());
+            if let Some(x) = found.filter(|x| !x.url.is_empty()) {
+                return Ok(Some(x.url));
+            }
+        }
+        Ok(None)
+    }
+
     fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {
         let r = Run::parse(run)?;
         let seen = self.seen(&r)?;
@@ -829,6 +843,39 @@ impl ReleaseProvider for GitHubRelease {
         }
         out.extend(self.release_assets(&r.tag)?);
         Ok(out)
+    }
+
+    fn check_step_names(&self, workflows: &[(String, String)]) -> Option<NameCheck> {
+        Some(crate::workflow_names::check(&self.train, workflows))
+    }
+
+    fn draft_unseen(&self, run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        let seen = self.seen(&Run::parse(run)?)?;
+        let is_draft = |i: &Item| i.step == "draft";
+        if seen
+            .iter()
+            .filter(|s| s.wf.required)
+            .any(|s| self.items(&s.jobs).iter().any(is_draft))
+        {
+            return Ok(None);
+        }
+        let mapped = self
+            .train
+            .steps
+            .iter()
+            .filter(|(_, v)| v == "draft")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let jobs = seen
+            .iter()
+            .flat_map(|s| {
+                s.jobs
+                    .iter()
+                    .filter(|j| j.conclusion.as_deref() != Some("skipped"))
+                    .map(|j| format!("{} / {}", s.wf.file, j.name))
+            })
+            .collect();
+        Ok(Some(DraftUnseen { mapped, jobs }))
     }
 
     fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {

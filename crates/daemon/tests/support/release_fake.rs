@@ -3,10 +3,13 @@
 
 //! A scripted release provider for tests (task 1687). It lives here, not in `crates/testing`.
 
+use mason_adapter_api::http::Recorded;
 use mason_adapter_api::release_provider::*;
 use mason_adapter_api::service::{ApiError, ErrorKind};
+use mason_adapters::github::{GitHub, TokenRef};
+use mason_adapters::github_release::{GitHubRelease, Train, TrainInputs, TrainWorkflow};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Scenario {
@@ -43,12 +46,18 @@ struct State {
     lagging: Option<(RunEvidence, Option<Visibility>, Option<RunFailures>)>,
     cancels: u32,
     no_rerun: bool,
+    /// The provider cannot be asked what became of a run.
+    outage: bool,
     /// The errors the next `rerun_failed` calls answer, first first.
     rerun_errors: VecDeque<ApiError>,
     reruns: u32,
     /// Earlier tags this fake has seen, with what the forge says of each (one build's tag is
     /// current at a time; a new tag moves the old one here).
     archive: Vec<(String, Visibility)>,
+    /// The provider's `[release.steps]`, when it maps names, and the jobs its runs show: the
+    /// draft is then complete only when a name mapped to `draft` is one of them.
+    mapping: Option<Vec<(String, String)>>,
+    jobs: Vec<String>,
     /// The names `draft_assets` lists for the current tag.
     assets: Vec<String>,
 }
@@ -172,6 +181,18 @@ impl FakeRelease {
         s.visibility = before.1;
     }
 
+    /// The destinations the scripted run reports, in place of the scenario's own.
+    pub fn set_destinations(&self, list: &[(&str, DestinationState)]) {
+        let mut s = self.s.lock().unwrap();
+        let e = s.evidence.as_mut().expect("script a scenario first");
+        e.destinations = list.iter().map(|(n, st)| dest(n, *st)).collect();
+    }
+
+    /// `outcome` answers an outage until it is turned off.
+    pub fn outage(&self, on: bool) {
+        self.s.lock().unwrap().outage = on;
+    }
+
     /// What `failures` reports now.
     pub fn set_failures(&self, f: RunFailures) {
         self.s.lock().unwrap().failures = Some(f);
@@ -234,6 +255,22 @@ impl FakeRelease {
             .unwrap()
             .archive
             .push((tag.to_string(), Visibility::Draft));
+    }
+
+    /// Set (or correct) the mapped names, one workflow `release.yml`.
+    pub fn set_mapping(&self, steps: &[(&str, &str)]) {
+        let own = |(a, b): &(&str, &str)| (a.to_string(), b.to_string());
+        self.s.lock().unwrap().mapping = Some(steps.iter().map(own).collect());
+    }
+
+    /// The jobs a run shows.
+    pub fn set_jobs(&self, jobs: &[&str]) {
+        self.s.lock().unwrap().jobs = jobs.iter().map(|j| j.to_string()).collect();
+    }
+
+    fn draft_job_seen(s: &State) -> Option<bool> {
+        let m = s.mapping.as_ref()?;
+        Some(m.iter().any(|(k, v)| v == "draft" && s.jobs.contains(k)))
     }
 
     /// The asset names the draft carries (none by default).
@@ -385,9 +422,60 @@ impl ReleaseProvider for FakeRelease {
             sha256: None,
         }])
     }
-    fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
+    fn run_url(&self, run: &RunRef) -> Result<Option<String>, ApiError> {
         self.known(run)?;
-        Ok(self.evidence())
+        Ok(Some("https://forge.test/runs/1".into()))
+    }
+    fn outcome(&self, run: &RunRef) -> Result<RunEvidence, ApiError> {
+        if self.s.lock().unwrap().outage {
+            return Err(ApiError::new(ErrorKind::Unavailable, "the forge is down"));
+        }
+        self.known(run)?;
+        let mut e = self.evidence();
+        if let Some(seen) = Self::draft_job_seen(&self.s.lock().unwrap()) {
+            e.draft_complete &= seen;
+        }
+        Ok(e)
+    }
+    fn check_step_names(&self, workflows: &[(String, String)]) -> Option<NameCheck> {
+        let steps = self.s.lock().unwrap().mapping.clone()?;
+        let train = Train {
+            workflows: vec![TrainWorkflow {
+                file: "release.yml".into(),
+                required: true,
+            }],
+            dispatch: false,
+            inputs: TrainInputs::default(),
+            steps,
+        };
+        let gh = GitHubRelease::new(
+            GitHub::new(
+                Arc::new(Recorded::from_json("[]").unwrap()),
+                "https://api.github.com",
+                "o/r",
+                TokenRef::Env("NONE".into()),
+            ),
+            train,
+            std::env::temp_dir(),
+            "main".into(),
+        );
+        gh.check_step_names(workflows)
+    }
+    fn draft_unseen(&self, run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        self.known(run)?;
+        let s = self.s.lock().unwrap();
+        Ok(
+            (Self::draft_job_seen(&s) == Some(false)).then(|| DraftUnseen {
+                mapped: s
+                    .mapping
+                    .iter()
+                    .flatten()
+                    .filter(|(_, v)| v == "draft")
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+                jobs: s.jobs.clone(),
+            }),
+        )
     }
     fn failures(&self, run: &RunRef) -> Result<Option<RunFailures>, ApiError> {
         self.known(run)?;
@@ -403,6 +491,20 @@ impl ReleaseProvider for FakeRelease {
             }
         }
         Ok(s.failures.clone())
+    }
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
+        let green =
+            self.s.lock().unwrap().mapping.is_some() && self.evidence().run == RunEnd::Succeeded;
+        let run = if green {
+            run.clone()
+        } else {
+            self.rerun_failed(run)?
+        };
+        Ok(Rerun {
+            run,
+            accepted: !green,
+            refused: vec![],
+        })
     }
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError> {
         self.known(run)?;
