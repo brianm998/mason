@@ -232,7 +232,12 @@ pub(super) fn discard_host(hosts: &Path, id: &str, log_dir: &Path) {
         if !dir.exists() {
             continue;
         }
-        if let Ok(mut h) = HostClient::connect(&dir.join("sock"), PREVIOUS, CURRENT, "daemon") {
+        if let Ok(mut h) = HostClient::connect(
+            &mason_step_host::host::sock_path(&dir),
+            PREVIOUS,
+            CURRENT,
+            "daemon",
+        ) {
             let _ = h.stop(1000);
         }
         let _ = mason_step_host::registry::reap_dir_by(&dir, "daemon");
@@ -1859,6 +1864,15 @@ pub(super) fn run_hosted_once(
         tracing::info!(%id, "not attaching to the host: it was started for another tree or command");
         discard_host(&hosts, id, log_dir);
     }
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, cwd);
+    let egress = project.as_ref().map(|p| {
+        let task = env
+            .iter()
+            .find(|(k, _)| k == "MASON_TASK")
+            .and_then(|(_, v)| v.parse().ok());
+        crate::sandboxing::command_egress(d, p, task, id, log_dir)
+    });
     if !dir.join("host.kv").exists() {
         // The changed-exit-scripts runner is given the scripts the coverage map selects.
         let mut env = env;
@@ -1871,19 +1885,29 @@ pub(super) fn run_hosted_once(
             }
         }
         crate::exitcov::provide(cmd, cwd, id, &mut env);
+        // The run budget is this suite's own limit, the one the watcher below kills at, not
+        // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
+        // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+            limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            cwd,
+            vec!["sh".into(), "-c".into(), cmd.to_string()],
+            &mut env,
+            egress.as_ref(),
+        )
+        .map_err(HostedErr::Other)?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec!["sh".into(), "-c".into(), cmd.to_string()],
+            cmd: argv,
             cwd: Some(cwd.to_path_buf()),
-            // The run budget is this suite's own limit, the one the watcher below kills at, not
-            // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
-                limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
@@ -2421,7 +2445,7 @@ pub(super) fn run_on_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
         tracing::warn!("baseline of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(c_repo, &wt);
@@ -4718,7 +4742,7 @@ pub(super) fn run_new_tests_at_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(&c.def, &wt) {
         tracing::warn!("negative control of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&c.project.path, &wt);

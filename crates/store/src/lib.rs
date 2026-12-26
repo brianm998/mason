@@ -884,6 +884,9 @@ struct Shared {
     /// Bumped after every write that adds an open debt or closes one, so a reader holding a
     /// copy of the open set knows whether it is still the open set.
     debt_epoch: AtomicU64,
+    /// Bumped after every write to the known-red ledger that can excuse a red (s3879), so a
+    /// batch judging one knows to read the ledger again.
+    ledger_epoch: AtomicU64,
     /// The open debts as `(id, task, scope)`, with the epoch they were read at.
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
@@ -6985,6 +6988,43 @@ impl Store {
         })
     }
 
+    /// Record the workflow files `who` approved for a task, replacing what was recorded before.
+    /// `None`: nothing is approved (there was no workflow change, or the approval was turned off).
+    pub fn set_workflow_approval(
+        &self,
+        task: u64,
+        content: Option<&str>,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (w, content) = (who.to_string(), content.map(str::to_string));
+        self.write(move |c| {
+            match &content {
+                Some(content) => c.execute(
+                    "INSERT OR REPLACE INTO workflow_approvals(task, content, by, at) VALUES (?1,?2,?3,?4)",
+                    params![task as i64, content, w, now_ms as i64],
+                )?,
+                None => c.execute(
+                    "DELETE FROM workflow_approvals WHERE task = ?1",
+                    params![task as i64],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    /// The workflow files approved for a task and who approved them.
+    pub fn workflow_approval(&self, task: u64) -> Result<Option<(String, String)>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT content, by FROM workflow_approvals WHERE task = ?1",
+                params![task as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
     /// Turn on the owner's standing approval of protected-file changes for a project (#2496).
     /// `expires_at` is a wall-clock time in ms, or `None` until the owner turns it off. A new
     /// grant replaces the one there.
@@ -9076,13 +9116,15 @@ impl Store {
             owner.to_string(),
             reason.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9106,14 +9148,16 @@ impl Store {
             reason.to_string(),
             note.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             c.execute(
                 "INSERT OR REPLACE INTO quarantine(suite, test, owner, expires_at, reason, at, source, note, last_seen_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6,'flaky',?7,?6)",
                 params![s, t, o, expires_at_ms as i64, r, now_ms as i64, n],
             )
             .map(|_| ())
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     pub fn remove_quarantine(&self, suite: &str, test: &str) -> Result<usize, StoreError> {
@@ -9141,6 +9185,12 @@ impl Store {
             })?;
             rows.collect()
         })
+    }
+
+    /// Grows with every write that adds or renews a known-red entry. A reader that kept the
+    /// value from before it read the ledger knows when to read again.
+    pub fn ledger_epoch(&self) -> u64 {
+        self.shared.ledger_epoch.load(Ordering::SeqCst)
     }
 
     /// Note that `test` was seen red at `base`, with no error recorded and the default expiry.
@@ -9188,7 +9238,7 @@ impl Store {
             first_error.to_string(),
             project.to_string(),
         );
-        self.write(move |c| {
+        let written = self.write(move |c| {
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
                  first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
@@ -9205,7 +9255,9 @@ impl Store {
                 params![s, t, now_ms as i64, src, b, expires_at.min(i64::MAX as u64) as i64, e, p],
             )
             .map(|_| true)
-        })
+        });
+        self.shared.ledger_epoch.fetch_add(1, Ordering::SeqCst);
+        written
     }
 
     /// The unexpired base-red entries for `suite`: `(test, first_error)`. What may excuse a red.

@@ -520,6 +520,25 @@ fn answer_text(words: &[String]) -> String {
     words.join(" ")
 }
 
+/// What `land-now` and `force` print: the debts recorded, if any, then what happens now.
+fn land_override_reply(r: &Value) -> String {
+    let debts: Vec<u64> = match r["debts"].as_array() {
+        Some(v) => v.iter().filter_map(Value::as_u64).collect(),
+        None => r["debt"].as_u64().into_iter().collect(),
+    };
+    let note = r["note"].as_str().unwrap_or("");
+    if debts.is_empty() {
+        return note.to_string();
+    }
+    let ids = debts
+        .iter()
+        .map(|d| format!("#{d}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let word = if debts.len() == 1 { "Debt" } else { "Debts" };
+    format!("{word} {ids} recorded. {note}")
+}
+
 fn task_id(a: &mut Args) -> u64 {
     let s = a
         .pos()
@@ -5788,11 +5807,7 @@ fn main() {
                             &format!("/tasks/{id}/{sub}"),
                             Some(&json!({"reason": reason, "batch": whole, "skip_minimum": bare})),
                         ));
-                        println!(
-                            "Debt #{} recorded. {}",
-                            r["debt"],
-                            r["note"].as_str().unwrap_or("")
-                        );
+                        println!("{}", land_override_reply(&r));
                     }
                 }
                 "refresh" => {
@@ -6017,6 +6032,22 @@ fn main() {
                         if off { "off" } else { "on" },
                         r["effect"].as_str().unwrap_or("")
                     );
+                    let covered: Vec<&str> = r["workflows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| w.as_str())
+                        .collect();
+                    if !covered.is_empty() {
+                        println!(
+                            "Workflow files approved as committed: {}",
+                            covered.join(", ")
+                        );
+                    } else if !off {
+                        println!(
+                            "No committed workflow change on its branch, so no workflow edit is approved"
+                        );
+                    }
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);

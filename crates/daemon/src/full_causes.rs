@@ -31,7 +31,7 @@ pub enum Owner {
     Open(Unit, Vec<(String, u64)>),
 }
 
-fn open_tasks(d: &Daemon, pid: ProjectId) -> Vec<Task> {
+pub(crate) fn open_tasks(d: &Daemon, pid: ProjectId) -> Vec<Task> {
     d.world().map_or_else(
         |_| vec![],
         |w| {
@@ -45,7 +45,7 @@ fn open_tasks(d: &Daemon, pid: ProjectId) -> Vec<Task> {
 }
 
 /// The open task that names the failing script or test `name`, if any.
-fn task_of_name(d: &Daemon, project: &str, open: &[Task], name: &str) -> Option<u64> {
+pub(crate) fn task_of_name(d: &Daemon, project: &str, open: &[Task], name: &str) -> Option<u64> {
     let ledger = d.store.ledger().unwrap_or_default();
     let fix = ledger
         .iter()
@@ -106,7 +106,7 @@ pub fn owner(
 
 /// The ledger suite of a failing name: the exit-script suite for a script, else the suite whose
 /// `ci_jobs` names the job it failed in, else the cargo suite.
-fn suite_of(d: &Daemon, pid: ProjectId, script: bool, jobs: &[String]) -> Option<String> {
+pub(crate) fn suite_of(d: &Daemon, pid: ProjectId, script: bool, jobs: &[String]) -> Option<String> {
     let def = d.current_def(pid);
     let exit = crate::suites::exit_suite(&def).map(|s| s.name.clone());
     if script && exit.is_some() {

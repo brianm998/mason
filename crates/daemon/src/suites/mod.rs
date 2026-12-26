@@ -49,6 +49,7 @@ mod ledger_group;
 mod narrow;
 #[cfg(test)]
 mod nextest;
+mod once;
 mod run;
 
 pub use self::confirm::*;
@@ -60,6 +61,7 @@ use self::judge::{base_ask, base_red, reason_names};
 pub use self::judge::*;
 pub use self::ledger_group::*;
 pub use self::narrow::*;
+pub(crate) use self::once::run_once;
 pub use self::run::*;
 
 /// The project of a landing batch's own run (`task` is `None`), for the drain's door (#1601).
