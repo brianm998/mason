@@ -733,7 +733,7 @@ s494.sh	e2e	-	FAILED|tests completed|UnsatisfiedLinkError	n	n	-	-
 s495.sh	e2e	-	FAILED|tests completed	n	n	-	-
 s496.sh	e2e	-	FAILED|tests completed	n	n	-	-
 s502.sh	text-lint	-	syspolicyd_max_pct	n	n	-	-
-s51.sh	e2e	-	port $DEFAULT on 127.0.0.1 is taken by ;; pid $holder ;; --port ;; daemon.toml ;; does not pick another	y	n	-	-
+s51.sh	e2e	-	port $DEFAULT on 127.0.0.1 is taken by ;; pid $holder ;; --port ;; daemon.toml ;; does not pick another	y	n	-	sources scripts/lib
 s513.sh	e2e	-	adhoc_codesign ;; SIGN_APP=1	n	n	-	-
 s52.sh	e2e	-	1 of 1 agent steps in 24 h (1 of yours not counted) ;; 1 of 1 agent steps in 24 h (3 of yours not counted) ;; filing is blocked	y	n	-	-
 s521.sh	cargo+text	-p mason-daemon --test it -- --exact landing::a_batch_that_is_not_lint_clean_is_parked_with_the_lint_in_its_note landing	name   = "lint" ;; ^\[suite.lint\]	n	n	-	-
@@ -807,7 +807,7 @@ s669.sh	e2e	names" scripts/exit/s5.sh '#!/usr/bin/env bash\n# SPDX-License-Ident
 s671.sh	text-lint	-	ere=${pass//	n	n	-	-
 s672.sh	e2e	-	tileShowsCurrentTask ;; tileShowsCurrentTask ;; tileShowsCurrentTask ;; tileShowsCurrentTask	n	n	-	-
 s673.sh	e2e	-	\	n	n	-	-
-s675.sh	e2e	-p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675: build failed"; exit 1; } ;; -p mason-daemon --test it a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on >"$out" 2>&1 & ;; -p mason-daemon --test it a_failed_takeover_lets_landing_resume >"$out" 2>&1 || { echo "s675: the second test (a_failed_	/deps/it-	y	n	-	-
+s675.sh	e2e	-p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675: build failed"; exit 1; } ;; -p mason-daemon --test it a_held_world_waits_to_be_killed >"$out" 2>&1 & ;; -p mason-daemon --test it a_failed_takeover_lets_landing_resume >"$out" 2>&1 || { echo "s675: the second test (a_failed_	/deps/it-	y	n	-	sources scripts/lib
 s677.sh	e2e	-	-	n	n	-	-
 s679.sh	wrapper	-	0620 ;; 0649 ;; 0630 ;; s627	n	n	-	-
 s68.sh	e2e	-	$1 ;; ^note ;; ^note  project plain: issues on acme/plain are not imported; see docs/self-hosting.md$ ;; issues on o/r ;; ^FAIL ;; plain.*issues ;; no tracker ;; nothing is imported from its issues until a \[tracker\] section is added to $root/c/projects/plain.toml	y	n	-	-

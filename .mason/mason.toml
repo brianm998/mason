@@ -65,7 +65,10 @@ ci_jobs = ["test (ubuntu-latest, *)"]
 # The whole suite takes 22-35 min (landing.toml) and the 1800 s default killed it at 30 on a busy
 # machine, seven times in b387-b418 (s702, decision 0695). The per-task narrowed runs are far
 # shorter and are not affected in practice; a run that hangs still ends here.
-timeout = "60m"
+# 60m until 2026-12-26: with every run on the coordinator and one node, runs share the machine-wide
+# test world slots, and 31 runs in two days were stopped at 60 min while tests were still passing.
+# 90 min matches what an agent's own check gets (the project's `test_timeout_s`).
+timeout = "90m"
 build = "{project_test} --no-run && bash \"${MASON_GATES:-.}/scripts/build-test-helpers.sh\" --workspace"
 # Per-test times (s634, decision 0627): libtest's `--report-time` ends each result line in
 # `<1.234s>`. Stable libtest accepts it only with RUSTC_BOOTSTRAP=1 in the test process's own
@@ -269,6 +272,9 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # its budget allows (decision 2809, amending 2200); with no fresh map it runs only the own ones.
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
+# A task's testing level changes the test step (decisions 3116 and 3693): at `full` this suite is
+# not narrowed to the own and red scripts and takes the coverage selection above; below `medium`
+# it does not run unless it was red in an earlier test step.
 timeout = "90m"
 command = '''bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the

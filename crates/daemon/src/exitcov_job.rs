@@ -1322,13 +1322,31 @@ pub fn pass(d: &std::sync::Arc<crate::daemon::Daemon>, asked: bool) {
             }),
         );
         d.broker.lease_set_class(id, mason_scheduler::Class::Maintenance);
-        // Full `gha` pool: the lease (WAVE units, not flexible) waits in the broker's queue and
-        // keeps its place; after a bounded wait it ranks ahead of task work.
-        let granted = crate::covmap::await_runners(d, id, &dir, "exit-script coverage map", WAVE as u32, &|| {
-            git::run(&p.path, &["rev-parse", &p.base_ref()])
-                .map(|t| t.trim() != tip)
-                .unwrap_or(false)
-        });
+        // Full pool: the lease (WAVE units, not flexible) waits in the broker's queue and keeps
+        // its place; after a bounded wait it asks for one unit, ahead of task steps.
+        let mut granted = crate::covmap::await_runners(
+            d,
+            id,
+            &dir,
+            "exit-script coverage map",
+            WAVE as u32,
+        );
+        // The base may have moved while this waited: map the tip current now.
+        let mut tip = tip;
+        if granted {
+            if let Ok(t) = git::run(&p.path, &["rev-parse", &p.base_ref()]) {
+                let t = t.trim();
+                // A plan is of one tip: without it the daily bound holds again.
+                granted = t == tip
+                    || load_plan(&dir, t).is_some()
+                    || spent(&dir, now_secs()) + SHARD_OVERHEAD_SECS
+                        < day_limit_secs(&d.cfg.config_dir);
+                tip = t.to_string();
+            }
+            if !granted {
+                crate::covmap::clear_wait(&dir);
+            }
+        }
         if granted {
             let mut st = load_state(&dir);
             st.started(now_secs());

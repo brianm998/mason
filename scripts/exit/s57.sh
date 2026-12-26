@@ -21,6 +21,10 @@ stop_daemon() {
 }
 cleanup() { stop_daemon; rm -rf "$root"; }
 trap cleanup EXIT
+# The daemon reads the account's model catalogue from CODEX_HOME (else ~/.codex) and picks a
+# model from it, which adds the -m these lines must not carry. An empty one: no catalogue, as on CI.
+export CODEX_HOME="$root/codex-home"
+mkdir -p "$CODEX_HOME"
 cargo build -q --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 owner=${USER:-owner}
