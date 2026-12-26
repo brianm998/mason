@@ -306,6 +306,10 @@ final class TaskGraphMotionTests: XCTestCase {
             }
         }
         check(.s, vertical: false)
+        // The cards are culled to what is in view there, so the far end is not built.
+        GraphCardBuilds.n = 0
+        m.taskGraph?.nodes[slot].title = "changed, in view"
+        wait(h, "the card at the origin is built") { GraphCardBuilds.n > 0 }
         m.toggleTaskGraphVertical()
         check(.s, vertical: true)
         // Upright, the graph is as tall as the room left for it, and scrolls itself.

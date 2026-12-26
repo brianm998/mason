@@ -511,7 +511,8 @@ struct GraphScroller: View {
     @Environment(\.motion) private var motion
     private static let space = "graph-scroll"
     @State private var placed = false
-    @State private var nearOrigin: String?
+    /// The slot nearest the scroll origin, and the layout it was read in.
+    @State private var origin: (slot: Int, shape: Shape)?
     /// The loaded window of the canvas: moves only when the viewport leaves it, so a scroll does
     /// not rebuild the canvas on every frame.
     @State private var loaded: LoadedWindow?
@@ -536,13 +537,15 @@ struct GraphScroller: View {
                         Color.clear.preference(key: GraphScrollOffsetKey.self, value: p.frame(in: .named(Self.space)).origin)
                     })
                     .onGeometryChange(for: Viewport.self) { proxy in
-                        // The viewport in canvas coordinates.
-                        let content = proxy.frame(in: .scrollView)
-                        let view = proxy.bounds(of: .scrollView) ?? .zero
-                        return Viewport(rect: CGRect(x: view.minX - content.minX, y: view.minY - content.minY,
-                                                     width: view.width, height: view.height), shape: shape)
+                        // The viewport in canvas coordinates: `bounds(of:)` already answers in them.
+                        Viewport(rect: proxy.bounds(of: .scrollView) ?? .zero, shape: shape)
                     } action: { view in
                         guard view.rect.width > 0, view.rect.height > 0 else { return }
+                        // A new layout's first offsets say nothing until `keep` has put the slot back.
+                        if origin == nil || origin?.shape == view.shape {
+                            let along = view.shape.vertical ? view.rect.minY : view.rect.minX
+                            origin = (g.slot(atOrigin: along), view.shape)
+                        }
                         if let l = loaded, l.shape == view.shape, l.rect.contains(view.rect) { return }
                         loaded = LoadedWindow(rect: view.rect.insetBy(dx: -TaskGraphCanvas.cullMargin, dy: -TaskGraphCanvas.cullMargin),
                                               shape: view.shape)
@@ -564,7 +567,6 @@ struct GraphScroller: View {
                 TaskGraphPinnedLayers(model: model, graph: graph, size: size, vertical: vertical, scroll: scroll,
                                       openLanded: openLanded)
             }
-            .scrollPosition(id: $nearOrigin, anchor: vertical ? .top : .leading)
             .simultaneousGesture(MagnifyGesture().onEnded { v in
                 guard pinch, let model else { return }
                 let n = TaskGraphPinch.steps(scale: Double(v.magnification))
@@ -578,7 +580,7 @@ struct GraphScroller: View {
                 placed = true
                 proxy.scrollTo("graph-slot-\(s)", anchor: vertical ? .top : .leading)
             }
-            .onChange(of: shape) { _, new in keep(proxy, vertical: new.vertical) }
+            .onChange(of: shape) { _, new in keep(proxy, shape: new) }
         }
     }
 
@@ -590,10 +592,15 @@ struct GraphScroller: View {
     }
 
     /// Brings the remembered slot back to the origin, moving with the cards.
-    private func keep(_ proxy: ScrollViewProxy, vertical: Bool) {
-        guard let id = nearOrigin else { return }
-        motion.run(motion.move(count: graph.nodes.count)) {
-            proxy.scrollTo(id, anchor: vertical ? .top : .leading)
+    private func keep(_ proxy: ScrollViewProxy, shape: Shape) {
+        guard let slot = origin?.slot else { return }
+        let animation = motion.move(count: graph.nodes.count)
+        // On the next turn, once the new layout is in place.
+        DispatchQueue.main.async {
+            origin = (slot, shape)
+            motion.run(animation) {
+                proxy.scrollTo("graph-slot-\(slot)", anchor: shape.vertical ? .top : .leading)
+            }
         }
     }
 }
