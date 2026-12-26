@@ -3320,6 +3320,23 @@ impl SubmitGate {
     }
 }
 
+/// A `rerun` template filled with the filters of a `tests` call. `--exact` stays only when each
+/// is a full test path (#3846): with it a bare name or a `module::` prefix runs no test.
+fn named_command(template: &str, filters: &[String], wt: &Path) -> String {
+    let mut template = template.to_string();
+    let mut filters = filters.to_vec();
+    if template.contains("--exact ") {
+        let u = crate::filtercheck::universe(wt);
+        let (exact, names) = crate::filtercheck::for_exact(&filters, &u);
+        if !exact {
+            template = template.replace("--exact ", "");
+        }
+        filters = names;
+    }
+    let words: Vec<String> = filters.iter().map(|n| shell_word(n)).collect();
+    template.replace("{tests}", &words.join(" "))
+}
+
 /// Wrap `inner` so a `submit_change` that passes it is also checked by the daemon (#1670).
 fn submit_gated(inner: Validator, gate: SubmitGate) -> Validator {
     Box::new(move |tool, args| {
@@ -3992,15 +4009,7 @@ impl TestChecks {
                     }
                     if let (false, Some(t)) = (scope.tests.is_empty(), &suite.rerun) {
                         small = true;
-                        suite.command = t.replace(
-                            "{tests}",
-                            &scope
-                                .tests
-                                .iter()
-                                .map(|n| shell_word(n))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        );
+                        suite.command = named_command(t, &scope.tests, &self.wt);
                         narrowed.push(format!(
                             "{name}: only tests matching {}",
                             scope.tests.join(", ")
