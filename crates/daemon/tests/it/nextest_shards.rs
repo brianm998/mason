@@ -300,3 +300,78 @@ fn thousands_of_names_fit_the_argument_limit() {
     let line = plan(&[]);
     assert!(line.starts_with("cargo nextest run ") && line.len() < 1024, "{line}");
 }
+
+/// The installer unpacks only an archive whose SHA-256 is the pinned one. A stand-in `curl`
+/// downloads a fake release; the second run, with its digest pinned, shows the first was refused
+/// for the digest alone.
+#[test]
+fn a_nextest_archive_with_a_wrong_digest_installs_nothing() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install-nextest.sh");
+    let d = tempfile::tempdir().unwrap();
+    let release = d.path().join("release");
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(release.join("cargo-nextest"), "#!/bin/sh\necho fake\n").unwrap();
+    std::fs::set_permissions(
+        release.join("cargo-nextest"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let archive = d.path().join("fake.tar.gz");
+    let packed = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&release)
+        .arg("cargo-nextest")
+        .status()
+        .unwrap();
+    assert!(packed.success());
+    let bin = d.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("curl"),
+        format!(
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && cp '{}' \"$2\"; shift; done\n",
+            archive.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let home = d.path().join("cargo-home");
+    let install = |script: &Path| {
+        Command::new("bash")
+            .arg(script)
+            .env("PATH", &path)
+            .env("CARGO_HOME", &home)
+            .output()
+            .unwrap()
+    };
+
+    let out = install(&script);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("SHA-256 mismatch") && err.contains("nothing installed"), "{err}");
+    assert!(!home.join("bin/cargo-nextest").exists(), "{err}");
+
+    let digest = Command::new("python3")
+        .args(["-I", "-c"])
+        .arg("import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    let digest = String::from_utf8(digest.stdout).unwrap().trim().to_string();
+    let pinned: String = std::fs::read_to_string(&script)
+        .unwrap()
+        .lines()
+        .map(|l| match l.split_once("=\"") {
+            Some((name, _)) if name.starts_with("sha_") => format!("{name}=\"{digest}\"\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect();
+    let repinned = d.path().join("install-nextest.sh");
+    std::fs::write(&repinned, pinned).unwrap();
+    let out = install(&repinned);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(home.join("bin/cargo-nextest").exists());
+}
