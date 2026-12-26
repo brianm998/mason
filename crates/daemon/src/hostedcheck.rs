@@ -871,7 +871,7 @@ pub fn where_ran(d: &Arc<Daemon>, spec: &CheckSpec) -> String {
         rm::Executor::Node { nid, .. }
             if crate::place::wait_for(&nid) == Some(crate::place::AWAITS_APPROVAL) =>
         {
-            crate::place::WAITS_FOR_WORKFLOW_APPROVAL.to_string()
+            crate::place::waits_for_workflow_approval(spec.place.as_ref().and_then(|(t, _)| t.map(|t| t.0)))
         }
         rm::Executor::Node { name, .. } if name.is_empty() => "on a node".to_string(),
         rm::Executor::Node { nid, name } => {

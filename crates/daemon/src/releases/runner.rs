@@ -456,7 +456,7 @@ pub(super) fn step_reason(r: &BuildRecord, s: &ReleaseStep) -> String {
 }
 
 /// `12 h`, `90 min` as `1 h 30 min`, `45 min`.
-fn span_of(minutes: u32) -> String {
+pub(super) fn span_of(minutes: u32) -> String {
     match (minutes / 60, minutes % 60) {
         (0, m) => format!("{m} min"),
         (h, 0) => format!("{h} h"),
@@ -547,7 +547,7 @@ fn steps_of(r: &BuildRecord) -> Vec<(String, Done)> {
         .collect()
 }
 
-fn run_of<'a>(r: &'a BuildRecord, step: &str) -> Option<&'a ReleaseProviderRun> {
+pub(super) fn run_of<'a>(r: &'a BuildRecord, step: &str) -> Option<&'a ReleaseProviderRun> {
     r.runs.iter().rev().find(|x| x.step == step)
 }
 
