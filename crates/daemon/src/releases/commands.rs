@@ -893,6 +893,18 @@ impl Follow {
         let key = (self.job.project.0, self.job.train.name.clone());
         note_end(d, &key, kind, self.build, res);
     }
+
+    /// [`Follow::run`] on a thread of its own. A panic there is reported, and the lock is
+    /// released on unwind, so the build can be taken over again.
+    fn spawn(self, d: &Arc<Daemon>, kind: &'static str) -> std::io::Result<()> {
+        let d = d.clone();
+        std::thread::Builder::new()
+            .name("release-follow".into())
+            .spawn(move || {
+                crate::bg::guarded(&d, "following a release build", || {}, || self.run(&d, kind))
+            })
+            .map(drop)
+    }
 }
 
 /// Take over the unfinished build `r`, for `watch` and for the daemon's start. `None`: its lock
@@ -932,12 +944,8 @@ impl super::lost::Probe for Watched<'_> {
             Ok(None) => return Followed::Held,
             Err(e) => return Followed::Cannot(e.reason),
         };
-        let d = self.0.clone();
-        match std::thread::Builder::new()
-            .name("release-follow".into())
-            .spawn(move || f.run(&d, "watchdog"))
-        {
-            Ok(_) => Followed::Started,
+        match f.spawn(self.0, "watchdog") {
+            Ok(()) => Followed::Started,
             Err(e) => Followed::Cannot(e.to_string()),
         }
     }
@@ -997,11 +1005,7 @@ pub fn spawn_resume(d: &Arc<Daemon>) {
                     }
                 };
                 tracing::info!(train = %r.train, build = r.build, "following the release build");
-                let d2 = d.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("release-follow".into())
-                    .spawn(move || f.run(&d2, "resume"));
-                if let Err(e) = spawned {
+                if let Err(e) = f.spawn(&d, "resume") {
                     tracing::warn!("cannot follow the release build: {e}");
                 }
             }
