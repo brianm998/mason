@@ -1634,15 +1634,25 @@ async fn approve_protected(
         .and_then(|b| b["on"].as_bool())
         .unwrap_or(true);
     let d2 = d.clone();
-    let effect = d
+    let (effect, workflows) = d
         .pool
         .run(move || {
-            crate::selfguard::set_protected_approval(&d2, TaskId(id), on, &who)
-                .map_err(|(c, m)| fail(code(c), m))
+            let effect = crate::selfguard::set_protected_approval(&d2, TaskId(id), on, &who)
+                .map_err(|(c, m)| fail(code(c), m))?;
+            // The workflow files the approval covers, to say so to the person who gave it.
+            let covered = d2.store.workflow_approval(id).ok().flatten();
+            let workflows: Vec<String> = covered
+                .iter()
+                .flat_map(|(content, _)| content.lines())
+                .filter_map(|l| l.rsplit(' ').next().map(str::to_string))
+                .collect();
+            Ok((effect, workflows))
         })
         .await
         .map_err(pool_err)??;
-    Ok(Json(json!({"ok": true, "on": on, "effect": effect})))
+    Ok(Json(
+        json!({"ok": true, "on": on, "effect": effect, "workflows": workflows}),
+    ))
 }
 
 /// The owner waives the weakening refusal for the branch's current diff (#1600).
