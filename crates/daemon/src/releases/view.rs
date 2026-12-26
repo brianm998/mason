@@ -8,6 +8,7 @@
 
 use super::accounting::{ProjectSnap, Snap};
 use super::downloads::{Numbers, TagNumbers, TrainNumbers};
+use super::lost::Warning;
 use mason_core::*;
 use mason_engine::World;
 use mason_protocol as pb;
@@ -173,6 +174,54 @@ fn failure_view(w: &World, r: &BuildRecord) -> pb::ReleaseFailure {
         uploaded,
         not_uploaded,
         not_known,
+    }
+}
+
+/// Put the watchdog's warnings (task 3759) on the trains of `v`, and of its per-project
+/// entries. A train with no failure shows the warning where a failure goes, in the warning
+/// colour; one with a failure says it under `problem`. A train whose only open builds are lost
+/// is not said to be running.
+pub fn add_warnings(v: &mut pb::ReleasesView, w: &World, warnings: &[Warning]) {
+    for p in &mut v.projects {
+        add_warnings(p, w, warnings);
+    }
+    let Some(project) = w.projects.values().find(|p| p.name == v.project) else {
+        return;
+    };
+    let pid = project.id;
+    for t in &mut v.trains {
+        let mine = warnings
+            .iter()
+            .filter(|x| x.project == pid && x.train == t.name);
+        let Some(x) = mine.clone().max_by_key(|x| x.id) else {
+            continue;
+        };
+        let Some(r) = w.releases.get(&x.id) else {
+            continue;
+        };
+        let running = w.releases.values().any(|r| {
+            r.project == pid
+                && r.train == t.name
+                && open(r)
+                && !mine.clone().any(|x| x.lost && x.id == r.id)
+        });
+        if !running && t.phase == "running" {
+            t.phase = "idle".into();
+        }
+        if t.failure.is_none() {
+            t.outlook = x.line.clone();
+            t.failure = Some(pb::ReleaseFailure {
+                build: Some(rref(r)),
+                outcome: ReleaseOutcome::Unconfirmed.name().into(),
+                line: x.line.clone(),
+                reason: x.detail.clone(),
+                ..Default::default()
+            });
+        } else if t.problem.is_empty() {
+            t.problem = x.line.clone();
+        } else {
+            t.problem = format!("{}; {}", t.problem, x.line);
+        }
     }
 }
 

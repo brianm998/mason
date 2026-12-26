@@ -8,6 +8,10 @@
 //!   and that executed it writes (a known-red rerun, a post-landing run, a full test);
 //! - a job whose log names no test: a later green of the same job in a run of the base branch.
 //!
+//! A known-red rerun made on this Mac writes no `test_greens` row, so it also leaves the names
+//! it ran and passed, with the commit, for this card alone ([`note_ledger_passes`]). Nothing
+//! else reads them: they are no evidence for landing, a test step or a debt.
+//!
 //! When a fix lands and a test it covers has no such result and no known-red entry, one is
 //! entered, so the known-red rerun runs it once on the tip.
 //!
@@ -29,6 +33,7 @@ use mason_core::full_causes::Unit;
 use mason_core::full_test as full;
 use mason_core::{LandedOutcome, ProjectId, State, TaskId};
 use mason_landing::git;
+use mason_store::Store;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -41,6 +46,49 @@ const CHECK_MS: u64 = 60_000;
 
 /// How many runs' jobs one look may ask the CI host for.
 const RUN_FETCHES: usize = 5;
+
+/// How many commits are kept per test: two reruns may end out of order.
+const PASSES_KEPT: usize = 4;
+
+/// The commits each test passed on in a known-red rerun, newest last.
+type Passes = BTreeMap<String, Vec<String>>;
+
+fn passes_key(project: &str) -> String {
+    format!("ledger_passes:{project}")
+}
+
+/// Keep that a known-red rerun ran `names` on `commit` and they passed, for the card of a red
+/// full run. Kept in the store, so a restart before the card's next look loses nothing.
+pub(crate) fn note_ledger_passes(store: &Store, project: &str, commit: &str, names: &[String]) {
+    if names.is_empty() {
+        return;
+    }
+    let (commit, names) = (commit.to_string(), names.to_vec());
+    let kept = store.edit_meta(&passes_key(project), move |old| {
+        let mut all: Passes = old
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for n in names {
+            let at = all.entry(n).or_default();
+            at.retain(|c| *c != commit);
+            at.push(commit.clone());
+            let over = at.len().saturating_sub(PASSES_KEPT);
+            at.drain(..over);
+        }
+        serde_json::to_string(&all).ok()
+    });
+    if let Err(e) = kept {
+        tracing::warn!(project, "rerun passes not kept: {e}");
+    }
+}
+
+fn ledger_passes(store: &Store, project: &str) -> Option<Passes> {
+    let text = store.meta(&passes_key(project)).ok()?;
+    Some(
+        text.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default(),
+    )
+}
 
 /// What is kept between looks, for the full run at `url`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -174,6 +222,8 @@ struct Look<'a> {
     later: Vec<(String, String)>,
     /// `(commit, merged task)` of the range.
     merges: Vec<(String, u64)>,
+    /// Every commit of the range.
+    range: BTreeSet<String>,
     holds: BTreeMap<(String, String), bool>,
 }
 
@@ -325,12 +375,14 @@ fn look(
                 .collect(),
         )
     };
+    let all_commits = lines(&["log", "--format=%H%x09%s", &range])?;
     let mut look = Look {
         d,
         project: cfg.id.clone(),
         repo: cfg.path.clone(),
         later: lines(&["log", "--first-parent", "--format=%H%x09%T", &range])?,
-        merges: lines(&["log", "--format=%H%x09%s", &range])?
+        range: all_commits.iter().map(|(c, _)| c.clone()).collect(),
+        merges: all_commits
             .into_iter()
             .filter_map(|(c, s)| Some((c, merged_task(cfg, &s)?)))
             .collect(),
@@ -348,6 +400,7 @@ fn look(
         .map(|(x, _)| x.name.clone())
         .collect();
     let greens = d.store.green_rows_of(&cfg.id, &names).ok()?;
+    let reruns = ledger_passes(&d.store, &cfg.id)?;
     read_jobs(src, runs, f, &mut look, &open, p);
 
     let mut rerun = false;
@@ -359,10 +412,15 @@ fn look(
                 .filter(|(_, n)| *n == x.name)
                 .map(|(t, _)| t.as_str())
                 .collect();
+            // A rerun's commit was the base's tip then; a later merge may have left it off
+            // the first-parent line, so it is looked up in the whole range.
+            let rerun = reruns.get(&x.name).into_iter().flatten();
             look.later
                 .iter()
                 .filter(|(_, t)| trees.contains(t.as_str()))
-                .map(|(c, _)| c.clone())
+                .map(|(c, _)| c)
+                .chain(rerun.filter(|c| look.range.contains(*c)))
+                .cloned()
                 .collect()
         } else {
             runs.iter()

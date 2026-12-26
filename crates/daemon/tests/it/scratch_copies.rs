@@ -28,12 +28,25 @@ fn a_copied_world_names_its_own_directories_and_is_whole() {
         sh(&s.origin, &["fsck", "--strict"]);
         assert!(fetched_already(&s.repo, &s.origin));
         assert_eq!(s.origin_log(), ["init"]);
+        // Tests write their own hooks here; git's inert examples are not copied.
+        for hooks in [s.origin.join("hooks"), s.repo.join(".git/hooks")] {
+            let names: Vec<_> = std::fs::read_dir(&hooks).unwrap().collect();
+            assert!(names.is_empty(), "{}: {names:?}", hooks.display());
+        }
     }
     a.push_files(&[("only.txt", "a\n")], "in a");
     assert_eq!(a.origin_log(), ["in a", "init"]);
     assert_eq!(b.origin_log(), ["init"]);
     // Behind now, so a fetch would move a ref and is not skipped.
     assert!(!fetched_already(&a.repo, &a.origin));
+}
+
+#[test]
+fn test_worlds_stores_do_not_sync_to_disk() {
+    let s = world();
+    assert!(s.config().relaxed_store_sync, "in-process daemons");
+    let d = s.start();
+    assert_eq!(d.store.synchronous().unwrap(), 0, "OFF");
 }
 
 #[test]
