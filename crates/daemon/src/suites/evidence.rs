@@ -1154,6 +1154,17 @@ pub(super) fn reopened(tests: &[String], run: &SuiteRun) -> Vec<String> {
         .collect()
 }
 
+/// The tests of `asked` this run executed itself and passed: not one credited from another run.
+fn ran_and_passed(asked: &[String], results: &Results) -> Vec<String> {
+    results
+        .cases
+        .iter()
+        .filter(|c| c.status == mason_testing::Status::Pass && !c.credited)
+        .filter(|c| asked.contains(&c.name))
+        .map(|c| c.name.clone())
+        .collect()
+}
+
 /// The test-wait floor, in seconds, of a `~ledger` re-run (#1380): its tests are expected to
 /// fail, and one that waits for something that never comes would sit out the whole floor of an
 /// ordinary run. `MASON_LEDGER_MIN_WAIT_S` in the daemon's environment overrides it.
@@ -1413,6 +1424,16 @@ fn ledger_run_tasks(
                 }
             }
             rounds += 1;
+            // For the card of a red full run only, and before any entry is lifted: a run on
+            // this Mac writes no green.
+            if let (true, SuiteRun::Done { results: Some(res), .. }) = (ran, &r) {
+                crate::full_settled::note_ledger_passes(
+                    &d.store,
+                    &p.id,
+                    &tip,
+                    &ran_and_passed(&remaining, res),
+                );
+            }
             if let (true, SuiteRun::Product { failing, .. }) =
                 (is_exit_runner(suite) && rounds < LEDGER_CONTINUE_ROUNDS, &r)
             {
@@ -1429,6 +1450,15 @@ fn ledger_run_tasks(
                             .into_iter()
                             .partition(|t| ran_red.iter().any(|f| exit_id(f) == exit_id(t)));
                         if !passed.is_empty() {
+                            // A script the checkout does not hold did not run.
+                            let held: Vec<String> = passed
+                                .iter()
+                                .filter(|t| {
+                                    wt.join(format!("scripts/exit/{}.sh", exit_id(t))).is_file()
+                                })
+                                .cloned()
+                                .collect();
+                            crate::full_settled::note_ledger_passes(&d.store, &p.id, &tip, &held);
                             let _ = d.store.ledger_lift(&name, &passed);
                         }
                         early_red.extend(red);

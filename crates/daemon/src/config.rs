@@ -141,6 +141,9 @@ pub struct DaemonConfig {
     /// behaviour before #731). Off in production; tests that file several tasks one after the
     /// other and expect one batch turn it on.
     pub landing_window_always: bool,
+    /// Do not sync the store's commits to disk. For test worlds: read only by a build with the
+    /// `test-config` feature.
+    pub relaxed_store_sync: bool,
     /// How often a task waiting because the base is red the same way looks at whether the base
     /// branch has moved (s246).
     pub base_red_poll: Duration,
@@ -2168,6 +2171,7 @@ impl DaemonConfig {
             network_suite_hold: Duration::from_secs(600),
             network_agent_hold: Duration::from_secs(1800),
             landing_window_always: false,
+            relaxed_store_sync: false,
             base_red_poll: Duration::from_secs(60),
             auto_retry_delays: vec![
                 Duration::from_secs(120),
