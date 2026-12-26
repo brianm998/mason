@@ -7103,6 +7103,7 @@ fn weakening_check(c: &Ctx, s: &crate::config::SelfCfg, note_file: PathBuf) -> W
                 &change.files,
                 &change.diff,
                 head,
+                &change.range,
                 model.as_deref(),
             );
             if let crate::trustreview::Judged::Approved(r) = &judged {

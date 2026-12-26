@@ -7754,6 +7754,8 @@ impl Runner {
                     &changed,
                     diff,
                     &head,
+                    // The merge commit of the resolution, against the head before it.
+                    "HEAD^1..HEAD",
                     cfg.review_model.as_deref(),
                 ) {
                     crate::trustreview::Judged::Approved(r) => {
@@ -17930,7 +17932,7 @@ impl Runner {
                 .self_cfg
                 .as_ref()
                 .and_then(|c| c.review_model.as_deref());
-            match crate::trustreview::judge(&subject, found, &change.files, &change.diff, head, model) {
+            match crate::trustreview::judge(&subject, found, &change.files, &change.diff, head, &change.range, model) {
                 crate::trustreview::Judged::Approved(_) => Ok(()),
                 crate::trustreview::Judged::Refused(text)
                 | crate::trustreview::Judged::Unavailable(text) => {
@@ -18170,6 +18172,7 @@ impl Runner {
                 &change.files,
                 &change.diff,
                 head,
+                &change.range,
                 cfg.review_model.as_deref(),
             ) {
                 crate::trustreview::Judged::Approved(_) => Ok(()),
