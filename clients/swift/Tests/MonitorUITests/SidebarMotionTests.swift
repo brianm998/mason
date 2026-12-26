@@ -144,6 +144,26 @@ final class SidebarMotionTests: XCTestCase {
         XCTAssertNil(step(), "the other project's first sidebar")
     }
 
+    func testReleaseTrainsLeaveTheCardGridsEpochAlone() {
+        let m = model()
+        m.scheduleResubscribe = { _ in }
+        func trains(_ name: String) {
+            var s = Mason_V1_ServerMessage()
+            s.view.view.releases.trains = [.with { $0.name = name }]
+            m.apply(s)
+        }
+        let start = (m.sidebarListEpoch, m.sidebarEpoch)
+        trains("a")
+        let first = m.sidebarListEpoch
+        XCTAssertNotEqual(first, start.0, "the first trains")
+        trains("b")
+        XCTAssertEqual(m.sidebarListEpoch, first, "an ordinary push")
+        m.visible = false
+        trains("c")
+        XCTAssertNotEqual(m.sidebarListEpoch, first, "while hidden")
+        XCTAssertEqual(m.sidebarEpoch, start.1)
+    }
+
     func testMovedCountsReorderedEntriesAndTooManyPlaceAtOnce() {
         XCTAssertEqual(SidebarMotionMemory.moved(from: ["a", "b", "c"], to: ["x", "a", "b", "c"]), 0)
         XCTAssertEqual(SidebarMotionMemory.moved(from: ["a", "b", "c"], to: ["c", "a", "b"]), 1)

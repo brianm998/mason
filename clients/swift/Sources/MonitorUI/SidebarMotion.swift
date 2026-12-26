@@ -13,7 +13,7 @@ struct SidebarMotionInput: Equatable {
     var search: String
     var searching: Bool
     var project: String
-    /// `MonitorModel.sidebarEpoch`.
+    /// `MonitorModel.sidebarListEpoch`.
     var epoch: UInt64
 }
 
@@ -25,7 +25,7 @@ extension SidebarMotionInput {
             ids: entries.map(\.id),
             open: Dictionary(sections.map { ($0.state, model.isExpanded($0)) }, uniquingKeysWith: { a, _ in a }),
             search: model.search.text, searching: model.search.isActive,
-            project: model.project, epoch: model.sidebarEpoch)
+            project: model.project, epoch: model.sidebarListEpoch)
     }
 
     /// The iPhone's Tasks tab: a header per section shown, then its rows while it is open or
@@ -42,7 +42,7 @@ extension SidebarMotionInput {
         }
         self.init(
             ids: ids, open: open, search: query, searching: !query.isEmpty,
-            project: model.project, epoch: model.sidebarEpoch)
+            project: model.project, epoch: model.sidebarListEpoch)
     }
 }
 
