@@ -72,10 +72,7 @@ fn world(task_text: &str) -> (Scratch, Arc<Daemon>, String) {
 
 fn tip(d: &Arc<Daemon>) -> String {
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 fn tree_of(d: &Arc<Daemon>, rev: &str) -> String {

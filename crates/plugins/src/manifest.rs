@@ -16,6 +16,9 @@
 //! `adapter:tracker:<name>`, `adapter:host:<name>`, `adapter:ci:<name>`,
 //! `adapter:agent:<name>` (recorded, not yet run), `parser:<name>` and
 //! `environment:<name>`. A protocol 1 or 2 manifest that lists one is refused.
+//!
+//! `needs = ["env:NAME"]` names the variables of the daemon's environment the extension
+//! gets beside the allow-list; the owner approves them with the folder's hash.
 
 use serde_json::Value;
 use toml_edit::DocumentMut;
@@ -30,6 +33,7 @@ const KEYS: &[&str] = &[
     "run",
     "config_schema",
     "categories",
+    "needs",
 ];
 /// The categories a plugin step may sit in.
 /// The adapter kinds a plugin may provide. `agent` is accepted in a manifest but nothing
@@ -53,6 +57,8 @@ pub struct Manifest {
     /// File name of the JSON Schema for the step's settings, if any.
     pub config_schema: Option<String>,
     pub categories: Vec<String>,
+    /// The `env:NAME` entries, as written.
+    pub needs: Vec<String>,
 }
 
 impl Manifest {
@@ -90,6 +96,16 @@ fn valid_name(s: &str) -> bool {
         && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
+/// `env:NAME`, with a variable name that is not one of MASON's own.
+fn valid_env_need(s: &str) -> bool {
+    s.strip_prefix("env:").is_some_and(|n| {
+        n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !n.starts_with("MASON_")
+            && s.len() <= 100
+    })
+}
+
 /// Read a manifest. `Err` lists every problem.
 pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
     let doc: DocumentMut = text
@@ -106,6 +122,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
         run: vec![],
         config_schema: None,
         categories: vec!["developing".into(), "testing".into()],
+        needs: vec![],
     };
     let mut provides_seen = false;
     let mut extras: Vec<String> = vec![];
@@ -171,6 +188,20 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, Vec<String>> {
                     m.categories = cats;
                 }
                 None => bad.push("`categories` must be a list of strings".into()),
+            },
+            "needs" => match v.as_array() {
+                Some(a) => {
+                    for x in a.iter() {
+                        match x.as_str() {
+                            Some(n) if valid_env_need(n) => m.needs.push(n.to_string()),
+                            _ => bad.push(format!(
+                                "`needs` holds {}; each must be \"env:<NAME>\", a variable name not starting with MASON_",
+                                x.to_string().trim()
+                            )),
+                        }
+                    }
+                }
+                None => bad.push("`needs` must be a list of strings".into()),
             },
             "provides" => {
                 provides_seen = true;
@@ -353,6 +384,29 @@ categories = ["testing"]
             "[\"parser:a\", \"parser:a\"]",
         );
         assert!(parse_manifest(&two).is_err());
+    }
+
+    #[test]
+    fn an_env_need_is_read_and_checked() {
+        assert!(parse_manifest(OK).unwrap().needs.is_empty());
+        let with = |n: &str| parse_manifest(&format!("{OK}needs = {n}\n"));
+        let m = with(r#"["env:JIRA_TOKEN", "env:_x1"]"#).unwrap();
+        assert_eq!(m.needs, ["env:JIRA_TOKEN", "env:_x1"]);
+        for bad in [
+            "cargo",
+            "env:",
+            "env:1A",
+            "env:A-B",
+            "env:A=B",
+            "env:MASON_TASK",
+        ] {
+            let e = with(&format!("[\"{bad}\"]")).unwrap_err();
+            assert!(e[0].contains(bad), "{bad}: {e:?}");
+        }
+        for bad in ["\"env:A\"", "[1]"] {
+            let e = with(bad).unwrap_err();
+            assert!(e[0].contains("`needs`"), "{bad}: {e:?}");
+        }
     }
 
     #[test]
