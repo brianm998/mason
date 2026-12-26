@@ -884,7 +884,7 @@ s816.sh	e2e	-	mode = "local" ;; runs on: GitHub (task choice)	y	n	-	-
 s819.sh	e2e	-p mason-daemon --test it placement_monitors	-	y	n	-	-
 s82.sh	e2e	-	-	y	n	-	-
 s83.sh	e2e	-	$dir ;; host lost .develop. \(.*\): host pid [0-9]+ gone at [0-9:]+, killed by signal 9, no exit record ;; --resume	y	n	-	-
-s84.sh	e2e	-	the step ran out of time	y	y:200	-	-
+s84.sh	e2e	-	the step ran out of time ;; the step ran out of time	y	y:200	-	-
 s840.sh	e2e	-	-	n	n	-	calls repo gate: bash scripts/check-exit-guards.sh
 s841.sh	e2e	-p mason-core	-	n	n	-	calls repo gate: bash scripts/check-pure.sh crates/core/src crates/engine/src crates/scheduler/sr
 s843.sh	e2e	-	-	n	n	-	-
