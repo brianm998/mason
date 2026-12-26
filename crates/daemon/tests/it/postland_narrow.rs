@@ -46,10 +46,7 @@ fn project(w: &W) -> mason_daemon::config::ProjectCfg {
 fn tip(w: &W) -> String {
     let p = project(w);
     let _ = git::run(&p.path, &["fetch", "-q", "origin"]);
-    git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 fn pick(w: &W, range: &[(u64, String)]) -> (Vec<String>, Vec<u64>) {
