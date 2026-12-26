@@ -8,9 +8,11 @@ cd "$(dirname "$0")/../.."
 # The cargo shim (decision 2751) answers a `cargo test` from the cargo-workspace log without running
 # it. This one watches and kills a running test, so this script's tests must really run.
 unset MASON_CARGO_SHIM_LOG
+. scripts/lib/test-config.sh
 before=$(mktemp /tmp/s675-before.XXXXXX)
 out=$(mktemp /tmp/s675-out.XXXXXX)
-trap 'rm -f "$before" "$out"' EXIT
+hold=$(test_config s675_hold=1) || { echo "s675: no test config"; exit 1; }
+trap 'rm -f "$before" "$out" "$hold"' EXIT
 ls -d /tmp/ms* 2>/dev/null | sort >"$before"
 
 # Build once, so the killed run starts at once.
@@ -18,7 +20,7 @@ cargo test -q -p mason-daemon --test it --no-run >/dev/null 2>&1 || { echo "s675
 
 root=""; tpid=""
 # The test holds its blocking world until it is killed, so there is no window to miss.
-MASON_S675_HOLD=1 cargo test -q -p mason-daemon --test it a_held_world_waits_to_be_killed >"$out" 2>&1 &
+MASON_TEST_CONFIG="$hold" cargo test -q -p mason-daemon --test it a_held_world_waits_to_be_killed >"$out" 2>&1 &
 cargo_pid=$!
 # Partway: the test binary is the `it` binary (cargo may be wrapped, so not necessarily its
 # child) that holds a new root's owner.lock, with a host under that root. Other runs on this

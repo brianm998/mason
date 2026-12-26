@@ -79,11 +79,11 @@ fn a_takeover_does_not_wait_for_a_batch_verifying_and_new_batches_go_on() {
     w.d.landing().set_draining(false);
 }
 
-/// Not a test of its own: exit script s675 runs it with `MASON_S675_HOLD` set and kills it with
-/// SIGKILL while the blocking world is live. Without the variable it does nothing.
+/// Not a test of its own: exit script s675 runs it with `s675_hold` in the test config and kills it
+/// with SIGKILL while the blocking world is live. Without the key it does nothing.
 #[test]
 fn a_held_world_waits_to_be_killed() {
-    if std::env::var_os("MASON_S675_HOLD").is_none() {
+    if mason_daemon::testcfg::get("s675_hold").is_none() {
         return;
     }
     let (w, _never) = blocked_world();
