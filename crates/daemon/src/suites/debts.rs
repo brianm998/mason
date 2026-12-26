@@ -1688,23 +1688,25 @@ pub fn spawn_debt_settle(d: &Arc<Daemon>) {
             return false;
         };
         if !std::mem::replace(&mut triaged, true) {
-            // Before the first settling, which would read a wrong commit. Not with the idle
-            // pass off: a test that sets up debts by hand also repairs them by hand.
+            // Not with the idle pass off: a test that sets up debts by hand also repairs and
+            // settles them by hand, and a pass of this thread running beside its call would
+            // leave the call with nothing done (one pass at a time).
             if !d.cfg.debt_interval.is_zero() {
+                // Before the first settling, which would read a wrong commit.
                 repair_debt_landed(&d);
+                let t = triage_backlog(&d);
+                tracing::info!(
+                    settled = t.settled,
+                    moot = t.moot.len(),
+                    groups = t.open.len(),
+                    "debt backlog triage: {}",
+                    t.open
+                        .iter()
+                        .map(|(k, ids)| format!("[{k}] x{}", ids.len()))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
             }
-            let t = triage_backlog(&d);
-            tracing::info!(
-                settled = t.settled,
-                moot = t.moot.len(),
-                groups = t.open.len(),
-                "debt backlog triage: {}",
-                t.open
-                    .iter()
-                    .map(|(k, ids)| format!("[{k}] x{}", ids.len()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            );
         }
         if !d.debt_settle_wake.swap(false, Ordering::SeqCst) {
             return true;
