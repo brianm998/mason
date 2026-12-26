@@ -314,6 +314,50 @@ fn low_disk_space_trims_without_waiting_and_a_dry_run_only_lists() {
     assert!(wt.join("hello.txt").exists());
 }
 
+/// An incremental directory last touched a day ago.
+fn old_incremental(build: &std::path::Path, name: &str) {
+    let dir = build.join("debug/incremental").join(name);
+    let session = dir.join("s-aaaa");
+    std::fs::create_dir_all(&session).unwrap();
+    std::fs::write(session.join("unit.o"), "x").unwrap();
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(86_400);
+    for p in [&session.join("unit.o"), &session, &dir] {
+        std::fs::File::open(p).unwrap().set_modified(at).unwrap();
+    }
+}
+
+#[test]
+fn low_on_disk_stale_incremental_data_goes_before_a_tasks_build_output() {
+    let s = long_develop();
+    let cache = s.root.path().join("cache");
+    s.write_project(
+        "scratch",
+        "true",
+        &format!("task_cache = \"{}/{{task}}\"", cache.display()),
+    );
+    let disk = FakeDisk::new_gb(500);
+    let d = s.start_with(|c| c.disk = Some(disk.clone()));
+    let t = running(&s, &d);
+    let (wt, _) = worktree(&d, t);
+    cancel_keeping_the_branch(&d, t);
+    let target = plant_target(&wt);
+    let incremental = cache.join(t.0.to_string()).join("debug/incremental");
+    for i in 1..=4 {
+        old_incremental(
+            &cache.join(t.0.to_string()),
+            &format!("mason_daemon-compiled{i}"),
+        );
+    }
+    let kept = || std::fs::read_dir(&incremental).unwrap().count();
+
+    disk.set_gb(30); // above the floor of 20, under twice it
+    worktrees::pass(&d, now_ms());
+    assert_eq!(kept(), 3, "the stale one goes first");
+    assert!(target.exists(), "the build output waits for the next pass");
+    worktrees::pass(&d, now_ms());
+    assert!(!target.exists(), "still short of space: now it goes");
+}
+
 #[test]
 fn an_unused_landing_scratch_worktree_goes() {
     let s = Scratch::new("true", happy_script());

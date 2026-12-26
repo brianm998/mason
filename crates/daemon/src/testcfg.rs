@@ -14,6 +14,8 @@
 //! - `run_stop_grace_ms`: how long a stopped `mason run` command has to end on SIGTERM.
 //! - `update_plan_tick_ms`: how often the update planner looks again.
 //! - `default_port`: the port taken when neither `--port` nor `daemon.toml` sets one.
+//! - `store_sync`: `off` stops the store syncing its commits to disk (a test world's store is
+//!   thrown away with it).
 //!
 //! The reader exists only in a build with the cargo feature `test-config` (off by default). A
 //! production build answers `None` for every key and never looks at the environment or the file,

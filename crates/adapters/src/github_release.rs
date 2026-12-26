@@ -720,6 +720,20 @@ impl ReleaseProvider for GitHubRelease {
         Ok(any.then(|| run.to_ref()))
     }
 
+    fn run_url(&self, run: &RunRef) -> Result<Option<String>, ApiError> {
+        let r = Run::parse(run)?;
+        for wf in &self.train.workflows {
+            let found = self
+                .runs_of(&wf.file, &r)?
+                .into_iter()
+                .find(|x| x.event == self.event());
+            if let Some(x) = found.filter(|x| !x.url.is_empty()) {
+                return Ok(Some(x.url));
+            }
+        }
+        Ok(None)
+    }
+
     fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError> {
         let r = Run::parse(run)?;
         let seen = self.seen(&r)?;
