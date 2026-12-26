@@ -16,3 +16,11 @@ tests start. A documentation file counts only for a binary whose tests the map s
 
 The use scan reads words, so a comment naming a module adds a module; that only runs more. A
 module reached some other way (a glob re-export) is left to the landing pick.
+
+**Amended 2026-12-26 (owner): last known coverage in checks and the test step.** For any binary, a test
+that is stale (it ran code changed on the base since the map) no longer runs for that reason alone: it is
+picked when the coverage last measured for it reaches the task's change. Of 71 commits in 27 hours, 22 each
+made 2,000 or more of 8,701 entries stale, so a map an hour old already had tasks running about 2,400 tests
+they did not touch. A test that came to run the changed code only since the map is found by the landing
+batch, which keeps the strict rule. Pending and never-measured tests still run. The strict rule also stays
+where there is no last known coverage: a changed function that the base had and the map has no record of.

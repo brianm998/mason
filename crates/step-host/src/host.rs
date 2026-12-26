@@ -53,6 +53,9 @@ pub fn sock_path(dir: &Path) -> PathBuf {
 /// How often a host looks at its step's process tree and records it.
 const TREE_EVERY: Duration = Duration::from_secs(2);
 
+/// How often a host whose command has ended looks whether its directory is still there.
+const DIR_EVERY: Duration = Duration::from_secs(1);
+
 /// Refuse a host socket path that is over [`MAX_SOCK_PATH`], naming it and its length.
 pub fn check_sock_path(sock: &Path) -> io::Result<()> {
     let len = sock.as_os_str().len();
@@ -258,10 +261,14 @@ pub fn run_reading(
         });
     }
 
+    // Set once `exit.kv` is on disk: from then on nobody needs the heartbeat.
+    let recorded = Arc::new(AtomicBool::new(false));
+
     // Waiter: record the exit once the child is gone and its output drained.
     {
         let s = shared.clone();
         let journal = journal.try_clone()?;
+        let recorded = recorded.clone();
         thread::spawn(move || {
             let (code, signal) = match child {
                 Some(mut c) => match c.wait() {
@@ -293,19 +300,27 @@ pub fn run_reading(
                 ended_ms: now_ms(),
             };
             let _ = journal.sync_all();
-            let _ = rec.write(&s.cfg.dir);
+            // A record that could not be written leaves the heartbeat as the only sign
+            // that this host, and so the result, is still here.
+            recorded.store(rec.write(&s.cfg.dir).is_ok(), Ordering::SeqCst);
             g.exit = Some(rec);
             drop(g);
             s.cv.notify_all();
         });
     }
 
-    // Heartbeat file, so a daemon that restarts can see this host is alive.
+    // Heartbeat file, so a daemon that restarts can see this host is alive. It stops with one
+    // more beat once the exit is on disk: every reader looks at the exit record first, and a
+    // host waiting to be collected would otherwise rewrite the file for the whole linger.
     {
         let cfg = cfg.clone();
         thread::spawn(move || loop {
             thread::sleep(cfg.heartbeat);
+            let last = recorded.load(Ordering::SeqCst);
             write_heartbeat(&cfg);
+            if last {
+                break;
+            }
         });
     }
 
@@ -336,12 +351,8 @@ pub fn run_reading(
         .cv
         .wait_while(lock(&shared), |g| g.exit.is_none())
         .unwrap_or_else(|e| e.into_inner());
-    drop(
-        shared
-            .cv
-            .wait_timeout_while(g, cfg.linger, |g| !g.release)
-            .unwrap_or_else(|e| e.into_inner()),
-    );
+    drop(g);
+    linger(&shared);
     // A connection of our own gets the accept thread out of `accept`. The wait is bounded in
     // case the path no longer leads to our listener; the thread then goes with the process.
     closing.store(true, Ordering::SeqCst);
@@ -354,6 +365,27 @@ pub fn run_reading(
         let _ = t.join();
     }
     Ok(())
+}
+
+/// Wait to be released, for at most the linger time. A host whose own directory has been
+/// removed leaves at once: nobody can find it, so nobody can collect from it.
+fn linger(s: &Shared) {
+    let since = Instant::now();
+    let mut g = lock(s);
+    while !g.release {
+        let left = s.cfg.linger.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        g =
+            s.cv.wait_timeout_while(g, left.min(DIR_EVERY), |g| !g.release)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        // Only a certain answer counts: a directory that cannot be looked at is still there.
+        if matches!(s.cfg.dir.try_exists(), Ok(false)) {
+            break;
+        }
+    }
 }
 
 /// Serve each connection on its own thread until `closing` is set and `accept` returns.
