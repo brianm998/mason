@@ -180,12 +180,14 @@ fn on_path(name: &str) -> Option<PathBuf> {
 const SHORT_HOST_ID: &str = "t999999r999999-99";
 
 /// A long step host id: a check's build, run again on a fresh host. Suite names are the
-/// project's own, so longer ids are possible.
+/// project's own, so longer ids are possible; their socket is no longer than this one's.
 const LONG_HOST_ID: &str = "t999999r999999-check-cargo-workspace-build99-host1";
 
 /// The socket path of the step host `id` under `data_dir`.
 fn host_socket_len(data_dir: &Path, id: &str) -> usize {
-    data_dir.join("h").join(id).join("sock").as_os_str().len()
+    mason_step_host::host::sock_path(&data_dir.join("h").join(id))
+        .as_os_str()
+        .len()
 }
 
 /// Which volume `store.db` is on, and a note when it shares the data directory's external disk.
@@ -211,17 +213,14 @@ fn check_store_volume(data_dir: &Path, config_dir: &Path, out: &mut Vec<Finding>
     }
 }
 
-/// Whether step host sockets fit under `data_dir`: a failure when not even a short id
-/// does, a warning when a long one does not.
+/// Whether step host sockets fit under `data_dir`. A long id's socket has a short fixed name
+/// ([`mason_step_host::host::sock_path`]), so where a short id fits a long one does too.
 fn check_sockets(data_dir: &Path, out: &mut Vec<Finding>) {
     use mason_step_host::host::MAX_SOCK_PATH as MAX;
     let short = host_socket_len(data_dir, SHORT_HOST_ID);
     let long = host_socket_len(data_dir, LONG_HOST_ID);
-    if short > MAX {
-        out.push(fail(format!("the data directory path is too long: step host sockets would need {short} characters, and the limit is {MAX}. Use a shorter --data-dir")));
-    } else if long > MAX {
-        let room = MAX.saturating_sub(long - LONG_HOST_ID.len());
-        out.push(warn(format!("the data directory path is long: a step host whose id is over {room} characters cannot start (its socket path would be over {MAX}), and a check with a long suite name needs {}. Use a shorter --data-dir", LONG_HOST_ID.len())));
+    if short > MAX || long > MAX {
+        out.push(fail(format!("the data directory path is too long: step host sockets would need {} characters, and the limit is {MAX}. Use a shorter --data-dir", short.max(long))));
     } else {
         out.push(ok(format!("socket paths fit ({long} of {MAX} characters)")));
     }
@@ -1863,10 +1862,10 @@ mod tests {
             out.remove(0)
         };
         assert!(matches!(judged("/tmp/x").level, Level::Ok));
-        // Room for a short id, not for a long one.
+        // No room for a long id in its own directory: its socket gets the short name.
         let f = judged(&format!("/tmp/{}", "a".repeat(50)));
-        assert!(matches!(f.level, Level::Warn), "{}", f.text);
-        assert!(f.text.contains("over 37 characters"), "{}", f.text);
+        assert!(matches!(f.level, Level::Ok), "{}", f.text);
+        assert!(f.text.contains("(76 of 100 characters)"), "{}", f.text);
         let f = judged(&format!("/tmp/{}", "a".repeat(90)));
         assert!(matches!(f.level, Level::Fail), "{}", f.text);
     }
