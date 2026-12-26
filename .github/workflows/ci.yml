@@ -48,6 +48,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The daemon tests' wait floor (decision 3842): a wait that can never succeed ends after
+  # 9 minutes, not 15. Runners start with no value of their own.
+  MASON_TEST_MIN_WAIT_S: "540"
 
 # Only `windows` runs on a Dependabot pull request (s2944 keeps it unconditional). Each run was
 # the full matrix with no max-parallel, and Dependabot rebased its open pull requests whenever

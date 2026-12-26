@@ -1204,3 +1204,94 @@ fn favor_remote_runs_here_only_while_github_is_full_and_this_machine_has_room() 
     }
     forget();
 }
+
+/// Every suite that runs the daemon's tests, run with its cargo and scripts stubbed to print the
+/// wait floor they were given: 540 s by default, and a value that is already set (the ledger's) is
+/// kept. ci.yml gives its jobs the same default.
+#[cfg(unix)]
+#[test]
+fn the_cargo_suites_set_the_test_wait_floor_and_keep_a_given_one() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(root.join(".mason/mason.toml")).unwrap();
+    let def = mason_definition::parse(&text).unwrap_or_else(|p| panic!("{p:?}"));
+
+    let stubs = tempfile::tempdir().unwrap();
+    let scripts = stubs.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    let say = "echo \"floor=$MASON_TEST_MIN_WAIT_S\"\n";
+    for name in ["run-changed-exit-scripts.sh", "run-regression-tests.sh"] {
+        std::fs::write(scripts.join(name), say).unwrap();
+    }
+    std::fs::write(stubs.path().join("cargo.sh"), say).unwrap();
+    std::fs::write(
+        scripts.join("test-shard.py"),
+        "import os\nprint('floor=' + os.environ.get('MASON_TEST_MIN_WAIT_S', ''))\n",
+    )
+    .unwrap();
+
+    let floor_of = |command: &str, given: Option<&str>| {
+        let command = command
+            .replace("{project_test}", "bash \"$MASON_GATES/cargo.sh\"")
+            .replace("{tests_for_change}", "")
+            .replace("{packages}", "")
+            .replace("{tests}", "a::b");
+        let mut sh = std::process::Command::new("bash");
+        sh.args(["-c", &command])
+            .env("MASON_GATES", stubs.path())
+            .env("MASON_SHARD", "1")
+            .env("MASON_SHARDS", "2")
+            .env_remove("MASON_TEST_MIN_WAIT_S");
+        if let Some(v) = given {
+            sh.env("MASON_TEST_MIN_WAIT_S", v);
+        }
+        let out = sh.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let mut checked = std::collections::BTreeSet::new();
+    for suite in &def.testing.suites {
+        let name = suite.name.as_str();
+        for (key, command) in [
+            ("command", Some(&suite.command)),
+            ("rerun", suite.rerun.as_ref()),
+            ("fast_command", suite.fast_command.as_ref()),
+            ("shard_command", suite.shard_command.as_ref()),
+            ("dev_command", suite.dev_command.as_ref()),
+            ("dev_shard_command", suite.dev_shard_command.as_ref()),
+        ] {
+            let Some(command) = command else {
+                continue;
+            };
+            let runs_tests = command.contains("{project_test}")
+                || command.contains("run-changed-exit-scripts.sh");
+            // `lint-fix` and the like run cargo without the daemon's tests.
+            if !runs_tests {
+                continue;
+            }
+            assert_eq!(floor_of(command, None), "floor=540", "{name}.{key}");
+            assert_eq!(floor_of(command, Some("120")), "floor=120", "{name}.{key}");
+            checked.insert(name);
+        }
+    }
+    assert_eq!(
+        checked.into_iter().collect::<Vec<_>>(),
+        [
+            "cargo-unit",
+            "cargo-workspace",
+            "exit-scripts",
+            "exit-scripts-landing",
+            "regression"
+        ]
+    );
+
+    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let workflow_env = ci
+        .split_once("\nenv:\n")
+        .and_then(|(_, rest)| rest.split_once("\njobs:\n"))
+        .map(|(env, _)| env)
+        .unwrap();
+    assert!(
+        workflow_env.contains("  MASON_TEST_MIN_WAIT_S: \"540\"\n"),
+        "{workflow_env}"
+    );
+}
