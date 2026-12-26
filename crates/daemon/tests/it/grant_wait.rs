@@ -125,6 +125,7 @@ fn site(clock: Arc<Fake>, log: &Log, node_room: bool) -> Site {
         })),
         test_env: vec![],
         host_os: Os::Linux,
+        default_label_free: false,
         gh: GitHub::new(
             Arc::new(NoHttp),
             "https://api.github.com",

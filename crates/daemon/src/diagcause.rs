@@ -1412,24 +1412,32 @@ pub fn record_slowdown(
     let now = now_ms();
     let card_args = a.clone();
     let task = f.task;
+    // The files are written inside the row's write, so no reader finds the pending card
+    // before `facts.json` and `answer.json` are whole.
+    let diagnoses = d.cfg.data_dir.join("diagnoses");
+    let facts = facts.clone();
+    // The row keeps the facts text, which the card's page shows; `answer.json` leaves it to
+    // `facts.json`.
+    let args = a.to_string();
+    if let Some(o) = a.as_object_mut() {
+        o.remove("facts");
+    }
     let id = d
         .store
         .add_diagnosis_with_card(
             task,
             &verdict,
-            &a.to_string(),
+            &args,
             "pending",
             (now, f.at),
-            move |id| crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string()),
+            move |id| {
+                let dir = diagnoses.join(id.to_string());
+                save_json(&dir, "facts.json", &facts);
+                save_json(&dir, "answer.json", &a);
+                crate::diagnose::build_card(id, task, &card_args).map(|c| c.to_string())
+            },
         )
         .ok()?;
-    let dir = diagnosis_dir(d, id);
-    save_json(&dir, "facts.json", facts);
-    if let Some(o) = a.as_object_mut() {
-        // The facts text is in facts.json; the answer is the card as submitted and stored.
-        o.remove("facts");
-    }
-    save_json(&dir, "answer.json", &a);
     d.poke();
     Some(id)
 }
@@ -1723,6 +1731,9 @@ fn retry_after_wait(
         Some("retry") => then["step"].as_str().map(String::from),
         _ => None,
     };
+    // The stored note is the owner's when the owner's answer set the wait; a message made here
+    // is not.
+    let decided = message.is_none() && then["owner"] == true;
     let message = message.or_else(|| {
         then["note"]
             .as_str()
@@ -1735,6 +1746,7 @@ fn retry_after_wait(
         seen: Some(latest),
         forget_red: true,
         auto: false,
+        decided,
         ..Default::default()
     };
     match crate::http::retry_task(d, task, ask) {
@@ -2492,7 +2504,12 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
 
 /// `land_now`: the owner's Land now with its debt. A failed task is then retried so the mark
 /// takes effect.
-pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+pub fn land_now(
+    d: &Arc<Daemon>,
+    task: u64,
+    a: &Value,
+    by: Option<crate::attention::Actor>,
+) -> Result<String, String> {
     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let reason = s_of(a, "reason").unwrap_or_else(|| "chosen on a diagnosis card".into());
     let crate::http::LandOverride { debt, in_batch, .. } =
@@ -2519,6 +2536,7 @@ pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
                 seen: Some(latest),
                 forget_red: true,
                 auto: false,
+                decided: by == Some(crate::attention::Actor::Owner),
                 message: Some("Land now was chosen on a diagnosis card.".into()),
                 ..Default::default()
             },
@@ -2567,16 +2585,19 @@ pub fn wait_for_by(
         ));
     }
     drop(w);
+    // Who set the wait goes with its stored action; the daemon writes it, never the diagnosis.
+    let then = a["then"].is_object().then(|| {
+        let mut then = a["then"].clone();
+        then["owner"] = json!(by == Some(crate::attention::Actor::Owner));
+        then.to_string()
+    });
     d.store
         .add_diagnosis_wait(
             task,
             blocker,
             a["diagnosis"].as_u64().unwrap_or(0),
             now_ms(),
-            a["then"]
-                .is_object()
-                .then(|| a["then"].to_string())
-                .as_deref(),
+            then.as_deref(),
         )
         .map_err(|e| e.to_string())?;
     d.poke();
