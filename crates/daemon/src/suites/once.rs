@@ -110,30 +110,52 @@ pub(crate) fn run_once(
     }
     let names: Vec<String> = start.iter().map(|s| s.1.clone()).collect();
     let (d2, of, at) = (d.clone(), project.clone(), me.clone());
+    let what = format!("full-rerun-{project}");
     let spawned = std::thread::Builder::new()
-        .name(format!("full-rerun-{project}"))
+        .name(what.clone())
         .spawn(move || {
-            let done = run_on_tip(&d2, pid, &start).unwrap_or_else(|e| {
-                tracing::warn!("rerun of a red full run's failures: {e}");
-                Default::default()
-            });
-            let mut l = asked();
-            for (_, name, tries) in &start {
-                let mine = |e: &&mut Entry| e.daemon == at && e.project == of && e.name == *name;
-                for e in l.iter_mut().filter(mine) {
-                    if e.state == State::Running {
-                        e.state = match done.get(name) {
-                            Some(passed) => State::Answered(*passed),
-                            None => State::Unanswered(tries + 1, now),
-                        };
-                    }
-                }
-            }
+            // A panic answers nothing, so its names are tried again instead of staying
+            // `Running`, which would bar every later run of the project.
+            crate::bg::guarded(
+                &d2,
+                &what,
+                || settle(&at, &of, &start, now, &Default::default()),
+                || {
+                    let done = run_on_tip(&d2, pid, &start).unwrap_or_else(|e| {
+                        tracing::warn!("rerun of a red full run's failures: {e}");
+                        Default::default()
+                    });
+                    settle(&at, &of, &start, now, &done);
+                },
+            );
         });
     if spawned.is_err() {
         asked().retain(|e| e.daemon != me || e.project != project || !names.contains(&e.name));
     }
     had_run
+}
+
+/// Record what a run of `start` came to: a name in `done` is answered, any other of them still
+/// `Running` for this daemon and project counts as one unanswered try.
+fn settle(
+    daemon: &std::path::Path,
+    project: &str,
+    start: &[(String, String, u32)],
+    now: u64,
+    done: &std::collections::BTreeMap<String, bool>,
+) {
+    let mut l = asked();
+    for (_, name, tries) in start {
+        let mine = |e: &&mut Entry| e.daemon == daemon && e.project == project && e.name == *name;
+        for e in l.iter_mut().filter(mine) {
+            if e.state == State::Running {
+                e.state = match done.get(name) {
+                    Some(passed) => State::Answered(*passed),
+                    None => State::Unanswered(tries + 1, now),
+                };
+            }
+        }
+    }
 }
 
 /// Run each suite's names on the tip. Returns each name the run answered, and whether it passed.
@@ -281,4 +303,45 @@ fn run_on_tip(
         crate::basecheck::record_red(d, name, &seen, &reds);
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_settled_run_leaves_no_name_running() {
+        // `ASKED` is the process's: a directory no other test uses.
+        let me = PathBuf::from("/once-settle-test");
+        let start = [
+            ("s".to_string(), "a".to_string(), 0),
+            ("s".to_string(), "b".to_string(), 1),
+        ];
+        let running = || {
+            let mut l = asked();
+            l.retain(|e| e.daemon != me);
+            l.extend(start.iter().map(|w| Entry {
+                daemon: me.clone(),
+                project: "p".into(),
+                run: "r".into(),
+                name: w.1.clone(),
+                state: State::Running,
+            }));
+        };
+        let states = || {
+            let l = asked();
+            let mine = l.iter().filter(|e| e.daemon == me);
+            mine.map(|e| e.state).collect::<Vec<_>>()
+        };
+
+        // As after a panic: nothing answered, so each counts a try.
+        running();
+        settle(&me, "p", &start, 7, &Default::default());
+        assert!(states() == [State::Unanswered(1, 7), State::Unanswered(2, 7)]);
+
+        running();
+        settle(&me, "p", &start, 7, &[("a".to_string(), true)].into());
+        assert!(states() == [State::Answered(true), State::Unanswered(2, 7)]);
+        asked().retain(|e| e.daemon != me);
+    }
 }
