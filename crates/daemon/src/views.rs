@@ -3795,7 +3795,7 @@ impl<'a> Ctx<'a> {
                     Some(project)
                 };
                 let snaps = self.d.release_accounts();
-                Body::Releases(match one {
+                let mut view = match one {
                     Some(p) => {
                         crate::releases::view::project_releases(self.w, p, snaps.get(p), || {
                             crate::release_setup::open_progress(self.d, self.w, p).map(|o| o.1)
@@ -3817,7 +3817,10 @@ impl<'a> Ctx<'a> {
                             |n| crate::release_setup::open_progress(self.d, self.w, n).map(|o| o.1),
                         )
                     }
-                })
+                };
+                let warnings = self.d.release_cmds.lost.warnings(self.w);
+                crate::releases::view::add_warnings(&mut view, self.w, &warnings);
+                Body::Releases(view)
             }
             ViewKind::Release => {
                 let snap = self

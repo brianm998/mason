@@ -5973,6 +5973,17 @@ impl Store {
         })
     }
 
+    /// One `meta` value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_string();
+        self.read(move |c| {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })
+    }
+
     /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
     /// other's change. `None` from `edit` leaves the value as it is.
     pub fn edit_meta(
@@ -6983,6 +6994,43 @@ impl Store {
                 "SELECT by FROM protected_approvals WHERE task = ?1",
                 params![task as i64],
                 |r| r.get(0),
+            )
+            .optional()
+        })
+    }
+
+    /// Record the workflow files `who` approved for a task, replacing what was recorded before.
+    /// `None`: nothing is approved (there was no workflow change, or the approval was turned off).
+    pub fn set_workflow_approval(
+        &self,
+        task: u64,
+        content: Option<&str>,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (w, content) = (who.to_string(), content.map(str::to_string));
+        self.write(move |c| {
+            match &content {
+                Some(content) => c.execute(
+                    "INSERT OR REPLACE INTO workflow_approvals(task, content, by, at) VALUES (?1,?2,?3,?4)",
+                    params![task as i64, content, w, now_ms as i64],
+                )?,
+                None => c.execute(
+                    "DELETE FROM workflow_approvals WHERE task = ?1",
+                    params![task as i64],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    /// The workflow files approved for a task and who approved them.
+    pub fn workflow_approval(&self, task: u64) -> Result<Option<(String, String)>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT content, by FROM workflow_approvals WHERE task = ?1",
+                params![task as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
         })
@@ -9180,7 +9228,8 @@ impl Store {
     /// Note that `test` was seen red at `base` with `first_error` (normalised) in `project`.
     /// Adds a ledger entry expiring at `expires_at` if there is none and returns `true`;
     /// otherwise only refreshes `last_seen_ms` (the expiry is never pushed out) and fills in an
-    /// error and project the entry lacks.
+    /// error and project the entry lacks. An owner or flaky quarantine that has expired excuses
+    /// nothing, so it counts as absent and the new entry replaces it (decision 3718).
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_seen_red_with(
         &self,
@@ -9202,6 +9251,10 @@ impl Store {
             project.to_string(),
         );
         let written = self.write(move |c| {
+            c.execute(
+                "DELETE FROM quarantine WHERE suite = ?1 AND test = ?2 AND source <> 'base' AND expires_at <= ?3",
+                params![s, t, now_ms as i64],
+            )?;
             let n = c.execute(
                 "UPDATE quarantine SET last_seen_ms = ?3, \
                  first_error = CASE WHEN first_error = '' THEN ?4 ELSE first_error END, \
