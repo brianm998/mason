@@ -52,6 +52,7 @@ struct T {
 }
 
 fn task_world() -> T {
+    // The fake GitHub token `[remote_runs] token` names: a token is only ever read from outside.
     std::env::set_var("MASON_WORKFLOW_TOKEN", "x");
     let w = world_with(
         "mode = \"direct\"\nwindow = \"0s\"\n",
