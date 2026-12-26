@@ -80,10 +80,17 @@ id=$(echo "$out" | sed -n 's/.*Filed task #\([0-9]*\).*/\1/p')
 [ -n "$id" ] || fail "no proof task was filed"
 echo "$out" | grep -q 'Monitor:' || fail "no word on the monitor"
 echo "$out" | grep -q 'Where to change what you chose' || fail "no summary of where choices live"
+# What the develop step said: task show's JSON and the run's files, for a failure.
+why() {
+  echo "--- why the task failed" >&2
+  m second task show "$id" --json >&2 || true
+  find "$root/d/t" "$root/d/h" -type f \( -name '*.log' -o -name '*.jsonl' -o -name '*.txt' -o -name '*.kv' -o -name '*.json' -o -name 'stderr*' \) 2>/dev/null |
+    while IFS= read -r f; do echo "--- ${f#"$root"/}" >&2; tail -n 15 "$f" | cut -c1-600 >&2; done
+}
 end=$((SECONDS + 240)); state=""
 until [ "$state" = landed ]; do
   state=$(m second task show "$id" --json 2>/dev/null | sed -n 's/^  "state": "\(.*\)",$/\1/p')
-  [ "$state" != failed ] || { m second task show "$id" >&2; fail "the task failed"; }
+  [ "$state" != failed ] || { m second task show "$id" >&2; why; fail "the task failed"; }
   [ $SECONDS -lt $end ] || { m second task show "$id" >&2; fail "timed out; the task is $state"; }
   sleep 0.5
 done
