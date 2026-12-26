@@ -12,8 +12,9 @@ them with `--exact`. libtest's lines are printed unchanged, under cargo's own
 
 A test belongs to the shard whose list names it. A test in no list (new since the times were
 recorded) belongs to shard `fnv1a64(name) % shards + 1`, so every test runs on exactly one shard.
-An executable that cannot list its tests (`harness = false`) runs whole, on the shard its target
-name hashes to. Doc tests are listed and split the same way, with `cargo test --doc`; a command
+An executable whose `--list` succeeds in another format (`harness = false`) runs whole, on the shard
+its target name hashes to. A `--list` that fails is tried once more; when it fails again the shard
+ends with an error naming the executable, so no share of its tests is dropped in silence. Doc tests are listed and split the same way, with `cargo test --doc`; a command
 that selects targets (`--test x`, `--lib`) runs none, and `--doc` runs only them. Doc tests run only
 in the packages listed in `.mason/doc-test-packages.txt` (one name per line, `#` comments): a
 whole-workspace run gets `-p <name>` for each, an explicit `-p` set is cut down to the listed ones,
@@ -463,7 +464,9 @@ def listing(out):
 
 
 IN_PLACE_MAX = 20  # more failing tests than this in one executable are not retried in place
-FAILED_LINE = re.compile(r"^test (.+) \.\.\. FAILED$", re.M)
+# What `--report-time` puts after a test's verdict (` <0.123s>`); absent without it.
+TIMED = r"(?: <\d+(?:\.\d+)?s>)?"
+FAILED_LINE = re.compile(r"^test (.+) \.\.\. FAILED" + TIMED + "$", re.M)
 
 
 def failed_names(out):
@@ -481,7 +484,7 @@ def rerun_in_place(item, names, flags, env, limit):
     still = set(failed_names(out))
     for n in names:
         ok = (rc != 124 and n not in still
-              and re.search(r"^test " + re.escape(n) + r" \.\.\. ok$", out, re.M) is not None)
+              and re.search(r"^test " + re.escape(n) + r" \.\.\. ok" + TIMED + "$", out, re.M) is not None)
         emit(f"test-shard: rerun in place: {n}: " + ("ok" if ok else "FAILED"))
     return len(names)
 
@@ -771,7 +774,14 @@ def main():
         wanted_any = any(g["wanted"] for g in gs)
         e = exe_env(item, env, libtest)
         rc, out = run([item["exe"], "--list"], item["dir"], e)
-        names = listing(out) if rc == 0 else None
+        if rc != 0:
+            rc, out = run([item["exe"], "--list"], item["dir"], e)
+        if rc != 0:
+            # Skipping it would leave this shard's share of its tests run by nobody.
+            emit(out)
+            raise SystemExit(f"test-shard: `{item['exe']} --list` failed twice (exit status {rc}): "
+                             f"cannot list the tests of {item['name']}")
+        names = listing(out)
         if names is None:
             # It cannot filter by name: the whole executable, on one shard.
             if shard_of([], "bin:" + item["name"], shards) != shard:

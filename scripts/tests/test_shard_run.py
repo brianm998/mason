@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""test-shard.py run(): a leftover child of a finished executable does not hold the shard."""
+"""test-shard.py run(): a leftover child of a finished executable does not hold the shard; and a
+failed `--list` is tried again, then ends the shard."""
 import importlib.util
+import json
 import os
 import subprocess
+import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -21,7 +25,6 @@ def alive(pid):
 
 class RunTest(unittest.TestCase):
     def test_leftover_sleep_is_killed_and_named(self):
-        import tempfile
         with tempfile.TemporaryDirectory() as d:
             pidfile = os.path.join(d, "pid")
             script = f"echo ok; sleep 600 & echo $! > {pidfile}; exit 0"
@@ -40,6 +43,50 @@ class RunTest(unittest.TestCase):
     def test_clean_exit_names_nothing(self):
         status, out = shard.run(["sh", "-c", "echo fine; exit 4"], ".", dict(os.environ))
         self.assertEqual((status, out), (4, "fine\n"))
+
+
+# A libtest stand-in whose first FAILS `--list` calls fail.
+FAKE = """#!/bin/sh
+if [ "$1" = --list ]; then
+    echo x >> listed
+    [ "$(wc -l < listed)" -le FAILS ] && { echo boom; exit 1; }
+    printf 'a: test\\n\\n1 test, 0 benchmarks\\n'
+    exit 0
+fi
+echo "ran with: $*"
+"""
+
+
+class ListTest(unittest.TestCase):
+    def shard(self, fails):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "fake")
+            with open(exe, "w") as f:
+                f.write(FAKE.replace("FAILS", str(fails)))
+            os.chmod(exe, 0o755)
+            item = {"name": "fake", "src": "tests/fake.rs", "exe": "fake", "dir": d, "pkg": "p"}
+            with open(os.path.join(d, "manifest.json"), "w") as f:
+                json.dump({"items": [item]}, f)
+            plan = os.path.join(d, "run.json")
+            with open(plan, "w") as f:
+                json.dump({"shards": 1, "shard_lists": [[]]}, f)
+            p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "..", "test-shard.py"),
+                                "--run-json", plan, "--shard", "1", "--prebuilt", d,
+                                "--", "cargo", "test", "--lib"], cwd=d, capture_output=True, text=True)
+            with open(os.path.join(d, "listed")) as f:
+                return p.returncode, p.stdout + p.stderr, len(f.readlines())
+
+    def test_a_listing_that_fails_once_is_tried_again(self):
+        rc, out, listed = self.shard(1)
+        self.assertEqual((rc, listed), (0, 2), out)
+        self.assertIn("ran with: --exact a", out)
+
+    def test_a_listing_that_fails_twice_ends_the_shard(self):
+        rc, out, listed = self.shard(2)
+        self.assertEqual((rc, listed), (1, 2), out)
+        self.assertRegex(out, r"`\S*fake --list` failed twice")
+        self.assertIn("boom", out)
+        self.assertNotIn("ran with", out)
 
 
 if __name__ == "__main__":
