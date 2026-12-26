@@ -52,15 +52,15 @@ const TOML: &str = "window = \"60s\"\nmax_size = 2\nparallel = 1\nspeculate = 0\
 /// A batch of a good and a bad task whose hunt stands still: `alpha` is red at once over both, and
 /// hangs over the bad task alone until `release` (or the end of the test process). `beta` hangs
 /// over a tree with `y/slow.txt` until `release`, to hold a green batch in its verification.
-struct Held {
-    w: W,
+pub(crate) struct Held {
+    pub(crate) w: W,
     dir: PathBuf,
-    good: TaskId,
-    bad: TaskId,
+    pub(crate) good: TaskId,
+    pub(crate) bad: TaskId,
 }
 
 impl Held {
-    fn new() -> Held {
+    pub(crate) fn new() -> Held {
         let dir = tempfile::tempdir().unwrap().keep();
         let alpha = format!(
             "echo '1..1'\n\
@@ -124,7 +124,7 @@ impl Held {
     }
 
     /// The row of the red batch: the first one.
-    fn red(&self) -> mason_store::BatchRow {
+    pub(crate) fn red(&self) -> mason_store::BatchRow {
         self.w
             .d
             .store
