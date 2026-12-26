@@ -1013,7 +1013,7 @@ fn open_write(path: &Path) -> Result<Connection, StoreError> {
     Ok(conn)
 }
 
-/// Keep SQLite's sorter and temporary B-trees in memory (stage s4100). With the
+/// Keep SQLite's sorter and temporary B-trees in memory (stage s4084). With the
 /// default they spill to a temporary file once they pass the page cache, so a view the
 /// monitors poll, whose query sorts a few megabytes, wrote that much to the SSD every time.
 /// Nothing durable is in them.

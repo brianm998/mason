@@ -1408,7 +1408,7 @@ pub(crate) fn run_at_base_in(
             }
         }
         // This build starts in an empty directory and is thrown away: incremental data only
-        // costs it (5.2 GB against 2.7 GB for the same build time, s3355). Never 1, which
+        // costs it (5.2 GB against 2.7 GB for the same build time, s4083). Never 1, which
         // sccache refuses.
         env.retain(|(k, _)| k != "CARGO_INCREMENTAL");
         env.push(("CARGO_INCREMENTAL".into(), "0".into()));
