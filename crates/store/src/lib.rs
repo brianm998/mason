@@ -26,7 +26,9 @@ pub mod timings;
 
 use mason_core::*;
 use mason_engine::{reduce_in_place, ReduceError, Touched, World};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -1423,6 +1425,19 @@ fn projected_seq(conn: &Connection) -> Result<u64, StoreError> {
     Ok(v.and_then(|s| s.parse().ok()).unwrap_or(0))
 }
 
+/// Run one [`Store::write`] closure all or nothing. Immediate, so a closure that reads before
+/// it writes cannot lose the write lock in between.
+fn in_transaction<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    // Dropping the transaction without the commit rolls it back.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let v = f(&tx)?;
+    tx.commit()?;
+    Ok(v)
+}
+
 /// Drop and rewrite every projection from the log, in one transaction.
 fn rebuild(conn: &mut Connection) -> Result<Arc<World>, StoreError> {
     let tx = conn.transaction()?;
@@ -1845,19 +1860,30 @@ impl Store {
 
     /// Run `f` as a write on the single writer thread and return its result.
     /// For writes that are not events: definitions, overrides, and the like.
+    ///
+    /// `f` runs in one transaction: committed when it returns `Ok`, rolled back when it
+    /// returns `Err`. So `f` must not `BEGIN` one of its own (a `SAVEPOINT` nests), nor run
+    /// what SQLite refuses inside a transaction (`VACUUM`). A failure is logged here, with
+    /// the caller's location, because many callers drop the result.
+    #[track_caller]
     pub fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, StoreError> {
+        let at = std::panic::Location::caller();
         let (rtx, rrx) = channel();
         self.tx
             .send(Cmd::Write(Box::new(move |c| {
-                let _ = rtx.send(f(c));
+                let _ = rtx.send(in_transaction(c, f));
             })))
             .map_err(|_| StoreError::WriterGone)?;
         rrx.recv()
             .map_err(|_| StoreError::WriterGone)?
-            .map_err(StoreError::from)
+            .map_err(|e| {
+                // A log line only: recording a bug is itself a store write.
+                tracing::error!(%at, error = %e, "a store write failed; nothing was written");
+                StoreError::from(e)
+            })
     }
 
     /// The build records in the table, oldest first, optionally of one project and train.
@@ -2145,10 +2171,9 @@ impl Store {
     pub fn rename_project(&self, old: &str, new: &str) -> Result<usize, StoreError> {
         let (old, new) = (old.to_string(), new.to_string());
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             let quote = |n: &str| format!("\"{}\"", n.replace('"', "\"\""));
             let names: Vec<String> = {
-                let mut st = tx.prepare(
+                let mut st = c.prepare(
                     "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
                 )?;
                 let rows = st.query_map([], |r| r.get::<_, String>(0))?;
@@ -2157,7 +2182,7 @@ impl Store {
             let mut changed = 0;
             for n in names {
                 let cols: Vec<(String, String)> = {
-                    let mut ti = tx.prepare(&format!("PRAGMA table_info({})", quote(&n)))?;
+                    let mut ti = c.prepare(&format!("PRAGMA table_info({})", quote(&n)))?;
                     let rows = ti.query_map([], |r| Ok((r.get(1)?, r.get(2)?)))?;
                     rows.collect::<rusqlite::Result<_>>()?
                 };
@@ -2165,26 +2190,25 @@ impl Store {
                     .iter()
                     .any(|(col, ty)| col == "project" && ty.eq_ignore_ascii_case("TEXT"))
                 {
-                    changed += tx.execute(
+                    changed += c.execute(
                         &format!("UPDATE {} SET project = ?2 WHERE project = ?1", quote(&n)),
                         params![old, new],
                     )?;
                 }
             }
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE meta SET key = ?2 WHERE key = ?1",
                 params![format!("def:{old}"), format!("def:{new}")],
             )?;
             let (po, pn) = (format!("paused:{old}:"), format!("paused:{new}:"));
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE alerts SET key = ?2 || substr(key, length(?1) + 1) WHERE substr(key, 1, length(?1)) = ?1",
                 params![po, pn],
             )?;
-            changed += tx.execute(
+            changed += c.execute(
                 "UPDATE schedules SET name = ?2 WHERE name = ?1",
                 params![format!("analyst:{old}"), format!("analyst:{new}")],
             )?;
-            tx.commit()?;
             Ok(changed)
         })
     }
@@ -4805,32 +4829,19 @@ impl Store {
     ) -> Result<u64, StoreError> {
         let (v, a, s) = (verdict.to_string(), args.to_string(), status.to_string());
         self.write(move |c| {
-            c.execute_batch("SAVEPOINT diag_card")?;
-            let r = (|| {
+            c.execute(
+                "INSERT INTO diagnoses(task, at_ms, verdict, args, status, failed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![task as i64, now_ms as i64, v, a, s, failed_at as i64],
+            )?;
+            let id = c.last_insert_rowid() as u64;
+            if let Some(text) = card(id) {
                 c.execute(
-                    "INSERT INTO diagnoses(task, at_ms, verdict, args, status, failed_at) \
-                     VALUES (?1,?2,?3,?4,?5,?6)",
-                    params![task as i64, now_ms as i64, v, a, s, failed_at as i64],
+                    "UPDATE diagnoses SET card = ?2 WHERE id = ?1",
+                    params![id as i64, text],
                 )?;
-                let id = c.last_insert_rowid() as u64;
-                if let Some(text) = card(id) {
-                    c.execute(
-                        "UPDATE diagnoses SET card = ?2 WHERE id = ?1",
-                        params![id as i64, text],
-                    )?;
-                }
-                Ok(id)
-            })();
-            match r {
-                Ok(id) => {
-                    c.execute_batch("RELEASE diag_card")?;
-                    Ok(id)
-                }
-                Err(e) => {
-                    let _ = c.execute_batch("ROLLBACK TO diag_card; RELEASE diag_card");
-                    Err(e)
-                }
             }
+            Ok(id)
         })
     }
 
@@ -5147,9 +5158,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let (s, t) = (suite.to_string(), tests.to_vec());
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             {
-                let mut st = tx.prepare(
+                let mut st = c.prepare(
                     "INSERT INTO seen_passing(suite, test, at) VALUES (?1,?2,?3)
                      ON CONFLICT(suite, test) DO UPDATE SET at = excluded.at",
                 )?;
@@ -5157,7 +5167,7 @@ impl Store {
                     st.execute(params![s, name, now_ms as i64])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -5969,19 +5979,18 @@ impl Store {
     ) -> Result<(), StoreError> {
         let key = key.to_string();
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let old: Option<String> = tx
+            let old: Option<String> = c
                 .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
                     r.get(0)
                 })
                 .optional()?;
             if let Some(new) = edit(old) {
-                tx.execute(
+                c.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
                     params![key, new],
                 )?;
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -5997,10 +6006,9 @@ impl Store {
         edit: impl FnOnce(Vec<String>) -> Vec<(String, String, String)> + Send + 'static,
     ) -> Result<(), StoreError> {
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let rows = edit(batch_red_test_details(&tx, batch)?);
+            let rows = edit(batch_red_test_details(c, batch)?);
             {
-                let mut put = tx.prepare(
+                let mut put = c.prepare(
                     "INSERT INTO batch_red_tests(batch, suite, name, detail) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT(batch, suite, name) DO UPDATE SET detail = excluded.detail",
                 )?;
@@ -6008,7 +6016,7 @@ impl Store {
                     put.execute(params![batch as i64, suite, name, detail])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -7410,8 +7418,7 @@ impl Store {
     ) -> Result<Option<ReservationRow>, StoreError> {
         let k = kind.to_string();
         let got = self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            let have: Option<i64> = tx
+            let have: Option<i64> = c
                 .query_row(
                     "SELECT number FROM number_reservations WHERE task = ?1 AND kind = ?2",
                     params![task as i64, k],
@@ -7420,14 +7427,13 @@ impl Store {
                 .optional()?;
             if have.is_some() {
                 // A task that comes back (retried, restarted) keeps what it had.
-                tx.execute(
+                c.execute(
                     "UPDATE number_reservations SET released = 0 WHERE task = ?1 AND kind = ?2",
                     params![task as i64, k],
                 )?;
-                tx.commit()?;
                 return Ok(true);
             }
-            let top: i64 = tx.query_row(
+            let top: i64 = c.query_row(
                 "SELECT COALESCE(MAX(number), 0) FROM number_reservations WHERE kind = ?1",
                 params![k],
                 |r| r.get(0),
@@ -7436,11 +7442,10 @@ impl Store {
             if n > ceiling as i64 {
                 return Ok(false);
             }
-            tx.execute(
+            c.execute(
                 "INSERT INTO number_reservations(task, kind, number, released, at) VALUES (?1,?2,?3,0,?4)",
                 params![task as i64, k, n, now_ms as i64],
             )?;
-            tx.commit()?;
             Ok(true)
         })?;
         if !got {
@@ -7488,8 +7493,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let p = p.clone();
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO step_progress(run, task, step, unit, done, done_src, total, \
                  total_src, message, lines, bytes, marks, last_output_ms, started_ms, updated_at, max_gap_ms, tokens) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
@@ -7513,12 +7517,12 @@ impl Store {
                     tokens_text(&p.tokens)
                 ],
             )?;
-            tx.execute(
+            c.execute(
                 "DELETE FROM step_progress_subs WHERE run = ?1",
                 params![p.run as i64],
             )?;
             for s in &p.subs {
-                tx.execute(
+                c.execute(
                     "INSERT INTO step_progress_subs(run, name, unit, done, done_src, total, total_src) \
                      VALUES (?1,?2,?3,?4,?5,?6,?7)",
                     params![
@@ -7532,7 +7536,7 @@ impl Store {
                     ],
                 )?;
             }
-            tx.commit()
+            Ok(())
         })
     }
 
@@ -8140,8 +8144,7 @@ impl Store {
         let part = part.to_string();
         self.write(move |c| {
             let n = |x: Option<u64>| x.map(|v| v as i64);
-            let tx = c.unchecked_transaction()?;
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO usage_run_parts(attempt, part, task, project, step, account, \
                  model, input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
@@ -8164,7 +8167,7 @@ impl Store {
                 ],
             )?;
             // SUM over only NULLs is NULL: a figure no run reported stays unreported.
-            tx.execute(
+            c.execute(
                 "INSERT OR REPLACE INTO usage_runs(attempt, task, project, step, account, model, \
                  input, output, cache_read, cache_create, cost_usd, at, adapter, duration_ms) \
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, SUM(input), SUM(output), SUM(cache_read), \
@@ -8180,7 +8183,6 @@ impl Store {
                     u.adapter
                 ],
             )?;
-            tx.commit()?;
             Ok(())
         })
     }
@@ -8462,10 +8464,9 @@ impl Store {
     /// or its count differs from the latest stored row. Returns how many were written.
     pub fn record_download_snapshot(&self, rows: Vec<DownloadRow>) -> Result<usize, StoreError> {
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             let mut n = 0;
             for r in &rows {
-                let last: Option<i64> = tx
+                let last: Option<i64> = c
                     .query_row(
                         "SELECT count FROM release_downloads
                          WHERE project = ?1 AND repo = ?2 AND asset_id = ?3
@@ -8477,7 +8478,7 @@ impl Store {
                 if last == Some(r.count as i64) {
                     continue;
                 }
-                tx.execute(
+                c.execute(
                     "INSERT INTO release_downloads(project, repo, release_id, tag, published_at,
                         asset_id, asset_name, count, seen_at)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -8495,7 +8496,6 @@ impl Store {
                 )?;
                 n += 1;
             }
-            tx.commit()?;
             Ok(n)
         })
     }
@@ -8737,9 +8737,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let tip = base_tip.to_string();
         self.write(move |c| {
-            let tx = c.unchecked_transaction()?;
             {
-                let mut insert = tx.prepare(
+                let mut insert = c.prepare(
                     "INSERT OR REPLACE INTO conflict_predictions (head_a, head_b, base_tip, files, at)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
                 )?;
@@ -8747,7 +8746,7 @@ impl Store {
                     insert.execute(params![a, b, tip, files.join("\0"), now_ms as i64])?;
                 }
             }
-            tx.commit()
+            Ok(())
         })
     }
 
