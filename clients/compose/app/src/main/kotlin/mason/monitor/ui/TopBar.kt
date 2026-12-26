@@ -306,9 +306,9 @@ private fun ProjectFilter(model: MonitorModel) {
 @Composable
 private fun updateRow(
     model: MonitorModel, text: String, button: String?, id: String, theme: Theme, icon: String? = null,
-    sep: @Composable () -> Unit = {}, detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, spoken: Boolean = false, action: () -> Unit,
+    detail: String = "", daemonUpdate: Boolean = false, buttonEnabled: Boolean = true, spoken: Boolean = false,
+    advice: Pair<String, String> = "" to "", action: () -> Unit,
 ) {
-    sep()
     val one = NoticeText.oneLine(text, detail)
     Row(
         modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))
@@ -319,7 +319,7 @@ private fun updateRow(
         BannerImage(icon, theme)
         Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
-        if (id == "daemon-update") AdviceBadge(model, theme)
+        if (id == "daemon-update") AdviceBadge(model, theme, advice.first, advice.second)
         if (button != null) Button(onClick = action, enabled = buttonEnabled, modifier = Modifier.testTag(id)) { Text(button) }
         DetailsButton(model, one, id, button, daemonUpdate, action)
     }
@@ -327,10 +327,9 @@ private fun updateRow(
 
 /** How much the pending masond update matters: a badge in words and colour, and a circled "i" that opens the daemon's full reason. */
 @Composable
-private fun AdviceBadge(model: MonitorModel, theme: Theme) {
-    val words = model.daemonAdviceBadge
+private fun AdviceBadge(model: MonitorModel, theme: Theme, words: String, advice: String) {
     if (words.isEmpty()) return
-    val colour = when (model.daemonAdvice) {
+    val colour = when (advice) {
         "none" -> theme.ok
         "wait" -> theme.muted
         "soon" -> theme.slow
@@ -401,100 +400,122 @@ private fun DetailsButton(
 @Composable
 fun BannersView(model: MonitorModel) {
     val theme = LocalTheme.current
-    // A 1 dp line between neighbouring rows (none above the first or below the last): the first
-    // row to draw takes no line, each later one draws its own before itself.
-    var drawn = 0
-    val sep: @Composable () -> Unit = {
-        val n = drawn++
-        if (n > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(theme.border).testTag("row-divider:$n"))
+    BannerStack(bannerRows(model, theme), model.headerStamp)
+    model.pairSheetRole?.let { role ->
+        // Allow on a pairing request opens the same dialog as Settings > Devices > "Pair a
+        // device…"; the code and QR show only here.
+        PairDialog(model, startsAsViewer = role == "viewer", onClose = { model.closePairSheet() })
     }
-    Column {
-        if (model.announcer.daemonDown) banner(model, model.restarting?.let { "Daemon down: masond ${it.afterWhat}." } ?: "Daemon down: MASON has lost its daemon. Check that masond is running.", "daemon-down", theme, "daemon_down", sep = sep)
-        if (model.refusedStatus != null) banner(model, mason.monitor.MonitorModel.REFUSED_TEXT, "monitor-refused", theme, "connection_lost", sep = sep)
-        else if (!model.connected) {
-            val countdown = model.restartBannerText(model.clockMs)
-            banner(model, countdown ?: if (model.reconnecting) "Daemon restarting, reconnecting…" else "Connection lost. Reconnecting…", "connection", theme, if (countdown != null) "update" else "connection_lost", sep = sep)
+    if (model.confirmingDaemonUpdate) {
+        AlertDialog(
+            onDismissRequest = { model.cancelDaemonUpdate() },
+            title = { Text("Update masond now?") },
+            text = { Text(model.daemonUpdateConfirm, modifier = Modifier.testTag("daemon-update-confirm-text")) },
+            confirmButton = { Button(onClick = { model.confirmDaemonUpdate() }, modifier = Modifier.testTag("daemon-update-confirm")) { Text("Update now") } },
+            dismissButton = { Button(onClick = { model.cancelDaemonUpdate() }, modifier = Modifier.testTag("daemon-update-keep")) { Text("Keep waiting") } },
+        )
+    }
+    if (model.sshKeyProject != null) SshKeyDialog(model)
+    // The steps chat of the Instructions dialog is drawn inside it, not as a dialog of its own.
+    // The New Project window draws its own session's chat.
+    if (model.ownerSessionDialog != null && model.instructions == null && model.newProject?.session != model.ownerSessionDialog) OwnerSessionDialog(model)
+    if (model.sessionHistoryOpen) SessionHistoryDialog(model)
+}
+
+/**
+ * The rows to show now, each under a key that stays while the row is about the same thing. Not a
+ * composable: each row's content keeps the values it was built with (see [BannerContent]).
+ */
+private fun bannerRows(model: MonitorModel, theme: Theme): List<Pair<String, BannerContent>> {
+    val rows = mutableListOf<Pair<String, BannerContent>>()
+    fun row(key: String, draw: @Composable () -> Unit) { rows += key to BannerContent(draw) }
+    fun plain(key: String, text: String, tag: String, icon: String?) = row(key) { banner(model, text, tag, theme, icon) }
+
+    if (model.announcer.daemonDown) {
+        plain("daemon-down", model.restarting?.let { "Daemon down: masond ${it.afterWhat}." } ?: "Daemon down: MASON has lost its daemon. Check that masond is running.", "daemon-down", "daemon_down")
+    }
+    if (model.refusedStatus != null) plain("monitor-refused", mason.monitor.MonitorModel.REFUSED_TEXT, "monitor-refused", "connection_lost")
+    else if (!model.connected) {
+        val countdown = model.restartBannerText(model.clockMs)
+        plain("connection", countdown ?: if (model.reconnecting) "Daemon restarting, reconnecting…" else "Connection lost. Reconnecting…", "connection", if (countdown != null) "update" else "connection_lost")
+    }
+    model.readOnlyReason?.let { plain("read-only", "Read-only: $it", "read-only", "read_only") }
+    if (model.daemonUpdateText.isNotEmpty() && !model.daemonUpdateIsInfo) {
+        val text = model.daemonUpdateText
+        val button = if (model.canUpdateDaemon) (if (model.downloadUrl.isEmpty()) model.daemonUpdateButton else "Download") else null
+        val asks = model.canUpdateDaemon && model.downloadUrl.isEmpty()
+        val advice = model.daemonAdviceBadge to model.daemonAdvice
+        row("daemon-update") {
+            updateRow(model, text, button, "daemon-update", theme, daemonUpdate = asks, advice = advice) { if (model.downloadUrl.isEmpty()) model.pressUpdateDaemon() else model.openDownloadPage() }
         }
-        model.readOnlyReason?.let { banner(model, "Read-only: $it", "read-only", theme, "read_only", sep = sep) }
-        if (model.daemonUpdateText.isNotEmpty() && !model.daemonUpdateIsInfo) {
-            updateRow(model, model.daemonUpdateText, if (model.canUpdateDaemon) (if (model.downloadUrl.isEmpty()) model.daemonUpdateButton else "Download") else null, "daemon-update", theme, sep = sep, daemonUpdate = model.canUpdateDaemon && model.downloadUrl.isEmpty()) { if (model.downloadUrl.isEmpty()) model.pressUpdateDaemon() else model.openDownloadPage() }
-        }
-        model.pairSheetRole?.let { role ->
-            // Allow on a pairing request opens the same dialog as Settings > Devices > "Pair a
-            // device…"; the code and QR show only here.
-            PairDialog(model, startsAsViewer = role == "viewer", onClose = { model.closePairSheet() })
-        }
-        if (model.confirmingDaemonUpdate) {
-            AlertDialog(
-                onDismissRequest = { model.cancelDaemonUpdate() },
-                title = { Text("Update masond now?") },
-                text = { Text(model.daemonUpdateConfirm, modifier = Modifier.testTag("daemon-update-confirm-text")) },
-                confirmButton = { Button(onClick = { model.confirmDaemonUpdate() }, modifier = Modifier.testTag("daemon-update-confirm")) { Text("Update now") } },
-                dismissButton = { Button(onClick = { model.cancelDaemonUpdate() }, modifier = Modifier.testTag("daemon-update-keep")) { Text("Keep waiting") } },
-            )
-        }
-        val monitorText = model.updating
-            ?: model.updateError
-            ?: if (model.updateAvailable) "A newer monitor is available (${model.latestMonitor.take(8)})." else null
-        if (monitorText != null) {
-            updateRow(model, monitorText, if (model.updateAvailable && model.updating == null) "Update monitor" else null, "monitor-update", theme, "update", sep = sep) { model.updateMonitor() }
-        }
-        model.header?.banners?.forEachIndexed { i, b ->
-            // Info is progress or already being handled: the top bar's status line, not a row.
-            if (b.level == "info") return@forEachIndexed
-            if (b.kind == "push_auth") {
-                // A refused push holds landing; the owner picks the key that fixes it.
-                val project = MonitorModel.pushAuthProject(b)
-                updateRow(model, b.text, if (model.canAct) "Choose SSH key…" else null, "push-auth:$project", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
-                    model.chooseSshKey(project)
-                }
-            } else if (b.kind == "git_credentials") {
-                // An https remote has no key to choose; a GitHub one can switch to SSH (owner only).
-                val project = MonitorModel.pushAuthProject(b)
-                updateRow(model, b.text, model.gitCredentialsButton(b), "git-credentials:$project", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
-                    model.useSshInstead(project)
-                }
-            } else if (b.kind == "health") {
-                // The pipeline's health session needs the owner: the button opens its dialog.
-                updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail) {
+    }
+    val monitorText = model.updating
+        ?: model.updateError
+        ?: if (model.updateAvailable) "A newer monitor is available (${model.latestMonitor.take(8)})." else null
+    if (monitorText != null) {
+        val button = if (model.updateAvailable && model.updating == null) "Update monitor" else null
+        row("monitor-update") { updateRow(model, monitorText, button, "monitor-update", theme, "update") { model.updateMonitor() } }
+    }
+    val banners = model.header?.banners.orEmpty()
+    banners.forEachIndexed { i, b ->
+        // Info is progress or already being handled: the top bar's status line, not a row.
+        if (b.level == "info") return@forEachIndexed
+        val key = mason.monitor.bannerKey(b)
+        val icon = BannerIcons.forDaemonKind(b.kind)
+        if (b.kind == "push_auth") {
+            // A refused push holds landing; the owner picks the key that fixes it.
+            val project = MonitorModel.pushAuthProject(b)
+            val button = if (model.canAct) "Choose SSH key…" else null
+            row(key) { updateRow(model, b.text, button, "push-auth:$project", theme, icon, detail = b.detail) { model.chooseSshKey(project) } }
+        } else if (b.kind == "git_credentials") {
+            // An https remote has no key to choose; a GitHub one can switch to SSH (owner only).
+            val project = MonitorModel.pushAuthProject(b)
+            val button = model.gitCredentialsButton(b)
+            row(key) { updateRow(model, b.text, button, "git-credentials:$project", theme, icon, detail = b.detail) { model.useSshInstead(project) } }
+        } else if (b.kind == "health") {
+            // The pipeline's health session needs the owner: the button opens its dialog.
+            row(key) {
+                updateRow(model, b.text, "Open session", "health-session:${b.session}", theme, icon, detail = b.detail) {
                     model.openOwnerSession(b.session)
                 }
-            } else if (b.kind == mason.monitor.PairRequest.KIND) {
-                // A phone asks to pair: Owner, Viewer or Deny, on owner monitors.
-                PairRequestRow(model, b, sep)
-            } else if (b.kind == "paused") {
-                // The whole pause group is drawn once, where the first pause is.
-                if (i == model.header?.banners?.indexOfFirst { it.kind == "paused" }) PauseGroup(model, theme, sep)
-            } else if (NoticeAction.path(b.action) != null) {
-                // An extension notice (s1789): the button runs its action; owner only.
-                val button = NoticeAction.button(b, model.canAct)
-                val label = if (model.noticeWorking) "Working…" else button?.title
-                updateRow(model, b.text, label, b.action, theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, buttonEnabled = !model.noticeWorking) {
+            }
+        } else if (b.kind == mason.monitor.PairRequest.KIND) {
+            // A phone asks to pair: Owner, Viewer or Deny, on owner monitors.
+            if (mason.monitor.PairRequest.id(b.target) != null && model.canAct) row(key) { PairRequestRow(model, b) }
+        } else if (b.kind == "paused") {
+            // The whole pause group is drawn once, where the first pause is.
+            if (i == banners.indexOfFirst { it.kind == "paused" }) {
+                model.pauseRows().forEach { p ->
+                    val rowKey = p.expanded?.let { "pause:" + mason.monitor.bannerKey(banners[it]) } ?: "pauses-collapsed"
+                    row(rowKey) { PauseRowView(model, theme, banners, p) }
+                }
+            }
+        } else if (NoticeAction.path(b.action) != null) {
+            // An extension notice (s1789): the button runs its action; owner only.
+            val button = NoticeAction.button(b, model.canAct)
+            val working = model.noticeWorking
+            val label = if (working) "Working…" else button?.title
+            row(key) {
+                updateRow(model, b.text, label, b.action, theme, icon, detail = b.detail, buttonEnabled = !working) {
                     model.actOnNotice(b.action)
                 }
                 model.noticeResult?.let { r ->
                     Text(r, style = theme.small(), modifier = Modifier.padding(horizontal = theme.spacingLarge).testTag("notice-result"))
                     LaunchedEffect(r) { delay(6000); if (model.noticeResult == r) model.noticeResult = null }
                 }
-            } else if (b.target.isNotEmpty()) {
-                // "Open it to look" (#1259): the button follows the banner's own address.
-                updateRow(model, b.text, "Open", "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, spoken = model.bannerSpoken(b)) {
-                    model.open(b.target)
-                }
-            } else {
-                val open: (() -> Unit)? = if (b.target.isEmpty()) null else ({ model.open(b.target) })
-                banner(model, b.text, "banner:$i", theme, BannerIcons.forDaemonKind(b.kind), sep = sep, detail = b.detail, open = open)
             }
+        } else if (b.target.isNotEmpty()) {
+            // "Open it to look" (#1259): the button follows the banner's own address.
+            val spoken = model.bannerSpoken(b)
+            row(key) { updateRow(model, b.text, "Open", "banner:$i", theme, icon, detail = b.detail, spoken = spoken) { model.open(b.target) } }
+        } else {
+            row(key) { banner(model, b.text, "banner:$i", theme, icon, detail = b.detail) }
         }
-        model.spokenNotificationRows().forEach { SpokenRowView(model, it, theme, sep) }
-        if (model.sshKeyProject != null) SshKeyDialog(model)
-        // The steps chat of the Instructions dialog is drawn inside it, not as a dialog of its own.
-        // The New Project window draws its own session's chat.
-        if (model.ownerSessionDialog != null && model.instructions == null && model.newProject?.session != model.ownerSessionDialog) OwnerSessionDialog(model)
-        if (model.sessionHistoryOpen) SessionHistoryDialog(model)
-        model.header?.pending_issues?.forEach { p ->
+    }
+    model.spokenNotificationRows().forEach { r -> row(r.key) { SpokenRowView(model, r, theme) } }
+    model.header?.pending_issues.orEmpty().forEach { p ->
+        row("pending:${p.project}:${p.number}") {
             val uri = androidx.compose.ui.platform.LocalUriHandler.current
-            sep()
             Row(
                 horizontalArrangement = Arrangement.spacedBy(theme.spacing),
                 modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.12f))
@@ -507,6 +528,7 @@ fun BannersView(model: MonitorModel) {
             }
         }
     }
+    return mason.monitor.distinctRows(rows)
 }
 
 /** How many open issues the tracker has not imported; the list is below the top bar. */
@@ -555,58 +577,54 @@ private fun IntakeTile(count: Int, open: () -> Unit) {
 }
 
 /**
- * The pauses: an expanded one is a full banner with Resume and a collapse button; collapsed ones are
- * icons, in the first expanded pause's row or alone in one compact row.
+ * One row of the pauses: an expanded one is a full banner with Resume and a collapse button;
+ * collapsed ones are icons, in the first expanded pause's row or alone in one compact row.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PauseGroup(model: MonitorModel, theme: Theme, sep: @Composable () -> Unit = {}) {
-    val banners = model.header?.banners ?: return
-    model.pauseRows().forEach { row ->
-        sep()
-        Row(
-            modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))
-                .padding(horizontal = theme.spacingLarge, vertical = theme.spacing)
-                .testTag(if (row.expanded == null) "paused-collapsed-row" else "paused-row:${row.expanded}"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            row.collapsed.forEach { i ->
-                val b = banners[i]
-                // A double click (double tap on touch) expands; one click does nothing, so the layout stays put.
-                TooltipArea(tooltip = {
-                    Text(b.text, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
-                }) {
-                    Box(
-                        modifier = Modifier.testTag("paused-icon:$i")
-                            .semantics { contentDescription = b.text; onClick(label = "Expand") { model.setPauseCollapsed(b.project, b.mode, false); true } }
-                            .combinedClickable(onClick = {}, onDoubleClick = { model.setPauseCollapsed(b.project, b.mode, false) }),
-                    ) {
-                        BannerImage(BannerIcons.forDaemonKind(b.kind), theme)
-                    }
+private fun PauseRowView(model: MonitorModel, theme: Theme, banners: List<mason.v1.Banner>, row: MonitorModel.PauseRow) {
+    Row(
+        modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))
+            .padding(horizontal = theme.spacingLarge, vertical = theme.spacing)
+            .testTag(if (row.expanded == null) "paused-collapsed-row" else "paused-row:${row.expanded}"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        row.collapsed.forEach { i ->
+            val b = banners[i]
+            // A double click (double tap on touch) expands; one click does nothing, so the layout stays put.
+            TooltipArea(tooltip = {
+                Text(b.text, style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+            }) {
+                Box(
+                    modifier = Modifier.testTag("paused-icon:$i")
+                        .semantics { contentDescription = b.text; onClick(label = "Expand") { model.setPauseCollapsed(b.project, b.mode, false); true } }
+                        .combinedClickable(onClick = {}, onDoubleClick = { model.setPauseCollapsed(b.project, b.mode, false) }),
+                ) {
+                    BannerImage(BannerIcons.forDaemonKind(b.kind), theme)
                 }
             }
-            val e = row.expanded
-            if (e != null) {
-                val b = banners[e]
-                Row(modifier = Modifier.weight(1f).testTag("banner:$e"), verticalAlignment = Alignment.CenterVertically) {
-                    BannerImage(BannerIcons.forDaemonKind(b.kind), theme)
-                    val one = NoticeText.oneLine(b.text, b.detail)
-                    Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
-                    DetailsButton(model, one, "banner:$e", null, extra = {
-                        if (model.canAct) Button(onClick = { model.resumePause(b.project, b.mode) }, modifier = Modifier.testTag("notification-detail-resume")) { Text("Resume") }
-                    })
-                    if (model.canAct) {
-                        Button(onClick = { model.resumePause(b.project, b.mode) }, modifier = Modifier.testTag("resume-pause:$e")) { Text("Resume") }
-                    }
-                    TooltipArea(tooltip = {
-                        Text("Collapse", style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
-                    }) {
-                        IconButton(
-                            onClick = { model.setPauseCollapsed(b.project, b.mode, true) },
-                            modifier = Modifier.testTag("collapse-pause:$e").semantics { contentDescription = "Collapse" },
-                        ) { Text("✕") }
-                    }
+        }
+        val e = row.expanded
+        if (e != null) {
+            val b = banners[e]
+            Row(modifier = Modifier.weight(1f).testTag("banner:$e"), verticalAlignment = Alignment.CenterVertically) {
+                BannerImage(BannerIcons.forDaemonKind(b.kind), theme)
+                val one = NoticeText.oneLine(b.text, b.detail)
+                Text(one.text, style = theme.body(FontWeight.Medium), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).semantics { contentDescription = if (one.detail.isEmpty()) one.text else "${one.text}. ${one.detail}" })
+                DetailsButton(model, one, "banner:$e", null, extra = {
+                    if (model.canAct) Button(onClick = { model.resumePause(b.project, b.mode) }, modifier = Modifier.testTag("notification-detail-resume")) { Text("Resume") }
+                })
+                if (model.canAct) {
+                    Button(onClick = { model.resumePause(b.project, b.mode) }, modifier = Modifier.testTag("resume-pause:$e")) { Text("Resume") }
+                }
+                TooltipArea(tooltip = {
+                    Text("Collapse", style = theme.small(color = theme.text), modifier = Modifier.background(theme.surface).padding(theme.spacing))
+                }) {
+                    IconButton(
+                        onClick = { model.setPauseCollapsed(b.project, b.mode, true) },
+                        modifier = Modifier.testTag("collapse-pause:$e").semantics { contentDescription = "Collapse" },
+                    ) { Text("✕") }
                 }
             }
         }
@@ -624,8 +642,7 @@ private fun SpokenMarker(theme: Theme) {
 
 /** A spoken alert that has no banner: its row opens its target, or lists the parts of a summary. */
 @Composable
-private fun SpokenRowView(model: MonitorModel, r: SpokenRow, theme: Theme, sep: @Composable () -> Unit) {
-    sep()
+private fun SpokenRowView(model: MonitorModel, r: SpokenRow, theme: Theme) {
     val one = NoticeText.oneLine(r.title, "")
     var open by remember { mutableStateOf(false) }
     Row(
@@ -660,8 +677,7 @@ private fun BannerImage(id: String?, theme: Theme) {
 }
 
 @Composable
-private fun banner(model: MonitorModel, text: String, tag: String, theme: Theme, icon: String? = null, sep: @Composable () -> Unit = {}, detail: String = "", open: (() -> Unit)? = null) {
-    sep()
+private fun banner(model: MonitorModel, text: String, tag: String, theme: Theme, icon: String? = null, detail: String = "", open: (() -> Unit)? = null) {
     val one = NoticeText.oneLine(text, detail)
     Row(
         modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))

@@ -24,6 +24,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             headerState = v
             prunePauseCollapse()
         }
+    /** The connection and project of the header last received: banners do not animate across a change of either. */
+    var headerStamp by mutableStateOf<Pair<Int, String>?>(null)
+        private set
     var sidebar by mutableStateOf<SidebarView?>(null)
     var home by mutableStateOf<HomeView?>(null)
     /** The Project view's cards, one per registered project (decision 2889); sent only while that page shows. */
@@ -2127,6 +2130,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         viewsFrom = connections
         v.header_?.let {
             header = it
+            headerStamp = connections to projectState
             noteMonitorBuild()
         }
         v.sidebar?.let { moveRefusals.clear(); sidebar = it; noteAttention(it); settleAfterView() }
