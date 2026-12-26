@@ -5973,6 +5973,17 @@ impl Store {
         })
     }
 
+    /// One `meta` value.
+    pub fn meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let key = key.to_string();
+        self.read(move |c| {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+        })
+    }
+
     /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
     /// other's change. `None` from `edit` leaves the value as it is.
     pub fn edit_meta(
