@@ -289,9 +289,28 @@ struct Link {
     /// The owner abandoned the batch (`POST /batches/{id}/abandon`), with this reason: its runs
     /// stop, nothing it found counts, and its members queue again without a mark against them.
     abandoned: Mutex<Option<String>>,
+    /// Set while the batch searches for the cause of a red (#3577).
+    red: Mutex<Option<RedHunt>>,
+}
+
+/// A red batch's search for the cause, as the owner's Land now sees it (#3577).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RedHunt {
+    /// The round whose tree a Land now lands.
+    pub round: u64,
+    /// What a whole-batch Land now does not pass, so the search goes on; `None`: it stops.
+    pub held: Option<&'static str>,
 }
 
 impl Link {
+    fn red(&self) -> Option<RedHunt> {
+        *self.red.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_red(&self, r: Option<RedHunt>) {
+        *self.red.lock().unwrap_or_else(|e| e.into_inner()) = r;
+    }
+
     fn tip(&self) -> Tip {
         self.tip.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -1412,6 +1431,16 @@ impl Landing {
         };
         *r.link.abandoned.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason.to_string());
         true
+    }
+
+    /// The search for the cause the running batch `batch` of project `p` is in, if it is (#3577).
+    pub(crate) fn red_hunt(&self, p: ProjectId, batch: u64) -> Option<RedHunt> {
+        let g = self.lock();
+        g.running
+            .get(&p)?
+            .iter()
+            .find(|x| x.link.batch.load(std::sync::atomic::Ordering::SeqCst) == batch)
+            .and_then(|r| r.link.red())
     }
 
     /// Take back an abandon mark set by [`Landing::abandon_running`] (the batch turned out to be
@@ -2818,6 +2847,21 @@ pub fn base_proof(batch: &RedShape, runs: &[BaseRun]) -> Result<String, String> 
 }
 
 /// Why a split run came out as it did, in a line, for the batch's detail (#1568).
+/// The red suites and tests in one line, for a batch note.
+fn still_red_names(
+    failed: &BTreeSet<String>,
+    failing: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    failed
+        .iter()
+        .map(|s| match failing.get(s).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{s} ({})", t.join(", ")),
+            None => s.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn split_why(red: bool, source: &str, notes: Option<&[String]>) -> String {
     let first = notes
         .and_then(|n| n.first())
@@ -6303,8 +6347,12 @@ impl CauseHunt {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn over(&self, d: &Daemon, cap: Duration) -> bool {
+    fn hunting(&self) -> bool {
         self.hunting.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn over(&self, d: &Daemon, cap: Duration) -> bool {
+        self.hunting()
             && self
                 .since_ms
                 .lock()
@@ -6314,6 +6362,13 @@ impl CauseHunt {
                 })
     }
 }
+
+/// Why a red batch's runs stop when the owner presses Land now on all of it.
+const HUNT_LAND_NOW: &str = "land now by the owner: the search for the cause stops";
+
+/// The debt Land now on a batch records for each member, and how its reason starts.
+pub(crate) const BATCH_MARK_SCOPE: &str = "landing:land_now";
+pub(crate) const BATCH_MARK_REASON: &str = "land now on batch #";
 
 fn cap_why(cap: Duration) -> String {
     format!(
@@ -7909,6 +7964,7 @@ impl Runner {
             }
             self.hunt.pause();
             *self.rejudge.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.link.set_red(None);
             rounds += 1;
             let _ = self.d.store.set_batch_round(batch_id, rounds as u64);
             if rounds == 1 {
@@ -8836,8 +8892,19 @@ impl Runner {
                     format!("{note}; {recheck_note}")
                 };
             }
+            // The owner's Land now stopped the search for the cause (#3577).
+            let mut hunted_out = false;
+            let mut reds_at_red = BTreeSet::new();
+            let mut reds_named = String::new();
+            'red: {
             if !vr.green {
                 self.hunt.start(d);
+                reds_at_red = vr.failed.clone();
+                reds_named = still_red_names(&vr.failed, &vr.failing);
+                self.link.set_red(Some(RedHunt {
+                    round: rounds as u64,
+                    held: self.land_now_held(&def, &vr.failed),
+                }));
                 self.step(StepId::FindingCause);
                 self.point("batch_red");
                 self.record(
@@ -8949,8 +9016,13 @@ impl Runner {
                         }
                     };
                 }
+                // Stop the hunt: land now (#3577), or end it at its cap (#3555).
                 macro_rules! capped {
                     ($l:lifetime) => {
+                        if self.hunt_land_now() && self.link.abandoned().is_none() {
+                            hunted_out = true;
+                            break 'red;
+                        }
                         if self.cap_hit() {
                             end_hunt!($l, cap_why(self.cfg.cause_cap));
                         }
@@ -8995,6 +9067,8 @@ impl Runner {
                     note = n;
                     continue 'outer;
                 }
+                // Pressed already: nothing more is searched, and the batch does not yield.
+                capped!('outer);
                 // A build that fails may be the base's own. A base that does not build makes
                 // every batch red, and the ladder would blame the first task of each one in
                 // turn: look at the base alone first. If it does not build, nobody is blamed,
@@ -10696,6 +10770,7 @@ impl Runner {
                                 reply.as_ref().map_or("none".to_string(), |r| r.to_string())
                             ),
                         );
+                        capped!('outer);
                         if let Some(sb) = reply
                             .as_ref()
                             .and_then(|r| mason_landing::judge::send_back_of(r, &ids))
@@ -10788,21 +10863,44 @@ impl Runner {
                         });
                     }
                     active.clear();
-                    break Err(why);
+                    break 'outer Err(why);
                 }
             }
+            }
+            if hunted_out {
+                self.hunt.pause();
+                self.yielded
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.take_pin_cut();
+                let _ = self.take_service_error();
+                // What was red is owed, like what was stopped.
+                for n in reds_at_red.iter().filter(|n| def.testing.suite(n).is_some()) {
+                    self.stopped
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(format!("suite:{n}"));
+                }
+                note = format!(
+                    "land now by the owner: stopped finding the cause; landing on the round-{rounds} tree; red when stopped: {reds_named}"
+                );
+                split_note = note.clone();
+                self.say(&format!("batch #{batch_id}: {note}"));
+            }
+            self.link.set_red(None);
             self.point("batch_verified");
             // A union that builds shows the base builds: an alert about it is over.
             // A red excused as the base's own was just raised: its alert and freeze stay.
-            if !base_excused {
+            // A tree landed red by Land now shows nothing about the base: alert and freeze stay.
+            if !base_excused && !hunted_out {
                 self.d.landing.clear(self.pid, "redbase");
                 let _ = self.d.store.clear_freeze(&self.project().id);
             } else {
                 // The base's own red says nothing about the batch size (#3134).
-                let _ = self
-                    .d
-                    .store
-                    .clear_batch_went_red(self.batch_id.load(std::sync::atomic::Ordering::SeqCst));
+                if base_excused {
+                    let _ = self.d.store.clear_batch_went_red(
+                        self.batch_id.load(std::sync::atomic::Ordering::SeqCst),
+                    );
+                }
                 // The ladder's runs left the integration worktree on a sub-batch: put it back on
                 // the assembled union that is about to be promoted.
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -13024,6 +13122,15 @@ impl Runner {
         let mut m =
             crate::suites::Members::new(&self.member_tasks, def).in_project(&self.project().id);
         m.stopped = self.stopped.clone();
+        let live = self.live_members();
+        if !live.is_empty() {
+            m.tasks = live;
+        }
+        let whole = crate::suites::Members {
+            tasks: m.tasks.clone(),
+            project: self.project().id.clone(),
+            ..Default::default()
+        };
         let stack = self.stack();
         let link = self.link.clone();
         let d = self.d.clone();
@@ -13039,6 +13146,12 @@ impl Runner {
         m.superseded = Some(Arc::new(move || {
             link.abandoned()
                 .map(|why| format!("abandoned by the owner: {why}"))
+                .or_else(|| {
+                    (hunt.hunting()
+                        && link.red().is_some_and(|r| r.held.is_none())
+                        && whole.land_now(&d).is_some())
+                    .then(|| HUNT_LAND_NOW.to_string())
+                })
                 .or_else(|| hunt.over(&d, cap).then(|| cap_why(cap)))
                 .or_else(|| stack.as_ref().and_then(|s| s.lost()))
                 .or_else(|| {
@@ -13060,9 +13173,60 @@ impl Runner {
 
     /// Has the owner pressed Land now on a member of this running batch (and no freeze
     /// holds it back)?
+    /// The members still in the landing step: one sent back or landed early has left the batch,
+    /// and no Land now is asked of it (#3577).
+    fn live_members(&self) -> Vec<TaskId> {
+        let Ok(w) = self.d.world() else {
+            return self.member_tasks.clone();
+        };
+        self.member_tasks
+            .iter()
+            .filter(|t| {
+                w.tasks
+                    .get(t)
+                    .is_some_and(|t| t.state == mason_core::State::Landing)
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Has the owner pressed Land now on the whole batch while it searches for the cause of a
+    /// red it may pass? The search then stops and the batch lands (#3577).
+    fn hunt_land_now(&self) -> bool {
+        self.hunt.hunting()
+            && self.link.red().is_some_and(|r| r.held.is_none())
+            && self.land_now()
+    }
+
+    /// What a whole-batch Land now does not pass, of a red: what every landing runs (#2819,
+    /// decision 3472).
+    fn land_now_held(
+        &self,
+        def: &mason_definition::Definition,
+        failed: &BTreeSet<String>,
+    ) -> Option<&'static str> {
+        if self.cfg.mode.uses_pr() {
+            Some("the pull request's checks")
+        } else if self.ev.floor_red.load(std::sync::atomic::Ordering::SeqCst) {
+            Some("a red build")
+        } else if self
+            .cfg
+            .tier("lint")
+            .is_some_and(|t| t.suites.iter().any(|s| failed.contains(s)))
+        {
+            Some("a red lint")
+        } else if failed.contains(crate::suites::REGRESSION_SUITE)
+            && !self.members(def).minimum_bypassed(&self.d)
+        {
+            Some("a red regression set")
+        } else {
+            None
+        }
+    }
+
     fn land_now(&self) -> bool {
         crate::suites::Members {
-            tasks: self.member_tasks.clone(),
+            tasks: self.live_members(),
             project: self.project().id.clone(),
             ..Default::default()
         }
@@ -13079,8 +13243,27 @@ impl Runner {
             .iter()
             .cloned()
             .collect();
-        if !scopes.is_empty() {
-            crate::suites::defer_stopped(&self.d, &self.project().id, landed, &scopes);
+        // A member whose Land now on the batch recorded its debt (#3577) owes the tier's suites
+        // there already: only the others are recorded.
+        let tier = self.tier_suites();
+        for task in landed {
+            let marked = self.d.store.debts(Some(*task), true).is_ok_and(|v| {
+                v.iter().any(|x| {
+                    x.scope == BATCH_MARK_SCOPE && x.reason.starts_with(BATCH_MARK_REASON)
+                })
+            });
+            let mine: Vec<String> = scopes
+                .iter()
+                .filter(|s| {
+                    !marked
+                        || s.strip_prefix("suite:")
+                            .is_none_or(|n| !tier.iter().any(|t| t == n))
+                })
+                .cloned()
+                .collect();
+            if !mine.is_empty() {
+                crate::suites::defer_stopped(&self.d, &self.project().id, &[*task], &mine);
+            }
         }
         let owed = self.own_owed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (task, suite, what) in owed.iter().filter(|o| landed.contains(&o.0)) {
@@ -13093,6 +13276,20 @@ impl Runner {
                 &format!("landing did not run {what}; owed after the merge"),
             );
         }
+    }
+
+    /// The suites a `landing:land_now` debt runs: the batch tier's, else the test step's.
+    fn tier_suites(&self) -> Vec<String> {
+        if let Some(t) = self.cfg.tier("batch").filter(|t| !t.suites.is_empty()) {
+            return t.suites.clone();
+        }
+        self.d
+            .current_def(self.pid)
+            .steps
+            .iter()
+            .find(|s| s.kind == mason_definition::StepType::Test)
+            .map(|s| s.suites.clone())
+            .unwrap_or_default()
     }
 
     /// The members that are forced at the head they joined with. Read live, as the owner may
@@ -13144,6 +13341,7 @@ impl Runner {
         // cause hunt is out of time: nothing it runs from here counts.
         self.link.abandoned().is_some()
             || self.cap_hit()
+            || self.hunt_land_now()
             || (self.kind != "force"
                 && (!self.forced_members().is_empty() || !self.land_now_split().is_empty()))
     }
@@ -13156,7 +13354,7 @@ impl Runner {
             return vec![];
         }
         crate::suites::Members {
-            tasks: self.member_tasks.clone(),
+            tasks: self.live_members(),
             project: self.project().id.clone(),
             ..Default::default()
         }
@@ -14957,6 +15155,8 @@ impl Runner {
             "abandoned by the owner: requeue"
         } else if self.cap_hit() {
             "the cause hunt is out of time (on_red.cause_cap)"
+        } else if self.hunt_land_now() {
+            HUNT_LAND_NOW
         } else if self.departed() {
             "a member left the batch (canceled or retried): the rest verify again"
         } else if !self.land_now_split().is_empty() {
