@@ -373,14 +373,17 @@ struct EquatableGraphCard: View, Equatable {
     let model: MonitorModel?
     let open: (UInt64) -> Void
     #if DEBUG
-    @StateObject private var identity = GraphCardIdentity()
+    @State private var identity = GraphCardIdentity()
     #endif
 
     static func == (a: Self, b: Self) -> Bool { a.value == b.value }
 
     var body: some View {
         #if DEBUG
-        let _ = { GraphCardBuilds.n += 1; _ = identity }()
+        let _ = {
+            GraphCardBuilds.n += 1
+            if !identity.counted { identity.counted = true; GraphCardBuilds.identities += 1 }
+        }()
         #endif
         TaskCard(node: value.node, size: value.size, model: model, open: open)
     }
@@ -390,8 +393,9 @@ struct EquatableGraphCard: View, Equatable {
 /// Card bodies built, for the offscreen test that counts them.
 enum GraphCardBuilds { nonisolated(unsafe) static var n = 0; nonisolated(unsafe) static var identities = 0 }
 
-/// Made once per card identity: a card that keeps its identity makes no second one.
-private final class GraphCardIdentity: ObservableObject {
-    init() { GraphCardBuilds.identities += 1 }
+/// Kept by `@State`, so a card that keeps its identity is counted once. `@State` makes a new one
+/// on every parent rebuild and drops it, so the count is taken from the body, not from `init`.
+private final class GraphCardIdentity {
+    var counted = false
 }
 #endif
