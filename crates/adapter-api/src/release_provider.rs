@@ -271,6 +271,10 @@ pub trait ReleaseProvider: Send + Sync {
     fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError>;
     /// The run of `tag` at `sha`: both must match.
     fn locate(&self, tag: &str, sha: &str) -> Result<Option<RunRef>, ApiError>;
+    /// The web page of the run, when the provider has one and has seen it.
+    fn run_url(&self, _run: &RunRef) -> Result<Option<String>, ApiError> {
+        Ok(None)
+    }
     /// Steps, jobs and a log tail.
     fn poll(&self, run: &RunRef) -> Result<RunSnapshot, ApiError>;
     fn artifacts(&self, run: &RunRef) -> Result<Vec<Artifact>, ApiError>;

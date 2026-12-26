@@ -323,6 +323,12 @@ impl Daemon {
             mason_store::StoreError::NewerSchema { .. } => format!("{NEWER_SCHEMA}{e}"),
             e => format!("cannot open the store: {e}"),
         })?;
+        // A test world's store is thrown away with it; no production build reads either setting.
+        if crate::testcfg::ENABLED
+            && (cfg.relaxed_store_sync || crate::testcfg::get("store_sync").as_deref() == Some("off"))
+        {
+            store.relax_durability().map_err(|e| e.to_string())?;
+        }
         crate::update::reached(crate::update::Milestone::StoreOpen);
 
         // Give each configured project a stable numeric id, registering new ones.
