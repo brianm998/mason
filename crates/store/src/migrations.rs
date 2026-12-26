@@ -1622,6 +1622,14 @@ const STEPS: &[&str] = &[
     // (#3977) What a post-land hold saw red, one `suite<TAB>test` line each (an empty test: the
     // suite did not build). Empty on a hold from before this step. Additive.
     "ALTER TABLE postland_holds ADD COLUMN red TEXT NOT NULL DEFAULT '';",
+    // The workflow files a person approved for a task (decision 2019, amended 2026-12-25): one
+    // `mode blob path` line each (`D path` for a deletion), as the branch changed them then.
+    "CREATE TABLE workflow_approvals (
+         task    INTEGER PRIMARY KEY,
+         content TEXT NOT NULL,
+         by      TEXT NOT NULL,
+         at      INTEGER NOT NULL
+     );",
     // (#3976) `test_greens` stored compactly: each key (project, definition hash, tree, host
     // kind) and each test name once, with integer ids, and the greens as ids in a WITHOUT ROWID
     // table. `last_ms` is the newest `at_ms` of the greens that name an id, so an id older than
