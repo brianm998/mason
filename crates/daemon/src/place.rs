@@ -152,6 +152,11 @@ pub struct Facts {
     /// a GitHub run would overlay the base's workflows, so a check of the edited workflow would
     /// read the old copy. Such a run goes to a node (whose tree is the task's own) or waits.
     pub workflow_edit_unapproved: bool,
+    /// The task whose run this is, for the command that approves its workflow edit.
+    pub task_id: Option<u64>,
+    /// With an unapproved workflow edit and a suite that names an OS: no node, busy or free,
+    /// could take this run, so it waits for the approval and not for a node.
+    pub no_node_fits: bool,
     /// The OS of the machine a run kept here would use: [`crate::nodes::host_os`] in the daemon.
     /// A Windows or Linux suite never runs on a machine of another OS. A field, not a call, so
     /// the decision is the same whatever machine runs the tests.
@@ -528,6 +533,8 @@ impl Facts {
             coordinator_only: false,
             slow_notes: vec![],
             workflow_edit_unapproved: false,
+            task_id: None,
+            no_node_fits: false,
             host_os: crate::nodes::host_os(),
         }
     }
@@ -824,6 +831,15 @@ fn off_machine(f: &Facts, project_runs_on: &String, mode: Mode, from: Source) ->
 /// Two questions follow, in this order: may the run leave this machine (`may_leave`), and where
 /// off it (`off_machine`). The reason is always given.
 pub fn decide(f: &Facts) -> Place {
+    // A suite that names an OS is never placed on a node that runs another: its result would be
+    // thrown away ("ran on macOS, not Linux").
+    if let Some(os) = f.suite_runs_on.as_deref().and_then(crate::nodes::os_of) {
+        if f.nodes.iter().any(|n| n.os != os) {
+            let mut g = f.clone();
+            g.nodes.retain(|n| n.os == os);
+            return decide(&g);
+        }
+    }
     let place = decide_base(f);
     if f.workflow_edit_unapproved && place.is_github() {
         return without_github(f);
@@ -834,6 +850,16 @@ pub fn decide(f: &Facts) -> Place {
 /// What a run waits for when its task's workflow edit is not approved and no node can take it.
 pub const WAITS_FOR_WORKFLOW_APPROVAL: &str = "waits for the owner's approval of the workflow edit";
 
+/// [`WAITS_FOR_WORKFLOW_APPROVAL`] with what to do about it. An approval covers the workflow
+/// files as they were committed when it was given.
+pub fn waits_for_workflow_approval(task: Option<u64>) -> String {
+    let task = task.map_or_else(|| "<id>".to_string(), |t| t.to_string());
+    format!(
+        "{WAITS_FOR_WORKFLOW_APPROVAL} as it is now (commit it, then run `mason task \
+         approve-protected {task}`; again if it was approved before the files changed)"
+    )
+}
+
 /// The place of a run that GitHub would have taken but must not (an unapproved workflow edit,
 /// where GitHub's overlay shows the base's workflows): a node if one has room, else a wait. A
 /// `github_only` suite has no node: it waits for the approval itself (#3737).
@@ -843,7 +869,7 @@ fn without_github(f: &Facts) -> Place {
             nid: wait_nid(AWAITS_APPROVAL),
             name: String::new(),
             from: Source::Suite,
-            why: WAITS_FOR_WORKFLOW_APPROVAL.into(),
+            why: waits_for_workflow_approval(f.task_id),
         };
     }
     let mut g = f.clone();
@@ -856,11 +882,17 @@ fn without_github(f: &Facts) -> Place {
             from,
             why: format!("{why}; the task edits a workflow the owner has not approved, so GitHub would run the base's"),
         },
+        // With no node that could ever take it, a wait for a node would not see the approval:
+        // the run is handed back to be placed again, as a `github_only` one is.
         _ => Place::Node {
-            nid: wait_nid(""),
+            nid: wait_nid(if f.no_node_fits {
+                AWAITS_APPROVAL
+            } else {
+                ""
+            }),
             name: String::new(),
             from: f.effective().1,
-            why: WAITS_FOR_WORKFLOW_APPROVAL.into(),
+            why: waits_for_workflow_approval(f.task_id),
         },
     }
 }
@@ -870,13 +902,29 @@ fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
     let Some(p) = d.project_id_by_name(project).and_then(|i| d.project(i)) else {
         return false;
     };
-    if p.services.remote.is_none() || crate::submit::workflows_from_branch(d, task) {
+    if p.services.remote.is_none() {
         return false;
     }
+    let submitted = crate::submit::is_submitted(d, task);
     let (wt, base) = (p.worktree(&d.cfg, task), p.base_ref());
-    workflow_touch_cached(&wt, &base, || {
+    if submitted && crate::submit::workflows_from_branch(d, task) {
+        return false;
+    }
+    let touches = workflow_touch_cached(&wt, &base, || {
         crate::suites::worktree_paths(&wt, &base).is_some_and(|v| touches_workflows(&v))
-    })
+    });
+    if !touches || submitted {
+        return touches;
+    }
+    // The content a person approved, against the content here now.
+    let Ok(Some((approved, by))) = d.store.workflow_approval(task) else {
+        return true;
+    };
+    crate::submit::is_reviewed_by(&by)
+        || workflow_touch_in(&WORKFLOW_CONTENT, &wt, &base, || {
+            crate::remote::workflow_content(&wt, &base).ok()
+        })
+        .is_none_or(|now| now != approved)
 }
 
 /// How long a worktree's "touches the workflows" answer is reused when nothing in the worktree
@@ -884,9 +932,13 @@ fn workflow_edit_unapproved(d: &Daemon, project: &str, task: u64) -> bool {
 const WORKFLOW_TOUCH_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 type WorkflowStamp = Vec<(String, u64, u64)>;
-type WorkflowCache = Mutex<BTreeMap<(std::path::PathBuf, String), (WorkflowStamp, bool, Instant)>>;
+type WorkflowCache<T = bool> =
+    Mutex<BTreeMap<(std::path::PathBuf, String), (WorkflowStamp, T, Instant)>>;
 
 static WORKFLOW_TOUCH: WorkflowCache = Mutex::new(BTreeMap::new());
+/// The workflow content of a worktree with an approval to check it against. A stale answer here
+/// only places the run: the snapshot checks the content it keeps.
+static WORKFLOW_CONTENT: WorkflowCache<Option<String>> = Mutex::new(BTreeMap::new());
 
 fn stat_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
     let m = std::fs::metadata(path).ok()?;
@@ -939,12 +991,12 @@ fn workflow_touch_cached(wt: &std::path::Path, base: &str, compute: impl FnOnce(
     workflow_touch_in(&WORKFLOW_TOUCH, wt, base, compute)
 }
 
-fn workflow_touch_in(
-    cache: &WorkflowCache,
+fn workflow_touch_in<T: Clone>(
+    cache: &WorkflowCache<T>,
     wt: &std::path::Path,
     base: &str,
-    compute: impl FnOnce() -> bool,
-) -> bool {
+    compute: impl FnOnce() -> T,
+) -> T {
     let stamp = workflow_stamp(wt);
     if stamp.is_empty() {
         return compute();
@@ -965,7 +1017,7 @@ fn workflow_touch_in(
     if m.len() > 512 {
         m.retain(|_, v| v.2.elapsed() < WORKFLOW_TOUCH_TTL);
     }
-    m.insert(key, (stamp, got, Instant::now()));
+    m.insert(key, (stamp, got.clone(), Instant::now()));
     got
 }
 
@@ -1890,12 +1942,25 @@ pub fn facts_for(
         slow_notes: vec![],
         workflow_edit_unapproved: !suite.base_run
             && task.is_some_and(|t| workflow_edit_unapproved(d, project, t)),
+        task_id: task,
+        no_node_fits: false,
         host_os: crate::nodes::host_os(),
     };
     let r = crate::nodes::rooms_with_notes(d, project, Some(suite));
     f.nodes = r.rooms;
     f.prefer_github = r.prefer_github;
     f.slow_notes = r.notes;
+    if f.workflow_edit_unapproved
+        && suite
+            .runs_on
+            .as_deref()
+            .and_then(crate::nodes::os_of)
+            .is_some()
+    {
+        let (enabled, allowed, cands) =
+            crate::nodes::candidates_for(d, project, &suite.name, &suite.command);
+        f.no_node_fits = !enabled || !allowed || !cands.iter().any(|c| c.usable && c.covers);
+    }
     // A `build` or `unit` check belongs to its own suites (`check = ...`).
     if suite.check.is_some() {
         f.warm = Some(Warm {
@@ -4330,6 +4395,29 @@ mod workflow_edit_tests {
     #[test]
     fn approved_workflow_edit_goes_to_github() {
         assert!(decide(&facts(true, vec![])).is_github());
+    }
+
+    #[test]
+    fn a_suite_that_names_an_os_is_not_placed_on_a_node_of_another() {
+        for unapproved in [false, true] {
+            let linux = decide(&Facts {
+                suite_runs_on: Some("ubuntu-latest".into()),
+                suite_github: false,
+                ..facts(!unapproved, vec![room()])
+            });
+            assert!(
+                !matches!(&linux, Place::Node { name, .. } if !name.is_empty()),
+                "{linux:?}"
+            );
+        }
+        let mac = decide(&Facts {
+            suite_runs_on: Some("macos-latest".into()),
+            ..facts(false, vec![room()])
+        });
+        assert!(
+            matches!(&mac, Place::Node { name, .. } if name == "marmot"),
+            "{mac:?}"
+        );
     }
 }
 
