@@ -232,7 +232,12 @@ pub(super) fn discard_host(hosts: &Path, id: &str, log_dir: &Path) {
         if !dir.exists() {
             continue;
         }
-        if let Ok(mut h) = HostClient::connect(&dir.join("sock"), PREVIOUS, CURRENT, "daemon") {
+        if let Ok(mut h) = HostClient::connect(
+            &mason_step_host::host::sock_path(&dir),
+            PREVIOUS,
+            CURRENT,
+            "daemon",
+        ) {
             let _ = h.stop(1000);
         }
         let _ = mason_step_host::registry::reap_dir_by(&dir, "daemon");
