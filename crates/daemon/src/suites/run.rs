@@ -2302,6 +2302,16 @@ pub(super) fn run_beside<A, B: Send>(
     })
 }
 
+/// Give the step's lease back while the step goes on. Unlike `release_lease` the suites stay on
+/// the live list, so the runs beside still count as this step's work.
+fn give_back_slot(c: &Ctx) {
+    let lease = c.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if lease.is_some() {
+        drop(lease);
+        c.d.admit();
+    }
+}
+
 /// A device for a gate that runs a suite outside its own attempt loop.
 /// `Err` when the suite needs a device and none is free: the gate is skipped,
 /// not failed.
@@ -4385,7 +4395,15 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     let (phased, others) = run_beside(
                         &stop,
                         run_cargo,
-                        |p| !matches!(p, SuiteRun::Done { .. }),
+                        |p| {
+                            let done = matches!(p, SuiteRun::Done { .. });
+                            // Nothing more runs in the cargo suite's slot: give it back before
+                            // the wait for the runs beside, which may be waiting for it (#4145).
+                            if done {
+                                give_back_slot(c);
+                            }
+                            !done
+                        },
                         || {
                             std::thread::scope(|sc| {
                                 let exit = beside.as_ref().map(|es| {
