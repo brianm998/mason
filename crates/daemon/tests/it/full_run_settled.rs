@@ -107,10 +107,14 @@ fn head(w: &W) -> (String, String) {
 
 /// A world with a finished red full run of its tip, whose record holds `red`.
 fn world_red(red: &str) -> T {
+    world_red_files(red, &[])
+}
+
+fn world_red_files(red: &str, files: &[(&str, &str)]) -> T {
     let w = world_with(
         CFG,
         &|_| "[ci]\nkind = \"command\"\ntrigger = \"true\"\nstatus = \"true\"\ncancel = \"true\"\npoll_s = 100000\ntimeout_s = 120\n".to_string(),
-        &[],
+        files,
     );
     let (sha, _) = head(&w);
     let id = w
@@ -383,4 +387,59 @@ fn the_release_check_and_the_update_channel_do_not_count_a_settled_run_as_green(
     let read = judge_runs(&[run], &Which::default());
     // The release check does not count a dispatch run at all, so it has no green from this one.
     assert_ne!(read.ci, mason_releases::release_run::Ci::Green);
+}
+
+/// `alpha` for the reruns: `a::b` passes unless the tree holds `red.ab`; each run adds a line to
+/// the file `runs.path` names.
+const NAMED: &str = r#"#!/bin/sh
+[ -f runs.path ] && echo run >> "$(cat runs.path)"
+echo "1..1"
+if [ -f red.ab ]; then echo "not ok 1 - a::b"; exit 1; fi
+echo "ok 1 - a::b"
+"#;
+const ONE_TEST: &str =
+    r#"[{"workflow":"CI","job":"test (1)","group":"test","signatures":["a::b"]}]"#;
+
+#[test]
+fn a_failure_with_no_fix_task_is_rerun_once_and_settles_the_run() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);
+    // No later commit: nothing to rerun on.
+    assert_eq!(t.card().state, "red");
+    let runs = t.w.s.root.path().join("runs");
+    t.w.s.push_files(
+        &[("runs.path", runs.to_str().unwrap())],
+        "count the runs",
+    );
+    let (tip, _) = head(&t.w);
+    t.push_run(&tip);
+    wait_for("the rerun to settle the run", 240, || {
+        t.card().full_state == "settled"
+    });
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    assert!(t.w.d.store.ledger().unwrap().is_empty());
+}
+
+#[test]
+fn a_failure_with_no_fix_task_that_fails_again_stays_red_with_a_fix_filed() {
+    let t = world_red_files(ONE_TEST, &[("checks.sh", NAMED)]);
+    t.land("red.ab");
+    let entry = || {
+        t.w.d
+            .store
+            .ledger()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.test == "a::b")
+    };
+    wait_for("the rerun's red to get a fix", 240, || {
+        let c = t.card();
+        assert_eq!(c.state, "red", "{}", c.line);
+        entry().is_some_and(|r| r.fix_task.is_some())
+    });
+    let row = entry().unwrap();
+    assert_eq!((row.suite.as_str(), row.source.as_str()), ("alpha", "base"));
+    let fix = TaskId(row.fix_task.unwrap());
+    assert!(t.w.d.world().unwrap().tasks.contains_key(&fix));
+    let c = t.card();
+    assert!(c.line.ends_with("1 of 1 failures left"), "{}", c.line);
 }
