@@ -148,6 +148,9 @@ fi
 # Read here and not passed on: a script that drives this runner itself is not in the agent's check.
 in_check=${MASON_EXIT_IN_CHECK:-}
 unset MASON_EXIT_IN_CHECK
+# The selection is made: what it was made from is not passed on either. A script that drives this
+# runner in a scratch repository would take this run's list or shard and select nothing there.
+unset MASON_EXIT_SELECTION_FILE MASON_EXIT_ONLY MASON_EXIT_SHARD
 # One script must not use a whole run: over the limit it is killed and reported, the rest still run (s843).
 limit=${MASON_EXIT_SCRIPT_LIMIT_S:-900}
 budget=${MASON_RUN_BUDGET_S:-}
