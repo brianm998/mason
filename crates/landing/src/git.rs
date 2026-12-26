@@ -356,9 +356,9 @@ static LISTED: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
 /// The cache is emptied when it reaches this many files.
 const LISTED_MAX: usize = 512;
 /// The largest file whose answer is cached (and the largest `.git`, `HEAD` or `commondir` read).
-const CONFIG_MAX: u64 = 1 << 20;
+pub(crate) const CONFIG_MAX: u64 = 1 << 20;
 
-enum Small {
+pub(crate) enum Small {
     Missing,
     Bytes(Vec<u8>),
     /// Not a regular file, too large or unreadable.
@@ -368,6 +368,11 @@ enum Small {
 /// Read a small regular file without blocking: an agent can put a FIFO or a link to a device
 /// where git expects a file, and this read has no deadline.
 fn read_small(path: &Path) -> Small {
+    read_capped(path, CONFIG_MAX)
+}
+
+/// [`read_small`] with a size limit of the caller's choosing.
+pub(crate) fn read_capped(path: &Path, max: u64) -> Small {
     use std::io::Read;
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
@@ -385,14 +390,14 @@ fn read_small(path: &Path) -> Small {
         return Small::Other;
     }
     let mut bytes = vec![];
-    match file.take(CONFIG_MAX + 1).read_to_end(&mut bytes) {
-        Ok(n) if n as u64 <= CONFIG_MAX => Small::Bytes(bytes),
+    match file.take(max + 1).read_to_end(&mut bytes) {
+        Ok(n) if n as u64 <= max => Small::Bytes(bytes),
         _ => Small::Other,
     }
 }
 
 /// What reading the repository's files says about `cwd`.
-enum Found {
+pub(crate) enum Found {
     /// The canonical common and git directories.
     Repo(PathBuf, PathBuf),
     /// No directory from `cwd` up holds a `.git` or a `HEAD`: not a repository.
@@ -445,7 +450,7 @@ fn plain_git_dir(gitdir: &Path) -> Option<(PathBuf, PathBuf)> {
 /// git's own discovery, for a plain clone, a linked worktree and a bare repository, without
 /// starting git. Read afresh on every call: a `.git` file can be rewritten to name another
 /// directory.
-fn discover(cwd: &Path) -> Found {
+pub(crate) fn discover(cwd: &Path) -> Found {
     let redirected = ["GIT_DIR", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"];
     if redirected.iter().any(|v| std::env::var_os(v).is_some()) {
         return Found::Unsure;
@@ -929,10 +934,44 @@ pub fn show_raw(cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8>, GitError> 
     run_raw_for(cwd, &["show", &format!("{rev}:{path}")], default_deadline())
 }
 
-/// [`run_for`] without the decoding: git's stdout as it came.
+/// git's stdout as it came, for `-z` listings and file contents.
+#[track_caller]
+pub fn run_bytes(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    run_raw_for(cwd, args, default_deadline())
+}
+
+/// The canonical common directory of the repository at `cwd`, which its worktrees share; none
+/// when `cwd` is in no repository or its config is refused. Read from the files where they are
+/// plain, so no git is started.
+#[track_caller]
+pub fn common_dir(cwd: &Path) -> Option<PathBuf> {
+    vet_local_config(cwd).ok()?;
+    git_dirs(cwd).map(|(common, _)| common)
+}
+
+/// [`run_for`] without the decoding: git's stdout as it came. Some reads are answered without
+/// starting git ([`crate::reads`]); only a git that starts is counted, at the caller's site.
 #[track_caller]
 fn run_raw_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, GitError> {
-    count_spawn(std::panic::Location::caller());
+    let at = std::panic::Location::caller();
+    if let Err(why) = vet_local_config(cwd) {
+        return Err(GitError {
+            args: args.iter().map(|s| s.to_string()).collect(),
+            code: None,
+            stderr: why,
+            timed_out: false,
+        });
+    }
+    crate::reads::answer(cwd, args, &mut |asked| spawn(at, cwd, asked, limit))
+}
+
+/// Start git for [`run_raw_for`].
+fn spawn(
+    at: &'static std::panic::Location<'static>,
+    cwd: &Path,
+    args: &[&str],
+    limit: Duration,
+) -> Result<Vec<u8>, GitError> {
     let err = |code, stderr: String, timed_out| GitError {
         args: args.iter().map(|s| s.to_string()).collect(),
         code,
@@ -943,9 +982,12 @@ fn run_raw_for(cwd: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, Gi
     let _held = lock
         .as_ref()
         .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+    // Vetted again here, after the wait for the lock: a fetch can be held up as long as the one
+    // before it, and the config is writable by agents all that time.
     if let Err(why) = vet_local_config(cwd) {
         return Err(err(None, why, false));
     }
+    count_spawn(at);
     let mut cmd = command();
     cmd.args(["-c", "user.name=MASON", "-c", "user.email=mason@localhost"])
         .args(["-c", "commit.gpgsign=false", "-c", "core.editor=true"]);
@@ -1813,6 +1855,48 @@ mod hygiene_tests {
             assert!(vet_local_config(&at).is_ok(), "{}", at.display());
         }
         assert_eq!(spawns_on_this_thread(""), before);
+    }
+
+    #[test]
+    fn a_config_made_unsafe_while_a_fetch_waits_for_the_lock_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q", "--bare", "origin.git"]).unwrap();
+        run(d.path(), &["clone", "-q", "origin.git", "repo"]).unwrap();
+        let repo = d.path().join("repo");
+
+        // With the config unchanged, the two vets of a call start no git: one launch, the fetch.
+        run(&repo, &["fetch", "-q"]).unwrap();
+        let before = spawns_on_this_thread("");
+        run(&repo, &["fetch", "-q"]).unwrap();
+        assert_eq!(spawns_on_this_thread(""), before + 1);
+
+        let lock = fetch_lock(&repo);
+        let held = lock.lock().unwrap();
+        // This handle and the registry's.
+        assert_eq!(std::sync::Arc::strong_count(&lock), 2);
+        let at = repo.clone();
+        let waiting = std::thread::spawn(move || {
+            let here = line!() + 1;
+            let got = run(&at, &["fetch", "-q"]);
+            (got, spawns_on_this_thread(&format!("{}:{here}", file!())))
+        });
+        // A third handle: the call is past the first vet and about to wait for the lock.
+        while std::sync::Arc::strong_count(&lock) < 3 {
+            assert!(
+                !waiting.is_finished(),
+                "the fetch did not wait for the lock"
+            );
+            std::thread::yield_now();
+        }
+        append(
+            &repo.join(".git/config"),
+            "[filter \"late\"]\n\tclean = touch /tmp/never\n",
+        );
+        drop(held);
+        let (got, started) = waiting.join().unwrap();
+        let e = got.expect_err("the config was not vetted after the wait");
+        assert!(e.stderr.contains("filter.late.clean"), "{}", e.stderr);
+        assert_eq!(started, 0, "git was started for the fetch");
     }
 
     #[test]
