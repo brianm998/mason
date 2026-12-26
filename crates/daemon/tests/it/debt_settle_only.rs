@@ -6,7 +6,6 @@
 use crate::support;
 use mason_daemon::suites;
 use mason_daemon::Daemon;
-use mason_landing::git;
 use serde_json::json;
 use std::sync::Arc;
 use support::*;
@@ -65,10 +64,7 @@ fn world() -> (Scratch, Arc<Daemon>) {
 
 fn tip(d: &Arc<Daemon>) -> String {
     let p = d.project(d.project_id_by_name("scratch").unwrap()).unwrap();
-    git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 fn landed_debt(d: &Arc<Daemon>, task: u64) -> u64 {
