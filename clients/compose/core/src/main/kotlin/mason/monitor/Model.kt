@@ -51,9 +51,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     /** Which connection [taskGraph] came over, and the latest view of any kind: nothing animates across a reconnect. */
     var taskGraphFrom by mutableStateOf(0)
         private set
-    /** Which connection [sidebar] and [home] came over, for the same reason. */
-    var sidebarFrom by mutableStateOf(0)
-        private set
+    /** Which connection [home] came over, for the same reason. */
     var homeFrom by mutableStateOf(0)
         private set
     var viewsFrom by mutableStateOf(0)
