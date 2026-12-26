@@ -71,7 +71,8 @@ pub struct Facts {
 pub struct ReleaseFailure {
     /// The build record's id.
     pub build: u64,
-    /// The end could not be confirmed: a warning, not an error.
+    /// A warning, not an error: the end could not be confirmed, or the build has no end and
+    /// MASON lost track of it or it runs too long (task 3759).
     pub unconfirmed: bool,
     /// The alert's words and the time.
     pub line: String,
