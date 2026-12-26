@@ -275,6 +275,9 @@ ci_jobs = ["exit-scripts (ubuntu-latest, *)"]
 # its budget allows (decision 2809, amending 2200); with no fresh map it runs only the own ones.
 # The nightly full run of every script is the `[schedule.full-ci]` run of ci.yml in the project
 # registration.
+# A task's testing level changes the test step (decisions 3116 and 3693): at `full` this suite is
+# not narrowed to the own and red scripts and takes the coverage selection above; below `medium`
+# it does not run unless it was red in an earlier test step.
 timeout = "90m"
 command = '''MASON_TEST_MIN_WAIT_S=${MASON_TEST_MIN_WAIT_S:-540} bash "${MASON_GATES:-.}/scripts/run-changed-exit-scripts.sh"'''
 # On GitHub the selected scripts are split four ways (#880, decision 0836): every runner selects the
