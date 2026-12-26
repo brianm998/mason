@@ -2832,7 +2832,10 @@ fn rerun_tests_inner(
             }
         }
     }
-    Rerun::Ran(j.results.failed_names())
+    // A requested name with no result is not a pass: it stays on the list (#3979).
+    let mut still = j.results.failed_names();
+    still.extend(unanswered(suite, tests, &j.results));
+    Rerun::Ran(still)
 }
 
 /// Whether a host of run `id` is already there: one a daemon that went down left behind, which
@@ -3878,7 +3881,8 @@ pub(super) fn run_once(c: &Ctx, again: &std::cell::Cell<bool>, pass: u32) {
                     }
                     // Run after the cargo suite instead: it answers what it passed, and only
                     // what is left runs here (#1962); the first run's passes are kept.
-                    Err((first, unpassed)) => {
+                    Err(left_over) => {
+                        let (first, unpassed) = *left_over;
                         let note = format!(
                             "{name}: run again after {CARGO_SUITE}, which did not answer: {}",
                             unpassed.join(", ")
@@ -5658,7 +5662,7 @@ pub(crate) fn run_over(
                     }
                 }
                 // Scripts that never started are no failure: red only for those that ran.
-                let (ran, not_run) = split_unrun_names(&failing);
+                let (mut ran, not_run) = split_unrun_names(&failing);
                 if ran.is_empty() {
                     if !not_run.is_empty() {
                         out.notes.push(format!(
@@ -5676,7 +5680,14 @@ pub(crate) fn run_over(
                             not_run.len()
                         ));
                     }
-                    out.failing.insert(name.clone(), ran);
+                    // Part of the run never finished (#3979): no list of names says what is
+                    // left, so the suite is not rerun or excused by its names alone.
+                    if part_unfinished(&feedback) {
+                        ran.clear();
+                    }
+                    if !ran.is_empty() {
+                        out.failing.insert(name.clone(), ran);
+                    }
                 }
                 out.notes.push(format!("{name}: {}", tail(&feedback, 12)));
             }
@@ -6511,6 +6522,7 @@ mod cargo_run_log_tests {
                     })
                     .collect(),
                 starved: vec![],
+                broken: vec![],
             }),
             notes: vec![],
         }
