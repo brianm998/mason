@@ -210,6 +210,66 @@ impl DirTarget {
             .map(|(n, _)| n.as_str())
             .find(|n| rest == format!("{n}.rs") || rest.starts_with(&format!("{n}/")))
     }
+
+    /// The modules that use one of `edited`, directly or through another, without `edited`.
+    fn users_of(&self, edited: &BTreeSet<String>) -> BTreeSet<String> {
+        let refs: Vec<(&str, BTreeSet<&str>)> = self
+            .mods
+            .iter()
+            .map(|(n, text)| (n.as_str(), sibling_refs(text)))
+            .collect();
+        let mut found: BTreeSet<&str> = edited.iter().map(String::as_str).collect();
+        loop {
+            let more: Vec<&str> = refs
+                .iter()
+                .filter(|(n, r)| !found.contains(n) && !r.is_disjoint(&found))
+                .map(|(n, _)| *n)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            found.extend(more);
+        }
+        found
+            .into_iter()
+            .filter(|n| !edited.contains(*n))
+            .map(String::from)
+            .collect()
+    }
+}
+
+/// The names `text` reaches as `crate::name` or `super::name`, also inside a `crate::{a, b::c}`
+/// group. A word scan: a comment or a string counts too, which only runs more.
+fn sibling_refs(text: &str) -> BTreeSet<&str> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let leading = |s: &'_ str| s.find(|c| !ident(c)).unwrap_or(s.len());
+    let mut out = BTreeSet::new();
+    for root in ["crate::", "super::"] {
+        for (at, _) in text.match_indices(root) {
+            let rest = &text[at + root.len()..];
+            let Some(group) = rest.strip_prefix('{') else {
+                out.insert(&rest[..leading(rest)]);
+                continue;
+            };
+            // The first name of each entry at the group's own depth.
+            let mut depth = 0;
+            let mut first = true;
+            for (i, c) in group.char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => break,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => first = true,
+                    c if depth == 0 && first && ident(c) => {
+                        first = false;
+                        out.insert(&group[i..i + leading(&group[i..])]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The modules of a directory target. When its `main.rs` has a generated module list
@@ -1044,7 +1104,9 @@ pub fn select_budgeted(
 /// [`select_budgeted`] for a task's checks and test step (`fine`): a change outside the functions
 /// of a file that only adds whole new plain items (a struct, a const, an inherent `impl`, see
 /// [`crate::covtext::residue_only_new_items`]) selects no test by itself, where otherwise it
-/// selects every test that ran any function of the file. The landing batch asks without it.
+/// selects every test that ran any function of the file. And a directory target reached only by
+/// edits of its own existing modules runs those modules and the ones that use them, without its
+/// pending, stale and never-measured tests (decision 3675). The landing batch asks without it.
 #[allow(clippy::too_many_arguments)]
 pub fn select_with(
     pkgs: &[Pkg],
@@ -1132,6 +1194,13 @@ pub(crate) fn select_inner(
         .flat_map(|p| &p.tests)
         .filter_map(|t| Some((t.src.clone(), dir_target(t, files, read)?)))
         .collect();
+    // Per binary, the edited modules of its directory target, and the binaries something else
+    // reaches too (decision 3675).
+    let mut edited: BTreeMap<String, (&DirTarget, BTreeSet<String>)> = BTreeMap::new();
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    // Per binary, the bare names of the tests those edits added or changed: as substring
+    // filters they would match other modules' tests too, and the module filter holds them.
+    let mut own_tests: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for path in changed {
         if ignorable(path) && !map_knows(cov, path) {
             continue;
@@ -1189,6 +1258,14 @@ pub(crate) fn select_inner(
                 .find(|t| target_owns(t, path))
                 .map(|t| (p, t))
         });
+        // An edit of an existing module of a directory target reaches that target alone.
+        let own_module = owning
+            .filter(|_| change.is_some() && !is_new && !gone)
+            .and_then(|(p, t)| {
+                let d = dirs.get(&t.src)?;
+                let m = d.module_of(path)?;
+                Some((crate::covmap::bin_id(&p.name, "test", &t.name), d, m))
+            });
         // What the coverage map cannot follow runs whole (decision 2335): an import or a `mod`
         // line, a `macro_rules!`, a new source file. A test target's own file runs that target
         // whole; any other source file of a package runs the package whole with its dependents'
@@ -1241,6 +1318,30 @@ pub(crate) fn select_inner(
             }
             (None, None) => all_bins.iter().collect(),
         };
+        match &own_module {
+            Some((id, d, m)) => {
+                edited
+                    .entry(id.clone())
+                    .or_insert_with(|| (d, BTreeSet::new()))
+                    .1
+                    .insert(m.to_string());
+                own_tests
+                    .entry(id.clone())
+                    .or_default()
+                    .extend(change.iter().flat_map(|c| c.tests.iter().cloned()));
+            }
+            // A file no cargo test reads by its kind (docs) reaches only the binaries whose
+            // tests opened it.
+            None => reached.extend(
+                candidates
+                    .iter()
+                    .filter(|b| {
+                        !ignorable(path)
+                            || cov.is_some_and(|c| !c.tests_reading(&b.1, path).is_empty())
+                    })
+                    .map(|b| b.1.clone()),
+            ),
+        }
         if let (Some(p), Some(r)) = (owner_pkg, &rel) {
             if p.lib.is_some()
                 && r.starts_with("src/")
@@ -1475,6 +1576,7 @@ pub(crate) fn select_inner(
                     if execd.is_empty() {
                         continue;
                     }
+                    reached.insert(id.clone());
                     let a = acc.entry(id.clone()).or_default();
                     a.because(
                         &format!("changed binary of `{}` (`{path}`)", p.name),
@@ -1491,6 +1593,32 @@ pub(crate) fn select_inner(
             }
         }
     }
+    // A binary only its own modules' edits reach runs those modules and their users, and none
+    // of what the map cannot vouch for: no other module's test changed (decision 3675). The
+    // landing batch (not `fine`) keeps the rule below.
+    edited.retain(|id, _| fine && !reached.contains(id));
+    for (id, (d, mods)) in &edited {
+        let a = acc.entry(id.clone()).or_default();
+        let users = d.users_of(mods);
+        // What a module filter below already runs is not listed again.
+        let prefixes: Vec<String> = mods.iter().chain(&users).map(|m| format!("{m}::")).collect();
+        let held = |n: &String| {
+            own_tests.get(id).is_some_and(|t| t.contains(n))
+                || prefixes.iter().any(|p| n.starts_with(p))
+        };
+        a.names.retain(|n| !held(n));
+        for filters in a.why.values_mut() {
+            filters.retain(|n| !held(n));
+        }
+        for (cause, mods) in [
+            ("edited test modules", mods),
+            ("modules that use an edited one", &users),
+        ] {
+            let filters: Vec<String> = mods.iter().map(|m| format!("{m}::")).collect();
+            a.names.extend(filters.iter().cloned());
+            a.because(cause, filters);
+        }
+    }
     // What the map cannot vouch for runs along with whatever it picks in a binary: tests it
     // listed but did not finish measuring, and tests whose own text differs from the one it
     // measured.
@@ -1499,6 +1627,9 @@ pub(crate) fn select_inner(
         for (_, id, _) in &all_bins {
             let Some(a) = acc.get_mut(id) else { continue };
             if a.whole || (a.names.is_empty() && a.extras.is_empty()) || !c.covers(id) {
+                continue;
+            }
+            if edited.contains_key(id) {
                 continue;
             }
             let prefix = format!("{id}/");
@@ -1544,6 +1675,9 @@ pub(crate) fn select_inner(
         for (p, id, _) in &all_bins {
             let Some(a) = acc.get_mut(id) else { continue };
             if a.whole || (a.names.is_empty() && a.extras.is_empty()) || !c.covers(id) {
+                continue;
+            }
+            if edited.contains_key(id) {
                 continue;
             }
             let unmeasured = unmeasured_tests(c, id, p, files, read, &dirs);
@@ -3175,6 +3309,102 @@ mod tests {
         let r = fx.lines(&["crates/leaf/src/shapes.rs"], Some(&map));
         let it = r.iter().find(|l| l.contains("--test it -- ")).expect("it");
         assert!(it.ends_with("a::one a::three c::"), "{it}");
+    }
+
+    /// `with_dir` with a pending test of `b`, and a module `c` the map has never measured.
+    fn with_dir_unmeasured() -> (Fx, CoverageMap) {
+        let mut fx = with_dir();
+        let support = "crates/top/tests/support/mod.rs";
+        fx.base
+            .insert(support.into(), "pub fn h() {\n    1;\n}\n".into());
+        fx.files.insert(support.into(), fx.base[support].clone());
+        let mut map = with_dir_map(&fx);
+        map.pending.insert("top/it/b::pending".into());
+        for (p, t) in [
+            ("crates/top/tests/it/main.rs", "mod a;\nmod b;\nmod c;\n"),
+            ("crates/top/tests/it/c.rs", "#[test]\nfn four() {}\n"),
+        ] {
+            fx.base.insert(p.into(), t.into());
+            fx.files.insert(p.into(), t.into());
+        }
+        (fx, map)
+    }
+
+    const A_EDITED: &str =
+        "#[test]\nfn one() {\n    leaf::shapes::area();\n    let _x = 1;\n}\n";
+
+    fn it_line(fx: &Fx, changed: &[&str], map: &CoverageMap) -> String {
+        let Pick::Some(g) = select_opts(fx, changed, map, None, false) else {
+            panic!("expected a selection");
+        };
+        let r = render(&g);
+        r.into_iter()
+            .find(|l| l.contains("--test it"))
+            .expect("it")
+    }
+
+    #[test]
+    fn an_edited_module_of_a_directory_target_picks_only_its_own_tests() {
+        let (mut fx, map) = with_dir_unmeasured();
+        fx.edit("crates/top/tests/it/a.rs", A_EDITED);
+        assert_eq!(
+            it_line(&fx, &["crates/top/tests/it/a.rs"], &map),
+            "-p top --test it -- a::"
+        );
+        // The landing pick keeps the pending and never-measured tests.
+        let landing = fx.lines(&["crates/top/tests/it/a.rs"], Some(&map)).join("\n");
+        assert!(landing.contains("b::pending c::"), "{landing}");
+    }
+
+    #[test]
+    fn a_module_that_uses_the_edited_one_runs_with_it() {
+        let (mut fx, map) = with_dir_unmeasured();
+        for (p, t) in [
+            (
+                "crates/top/tests/it/main.rs",
+                "mod a;\nmod ab;\nmod b;\nmod c;\nmod d;\n",
+            ),
+            // `ab` is only a longer name; `b` uses `a`, `d` uses `b`.
+            ("crates/top/tests/it/ab.rs", "#[test]\nfn five() {}\n"),
+            (
+                "crates/top/tests/it/b.rs",
+                "use crate::{a, support};\n#[test]\nfn two() {}\n",
+            ),
+            (
+                "crates/top/tests/it/c.rs",
+                "use crate::ab::x;\n#[test]\nfn four() {}\n",
+            ),
+            (
+                "crates/top/tests/it/d.rs",
+                "#[test]\nfn six() {\n    crate::b::go();\n}\n",
+            ),
+        ] {
+            fx.base.insert(p.into(), t.into());
+            fx.files.insert(p.into(), t.into());
+        }
+        // A measured test none of them holds, so the pick is not the whole binary.
+        let mut map = map;
+        map.insert_test("top/it", "c::four", &BTreeSet::new(), &BTreeSet::new());
+        fx.edit("crates/top/tests/it/a.rs", A_EDITED);
+        assert_eq!(
+            it_line(&fx, &["crates/top/tests/it/a.rs"], &map),
+            "-p top --test it -- a:: b:: d::"
+        );
+    }
+
+    #[test]
+    fn a_changed_support_module_or_product_file_still_brings_the_unmeasured_tests() {
+        let support = "crates/top/tests/support/mod.rs";
+        for (other, text) in [
+            (support, "pub fn h() {\n    2;\n}\n"),
+            ("crates/leaf/src/shapes.rs", SHAPES_AREA_5),
+        ] {
+            let (mut fx, map) = with_dir_unmeasured();
+            fx.edit("crates/top/tests/it/a.rs", A_EDITED);
+            fx.edit(other, text);
+            let it = it_line(&fx, &["crates/top/tests/it/a.rs", other], &map);
+            assert!(it.contains("b::pending c::"), "{other}: {it}");
+        }
     }
 
     #[test]

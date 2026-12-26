@@ -487,6 +487,33 @@ fn the_scripts_get_the_tests_ran_flag_but_not_the_runners_own_settings() {
 }
 
 #[test]
+fn the_scripts_do_not_inherit_what_the_run_selected_them_from() {
+    let r = Repo::new(&[(
+        "s10",
+        "[ -z \"${MASON_EXIT_ONLY+set}${MASON_EXIT_SELECTION_FILE+set}${MASON_EXIT_SHARD+set}\" ]",
+    )]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("selection.txt");
+    std::fs::write(&file, "scripts/exit/s10.sh\n").unwrap();
+    let file = file.to_str().unwrap();
+    // A list of names wins over a selection file, and a shard splits either.
+    for env in [
+        &[
+            ("MASON_EXIT_ONLY", "scripts/exit/s10.sh"),
+            ("MASON_EXIT_SELECTION_FILE", file),
+        ][..],
+        &[
+            ("MASON_EXIT_SELECTION_FILE", file),
+            ("MASON_EXIT_SHARD", "1/1"),
+        ][..],
+    ] {
+        let (out, code) = r.run(env);
+        assert_eq!(code, 0, "{env:?} {out}");
+        assert_eq!(verdicts(&out), "PASS s10\n", "{env:?}");
+    }
+}
+
+#[test]
 fn a_pass_without_the_cargo_parts_is_not_kept_for_a_run_that_has_them() {
     let r = Repo::new(&[("s10", "exit 0")]);
     let cache = tempfile::tempdir().unwrap();
@@ -673,6 +700,7 @@ fn run_extras_within(
         .env("MASON_CARGO_ONLY_EXTRAS", "1")
         .env("PATH", path)
         .env_remove("MASON_EXIT_ONLY")
+        .env_remove("MASON_EXIT_SELECTION_FILE")
         .env_remove("MASON_CARGO_ONLY_BUDGET_S");
     if let Some(b) = budget_s {
         cmd.env("MASON_CARGO_ONLY_BUDGET_S", b.to_string());
@@ -782,6 +810,7 @@ fn run_extras_counting(scripts: &[(&str, &str)]) -> (String, i32, Vec<String>) {
         .env("MASON_CARGO_ONLY_EXTRAS", "1")
         .env("PATH", path)
         .env_remove("MASON_EXIT_ONLY")
+        .env_remove("MASON_EXIT_SELECTION_FILE")
         .env_remove("MASON_CARGO_ONLY_BUDGET_S")
         .output()
         .unwrap();
