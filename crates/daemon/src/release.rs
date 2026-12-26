@@ -139,7 +139,7 @@ pub fn scheme_of(url: &str) -> Result<&'static str, String> {
 }
 
 fn curl(url: &str, scheme: &str, out: &Path) -> Result<(), String> {
-    let o = Command::new("curl")
+    let o = Command::new(mason_adapter_api::http::curl_program())
         .args([
             "-fsSL",
             "--connect-timeout",

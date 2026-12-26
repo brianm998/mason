@@ -5,11 +5,11 @@ import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.SnapSpec
 import androidx.compose.animation.core.TweenSpec
 import mason.MasonTokens
-import mason.android.ui.fastSpec
-import mason.android.ui.moveSpec
-import mason.android.ui.normalSpec
 import mason.android.ui.phoneMotion
 import mason.monitor.Motion
+import mason.monitor.ui.fastSpec
+import mason.monitor.ui.moveSpec
+import mason.monitor.ui.normalSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
