@@ -1416,8 +1416,10 @@ pub fn record_slowdown(
     // before `facts.json` and `answer.json` are whole.
     let diagnoses = d.cfg.data_dir.join("diagnoses");
     let facts = facts.clone();
+    // The row keeps the facts text, which the card's page shows; `answer.json` leaves it to
+    // `facts.json`.
+    let args = a.to_string();
     if let Some(o) = a.as_object_mut() {
-        // The facts text is in facts.json; the answer is the card as submitted and stored.
         o.remove("facts");
     }
     let id = d
@@ -1425,7 +1427,7 @@ pub fn record_slowdown(
         .add_diagnosis_with_card(
             task,
             &verdict,
-            &a.to_string(),
+            &args,
             "pending",
             (now, f.at),
             move |id| {
