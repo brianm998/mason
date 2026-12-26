@@ -142,6 +142,7 @@ const LONG_WINDOWS: &[(&str, &str)] = &[
     ("landing_fix_lint_signature.rs", BATCHING),
     ("landing_fix_race.rs", BATCHING),
     ("landing_fix_rung.rs", BATCHING),
+    ("landing_rejudge_on_ledger.rs", BATCHING),
     ("landing_floor.rs", LAND_NOW),
     ("landing_forget_red.rs", LAND_NOW),
     ("landing_infra_red_reuse.rs", BATCHING),
