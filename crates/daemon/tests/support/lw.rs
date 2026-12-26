@@ -463,7 +463,7 @@ pub fn world_minimum(landing_toml: &str, log: &Path, hold: &Path) -> W {
         q(&hold.display().to_string()),
     );
     let alpha = format!(
-        "#!/bin/sh\necho alpha >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
+        "#!/bin/sh\necho alpha >> {log}\necho \"alpha-in ${{PWD##*/}}\" >> {log}\nwhile [ -f {hold} ]; do sleep 0.1; done\nexec sh checks.sh alpha\n"
     );
     // While `<hold>.flaky` exists, the next run is red and removes it.
     let regression = format!(
