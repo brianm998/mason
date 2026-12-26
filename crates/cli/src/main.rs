@@ -77,6 +77,7 @@ mod release;
 mod remote;
 mod remove;
 mod resources;
+mod schedule_run;
 mod service;
 mod submit;
 mod testing;
@@ -212,7 +213,7 @@ mason: command-line client for the MASON pipeline
                                       send-back rate per step by how full the agent's context got
   mason report [--days N] [--project P]   throughput, send-backs, waits, interventions, diagnosis causes, host losses, flakes, debts
   mason digest [--days N] [--project P]   landed, interventions, time by state, skips, forced landings (recorded data only)
-  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now (a full test follows the record unless --force)
+  mason schedule list | run <name> [--force]    recurring jobs (introspect, review, <project>/<schedule>); run one now and follow it (a full test follows the record unless --force)
   mason review [status | run]         the nightly pipeline review: its settings, last and next run; run one now
   mason review set [--enabled true|false] [--at HH:MM] [--every-days N] [--model M] [--effort E] [--max-proposals N]
   mason triage list | review <id> (--agree | --disagree)   triage's audited answers and the command's suggestions
@@ -3274,7 +3275,7 @@ fn main() {
                     }
                     for s in r["schedules"].as_array().cloned().unwrap_or_default() {
                         println!(
-                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}",
+                            "{:<28} {:<12} every {:<10} runs {:<4} {}{}{}",
                             s["name"].as_str().unwrap_or("?"),
                             s["kind"].as_str().unwrap_or("?"),
                             every_text(s["every_ms"].as_u64().unwrap_or(0)),
@@ -3288,7 +3289,10 @@ fn main() {
                                     })
                             } else {
                                 String::new()
-                            }
+                            },
+                            s["running_for_ms"]
+                                .as_u64()
+                                .map_or(String::new(), |ms| format!(" [running {}]", ms_text(ms)))
                         );
                         if let Some(line) = s["full"]["line"].as_str() {
                             println!("    {line}");
@@ -3305,12 +3309,17 @@ fn main() {
                         .pos()
                         .unwrap_or_else(|| die("usage: mason schedule run <name> [--force]"));
                     finish(&a);
-                    let r = or_die(d.call(
-                        "POST",
-                        "/schedules/run",
-                        Some(&json!({"name": name, "force": force})),
-                    ));
-                    println!("{}", r["said"].as_str().unwrap_or(""));
+                    let code = schedule_run::run(
+                        &name,
+                        force,
+                        |method, path, body| d.call(method, path, body),
+                        std::thread::sleep,
+                        |line| println!("{line}"),
+                    )
+                    .unwrap_or_else(|e| die(&e.to_string()));
+                    if code != 0 {
+                        exit(code);
+                    }
                 }
                 _ => die("usage: mason schedule list | run <name> [--force]"),
             }
@@ -6032,6 +6041,22 @@ fn main() {
                         if off { "off" } else { "on" },
                         r["effect"].as_str().unwrap_or("")
                     );
+                    let covered: Vec<&str> = r["workflows"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|w| w.as_str())
+                        .collect();
+                    if !covered.is_empty() {
+                        println!(
+                            "Workflow files approved as committed: {}",
+                            covered.join(", ")
+                        );
+                    } else if !off {
+                        println!(
+                            "No committed workflow change on its branch, so no workflow edit is approved"
+                        );
+                    }
                 }
                 "waive-weakening" => {
                     let id = task_id(&mut a);

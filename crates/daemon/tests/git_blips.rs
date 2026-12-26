@@ -264,6 +264,43 @@ fn a_lock_error_in_prepare_waits_and_the_step_goes_on_when_it_clears() {
 }
 
 #[test]
+fn a_half_made_worktree_in_prepare_waits_and_a_real_error_fails_at_once() {
+    let (_g, stub) = stub();
+    let s = Scratch::new("test -f hello.txt", happy_script());
+    let d = s.start();
+    stub.fail(
+        "once",
+        "worktree",
+        "add",
+        "fatal: failed to read .git/worktrees/other/commondir: Undefined error: 0",
+    );
+    let t = file_task(&d, "half made");
+    wait_state(&d, t, State::Landed, 120);
+    let ev = events(&d);
+    assert!(
+        ev.contains("git is busy") && ev.contains("other/commondir"),
+        "{ev}"
+    );
+    assert!(!ev.contains("StepFailed"), "{ev}");
+
+    // "once": a retry would succeed, so reaching Failed shows there was none.
+    stub.fail(
+        "once",
+        "worktree",
+        "add",
+        "fatal: not a git repository: /x/.git",
+    );
+    let t = file_task(&d, "real error");
+    wait_for("the task to fail", 60, || state_of(&d, t) == State::Failed);
+    let ev = events(&d);
+    let failed = ev
+        .lines()
+        .find(|l| l.starts_with("StepFailed") && l.contains("not a git repository"))
+        .unwrap_or_else(|| panic!("no StepFailed: {ev}"));
+    assert!(failed.contains("class: Some(Code)"), "{failed}");
+}
+
+#[test]
 fn a_lock_error_that_lasts_fails_the_step_naming_what_failed() {
     let (_g, stub) = stub();
     mason_daemon::jobs::set_env_wait(Duration::from_secs(2), Duration::from_millis(200));

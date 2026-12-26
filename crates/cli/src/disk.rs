@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `mason disk` and `mason disk clean`: what the pipeline's worktrees take and what the
-//! daemon's sweep removes (s1145).
+//! `mason disk` and `mason disk clean`: what the pipeline's worktrees and build directories
+//! take and what the daemon's sweep removes (s1145).
 
 use serde_json::Value;
 
@@ -111,7 +111,7 @@ fn skipped_lines(items: &[Value]) -> String {
 pub fn report_text(r: &Value) -> String {
     let items = list(r, "items");
     let mut out = format!(
-        "MASON worktrees: {} in {} directories; the next sweep would free {}{}\n",
+        "MASON worktrees and build directories: {} in {} directories; the next sweep would free {}{}\n",
         bytes(r["bytes"].as_u64().unwrap_or(0)),
         items.len(),
         bytes(r["free_next_bytes"].as_u64().unwrap_or(0)),
