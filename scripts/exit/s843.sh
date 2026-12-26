@@ -7,6 +7,8 @@
 #       and without the variable has no deadline.
 # Outcomes only, no timing assertions. Fakes are shell scripts; no binary is copied.
 set -euo pipefail
+# The scratch runs make their own selection: an outer run's list or selection file names none of them.
+unset MASON_EXIT_ONLY MASON_EXIT_SELECTION_FILE
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
