@@ -1334,6 +1334,8 @@ pub fn try_wait(
     pause_ms: u64,
     mut poll: impl FnMut() -> Poll,
 ) -> Result<(), String> {
+    #[cfg(unix)]
+    let _waiting = slots::waiting(what);
     let end = Instant::now() + Duration::from_secs(secs);
     let mut polls = 0u32;
     let mut watched = |p: &mut dyn FnMut() -> Poll| -> Poll {
