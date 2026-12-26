@@ -42,9 +42,14 @@ echo "ok 1 - integration"
 }
 
 fn timeout_world(marker: &str) -> W {
+    timeout_world_of(&check(marker), "4s")
+}
+
+fn timeout_world_of(checks: &str, limit: &str) -> W {
     let s = Scratch::new("true", json!({"steps": {}}));
     s.write_project("scratch", "true", "");
-    let definition = r#"schema = 1
+    let definition = format!(
+        r#"schema = 1
 start = "develop"
 
 [step.develop]
@@ -60,18 +65,18 @@ max_rounds = 3
 
 [suite.integration]
 command = "sh checks.sh"
-rerun = "sh checks.sh {tests}"
+rerun = "sh checks.sh {{tests}}"
 parser = "tap"
 min_tests = 1
 level = "unit"
-timeout = "4s"
-"#;
-    let checks = check(marker);
+timeout = "{limit}"
+"#
+    );
     s.push_files(
         &[
-            (".mason/mason.toml", definition),
+            (".mason/mason.toml", &definition),
             (".mason/landing.toml", TOML),
-            ("checks.sh", &checks),
+            ("checks.sh", checks),
             ("shared.txt", "base\n"),
         ],
         "project setup",
@@ -190,5 +195,45 @@ fn a_one_member_batch_that_times_out_twice_with_no_shared_test_parks_the_member(
             .any(|(_, _, text)| text.contains("timed out twice")),
         "{:?}",
         w.d.landing().attention()
+    );
+}
+
+/// The split after a second kill stops at `on_red.cause_cap` like every other search: the probe
+/// the cap cuts off proves nothing, so no task goes back as the one that breaks it.
+#[test]
+fn a_split_after_a_second_kill_that_meets_the_cause_cap_blames_nobody_as_proven() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = dir.path().join("held");
+    // Both tasks together hang until the kill; either of them alone says so in `held` and hangs.
+    let checks = format!(
+        r#"#!/bin/sh
+if [ -e x/one.txt ] || [ -e x/two.txt ]; then
+  if [ ! -e x/one.txt ] || [ ! -e x/two.txt ]; then touch "{}"; fi
+  echo "test hangs_forever has been running for over 60 seconds"
+  exec sleep 600
+fi
+echo "1..1"
+echo "ok 1 - integration"
+"#,
+        held.display()
+    );
+    let w = timeout_world_of(&checks, "15s");
+    let t1 = w.task("one", &[("x/one.txt", "1")]);
+    let t2 = w.task("two", &[("x/two.txt", "2")]);
+    wait_for("the split to run one task alone", 240, || held.exists());
+    // Past the default cap of 30 minutes, while that probe hangs.
+    w.d.landing()
+        .advance_cause_clock(Duration::from_secs(3600));
+    wait_for("both to go back", 240, || {
+        w.sent_back(t1).is_some() && w.sent_back(t2).is_some()
+    });
+    for t in [t1, t2] {
+        let why = w.sent_back(t).unwrap();
+        assert!(why.contains("on_red.cause_cap"), "{why}");
+    }
+    let notes = batch_notes(&w);
+    assert!(
+        !notes.iter().any(|n| n.contains("reproduces it alone")),
+        "{notes:?}"
     );
 }

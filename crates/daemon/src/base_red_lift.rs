@@ -362,7 +362,7 @@ impl SuiteProbe for WorktreeProbe {
             .parent()
             .map_or_else(|| std::path::PathBuf::from("."), std::path::Path::to_path_buf)
             .join("batches");
-        let r = match crate::jobs::setup_checkout(&def, &wt) {
+        let r = match crate::jobs::setup_own_checkout(&def, &wt) {
             Ok(()) => Some(crate::suites::run_over(
                 d,
                 &p,
