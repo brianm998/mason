@@ -1219,3 +1219,70 @@ fn three_tasks_in_two_batches_are_verified_in_one_cycle() {
         assert!(w.on_main(f), "{f}");
     }
 }
+
+#[test]
+fn a_setup_command_that_commits_does_not_stop_the_landing() {
+    // s3885: a pipeline whose first change is a `command` step has that step run again as
+    // setup in the landing worktree, where its commit failed the tamper check for good. In
+    // that worktree it also leaves a file git does not ignore; the suite there needs the
+    // ignored one.
+    let definition = r#"schema = 1
+start = "work"
+
+[step.work]
+type = "command"
+category = "developing"
+command = "echo x > linked.flag && f=$(mktemp ./work-XXXXXX) && git add $f && git -c user.name=t -c user.email=t@t commit -qm work && case $(git symbolic-ref -q --short HEAD) in mason/int/*) echo left > left.tmp;; esac"
+next = "test"
+
+[step.test]
+type = "test"
+category = "testing"
+suites = ["checks"]
+next = "land"
+on_red = "work"
+max_rounds = 1
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "work"
+max_rounds = 1
+
+[suite.checks]
+command = "test -f linked.flag && sh checks.sh checks"
+parser = "tap"
+min_tests = 1
+level = "unit"
+"#;
+    let s = Scratch::new("true", serde_json::json!({"steps": {}}));
+    s.push_files(
+        &[
+            (".mason/mason.toml", definition),
+            (
+                ".mason/landing.toml",
+                "window = \"1s\"\nmax_size = 1\n[[tier]]\nname = \"batch\"\nsuites = [\"checks\"]\n",
+            ),
+            ("checks.sh", CHECKS),
+            (".gitignore", "linked.flag\n"),
+        ],
+        "project setup",
+    );
+    sh(&s.repo, &["fetch", "-q", "origin"]);
+    let d = s.start_with(|_| {});
+    let t = file_task_as(&d, "work", "x", true, TrustSource::Owner, false);
+    wait_state(&d, t, State::Landed, 120);
+    let commits = git::run(&s.origin, &["log", "--format=%s", "main"]).unwrap();
+    assert_eq!(
+        commits.lines().filter(|l| *l == "work").count(),
+        1,
+        "{commits}"
+    );
+    let files = git::run(&s.origin, &["ls-tree", "--name-only", "main"]).unwrap();
+    assert_eq!(
+        files.lines().filter(|f| f.starts_with("work-")).count(),
+        1,
+        "{files}"
+    );
+    assert!(!files.lines().any(|f| f == "left.tmp"), "{files}");
+}

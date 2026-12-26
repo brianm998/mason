@@ -22,6 +22,8 @@
 //! times a minute (2026-12-01: from 07:16 before the 07:18 hang, from 07:24 before the 07:40
 //! one), and none in quiet hours. So the sampler also follows those notices with `log stream`
 //! and counts the package as power-limited while they come [`PLIMIT_PER_MIN`] times a minute.
+//! Only on an Intel Mac: Apple silicon has no `X86PlatformPlugin`, so the notice never comes
+//! ([`has_power_notices`]).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,6 +40,14 @@ const NONE: u32 = u32::MAX;
 
 /// The kernel's notice each time the SMC moves the package power limit.
 pub const PLIMIT_NOTICE: &str = "fSMC_PLimitNotification";
+
+/// Whether a machine of this architecture (`std::env::consts::ARCH`) can write [`PLIMIT_NOTICE`]:
+/// it comes from the Intel power driver. Elsewhere `log stream` finds nothing and costs a lot,
+/// since it makes macOS stream every message of every process: on 2026-12-25 the streams of the
+/// daemons that tests had started took five of an Apple silicon Mac's 36 cores. Pure.
+pub fn has_power_notices(arch: &str) -> bool {
+    matches!(arch, "x86_64" | "x86")
+}
 
 /// This many notices within a minute count as power limiting. Storms before the resets ran at
 /// 90-250 a minute; a few a minute come at boot and during short bursts of load.
@@ -624,7 +634,9 @@ impl Sampler {
                     let mut smc = smc::Smc::open();
                     let notices = Arc::new(Mutex::new(NoticeRate::default()));
                     let following = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    follow_notices(notices.clone(), following.clone());
+                    if has_power_notices(std::env::consts::ARCH) {
+                        follow_notices(notices.clone(), following.clone());
+                    }
                     loop {
                         // A panic in one sample leaves the last reading to go stale, which
                         // reads as missing; the sampler goes on (#2926).
@@ -734,6 +746,15 @@ mod tests {
         // At 70 s the first ten (0-10 s) have left the window.
         assert_eq!(r.per_min(70_000), 29);
         assert_eq!(r.per_min(200_000), 0);
+    }
+
+    #[test]
+    fn only_an_intel_mac_is_watched_for_power_limit_notices() {
+        assert!(has_power_notices("x86_64"));
+        assert!(!has_power_notices("aarch64"));
+        // Not watched reads as no count, which leaves the SMC's own answer standing.
+        assert_eq!(limited_now(Some(true), None), Some(true));
+        assert_eq!(limited_now(None, None), None);
     }
 
     #[test]

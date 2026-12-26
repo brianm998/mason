@@ -194,6 +194,9 @@ fn a_slowdown_gets_one_card_with_the_playbook_and_its_facts_saved() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("answer.json")).unwrap()).unwrap();
     assert_eq!(answer["options"].as_array().unwrap().len(), 2);
     assert_eq!(answer["cause_key"], "slow:scratch:step:test");
+    // The row keeps the facts text, which seeds a session opened from the card.
+    assert!(a["facts"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(answer["facts"].is_null());
 }
 
 #[test]

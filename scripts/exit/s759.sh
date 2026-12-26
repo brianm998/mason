@@ -8,8 +8,8 @@
 set -euo pipefail
 # The CI shard env must not reach a one-commit repo that has no run-exit-scripts.sh, and the
 # run's time budget would add a summary line to the output compared below. A check that names
-# the scripts to run (MASON_EXIT_ONLY) names none of that repo's.
-unset MASON_EXIT_SHARD MASON_EXIT_PLAN MASON_EXIT_ONLY MASON_RUN_BUDGET_S
+# the scripts to run (MASON_EXIT_ONLY, MASON_EXIT_SELECTION_FILE) names none of that repo's.
+unset MASON_EXIT_SHARD MASON_EXIT_PLAN MASON_EXIT_ONLY MASON_EXIT_SELECTION_FILE MASON_RUN_BUDGET_S
 cd "$(dirname "$0")/../.."
 root=$PWD
 tmp=$(mktemp -d)

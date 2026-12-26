@@ -1379,10 +1379,7 @@ fn runs_of(log: &std::path::Path) -> usize {
 fn base_tip(d: &Arc<mason_daemon::Daemon>) -> String {
     let pid = d.project_id_by_name("scratch").unwrap();
     let p = d.project(pid).unwrap().clone();
-    mason_landing::git::run(&p.path, &["rev-parse", &p.base_ref()])
-        .unwrap()
-        .trim()
-        .to_string()
+    crate::support::tip_of(&p.path, &p.base_ref())
 }
 
 /// The task landed; its debts are put back as owed with no green on record.
