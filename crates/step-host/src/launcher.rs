@@ -257,7 +257,7 @@ fn discard_unused(dir: &Path, made: bool) {
 pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostInfo> {
     let dir = o.root.join(&o.id);
     // The host would refuse it too, but could only say so after it was started.
-    crate::host::check_sock_path(&dir.join("sock"))
+    crate::host::check_sock_path(&crate::host::sock_path(&dir))
         .inspect_err(|e| eprintln!("step host {} cannot start: {e}", o.id))?;
     let mut cmd = Command::new(&o.host_bin);
     cmd.arg("--dir").arg(&dir).arg("--id").arg(&o.id);

@@ -208,7 +208,7 @@ const STOP_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
 /// host that has already gone and a recycled pid are both left alone). `who` names the sender
 /// in the host's `kills` ledger. Returns `true` when the host was asked to stop the command.
 pub fn stop_or_reap(dir: &Path, grace_ms: u32, who: &str) -> bool {
-    let sock = dir.join("sock");
+    let sock = crate::host::sock_path(dir);
     for k in 0..STOP_TRIES {
         if let Ok(mut c) = HostClient::connect(&sock, protocol::PREVIOUS, protocol::CURRENT, who) {
             if c.stop(grace_ms).is_ok() {

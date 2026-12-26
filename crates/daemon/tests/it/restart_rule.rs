@@ -238,9 +238,14 @@ fn a_live_agent_is_restarted_only_by_the_owner_with_the_confirmation() {
     let (code, said) = post(&d, &owner(&d), "monitor", t, json!({"seen": seen}));
     assert_eq!(code, 409, "{said}");
     assert!(said.contains("--restart"), "{said}");
-    let (code, said) = post(&d, &owner(&d), "agent:7", t, json!({"restart": true}));
+    let own = format!("agent:{}", t.0);
+    let (code, said) = post(&d, &owner(&d), &own, t, json!({"restart": true}));
     assert_eq!(code, 409, "{said}");
     assert!(said.contains("has a live run"), "{said}");
+    // Another task's agent may not retry this one at all.
+    let other = format!("agent:{}", t.0 + 1);
+    let (code, said) = post(&d, &owner(&d), &other, t, json!({"restart": true}));
+    assert_eq!(code, 403, "{said}");
     assert_eq!(runs(&d, t), before);
     let (code, said) = post(&d, &owner(&d), "cli", t, json!({"restart": true}));
     assert_eq!(code, 200, "{said}");
