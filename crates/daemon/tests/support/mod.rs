@@ -928,6 +928,9 @@ impl Scratch {
         // Tests file their tasks one after another and expect them in one batch: the window
         // stays whole unless a test is about the early formation (#731).
         c.landing_window_always = true;
+        // The world is deleted with the test, so its commits need not reach the disk: each
+        // synced one cost about 45 KB of writes, against 12 KB unsynced.
+        c.relaxed_store_sync = true;
         // A push the remote's hook rejects counts as transient ("remote rejected", #772), and
         // the landing tries it again after each wait of the production backoff (10 + 30 + 90 s).
         // That wait, once per failure, was the ~131 s the tests that reject pushes spent
@@ -1712,6 +1715,7 @@ impl Scratch {
         // The daemon's gate readings come from the test config, a file the `test-config` build
         // reads. A test overrides a key with an `env` entry named `TEST_CONFIG:<key>`.
         let mut lines = format!("cpu_file={}\ndisk_file={}\n", cpu.display(), disk.display());
+        lines.push_str("store_sync=off\n");
         for (k, v) in env {
             if let Some(key) = k.strip_prefix("TEST_CONFIG:") {
                 lines.push_str(&format!("{key}={v}\n"));
