@@ -2332,6 +2332,76 @@ pub(crate) fn setup_checkout(def: &Definition, wt: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// [`setup_checkout`] for a detached or integration checkout MASON made for itself, where
+/// setup may only leave ignored files behind (s3885). A commit, or a file git does not
+/// ignore, is put back with `reset --hard` and `clean -fd` (never `-x`: the ignored files are
+/// what setup is for), whether setup passed or not. Never for a task's own worktree: the
+/// reset would throw the task's work away.
+pub(crate) fn setup_own_checkout(def: &Definition, wt: &Path) -> Result<(), String> {
+    if def.worktree_setup().is_empty() {
+        return Ok(());
+    }
+    let head = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+    let branch = git::run(wt, &["symbolic-ref", "-q", "HEAD"]).ok();
+    let done = setup_checkout(def, wt);
+    put_back(def, wt, head.trim(), branch.as_deref().map(str::trim));
+    done
+}
+
+/// Put `wt` back at `head` (on `branch`, or detached) if setup moved it or left files, and
+/// say what it left.
+fn put_back(def: &Definition, wt: &Path, head: &str, branch: Option<&str>) {
+    let now = git::rev_parse(wt, "HEAD").unwrap_or_default();
+    let now = now.trim();
+    let status = git::run(wt, &["--no-optional-locks", "status", "--porcelain"]);
+    let files: Vec<&str> = status
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if now == head && status.is_ok() && files.is_empty() {
+        return;
+    }
+    let steps: Vec<&str> = def
+        .worktree_setup()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let commits = if now == head {
+        String::new()
+    } else {
+        git::run(wt, &["log", "--oneline", "-5", &format!("{head}..{now}")]).unwrap_or_default()
+    };
+    tracing::warn!(
+        "worktree setup step `{}` left more than ignored files in {}, which is put back: \
+         HEAD {head} -> {now} [{}]; files [{}]",
+        steps.join("`, `"),
+        wt.display(),
+        commits.trim().replace('\n', "; "),
+        files.iter().take(10).copied().collect::<Vec<_>>().join("; "),
+    );
+    // A setup that switched branches is switched back first, so the reset moves no other one.
+    let back = if git::run(wt, &["symbolic-ref", "-q", "HEAD"])
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == branch
+    {
+        Ok(String::new())
+    } else if let Some(b) = branch {
+        git::run(wt, &["symbolic-ref", "HEAD", b])
+    } else {
+        git::run(wt, &["update-ref", "--no-deref", "HEAD", head])
+    };
+    let put = back
+        .and_then(|_| git::run(wt, &["reset", "--quiet", "--hard", head]))
+        .and_then(|_| git::run(wt, &["clean", "-fd", "--quiet"]));
+    if let Err(e) = put {
+        tracing::warn!("cannot put {} back after setup: {e}", wt.display());
+    }
+}
+
 /// Run `sh -c cmd` in `cwd`, giving up after `timeout`. Returns whether it
 /// exited 0 and the last lines of its output.
 pub fn run_shell(cmd: &str, cwd: &Path, timeout: Duration) -> (bool, String) {
@@ -7222,6 +7292,23 @@ fn open_egress(
     }
 }
 
+/// [`open_egress`] for a command the daemon runs (s3934): refused connections are logged
+/// under `dir`.
+pub(crate) fn open_command_egress(
+    hosts: Vec<String>,
+    dir: &std::path::Path,
+    port_file: PathBuf,
+    sockets: PathBuf,
+    policy: &mut SandboxPolicy,
+) -> Option<Arc<Proxy>> {
+    let log = EgressLog {
+        log: dir.join(EGRESS_LOG),
+        step: "command",
+        port_file: Some(port_file),
+    };
+    open_egress(hosts, log, sockets, policy)
+}
+
 /// The same for a session that is not a step of the graph (an owner session, s364).
 pub(crate) fn adapter_for(
     d: &Daemon,
@@ -10604,6 +10691,8 @@ fn run_command_on(
         .budget
         .as_ref()
         .map_or(c.live().test_timeout, |a| a.value);
+    // Held until the command ends; opened again when a restarted daemon collects it.
+    let egress = crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
     if !dir.join("host.kv").exists() {
         let _ = std::fs::remove_file(result_file(c));
         let _ = std::fs::remove_file(progress_file(c));
@@ -10613,25 +10702,35 @@ fn run_command_on(
                 *v = held_text(held);
             }
         }
+        // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
+        let mut env = crate::runenv::from_process(
+            &env,
+            &crate::runenv::needs_of_suites(
+                c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
+            ),
+        );
+        let argv = vec![
+            mason_platform::shell::shell_program()?
+                .display()
+                .to_string(),
+            "-c".into(),
+            pty_wrap(c.step.pty, cmd),
+        ];
+        let argv = crate::sandboxing::confine(
+            &c.d,
+            Some(&c.project),
+            &c.wt,
+            argv,
+            &mut env,
+            Some(&egress),
+        )?;
         let o = SpawnOptions {
             host_bin: c.d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.clone(),
-            cmd: vec![
-                mason_platform::shell::shell_program()?
-                    .display()
-                    .to_string(),
-                "-c".into(),
-                pty_wrap(c.step.pty, cmd),
-            ],
+            cmd: argv,
             cwd: Some(c.wt.clone()),
-            // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
-            env: crate::runenv::from_process(
-                &env,
-                &crate::runenv::needs_of_suites(
-                    c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
-                ),
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
