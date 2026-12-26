@@ -9774,6 +9774,7 @@ impl Runner {
                                 None,
                             );
                             rejudge!('outer, 'ladder);
+                            capped!('outer);
                             if let Some(e) = self.take_service_error() {
                                 break 'outer Err(e);
                             }
