@@ -29,11 +29,10 @@ import mason.v1.Banner
  * the banner on all of them. The name is the phone's own word, shown as plain text.
  */
 @Composable
-fun PairRequestRow(model: MonitorModel, b: Banner, sep: @Composable () -> Unit = {}) {
+fun PairRequestRow(model: MonitorModel, b: Banner) {
     val id = PairRequest.id(b.target) ?: return
     if (!model.canAct) return
     val theme = LocalTheme.current
-    sep()
     Row(
         modifier = Modifier.fillMaxWidth().background(theme.slow.copy(alpha = 0.18f))
             .padding(horizontal = theme.spacingLarge, vertical = theme.spacing).testTag("pair-request:$id-banner"),

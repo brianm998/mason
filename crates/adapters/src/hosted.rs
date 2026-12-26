@@ -336,7 +336,7 @@ pub fn attach_as(
 ) -> Box<dyn SessionHandle> {
     let dir = h.root.join(&id);
     let invocation = id.clone();
-    let sock = dir.join("sock");
+    let sock = mason_step_host::host::sock_path(&dir);
     let (tx, rx) = channel();
     let session_id = Arc::new(Mutex::new(None));
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -449,7 +449,7 @@ pub fn attach_as(
         });
     }
 
-    let sock2 = h.root.join(&id).join("sock");
+    let sock2 = mason_step_host::host::sock_path(&h.root.join(&id));
     let cancel_flag = cancelled.clone();
     let done2 = done.clone();
     let canceller: Canceller = Arc::new(move || {
