@@ -145,6 +145,9 @@ if [ -n "${MASON_EXIT_SHARD:-}" ]; then
     case "$mine" in *" $s "*) selected="$selected $s" ;; esac
   done
 fi
+# The list is this run's own. A script that drives this runner in a scratch repository (s843) must
+# select its own scripts, not look there for the ones named here.
+unset MASON_EXIT_ONLY
 # Read here and not passed on: a script that drives this runner itself is not in the agent's check.
 in_check=${MASON_EXIT_IN_CHECK:-}
 unset MASON_EXIT_IN_CHECK
