@@ -335,6 +335,8 @@ pub enum Kind {
     Landing,
     /// A task's second develop attempt, `<worktree>-alt` and its branch (task 3795).
     Alt,
+    /// A build directory beside the tasks' own (`task_cache`); `Item::state` says whose.
+    Build,
 }
 
 /// What the next sweep does to an item.
@@ -907,6 +909,45 @@ fn landing_items(d: &Daemon, now: u64) -> Vec<Item> {
     out
 }
 
+/// The build directories (`task_cache`). One left by a comparison run that is over goes, first
+/// of all; the others are counted (they go when their task lands, or are pruned).
+fn build_items(d: &Daemon, w: &mason_engine::World) -> Vec<Item> {
+    crate::taskcache::build_dirs(d)
+        .into_iter()
+        .map(|b| {
+            let over = matches!(b.kind, crate::taskcache::BuildKind::Comparison(run)
+                if crate::taskcache::run_is_over(d, w, run));
+            Item {
+                kind: Kind::Build,
+                project: b.project,
+                project_id: b.project_id,
+                task: None,
+                state: b.kind.word().into(),
+                path: b.path,
+                outputs: vec![],
+                action: over.then(|| Action::Remove("its comparison run is over".into())),
+                skipped: None,
+                idle_since_ms: if over { 0 } else { b.modified_ms },
+            }
+        })
+        .collect()
+}
+
+/// Are `a` and `b` on one volume? Yes when it cannot be told.
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_volume(_: &Path, _: &Path) -> bool {
+    true
+}
+
 fn pressure(d: &Daemon) -> bool {
     d.broker
         .disk_free_and_floor(&d.cfg.worktrees_dir())
@@ -917,12 +958,17 @@ fn pressure(d: &Daemon) -> bool {
 /// the build output of every task worktree is listed (for the report), else only of those
 /// about to be trimmed. Items to act on come oldest first.
 pub fn plan(d: &Daemon, now: u64, all_outputs: bool) -> Vec<Item> {
+    plan_at(d, now, all_outputs, pressure(d))
+}
+
+/// [`plan`] with the disk pressure given.
+fn plan_at(d: &Daemon, now: u64, all_outputs: bool, pressure: bool) -> Vec<Item> {
     let Ok(w) = d.world() else { return vec![] };
     let look = Look {
         d,
         w: &w,
         hosts: running_task_hosts(d),
-        pressure: pressure(d),
+        pressure,
         all_outputs,
         now,
         fresh: false,
@@ -964,6 +1010,7 @@ pub fn plan(d: &Daemon, now: u64, all_outputs: bool) -> Vec<Item> {
     }
     forget_gone();
     out.extend(landing_items(d, now));
+    out.extend(build_items(d, &w));
     out.sort_by(|a, b| (a.idle_since_ms, &a.path).cmp(&(b.idle_since_ms, &b.path)));
     out
 }
@@ -1011,6 +1058,14 @@ fn act(d: &Arc<Daemon>, item: &Item, now: u64, hosts: &HashSet<u64>, pressure: b
     let Some(p) = d.project(item.project_id) else {
         return false;
     };
+    if item.kind == Kind::Build {
+        // Looked at again: only a comparison run that is over.
+        let Ok(w) = d.world() else { return false };
+        return build_items(d, &w)
+            .iter()
+            .any(|i| i.path == item.path && i.action.is_some())
+            && crate::taskcache::remove_build_dir(&item.path);
+    }
     let lock = d.repo_lock(item.project_id);
     let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
     // A step may have started, or the task been revived, since the plan was made. A job that
@@ -1039,7 +1094,7 @@ fn act(d: &Arc<Daemon>, item: &Item, now: u64, hosts: &HashSet<u64>, pressure: b
             Some(i) => i,
             None => return false,
         },
-        (Kind::Task, None) => return false,
+        (Kind::Task, None) | (Kind::Build, _) => return false,
         (Kind::Alt, task) => {
             let Ok(w) = d.world() else { return false };
             let Some(t) = task.and_then(|t| w.tasks.get(&t)) else {
@@ -1127,9 +1182,37 @@ static ONE_SWEEP: Mutex<()> = Mutex::new(());
 pub fn pass(d: &Arc<Daemon>, now: u64) -> Vec<Item> {
     let _one = ONE_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
     let mut done = vec![];
-    let items = plan(d, now, false);
+    // Leftovers and stale incremental data go first: nothing will miss them. When that freed
+    // something on the worktrees' volume, this pass does not also take the build output of
+    // tasks in progress for want of space; the next one reads the disk again.
+    let builds = d
+        .world()
+        .map(|w| build_items(d, &w))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i.action.is_some());
+    for item in builds {
+        if act(d, &item, now, &HashSet::new(), false) {
+            done.push(item);
+        }
+    }
+    let worktrees = d.cfg.worktrees_dir();
+    let freed = done
+        .iter()
+        .map(|i| i.path.clone())
+        .chain(
+            crate::taskcache::prune_idle_builds(d, now)
+                .into_iter()
+                .map(|(p, _)| p),
+        )
+        .any(|p| {
+            p.parent()
+                .is_some_and(|parent| same_volume(parent, &worktrees))
+        });
+    let low = pressure(d) && !freed;
+    let items = plan_at(d, now, false, low);
     let (hosts, under_pressure) = if items.iter().any(|i| i.action.is_some()) {
-        (running_task_hosts(d), pressure(d))
+        (running_task_hosts(d), low)
     } else {
         (HashSet::new(), false)
     };
@@ -1205,9 +1288,34 @@ impl Sizes {
     }
 }
 
+/// How old a build directory's size may be before it is walked again: they are terabytes.
+const BUILD_SIZE_AGE_MS: u64 = 30 * 60_000;
+
+/// The size of a build directory, walked at background priority (`taskpolicy -b du`), which
+/// counts a hard-linked file once.
+fn build_dir_bytes(path: &Path) -> u64 {
+    std::process::Command::new("/usr/sbin/taskpolicy")
+        .args(["-b", "/usr/bin/du", "-sk"])
+        .arg(path)
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or_else(|| crate::disk::dir_size(path), |kb| kb.saturating_mul(1024))
+}
+
 fn measure(item: &Item, now: u64) -> Size {
     Size {
-        all: crate::disk::dir_size(&item.path),
+        all: if item.kind == Kind::Build {
+            build_dir_bytes(&item.path)
+        } else {
+            crate::disk::dir_size(&item.path)
+        },
         outputs: item
             .outputs
             .iter()
@@ -1223,12 +1331,18 @@ fn refresh(d: &Daemon, now: u64, max_age_ms: u64) {
     let my = begin_plan(&d.worktree_sizes);
     let items = plan(d, now, true);
     for i in &items {
+        // An age of 0 asks for everything to be measured now.
+        let age = if i.kind == Kind::Build && max_age_ms > 0 {
+            max_age_ms.max(BUILD_SIZE_AGE_MS)
+        } else {
+            max_age_ms
+        };
         let fresh = d
             .worktree_sizes
             .lock()
             .got
             .get(&i.path)
-            .is_some_and(|s| now.saturating_sub(s.at_ms) < max_age_ms);
+            .is_some_and(|s| now.saturating_sub(s.at_ms) < age);
         if !fresh {
             let s = measure(i, now);
             d.worktree_sizes.lock().got.insert(i.path.clone(), s);
@@ -1340,6 +1454,7 @@ fn totals_of(g: &SizesInner) -> Vec<Total> {
         match i.kind {
             Kind::Landing => add("landing scratch", s.all, if removed { s.all } else { 0 }),
             Kind::Alt => add("second attempt", s.all, if removed { s.all } else { 0 }),
+            Kind::Build => add("build directory", s.all, if removed { s.all } else { 0 }),
             Kind::Task => {
                 let rest = s.all.saturating_sub(s.outputs);
                 add("task worktree", rest, if removed { rest } else { 0 });
@@ -1373,7 +1488,7 @@ fn item_json(i: &Item, s: Option<&Size>) -> Value {
         None => 0,
     });
     json!({
-        "kind": match i.kind { Kind::Task => "task", Kind::Landing => "landing", Kind::Alt => "alt" },
+        "kind": match i.kind { Kind::Task => "task", Kind::Landing => "landing", Kind::Alt => "alt", Kind::Build => "build" },
         "project": i.project,
         "task": i.task.map(|t| t.0),
         "state": i.state,
