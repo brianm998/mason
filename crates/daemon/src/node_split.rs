@@ -619,7 +619,8 @@ const SLOT_RELEASE_GRACE: Duration = Duration::from_secs(30);
 /// is waited for while another job of the run is out (`out`), or one ended a moment ago
 /// (`freeing`). A node that only looks unavailable (a missed or old status poll, a reading over
 /// a limit) is waited for only just after a job of the run ended on it (#3955): it was taking
-/// work then, and the wait is bounded.
+/// work then, and the wait is bounded. [`execute_split`] asks such a node for its status itself
+/// before it asks for a place again (#4105), so an old view does not last out the wait.
 fn waits_for_slot(why: &str, out: usize, freeing: bool) -> bool {
     let full = why.starts_with("no node had room");
     (full && (out > 0 || freeing)) || (why == crate::node_exec::NOT_TAKING && freeing)
@@ -761,6 +762,11 @@ pub fn execute_split(
                             }
                             let t = Instant::now();
                             std::thread::sleep(pause);
+                            if matches!(&r, Err(Fail::Environmental(w))
+                                if w == crate::node_exec::NOT_TAKING)
+                            {
+                                crate::nodes::poll_now(d, nid);
+                            }
                             budget.add_wait(t.elapsed());
                             continue;
                         }
@@ -781,7 +787,12 @@ pub fn execute_split(
                         Err(e) => {
                             // The check goes to its next place: say which answer sent it.
                             if let Fail::Environmental(why) = &e {
-                                tracing::info!(job = %job.id, node = %nid, "a shard falls back: {why}");
+                                let lost_after = d.nodes.cfg(&d.cfg.config_dir).lost_after_polls;
+                                let state = d.nodes.view(nid).map_or_else(
+                                    || "not polled".to_string(),
+                                    |v| crate::nodes::state_of(&v, lost_after).text(),
+                                );
+                                tracing::info!(job = %job.id, node = %nid, state = %state, "a shard falls back: {why}");
                             }
                             if !abort.swap(true, Ordering::SeqCst) {
                                 *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
