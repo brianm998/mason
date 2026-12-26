@@ -8,7 +8,7 @@
 //! <root>/<id>/host.kv     written once the host is up (pid, child pid, socket)
 //! <root>/<id>/journal     every byte the child wrote (stdout and stderr merged)
 //! <root>/<id>/exit.kv     written once, when the child has exited
-//! <root>/<id>/hb          last heartbeat time in ms, rewritten atomically
+//! <root>/<id>/hb          last heartbeat time in ms, rewritten atomically until exit.kv is written
 //! <root>/<id>/sock        unix socket while the host is running
 //! <root>/<id>/host.err    the host's own standard error, written by the launcher
 //! <root>/<id>/paused      ms the daemon has held the command stopped for heat, in total

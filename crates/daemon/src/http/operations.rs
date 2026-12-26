@@ -26,12 +26,19 @@ pub(super) fn routes() -> Router<Arc<Daemon>> {
 
 async fn schedules_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
-    let v = d
+    let (v, runs) = d
         .pool
-        .run(move || crate::introspect::health(&d2)["schedules"].clone())
+        .run(move || {
+            // The runs first: a run that is over there has its row written already.
+            let runs = crate::introspect::manual_runs(&d2);
+            (
+                crate::introspect::health(&d2)["schedules"].clone(),
+                runs,
+            )
+        })
         .await
         .map_err(pool_err)?;
-    Ok(Json(json!({"schedules": v})))
+    Ok(Json(json!({"schedules": v, "manual_runs": runs})))
 }
 
 /// The pipeline review: its settings, last run, next run and whether one is running.
@@ -142,7 +149,9 @@ async fn check_poll(Json(b): Json<Value>) -> Res {
     Ok(Json(job.poll(since)))
 }
 
-/// Run a recurring job now: `introspect`, `review` or `<project>/<schedule>`.
+/// Run a recurring job now: `introspect`, `review` or `<project>/<schedule>`. A job that takes
+/// time is only started here: the answer carries `started_at`, and `GET /schedules` lists how it
+/// ended under `manual_runs`.
 async fn schedule_run(
     Shared(d): Shared<Arc<Daemon>>,
     headers: axum::http::HeaderMap,
@@ -152,16 +161,28 @@ async fn schedule_run(
     let name = b["name"].as_str().unwrap_or_default().to_string();
     let force = b["force"].as_bool().unwrap_or(false);
     let d2 = d.clone();
-    let said = d
+    let v = d
         .pool
         .run(move || {
             owner_only(&d2, &who, "run a recurring job")?;
-            crate::introspect::run_now_forced(&d2, &name, force)
-                .map_err(|e| fail(StatusCode::CONFLICT, e))
+            let started = crate::introspect::start_now(&d2, &name, force)
+                .map_err(|e| fail(StatusCode::CONFLICT, e))?;
+            Ok::<_, (StatusCode, Json<Value>)>(match started {
+                crate::introspect::Started::Done(said) => json!({"said": said}),
+                crate::introspect::Started::Running { started_at, log } => {
+                    let log = log.map(|p| p.display().to_string());
+                    // An older CLI prints `said` and nothing else.
+                    let said = format!(
+                        "started {name}; it runs in the daemon: `mason schedule list` shows how it goes{}",
+                        log.as_ref().map_or(String::new(), |p| format!("; log {p}"))
+                    );
+                    json!({"said": said, "name": name, "started_at": started_at, "log": log})
+                }
+            })
         })
         .await
         .map_err(pool_err)??;
-    Ok(Json(json!({"said": said})))
+    Ok(Json(v))
 }
 
 async fn triage_list(Shared(d): Shared<Arc<Daemon>>) -> Res {
