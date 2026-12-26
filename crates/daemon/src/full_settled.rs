@@ -9,7 +9,15 @@
 //! - a job whose log names no test: a later green of the same job in a run of the base branch.
 //!
 //! When a fix lands and a test it covers has no such result and no known-red entry, one is
-//! entered, so the known-red rerun runs it once on the tip. The run is never called green: a
+//! entered, so the known-red rerun runs it once on the tip.
+//!
+//! A test or script that owes no fix, has no such result and no known-red entry, and has a
+//! later develop commit is also run once on the tip ([`crate::suites::run_once`]), with no
+//! entry before it. A pass there counts here, wherever the run was made; a red enters the ledger
+//! and gets its fix task the normal way. It counts as asked once that run has answered, so one a
+//! restart cut off is made again.
+//!
+//! The run is never called green: a
 //! settled one reads `settled`, and nothing else (release check, update channel, landing) reads
 //! this.
 
@@ -40,7 +48,7 @@ pub struct Progress {
     pub url: String,
     /// The keys of the failures that have passed. Kept: the record of passes is pruned.
     pub passed: BTreeSet<String>,
-    /// The tests a known-red entry was made for: once each.
+    /// The tests a rerun was made for, through a known-red entry or without one: once each.
     pub asked: BTreeSet<String>,
     /// The green jobs (`workflow/job`) of the later runs already read, by run id.
     pub jobs: BTreeMap<u64, BTreeSet<String>>,
@@ -185,6 +193,16 @@ impl Look<'_> {
                     })
             }
         }
+    }
+
+    /// Whether the known-red ledger holds the test `name`.
+    fn held(&self, name: &str) -> bool {
+        self.d
+            .store
+            .ledger()
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.test == name && (r.project.is_empty() || r.project == self.project))
     }
 
     /// The task that fixes `f`: the known-red ledger's, else the newest task filed from this
@@ -333,6 +351,7 @@ fn look(
     read_jobs(src, runs, f, &mut look, &open, p);
 
     let mut rerun = false;
+    let mut unowed: Vec<&Failure> = vec![];
     for (x, needs) in &open {
         let commits: Vec<String> = if x.test {
             let trees: BTreeSet<&str> = greens
@@ -355,11 +374,16 @@ fn look(
             p.passed.insert(x.key());
             continue;
         }
-        if let Needs::Holds(task, _) = needs {
-            if x.test && p.asked.insert(x.key()) {
+        match needs {
+            Needs::Holds(task, _) if x.test && p.asked.insert(x.key()) => {
                 rerun |= enter(&look, pid, x, *task, &f.sha);
             }
+            Needs::Nothing if x.test && !p.asked.contains(&x.key()) => unowed.push(x),
+            _ => {}
         }
+    }
+    if !look.later.is_empty() {
+        rerun_unowed(&look, d, pid, &unowed, f, p, now);
     }
     if rerun {
         crate::suites::resume_owed_reruns(d);
@@ -435,13 +459,40 @@ fn read_jobs(
     }
 }
 
+/// Ask for the one run of the failures that owe no fix. One the ledger holds, or an open task
+/// names, is left to that.
+fn rerun_unowed(
+    look: &Look<'_>,
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    unowed: &[&Failure],
+    f: &FullRun,
+    p: &mut Progress,
+    now: u64,
+) {
+    let open = crate::full_causes::open_tasks(d, pid);
+    let wanted: Vec<(String, String)> = unowed
+        .iter()
+        .filter(|x| !look.held(&x.name))
+        .filter(|x| {
+            crate::full_causes::task_of_name(d, &look.project, &open, &x.name).is_none()
+        })
+        .filter_map(|x| {
+            let jobs = std::slice::from_ref(&x.job);
+            let suite = crate::full_causes::suite_of(d, pid, x.script, jobs)?;
+            Some((suite, x.name.clone()))
+        })
+        .collect();
+    // A failure that owes no fix and is a test has its name as its key.
+    let had = crate::suites::run_once(d, pid, &f.url, &wanted, now);
+    p.asked.extend(had.answered);
+    p.passed.extend(had.passed);
+}
+
 /// Enter a test of a landed fix into the known-red ledger when it holds none, so the ledger's
 /// rerun runs it once on the tip. Returns whether it did.
 fn enter(look: &Look<'_>, pid: ProjectId, x: &Failure, task: u64, commit: &str) -> bool {
-    let held = look.d.store.ledger().unwrap_or_default().iter().any(|r| {
-        r.test == x.name && (r.project.is_empty() || r.project == look.project)
-    });
-    if held {
+    if look.held(&x.name) {
         return false;
     }
     let unit = Unit {
