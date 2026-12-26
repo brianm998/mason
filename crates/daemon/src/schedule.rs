@@ -1068,7 +1068,7 @@ pub(crate) fn checkout_base(
         return Err(format!("could not check out {}: {e}", project.base_ref()));
     }
     if let Some(pid) = d.project_id_by_name(&project.id) {
-        if let Err(e) = crate::schedule_place::setup_checkout(d, &d.current_def(pid), &wt) {
+        if let Err(e) = crate::schedule_place::setup_own_checkout(d, &d.current_def(pid), &wt) {
             mason_landing::git::remove_worktree(&project.path, &wt);
             return Err(e);
         }

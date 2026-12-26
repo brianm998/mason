@@ -377,7 +377,7 @@ fn probe(
     }
     let log_dir = d.cfg.worktrees_dir().join(&p.id).join("redwatch-logs");
     let result = (|| {
-        crate::jobs::setup_checkout(&def, &wt).ok()?;
+        crate::jobs::setup_own_checkout(&def, &wt).ok()?;
         let mut spec = crate::hostedcheck::CheckSpec {
             id_prefix: format!("redwatch-{}-{}", suite.name, short(tip)),
             log_dir: log_dir.clone(),

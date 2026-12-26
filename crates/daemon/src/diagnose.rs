@@ -1697,6 +1697,7 @@ pub fn apply_args_by(
                 message,
                 // The owner applying a diagnosis is the owner's retry.
                 forget_red: !auto,
+                decided: by == Some(Actor::Owner),
                 ..Default::default()
             },
         )
@@ -1807,7 +1808,7 @@ pub fn apply_args_by(
             ok => ok,
         },
         "apply_patch" => crate::second_stage::apply_patch(d, task, a),
-        "land_now" => crate::diagcause::land_now(d, task, a),
+        "land_now" => crate::diagcause::land_now(d, task, a, by),
         "wait_for" => crate::diagcause::wait_for_by(d, task, a, by),
         "open_session" => crate::diagcause::open_session(d, task, a),
         _ => Err("this diagnosis has nothing to apply: decide yourself, or dismiss it".into()),

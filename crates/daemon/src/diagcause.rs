@@ -1731,6 +1731,9 @@ fn retry_after_wait(
         Some("retry") => then["step"].as_str().map(String::from),
         _ => None,
     };
+    // The stored note is the owner's when the owner's answer set the wait; a message made here
+    // is not.
+    let decided = message.is_none() && then["owner"] == true;
     let message = message.or_else(|| {
         then["note"]
             .as_str()
@@ -1743,6 +1746,7 @@ fn retry_after_wait(
         seen: Some(latest),
         forget_red: true,
         auto: false,
+        decided,
         ..Default::default()
     };
     match crate::http::retry_task(d, task, ask) {
@@ -2500,7 +2504,12 @@ pub fn file_task(d: &Arc<Daemon>, task: u64, a: &Value, owner: bool) -> Result<S
 
 /// `land_now`: the owner's Land now with its debt. A failed task is then retried so the mark
 /// takes effect.
-pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String> {
+pub fn land_now(
+    d: &Arc<Daemon>,
+    task: u64,
+    a: &Value,
+    by: Option<crate::attention::Actor>,
+) -> Result<String, String> {
     let who = d.cfg.owner_names.first().cloned().unwrap_or_default();
     let reason = s_of(a, "reason").unwrap_or_else(|| "chosen on a diagnosis card".into());
     let crate::http::LandOverride { debt, in_batch, .. } =
@@ -2527,6 +2536,7 @@ pub fn land_now(d: &Arc<Daemon>, task: u64, a: &Value) -> Result<String, String>
                 seen: Some(latest),
                 forget_red: true,
                 auto: false,
+                decided: by == Some(crate::attention::Actor::Owner),
                 message: Some("Land now was chosen on a diagnosis card.".into()),
                 ..Default::default()
             },
@@ -2575,16 +2585,19 @@ pub fn wait_for_by(
         ));
     }
     drop(w);
+    // Who set the wait goes with its stored action; the daemon writes it, never the diagnosis.
+    let then = a["then"].is_object().then(|| {
+        let mut then = a["then"].clone();
+        then["owner"] = json!(by == Some(crate::attention::Actor::Owner));
+        then.to_string()
+    });
     d.store
         .add_diagnosis_wait(
             task,
             blocker,
             a["diagnosis"].as_u64().unwrap_or(0),
             now_ms(),
-            a["then"]
-                .is_object()
-                .then(|| a["then"].to_string())
-                .as_deref(),
+            then.as_deref(),
         )
         .map_err(|e| e.to_string())?;
     d.poke();
