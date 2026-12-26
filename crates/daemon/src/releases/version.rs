@@ -374,5 +374,18 @@ mod tests {
         config_in(&repo).ok();
         config_in(&repo).ok();
         assert_eq!(crate::tip_cache::git_reads() - before, 2);
+        // A base without the file is remembered too, until it moves.
+        git(p, &["rm", "-q", ".mason/release.toml"]);
+        git(p, &["commit", "-q", "-m", "three"]);
+        for _ in 0..3 {
+            assert!(config_in(&repo).is_err());
+        }
+        assert_eq!(crate::tip_cache::git_reads() - before, 3);
+        std::fs::create_dir_all(p.join(".mason")).unwrap();
+        std::fs::write(p.join(".mason/release.toml"), "# four\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-q", "-m", "four"]);
+        config_in(&repo).ok();
+        assert_eq!(crate::tip_cache::git_reads() - before, 4);
     }
 }

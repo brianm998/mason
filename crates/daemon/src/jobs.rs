@@ -1729,6 +1729,35 @@ pub(crate) fn small_lane(
     uses
 }
 
+/// What one suite of a `run_check` asks for, from the test step's `uses` and the suite's own.
+/// A suite whose definition writes `uses` without `test-suite` (also `uses = {}`) asks for its
+/// own, not the step's `test-suite` and `compile`: a lint does not queue behind a full test run,
+/// and one that compiles says so (as in the test step, `suites::run_needs`). Any other suite
+/// asks for the step's and its own; `built` (its build held the `compile` slot) drops the
+/// step's `compile`.
+pub(crate) fn check_uses(
+    test_uses: &std::collections::BTreeMap<String, u32>,
+    suite: &mason_testing::Suite,
+    built: bool,
+) -> std::collections::BTreeMap<String, u32> {
+    let own_only = suite.uses_declared && !suite.uses.contains_key("test-suite");
+    let mut uses = if built || own_only {
+        tests_uses(test_uses)
+    } else {
+        test_uses.clone()
+    };
+    if own_only {
+        uses.remove("test-suite");
+    }
+    for (k, v) in &suite.uses {
+        if !k.starts_with("device:") && !k.starts_with("llm:") {
+            let have = uses.entry(k.clone()).or_insert(0);
+            *have = (*have).max(*v);
+        }
+    }
+    uses
+}
+
 /// `MASON_HELD`: the classes a command already holds, so that one which would
 /// queue for the same class (`mason run --needs`) can tell it need not.
 pub(crate) fn held_text(uses: &std::collections::BTreeMap<String, u32>) -> String {
@@ -2301,6 +2330,76 @@ pub(crate) fn setup_checkout(def: &Definition, wt: &Path) -> Result<(), String> 
         }
     }
     Ok(())
+}
+
+/// [`setup_checkout`] for a detached or integration checkout MASON made for itself, where
+/// setup may only leave ignored files behind (s3885). A commit, or a file git does not
+/// ignore, is put back with `reset --hard` and `clean -fd` (never `-x`: the ignored files are
+/// what setup is for), whether setup passed or not. Never for a task's own worktree: the
+/// reset would throw the task's work away.
+pub(crate) fn setup_own_checkout(def: &Definition, wt: &Path) -> Result<(), String> {
+    if def.worktree_setup().is_empty() {
+        return Ok(());
+    }
+    let head = git::rev_parse(wt, "HEAD").map_err(|e| e.to_string())?;
+    let branch = git::run(wt, &["symbolic-ref", "-q", "HEAD"]).ok();
+    let done = setup_checkout(def, wt);
+    put_back(def, wt, head.trim(), branch.as_deref().map(str::trim));
+    done
+}
+
+/// Put `wt` back at `head` (on `branch`, or detached) if setup moved it or left files, and
+/// say what it left.
+fn put_back(def: &Definition, wt: &Path, head: &str, branch: Option<&str>) {
+    let now = git::rev_parse(wt, "HEAD").unwrap_or_default();
+    let now = now.trim();
+    let status = git::run(wt, &["--no-optional-locks", "status", "--porcelain"]);
+    let files: Vec<&str> = status
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if now == head && status.is_ok() && files.is_empty() {
+        return;
+    }
+    let steps: Vec<&str> = def
+        .worktree_setup()
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    let commits = if now == head {
+        String::new()
+    } else {
+        git::run(wt, &["log", "--oneline", "-5", &format!("{head}..{now}")]).unwrap_or_default()
+    };
+    tracing::warn!(
+        "worktree setup step `{}` left more than ignored files in {}, which is put back: \
+         HEAD {head} -> {now} [{}]; files [{}]",
+        steps.join("`, `"),
+        wt.display(),
+        commits.trim().replace('\n', "; "),
+        files.iter().take(10).copied().collect::<Vec<_>>().join("; "),
+    );
+    // A setup that switched branches is switched back first, so the reset moves no other one.
+    let back = if git::run(wt, &["symbolic-ref", "-q", "HEAD"])
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == branch
+    {
+        Ok(String::new())
+    } else if let Some(b) = branch {
+        git::run(wt, &["symbolic-ref", "HEAD", b])
+    } else {
+        git::run(wt, &["update-ref", "--no-deref", "HEAD", head])
+    };
+    let put = back
+        .and_then(|_| git::run(wt, &["reset", "--quiet", "--hard", head]))
+        .and_then(|_| git::run(wt, &["clean", "-fd", "--quiet"]));
+    if let Err(e) = put {
+        tracing::warn!("cannot put {} back after setup: {e}", wt.display());
+    }
 }
 
 /// Run `sh -c cmd` in `cwd`, giving up after `timeout`. Returns whether it
@@ -3291,6 +3390,23 @@ impl SubmitGate {
     }
 }
 
+/// A `rerun` template filled with the filters of a `tests` call. `--exact` stays only when each
+/// is a full test path (#3846): with it a bare name or a `module::` prefix runs no test.
+fn named_command(template: &str, filters: &[String], wt: &Path) -> String {
+    let mut template = template.to_string();
+    let mut filters = filters.to_vec();
+    if template.contains("--exact ") {
+        let u = crate::filtercheck::universe(wt);
+        let (exact, names) = crate::filtercheck::for_exact(&filters, &u);
+        if !exact {
+            template = template.replace("--exact ", "");
+        }
+        filters = names;
+    }
+    let words: Vec<String> = filters.iter().map(|n| shell_word(n)).collect();
+    template.replace("{tests}", &words.join(" "))
+}
+
 /// Wrap `inner` so a `submit_change` that passes it is also checked by the daemon (#1670).
 fn submit_gated(inner: Validator, gate: SubmitGate) -> Validator {
     Box::new(move |tool, args| {
@@ -3963,15 +4079,7 @@ impl TestChecks {
                     }
                     if let (false, Some(t)) = (scope.tests.is_empty(), &suite.rerun) {
                         small = true;
-                        suite.command = t.replace(
-                            "{tests}",
-                            &scope
-                                .tests
-                                .iter()
-                                .map(|n| shell_word(n))
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                        );
+                        suite.command = named_command(t, &scope.tests, &self.wt);
                         narrowed.push(format!(
                             "{name}: only tests matching {}",
                             scope.tests.join(", ")
@@ -4125,17 +4233,7 @@ impl TestChecks {
                     suite.command =
                         crate::suites::with_cargo_only_for(&suite.command, only.as_deref());
                 }
-                let mut uses = if suite.build.is_some() {
-                    tests_uses(&self.slots.test_uses)
-                } else {
-                    self.slots.test_uses.clone()
-                };
-                for (k, v) in &suite.uses {
-                    if !k.starts_with("device:") && !k.starts_with("llm:") {
-                        let have = uses.entry(k.clone()).or_insert(0);
-                        *have = (*have).max(*v);
-                    }
-                }
+                let mut uses = check_uses(&self.slots.test_uses, &suite, suite.build.is_some());
                 // A run filtered to named tests is short: it takes the small lane when the definition
                 // declares one, so it does not queue behind a full run.
                 if (small && suite.command != before) || kind.is_some() {
@@ -7192,6 +7290,23 @@ fn open_egress(
             None
         }
     }
+}
+
+/// [`open_egress`] for a command the daemon runs (s3934): refused connections are logged
+/// under `dir`.
+pub(crate) fn open_command_egress(
+    hosts: Vec<String>,
+    dir: &std::path::Path,
+    port_file: PathBuf,
+    sockets: PathBuf,
+    policy: &mut SandboxPolicy,
+) -> Option<Arc<Proxy>> {
+    let log = EgressLog {
+        log: dir.join(EGRESS_LOG),
+        step: "command",
+        port_file: Some(port_file),
+    };
+    open_egress(hosts, log, sockets, policy)
 }
 
 /// The same for a session that is not a step of the graph (an owner session, s364).
@@ -10576,6 +10691,8 @@ fn run_command_on(
         .budget
         .as_ref()
         .map_or(c.live().test_timeout, |a| a.value);
+    // Held until the command ends; opened again when a restarted daemon collects it.
+    let egress = crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
     if !dir.join("host.kv").exists() {
         let _ = std::fs::remove_file(result_file(c));
         let _ = std::fs::remove_file(progress_file(c));
@@ -10585,25 +10702,35 @@ fn run_command_on(
                 *v = held_text(held);
             }
         }
+        // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
+        let mut env = crate::runenv::from_process(
+            &env,
+            &crate::runenv::needs_of_suites(
+                c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
+            ),
+        );
+        let argv = vec![
+            mason_platform::shell::shell_program()?
+                .display()
+                .to_string(),
+            "-c".into(),
+            pty_wrap(c.step.pty, cmd),
+        ];
+        let argv = crate::sandboxing::confine(
+            &c.d,
+            Some(&c.project),
+            &c.wt,
+            argv,
+            &mut env,
+            Some(&egress),
+        )?;
         let o = SpawnOptions {
             host_bin: c.d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.clone(),
-            cmd: vec![
-                mason_platform::shell::shell_program()?
-                    .display()
-                    .to_string(),
-                "-c".into(),
-                pty_wrap(c.step.pty, cmd),
-            ],
+            cmd: argv,
             cwd: Some(c.wt.clone()),
-            // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
-            env: crate::runenv::from_process(
-                &env,
-                &crate::runenv::needs_of_suites(
-                    c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
-                ),
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
@@ -11563,6 +11690,50 @@ mod tests {
         let def = def_with("[resource.test-suite]\ncount = 2\n");
         let u = small_lane(&def, uses_of(&[("test-suite", 1)]));
         assert_eq!(u, uses_of(&[("test-suite", 1)]));
+    }
+
+    fn check_suite(uses: Option<&[(&str, u32)]>) -> mason_testing::Suite {
+        let mut s = mason_testing::Suite::new("s", "x", mason_testing::ParserKind::Tap);
+        if let Some(u) = uses {
+            s.uses = uses_of(u);
+            s.uses_declared = true;
+        }
+        s
+    }
+
+    #[test]
+    fn a_checks_suite_asks_for_what_it_declares() {
+        let step = uses_of(&[("compile", 1), ("test-suite", 1), ("disk", 1)]);
+        let ask = |u, built| check_uses(&step, &check_suite(u), built);
+        // Declared empty or compile-only: neither the step's test-suite nor its compile.
+        assert_eq!(ask(Some(&[]), false), uses_of(&[("disk", 1)]));
+        assert_eq!(
+            ask(Some(&[("compile", 1)]), false),
+            uses_of(&[("compile", 1), ("disk", 1)])
+        );
+        // A test-suite declarer is as before, with and without a build of its own.
+        assert_eq!(ask(Some(&[("test-suite", 1)]), false), step);
+        assert_eq!(
+            ask(Some(&[("test-suite", 1)]), true),
+            uses_of(&[("test-suite", 1), ("disk", 1)])
+        );
+        // Undeclared falls back to the step's.
+        assert_eq!(ask(None, false), step);
+        assert_eq!(ask(None, true), uses_of(&[("test-suite", 1), ("disk", 1)]));
+    }
+
+    #[test]
+    fn an_explicit_empty_uses_is_declared_and_a_missing_one_is_not() {
+        let def = def_with(
+            "[suite.empty]\ncommand = \"x\"\nparser = \"tap\"\nuses = {}\n\
+             [suite.silent]\ncommand = \"x\"\nparser = \"tap\"\n",
+        );
+        let declared = |n: &str| {
+            let s = def.testing.suites.iter().find(|s| s.name == n);
+            s.unwrap_or_else(|| panic!("no suite {n}")).uses_declared
+        };
+        assert!(declared("empty"));
+        assert!(!declared("silent"));
     }
 
     #[test]

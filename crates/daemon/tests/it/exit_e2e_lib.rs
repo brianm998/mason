@@ -135,6 +135,18 @@ fn e2e_root_trap_removes_the_directory_and_kills_a_tracked_pid() {
     assert!(!alive, "pid {pid} is still alive");
 }
 
+#[test]
+fn e2e_root_stays_short_under_a_long_tmpdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("/x/{}", "y".repeat(147));
+    let body = format!("TMPDIR={long}\ne2e_root t\nprintf '%s' \"$E2E_ROOT\"\n");
+    let out = bash(dir.path(), None, &body);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let root = String::from_utf8(out.stdout).unwrap();
+    assert!(root.starts_with("/tmp/mason-t."), "{root}");
+    assert!(root.len() <= 60, "{root}");
+}
+
 /// The scripts the stage note lists under "## Converted" (lines `- scripts/exit/NAME.sh`).
 fn converted() -> Vec<String> {
     let note = std::fs::read_to_string(repo_root().join("docs/stages/s3145.md")).unwrap();

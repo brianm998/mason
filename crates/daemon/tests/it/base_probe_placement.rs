@@ -137,11 +137,17 @@ fn world(
 }
 
 /// A task in a world where the switch is `mode` from the moment the base probe is about to be
-/// placed.
+/// placed. The last value is the fake GitHub: it must outlive the probe, or the probe's
+/// requests are refused and it ends with no answer, sending the task back.
 fn run_with(
     mode: mason_daemon::place::Mode,
-) -> (Scratch, std::sync::Arc<mason_daemon::Daemon>, TaskId) {
-    let (url, _n, _server) = crate::landing::silent_github();
+) -> (
+    Scratch,
+    std::sync::Arc<mason_daemon::Daemon>,
+    TaskId,
+    support::listener::Listener,
+) {
+    let (url, _n, server) = crate::landing::silent_github();
     let (s, d, gate_dir) = world(&url);
     let t = file_task_as(
         &d,
@@ -156,7 +162,7 @@ fn run_with(
     });
     mason_daemon::place::set_global(&d, mode, "test").unwrap();
     std::fs::write(gate_dir.join("go"), "").unwrap();
-    (s, d, t)
+    (s, d, t, server)
 }
 
 /// What a wait for the probe says when the probe can no longer do what is waited for.
@@ -172,7 +178,7 @@ fn went_elsewhere(d: &std::sync::Arc<mason_daemon::Daemon>, t: TaskId, why: &str
 
 #[test]
 fn on_a_remote_project_the_base_probe_goes_out_and_starts_no_local_host() {
-    let (_s, d, t) = run_with(mason_daemon::place::Mode::Remote);
+    let (_s, d, t, _github) = run_with(mason_daemon::place::Mode::Remote);
     let holds = mason_daemon::remote::holds_dir(&d.cfg.hosts_dir());
     let local_probe = || {
         names(&d.cfg.hosts_dir())
@@ -196,7 +202,7 @@ fn on_a_remote_project_the_base_probe_goes_out_and_starts_no_local_host() {
 
 #[test]
 fn on_a_local_project_the_base_probe_runs_here() {
-    let (_s, d, t) = run_with(mason_daemon::place::Mode::Local);
+    let (_s, d, t, _github) = run_with(mason_daemon::place::Mode::Local);
     let holds = mason_daemon::remote::holds_dir(&d.cfg.hosts_dir());
     wait_poll("the base-red wait", 180, || {
         let waiting = d

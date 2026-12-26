@@ -24,6 +24,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
             headerState = v
             prunePauseCollapse()
         }
+    /** The connection and project of the header last received: banners do not animate across a change of either. */
+    var headerStamp by mutableStateOf<Pair<Int, String>?>(null)
+        private set
     var sidebar by mutableStateOf<SidebarView?>(null)
     /** Which connection [sidebar] and [releases] came over: the sidebar animates nothing across a reconnect. */
     var sidebarFrom by mutableStateOf(0)
@@ -2132,6 +2135,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         viewsFrom = connections
         v.header_?.let {
             header = it
+            headerStamp = connections to projectState
             noteMonitorBuild()
         }
         v.sidebar?.let { moveRefusals.clear(); sidebarFrom = connections; sidebar = it; noteAttention(it); settleAfterView() }

@@ -805,14 +805,26 @@ async fn landing_lift_post_land(
     Ok(Json(json!({"applied": true})))
 }
 
-/// Flag every member of the running batch `id` for Land now, and return the tasks flagged. The
-/// whole-batch form: the batch skips its remaining suites for all of them (the form for one
-/// member takes that member out instead).
+/// What Land now on a whole batch did.
+pub struct BatchMark {
+    /// The tasks flagged.
+    pub tasks: Vec<u64>,
+    /// One debt per flagged member, when it stopped a search for the cause (#3577).
+    pub debts: Vec<u64>,
+    /// What happens now, for the reply.
+    pub note: String,
+}
+
+/// Flag every member of the running batch `id` for Land now. The whole-batch form: the batch
+/// skips its remaining suites for all of them (the form for one member takes that member out
+/// instead). A batch searching for the cause of a red stops and lands, and each member gets a
+/// debt for the landing tier.
 pub fn land_now_whole_batch(
     d: &Arc<Daemon>,
     id: u64,
     who: &str,
-) -> Result<Vec<u64>, (StatusCode, Json<Value>)> {
+    reason: &str,
+) -> Result<BatchMark, (StatusCode, Json<Value>)> {
     let row = d
         .store
         .batches(None, 100_000)
@@ -826,13 +838,45 @@ pub fn land_now_whole_batch(
         .filter_map(|x| x.trim().parse().ok())
         .collect();
     let w = d.world().map_err(store_err)?;
+    // Read before the flags: the batch acts on them at once.
+    let hunt = d
+        .project_id_by_name(&row.project)
+        .and_then(|p| d.landing.red_hunt(p, id));
+    let stops = hunt.filter(|h| h.held.is_none());
     let mut flagged = vec![];
+    let mut debts = vec![];
     for t in tasks {
         let Some(task) = w.tasks.get(&TaskId(t)) else {
             continue;
         };
         if task.state != State::Landing {
             continue;
+        }
+        if stops.is_some() {
+            let open = d.store.debts(Some(t), true).map_err(store_err)?;
+            let debt = match open
+                .iter()
+                .find(|x| x.scope == crate::landing::BATCH_MARK_SCOPE)
+            {
+                Some(x) => x.id,
+                None => d
+                    .store
+                    .add_debt(
+                        t,
+                        &row.project,
+                        crate::landing::BATCH_MARK_SCOPE,
+                        &format!(
+                            "{}{id}, red: {} {reason}",
+                            crate::landing::BATCH_MARK_REASON,
+                            row.note
+                        ),
+                        who,
+                        false,
+                        now_ms(),
+                    )
+                    .map_err(store_err)?,
+            };
+            debts.push(debt);
         }
         // Queued members too: their batch of one skips the suites (#2819).
         let flag = crate::suites::LAND_NOW_RUNNING;
@@ -844,7 +888,26 @@ pub fn land_now_whole_batch(
     }
     d.landing.wake();
     d.poke();
-    Ok(flagged)
+    let n = flagged.len();
+    let note = match hunt {
+        Some(h) => match h.held {
+            None => format!(
+                "marked the whole batch ({n} tasks); stopped finding the cause; landing on the round-{} tree; the red and unfinished suites run after the merge, as debts",
+                h.round
+            ),
+            Some(what) => format!(
+                "marked the whole batch ({n} tasks); Land now does not pass {what}: the search for the cause goes on"
+            ),
+        },
+        None => format!(
+            "marked the whole batch ({n} tasks); it stops its remaining testing and lands; the stopped suites run after the merge, as debts"
+        ),
+    };
+    Ok(BatchMark {
+        tasks: flagged,
+        debts,
+        note,
+    })
 }
 
 /// Land now for a whole batch: flags every member of the running batch.
@@ -855,17 +918,24 @@ async fn land_now_batch(
     body: Option<Json<Value>>,
 ) -> Res {
     let who = acting(&headers, body.as_ref().and_then(|b| b["as"].as_str()));
+    let reason = body
+        .as_ref()
+        .and_then(|b| b["reason"].as_str())
+        .unwrap_or_default()
+        .to_string();
     let d2 = d.clone();
-    let members = d
+    let mark = d
         .pool
-        .run(move || land_now_whole_batch(&d2, id, &who))
+        .run(move || land_now_whole_batch(&d2, id, &who, &reason))
         .await
         .map_err(pool_err)??;
-    if members.is_empty() {
+    if mark.tasks.is_empty() {
         return Err(fail(
             StatusCode::CONFLICT,
             format!("batch #{id} has no task waiting to land"),
         ));
     }
-    Ok(Json(json!({"applied": true, "tasks": members})))
+    Ok(Json(
+        json!({"applied": true, "tasks": mark.tasks, "debts": mark.debts, "note": mark.note}),
+    ))
 }

@@ -126,7 +126,7 @@ extension View {
 }
 
 /// One arrow, between the cards at `from` (the blocker) and `to`. Its animatable data is the two
-/// cards' origins, so the curve and the arrowhead follow the cards frame by frame.
+/// cards' origins and their size, so the curve and the arrowhead follow the cards frame by frame.
 struct TaskGraphEdgeShape: Shape {
     enum Part: CaseIterable { case line, head }
 
@@ -135,15 +135,25 @@ struct TaskGraphEdgeShape: Shape {
     var from: CGPoint
     var to: CGPoint
     let arc: Bool
+    var cardSize: CGSize
 
-    var animatableData: AnimatablePair<CGPoint.AnimatableData, CGPoint.AnimatableData> {
-        get { AnimatablePair(from.animatableData, to.animatableData) }
-        set { from.animatableData = newValue.first; to.animatableData = newValue.second }
+    init(part: Part, geometry: TaskGraphGeometry, from: CGPoint, to: CGPoint, arc: Bool) {
+        self.part = part; self.geometry = geometry; self.from = from; self.to = to; self.arc = arc
+        cardSize = geometry.cardSize
+    }
+
+    var animatableData: AnimatablePair<AnimatablePair<CGPoint.AnimatableData, CGSize.AnimatableData>, CGPoint.AnimatableData> {
+        get { AnimatablePair(AnimatablePair(from.animatableData, cardSize.animatableData), to.animatableData) }
+        set {
+            from.animatableData = newValue.first.first
+            cardSize.animatableData = newValue.first.second
+            to.animatableData = newValue.second
+        }
     }
 
     var edge: GraphEdgePath {
-        geometry.edge(from: CGRect(origin: from, size: geometry.cardSize),
-                      to: CGRect(origin: to, size: geometry.cardSize), arc: arc)
+        geometry.edge(from: CGRect(origin: from, size: cardSize),
+                      to: CGRect(origin: to, size: cardSize), arc: arc)
     }
 
     func path(in rect: CGRect) -> Path {
