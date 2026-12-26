@@ -12,9 +12,16 @@ provides = ["step-type:migration-check"]
 run = "./check.py"                # started in the folder; arguments are split on spaces
 config_schema = "schema.json"     # optional: JSON Schema for the step's settings
 categories = ["testing", "review"] # where the step may sit (default developing, testing)
+needs = ["env:JIRA_TOKEN"]         # optional: variables it gets beside the allow-list
 ```
 
 Unknown keys are mistakes. `provides` may also list (protocol 3 only) `adapter:tracker:<name>`, `adapter:host:<name>`, `adapter:ci:<name>`, `parser:<name>`, `environment:<name>` and `notice:<name>`; a protocol 1 or 2 manifest that lists one is refused, with that reason, and the rest of the project loads. `adapter:agent:<name>` is accepted in a manifest but nothing loads it yet (see decision 0286).
+
+## Environment
+
+An extension does not inherit the daemon's environment. It starts with the allow-list that checks, suites and script steps get (`crates/daemon/src/runenv.rs`): `PATH`, `HOME`, the user, locale and temporary-directory names, the toolchain's names, and the `CARGO_*`, `RUST*`, `LC_*` and `MASON_*` variables whose names do not look like a credential. `SSH_AUTH_SOCK`, `GH_TOKEN` and the like are not there.
+
+A secret or setting it needs is declared as `needs = ["env:NAME"]`; `MASON_*` names are refused. MASON then copies that variable from the daemon's environment, if the daemon has it. The manifest is part of the folder's hash, so the owner approves the need together with the code that reads it, and adding one is a new approval. `mason extension check` starts the extension with only `PATH`, `HOME`, `TMPDIR`, `LANG`, `USER` and `LOGNAME`.
 
 ## Messages
 

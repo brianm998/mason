@@ -192,6 +192,10 @@ public struct PushSettingsSection: View {
             Button("Send a test") { Task { await push.sendTest() } }
                 .disabled(!on)
                 .accessibilityIdentifier("settings:notify-test")
+            if on, let e = push.registrationError {
+                Text(e).font(.footnote).foregroundStyle(.red)
+                    .accessibilityIdentifier("settings:notify-error")
+            }
             if let r = push.testResult { Text(r).font(.footnote).foregroundStyle(.secondary) }
         }
         .onAppear { on = push.enabled }

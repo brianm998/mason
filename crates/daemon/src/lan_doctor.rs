@@ -496,11 +496,16 @@ fn apns_state(d: &Daemon) -> Apns {
         Err(e) => Apns::Broken(e),
         Ok(s) => match s.apns {
             None => Apns::Missing,
-            Some(a) => match std::fs::File::open(&a.key_file) {
-                Ok(_) => Apns::Ready,
-                Err(e) => Apns::Broken(format!("apns key_file {}: {e}", a.key_file)),
-            },
+            Some(a) => key_state(&a.key_file),
         },
+    }
+}
+
+/// The key file by the rule a send applies, so a key the sender would refuse is not called ready.
+fn key_state(path: &str) -> Apns {
+    match crate::notify::read_key(path) {
+        Ok(_) => Apns::Ready,
+        Err(e) => Apns::Broken(e),
     }
 }
 
@@ -639,6 +644,28 @@ mod tests {
         f.apns = Apns::Ready;
         f.push_tokens = 2;
         assert!(get(&build(&f, &good()), "apns").detail.contains("2 paired"));
+    }
+
+    /// The sender refuses a key other users can read, so the doctor must not call it ready.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_fails_the_apns_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("AuthKey.p8");
+        std::fs::write(&key, "key").unwrap();
+        let path = key.to_str().unwrap();
+        let check = |mode| {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let mut f = facts();
+            f.apns = key_state(path);
+            let v = build(&f, &good());
+            let c = get(&v, "apns");
+            (c.ok, c.detail.clone())
+        };
+        let (ok, detail) = check(0o644);
+        assert!(!ok && detail.contains("chmod 600"), "{detail}");
+        assert!(check(0o600).0);
     }
 
     #[test]

@@ -42,7 +42,7 @@ use mason_landing::config::{self, LandingConfig, Rung};
 use mason_landing::git;
 use mason_landing::plan::{self, Candidate, Footprint, Formation};
 use mason_testing::Selection;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -497,6 +497,9 @@ struct State {
     postland: HashMap<ProjectId, PostLandQueue>,
     /// Projects whose last post-land run was red: no new task is admitted until a green one.
     postland_holds: HashMap<ProjectId, PostLandHold>,
+    /// What passed on each of the newest trees landing ran suites on: what a post-land hold's
+    /// red names are proved by (#3977). Lost at a restart, which only keeps a hold longer.
+    ran_green: VecDeque<((String, String), RanGreen)>,
     /// Pairs of tasks whose merge needed a conflict resolved: they never share a batch while
     /// both wait (#2493). Dropped when a task leaves the queue.
     apart: HashMap<ProjectId, Vec<(u64, u64)>>,
@@ -525,6 +528,155 @@ struct PostLandQueue {
 pub struct PostLandHold {
     pub reason: String,
     pub fix: Option<u64>,
+    /// What was red and is not yet proved green (#3977): `(suite, test)`, the test empty for a
+    /// suite that did not build. Empty on a hold that names nothing (from before this).
+    pub red: Vec<(String, String)>,
+}
+
+/// The tests that passed, by suite. A suite with no name here still built and ran.
+type RanGreen = BTreeMap<String, BTreeSet<String>>;
+
+/// How many trees [`Landing::note_ran`] remembers.
+const RAN_GREEN_TREES: usize = 64;
+
+/// A test or script name without the note a run puts after it (`s14 (over 900 s)`).
+fn bare_name(name: &str) -> &str {
+    name.split(" (").next().unwrap_or(name).trim()
+}
+
+/// What a red post-land run saw red (#3977): the tests and scripts that ran and failed, or the
+/// suite itself when none is named (it did not build).
+fn red_names_of(
+    r: &crate::suites::OverRun,
+    real_red: &BTreeSet<String>,
+) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for s in real_red {
+        let tests: Vec<&String> = r
+            .failing
+            .get(s)
+            .into_iter()
+            .flatten()
+            .filter(|t| crate::exhausted::ran(t))
+            .collect();
+        if tests.is_empty() {
+            out.insert((s.clone(), String::new()));
+        }
+        out.extend(
+            tests
+                .iter()
+                .map(|t| (s.clone(), bare_name(t).to_string())),
+        );
+    }
+    out
+}
+
+/// Is the red `(suite, test)` proved green on `tree`: seen passing there by a run of this daemon
+/// or in the store's per-test greens, or by a whole green run of the suite? A test counts in
+/// any suite that runs the same tests (the cargo family, the exit runners); a build red (empty
+/// `test`) needs the suite itself to have built and run.
+fn red_proved(
+    d: &Daemon,
+    project: &str,
+    def: &mason_definition::Definition,
+    tree: &str,
+    ran: &RanGreen,
+    (suite, test): &(String, String),
+) -> bool {
+    let red = def.testing.suite(suite);
+    if red.is_some_and(|s| {
+        crate::suites::built_on_tree(&d.store, project, def, s, tree).is_some()
+    }) {
+        return true;
+    }
+    if test.is_empty() {
+        return ran.contains_key(suite);
+    }
+    let family = red.map(|s| crate::suites::family_hash(def, s));
+    let same_tests = |name: &str| {
+        name == suite
+            || def.testing.suite(name).is_some_and(|c| {
+                family.as_deref() == Some(crate::suites::family_hash(def, c).as_str())
+                    || (red.is_some_and(crate::suites::is_exit_runner)
+                        && crate::suites::is_exit_runner(c))
+            })
+    };
+    if ran
+        .iter()
+        .any(|(s, names)| same_tests(s) && names.contains(test))
+    {
+        return true;
+    }
+    def.testing
+        .suites
+        .iter()
+        .filter(|s| same_tests(&s.name))
+        .any(|s| {
+            d.store
+                .credited(
+                    project,
+                    &crate::suites::family_hash(def, s),
+                    tree,
+                    crate::suites::GREEN_KIND,
+                    std::slice::from_ref(test),
+                )
+                .is_ok_and(|c| !c.is_empty())
+        })
+}
+
+/// Keep `hold` as the project's post-land hold, in the store and in memory.
+fn put_hold(d: &Daemon, pid: ProjectId, project: &str, hold: PostLandHold) {
+    let _ = d
+        .store
+        .put_postland_hold_red(project, &hold.reason, hold.fix, &hold.red);
+    d.landing.lock().postland_holds.insert(pid, hold);
+    d.landing.wake();
+    d.poke();
+}
+
+/// Lift the project's post-land hold as far as `commit` proves it (#3977): wholly when every
+/// red name it keeps is proved green on that commit's tree (or it names none); else it keeps
+/// the names that are left. `by` names the batch or run, for the log.
+fn lift_proved(
+    d: &Daemon,
+    pid: ProjectId,
+    project: &crate::config::ProjectCfg,
+    def: &mason_definition::Definition,
+    commit: &str,
+    by: &str,
+) {
+    let Some(hold) = d.landing.post_land_hold(pid) else {
+        return;
+    };
+    let tree = git::run(&project.path, &["rev-parse", &format!("{commit}^{{tree}}")])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let ran = d.landing.ran_on(&project.id, &tree);
+    let left: Vec<(String, String)> = hold
+        .red
+        .iter()
+        .filter(|n| !red_proved(d, &project.id, def, &tree, &ran, n))
+        .cloned()
+        .collect();
+    let shown = || {
+        left.iter()
+            .map(|(s, t)| if t.is_empty() { s } else { t }.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if left.is_empty() {
+        d.landing.lift_post_land_hold_stored(d, pid);
+        tracing::info!(project = %project.id, "{by}: admissions resume");
+    } else {
+        tracing::info!(
+            project = %project.id,
+            "{by}: admissions stay held, not proved green: {}",
+            shown()
+        );
+        if left.len() < hold.red.len() {
+            put_hold(d, pid, &project.id, PostLandHold { red: left, ..hold });
+        }
+    }
 }
 
 /// The suites the post-land run of `range` runs (#3132): the tiers' suites that the impact of
@@ -699,10 +851,11 @@ fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
 pub fn resume_post_land(d: &Arc<Daemon>) {
     for (name, reason, fix) in d.store.postland_holds().unwrap_or_default() {
         if let Some(pid) = d.project_id_by_name(&name) {
+            let red = d.store.postland_hold_red(&name).unwrap_or_default();
             d.landing
                 .lock()
                 .postland_holds
-                .insert(pid, PostLandHold { reason, fix });
+                .insert(pid, PostLandHold { reason, fix, red });
         }
     }
     let pending = d.store.postland_pending().unwrap_or_default();
@@ -1039,6 +1192,57 @@ impl Landing {
     /// The hold a red post-land run put on admitting new tasks, if the project has one.
     pub fn post_land_hold(&self, p: ProjectId) -> Option<PostLandHold> {
         self.lock().postland_holds.get(&p).cloned()
+    }
+
+    /// Remember what passed in a run of `suite` on `tree` (#3977).
+    pub(crate) fn note_ran(&self, project: &str, tree: &str, suite: &str, passed: &[String]) {
+        let key = (project.to_string(), tree.to_string());
+        let mut g = self.lock();
+        let at = match g.ran_green.iter().position(|(k, _)| *k == key) {
+            Some(at) => at,
+            None => {
+                if g.ran_green.len() >= RAN_GREEN_TREES {
+                    g.ran_green.pop_front();
+                }
+                g.ran_green.push_back((key, RanGreen::new()));
+                g.ran_green.len() - 1
+            }
+        };
+        g.ran_green[at]
+            .1
+            .entry(suite.to_string())
+            .or_default()
+            .extend(passed.iter().map(|n| bare_name(n).to_string()));
+    }
+
+    fn ran_on(&self, project: &str, tree: &str) -> RanGreen {
+        self.lock()
+            .ran_green
+            .iter()
+            .find(|((p, t), _)| p == project && t == tree)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_default()
+    }
+
+    /// Forget that `red` names passed on `tree`: a later run there saw them red.
+    fn forget_ran(&self, project: &str, tree: &str, red: &BTreeSet<(String, String)>) {
+        let mut g = self.lock();
+        let Some((_, ran)) = g
+            .ran_green
+            .iter_mut()
+            .find(|((p, t), _)| p == project && t == tree)
+        else {
+            return;
+        };
+        for (suite, test) in red {
+            if test.is_empty() {
+                ran.remove(suite);
+            } else {
+                for names in ran.values_mut() {
+                    names.remove(test);
+                }
+            }
+        }
     }
 
     /// End the project's post-land hold; `true` if there was one.
@@ -11360,14 +11564,10 @@ impl Runner {
             } else {
                 // A batch that landed under `verify = "after"` ran every tier on a tree that
                 // had the base in it: a green one proves the base as a post-land run does.
-                if self.cfg.verify == config::Verify::After
-                    && was_ok
-                    && !landed.is_empty()
-                    && d.landing.lift_post_land_hold(self.pid)
-                {
-                    let _ = d.store.clear_postland_hold(&p.id);
-                    tracing::info!(project = %p.id, "a verified batch landed: admissions resume");
-                    d.poke();
+                // It lifts a hold only as far as it ran what was red (#3977).
+                if self.cfg.verify == config::Verify::After && was_ok && !landed.is_empty() {
+                    let by = format!("verified batch #{batch_id} landed");
+                    lift_proved(d, self.pid, &p, &def, &commit, &by);
                 }
                 if let Some(end) = self.post_land(batch_id, &commit, &def, &log_dir) {
                     // A run owed after it records its own outcome and ends the step.
@@ -19881,16 +20081,14 @@ impl Runner {
         let (last_batch, tip) = range.last().cloned().expect("a range has a landing");
         let (suites, owed) = self.post_land_selection(def, range);
         let label = |what: &str| format!("b{last_batch}-post{what}");
-        let lift = || {
-            if d.landing.lift_post_land_hold(self.pid) {
-                tracing::info!(project = %p.id, "post-land run green: admissions resume");
-            }
-            let _ = d.store.clear_postland_hold(&p.id);
+        let lift = |how: &str| {
+            let by = format!("post-land run b{last_batch} {how}");
+            lift_proved(d, self.pid, &p, def, &tip, &by);
             d.landing.wake();
             d.poke();
         };
         if suites.is_empty() {
-            lift();
+            lift("had no suite to run");
             return PostLandEnd::Green("no suite to run".into());
         }
         self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
@@ -19904,7 +20102,7 @@ impl Runner {
         self.owe_cut_after_landing(&r);
         if r.green {
             lift_red_entries(d, &r);
-            lift();
+            lift("green");
             // The greens are recorded for the tip: the debts of the range close on them (#3132).
             if !owed.is_empty() {
                 crate::suites::request_settle(d);
@@ -19934,7 +20132,7 @@ impl Runner {
                 Some(again) if again.green => {
                     tracing::info!(batch = last_batch, "post-land red did not come back");
                     lift_red_entries(d, &again);
-                    lift();
+                    lift("green on the rerun");
                     return PostLandEnd::Green("a red did not come back on the rerun".into());
                 }
                 Some(again) => match again.network.clone() {
@@ -20199,14 +20397,56 @@ impl Runner {
             let part = if owed { "post-exit" } else { "post" };
             format!("b{last_batch}-{part}{what}")
         };
-        let lift = || {
-            if d.landing.lift_post_land_hold(self.pid) {
-                tracing::info!(project = %p.id, "post-land run green: admissions resume");
-            }
-            let _ = d.store.clear_postland_hold(&p.id);
-            d.landing.wake();
-            d.poke();
+        let failed = real_red.iter().cloned().collect::<Vec<_>>().join(", ");
+        let names = if failed.is_empty() {
+            "the post-land suites".to_string()
+        } else {
+            failed
         };
+        let globs: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name))
+            .flat_map(|s| s.ci_jobs.iter().cloned())
+            .collect();
+        let ci_less: Vec<String> = def
+            .testing
+            .suites
+            .iter()
+            .filter(|s| real_red.contains(&s.name) && s.ci_jobs.is_empty())
+            .map(|s| s.name.clone())
+            .collect();
+        let reason_for = |cb: u64| {
+            crate::base_red_lift::with_trailer_suites(
+                &if owed {
+                    format!("after batch #{cb} landed, {names} went red on the base in the owed exit scripts")
+                } else {
+                    format!("after batch #{cb} landed alone, {names} went red on the base")
+                },
+                &tip,
+                &globs,
+                &ci_less,
+            )
+        };
+        // Admissions are held before anything else runs (#3977); the bisect below only says
+        // which landing to name.
+        let red_now = red_names_of(r, real_red);
+        if let Ok(tree) = git::run(&p.path, &["rev-parse", &format!("{tip}^{{tree}}")]) {
+            d.landing.forget_ran(&p.id, tree.trim(), &red_now);
+        }
+        let prior = d.landing.post_land_hold(self.pid);
+        let mut red: BTreeSet<(String, String)> = prior
+            .iter()
+            .flat_map(|h| h.red.iter().cloned())
+            .collect();
+        red.extend(red_now);
+        let early = PostLandHold {
+            reason: reason_for(last_batch),
+            fix: prior.as_ref().and_then(|h| h.fix),
+            red: red.into_iter().collect(),
+        };
+        put_hold(d, self.pid, &p.id, early);
         // Rung 3: several landings were folded into the run; find the first red one.
         let mut culprit = range.len() - 1;
         let mut pinned = range.len() == 1;
@@ -20239,36 +20479,7 @@ impl Runner {
             culprit = if unbisected { hi } else { lo };
         }
         let (cb, cc) = range[culprit].clone();
-        let failed = real_red.iter().cloned().collect::<Vec<_>>().join(", ");
-        let names = if failed.is_empty() {
-            "the post-land suites".to_string()
-        } else {
-            failed
-        };
-        let globs: Vec<String> = def
-            .testing
-            .suites
-            .iter()
-            .filter(|s| real_red.contains(&s.name))
-            .flat_map(|s| s.ci_jobs.iter().cloned())
-            .collect();
-        let ci_less: Vec<String> = def
-            .testing
-            .suites
-            .iter()
-            .filter(|s| real_red.contains(&s.name) && s.ci_jobs.is_empty())
-            .map(|s| s.name.clone())
-            .collect();
-        let reason = crate::base_red_lift::with_trailer_suites(
-            &if owed {
-                format!("after batch #{cb} landed, {names} went red on the base in the owed exit scripts")
-            } else {
-                format!("after batch #{cb} landed alone, {names} went red on the base")
-            },
-            &tip,
-            &globs,
-            &ci_less,
-        );
+        let reason = reason_for(cb);
         // Record it on the batch, for `mason report`.
         let _ = d
             .store
@@ -20278,7 +20489,17 @@ impl Runner {
             && self.cfg.post_land_revert
             && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, r)
         {
-            lift();
+            // This red is backed out. An older one that named what was red is still held.
+            match prior.filter(|h| !h.red.is_empty()) {
+                Some(older) if d.landing.post_land_hold(self.pid).is_some() => {
+                    put_hold(d, self.pid, &p.id, older);
+                }
+                _ => {
+                    if d.landing.lift_post_land_hold_stored(d, self.pid) {
+                        tracing::info!(project = %p.id, "batch #{cb} reverted: admissions resume");
+                    }
+                }
+            }
             return PostLandEnd::Red(format!("{names}: batch #{cb} reverted"));
         }
         // One task per hold: while the one filed is open, a further red files nothing.
@@ -20340,7 +20561,8 @@ impl Runner {
                 });
         }
         // The red is on the base at this tip: later batches and checks see it as red on develop
-        // (the known-red record) instead of blaming their own members (#3012).
+        // (the known-red record) instead of blaming their own members (#3012). It keeps how each
+        // failed, so another failure of the same test is not excused.
         let now = now_ms();
         for s in real_red {
             if r.timed_out.contains(s) {
@@ -20354,24 +20576,58 @@ impl Runner {
             } else {
                 tests
             };
-            for t in tests {
-                let _ = d.store.ledger_seen_red(s, &t, "base", &tip, now);
+            let lead = format!("{s}:");
+            let notes: Vec<String> = r
+                .notes
+                .iter()
+                .filter(|n| n.starts_with(&lead))
+                .cloned()
+                .collect();
+            let fallback = crate::base_fix_once::first_error(&notes);
+            let seen: Vec<(String, String)> =
+                crate::outside_push::signatures(&tests, &notes.join("\n"), &fallback)
+                    .into_iter()
+                    .flat_map(|(e, group)| group.into_iter().map(move |t| (t, e.clone())))
+                    .collect();
+            for (t, fallback) in seen {
+                let error = r
+                    .test_report
+                    .errors
+                    .get(s)
+                    .and_then(|v| v.iter().find(|(n, e)| *n == t && !e.is_empty()))
+                    .map_or(fallback.as_str(), |(_, e)| e.as_str());
+                let _ = d.store.ledger_seen_red_with(
+                    s,
+                    &t,
+                    "base",
+                    &tip,
+                    now,
+                    error,
+                    &p.id,
+                    now.saturating_add(mason_store::KNOWN_RED_TTL_MS),
+                );
                 if let Some(f) = fix {
                     let _ = d.store.ledger_set_fix(s, &t, f);
                 }
             }
         }
-        let _ = d.store.put_postland_hold(&p.id, &reason, fix);
-        d.landing
-            .lock()
-            .postland_holds
-            .insert(self.pid, PostLandHold { reason, fix });
+        // Lifted while the bisect ran (the owner, or a run that proved the red names): it stays
+        // lifted. Else the reason now names the landing.
+        let still = d.landing.post_land_hold(self.pid);
+        let held = still.is_some();
+        if let Some(h) = still {
+            let hold = PostLandHold { reason, fix, ..h };
+            put_hold(d, self.pid, &p.id, hold);
+        }
         d.landing.wake();
         d.poke();
         let mut led = match fix {
             Some(f) => format!("{names}: admissions held, fix task #{f}"),
             None => format!("{names}: admissions held, no fix task could be filed"),
         };
+        if !held {
+            led.push_str("; the hold was lifted while the landing was looked for");
+        }
         if unbisected {
             led.push_str("; the bisect gave no result, so the newest suspect is named");
         }
