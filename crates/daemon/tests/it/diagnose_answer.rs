@@ -461,9 +461,14 @@ fn context_on_an_open_question_reaches_the_next_round() {
     let long = "x".repeat(attention::CONTEXT_MAX + 1);
     assert_eq!(answer(&d, t, "1", &hash, Some(&long)).0, 400);
     // The context is only kept: a number in it picks nothing.
-    let (code, body) = answer(&d, t, "1", &hash, Some("2 CTX-ASK"));
+    // A pasted report of many lines is kept whole and reaches the next prompt whole.
+    let head = "2 CTX-ASK\n";
+    let tail = "\nCTX-ASK-END";
+    let frames = "0 Star main.swift 12\n".repeat(1000);
+    let context = format!("{head}{}{tail}", &frames[..20_000 - head.len() - tail.len()]);
+    let (code, body) = answer(&d, t, "1", &hash, Some(&context));
     assert_eq!(code, 200, "{body}");
-    let stored = "One hour, with refresh tokens\nOwner's context: 2 CTX-ASK";
+    let stored = format!("One hour, with refresh tokens\nOwner's context: {context}");
     assert_eq!(body["answer"], stored);
     assert!(decisions(&d, t).contains(&format!("The owner answered: {stored}")));
     wait_state(&d, t, State::Landed, 600);

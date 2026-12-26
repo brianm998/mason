@@ -232,7 +232,12 @@ pub(super) fn discard_host(hosts: &Path, id: &str, log_dir: &Path) {
         if !dir.exists() {
             continue;
         }
-        if let Ok(mut h) = HostClient::connect(&dir.join("sock"), PREVIOUS, CURRENT, "daemon") {
+        if let Ok(mut h) = HostClient::connect(
+            &mason_step_host::host::sock_path(&dir),
+            PREVIOUS,
+            CURRENT,
+            "daemon",
+        ) {
             let _ = h.stop(1000);
         }
         let _ = mason_step_host::registry::reap_dir_by(&dir, "daemon");
@@ -914,6 +919,7 @@ fn run_hosted_resuming_unchecked(
                     cover.runners,
                     cover.units_held(),
                     &mut moved,
+                    place.map(|(_, s)| s),
                 )?
             }
             crate::remote::Executor::Node { nid, .. } => {
@@ -946,7 +952,7 @@ fn run_hosted_resuming_unchecked(
         // Not on GitHub after all: a batch's runner units go back before a node or this machine
         // takes the run.
         cover.release_units();
-        // GitHub gave a run back that waited too long for a runner (`favor-remote`): a node with
+        // GitHub gave a run back that waited too long for a runner (a placement that may come back): a node with
         // room takes it before this machine does.
         if matches!(exec, crate::remote::Executor::GitHub { .. }) {
             if let Some((nid, unit)) =
@@ -1187,6 +1193,7 @@ pub(super) fn off_machine_until_placed(
                 cover.runners,
                 cover.units_held(),
                 &mut moved,
+                place.map(|(_, s)| s),
             )?,
             rm::Executor::Node { nid, .. } => run_on_node(
                 d,
@@ -1375,6 +1382,7 @@ pub(super) fn run_remote(
     runners: Option<u32>,
     units_held: bool,
     moved: &mut Option<crate::remote::Reserved>,
+    placed: Option<&Suite>,
 ) -> Result<Option<Ran>, String> {
     use crate::remote as rm;
     let task = run.and_then(|r| d.world().ok().and_then(|w| w.task_of_open_run(r)));
@@ -1384,6 +1392,8 @@ pub(super) fn run_remote(
     else {
         return Err(rm::env_err("the project has no [remote_runs] section"));
     };
+    // A build or a rerun watches no suite: the one it was placed for still says what it needs.
+    site = site.for_suite(placed.or(watch));
     // A run no runner picks up moves to a node that has room for it (#2523).
     site.node_move = crate::nodes::queued_move(d, project, task.map(|t| t.0), watch);
     // A suite whose build runs as its own step here goes in `RunSpec.build`, which the runner
@@ -1854,6 +1864,15 @@ pub(super) fn run_hosted_once(
         tracing::info!(%id, "not attaching to the host: it was started for another tree or command");
         discard_host(&hosts, id, log_dir);
     }
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, cwd);
+    let egress = project.as_ref().map(|p| {
+        let task = env
+            .iter()
+            .find(|(k, _)| k == "MASON_TASK")
+            .and_then(|(_, v)| v.parse().ok());
+        crate::sandboxing::command_egress(d, p, task, id, log_dir)
+    });
     if !dir.join("host.kv").exists() {
         // The changed-exit-scripts runner is given the scripts the coverage map selects.
         let mut env = env;
@@ -1866,19 +1885,29 @@ pub(super) fn run_hosted_once(
             }
         }
         crate::exitcov::provide(cmd, cwd, id, &mut env);
+        // The run budget is this suite's own limit, the one the watcher below kills at, not
+        // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
+        // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+            limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            cwd,
+            vec!["sh".into(), "-c".into(), cmd.to_string()],
+            &mut env,
+            egress.as_ref(),
+        )
+        .map_err(HostedErr::Other)?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec!["sh".into(), "-c".into(), cmd.to_string()],
+            cmd: argv,
             cwd: Some(cwd.to_path_buf()),
-            // The run budget is this suite's own limit, the one the watcher below kills at, not
-            // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
-                limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
@@ -2416,7 +2445,7 @@ pub(super) fn run_on_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(def, &wt) {
         tracing::warn!("baseline of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(c_repo, &wt);
@@ -4735,7 +4764,7 @@ pub(super) fn run_new_tests_at_base(
         )
         .ok()?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&c.def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(&c.def, &wt) {
         tracing::warn!("negative control of {} at {base}: {e}", suite.name);
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&c.project.path, &wt);
@@ -5593,6 +5622,9 @@ pub(crate) fn run_over(
                 out.test_report.reds.extend(report.reds);
                 out.test_report.passes.extend(report.passes);
                 out.test_report.rerun_system.extend(report.rerun_system);
+                for (suite, errors) in report.errors {
+                    out.test_report.errors.entry(suite).or_default().extend(errors);
+                }
                 (res, full)
             }
         };
@@ -5630,9 +5662,14 @@ pub(crate) fn run_over(
                 notes,
                 results,
             } => {
-                if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                // What ran and passed here may prove a post-land hold's red names (#3977),
+                // also in a suite that excused something else.
+                if !matches!(outcome, SuiteOutcome::NotSelected) {
                     let names = results.as_ref().map_or_else(Vec::new, passed_names);
-                    out.passed.insert(name.clone(), names);
+                    d.landing.note_ran(&p.id, &tree.tree, name, &names);
+                    if matches!(outcome, SuiteOutcome::Proven | SuiteOutcome::Reused) {
+                        out.passed.insert(name.clone(), names);
+                    }
                 }
                 out.notes.push(notes.join("; "))
             }

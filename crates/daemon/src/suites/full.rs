@@ -206,7 +206,7 @@ pub fn run_whole_ranked(
         )
         .map_err(|e| e.to_string())?;
     }
-    if let Err(e) = crate::jobs::setup_checkout(&def, &wt) {
+    if let Err(e) = crate::jobs::setup_own_checkout(&def, &wt) {
         let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
         git::remove_worktree(&p.path, &wt);
         return Err(e);

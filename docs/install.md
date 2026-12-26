@@ -28,10 +28,10 @@ Each release also has a `.tar.gz` of the CLI and daemon per macOS and Linux targ
 curl -fsSL https://raw.githubusercontent.com/brianm998/mason/develop/scripts/install.sh | bash
 ```
 
-macOS and Linux only. **Known problem:** by default the script asks for
-`mason-<target>.tar.gz`, and with `--version X.Y.Z` it looks under the tag `vX.Y.Z`, but releases
-hold versioned file names under tags with a build number (`vX.Y.Z-B`). So it cannot install from
-the published releases yet; use a package above until it is fixed.
+macOS and Linux only. It installs the latest release, and refuses one older than the `mason`
+already in the prefix unless you name it with `--version`. **Known problem:** with
+`--version X.Y.Z` the script looks under the tag `vX.Y.Z`, but releases are tagged with a build
+number (`vX.Y.Z-B`), so a chosen version cannot be downloaded from the published releases yet.
 
 ## Build from source
 
