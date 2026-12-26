@@ -98,6 +98,12 @@ public final class MonitorModel {
     public private(set) var homeEpoch: UInt64 = 0
     public private(set) var sidebarEpoch: UInt64 = 0
     @ObservationIgnored private var heldSidebarEpoch: UInt64 = 0
+    /// Counts the changes of the sidebar's list that are placed without motion (#3767): the first
+    /// sidebar or release trains after a reconnect or a project change, and what changed while
+    /// the window was hidden. Unlike `sidebarEpoch` it does not say which connection.
+    public private(set) var sidebarListEpoch: UInt64 = 0
+    @ObservationIgnored private var sidebarListWelcome: UInt64 = 0
+    @ObservationIgnored private var releasesWelcome: UInt64 = 0
     /// The release trains of the current project (#1691); the sidebar block and the Releases page read it.
     public var releases: ReleasesView? { didSet { sidebarRevision &+= 1 } }
     /// The release build page's view (#1702), for the build the page shows.
@@ -2017,7 +2023,10 @@ public final class MonitorModel {
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
-            if sidebar != x { sidebar = x }
+            if sidebar != x {
+                sidebarListEpoch &+= 1
+                sidebar = x
+            }
         }
         if !heldProgressOrder.isEmpty {
             let batch = heldProgressOrder
@@ -2219,11 +2228,16 @@ public final class MonitorModel {
             noteMonitorBuild()
         case .sidebar(let x)?:
             if !moveRefusals.isEmpty { moveRefusals = [:] }
+            let firstList = sidebar == nil || sidebarListWelcome != welcomes
+            sidebarListWelcome = welcomes
             progress.reset(tasks: x.sections.flatMap { $0.rows.map(\.id) })
             if visible {
                 heldSidebar = nil
                 if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
-                if sidebar != x { sidebar = x }
+                if sidebar != x {
+                    if firstList { sidebarListEpoch &+= 1 }
+                    sidebar = x
+                }
             } else {
                 heldSidebar = x
                 heldSidebarEpoch = welcomes
@@ -2257,7 +2271,13 @@ public final class MonitorModel {
         case .taskGraph(let x)?:
             if taskGraphEpoch != welcomes { taskGraphEpoch = welcomes }
             if taskGraph != x { taskGraph = x }
-        case .releases(let x)?: if releases != x { releases = x }
+        case .releases(let x)?:
+            let firstTrains = releases == nil || releasesWelcome != welcomes
+            releasesWelcome = welcomes
+            if releases != x {
+                if firstTrains || !visible { sidebarListEpoch &+= 1 }
+                releases = x
+            }
         case .downloads(let x)?:
             // Only the width and switch the page asked for; a view for another pair is dropped.
             if x.by == downloadsBy, x.other == downloadsOther, downloads != x { downloads = x }
