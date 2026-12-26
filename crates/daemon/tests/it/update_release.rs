@@ -93,19 +93,25 @@ pub(crate) fn have_minisign() -> bool {
 /// Make a throwaway key pair in `dir` (never committed); returns the public key text.
 pub(crate) fn make_key(dir: &Path) -> String {
     let (sk, pk) = (dir.join("k.key"), dir.join("k.pub"));
-    run(
-        dir,
-        "minisign",
-        &[
-            "-G",
-            "-W",
-            "-f",
-            "-s",
-            sk.to_str().unwrap(),
-            "-p",
-            pk.to_str().unwrap(),
-        ],
-    );
+    // minisign 2 makes another kind of key by default and needs `-E` for the Ed25519 one MASON
+    // pins; older versions make only that one and refuse the flag.
+    let make = |ed25519: &[&str]| {
+        Command::new("minisign")
+            .args(["-G", "-W", "-f"])
+            .args(ed25519)
+            .arg("-s")
+            .arg(&sk)
+            .arg("-p")
+            .arg(&pk)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+    };
+    let mut made = make(&["-E"]);
+    if !made.status.success() {
+        made = make(&[]);
+    }
+    assert!(made.status.success(), "minisign -G: {made:?}");
     let text = std::fs::read_to_string(pk).unwrap();
     text.lines().nth(1).unwrap().trim().to_string()
 }

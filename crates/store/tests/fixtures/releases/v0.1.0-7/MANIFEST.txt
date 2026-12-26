@@ -1,0 +1,7 @@
+# Made by crates/store/tests/fixtures/make-release-fixture.sh; one task per line: id, state, title.
+tag v0.1.0-7
+commit 6d05165509b7c82c40b0c3d09edaa1311f818eca
+root /tmp/mason-fixture
+task 0 landed Say hello
+task 1 failed Break the greeting
+task 2 queued Say goodbye

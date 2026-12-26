@@ -249,3 +249,57 @@ fn the_node_pack_carries_the_helpers() {
     let list = std::fs::read_to_string(root.join("scripts/lib/test-helpers.txt")).unwrap();
     assert!(list.contains("fake-claude"));
 }
+
+/// A share job cut at its limit: shards `done` ended, `cut` began and did not.
+fn cut_share(done: &[u32], cut: u32, red: Option<u32>) -> Finished {
+    let mut o = share_output(done, red);
+    o.push_str(&format!(
+        "mason-share: shard {cut} begin\ntest in_cut ... ok\n"
+    ));
+    let mut f = finished(1, &o);
+    f.timed_out = true;
+    f
+}
+
+#[test]
+fn shards_left_when_a_one_slot_share_is_cut_run_elsewhere() {
+    for red in [None, Some(2)] {
+        let p = plan(8, 1, Some(0));
+        let all = jobs(8);
+        let gh_calls = Mutex::new(vec![]);
+        let r = run_planned(
+            &p,
+            "node n1",
+            &|shards: &[u32]| {
+                let mine: Vec<RunSpec> =
+                    shards.iter().map(|n| all[*n as usize - 1].clone()).collect();
+                let budget = Budget::new(Duration::from_secs(600));
+                run_node_share(&mine, 1, 8, SC, &budget, &|_js: &[RunSpec], _w: usize| {
+                    Ok(SplitRun {
+                        outcome: Outcome::Done(cut_share(&[1, 2, 3, 4, 5], 6, red)),
+                        unstarted: vec![],
+                    })
+                })
+            },
+            &|o: &Open, _stop: &(dyn Fn() -> bool + Sync)| {
+                let s = o.claim();
+                gh_calls.lock().unwrap().push(s.clone());
+                let mut f = finished(0, "");
+                f.parts = parts_of(&share_output(&s, None));
+                Ok::<_, Fail>(Outcome::Done(f))
+            },
+            None,
+        );
+        let Ok(Outcome::Done(f)) = r else {
+            panic!("the check should answer")
+        };
+        assert_eq!(gh_calls.into_inner().unwrap(), vec![vec![6, 7, 8]]);
+        let order: Vec<u32> = f.parts.iter().map(|p| p.shard).collect();
+        assert_eq!(order, (1..=8).collect::<Vec<u32>>());
+        assert!(!f.timed_out);
+        assert!(f.missing.is_empty());
+        assert!(!f.output.contains("not run"), "{}", f.output);
+        assert!(!f.output.contains("in_cut"), "{}", f.output);
+        assert_eq!(f.code != 0, red.is_some());
+    }
+}

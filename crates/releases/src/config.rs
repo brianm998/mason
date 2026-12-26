@@ -71,6 +71,8 @@ pub struct Train {
     pub drafts: DraftsConfig,
     /// `[train.ci_wait]` (task 3060): how long the gate waits for pending CI.
     pub ci_wait: CiWaitConfig,
+    /// `[train.runner_wait]` (task 3822): how long a build keeps asking for a GitHub runner.
+    pub runner_wait: RunnerWaitConfig,
     /// `[train.schedule]` (task 2525): when the train builds by itself; none when absent.
     pub schedule: Option<ScheduleConfig>,
 }
@@ -150,6 +152,26 @@ impl CiWaitConfig {
 impl Default for CiWaitConfig {
     fn default() -> Self {
         CiWaitConfig {
+            max_minutes: Self::DEFAULT_MAX_MINUTES,
+        }
+    }
+}
+
+/// `[train.runner_wait]` (task 3822): jobs that never got a GitHub runner are rerun for at most
+/// `max_minutes` from the first such end; 0 reruns nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunnerWaitConfig {
+    pub max_minutes: u32,
+}
+
+impl RunnerWaitConfig {
+    pub const DEFAULT_MAX_MINUTES: u32 = 720;
+    pub const MAX_MINUTES: u32 = 1440;
+}
+
+impl Default for RunnerWaitConfig {
+    fn default() -> Self {
+        RunnerWaitConfig {
             max_minutes: Self::DEFAULT_MAX_MINUTES,
         }
     }
@@ -411,7 +433,7 @@ pub fn parse_track(s: &str) -> Result<PlayTrack, String> {
 // Parsing
 
 const TOP_KEYS: [&str; 2] = ["schema", "train"];
-const TRAIN_KEYS: [&str; 19] = [
+const TRAIN_KEYS: [&str; 20] = [
     "name",
     "scope",
     "tag",
@@ -430,6 +452,7 @@ const TRAIN_KEYS: [&str; 19] = [
     "fix",
     "drafts",
     "ci_wait",
+    "runner_wait",
     "schedule",
 ];
 
@@ -685,6 +708,7 @@ impl<'s> Cx<'s> {
         let fix = self.fix(t, f);
         let drafts = self.drafts(t, f);
         let ci_wait = self.ci_wait(t, f);
+        let runner_wait = self.runner_wait(t, f);
         let schedule = self.schedule(t, f);
         Train {
             name,
@@ -704,6 +728,7 @@ impl<'s> Cx<'s> {
             fix,
             drafts,
             ci_wait,
+            runner_wait,
             schedule,
         }
     }
@@ -1267,6 +1292,28 @@ impl<'s> Cx<'s> {
         out
     }
 
+    fn runner_wait(&mut self, t: &dyn TableLike, f: &str) -> RunnerWaitConfig {
+        let mut out = RunnerWaitConfig::default();
+        let Some((s, _)) = self.sub(t, f, "runner_wait") else {
+            return out;
+        };
+        let p = join(f, "runner_wait");
+        self.unknown_keys(s, &p, &["max_minutes"]);
+        if let Some(item) = s.get("max_minutes") {
+            match item.as_integer() {
+                Some(n) if (0..=i64::from(RunnerWaitConfig::MAX_MINUTES)).contains(&n) => {
+                    out.max_minutes = n as u32;
+                }
+                _ => self.bad(
+                    item.span(),
+                    &join(&p, "max_minutes"),
+                    "must be a whole number from 0 to 1440",
+                ),
+            }
+        }
+        out
+    }
+
     fn destinations(&mut self, t: &dyn TableLike, f: &str) -> Vec<Destination> {
         let Some(rows) = self.rows(t, f, "destinations") else {
             return vec![Destination::GithubDraft];
@@ -1606,6 +1653,23 @@ workflows = [{ file = ".github/workflows/release.yml", required = true }]
         assert!(e
             .iter()
             .any(|p| p.message.contains("unknown key `retries`")));
+    }
+
+    #[test]
+    fn runner_wait_defaults_to_twelve_hours_and_is_bounded() {
+        let k = |extra: &str| {
+            parse(&format!("{FIX_TRAIN}{extra}")).map(|c| c.trains[0].runner_wait.max_minutes)
+        };
+        assert_eq!(k("").unwrap(), 720);
+        assert_eq!(k("\n[train.runner_wait]\n").unwrap(), 720);
+        assert_eq!(k("\n[train.runner_wait]\nmax_minutes = 0\n").unwrap(), 0);
+        assert_eq!(
+            k("\n[train.runner_wait]\nmax_minutes = 1440\n").unwrap(),
+            1440
+        );
+        assert!(k("\n[train.runner_wait]\nmax_minutes = 1441\n").is_err());
+        assert!(k("\n[train.runner_wait]\nmax_minutes = -1\n").is_err());
+        assert!(k("\n[train.runner_wait]\nmax_minute = 3\n").is_err());
     }
 
     #[test]

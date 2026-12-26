@@ -71,10 +71,22 @@ object OwnerStepsRules {
         return "Open instructions: $n step${if (n == 1) "" else "s"} on $list ›"
     }
 
-    /** The first step's command on one line, cut to [max] characters with an ellipsis; null without steps. */
+    /** A step with no command: work the owner does by hand, shown as text with nothing to copy. */
+    fun byHand(s: OwnerStep): Boolean = s.run.isBlank()
+
+    /** With a step by hand, the chat about it is the dialog's prominent action. */
+    fun chatIsProminent(steps: List<OwnerStep>): Boolean = steps.any(::byHand)
+
+    /** The button on a step by hand. */
+    const val CHAT_ABOUT_STEP = "Chat with an agent about this step"
+
+    /** The first message of the chat that button opens. */
+    fun chatMessage(index: Int, s: OwnerStep): String = "Help me with step ${index + 1}: ${s.why}"
+
+    /** The first step's command (or, by hand, what to do) on one line, cut to [max] characters with an ellipsis; null without steps. */
     fun preview(o: CardOption, max: Int = 60): String? {
         val s = o.steps.firstOrNull() ?: return null
-        val line = s.run.lines().joinToString(" ") { it.trim() }
+        val line = (if (byHand(s)) s.why else s.run).lines().joinToString(" ") { it.trim() }
         return if (line.length <= max) line else line.take(max - 1) + "…"
     }
 
@@ -83,7 +95,8 @@ object OwnerStepsRules {
         if (opensDialog(o)) "${o.label}. Opens the instructions; does not send an answer." else o.label
 
     /** The command with its directory in front, as one line to paste: `cd <dir> && <run>`. */
-    fun oneLine(s: OwnerStep): String = if (s.dir.isEmpty()) s.run else "cd ${OpenSession.quote(s.dir)} && ${s.run}"
+    fun oneLine(s: OwnerStep): String =
+        if (byHand(s)) s.why else if (s.dir.isEmpty()) s.run else "cd ${OpenSession.quote(s.dir)} && ${s.run}"
 }
 
 /**
@@ -145,7 +158,9 @@ data class InstructionsState(
         if (version <= this.version || steps.isEmpty()) return this
         val free = this.steps.indices.toMutableList()
         val next = steps.map { s ->
-            val at = free.indexOfFirst { this.steps[it].run == s.run && this.steps[it].host == s.host && this.steps[it].dir == s.dir }
+            val at = free.indexOfFirst { this.steps[it].run == s.run && this.steps[it].host == s.host && this.steps[it].dir == s.dir &&
+                    (!OwnerStepsRules.byHand(s) || this.steps[it].why == s.why)
+            }
             if (at >= 0) progress[free.removeAt(at)] else OwnerStepProgress()
         }
         return copy(version = version, steps = steps, progress = next, previous = Previous(this.version, this.steps))

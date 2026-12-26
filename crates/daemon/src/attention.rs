@@ -2010,6 +2010,7 @@ pub fn alerts_now(d: &Daemon) -> Vec<(String, String, String)> {
     out.extend(crate::testing_pause::alerts(d));
     out.extend(crate::testing_pause_suggest::alerts(d));
     out.extend(crate::ci_schedule::cut_off_alerts(d));
+    out.extend(crate::ci_rerun::alerts(d));
     out.extend(crate::command_schedule::alerts(d));
     out.extend(crate::introspect::alerts(d));
     out.extend(silent_alerts(d));
@@ -2153,6 +2154,10 @@ fn fetch_alerts(d: &Daemon) -> Vec<(String, String, String)> {
                 return None;
             }
             let p = d.project(pid)?;
+            // A refused SSH key has its own, earlier alert (`ssh-refused:`).
+            if crate::ssh_keys::ssh_refusal(&err).is_some() {
+                return None;
+            }
             // A refusal of credentials has one alert and one fix, whether a push or a fetch met it.
             if let Some(a) = mason_landing::git::auth_failure(&err) {
                 if crate::ssh_keys::held(d, &p.id) {

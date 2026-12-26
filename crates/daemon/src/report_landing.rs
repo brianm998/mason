@@ -7,7 +7,8 @@
 use mason_core::introspect::median;
 use mason_core::landing_step::StepId;
 use mason_protocol::{BatchSuiteRun, RedTest};
-use mason_store::{BatchStepRow, Store};
+use mason_core::landing_step::PostLandEnd;
+use mason_store::{BatchStepRow, PostlandRun, Store};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,18 +54,19 @@ pub fn read(store: &Store, project: Option<&str>, from: u64, to: u64) -> Vec<Bat
         .batches(project, u32::MAX)
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| {
-            b.at < to && (live.contains(&b.id) || b.finished_at.is_none_or(|f| f >= from))
-        })
-        .map(|b| {
+        .filter(|b| b.at < to)
+        .filter_map(|b| {
+            let may_be_open = live.contains(&b.id);
+            if !may_be_open && b.finished_at.is_some_and(|f| f < from) {
+                return None;
+            }
             let steps = store.batch_steps(b.id).unwrap_or_default();
-            // A batch in its post-land tier has a finished row and a step still open.
-            let end = b
-                .finished_at
-                .filter(|_| !live.contains(&b.id))
-                .map(|f| steps.iter().filter_map(|s| s.left_at).fold(f, u64::max));
+            let end = batch_end(&b.phase, b.finished_at, &steps, may_be_open);
+            if end.is_some_and(|e| e < from) {
+                return None;
+            }
             let deferred = deferred_in(&b.note);
-            BatchObs {
+            Some(BatchObs {
                 id: b.id,
                 at: b.at,
                 end,
@@ -79,9 +81,34 @@ pub fn read(store: &Store, project: Option<&str>, from: u64, to: u64) -> Vec<Bat
                 reds: crate::batch_red_tests::read(store, b.id),
                 project: b.project,
                 phase: b.phase,
-            }
+            })
         })
         .collect()
+}
+
+/// When a batch closed; `None` while it is open. A landed batch is closed when it finished,
+/// whatever its post-land step still does (#3878): nothing waits behind that run. Any other
+/// finished batch with a step open is still live.
+fn batch_end(
+    phase: &str,
+    finished_at: Option<u64>,
+    steps: &[BatchStepRow],
+    open_step: bool,
+) -> Option<u64> {
+    let finished = finished_at?;
+    let post = StepId::PostLand.id();
+    let after = |s: &BatchStepRow| s.step == post || s.step == StepId::Ended.id();
+    let landed = phase == "landed" && steps.iter().any(|s| s.step == post);
+    if open_step && !(landed && steps.iter().all(|s| s.left_at.is_some() || after(s))) {
+        return None;
+    }
+    Some(
+        steps
+            .iter()
+            .filter(|s| !(landed && after(s)))
+            .filter_map(|s| s.left_at)
+            .fold(finished, u64::max),
+    )
 }
 
 /// The tasks a batch's note says were deferred to the next batch: `#N (` in that part (a
@@ -279,6 +306,13 @@ fn reds_json(batches: &[&BatchObs]) -> Value {
         .into_iter()
         .map(|(k, (tests, ids))| (k.into(), json!({"tests": tests, "batches": ids.len()})))
         .collect();
+    // A pass on another host or OS is weak evidence that a test is flaky (#3876).
+    let elsewhere = batches
+        .iter()
+        .flat_map(|b| &b.reds)
+        .filter(|t| t.rerun_system == "other" && (t.rerun == "passed" || t.outcome == "flaky"))
+        .count();
+    out.insert("passed_on_another_system".into(), json!(elsewhere));
     out.insert(
         "batches_with_reds".into(),
         json!(batches.iter().filter(|b| !b.reds.is_empty()).count()),
@@ -286,10 +320,33 @@ fn reds_json(batches: &[&BatchObs]) -> Value {
     Value::Object(out)
 }
 
+/// The project's post-land runs by how they ended, and the batches still in `post_land`.
+fn post_land_json(project: &str, runs: &[PostlandRun], batches: &[&BatchObs]) -> Value {
+    let of: Vec<&PostlandRun> = runs.iter().filter(|r| r.project == project).collect();
+    let mut out = serde_json::Map::new();
+    out.insert("runs".into(), json!(of.len()));
+    for word in PostLandEnd::WORDS {
+        let n = of.iter().filter(|r| r.outcome == word).count();
+        out.insert(word.into(), json!(n));
+    }
+    let post = StepId::PostLand.id();
+    let open = batches
+        .iter()
+        .filter(|b| {
+            b.steps
+                .iter()
+                .any(|s| s.step == post && s.left_at.is_none())
+        })
+        .count();
+    out.insert("open".into(), json!(open));
+    Value::Object(out)
+}
+
 /// The section: one entry per project that had a land step or a batch in the window.
 pub fn section(
     lands: &[LandStep],
     batches: &[BatchObs],
+    post_land: &[PostlandRun],
     project: Option<&str>,
     now: u64,
 ) -> Value {
@@ -297,6 +354,7 @@ pub fn section(
         .iter()
         .map(|l| l.project.as_str())
         .chain(batches.iter().map(|b| b.project.as_str()))
+        .chain(post_land.iter().map(|r| r.project.as_str()))
         .filter(|p| project.is_none_or(|x| x == *p))
         .collect();
     let by: serde_json::Map<String, Value> = names
@@ -316,9 +374,57 @@ pub fn section(
                 },
                 "suites": suites_json(&of),
                 "red_tests": reds_json(&of),
+                "post_land": post_land_json(p, post_land, &of),
             });
             (p.to_string(), v)
         })
         .collect();
     Value::Object(by)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(step: StepId, entered_at: u64, left_at: Option<u64>) -> BatchStepRow {
+        BatchStepRow {
+            batch: 1,
+            step: step.id().into(),
+            round: 1,
+            entered_at,
+            left_at,
+            outcome: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_landed_batchs_post_land_step_takes_no_waiting_time() {
+        for left in [None, Some(90)] {
+            let steps = vec![
+                step(StepId::Promoting, 0, Some(10)),
+                step(StepId::PostLand, 10, left),
+            ];
+            let end = batch_end("landed", Some(10), &steps, left.is_none());
+            assert_eq!(end, Some(10), "post_land left at {left:?}");
+            let batch = BatchObs {
+                id: 1,
+                end,
+                steps,
+                phase: "landed".into(),
+                ..Default::default()
+            };
+            let land = LandStep {
+                project: String::new(),
+                task: 7,
+                from: 0,
+                to: 100,
+            };
+            let mut times = Times::default();
+            times.add(&land, &[&batch], 100);
+            assert!(!times.rows.contains_key(StepId::PostLand.id()));
+            assert_eq!(times.rows[NO_BATCH].other, 90);
+        }
+        // A batch that has not finished stays open.
+        assert_eq!(batch_end("promoting", None, &[], true), None);
+    }
 }

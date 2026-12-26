@@ -146,6 +146,7 @@ impl Gates {
 
     /// A test command that is red without `fixed.txt`, and with it says it ran and waits for
     /// `go-test`.
+    #[cfg(unix)]
     fn test_cmd(&self) -> String {
         let script = self.path("test.sh");
         std::fs::write(
@@ -214,6 +215,7 @@ fn assert_no_second(s: &Scratch) {
 }
 
 /// The develop sessions launched and the lines of the record, once every daemon is gone.
+#[cfg(unix)]
 fn launched_and_recorded(s: &Scratch) -> (usize, Vec<String>) {
     let store = mason_store::Store::open(s.data_dir.join("store.db")).unwrap();
     let launches = store
@@ -477,4 +479,169 @@ fn the_task_shows_its_second_attempt_while_it_runs() {
     g.open("go-A");
     s.wait_task(0, "landed", 600);
     assert!(s.task_json(0)["second_attempt"].is_null());
+}
+
+/// A claude account (`cl`, the project's) and a codex account (`cx`) the second attempt runs on.
+#[cfg(unix)]
+fn two_providers(test_cmd: &str, script: Value) -> Scratch {
+    let s = Scratch::new(test_cmd, script);
+    std::fs::write(
+        s.config_dir.join("providers.toml"),
+        "[provider.cl]\nadapter = \"claude\"\nbilling = \"subscription\"\n\
+         [provider.cx]\nadapter = \"codex\"\nbilling = \"subscription\"\n",
+    )
+    .unwrap();
+    s.write_project(
+        "scratch",
+        test_cmd,
+        &format!(
+            "max_test_rounds = 4\ndevelop_attempts = true\naccount = \"cl\"\n\
+             attempt_b_account = \"cx\"\nattempt_b_model = \"gpt-6.3-astra\"\n\
+             attempt_b_effort = \"high\"\nagents_ack = [\"codex-without-guard-hook\"]\n\
+             codex_bin = \"{}\"",
+            bin("mason-adapters", "fake-codex").display()
+        ),
+    );
+    let file = s.config_dir.join("projects/scratch.toml");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{text}FAKE_CODEX_SCRIPT = \"{}\"\n", s.script.display()),
+    )
+    .unwrap();
+    s
+}
+
+/// The develop launch rows of the task, as (run, kind, provider, model, effort).
+#[cfg(unix)]
+fn develop_rows(d: &Arc<mason_daemon::Daemon>, t: TaskId) -> Vec<mason_store::LaunchRow> {
+    d.store
+        .launches_for_task(t.0)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.step == "develop")
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn the_second_attempt_runs_on_its_own_account_and_model() {
+    let s = two_providers("test -f fixed.txt", script());
+    let d = s.start();
+    let t = file_task(&d, "Two providers");
+    wait_state(&d, t, State::Landed, 600);
+
+    let rows = develop_rows(&d, t);
+    let run = rows.last().unwrap().run;
+    let mut round: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .filter(|l| l.run == run)
+        .map(|l| (l.provider.as_str(), l.model.as_str(), l.effort.as_str()))
+        .collect();
+    round.sort();
+    assert_eq!(round.len(), 2, "{rows:?}");
+    assert_eq!(round[0].0, "claude", "{round:?}");
+    assert_ne!(round[0].1, "gpt-6.3-astra", "{round:?}");
+    assert_eq!(round[1], ("codex", "gpt-6.3-astra", "high"), "{round:?}");
+
+    let usage: Vec<(String, String, String)> = d
+        .store
+        .usage_runs_since(0)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.step == "develop" && r.attempt.contains(&format!("r{run}")))
+        .map(|r| (r.attempt, r.account, r.adapter))
+        .collect();
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    for (attempt, account, adapter) in &usage {
+        let want = if attempt.contains("-alt") {
+            ("cx", "codex")
+        } else {
+            ("cl", "claude")
+        };
+        assert_eq!((account.as_str(), adapter.as_str()), want, "{usage:?}");
+    }
+
+    let lines = mason_daemon::attempts::lines(&d.task_dir(t));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("winner B"), "{lines:?}");
+    assert!(lines[0].contains("A cl "), "{lines:?}");
+    assert!(lines[0].contains("B cx gpt-6.3-astra high "), "{lines:?}");
+    // The kept attempt is the one the statistics count.
+    let by = mason_daemon::provider_stats::view(&d, mason_daemon::daemon::now_ms() / 1000, 1)
+        .unwrap()
+        .providers;
+    let tasks = |name: &str| by.iter().find(|p| p.account == name).unwrap().tasks;
+    assert_eq!((tasks("cl"), tasks("cx")), (0, 1), "{by:?}");
+    assert_no_second(&s);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_paused_second_account_runs_one_attempt() {
+    let turn = json!([
+        {"sh": "uuidgen > round.txt; case \"$FAKE_PROMPT\" in *'You are attempt A'*) echo ok > fixed.txt;; esac; git add -A && git -c user.name=t -c user.email=t@t commit -qm round"},
+        {"call": {"tool": "submit_change", "args": {"summary": "a round", "head": "$HEAD"}}}
+    ]);
+    let script =
+        json!({"steps": {"explore": [explore_turn()], "develop": [turn, turn, turn, turn]}});
+    let s = two_providers("test -f fixed.txt", script);
+    let d = s.start();
+    mason_daemon::holds::pause(&d, "cx", "owner", None, "paused by the test").unwrap();
+    let t = file_task(&d, "Second account paused");
+    wait_state(&d, t, State::Landed, 600);
+
+    let rows = develop_rows(&d, t);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert!(rows.iter().all(|l| l.provider == "claude"), "{rows:?}");
+    assert!(mason_daemon::attempts::lines(&d.task_dir(t)).is_empty());
+    assert_no_second(&s);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_round_after_a_kept_second_attempt_starts_a_fresh_session_on_another_provider() {
+    let commit = "git add -A && git -c user.name=t -c user.email=t@t commit -qm round";
+    let submit = json!({"call": {"tool": "submit_change", "args": {"summary": "a round", "head": "$HEAD"}}});
+    let red = json!([{"sh": format!("uuidgen > round.txt; {commit}")}, submit]);
+    let green = json!([{"sh": format!("echo ok > fixed.txt; {commit}")}, submit]);
+    // Claude: two red rounds, then attempt A stops on a question, then the fix.
+    let asks = json!([{"call": {"tool": "ask", "args": {
+        "ask": "Which way?",
+        "why": "Only the owner can say.",
+        "options": [{"label": "This way", "recommended": true}, {"label": "That way"}]
+    }}}]);
+    let claude = json!({"steps": {"explore": [explore_turn()], "develop": [red, red, asks, green]}});
+    let s = two_providers("test -f fixed.txt", claude);
+    // Codex, attempt B, changes something without fixing it: the only attempt to submit.
+    let codex = s.script.with_file_name("codex.json");
+    let turns = json!({"steps": {"develop": [red, red]}});
+    std::fs::write(&codex, turns.to_string()).unwrap();
+    let file = s.config_dir.join("projects/scratch.toml");
+    let text = std::fs::read_to_string(&file).unwrap().replace(
+        &format!("FAKE_CODEX_SCRIPT = \"{}\"", s.script.display()),
+        &format!("FAKE_CODEX_SCRIPT = \"{}\"", codex.display()),
+    );
+    std::fs::write(&file, text).unwrap();
+    let d = s.start();
+    let t = file_task(&d, "Another round after B");
+    wait_state(&d, t, State::Landed, 600);
+
+    let lines = mason_daemon::attempts::lines(&d.task_dir(t));
+    assert!(lines[0].contains("winner B"), "{lines:?}");
+    let kept_run: u64 = lines[0]
+        .split([' ', ':'])
+        .nth(1)
+        .and_then(|n| n.parse().ok())
+        .unwrap();
+    let rows: Vec<(u64, String, String)> = develop_rows(&d, t)
+        .into_iter()
+        .map(|l| (l.run, l.kind, l.provider))
+        .collect();
+    // Every session is a new one, and attempt A's after the kept B is on its own provider.
+    assert!(rows.iter().all(|r| r.1 == "launch"), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.0 > kept_run && r.2 == "claude"),
+        "{rows:?}"
+    );
 }

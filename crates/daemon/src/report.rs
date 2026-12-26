@@ -49,6 +49,8 @@ pub struct Rows {
     pub debts_paid: Vec<(String, u64)>,
     /// The landing batches open at some time in the window, with what each stored (s3759).
     pub landing: Vec<crate::report_landing::BatchObs>,
+    /// The post-land runs recorded in the window (#3878).
+    pub postland_runs: Vec<mason_store::PostlandRun>,
 }
 
 /// One diagnosis as the per-cause counts read it.
@@ -398,7 +400,13 @@ impl Collector {
             .map(|(_, n)| *n)
             .collect();
         let open_n = rows.open_debts.iter().filter(|(p, _)| in_p(p)).count();
-        let landing = crate::report_landing::section(&self.lands, &rows.landing, project, to);
+        let landing = crate::report_landing::section(
+            &self.lands,
+            &rows.landing,
+            &rows.postland_runs,
+            project,
+            to,
+        );
         json!({
             "landing": landing,
             "runner_hours": runner_hours,
@@ -713,6 +721,10 @@ pub fn report(d: &Daemon, project: Option<&str>, days: u64) -> Value {
     let all_debts = d.store.debts(None, false).unwrap_or_default();
     let rows = Rows {
         landing: crate::report_landing::read(&d.store, project, from, to),
+        postland_runs: d
+            .store
+            .postland_runs(project, from, to)
+            .unwrap_or_default(),
         diagnoses,
         interventions: d
             .store

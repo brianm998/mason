@@ -146,6 +146,64 @@ pub fn executor_batch(d: &Daemon, project: &str, batch: u64) -> Executor {
     Executor::of_place(crate::place::batch_place(d, project, batch))
 }
 
+/// Where a suite run of landing batch `batch` goes (#3876): the host that binds it
+/// ([`crate::place::batch_suite_place_at`]), waiting while that is full, else as
+/// [`executor_observed`] places it, saying why it left. `red`: the host of the run that failed,
+/// for a rerun. `stopped` ends the wait; the run then sees the stop for itself.
+pub(crate) fn executor_batch_suite(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+    stopped: &dyn Fn() -> bool,
+    observe: impl FnOnce(&crate::place::Place),
+) -> Executor {
+    use crate::place::BatchSuite;
+    let mut why = None;
+    if !forced_for_tests() {
+        crate::nodes::await_first_poll(d);
+        let mut full_since = None;
+        loop {
+            let at = crate::place::batch_suite_place_at(
+                d,
+                project,
+                batch,
+                suite,
+                red,
+                &mut full_since,
+                now_ms(),
+            );
+            let place = match at {
+                BatchSuite::AsNow { why: w } => {
+                    why = w;
+                    break;
+                }
+                BatchSuite::Full(p) if !stopped() && !d.is_shutting_down() => {
+                    tracing::debug!(batch, suite = %suite.name, "{}", p.text());
+                    std::thread::sleep(crate::node_exec::poll_interval());
+                    continue;
+                }
+                BatchSuite::Full(p) | BatchSuite::Go(p) => p,
+            };
+            crate::place::note(project, None, &suite.name, "suite", &place);
+            observe(&place);
+            return Executor::of_place(place);
+        }
+    }
+    let mut observed = None;
+    let exec = executor_observed(d, project, Kind::Suite, Some((None, suite)), |p| {
+        observed = Some(p.clone());
+    });
+    if let Some(mut place) = observed {
+        if let Some(why) = &why {
+            crate::place::prefix_why(&mut place, why);
+        }
+        observe(&place);
+    }
+    exec
+}
+
 /// Where a whole step of `task` goes (`pool_needs`): the task's mode, else the project's, else
 /// the global one, with no suite's rules.
 pub fn executor_task(d: &Daemon, project: &str, task: Option<u64>) -> Executor {
@@ -426,6 +484,24 @@ impl Site {
         self.node_move = None;
         self
     }
+
+    /// The site of a run of `suite` (`None`: no suite describes it). A `github_only` suite, and
+    /// one whose own `runs_on` is a Windows or Linux runner this machine cannot stand in for,
+    /// never comes back here ([`Site::never_here`]). A runner the suite names is what it needs,
+    /// so [`Site::default_label_free`] does not hold for it.
+    pub fn for_suite(mut self, suite: Option<&mason_testing::Suite>) -> Site {
+        let Some(suite) = suite else { return self };
+        if let Some(r) = &suite.runs_on {
+            self.default_label_free = false;
+            if foreign_os(r, self.host_os) {
+                return self.never_here();
+            }
+        }
+        if suite.github_only {
+            return self.never_here();
+        }
+        self
+    }
 }
 
 /// Where and how a run is made.
@@ -443,8 +519,9 @@ pub struct Site {
     pub branch_workflows: bool,
     pub pickup_timeout: Duration,
     pub fallback_local: bool,
-    /// `favor-remote` (#833): a run still unpicked after this long comes back here when
-    /// `local_room` says this machine has room. `None`: it waits out `pickup_timeout`.
+    /// `favor-local` and `favor-remote` (#833): a run still unpicked after this long comes back
+    /// here when `local_room` says this machine has room. `None`: it waits out
+    /// `pickup_timeout`.
     pub spill_after: Option<Duration>,
     /// With `fallback_local`: a run that would come back here (at `spill_after` or when
     /// `pickup_timeout` has passed) does so only when this says there is room. Without one the
@@ -469,6 +546,10 @@ pub struct Site {
     /// The OS of this machine ([`crate::nodes::host_os`] in the daemon): a Windows or Linux run
     /// never falls back here when it differs. A field, so tests give the same answer anywhere.
     pub host_os: crate::nodes::Os,
+    /// `favor-local`: the project's default runner label says where a run goes once this
+    /// machine is full, not what it needs (as [`crate::place`] reads it), so a run on it comes
+    /// back whatever the label's OS. Off for a suite that names its own ([`Site::for_suite`]).
+    pub default_label_free: bool,
     pub gh: GitHub,
     pub clock: Arc<dyn Clock>,
     /// Seconds between looks at a run.
@@ -511,6 +592,18 @@ pub struct Reserved {
 /// Polled by the wait loop: it must be cheap and never wait.
 pub type ReserveFn = Arc<dyn Fn() -> Option<Reserved> + Send + Sync>;
 
+/// What a landing batch's queued run asks of the nodes besides [`NodeMove::reserve`] (#3885): it
+/// waits in a node's line at the batch's rank while the GitHub run stays queued.
+pub struct LandingAsk {
+    /// The node with a free unit for the run now, if any.
+    pub free: Box<dyn Fn() -> Option<String> + Send>,
+    /// Queues one request for a node's unit, or says why no node can take the run.
+    pub queue: Box<dyn Fn() -> Result<crate::nodes::NodeLine, String> + Send>,
+}
+
+/// The [`LandingAsk`] of the run with this id; `None` when it is not a landing batch's run.
+pub type LandingFn = Arc<dyn Fn(&str) -> Option<LandingAsk> + Send + Sync>;
+
 /// [`Site::node_move`]: the bound, the unit to take and where the moves are counted.
 #[derive(Clone)]
 pub struct NodeMove {
@@ -518,6 +611,10 @@ pub struct NodeMove {
     pub key: String,
     pub after: Duration,
     pub reserve: ReserveFn,
+    /// A landing batch's runs queue for a node's unit instead of only trying for one (#3885).
+    pub landing: Option<LandingFn>,
+    /// Why no unit can be had now, for the log.
+    pub why: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// The record of the step's moves, kept so a restart does not reset [`MAX_MOVES`].
     pub record: PathBuf,
     /// The unit of the move made, until the caller that places the run takes it.
@@ -530,6 +627,8 @@ impl NodeMove {
             key,
             after,
             reserve,
+            landing: None,
+            why: None,
             record,
             held: Default::default(),
         }
@@ -613,6 +712,8 @@ pub fn build_started(jobs: &[mason_adapters::github::ActionJob]) -> bool {
 pub const MOVED_TO_NODE: &str = "moved to a node: ";
 
 const NO_RUNNER_PICKED_UP: &str = "no runner picked up ";
+/// How the reason of a run that came back after `spill_after` ends (#833).
+const SPILLED_HERE: &str = "(this machine has room, so it runs here)";
 /// An end with no place to run: not red, no round charged, and never a fallback to this machine.
 pub const NO_RESULT_INFRA: &str = "no result (infrastructure): ";
 
@@ -691,8 +792,9 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         workflow: r.workflow,
         branch_workflows: task.is_some_and(|t| crate::submit::workflows_from_branch(d, t)),
         pickup_timeout: Duration::from_secs(r.pickup_timeout_s),
-        // `favor-remote` spills over to this machine after the pickup timeout (s812), whether the
-        // task or project sets it or follows the global mode. Plain `remote` does not (#833).
+        // `favor-local` and `favor-remote` spill over to this machine after the pickup timeout
+        // (s812), whether the task or project sets it or follows the global mode. Plain
+        // `remote` does not (#833).
         // Never under `[nodes] coordinator_only`: this Mac takes no run back.
         fallback_local: falls_back_here(d, project, task),
         spill_after: None,
@@ -703,6 +805,7 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
         resplit: None,
         test_env: r.test_env,
         host_os: crate::nodes::host_os(),
+        default_label_free: mode_of(d, project, task) == crate::place::Mode::FavorLocal,
         gh: GitHub::new(http, &r.api, &r.repo, token),
         clock: Arc::new(SystemClock),
         poll_s: 10,
@@ -717,10 +820,18 @@ pub fn site_for_task(d: &Daemon, project: &str, cwd: &Path, task: Option<u64>) -
 
 /// May a run of `project` GitHub cannot take come back to this machine ([`Site::fallback_local`])?
 pub fn falls_back_here(d: &Daemon, project: &str, task: Option<u64>) -> bool {
+    use crate::place::Mode;
     !crate::place::coordinator_only(d)
-        && crate::place::task_choice(d, task)
-            .unwrap_or_else(|| crate::place::project_effective(d, project).0)
-            == crate::place::Mode::FavorRemote
+        && matches!(
+            mode_of(d, project, task),
+            Mode::FavorLocal | Mode::FavorRemote
+        )
+}
+
+/// The placement mode of a run of `project`: the task's own `run_on`, else the project's.
+fn mode_of(d: &Daemon, project: &str, task: Option<u64>) -> crate::place::Mode {
+    crate::place::task_choice(d, task)
+        .unwrap_or_else(|| crate::place::project_effective(d, project).0)
 }
 
 /// A flexible request for the runners of a sharded run. Where the run cannot come back to this
@@ -749,7 +860,7 @@ pub fn flexible_runners(
 /// [`site_for_task`] with this machine's room wired in: a run that falls back to this machine
 /// (`fallback_local`) does so only when [`crate::place::no_room_for`] finds none of `uses`
 /// blocked here, so a run GitHub has not picked up is not sent to a machine that would hold it in
-/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). A `favor-remote` run
+/// its own queue (2026-11-22: 16 runs fell back at once behind a heat hold). Such a run
 /// also comes back after `spill_after` instead of at the timeout, on the same condition.
 /// `covered`: the caller already holds those slots for this run (a landing batch, s911), so
 /// their use is not counted against it.
@@ -836,6 +947,64 @@ impl MoveRoomCache {
         let unit = (m.reserve)();
         self.refused = unit.is_none().then_some(now);
         unit
+    }
+}
+
+/// A landing run's place in a node's line, kept across looks at the run (#3885).
+struct LandingWait {
+    ask: LandingAsk,
+    line: Option<crate::nodes::NodeLine>,
+    looked: Option<u64>,
+    /// A refused request has been logged: once per run.
+    said: bool,
+}
+
+impl LandingWait {
+    fn new(ask: LandingAsk) -> LandingWait {
+        LandingWait {
+            ask,
+            line: None,
+            looked: None,
+            said: false,
+        }
+    }
+
+    /// The unit the line was granted, if it was. Else makes sure a request is in a line: a node
+    /// that has a unit free is asked rather than the one waited for.
+    fn unit(&mut self, run: &str, now: u64) -> Option<Reserved> {
+        if let Some(unit) = self.line.as_ref().and_then(|l| l.take()) {
+            self.withdraw(now);
+            return Some(unit);
+        }
+        if self
+            .looked
+            .is_some_and(|a| now.saturating_sub(a) < ROOM_EVERY_MS)
+        {
+            return None;
+        }
+        self.looked = Some(now);
+        if let Some(l) = &self.line {
+            if l.ended() || (self.ask.free)().is_some_and(|nid| nid != l.nid) {
+                self.line = None;
+            }
+        }
+        if self.line.is_none() {
+            match (self.ask.queue)() {
+                Ok(l) => self.line = Some(l),
+                Err(why) if !self.said => {
+                    self.said = true;
+                    tracing::info!(%run, "no node unit to wait for: {why}");
+                }
+                Err(_) => {}
+            }
+        }
+        None
+    }
+
+    /// Takes the request out of the line, or gives its unit back; asked again after a while.
+    fn withdraw(&mut self, now: u64) {
+        self.line = None;
+        self.looked = Some(now);
     }
 }
 
@@ -3748,6 +3917,11 @@ pub fn execute(
     let per_job = units_for(&spec.runs_on, 1);
     let mut room = RoomCache::default();
     let mut room_node = MoveRoomCache::default();
+    let mut landing = live_move(site, &st.tree_key)
+        .and_then(|m| m.landing.as_ref())
+        .and_then(|f| f(&spec.id))
+        .map(LandingWait::new);
+    let mut refused_said = false;
     let mut held_back = false;
     let scratch = dir.join(format!("{}.remote-artifact", spec.id));
     loop {
@@ -3756,6 +3930,13 @@ pub fn execute(
             return Ok(Outcome::Stopped(why));
         }
         let now = site.clock.now_ms();
+        // A run that a runner has, or that cannot be seen, waits in no node's line: a unit is
+        // never held while waiting for GitHub (#3885).
+        if st.picked_ms.is_some() || work_started(&live.jobs) || github_budget::wait_s().is_some() {
+            if let Some(l) = landing.as_mut() {
+                l.withdraw(now);
+            }
+        }
         // The limit counts from when a runner took the job, not from the push.
         if let Some(p) = st.picked_ms {
             // (A run seen to have ended is only being collected. While the quota is used up the
@@ -3800,11 +3981,21 @@ pub fn execute(
             // it is cancelled and the caller places it on the node. The node's unit is taken
             // first (#3739): without one the run keeps its place in GitHub's queue.
             if let Some(m) = live_move(site, &st.tree_key) {
-                if waited >= m.after.as_millis() as u64
-                    && !timed_out
-                    && !work_started(&live.jobs)
-                {
-                    if let Some(unit) = room_node.reserve(m, now) {
+                if waited >= m.after.as_millis() as u64 && !work_started(&live.jobs) {
+                    let unit = match landing.as_mut() {
+                        Some(l) => l.unit(&spec.id, now),
+                        None if timed_out => None,
+                        None => {
+                            let unit = room_node.reserve(m, now);
+                            if unit.is_none() && !refused_said {
+                                refused_said = true;
+                                let why = m.why.as_ref().map(|f| f()).unwrap_or_default();
+                                tracing::info!(run = %spec.id, "no node unit to move the queued run to: {why}");
+                            }
+                            unit
+                        }
+                    };
+                    if let Some(unit) = unit {
                         // The jobs may be old: read them as they are now, so a run that has
                         // started is not cancelled. Dropping `unit` gives it back.
                         let fresh = match st.run_id {
@@ -3858,13 +4049,13 @@ pub fn execute(
                         }
                     }
                     None if !timed_out => {
-                        // Favor-remote (#833): GitHub has not picked it up and this machine has
+                        // Favor-local and favor-remote (#833): GitHub has not picked it up and this machine has
                         // room, so it comes back now instead of waiting out the pickup timeout.
                         // The run is cancelled, its ref deleted and its units freed, as for a
                         // timeout.
                         retire(site, &mut st, &rec);
                         return Err(Fail::Environmental(format!(
-                            "no runner picked up {} within {} s (favor-remote: this machine has room, so it runs here)",
+                            "no runner picked up {} within {} s {SPILLED_HERE}",
                             st.ref_name,
                             waited / 1000
                         )));
@@ -5178,6 +5369,8 @@ struct GrantInner {
     given_up: bool,
     /// Units were given back as jobs finished: the grant held some for this run once.
     shrunk: bool,
+    /// A node unit taken for a later move to a node, after the lease gave its own back (#3887).
+    node_unit: Option<crate::sched::Lease>,
     /// Which constructor (or caller, for [`Grant::unplumbed`]) made the grant, for the log.
     origin: &'static str,
 }
@@ -5202,6 +5395,7 @@ impl Grant {
                 hold: None,
                 given_up: false,
                 shrunk: false,
+                node_unit: None,
                 origin: "lease",
             })),
         }
@@ -5299,9 +5493,61 @@ impl Grant {
     pub fn giver(&self) -> Option<crate::sched::Giver> {
         self.lock().giver.clone()
     }
-    /// The node whose unit the lease behind this grant holds, if any: the run goes there.
+    /// The node whose unit the grant holds in its own right, if any: the run goes there. A unit
+    /// given back ([`Grant::give_node`], or the stale-hold release) no longer counts.
     pub fn node(&self) -> Option<String> {
-        self.lock().owned.as_ref().and_then(|l| l.node())
+        let g = self.lock();
+        let held = |l: &crate::sched::Lease| {
+            l.node()
+                .filter(|n| l.giver().holds_node_unit(&crate::nodes::resource(n)))
+        };
+        g.node_unit
+            .as_ref()
+            .and_then(held)
+            .or_else(|| g.owned.as_ref().and_then(held))
+    }
+    /// Does the grant, or the lease behind it, hold a unit of node resource `res`?
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        let g = self.lock();
+        g.node_unit
+            .as_ref()
+            .is_some_and(|l| l.giver().holds_node_unit(res))
+            || g.giver.as_ref().is_some_and(|gv| gv.holds_node_unit(res))
+    }
+    /// Keep a node unit taken for this run until the grant is dropped or gives it back.
+    pub fn add_node_unit(&self, lease: crate::sched::Lease) {
+        self.lock().node_unit = Some(lease);
+    }
+    /// Give back the node unit the grant holds: the run has no job there and is not waiting on
+    /// the node (#3887). The lease keeps its place in line for what it asks next. Returns
+    /// whether it held one.
+    pub fn give_node(&self) -> bool {
+        let mut g = self.lock();
+        let taken = g.node_unit.take().is_some();
+        let lent = g
+            .giver
+            .as_ref()
+            .is_some_and(|gv| !gv.give_back_node_units().is_empty());
+        taken || lent
+    }
+    /// Wait in line, at the grant's rank, for the node units `units` (#3887): for a split check
+    /// that gave its own back while only GitHub shards were out. `false`: told to stop first, or
+    /// the grant has no lease to ask with.
+    pub fn take_node(
+        &self,
+        units: std::collections::BTreeMap<String, u32>,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
+        let Some(giver) = self.giver() else {
+            return false;
+        };
+        match giver.ask_again(units, &|| !stop(), &mut |_| {}) {
+            Ok(lease) => {
+                self.add_node_unit(lease);
+                true
+            }
+            Err(_) => false,
+        }
     }
     /// The runner units this grant holds.
     pub fn units(&self) -> std::collections::BTreeMap<String, u32> {
@@ -5546,6 +5792,21 @@ pub struct BatchOwner {
     pub watch: bool,
     /// The project's name, to read its freeze for Land now.
     pub project: String,
+    /// Whether this wait is for part of the landing minimum, which Land now does not end.
+    pub kept: Kept,
+}
+
+/// Which waits of a batch Land now leaves alone (decision 3472). Force, a split and a dropped
+/// batch end every wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kept {
+    /// Not part of the minimum: Land now ends the wait.
+    #[default]
+    No,
+    /// Lint and the build floor: Land now never ends the wait.
+    Always,
+    /// The regression set and the own tests: only the owner passing the minimum ends the wait.
+    UntilBypass,
 }
 
 /// The error a batch's broker wait returns when the owner pressed Land now or Force on a
@@ -5564,7 +5825,12 @@ impl BatchOwner {
             project: self.project.clone(),
             ..Default::default()
         };
-        m.land_now(d).is_some() || m.forced(d).is_some()
+        let ends_on_land_now = match self.kept {
+            Kept::No => true,
+            Kept::Always => false,
+            Kept::UntilBypass => m.minimum_bypassed(d),
+        };
+        (ends_on_land_now && m.land_now(d).is_some()) || m.forced(d).is_some()
     }
 
     /// Is anything still waiting for this batch's request?
@@ -7808,7 +8074,9 @@ fn run_or_fallback_inner(
         }
         Err(Fail::Environmental(why))
             if why.starts_with(NO_RESULT_INFRA)
-                || (site.fallback_local && foreign_os(&spec.runs_on, site.host_os)) =>
+                || (site.fallback_local
+                    && !site.default_label_free
+                    && foreign_os(&spec.runs_on, site.host_os)) =>
         {
             // This Mac never takes a Windows or Linux suite, and a run that found no place ends
             // here: its units go back and the caller records "no result (infrastructure)".
@@ -8146,9 +8414,9 @@ pub(crate) fn run_retrying_check(
             return Ok((None, notes));
         }
         let cut_off = matches!(&r, Ok(Outcome::Done(f)) if f.timed_out);
-        // A favor-remote run that came back here on purpose (#833) is the placement mode's
-        // answer, not a miss to retry on GitHub.
-        if n == 0 && site.fallback_local && why.contains("(favor-remote:") {
+        // A run that came back here on purpose (#833) is the placement mode's answer, not a
+        // miss to retry on GitHub.
+        if n == 0 && site.fallback_local && why.contains(SPILLED_HERE) {
             said(&format!("{why}; running it on this Mac"));
             grant.give_back();
             return Ok((None, notes));
@@ -9106,6 +9374,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh,
                 "https://api.github.com",
@@ -11448,41 +11717,58 @@ mod tests {
     /// #833: a favor-remote run unpicked past `spill_after` comes back at once when this machine
     /// has room (cancelled on GitHub, ref deleted), not after the pickup timeout; without room it
     /// keeps waiting on GitHub and comes back when room appears (it is no longer sent back at the
-    /// timeout into a held queue); under plain `remote` it is not spilled. The fake clock drives
-    /// time; only outcomes are asserted.
+    /// timeout into a held queue); under plain `remote` it is not spilled. `favor-local` does the
+    /// same with the project's default Linux label on a Mac, and a suite that names Windows
+    /// stays on GitHub. The fake clock drives time; only outcomes are asserted.
     #[test]
     fn an_unpicked_favor_remote_run_comes_back_early_when_this_machine_has_room() {
         token();
         let t = tempfile::tempdir().unwrap();
         let zip = artifact(t.path(), GREEN, 0, None);
-        // (fallback, asks answered "no room" before room appears, comes back before the timeout?)
-        for (fallback, no_for, early, local) in [
-            (true, 0, true, true),
-            (true, 1000, false, true),
-            (false, 0, false, false),
+        use crate::nodes::Os;
+        let mut windows = mason_testing::Suite::new("w", "c", mason_testing::ParserKind::Tap);
+        windows.runs_on = Some("windows-2022".into());
+        // (fallback, favor-local on a Mac, the suite, asks answered "no room" before room
+        // appears, comes back before the timeout?, comes back?)
+        for (fallback, favor_local, suite, no_for, early, local) in [
+            (true, false, None, 0, true, true),
+            (true, false, None, 1000, false, true),
+            (false, false, None, 0, false, false),
+            (true, true, None, 0, true, true),
+            (true, true, Some(&windows), 0, false, false),
         ] {
+            let case = format!("{fallback} {favor_local} {} {no_for}", suite.is_some());
             let r = repo();
             let gh = FakeGh::new(&r, &zip, Mode::NeverPicked);
             let clk = clock();
             let mut s = site(&r, gh.clone(), clk.clone(), fallback);
             s.spill_after = Some(Duration::from_secs(30));
             s.local_room = Some(room_after(no_for).0);
+            if favor_local {
+                s.host_os = Os::Macos;
+                s.default_label_free = true;
+            }
+            let s = s.for_suite(suite);
             let logs = tempfile::tempdir().unwrap();
             let start = clk.now_ms();
             // Plain `remote` is not spilled and, with no fallback, ends at the timeout.
+            let mut run = spec("x9");
+            if let Some(r) = suite.and_then(|w| w.runs_on.clone()) {
+                run.runs_on = r;
+            }
             let out = run_or_fallback(
                 &s,
-                &spec("x9"),
+                &run,
                 logs.path(),
                 &give_up_after_many_looks(),
                 &Grant::test(),
             );
-            assert_eq!(matches!(out, Ok(None)), local, "{fallback} {no_for}");
+            assert_eq!(matches!(out, Ok(None)), local, "{case}");
             let waited = clk.now_ms() - start;
             assert_eq!(
                 waited < s.pickup_timeout.as_millis() as u64,
                 early,
-                "{fallback} {no_for}: {waited}"
+                "{case}: {waited}"
             );
             assert_eq!(gh.cancels.lock().unwrap().len(), 1);
             assert_eq!(refs(&r.bare), "");
@@ -13524,6 +13810,7 @@ mod tests {
             // Linux, the OS of the tests' `ubuntu-latest` runs, so a fallback here is allowed on any
             // machine that runs the test; the OS rule has its own test.
             host_os: crate::nodes::Os::Linux,
+            default_label_free: false,
             gh: GitHub::new(
                 gh.clone(),
                 "https://api.github.com",

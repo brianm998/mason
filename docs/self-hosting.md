@@ -27,7 +27,8 @@ The example has **no tracker section**, so the poller never runs for the project
 To turn it on, uncomment the `[tracker]` block at the end of `docs/examples/mason-self.project.toml` in your project file (`<config dir>/projects/mason.toml`), set `repo`, and restart `masond`. The token is given as a **reference**, `env:NAME` or `file:/path`, never the token itself; a literal token is refused.
 
 - **Token scope:** read access to the repository's **issues** is all that polling needs (a fine-grained token with *Issues: read*; a classic token with `public_repo`, or `repo` for a private repository). Add **write** (*Issues: read and write*) only if you want MASON to mirror comments and closes back to the issue when the task lands or fails; without it, mirroring fails quietly and the work is not held up.
-- **Outside issues need the label.** An issue by one of your owner names is imported as it is. Anyone else's is ignored until someone with triage rights puts the project's `label` (default `mason`) on it, and it is then filed with outside trust. Pull requests are never imported.
+- **Say who you are on the tracker.** In `[tracker]`, `owner_logins = ["your-login"]` lists your logins there; the token's own account counts too. Local user names do not. With neither, every author is an outsider (`mason doctor` notes an empty list).
+- **Outside issues need the label.** An issue by one of those logins is imported as it is. Anyone else's is ignored until someone with triage rights puts the project's `label` (default `mason`) on it, and it is then filed with outside trust. Pull requests are never imported.
 - **A tracker shared with another pipeline: `require_label = true`.** In `[tracker]`, `require_label` (default `false`, which is the rule above) makes the label decide for everyone: an issue is imported only if it carries `label`, whoever filed it, so the owner's unlabelled issues are left to the other pipeline. Trust does not change: the owner's labelled issue is filed with owner trust, anyone else's with outside trust. An open issue that was imported, whose task was canceled, and that does not carry the label is not listed as waiting (it is not MASON's). If the label is put on an issue that was imported without it and whose task was canceled, the next look files it as a new task; an issue that had the label when it was imported and was then canceled is not filed again (use `mason task relink`). Non-boolean values are refused. `mason doctor` prints which rule is in force.
 - **First poll:** every open owner issue is imported in one batch. Items over a `[self]` limit (`max_open`, `per_week`) stay unimported and are tried again at each poll; that is intended. `mason doctor`, the landing page and an alert say how many issues wait for a slot and which.
 - **Order:** turn it on only when task dependencies are honoured (they are, since Stage 42): `Depends on #N` lines and GitHub's blocked-by links make issues meant to run in a chain run in order.
@@ -63,6 +64,19 @@ no limits apply. Release it with `mason task approve N`, in advance with
 `mason task approve-protected N`, or for a window with `mason approve-protected-always`.
 A registration key `protect_minimal = false` turns this off for a project (the old behaviour).
 Once the daemon updates, expect these alerts in projects that edit those paths.
+
+## Runners: GitHub-hosted only
+
+A test (`crates/daemon/tests/it/sr05_runner_labels.rs`) refuses a workflow or a `runs_on` in `.mason/mason.toml` that names anything but the hosted labels it lists: a custom label, a runner group, or a reusable workflow from another repository. A new hosted label is added to that list in the same change.
+
+Four workflows are dispatch-only (`workflow_dispatch` and no other trigger): `mason-run.yml`, `release.yml`, `ios-testflight.yml` and `ios-crashes.yml`. A fork cannot dispatch them. `mason-run.yml` alone takes its runner from an input, so anyone with write access can dispatch it with any label.
+
+The test cannot stop an outside pull request: GitHub runs the pull request's own copy of its workflows, and the same pull request can edit the test. Only repository settings do, and the owner sets them on GitHub (MASON does not read or change them):
+
+1. Settings > Actions > Runners: register no self-hosted runner for this repository. This is the setting that enforces it: with no runner, no label or group has anything to run on. In an organization, also set every runner group (organization Settings > Actions > Runner groups) to not allow public repositories, or to leave this repository out.
+2. Settings > Actions > General, fork pull request approval: require approval for all external contributors, and read a pull request's `.github/**` changes before approving its run.
+3. Settings > Actions > General, "Workflow permissions": read repository contents only.
+4. In a private repository, under "Fork pull request workflows": send neither write tokens nor secrets to fork pull requests.
 
 ## Limits
 
@@ -144,7 +158,7 @@ Issues filed by people other than the owner reach you through an **Intake** page
 
 Commands: `mason intake list [--project P] [--all]`, `mason intake take <project> <issue#> [--as proposed|queued] [--priority P]`, `mason intake dismiss <project> <issue#> [--reason R] [--comment]`, `mason intake undismiss <project> <issue#>`. Take, dismiss and undismiss are owner only.
 
-Config keys under `[tracker]`: `require_label` (import only labelled issues, for a tracker shared with another pipeline), `ignore_labels` (globs for issues to filter), `refine` (`auto` or `off`), `refine_max`, `refine_quiet_s`. `mason doctor` prints the counts and refine mode per project and warns when `require_label = true` has no `ignore_labels`; `mason init` and the Add Project wizard ask whether a GitHub tracker is shared and offer both keys.
+Config keys under `[tracker]`: `owner_logins` (your logins on the tracker), `require_label` (import only labelled issues, for a tracker shared with another pipeline), `ignore_labels` (globs for issues to filter), `refine` (`auto` or `off`), `refine_max`, `refine_quiet_s`. `mason doctor` prints the counts and refine mode per project and warns when `require_label = true` has no `ignore_labels`; `mason init` and the Add Project wizard ask whether a GitHub tracker is shared and offer both keys.
 
 Trust: taking an issue is the owner's act. An issue's text, labels or comments cannot take it, set `import_as`, or lift a dismissal. What a reporter writes is data to the refine session.
 

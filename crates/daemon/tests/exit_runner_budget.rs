@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![cfg(unix)]
 
 //! scripts/run-changed-exit-scripts.sh against a throwaway repository with fake exit scripts:
 //! the run's time budget (`MASON_RUN_BUDGET_S`) ends it red with a verdict for every script
@@ -6,8 +7,13 @@
 //! `MASON_TASK_CACHE`. Outcomes only: no assertion reads the clock. The fakes are shell scripts;
 //! no binary is copied.
 
+use nix::sys::signal::{killpg, Signal};
+use nix::unistd::Pid;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 fn runner() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/run-changed-exit-scripts.sh")
@@ -76,6 +82,7 @@ impl Repo {
             "MASON_TASK_CACHE",
             "MASON_EXIT_CACHE",
             "MASON_EXIT_SHARD",
+            "MASON_EXIT_JOBS",
             "MASON_EXIT_SCRIPT_LIMIT_S",
             "MASON_EXIT_REPEAT",
             "MASON_EXIT_TREE_KEY",
@@ -852,4 +859,333 @@ fn a_filter_that_matches_nothing_repeats_only_its_own_line() {
             "{out}"
         );
     }
+}
+
+#[test]
+fn the_selection_files_order_is_kept() {
+    let r = Repo::new(&[("s10", "exit 0"), ("s11", "exit 0"), ("s12", "exit 0")]);
+    std::fs::create_dir_all(r.path().join(".mason")).unwrap();
+    std::fs::write(
+        r.path().join(".mason/exit-selection.txt"),
+        "# why\nscripts/exit/s12.sh\nscripts/exit/s10.sh\nscripts/exit/s12.sh\n",
+    )
+    .unwrap();
+    // A GitHub shard plans by weight and name, and still runs in the selection's order.
+    for env in [&[][..], &[("MASON_EXIT_SHARD", "1/1")][..]] {
+        let (out, code) = r.run(env);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(verdicts(&out), "PASS s12\nPASS s10\n", "{env:?}");
+    }
+}
+
+/// A script that says it started and waits for the other one to: it ends only when both run at
+/// once (the per-script limit ends it otherwise).
+fn meets(own: &str, other: &str) -> String {
+    format!(
+        "touch \"$MASON_TEST_MARK/{own}\"\nuntil [ -e \"$MASON_TEST_MARK/{other}\" ]; do sleep 0.1; done"
+    )
+}
+
+#[test]
+fn n_scripts_run_side_by_side_and_each_reports() {
+    let (a, b) = (meets("a", "b"), meets("b", "a"));
+    let r = Repo::new(&[("s10", &a), ("s11", &b)]);
+    let marks = tempfile::tempdir().unwrap();
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "2"),
+        ("MASON_EXIT_SCRIPT_LIMIT_S", "60"),
+        ("MASON_TEST_MARK", marks.path().to_str().unwrap()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    for id in ["s10", "s11"] {
+        assert!(out.lines().any(|l| l == format!("PASS {id}")), "{out}");
+        assert_eq!(
+            lines_with(&out, &format!("MASON-EXIT-TIME {id} ")).len(),
+            1,
+            "{out}"
+        );
+    }
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 2 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_script_marked_alone_runs_by_itself() {
+    let other =
+        "m=$MASON_TEST_MARK\n[ ! -e \"$m/alone\" ] || echo started-beside >> \"$m/overlap\"\n\
+                 touch \"$m/running.$$\"\nsleep 1\nrm -f \"$m/running.$$\"";
+    let alone = "# mason: alone\nm=$MASON_TEST_MARK\ntouch \"$m/alone\"\n\
+                 ls \"$m\" | grep running >> \"$m/overlap\"\nsleep 1\n\
+                 ls \"$m\" | grep running >> \"$m/overlap\"\nrm -f \"$m/alone\"";
+    let r = Repo::new(&[
+        ("s10", other),
+        ("s11", alone),
+        ("s12", other),
+        ("s13", other),
+    ]);
+    let marks = tempfile::tempdir().unwrap();
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "3"),
+        ("MASON_TEST_MARK", marks.path().to_str().unwrap()),
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let overlap = std::fs::read_to_string(marks.path().join("overlap")).unwrap_or_default();
+    assert_eq!(overlap, "", "{out}");
+    assert_eq!(lines_with(&out, "PASS ").len(), 4, "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 3 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+#[test]
+fn the_budget_still_cuts_and_reports_not_run() {
+    let r = Repo::new(&[
+        ("s10", "sleep 300"),
+        ("s11", "sleep 300"),
+        ("s12", "exit 0"),
+    ]);
+    let (out, code) = r.run(&[
+        ("MASON_EXIT_JOBS", "2"),
+        ("MASON_RUN_BUDGET_S", "4"),
+        ("MASON_RUN_BUDGET_MARGIN_S", "0"),
+        ("MASON_RUN_BUDGET_FLOOR_S", "2"),
+    ]);
+    assert_ne!(code, 0, "{out}");
+    for id in ["s10", "s11"] {
+        let cut = format!("FAIL {id} (not run: out of time; cut at the run's time budget");
+        assert!(out.lines().any(|l| l.starts_with(&cut)), "{out}");
+    }
+    assert!(
+        out.lines().any(|l| l == format!("FAIL s12 {NOT_RUN}")),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: 0 passed, 0 failed, 3 not run (time budget 4 s)"),
+        "{out}"
+    );
+    assert!(
+        out.lines()
+            .any(|l| l == "exit-scripts: side by side: at most 2 at a time, 2 ran together"),
+        "{out}"
+    );
+}
+
+/// A scratch directory for the shim tests: a fake `cargo` in `fake/` that records its calls, and
+/// cargo shims written by `scripts/cargo-only.sh shim`.
+struct Shims {
+    dir: tempfile::TempDir,
+}
+
+fn executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Kills the child's whole process group when the test ends, however it ends.
+struct Group(std::process::Child);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        let _ = killpg(Pid::from_raw(self.0.id() as i32), Signal::SIGKILL);
+        let _ = self.0.wait();
+    }
+}
+
+/// Runs `c` in a process group of its own with few processes to spare, so a shim that calls
+/// itself cannot exhaust the machine; a call that does not end is killed and fails the test.
+/// Returns (exit code, stdout and stderr).
+fn run_bounded(c: &Command, out: &Path) -> (i32, String) {
+    let user = Command::new("sh")
+        .args(["-c", "ps -U \"$(id -u)\" -o pid= | wc -l"])
+        .output()
+        .unwrap();
+    let running: u32 = String::from_utf8_lossy(&user.stdout)
+        .trim()
+        .parse()
+        .unwrap();
+    let mut b = Command::new("bash");
+    b.args(["-c", "ulimit -S -u \"$0\" 2>/dev/null; exec \"$@\""])
+        .arg((running + 300).to_string())
+        .arg(c.get_program())
+        .args(c.get_args());
+    if let Some(d) = c.get_current_dir() {
+        b.current_dir(d);
+    }
+    for (k, v) in c.get_envs() {
+        match v {
+            Some(v) => b.env(k, v),
+            None => b.env_remove(k),
+        };
+    }
+    for k in [
+        "MASON_CARGO_SHIM_DEPTH",
+        "MASON_CARGO_SHIM_LOG",
+        "MASON_CARGO_SHIM_COUNT",
+        "MASON_CARGO_RUN_LOG",
+    ] {
+        b.env_remove(k);
+    }
+    // A file, not a pipe: a process left behind would hold a pipe open.
+    let file = std::fs::File::create(out).unwrap();
+    b.stdin(Stdio::null())
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .process_group(0);
+    let mut g = Group(b.spawn().unwrap());
+    // Only a guard against a hang, far longer than any call here takes.
+    for _ in 0..1200 {
+        if let Some(status) = g.0.try_wait().unwrap() {
+            let text = std::fs::read_to_string(out).unwrap_or_default();
+            return (status.code().unwrap_or(-1), text);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "the call did not end:\n{}",
+        std::fs::read_to_string(out).unwrap_or_default()
+    );
+}
+
+impl Shims {
+    fn new() -> Shims {
+        let s = Shims {
+            dir: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir(s.path("fake")).unwrap();
+        executable(
+            &s.path("fake/cargo"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho 'test result: ok. 1 passed; 0 failed'\n",
+                s.path("calls.log").display()
+            ),
+        );
+        s
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.path().join(name)
+    }
+
+    /// Writes a shim into the directory `name` and returns that directory.
+    fn shim(&self, name: &str) -> PathBuf {
+        let d = self.path(name);
+        let ok = Command::new("bash")
+            .arg(cargo_only_helper())
+            .arg("shim")
+            .arg(&d)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "the shim is written");
+        d
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path("calls.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// `dirs` in front of this process's PATH.
+fn path_with(dirs: &[&Path]) -> std::ffi::OsString {
+    let ambient = std::env::var_os("PATH").unwrap_or_default();
+    let all = dirs
+        .iter()
+        .map(|d| d.to_path_buf())
+        .chain(std::env::split_paths(&ambient));
+    std::env::join_paths(all).unwrap()
+}
+
+#[test]
+fn a_shim_given_another_shim_as_the_real_cargo_runs_the_real_one() {
+    for sub in ["build", "test"] {
+        let s = Shims::new();
+        let (inner, outer) = (s.shim("inner"), s.shim("outer"));
+        let mut c = Command::new(inner.join("cargo"));
+        c.arg(sub)
+            .env("PATH", path_with(&[&inner, &outer, &s.path("fake")]))
+            .env("MASON_REAL_CARGO", outer.join("cargo"));
+        let (code, out) = run_bounded(&c, &s.path("out"));
+        assert_eq!(code, 0, "{sub}: {out}");
+        assert_eq!(s.calls(), [sub], "{out}");
+    }
+}
+
+#[test]
+fn a_runner_inside_a_runner_reaches_the_real_cargo() {
+    let r = Repo::new(&[("s10", "cargo test -q -p x")]);
+    let s = Shims::new();
+    let outer = s.shim("outer");
+    let mut c = Command::new("bash");
+    c.arg(runner())
+        .current_dir(r.path())
+        .env("MASON_BASE", &r.base)
+        .env("MASON_EXIT_ONLY", "scripts/exit/s10.sh")
+        .env_remove("MASON_EXIT_SHARD")
+        .env_remove("MASON_RUN_BUDGET_S")
+        .env_remove("MASON_EXIT_CACHE")
+        .env("PATH", path_with(&[&outer]))
+        .env("MASON_REAL_CARGO", s.path("fake/cargo"));
+    let (code, out) = run_bounded(&c, &s.path("out"));
+    assert_eq!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == "PASS s10"), "{out}");
+    assert_eq!(s.calls(), ["test -q -p x"], "{out}");
+}
+
+#[test]
+fn a_shim_with_only_shims_on_the_path_fails_and_does_not_loop() {
+    let s = Shims::new();
+    let (inner, outer) = (s.shim("inner"), s.shim("outer"));
+    // Only what a shim needs, so no cargo of this machine is found.
+    let tools = s.path("tools");
+    std::fs::create_dir(&tools).unwrap();
+    for t in ["bash", "head", "grep"] {
+        let o = Command::new("sh")
+            .args(["-c", &format!("command -v {t}")])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(o.stdout).unwrap();
+        std::os::unix::fs::symlink(real.trim(), tools.join(t)).unwrap();
+    }
+    for sub in ["build", "test"] {
+        let mut c = Command::new(inner.join("cargo"));
+        c.arg(sub)
+            .env(
+                "PATH",
+                std::env::join_paths([&inner, &outer, &tools]).unwrap(),
+            )
+            .env("MASON_REAL_CARGO", outer.join("cargo"));
+        let (code, out) = run_bounded(&c, &s.path("out"));
+        assert_eq!(code, 127, "{sub}: {out}");
+        assert!(out.contains("cargo shim: no real cargo on PATH"), "{out}");
+    }
+}
+
+#[test]
+fn a_shim_that_reaches_itself_through_another_program_stops_at_the_nesting_limit() {
+    let s = Shims::new();
+    let shim = s.shim("shim");
+    // No marker: the shim takes it for a real cargo, and it calls the shim again.
+    let back = s.path("back");
+    executable(
+        &back,
+        &format!(
+            "#!/bin/sh\nexec '{}' \"$@\"\n",
+            shim.join("cargo").display()
+        ),
+    );
+    let mut c = Command::new(shim.join("cargo"));
+    c.arg("build").env("MASON_REAL_CARGO", &back);
+    let (code, out) = run_bounded(&c, &s.path("out"));
+    assert_eq!(code, 127, "{out}");
+    assert!(out.contains("a shim is calling itself"), "{out}");
 }

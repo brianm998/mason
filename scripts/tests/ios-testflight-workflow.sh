@@ -16,5 +16,6 @@ grep -q '::release-step destinations:testflight done build=' "$f" || fail "no up
 grep -q 'name: destinations:testflight' "$f" || fail "upload step not named"
 if grep -Eqi 'reviewSubmission|submit|gh release|action-gh-release|draft: *false' "$f"; then fail "submits or releases"; fi
 grep -q 'rm -f "\$RUNNER_TEMP/AuthKey.p8"' "$f" || fail "key cleanup missing"
+grep -q 'plutil -extract aps-environment' "$f" || fail "the archive's push entitlement is not checked"
 if command -v actionlint >/dev/null 2>&1; then actionlint "$f"; else echo "actionlint SKIPPED (not installed)"; fi
 echo "ios-testflight-workflow OK"

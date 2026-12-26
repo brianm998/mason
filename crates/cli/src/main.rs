@@ -185,7 +185,7 @@ mason: command-line client for the MASON pipeline
   mason task refresh <id>             ask the tracker now (what opening a task does)
   mason landing lift-post-land --project P --reason R   owner only: end the post-land hold on admissions, in memory and in the store
   mason landing close-window --project P   owner only: stop waiting for the batch window; the next group forms now and lands with its tests
-  mason task land-now <id> [--off] [--batch] | force <id> [--reason R]   marks the task and records an override and a debt
+  mason task land-now <id> [--off] [--batch] [--skip-own-tests-and-regression --reason R] | force <id> [--reason R]   marks the task and records an override and a debt
   mason task open <id> [--anyway]     open an interactive agent in the task's worktree, resuming its session
   mason diagnosis show <id> [--follow]  one diagnosis: subject, state, model, the agent's transcript (--follow: keep printing as it grows); <id> is its number or the live-.. key of a running one
   mason diagnosis chat <id> [--access read_only|write]   open (or return) the owner session about it (owner only)
@@ -325,6 +325,7 @@ mason: command-line client for the MASON pipeline
   mason provider test <account> [--keep] [--record DIR]   one real explore session on an account, to prove login, MCP and a submission
   mason provider bench <account>      measure a model account: speed, first-token time, a fixed set of tasks
   mason provider stats [--days N] [--json]   per account, measured on MASON's own steps: steps, landed, first try, rejections, red checks, time, tokens, cost
+  mason provider stats --by model [--project P]   per project, account, model and effort of a task's first develop session; not a controlled comparison: Opus gets the last rounds and the harder tasks
   mason llm routing [preferred-always|preferred-normally|preferred|balanced]   show or set how new tasks are spread over accounts
   mason llm policy [speed|fiscal-restraint]   show or set the spend policy: fiscal-restraint never starts a session that costs
                                       extra money, tasks wait for a free account; speed uses every account when work waits,
@@ -332,6 +333,11 @@ mason: command-line client for the MASON pipeline
   mason release list [--project P] [--train T] [--json]   builds of release trains, grouped by version, the public one marked
   mason release show <id | project/train --last> [--json]   one build: steps, timings, runs, artifacts, notes, outcome
   mason release version <project> [--train T] [--check X.Y.Z] [--json]   last public release, newest build, default version, next build number, and whether a typed version is allowed
+  mason release start <project> [--train T] [--version X.Y.Z] [--allow-empty] [--ci-override REASON] [--dry-run]   build a release into a draft
+  mason release cancel <id|tag>       stop a running build
+  mason release retry <id|tag> [--ci-override REASON]   rerun the failed jobs into the kept draft, or build the version again
+  mason release watch <id|tag> [--json]   follow a build
+  mason release clear-failed <project> [--train T]   discard a failed build (after upload: its draft is deleted); tags stay
   mason release cleanup <project> [--train T] [--yes]   list the superseded drafts and, after you confirm, delete them from GitHub (owner only; never runs on its own)
   mason usage [--account A] [--json]  each provider account: limit windows, overage, tokens and cost
   mason landing                       batches, phases, freezes, and the landing queue (with each waiting task's conflicts and each batch's plan)
@@ -2421,12 +2427,22 @@ fn main() {
                 Ok(n) if n > 0 => n,
                 _ => die("--days wants a positive number"),
             });
+            let by_model = match a.opt("--by").as_deref() {
+                None => false,
+                Some("model") => true,
+                Some(_) => die("--by takes model"),
+            };
+            let project = if by_model { a.opt("--project") } else { None };
             finish(&a);
             let r = or_die(d.call("GET", &format!("/provider/stats?days={days}"), None));
             if json_out {
                 return println!("{r:#}");
             }
-            print!("{}", provider_stats_text(&r));
+            if by_model {
+                print!("{}", provider_groups_text(&r, project.as_deref()));
+            } else {
+                print!("{}", provider_stats_text(&r));
+            }
         }
         "provider"
             if matches!(
@@ -5755,6 +5771,8 @@ fn main() {
                     let reason = a.opt("--reason").unwrap_or_default();
                     let off = sub == "land-now" && a.flag("--off");
                     let whole = sub == "land-now" && a.flag("--batch");
+                    // Passes the landing minimum; the daemon wants a reason with it.
+                    let bare = sub == "land-now" && a.flag("--skip-own-tests-and-regression");
                     std::env::set_var("MASON_REASON", &reason);
                     finish(&a);
                     if off {
@@ -5768,7 +5786,7 @@ fn main() {
                         let r = or_die(d.call(
                             "POST",
                             &format!("/tasks/{id}/{sub}"),
-                            Some(&json!({"reason": reason, "batch": whole})),
+                            Some(&json!({"reason": reason, "batch": whole, "skip_minimum": bare})),
                         ));
                         println!(
                             "Debt #{} recorded. {}",
@@ -6467,6 +6485,11 @@ fn print_landing(landing: &serde_json::Value) {
                 min(&l["open_batch_ms"])
             );
         }
+        let r = &v["post_land"];
+        println!(
+            "  post-land runs {}: green {}, red {}, unfinished {}, no result {} (still open: {})",
+            r["runs"], r["green"], r["red"], r["unfinished"], r["no_result"], r["open"]
+        );
         let b = &v["batches"];
         println!(
             "  batches {}  steps not recorded {}  suite segments not recorded {}",
@@ -6502,6 +6525,10 @@ fn print_landing(landing: &serde_json::Value) {
                 reds[key]["tests"], reds[key]["batches"]
             );
         }
+        println!(
+            "    {:<18} {}",
+            "passed on another system", reds["passed_on_another_system"]
+        );
     }
 }
 
@@ -7198,6 +7225,53 @@ fn provider_stats_text(r: &Value) -> String {
         });
     }
     out.push_str(&challenge_line(&r["challenges"]));
+    out
+}
+
+/// `mason provider stats --by model`: one line per (project, account, model, effort), most tasks
+/// first as the daemon sends them.
+fn provider_groups_text(r: &Value, project: Option<&str>) -> String {
+    let mut out = String::new();
+    for g in r["groups"].as_array().into_iter().flatten() {
+        let s = |k: &str| g[k].as_str().unwrap_or("?");
+        if project.is_some_and(|p| p != s("project")) {
+            continue;
+        }
+        let n = |k: &str| mason_pipeline::uint(&g[k]).unwrap_or(0);
+        let on = |k: &str| g[k].as_bool() == Some(true);
+        let mean = if on("hasMeanDevelop") {
+            format!("{:.1}", n("meanDevelopMs") as f64 / 60_000.0)
+        } else {
+            "n/a".into()
+        };
+        let tokens = if on("hasTokensPerLanded") {
+            n("tokensPerLanded").to_string()
+        } else {
+            "n/a".into()
+        };
+        let cost = if on("hasCostPerLanded") {
+            format!("${:.2}", g["costPerLandedUsd"].as_f64().unwrap_or(0.0))
+        } else {
+            "n/a".into()
+        };
+        let few = if n("tasks") < 20 { " (few tasks)" } else { "" };
+        out.push_str(&format!(
+            "{} {} {} effort {}: {} tasks, {} landed, {} first test green, {} first try, {} red checks, {} review rejections, {mean} develop min per task, {tokens} tokens and {cost} per landed task{few}\n",
+            s("project"),
+            s("account"),
+            s("model"),
+            s("effort"),
+            n("tasks"),
+            n("landed"),
+            n("firstTestGreen"),
+            n("firstTry"),
+            n("redChecks"),
+            n("reviewRejections"),
+        ));
+    }
+    if out.is_empty() {
+        out.push_str("No developed task in the window.\n");
+    }
     out
 }
 

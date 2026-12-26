@@ -46,7 +46,10 @@ fn train_view(
     downloads: Option<&Numbers>,
 ) -> pb::TrainReleases {
     let by = |v: ReleaseVisibility| records.iter().filter(move |r| r.visibility == v);
-    let drafts: Vec<&&BuildRecord> = by(ReleaseVisibility::Draft).collect();
+    // Only a ready build is offered for publishing: a failed or unfinished one has a draft too.
+    let drafts: Vec<&&BuildRecord> = by(ReleaseVisibility::Draft)
+        .filter(|r| r.outcome == Some(ReleaseOutcome::Ready))
+        .collect();
     let newest_draft = drafts.iter().max_by_key(|r| r.build);
     let plan = snap.and_then(|s| s.plan.as_ref());
     let last_public = plan
@@ -130,6 +133,46 @@ fn train_view(
         release_now: Some(pb::ReleaseNow { enabled, reason }),
         problem: problem.into(),
         downloads: downloads.map(|n| summary(n.trains.get(name))),
+        failure: None,
+    }
+}
+
+/// The card's failure line: the build the train's alert is about, in the alert's words, and what
+/// its recorded destination and job steps say shipped.
+fn failure_view(w: &World, r: &BuildRecord) -> pb::ReleaseFailure {
+    use super::runner::{DEST_STEP, JOB_STEP, NOT_KNOWN};
+    let (mut uploaded, mut not_uploaded, mut not_known) = (vec![], vec![], vec![]);
+    for s in &r.steps {
+        let (name, dest) = match (
+            s.name.strip_prefix(DEST_STEP),
+            s.name.strip_prefix(JOB_STEP),
+        ) {
+            (Some(n), _) => (n.to_string(), true),
+            (_, Some(n)) => (n.to_string(), false),
+            _ => continue,
+        };
+        match s.state {
+            ReleaseStepState::Done if dest => uploaded.push(name),
+            ReleaseStepState::Failed if s.reason != NOT_KNOWN => not_uploaded.push(name),
+            ReleaseStepState::Failed | ReleaseStepState::Started => not_known.push(name),
+            _ => {}
+        }
+    }
+    pb::ReleaseFailure {
+        build: Some(rref(r)),
+        outcome: r.outcome.map_or("", |o| o.name()).into(),
+        line: super::alerts::line(w, r),
+        reason: super::alerts::reason_of(r),
+        ended_ms: r
+            .steps
+            .iter()
+            .filter_map(|s| s.ended_at)
+            .map(|t| t.0)
+            .max()
+            .unwrap_or(0),
+        uploaded,
+        not_uploaded,
+        not_known,
     }
 }
 
@@ -193,6 +236,14 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
         .values()
         .find(|p| p.name == project)
         .map(|p| p.id);
+    // A train with an open failure says so on its card, in the alert's words.
+    let outlook = |t: &mut pb::TrainReleases| {
+        let open = pid.and_then(|p| super::alerts::open_failure(w, p, &t.name));
+        if let Some(r) = open {
+            t.outlook = super::alerts::line(w, r);
+            t.failure = Some(failure_view(w, r));
+        }
+    };
     let downloads = snap.as_ref().and_then(|s| s.downloads.clone());
     // No snapshot yet: the state is not read, which is not the same as "no release.toml".
     let Some(snap) = snap else {
@@ -221,7 +272,9 @@ pub fn releases_view(w: &World, project: &str, snap: Option<ProjectSnap>) -> pb:
                 .values()
                 .filter(|r| Some(r.project) == pid && &r.train == name)
                 .collect();
-            train_view(name, Some(s), &records, &problem, snap.downloads.as_ref())
+            let mut t = train_view(name, Some(s), &records, &problem, snap.downloads.as_ref());
+            outlook(&mut t);
+            t
         })
         .collect();
     pb::ReleasesView {
@@ -382,7 +435,7 @@ pub fn release_view_with(
                 .map_or(now, |e| e.0)
                 .saturating_sub(s.started_at.0),
             typical_ms: 0,
-            reason: s.reason.clone(),
+            reason: super::runner::step_reason(r, s),
         })
         .collect();
     let siblings: Vec<&BuildRecord> = w

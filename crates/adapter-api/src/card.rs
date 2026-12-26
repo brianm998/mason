@@ -172,7 +172,7 @@ impl OwnerStep {
         Some(OwnerStep {
             host: v.get("host")?.as_str()?.to_string(),
             dir: s("dir"),
-            run: v.get("run")?.as_str()?.to_string(),
+            run: s("run"),
             why: s("why"),
             expect: s("expect"),
             url: s("url"),
@@ -182,19 +182,10 @@ impl OwnerStep {
 }
 
 /// Read and check an `owner_steps` array. `at` names it in the problems ("options[1].owner_steps").
-/// Absent or null is no steps.
+/// Absent or null is no steps. A step with `run` empty or absent (and no `url`) is work by hand,
+/// whose `why` says what to do and `expect` how to tell it is done; a `run` that is not shell is
+/// refused (see [`prose_run`]).
 pub fn parse_steps(v: Option<&Value>, at: &str, p: &mut Vec<String>) -> Vec<OwnerStep> {
-    parse_steps_with(v, at, p, false)
-}
-
-/// As [`parse_steps`]; with `hand_ok` a step may have an empty `run`, being work by hand whose
-/// `why` says what to do and `expect` how to tell it is done.
-pub fn parse_steps_with(
-    v: Option<&Value>,
-    at: &str,
-    p: &mut Vec<String>,
-    hand_ok: bool,
-) -> Vec<OwnerStep> {
     let list = match v {
         None | Some(Value::Null) => return vec![],
         Some(Value::Array(l)) => l,
@@ -247,27 +238,32 @@ pub fn parse_steps_with(
                 }
             }
         };
-        // A step that is a page to open needs no command and no host.
+        // A step that is a page to open needs no command and no host; neither does work by hand.
         let has_url = x
             .get("url")
             .and_then(Value::as_str)
             .is_some_and(|u| !u.trim().is_empty());
-        let hand_step = hand_ok
-            && x.get("run")
-                .and_then(Value::as_str)
-                .is_none_or(|r| r.trim().is_empty());
-        let host = match field("host", STEP_WHERE_MAX, !has_url && !hand_step, p) {
-            h if h.is_empty() && (has_url || hand_step) => "any".to_string(),
+        let by_hand = !has_url
+            && match x.get("run") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(r)) => r.trim().is_empty(),
+                Some(_) => false,
+            };
+        let host = match field("host", STEP_WHERE_MAX, !has_url && !by_hand, p) {
+            h if h.is_empty() && (has_url || by_hand) => "any".to_string(),
             h => h,
         };
         let url = field("url", STEP_REF_MAX, false, p);
-        let hand = hand_ok
-            && x.get("run")
-                .and_then(Value::as_str)
-                .is_none_or(|r| r.trim().is_empty())
+        if by_hand
             && x.get("expect")
                 .and_then(Value::as_str)
-                .is_some_and(|e| !e.trim().is_empty());
+                .is_none_or(|e| e.trim().is_empty())
+        {
+            p.push(format!(
+                "{at}.expect: a step by hand (`run` empty) needs `expect`: add how the owner \
+                 tells it is done"
+            ));
+        }
         if !(url.is_empty() || url.starts_with("https://") || url.starts_with("http://")) {
             p.push(format!("{at}.url: must start with https:// or http://"));
         }
@@ -287,10 +283,17 @@ pub fn parse_steps_with(
                 "{at}.host: {host:?} must be `coordinator`, `any` or a node's name, with no spaces"
             ));
         }
+        let run = field("run", STEP_RUN_MAX, false, p);
+        if let Some(word) = prose_run(&run) {
+            p.push(not_bash_problem(
+                &at,
+                &format!("{word:?} starts a sentence, not a command"),
+            ));
+        }
         out.push(OwnerStep {
             host,
             dir: field("dir", STEP_WHERE_MAX, false, p),
-            run: field("run", STEP_RUN_MAX, !has_url && !hand, p),
+            run,
             why: field("why", STEP_TEXT_MAX, true, p),
             expect: field("expect", STEP_TEXT_MAX, false, p),
             url,
@@ -298,6 +301,92 @@ pub fn parse_steps_with(
         });
     }
     out
+}
+
+/// The problem with a `run` that is not shell, for the step at `at`.
+pub fn not_bash_problem(at: &str, why: &str) -> String {
+    format!(
+        "{at}.run: is not a bash command ({why}); leave `run` empty and say what to do in `why` \
+         and how to tell it is done in `expect`"
+    )
+}
+
+/// The first shell word of `text` (quotes, `$(…)` and `${…}` kept whole) and what follows it.
+fn shell_word(text: &str) -> (&str, &str) {
+    let mut quote: Option<char> = None;
+    let (mut depth, mut escaped, mut prev) = (0u32, false, ' ');
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                escaped = true;
+            }
+        } else if c == '\\' {
+            escaped = true;
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+        } else if matches!(c, '(' | '{') && (depth > 0 || prev == '$') {
+            depth += 1;
+        } else if matches!(c, ')' | '}') && depth > 0 {
+            depth -= 1;
+        } else if depth == 0 && (c.is_whitespace() || ";&|<>()".contains(c)) {
+            return (&text[..i], &text[i..]);
+        }
+        prev = c;
+    }
+    (text, "")
+}
+
+/// Capitalised words that are real commands. Names are compared case-sensitively: the macOS
+/// filesystem would find `install` for `Install`, so `command -v` cannot tell.
+const CAPITAL_COMMANDS: [&str; 6] = ["R", "Rscript", "Xephyr", "Xnest", "Xorg", "Xvfb"];
+/// Lower-case words that open a sentence and are no command.
+const PROSE_OPENERS: [&str; 3] = ["ensure", "please", "you"];
+
+/// The word that shows `run` is prose rather than a command, judged from its first command word
+/// alone: a capitalised English word, a sentence opener or a list bullet. Whether the text parses
+/// is the daemon's to check (`bash -n`). Never consults this machine's commands, so a command
+/// only a node has passes.
+pub fn prose_run(run: &str) -> Option<String> {
+    let mut rest = run.trim_start();
+    while rest.starts_with('#') {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+    }
+    loop {
+        rest = rest.trim_start_matches(['(', '!', ' ', '\t']);
+        let (word, after) = shell_word(rest);
+        if word.is_empty() {
+            return None;
+        }
+        // `A=b cmd`, `A+=b`, `a[0]=b`.
+        let name = word.split(['=', '+', '[']).next().unwrap_or_default();
+        let assignment = word.contains('=')
+            && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if assignment || word == "{" {
+            rest = after.trim_start();
+            continue;
+        }
+        // A function defined here may have any name.
+        if after.trim_start().starts_with("()") {
+            return None;
+        }
+        let bullet = matches!(word, "-" | "*" | "•")
+            || word
+                .strip_suffix(['.', ')'])
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        let bare = word.trim_end_matches([':', ',', '.']);
+        let mut chars = bare.chars();
+        let capitalised = chars.next().is_some_and(|c| c.is_ascii_uppercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c == '\'')
+            && !CAPITAL_COMMANDS.contains(&bare);
+        let heading = word.ends_with(':') && bare.chars().all(|c| c.is_ascii_uppercase());
+        return (bullet || capitalised || heading || PROSE_OPENERS.contains(&bare))
+            .then(|| word.to_string());
+    }
 }
 
 /// The steps whose host is neither `coordinator`, `any` nor one of `nodes`, as problems that name
@@ -321,7 +410,7 @@ pub fn unknown_hosts(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<Str
         .collect()
 }
 
-/// The steps on a registered node that lack `dir` or `expect`, as problems. A node's shell has
+/// The steps on a registered node that lack `dir` (when there is a command) or `expect`, as problems. A node's shell has
 /// no checkout to start in, and the owner must know what to look for and report.
 pub fn node_step_gaps(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<String> {
     let mut out = vec![];
@@ -329,7 +418,7 @@ pub fn node_step_gaps(steps: &[OwnerStep], nodes: &[String], at: &str) -> Vec<St
         if STEP_HOSTS.contains(&s.host.as_str()) || !nodes.contains(&s.host) {
             continue;
         }
-        if s.dir.trim().is_empty() {
+        if s.dir.trim().is_empty() && !s.run.trim().is_empty() {
             out.push(format!(
                 "{at}[{i}].dir: required for a step on node {:?}: the directory to run it in \
                  (write the step for a fresh login shell there: clone or fetch, cd, setup)",
@@ -437,6 +526,40 @@ pub fn step_env_gaps(steps: &[OwnerStep], env: &StepEnv, at: &str) -> Vec<String
     out
 }
 
+/// What a step by hand made from a bad `run` says when the agent gave no `expect`.
+const NO_EXPECT: &str = "Say in the chat what you did";
+/// What a step says when the agent gave no `why`.
+const NO_WHY: &str = "(the agent gave no reason)";
+
+impl OwnerStep {
+    /// Turn a `run` that is not shell into work by hand: its text moves to `why`, so the owner
+    /// never sees prose in a code box.
+    pub fn make_by_hand(&mut self) {
+        let text = self.run.split_whitespace().collect::<Vec<_>>().join(" ");
+        let why = if self.why.is_empty() || self.why == NO_WHY {
+            text
+        } else {
+            format!("{text} ({})", self.why)
+        };
+        self.why = truncate(&why, STEP_TEXT_MAX);
+        self.run = String::new();
+        if self.expect.is_empty() {
+            self.expect = NO_EXPECT.into();
+        }
+    }
+}
+
+impl Card {
+    /// Make every step whose `run` fails `check` work by hand (see [`OwnerStep::make_by_hand`]).
+    pub fn steps_by_hand_where(&mut self, check: &dyn Fn(&str) -> Option<String>) {
+        for s in self.options.iter_mut().flat_map(|o| &mut o.owner_steps) {
+            if !s.run.is_empty() && check(&s.run).is_some() {
+                s.make_by_hand();
+            }
+        }
+    }
+}
+
 /// Steps from whatever the agent gave, for the fallback: what can be kept is kept, cut to the
 /// limits, so the card that results is itself valid.
 fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
@@ -446,18 +569,19 @@ fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
         .filter_map(|x| {
             let s = |k: &str| x.get(k).and_then(Value::as_str).unwrap_or("").trim();
             let run = x.get("run").and_then(Value::as_str).unwrap_or("");
-            if run.trim().is_empty() {
+            let run = if run.trim().is_empty() { "" } else { run };
+            let url = s("url");
+            let url = if url.starts_with("https://") || url.starts_with("http://") {
+                truncate(url, STEP_REF_MAX)
+            } else {
+                String::new()
+            };
+            // Nothing to do, open or read: not a step.
+            if run.is_empty() && url.is_empty() && s("why").is_empty() {
                 return None;
             }
             let host: String = s("host").split_whitespace().collect();
-            let or = |t: &str, d: &str| {
-                if t.is_empty() {
-                    d.to_string()
-                } else {
-                    truncate(t, STEP_TEXT_MAX)
-                }
-            };
-            Some(OwnerStep {
+            let mut step = OwnerStep {
                 host: if host.is_empty() {
                     "any".into()
                 } else {
@@ -465,10 +589,21 @@ fn lenient_steps(v: Option<&Value>) -> Vec<OwnerStep> {
                 },
                 dir: s("dir").chars().take(STEP_WHERE_MAX).collect(),
                 run: run.chars().take(STEP_RUN_MAX).collect(),
-                why: or(s("why"), "(the agent gave no reason)"),
+                why: if s("why").is_empty() {
+                    NO_WHY.into()
+                } else {
+                    truncate(s("why"), STEP_TEXT_MAX)
+                },
                 expect: truncate(s("expect"), STEP_TEXT_MAX),
+                url,
                 ..Default::default()
-            })
+            };
+            if prose_run(&step.run).is_some() {
+                step.make_by_hand();
+            } else if step.run.is_empty() && step.url.is_empty() && step.expect.is_empty() {
+                step.expect = NO_EXPECT.into();
+            }
+            Some(step)
         })
         .take(STEPS_MAX)
         .collect()
@@ -1396,9 +1531,10 @@ mod tests {
         );
         let mut s = one();
         s["run"] = json!("  ");
+        s.as_object_mut().unwrap().remove("expect");
         has(
             json!([s]),
-            "options[0].owner_steps[0].run: must not be empty",
+            "options[0].owner_steps[0].expect: a step by hand (`run` empty) needs `expect`",
         );
         let mut s = one();
         s["run"] = json!("x".repeat(2001));
@@ -1417,6 +1553,75 @@ mod tests {
         has(json!([s]), "why: required");
         has(json!("run it"), "must be a list of steps");
         has(json!(["ls"]), "must be an object");
+    }
+
+    #[test]
+    fn a_step_by_hand_is_accepted_and_prose_in_run_is_refused() {
+        let hand = json!({"why": "Install a JDK", "expect": "java -version prints 21"});
+        let c = parse(&with_steps(json!([hand]))).unwrap();
+        assert_eq!(c.options[0].owner_steps[0].host, "any");
+        assert!(c.options[0].owner_steps[0].run.is_empty());
+        let nodes = vec!["marmot".to_string()];
+        let mut on_node = c.options[0].owner_steps.clone();
+        on_node[0].host = "marmot".into();
+        assert!(node_step_gaps(&on_node, &nodes, "s").is_empty());
+        let mut s = one();
+        s["run"] = json!("Install a full JDK 21 and make it discoverable");
+        let p = parse(&with_steps(json!([s]))).unwrap_err().join("\n");
+        assert!(
+            p.contains("owner_steps[0].run: is not a bash command"),
+            "{p}"
+        );
+        assert!(p.contains("leave `run` empty"), "{p}");
+    }
+
+    #[test]
+    fn prose_is_told_from_commands_by_the_first_word() {
+        for run in [
+            "launchctl kickstart -k gui/501/relay",
+            "A=1 B=\"two words\" cargo test",
+            "DIR=$(mktemp -d /tmp/x y) && cd \"$DIR\"",
+            "X=1",
+            "./Scripts/Build.sh",
+            "/Applications/Xcode.app/Contents/MacOS/Xcode",
+            "\"/Applications/My App/tool\" --version",
+            "~/bin/Tool",
+            "$HOME/x",
+            "cd /srv && make test",
+            "# Install the thing\nbrew install openjdk@21",
+            "cat > f <<'EOF'\nInstall this\nEOF",
+            "Setup() { echo; }\nSetup",
+            "(cd x && ls)",
+            "{ ls; }",
+            "! grep -q x f",
+            "if [ -d x ]; then ls; fi",
+            "for f in *; do echo \"$f\"; done",
+            "Rscript x.R",
+            "R --version",
+            "install -m 755 a b",
+            "open -a Xcode",
+            "a-tool-only-a-node-has --flag",
+            "xcode-select --install",
+            "PlistBuddy -c Print f",
+        ] {
+            assert_eq!(prose_run(run), None, "{run}");
+        }
+        for run in [
+            "Install a full JDK 21 (e.g. Temurin 21) and make it discoverable by Gradle toolchains",
+            "Install a full JDK 21 and make it discoverable",
+            "Open the settings, then turn it on",
+            "Please run the installer",
+            "please run the installer",
+            "You can use brew for this",
+            "ensure the relay is up",
+            "Note: unlock the keychain first",
+            "NOTE: unlock the keychain first",
+            "1. Open Xcode",
+            "- open Xcode",
+            "A token is needed",
+        ] {
+            assert!(prose_run(run).is_some(), "{run}");
+        }
     }
 
     #[test]
@@ -1534,6 +1739,22 @@ mod tests {
             {"label": "b"}]});
         let c = fallback(&bad, &[]);
         assert_eq!(c.options[0].owner_steps.len(), 1);
+        assert!(parse(&c.to_json()).is_ok(), "{c:?}");
+        // An empty `run` with no `expect` is refused as written; the fallback keeps it as work by
+        // hand, and moves prose out of `run`.
+        let mut p = vec![];
+        parse_steps(Some(&json!([{"run": "", "why": "look"}])), "s", &mut p);
+        assert!(p.iter().any(|m| m.contains("s[0].expect")), "{p:?}");
+        let prose = "Install a full JDK 21 and make it discoverable";
+        let bad = json!({"ask": "x?", "options": [
+            {"label": "Install it now", "recommended": true, "owner_steps": [
+                {"run": "", "why": "look"}, {"run": prose, "why": "gradle"}]},
+            {"label": "b"}]});
+        let c = fallback(&bad, &[]);
+        let steps = &c.options[0].owner_steps;
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|s| s.run.is_empty()), "{steps:?}");
+        assert_eq!(steps[1].why, format!("{prose} (gradle)"));
         assert!(parse(&c.to_json()).is_ok(), "{c:?}");
     }
 

@@ -565,11 +565,19 @@ pub fn poll_once(
     };
     let looked = items.is_some();
     if let Some(items) = items {
+        // Before anything asks who the owner is: the token's account is one of the answers.
+        if let Some(l) = adapter.own_login() {
+            d.tracker
+                .own_logins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pid, l);
+        }
         let took = owner_took(d, &p.id);
         let native = adapter.capabilities().dependencies.then(|| {
             let mut m = NativeDeps::new();
             for it in items.iter().filter(|i| !i.is_pr && i.open) {
-                if !admitted(by_owner(d, it), carries(it, &cfg.label), cfg.require_label)
+                if !admitted(by_owner(d, pid, it), carries(it, &cfg.label), cfg.require_label)
                     && !took.contains_key(&it.number)
                 {
                     continue;
@@ -586,13 +594,6 @@ pub fn poll_once(
             }
             m
         });
-        if let Some(l) = adapter.own_login() {
-            d.tracker
-                .own_logins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pid, l);
-        }
         summary = sync_with_rule(
             d,
             pid,
@@ -661,8 +662,21 @@ fn owner_took(d: &Daemon, project: &str) -> HashMap<u64, Option<ImportAs>> {
         .collect()
 }
 
-fn by_owner(d: &Daemon, it: &Item) -> bool {
-    d.cfg.owner_names.iter().any(|o| same(o, &it.author))
+/// Whether the issue is the owner's, by the logins of this project's tracker only.
+fn by_owner(d: &Daemon, pid: ProjectId, it: &Item) -> bool {
+    let p = d.project(pid);
+    let logins: &[String] = p
+        .as_ref()
+        .and_then(|p| p.services.tracker.as_ref())
+        .map_or(&[], |t| &t.owner_logins);
+    let own = d
+        .tracker
+        .own_logins
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&pid)
+        .cloned();
+    mason_core::intake::tracker_owner(&it.author, logins, own.as_deref())
 }
 
 fn priority(s: &str) -> Priority {
@@ -815,7 +829,7 @@ fn intake_pass(
         if decision.is_some_and(|r| r.decision.starts_with("take")) {
             continue;
         }
-        let owner = by_owner(d, it);
+        let owner = by_owner(d, pid, it);
         let facts = Facts {
             author: &it.author,
             labels: &it.labels,
@@ -958,7 +972,7 @@ pub fn sync_with_rule(
     let splits = d.store.tracker_item_tasks(&p.id).unwrap_or_default();
     // The admission rule, or the owner took the issue here.
     let admit = |it: &Item| {
-        admitted(by_owner(d, it), carries(it, label), require_label)
+        admitted(by_owner(d, pid, it), carries(it, label), require_label)
             || took.contains_key(&it.number)
     };
     let mut alerts: Vec<String> = vec![];
@@ -1327,7 +1341,7 @@ pub fn sync_with_rule(
             }
             // MASON's own repository takes tasks only within its limits; the item stays
             // unimported and is looked at again next time.
-            let trust = if by_owner(d, it) {
+            let trust = if by_owner(d, pid, it) {
                 TrustSource::Owner
             } else {
                 TrustSource::Outside

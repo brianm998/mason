@@ -218,9 +218,54 @@ pub struct RunFailures {
     pub runs: Vec<AttemptedRun>,
 }
 
+/// What the provider did when asked to run a build's failed jobs again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rerun {
+    /// The run to follow afterwards.
+    pub run: RunRef,
+    /// It accepted at least one rerun. False: nothing had a failed job to run again.
+    pub accepted: bool,
+    /// What it refused after accepting another: the workflow and why.
+    pub refused: Vec<(String, ApiError)>,
+}
+
+/// What the workflows of a commit say about the job and step names a provider maps onto release
+/// steps (task 3857).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameCheck {
+    /// Names that refuse the build: none of those mapped to `draft`, or to one destination, is
+    /// in the workflows.
+    pub refused: Vec<String>,
+    /// Other mapped names no workflow has: told, never a refusal.
+    pub missing: Vec<String>,
+    /// The job names of the required workflows.
+    pub jobs: Vec<String>,
+    /// Why a workflow could not be read or understood; what depends on it was not checked.
+    pub unread: Vec<String>,
+}
+
+/// An ended run in which no job or step mapped to `draft` was seen at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraftUnseen {
+    /// The names mapped to `draft`.
+    pub mapped: Vec<String>,
+    /// The jobs that ran.
+    pub jobs: Vec<String>,
+}
+
 /// A way of building a release. Every method takes `&self`; errors are [`ApiError`].
 pub trait ReleaseProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Look for the mapped job and step names in the workflow files `(file name, text)` of the
+    /// commit to be built. `None`: the provider maps no names.
+    fn check_step_names(&self, _workflows: &[(String, String)]) -> Option<NameCheck> {
+        None
+    }
+    /// `Some`: no job or step mapped to `draft` was seen in the run. `None`: one was, or the
+    /// provider maps no names.
+    fn draft_unseen(&self, _run: &RunRef) -> Result<Option<DraftUnseen>, ApiError> {
+        Ok(None)
+    }
     /// A dry run: what would run and what is missing.
     fn plan(&self, r: &ReleaseRef) -> Result<Plan, ApiError>;
     fn start(&self, r: &ReleaseRef) -> Result<RunRef, ApiError>;
@@ -244,6 +289,16 @@ pub trait ReleaseProvider: Send + Sync {
     }
     /// Run the failed jobs again; the run to follow afterwards.
     fn rerun_failed(&self, run: &RunRef) -> Result<RunRef, ApiError>;
+    /// [`ReleaseProvider::rerun_failed`] saying what was done (the owner's retry). An error
+    /// means nothing was accepted. A provider that asks for one rerun per run lists here the
+    /// ones refused after another was accepted.
+    fn rerun_reporting(&self, run: &RunRef) -> Result<Rerun, ApiError> {
+        Ok(Rerun {
+            run: self.rerun_failed(run)?,
+            accepted: true,
+            refused: vec![],
+        })
+    }
     /// Stop the run. False when it was already over.
     fn cancel(&self, run: &RunRef) -> Result<bool, ApiError>;
     /// Find the run of `tag` again after a restart.

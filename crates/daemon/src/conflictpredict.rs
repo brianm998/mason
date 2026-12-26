@@ -203,9 +203,7 @@ fn pass(
     let mut cache = Cache::default();
     let mut additions = vec![];
     if !old.is_empty() && old != tip {
-        for (a, b, f) in d.store.conflict_predictions(old).unwrap_or_default() {
-            cache.put(&a, &b, old, f);
-        }
+        load(d, &mut cache, old);
         cache.retain_live(old, &live);
         carry(&mut cache, repo, old, tip, &live);
         // Discard the old keys BEFORE storing anything under the new tip.
@@ -216,22 +214,51 @@ fn pass(
                 .map(|((a, b, _), f)| (a.clone(), b.clone(), f.clone())),
         );
     }
-    for (a, b, f) in d.store.conflict_predictions(tip).unwrap_or_default() {
-        cache.put(&a, &b, tip, f);
-    }
+    load(d, &mut cache, tip);
     cache.retain_live(tip, &live);
     let heads: Vec<_> = live.into_iter().collect();
     let todo = predict::missing(&cache, &heads, tip);
     // Persist raw paths so a change to [resolve] also applies to carried pairs.
-    let done = predict::run_pairs(repo, tip, &todo, &Default::default(), &[], cfg.predict_jobs);
+    let mut merged = cache.heads(tip);
+    let known = merged.clone();
+    let done = predict::run_pairs_with(
+        repo,
+        tip,
+        &todo,
+        &Default::default(),
+        &[],
+        cfg.predict_jobs,
+        &mut merged,
+    );
     for (a, b, f) in &done {
         cache.put(a, b, tip, f.clone());
     }
     additions.extend(done);
+    for (head, info) in merged {
+        if known.get(&head) != Some(&info) {
+            additions.push((head.clone(), predict::MERGED.to_string(), info.encode()));
+            cache.put_head(&head, tip, info);
+        }
+    }
     if !additions.is_empty() {
-        let _ = d.store.put_conflict_predictions(tip, additions, now_ms());
+        let key = predict::store_key(tip);
+        let _ = d.store.put_conflict_predictions(&key, additions, now_ms());
     }
     cache
+}
+
+/// The stored answers for `tip` into the cache.
+fn load(d: &Daemon, cache: &mut Cache, tip: &str) {
+    let key = predict::store_key(tip);
+    for (a, b, f) in d.store.conflict_predictions(&key).unwrap_or_default() {
+        if b == predict::MERGED {
+            if let Some(info) = predict::Head::decode(&f) {
+                cache.put_head(&a, tip, info);
+            }
+        } else {
+            cache.put(&a, &b, tip, f);
+        }
+    }
 }
 
 fn carry(cache: &mut Cache, repo: &std::path::Path, old: &str, new: &str, live: &BTreeSet<String>) {

@@ -20,6 +20,8 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use toml_edit::DocumentMut;
 
+type Hook = Box<dyn FnOnce() + Send>;
+
 /// What the daemon remembers between ticks.
 #[derive(Default)]
 pub struct Runtime {
@@ -30,6 +32,12 @@ pub struct Runtime {
     last_claim: Mutex<Option<u64>>,
     landed_seen: Mutex<Option<BTreeSet<u64>>>,
     ticking: Mutex<()>,
+    /// Held from taking announcements until what they carried is recorded as delivered, and by
+    /// the dispatcher while it queues one. Without it the dispatcher reads a half-recorded play
+    /// (the sound, not yet the speech) as something still to be said, and queues it again.
+    playing: Mutex<()>,
+    /// Test switch ([`after_first_record`]): run once, part way through recording a play.
+    after_first_record: Mutex<Option<Hook>>,
     /// The speech thread is at work; the next tick leaves the announcements for it.
     speaking: Arc<std::sync::atomic::AtomicBool>,
     /// Held while the alert table is brought up to date.
@@ -55,6 +63,10 @@ struct Mem {
 }
 
 impl Runtime {
+    fn playing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.playing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn mem(&self) -> std::sync::MutexGuard<'_, Mem> {
         self.mem.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -65,6 +77,14 @@ pub fn refuse_writes(d: &Daemon, on: bool) {
     d.notify
         .refuse_writes
         .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Run `hook` once, between the first delivery a play records and the rest. For tests.
+pub fn after_first_record(d: &Daemon, hook: impl FnOnce() + Send + 'static) {
+    *d.notify
+        .after_first_record
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
 }
 
 fn refused(d: &Daemon) -> bool {
@@ -558,7 +578,7 @@ fn apns_targets(d: &Daemon, cfg: &ApnsCfg) -> Vec<(u64, Target)> {
 }
 
 /// The key file's text, refused unless only its owner can read it.
-fn read_key(path: &str) -> Result<String, String> {
+pub(crate) fn read_key(path: &str) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -786,6 +806,13 @@ fn subject_and_detail(d: &Daemon, key: &str, kind: &str, text: &str) -> (String,
             String::new(),
         );
     }
+    if kind == "release" {
+        // The first line is the shared wording; the rest is the banner's detail.
+        let project = crate::releases::alerts::project_of_key(key)
+            .and_then(|p| d.project(mason_core::ProjectId(p)))
+            .map_or_else(|| "MASON".into(), |p| p.id.clone());
+        return (project, text.lines().next().unwrap_or_default().to_string());
+    }
     if kind == "disk" {
         // The spoken line says how many tasks the full disk is holding, not the whole alert.
         let n = d.broker.disk_held();
@@ -850,6 +877,15 @@ fn record_played(d: &Daemon, rows: &[AnnouncementRow], sound_available: bool, no
         ] {
             if on {
                 record(d, &key, since, c, dl, Ok(()), now);
+                let hook = d
+                    .notify
+                    .after_first_record
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 if delivery == "catchup" {
                     // One announcement stood for the whole history of the alert.
                     record(d, &key, since, c, Delivery::Reminder, Ok(()), now);
@@ -908,23 +944,26 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
             since_ms: a.since,
             acked: a.acked_at.is_some(),
         };
-        let mut rows = d.store.deliveries_for(&a.key, a.since).unwrap_or_default();
-        rows.extend(
-            d.notify
-                .mem()
-                .sent
-                .iter()
-                .filter(|r| r.alert == a.key && r.since == a.since)
-                .cloned(),
-        );
-        let todo = n::due(
-            &settings.routing,
-            &a.kind,
-            st,
-            &attempts(&rows),
-            now,
-            minute,
-        );
+        let due_now = || {
+            let mut rows = d.store.deliveries_for(&a.key, a.since).unwrap_or_default();
+            rows.extend(
+                d.notify
+                    .mem()
+                    .sent
+                    .iter()
+                    .filter(|r| r.alert == a.key && r.since == a.since)
+                    .cloned(),
+            );
+            n::due(
+                &settings.routing,
+                &a.kind,
+                st,
+                &attempts(&rows),
+                now,
+                minute,
+            )
+        };
+        let todo = due_now();
         if todo.is_empty() {
             continue;
         }
@@ -970,6 +1009,12 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
                 record(d, &a.key, a.since, Channel::Speech, delivery, Ok(()), now);
             }
             if sound || speech {
+                // A monitor may have played it since `todo` was read: look again, with no play
+                // half recorded.
+                let _playing = d.notify.playing();
+                let still = due_now();
+                let sound = sound && still.contains(&(Channel::Sound, delivery));
+                let speech = speech && still.contains(&(Channel::Speech, delivery));
                 let key = format!(
                     "alert:{}:{}:{}:{}{}",
                     a.key,
@@ -981,7 +1026,7 @@ pub fn tick_at(d: &Arc<Daemon>, now: u64) {
                 // Queuing is not delivery: it is recorded when a monitor or the daemon plays it.
                 // While the store refuses writes nothing is queued; the same line is queued,
                 // once, when writes work again.
-                if !refused(d) {
+                if (sound || speech) && !refused(d) {
                     let _ = d
                         .store
                         .enqueue_announcement(&key, &a.kind, &line, sound, speech, now);
@@ -1204,6 +1249,7 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
     if d.notify.speaking.swap(true, Ordering::SeqCst) {
         return;
     }
+    let playing = d.notify.playing();
     let taken = d
         .store
         .take_announcements(
@@ -1225,6 +1271,7 @@ fn daemon_speech(d: &Daemon, s: &Settings, now: u64) {
         d.cfg.speech_sound_player.is_some(),
         now,
     );
+    drop(playing);
     let rows = fold_for_speech(d, s, "daemon", taken, now);
     if !rows.iter().any(|r| r.speech) {
         d.notify.speaking.store(false, Ordering::SeqCst);
@@ -1324,8 +1371,12 @@ fn fold_for_speech(
                         "silent" => w.step_runs.get(&StepRunId(id)).map(|r| r.task),
                         _ => None,
                     }
-                })?;
-                w.projects.get(&w.tasks.get(&task)?.project)
+                });
+                match task {
+                    Some(t) => w.projects.get(&w.tasks.get(&t)?.project),
+                    None => crate::releases::alerts::project_of_key(key)
+                        .and_then(|p| w.projects.get(&mason_core::ProjectId(p))),
+                }
             });
             (
                 kind.to_string(),
@@ -1419,6 +1470,9 @@ fn target_of(key: &str, kind: &str, resolve: &dyn Fn(&str, u64) -> Option<u64>) 
     let key = alert.as_ref().map_or(key, |a| a.0.as_str());
     if let Some(t) = task_of_key(key) {
         return format!("mason://task/{t}");
+    }
+    if let Some(target) = crate::releases::alerts::target_of_key(key) {
+        return target;
     }
     if let Some((prefix, rest)) = key.split_once(':') {
         if matches!(prefix, "diagnosis" | "diagnosis-applied" | "silent") {
@@ -1550,6 +1604,7 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
     );
     let me = !muted && speaker.as_deref() == Some(client);
     let mut played: Vec<AnnouncementRow> = vec![];
+    let playing = d.notify.playing();
     let rows = if me {
         catch_up(d, &settings, now);
         let waiting = reminder_alerts(d);
@@ -1593,6 +1648,7 @@ pub fn claim_at(d: &Daemon, client: &str, muted: bool, now: u64) -> Value {
         vec![]
     };
     record_played(d, &played, true, now);
+    drop(playing);
     json!({
         "reaches_without_monitor": settings.reaches_without_monitor(),
         "speaker": me,
@@ -1751,6 +1807,52 @@ mod tests {
         );
     }
 
+    /// Every kind the daemon raises is in `ALERT_KINDS`, so it is routed or named monitor-only.
+    /// The kinds are read from the sources: the second element of an alert tuple, or the kind
+    /// given to `Landing::raise`.
+    #[test]
+    fn every_kind_the_daemon_raises_is_listed() {
+        let tuple = regex::Regex::new(concat!(
+            r#"\(\s*(?:format!\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|"[^"\n]*"\.(?:into|to_string)\(\)"#,
+            r#"|[\w.]+(?:\(\))?),\s*"([A-Za-z0-9_-]+)"\.(?:into|to_string)\(\),"#,
+        ))
+        .unwrap();
+        let raise = regex::Regex::new(
+            r#"\.raise\(\s*[\w.()]+,\s*(?:&?[\w.()]+|"[^"]*"|&format!\([^;]*?\)),\s*"([\w-]+)""#,
+        )
+        .unwrap();
+        let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut kinds = std::collections::BTreeSet::from([
+            crate::releases::alerts::KIND.to_string(),
+            crate::newproject_ready::KIND.to_string(),
+        ]);
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                if !(src.contains("(String, String, String)>") || src.contains(".raise(")) {
+                    continue;
+                }
+                let code = src.split("\n#[cfg(test)]\nmod ").next().unwrap();
+                for found in tuple.captures_iter(code).chain(raise.captures_iter(code)) {
+                    kinds.insert(found[1].to_string());
+                }
+            }
+        }
+        for known in ["failed", "needs_you", "landing", "numbers", "long_wait"] {
+            assert!(kinds.contains(known), "the scan no longer finds `{known}`");
+        }
+        let missing: Vec<&String> = kinds
+            .iter()
+            .filter(|k| !n::ALERT_KINDS.contains(&k.as_str()))
+            .collect();
+        assert!(missing.is_empty(), "not in ALERT_KINDS: {missing:?}");
+    }
+
     #[test]
     fn every_announcement_carries_a_target() {
         for (key, kind, want) in [
@@ -1761,6 +1863,16 @@ mod tests {
             ("testing-pause:3:warn", "notice", "mason://landing"),
             ("alert:provider-x:100:initial:01", "provider_limit", "mason://usage"),
             ("alert:disk:100:initial:01", "disk", "mason://health"),
+            (
+                "alert:landing:2:release:7:100:initial:11",
+                "release",
+                "mason://release/7",
+            ),
+            (
+                "alert:landing:2:release-fix:7:100:initial:11",
+                "release",
+                "mason://release/7",
+            ),
             ("test:5", "info", "mason://health"),
         ] {
             assert_eq!(target_of(key, kind, &no_task), want, "{key}");

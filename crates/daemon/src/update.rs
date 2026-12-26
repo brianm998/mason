@@ -258,16 +258,21 @@ impl UpdateCfg {
     }
 }
 
-/// True when this `masond` was installed from a package: it is not inside a cargo `target`
+/// True when this `masond` was installed from a package: it is not inside a cargo build
 /// directory (a source build, whose updates build from source). A daemon that runs from
 /// `runtimes/<version>/` of a packaged install is packaged too.
 pub fn is_packaged() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    !exe.ancestors().any(|a| {
-        a.file_name().is_some_and(|n| n == "target")
-            && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+    std::env::current_exe().is_ok_and(|exe| !in_build_dir(&exe))
+}
+
+/// Is `exe` in a cargo build directory: a workspace's `target`, or one of any other name
+/// (`--target-dir`), which cargo marks with `.rustc_info.json`? Taken for packaged, every daemon
+/// a test starts from such a directory asked GitHub for the newest release.
+fn in_build_dir(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|a| {
+        a.join(".rustc_info.json").is_file()
+            || (a.file_name().is_some_and(|n| n == "target")
+                && a.parent().is_some_and(|p| p.join("Cargo.toml").is_file()))
     })
 }
 
@@ -5671,6 +5676,23 @@ mod tests {
         assert!(!update_promoted(false, Duration::ZERO, max));
         assert!(!update_promoted(false, Duration::from_secs(1799), max));
         assert!(update_promoted(false, Duration::from_secs(1800), max));
+    }
+
+    #[test]
+    fn a_build_directory_of_any_name_is_not_a_packaged_install() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = |dir: &str| {
+            let d = t.path().join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            d.join("masond")
+        };
+        let (own, named) = (exe("src/target/debug"), exe("cache/mason-b1/debug/deps"));
+        let installed = exe("data/runtimes/1.2.3");
+        std::fs::write(t.path().join("src/Cargo.toml"), "").unwrap();
+        std::fs::write(t.path().join("cache/mason-b1/.rustc_info.json"), "{}").unwrap();
+        assert!(in_build_dir(&own));
+        assert!(in_build_dir(&named), "a --target-dir of another name");
+        assert!(!in_build_dir(&installed));
     }
 
     #[test]

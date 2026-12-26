@@ -179,6 +179,10 @@ pub struct BaseRedWait {
     pub at_ms: u64,
 }
 
+/// The most runs [`Store::record_first_run`] keeps of each kind, and so the largest
+/// `[nodes] red_window`.
+pub const FIRST_RUNS_KEPT: i64 = 50;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredEvent {
     pub seq: u64,
@@ -440,6 +444,21 @@ pub struct HeldBackRow {
     pub mates: String,
 }
 
+/// How one post-land run ended (#3878).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostlandRun {
+    pub project: String,
+    /// The ids of the batches it ran for, comma separated; empty for an outside push.
+    pub batches: String,
+    pub tip: String,
+    /// `range`, `owed`, `tier` or `outside`.
+    pub kind: String,
+    /// `green`, `red`, `unfinished` or `no_result`.
+    pub outcome: String,
+    pub detail: String,
+    pub at_ms: u64,
+}
+
 /// One entry of a batch into a landing step (`mason_core::landing_step`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchStepRow {
@@ -450,7 +469,8 @@ pub struct BatchStepRow {
     pub entered_at: u64,
     /// `None` while the step is open.
     pub left_at: Option<u64>,
-    /// `done`, `failed`, `interrupted`, `skipped`; for `ended`, how the batch ended.
+    /// `done`, `failed`, `interrupted`, `skipped`; for `post_land`, how the run ended
+    /// (`green`, `red`, `unfinished`, `no_result`); for `ended`, how the batch ended.
     pub outcome: String,
 }
 
@@ -2682,6 +2702,72 @@ impl Store {
         })
     }
 
+    /// How one run of `suite` on `host` ended (#3877): `outcome` 0 green, 1 red then passed on
+    /// rerun, 2 red. `first` is false for a rerun, bisect half or base run. The newest
+    /// [`FIRST_RUNS_KEPT`] of each kind are kept per project, suite and host.
+    pub fn record_first_run(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+        outcome: u8,
+        first: bool,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO first_runs(project, suite, host, outcome, first, at_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![p, s, h, i64::from(outcome), i64::from(first), now_ms as i64],
+            )?;
+            c.execute(
+                "DELETE FROM first_runs WHERE project = ?1 AND suite = ?2 AND host = ?3 \
+                 AND first = ?4 AND rowid NOT IN (SELECT rowid FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 AND first = ?4 \
+                 ORDER BY at_ms DESC, rowid DESC LIMIT ?5)",
+                params![p, s, h, i64::from(first), FIRST_RUNS_KEPT],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The kept runs of `suite` on `host` as `(outcome, first, at_ms)`, newest first (#3877).
+    pub fn first_runs(
+        &self,
+        project: &str,
+        suite: &str,
+        host: &str,
+    ) -> Result<Vec<(u8, bool, u64)>, StoreError> {
+        let (p, s, h) = (project.to_string(), suite.to_string(), host.to_string());
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT outcome, first, at_ms FROM first_runs \
+                 WHERE project = ?1 AND suite = ?2 AND host = ?3 ORDER BY at_ms DESC, rowid DESC",
+            )?;
+            let rows = st.query_map(params![p, s, h], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.clamp(0, 2) as u8,
+                    r.get::<_, i64>(1)? != 0,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The `(project, suite, host)` of every first run kept (#3877).
+    pub fn first_run_keys(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT project, suite, host FROM first_runs WHERE first = 1 \
+                 ORDER BY project, suite, host",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
     /// [`Store::record_placement_time`] with the number of tests the run picked (0: the whole
     /// suite, or not known) (#3010).
     #[allow(clippy::too_many_arguments)]
@@ -3141,6 +3227,34 @@ impl Store {
             )?;
             let rows = q.query_map(params![p, t], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
+    /// definition or host, that no red row of the same tree and test is as new as (task 3818).
+    pub fn green_rows_of(
+        &self,
+        project: &str,
+        tests: &[String],
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        if tests.is_empty() {
+            return Ok(vec![]);
+        }
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.read(move |c| {
+            let marks = vec!["?"; t.len()].join(",");
+            let mut q = c.prepare(&format!(
+                "SELECT DISTINCT g.tree, g.test FROM test_greens g \
+                 WHERE g.project = ? AND g.test IN ({marks}) AND NOT EXISTS \
+                   (SELECT 1 FROM test_reds r WHERE r.project = g.project AND r.tree = g.tree \
+                    AND (r.test = g.test OR substr(r.test, 1, length(g.test) + 2) = g.test || ' (') \
+                    AND r.at_ms >= g.at_ms)"
+            ))?;
+            let args = std::iter::once(&p).chain(t.iter());
+            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((r.get(0)?, r.get(1)?))
             })?;
             rows.collect()
         })
@@ -4530,6 +4644,58 @@ impl Store {
         })
     }
 
+    /// Record how one post-land run ended (#3878).
+    pub fn add_postland_run(&self, run: &PostlandRun) -> Result<(), StoreError> {
+        let r = run.clone();
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO postland_runs(project, batches, tip, kind, outcome, detail, at_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    r.project,
+                    r.batches,
+                    r.tip,
+                    r.kind,
+                    r.outcome,
+                    r.detail,
+                    r.at_ms as i64
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// The post-land runs recorded in `[from, to)`, of one project or all, oldest first.
+    pub fn postland_runs(
+        &self,
+        project: Option<&str>,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<PostlandRun>, StoreError> {
+        let p = project.map(String::from);
+        let clamp = |t: u64| i64::try_from(t).unwrap_or(i64::MAX);
+        let (from, to) = (clamp(from), clamp(to));
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT project, batches, tip, kind, outcome, detail, at_ms FROM postland_runs
+                 WHERE (?1 IS NULL OR project = ?1) AND at_ms >= ?2 AND at_ms < ?3
+                 ORDER BY rowid",
+            )?;
+            let rows = q.query_map(params![p, from, to], |r| {
+                Ok(PostlandRun {
+                    project: r.get(0)?,
+                    batches: r.get(1)?,
+                    tip: r.get(2)?,
+                    kind: r.get(3)?,
+                    outcome: r.get(4)?,
+                    detail: r.get(5)?,
+                    at_ms: r.get::<_, i64>(6)? as u64,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     /// A landing waits for its post-land run (#3012).
     pub fn add_postland_pending(
         &self,
@@ -5903,6 +6069,31 @@ impl Store {
                 })
             })?;
             rows.collect()
+        })
+    }
+
+    /// Read and rewrite one `meta` value on the writer, so two callers cannot miss each
+    /// other's change. `None` from `edit` leaves the value as it is.
+    pub fn edit_meta(
+        &self,
+        key: &str,
+        edit: impl FnOnce(Option<String>) -> Option<String> + Send + 'static,
+    ) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.write(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let old: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(new) = edit(old) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)",
+                    params![key, new],
+                )?;
+            }
+            tx.commit()
         })
     }
 
@@ -7659,6 +7850,31 @@ impl Store {
         })
     }
 
+    /// [`Store::set_reported_model`] for a run with more than one session at once: the newest
+    /// row of `provider` that was asked for `model` and `effort`.
+    pub fn set_reported_model_of(
+        &self,
+        run: u64,
+        provider: &str,
+        model: &str,
+        effort: &str,
+        reported: &str,
+    ) -> Result<(), StoreError> {
+        let provider = provider.to_string();
+        let model = model.to_string();
+        let effort = effort.to_string();
+        let reported = reported.to_string();
+        self.write(move |c| {
+            c.execute(
+                "UPDATE step_launches SET reported_model = ?5 WHERE run = ?1 AND seq = \
+                 (SELECT MAX(seq) FROM step_launches WHERE run = ?1 AND provider = ?2 \
+                 AND model = ?3 AND effort = ?4)",
+                params![run as i64, provider, model, effort, reported],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record a lost step host (once per host id; a repeat replaces the earlier row).
     pub fn record_host_loss(&self, row: HostLossRow) -> Result<(), StoreError> {
         self.write(move |c| {
@@ -8751,6 +8967,38 @@ impl Store {
             )
             .map(|_| ())
         })
+    }
+
+    /// Replace a wrong landed commit `old` of a debt by `commit` (empty: not known). With
+    /// `reopen`, a paid debt that was not closed as moot is opened again in the same write, with
+    /// that text as its `last_result`. `false`: the debt no longer holds `old`.
+    pub fn correct_debt_landed(
+        &self,
+        id: u64,
+        old: &str,
+        commit: &str,
+        reopen: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let (old, commit) = (old.to_string(), commit.to_string());
+        let why = reopen.map(str::to_string);
+        let changed = self.write(move |c| {
+            let n = c.execute(
+                "UPDATE debts SET landed = ?3 WHERE id = ?1 AND landed = ?2",
+                params![id as i64, old, commit],
+            )?;
+            if let Some(why) = why.filter(|_| n > 0) {
+                c.execute(
+                    "UPDATE debts SET status = 'open', paid_at = 0, how = '', last_result = ?2
+                     WHERE id = ?1 AND status = 'paid' AND last_result != 'moot'",
+                    params![id as i64, why],
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if changed && reopen.is_some() {
+            self.debts_changed();
+        }
+        Ok(changed)
     }
 
     /// A run tried an open debt and its suite was red.

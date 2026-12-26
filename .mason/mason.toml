@@ -197,8 +197,8 @@ level = "check"
 uses = { test-suite = 1 }
 
 # The Android module's unit tests (#2865), as .github/workflows/android.yml runs them: before this no MASON
-# suite built the module. Needs the Android SDK (ANDROID_HOME), so it runs on GitHub's ubuntu runner; the
-# per-class JUnit XML files are joined as compose-clients joins them and Gradle's exit status is kept.
+# suite built the module. Needs Gradle and the Android SDK (ANDROID_HOME, JAVA_HOME), which the coordinator
+# has; the per-class JUnit XML files are joined as compose-clients joins them and Gradle's exit status is kept.
 [suite.android-unit]
 ci_jobs = ["monitor-android"]
 command = '''cd clients/compose && gradle --no-daemon -Pmason.android=true :android:cleanTestDebugUnitTest :android:testDebugUnitTest --console=plain; rc=$?; mkdir -p build; { echo '<testsuites>'; for f in android/build/test-results/testDebugUnitTest/TEST-*.xml; do [ -f "$f" ] && sed '1{/^<?xml/d;}' "$f"; done; echo '</testsuites>'; } > build/mason-test-results-android.xml; exit $rc'''
@@ -206,7 +206,7 @@ parser = "junit"
 results_file = "clients/compose/build/mason-test-results-android.xml"
 min_tests = 1
 level = "unit"
-runs_on = "ubuntu-latest"
+needs = ["env:ANDROID_HOME"]
 uses = { test-suite = 1 }
 
 # The iOS app's unit bundle (#2865): `make ios-test` is a host-less XCTest bundle on a simulator (no UI test,

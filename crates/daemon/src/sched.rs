@@ -1243,6 +1243,16 @@ impl Giver {
         units
     }
 
+    /// Whether the lease holds a slot of this machine now.
+    pub fn holds_local_slot(&self) -> bool {
+        self.b.lease_holds_local_slot(self.id)
+    }
+
+    /// Whether the lease still holds a unit of node resource `res`.
+    pub fn holds_node_unit(&self, res: &str) -> bool {
+        self.b.lease_node_units(self.id).contains_key(res)
+    }
+
     /// Whether the lease still holds anything.
     pub fn is_held(&self) -> bool {
         self.b.lease_holds(self.id)
@@ -5602,10 +5612,23 @@ impl Broker {
             .unwrap_or_default()
     }
 
+    /// Whether lease `id` holds a slot of this machine now.
+    pub fn lease_holds_local_slot(&self, id: u64) -> bool {
+        lock(&self.st).ledger.holder(id).is_some_and(|h| {
+            h.needs.exclusive
+                || h.needs
+                    .amounts
+                    .iter()
+                    .any(|(k, n)| *n > 0 && is_local_slot(k))
+        })
+    }
+
     /// Every lease holding units of `resource` (a node's), oldest first: lease, task, label,
     /// units and when it was granted (#2523).
     pub fn resource_holders(&self, resource: &str) -> Vec<ResourceHolder> {
         let st = lock(&self.st);
+        // A task's own lease is kept by task, any other in `lease_tasks`.
+        let own: HashMap<u64, TaskId> = st.by_task.iter().map(|(t, id)| (*id, *t)).collect();
         let mut v: Vec<ResourceHolder> = st
             .ledger
             .snapshot()
@@ -5615,7 +5638,7 @@ impl Broker {
                 let units = h.needs.amounts.get(resource).copied().filter(|n| *n > 0)?;
                 Some(ResourceHolder {
                     id: h.id,
-                    task: st.lease_tasks.get(&h.id).copied(),
+                    task: st.lease_tasks.get(&h.id).or_else(|| own.get(&h.id)).copied(),
                     label: h.label.clone(),
                     units,
                     since_ms: h.since,
@@ -8120,6 +8143,30 @@ pub(crate) mod tests {
         let (name, lease) = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(name, "c");
         assert!(lease.node().is_none() && !lease.units().is_empty());
+    }
+
+    #[test]
+    fn a_giver_says_whether_its_lease_holds_a_slot_of_this_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = runner_broker(dir.path(), 1, 1, 0);
+        let take = |id: u64, needs: Needs| {
+            b.acquire(
+                TaskId(id),
+                "step",
+                Rank::new(false, 3, 2, id, id, false),
+                needs,
+                &|| true,
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let here = take(1, Needs::of(&[("compile", 1)]));
+        let runner = take(2, Needs::of(&[("gha", 1)]));
+        assert!(here.giver().holds_local_slot());
+        assert!(!runner.giver().holds_local_slot());
+        let giver = here.giver();
+        drop(here);
+        assert!(!giver.holds_local_slot(), "given back");
     }
 
     /// A check that gave its unit back and asks again keeps its rank (#1273): it goes behind a

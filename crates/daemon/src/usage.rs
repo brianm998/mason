@@ -216,7 +216,7 @@ fn store_part(
         project: who.project.into(),
         step: who.step.into(),
         account: who.account.into(),
-        model: who.model.map(String::from),
+        model: crate::provider_stats::own_model(who.adapter, who.model).map(String::from),
         input: t.input,
         output: t.output,
         cache_read: t.cache_read,

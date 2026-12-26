@@ -137,6 +137,12 @@ fn a_project_set_to_favor_remote_with_a_local_fallback_still_stays_off_this_mac(
     // Without the switch this project falls back to this Mac.
     let site = mason_daemon::remote::site_for(&d, "scratch", &s.repo).expect("a remote project");
     assert!(site.fallback_local);
+    assert!(!site.default_label_free);
+    // `favor-local` takes a run back too, whatever the project's default runner label (#3971).
+    mason_daemon::place::set_project_mode(&d, "scratch", mason_daemon::place::Mode::FavorLocal)
+        .unwrap();
+    let site = mason_daemon::remote::site_for(&d, "scratch", &s.repo).unwrap();
+    assert!(site.fallback_local && site.default_label_free);
     mason_daemon::place::set_global(&d, mason_daemon::place::Mode::Local, "test").unwrap();
     coordinator(&s);
     wait_for("the switch to be read", 30, || {

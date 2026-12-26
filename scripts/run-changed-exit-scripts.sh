@@ -10,6 +10,14 @@
 # that selects no script prints `NONE`, which the suite's pass_regex does not match: the run
 # executed nothing, so it proves nothing and the daemon records the suite as not selected (#2374).
 #
+# Order: the scripts start in the order the selection names them (the daemon writes the change's own
+# first), so a budget cut falls on the last ones it cares about.
+#
+# Side by side (#3879): MASON_EXIT_JOBS=N (default 1) runs up to N scripts at a time; each prints its
+# lines when it ends. A script with the line `# mason: alone` cannot share the machine or the checkout:
+# it starts when nothing else runs, and nothing starts until it ends. With N over 1 the run also
+# prints `exit-scripts: side by side: at most N at a time, M ran together`.
+#
 # Time budget: MASON_RUN_BUDGET_S (set by the daemon to the run's limit, counted from when the
 # command starts) is the time this run has. Before each script the runner checks what is left
 # (budget, minus the time used, minus a margin of MASON_RUN_BUDGET_MARGIN_S, default 120); a script
@@ -69,12 +77,17 @@ cpu=$(mktemp); echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$cpu.cfg"; expo
 # A changed repetition script (s80, s99, s169, ...) proves a test stable by repeating it; once is
 # enough to prove the edit still runs, and the full count would outlast the step (s668).
 export MASON_EXIT_REPEAT=${MASON_EXIT_REPEAT:-1}
-log=$(mktemp)
 # A `cargo test` that runs no test fails its script (decision 2657): a shim first on PATH.
 shimdir=$(mktemp -d)
-trap 'rm -f "$cpu" "$cpu.cfg" "$log"; rm -rf "$shimdir"' EXIT
+# Each started script's output and result, by its number in the run.
+jobdir=$(mktemp -d)
+trap 'rm -f "$cpu" "$cpu.cfg"; rm -rf "$shimdir" "$jobdir"' EXIT
 real_cargo=$(command -v cargo)
 if [ -n "$real_cargo" ] && bash "$here/cargo-only.sh" shim "$shimdir"; then
+  # Inside another runner `cargo` is that runner's shim, which is not the real cargo.
+  if bash "$here/cargo-only.sh" is-shim "$real_cargo"; then
+    real_cargo=$(bash "$here/cargo-only.sh" real-cargo)
+  fi
   export MASON_REAL_CARGO=$real_cargo PATH="$shimdir:$PATH"
 fi
 # MASON_CARGO_RUN_LOG (decision 2751): the libtest lines of a cargo-workspace run on this very tree.
@@ -125,7 +138,12 @@ if [ -n "${MASON_EXIT_SHARD:-}" ]; then
     runnable="$runnable $s"
   done
   mine=$(MASON_EXIT_PLAN=1 MASON_EXIT_SELECTED="$runnable" bash "$here/run-exit-scripts.sh") || { echo "FAIL exit-shard-plan"; exit 1; }
-  selected=$(printf '%s\n' "$mine" | tr '\n' ' ')
+  # The plan is in name order; the shard runs its scripts in the selection's order.
+  mine=" $(printf '%s\n' "$mine" | tr '\n' ' ') "
+  selected=
+  for s in $runnable; do
+    case "$mine" in *" $s "*) selected="$selected $s" ;; esac
+  done
 fi
 # Read here and not passed on: a script that drives this runner itself is not in the agent's check.
 in_check=${MASON_EXIT_IN_CHECK:-}
@@ -178,6 +196,72 @@ unset MASON_CARGO_ONLY_PASSED MASON_CARGO_ONLY_EXTRAS MASON_CARGO_ONLY_DEFER
 answered=0
 passed=0; failed=0; notrun=0; out_of_time=0
 left=
+jobs=${MASON_EXIT_JOBS:-1}
+case "$jobs" in ''|*[!0-9]*) jobs=1 ;; esac
+[ "$jobs" -ge 1 ] || jobs=1
+# This run's own setting: a script that drives this runner itself stays one at a time.
+unset MASON_EXIT_JOBS
+# The scripts in flight, by number; j_* hold what settling each one needs.
+flying=; inflight=0; peak=0
+j_pid=(); j_id=(); j_this=(); j_ckey=(); j_rkey=()
+# run_one NUMBER SCRIPT SECONDS: runs it and leaves `rc killed seconds` in $jobdir/NUMBER.rc.
+run_one() {
+  local i=$1 s=$2 rc=0 t0=$SECONDS out="$jobdir/$1.log"
+  run_limited "$s" "$3" "$out" || rc=$?
+  # The cargo test lines moved to docs/exit-scripts/cargo-manifest.txt (#2882) are part of the script's
+  # verdict: each row must match a passing test of the cargo run (or runs once, with no log).
+  if [ "$rc" -eq 0 ]; then
+    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest "$s" >> "$out" 2>&1 || rc=1
+  fi
+  printf '%s %s %s\n' "$rc" "$killed" "$((SECONDS - t0))" > "$jobdir/$i.rc"
+}
+# settle NUMBER: prints the verdict of a script that ended and counts it.
+settle() {
+  local i=$1 rc=1 cut=0 secs=0 id this ckey rkey out="$jobdir/$1.log"
+  id=${j_id[i]}; this=${j_this[i]}; ckey=${j_ckey[i]}; rkey=${j_rkey[i]}
+  if [ -s "$jobdir/$i.rc" ]; then read -r rc cut secs < "$jobdir/$i.rc"; fi
+  # The measured time of a finished run, read by scripts/record-exit-weights.sh (#1277).
+  echo "MASON-EXIT-TIME $id $secs"
+  if [ "$rc" -eq 0 ]; then
+    echo "PASS $id"
+    passed=$((passed + 1))
+    if [ -n "$ckey" ]; then : > "$ckey" 2>/dev/null; fi
+    if [ -n "$rkey" ]; then echo "MASON-EXIT-KEY $rkey"; fi
+    return
+  fi
+  if [ "$cut" -eq 1 ] && [ "$in_check" = 1 ] && [ "$this" = "$limit" ]; then
+    echo "NOT RUN $id (over $this s, too slow for a check)"
+    tail -n 30 "$out" | sed 's/^/    | /'
+    notrun=$((notrun + 1))
+    return
+  fi
+  if [ "$cut" -eq 1 ] && [ "$this" != "$limit" ]; then
+    echo "FAIL $id (not run: out of time; cut at the run's time budget after $this s; run the check again to continue)"
+    tail -n 30 "$out" | sed 's/^/    | /'
+    notrun=$((notrun + 1))
+    fail=1
+    return
+  fi
+  if [ "$rc" -eq 124 ]; then echo "FAIL $id (over $this s)"; else echo "FAIL $id"; fi
+  tail -n 30 "$out" | sed 's/^/    | /'
+  failed=$((failed + 1))
+  fail=1
+}
+# Waits for one of the scripts in flight to end and settles it (bash 3.2 has no `wait -n`).
+reap_one() {
+  local i ended= still=
+  while [ -z "$ended" ]; do
+    for i in $flying; do
+      if [ -s "$jobdir/$i.rc" ] || ! kill -0 "${j_pid[i]}" 2>/dev/null; then ended=$i; break; fi
+    done
+    [ -n "$ended" ] || sleep 0.2
+  done
+  wait "${j_pid[ended]}" 2>/dev/null
+  for i in $flying; do [ "$i" = "$ended" ] || still="$still $i"; done
+  flying=$still
+  inflight=$((inflight - 1))
+  settle "$ended"
+}
 for s in $selected; do
   case "$s" in
     *-real.sh|*-manual.sh) continue ;;
@@ -225,6 +309,13 @@ for s in $selected; do
       continue
     fi
   fi
+  # Wait for room first: what is left of the budget is read when the script starts.
+  alone=0
+  if [ "$jobs" -gt 1 ] && grep -qxF '# mason: alone' "$s"; then
+    alone=1
+    while [ "$inflight" -gt 0 ]; do reap_one; done
+  fi
+  while [ "$inflight" -ge "$jobs" ]; do reap_one; done
   this=$limit
   if [ -n "$budget" ]; then
     left=$((budget - SECONDS - margin))
@@ -238,41 +329,20 @@ for s in $selected; do
     # The script gets at most what is left, so this runner ends before the daemon's kill.
     if ! [ "$this" -gt 0 ] 2>/dev/null || [ "$left" -lt "$this" ]; then this=$left; fi
   fi
-  rc=0
-  t0=$SECONDS
-  run_limited "$s" "$this" "$log" || rc=$?
-  # The cargo test lines moved to docs/exit-scripts/cargo-manifest.txt (#2882) are part of the script's
-  # verdict: each row must match a passing test of the cargo run (or runs once, with no log).
-  if [ "$rc" -eq 0 ]; then
-    MASON_CARGO_ONLY_RUN_LOG=$run_log bash "$here/cargo-only.sh" manifest "$s" >> "$log" 2>&1 || rc=1
-  fi
-  # The measured time of a finished run, read by scripts/record-exit-weights.sh (#1277).
-  echo "MASON-EXIT-TIME $id $((SECONDS - t0))"
-  if [ "$rc" -eq 0 ]; then
-    echo "PASS $id"
-    passed=$((passed + 1))
-    if [ -n "$ckey" ]; then : > "$ckey" 2>/dev/null || true; fi
-    if [ -n "$rkey" ]; then echo "MASON-EXIT-KEY $rkey"; fi
+  j_id[n]=$id; j_this[n]=$this; j_ckey[n]=$ckey; j_rkey[n]=$rkey
+  if [ "$jobs" -eq 1 ] || [ "$alone" -eq 1 ]; then
+    [ "$peak" -gt 0 ] || peak=1
+    run_one "$n" "$s" "$this"
+    settle "$n"
   else
-    if [ "$killed" -eq 1 ] && [ "$in_check" = 1 ] && [ "$this" = "$limit" ]; then
-      echo "NOT RUN $id (over $this s, too slow for a check)"
-      tail -n 30 "$log" | sed 's/^/    | /'
-      notrun=$((notrun + 1))
-      continue
-    fi
-    if [ "$killed" -eq 1 ] && [ "$this" != "$limit" ]; then
-      echo "FAIL $id (not run: out of time; cut at the run's time budget after $this s; run the check again to continue)"
-      tail -n 30 "$log" | sed 's/^/    | /'
-      notrun=$((notrun + 1))
-      fail=1
-      continue
-    fi
-    if [ "$rc" -eq 124 ]; then echo "FAIL $id (over $this s)"; else echo "FAIL $id"; fi
-    tail -n 30 "$log" | sed 's/^/    | /'
-    failed=$((failed + 1))
-    fail=1
+    ( trap - EXIT; run_one "$n" "$s" "$this" ) &
+    j_pid[n]=$!
+    flying="$flying $n"
+    inflight=$((inflight + 1))
+    [ "$inflight" -le "$peak" ] || peak=$inflight
   fi
 done
+while [ "$inflight" -gt 0 ]; do reap_one; done
 if [ "$n" -eq 0 ]; then
   echo "NONE"
 elif [ -n "$run_log" ]; then
@@ -292,6 +362,9 @@ if [ -n "$shim_count" ]; then
   if [ "${shim_n:-0}" -gt 0 ]; then
     echo "exit-scripts: $shim_n cargo line(s) answered from the cargo-workspace run by the shim"
   fi
+fi
+if [ "$jobs" -gt 1 ]; then
+  echo "exit-scripts: side by side: at most $jobs at a time, $peak ran together"
 fi
 if [ -n "$budget" ]; then
   echo "exit-scripts: $passed passed, $failed failed, $notrun not run (time budget $budget s)"

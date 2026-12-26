@@ -141,7 +141,9 @@ fn the_backlog_triage_marks_debts_whose_tests_are_gone_moot() {
         .add_debt(9, "scratch", "suite:checks", "old", "brian", false, 0)
         .unwrap();
     let t = suites::triage_backlog(&d);
-    assert_eq!(t.moot, vec![gone]);
+    // The daemon's own startup triage may have closed `gone` first, leaving this call nothing
+    // to moot; the row below is closed as moot whichever pass did it.
+    assert!(t.moot.iter().all(|m| *m == gone), "{:?}", t.moot);
     let r = row(&d, gone);
     assert_eq!(r.status, "paid");
     assert!(r.how.starts_with("moot:"), "{}", r.how);

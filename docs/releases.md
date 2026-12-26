@@ -80,7 +80,7 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 
 | Step | What it does | Failure | Outcome | Tag and draft |
 |------|--------------|---------|---------|---------------|
-| `releasable` | checks the train names no public destination and every secret it lists exists | public destination, secret missing | `failed-before-upload` | none exist yet; number spent |
+| `releasable` | checks the train names no public destination, every secret it lists exists, and (GitHub Actions) the names of `[release.steps]` are in the workflows of the base commit | public destination, secret missing, no name mapped to `draft` or to one destination in the workflows | `failed-before-upload` | none exist yet; number spent |
 | `gate` | requires the base not red, the local base equal to the remote's, no build of the train running, and green CI on the sha (an owner override is logged with its reason) | any of them | `failed-before-upload` | none exist yet; number spent |
 | `version` | decides the version, allocates the build number | rule cannot decide | `failed-before-upload` | none exist yet; number spent |
 | `bump` | edits version and build files and lands the commit on the base (skipped on `tag-only`); a build whose files already hold its values makes no commit and the tag goes on the base | edit fails, the base moved first | `failed-before-upload` | removed (if created) |
@@ -89,9 +89,19 @@ A build run goes through eight steps, in order: `releasable`, `gate`, `version`,
 | `build` | same | a job fails after an upload started | `failed-after-upload` | stay, draft failed |
 | `destinations` | uploads to private destinations | upload fails or is attempted | `failed-after-upload` | stay, draft failed |
 | `destinations` | same | result not seen in time | `unconfirmed` | stay |
-| `draft` | confirms the draft MASON created at `push` is there and complete | draft gone or incomplete | `failed-after-upload` | stay, draft failed |
+| `draft` | confirms the draft MASON created at `push` is there and complete; when no job or step mapped to `draft` was seen at all, the reason names the mapping and the jobs that ran | draft gone or incomplete | `failed-after-upload` | stay, draft failed |
 
 Any step: the owner cancels, giving `cancelled`.
+
+The name check of `releasable` (task 3857) reads job ids, job `name:` and step `name:` values of
+the train's workflows. The refusal names the missing names, the registration file and the
+workflow's job names; `mason project reload` applies the correction. A missing name of any other
+step, or a second name for a step that has one, is a line in the build's notes. Nothing is refused
+on a doubt: `${{ }}` in a name stands for any text, a matrix job may carry its values, a mapped
+`<caller> / <job>` is accepted for a job that calls a reusable workflow, and a workflow that
+cannot be read or understood (or calls a reusable workflow of another repository) is logged and
+not judged. After a `draft` failure for an unseen name, correct the mapping and run
+`mason release retry <id>`: it looks at the draft again without rebuilding.
 
 ### The runner
 
@@ -106,21 +116,39 @@ outcome, retry choice, resume point, lock key) are `crates/releases/src/release_
   never latest, idempotent by tag) before it pushes the tag. A rate limit on it is waited out,
   up to `[train.ci_wait] max_minutes`.
 - The gate waits, up to `[train.ci_wait] max_minutes`, while CI is running, being rerun or not
-  yet started, and while a rate limit or an outage keeps it from being read.
+  yet started, and while a rate limit or an outage keeps it from being read. An owner cancel ends
+  it (and the wait for the draft) within seconds: the build is `cancelled`, and a cancel seen
+  before the tag is pushed stops it with nothing bumped or tagged, a landed bump reverted.
 - Cleanup: `failed-before-upload` deletes the tag and the draft and reverts the bump;
   `failed-after-upload` keeps all three and marks the draft failed. Nothing is decided while a
   run may still be going: a pushed tag whose run is not known to have ended is `unconfirmed`.
 - Retry: after `failed-after-upload`, the failed jobs run again into the same tag and draft
   when the provider can; otherwise, and always after `failed-before-upload`, a new build of
-  the same version with the next build number. A pushed tag is never moved.
+  the same version with the next build number. A pushed tag is never moved. "Cannot" means the
+  provider answers that it never will (an invalid request, or the run is gone); the new build's
+  trigger then reads `retry: <why>`. A rate limit, an outage or a refused credential changes
+  nothing: the retry is refused with the reason (and the wait, when known) and can be asked
+  again. The provider is asked before the reply, whose mode is `rerun`, `recheck` (no job had
+  failed, so only the run and the draft are looked at again) or `new-build`. When one workflow's
+  rerun is accepted and a later one refused, the accepted run is followed and the reply names
+  the other.
 - Jobs that never got a GitHub runner (task 3734): when a run ends and every job that did not
   succeed or skip was never taken by a runner (no steps, and GitHub's annotation says it was
-  not acquired), MASON runs the failed jobs again, at most twice per run (GitHub's attempt
-  number), five minutes before the second. The job `[release.steps]` maps to `draft` (by job
-  name) may have failed beside them, since it lacks their assets: it is rerun with them
+  not acquired), MASON runs the failed jobs again. The job `[release.steps]` maps to `draft` (by
+  job name) may have failed beside them, since it lacks their assets: it is rerun with them
   (task 3806), unless a destination upload ran in the same run. Any other job that ran a step
-  is not rerun by itself, nor is a build the owner cancelled. When the reruns are used up the reason names the jobs, and no
-  release-fix task is filed.
+  is not rerun by itself, nor is a build the owner cancelled.
+- It keeps asking for `[train.runner_wait] max_minutes` from the first such end (task 3822;
+  default 720, range 0 to 1440, 0 asks for no rerun): at once, then after pauses of 5, 10, 20
+  and then 30 minutes each. No rerun is asked for when its pause would end after the window; an
+  attempt asked for inside it is followed to its end. An owner retry starts a new window, a
+  daemon restart does not, and an owner cancel takes effect during a pause. While it waits the
+  build is running, and its note, its `build` step and `mason release show` read
+  `Waiting for a GitHub runner: iOS App (attempt 4, until 14:10)`. It holds its release lock, so
+  another build of the train (or of a train bumping the same branch) is refused with "build in
+  progress"; landings are not held. When the window closes the reason reads
+  `iOS App never got a runner in 12 h, 9 attempts`, and no release-fix task is filed. A rerun
+  GitHub refuses ends the build with that reason.
 
 ### Assets, the visibility watcher and cleanup (task 1696)
 

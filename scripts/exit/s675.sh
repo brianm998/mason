@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
+# mason: alone
 # s675 exit test: a daemon test killed with SIGKILL while its blocking world runs leaves no
 # step host, no test masond and no /tmp/ms* root once another test of the binary has started.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+# The cargo shim (decision 2751) answers a `cargo test` from the cargo-workspace log without running
+# it. This one watches and kills a running test, so this script's tests must really run.
+unset MASON_CARGO_SHIM_LOG
 before=$(mktemp /tmp/s675-before.XXXXXX)
 out=$(mktemp /tmp/s675-out.XXXXXX)
 trap 'rm -f "$before" "$out"' EXIT

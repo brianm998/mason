@@ -1134,9 +1134,7 @@ fn remote_check(
         &spec.holds,
         false,
     )?;
-    if place.is_some_and(|(_, s)| s.github_only) {
-        site = site.never_here();
-    }
+    site = site.for_suite(place.map(|(_, s)| s));
     // A check no runner picks up moves to a node with room (#3155), as a test step's run does.
     site.node_move = crate::nodes::queued_check_move(
         d,
@@ -1427,6 +1425,9 @@ fn node_check(
         Err(rm::Fail::Environmental(why)) => {
             // Jobs of it still out are cancelled: the check is run somewhere else.
             crate::node_exec::drop_jobs(d, &spec.log_dir, id);
+            if grant.give_node() {
+                tracing::info!(check = %id, node = %nid, "the node did not take the check: its unit goes back");
+            }
             if crate::place::coordinator_only(d) {
                 tracing::warn!(check = %id, "{why}; waiting for a node or GitHub: {}", crate::place::COORDINATES);
             } else {
@@ -1521,16 +1522,31 @@ pub(crate) fn execute_on_node(
     // it holds a unit for each shard that runs at once, as many as the broker has free (the
     // others wait their turn on the node).
     let res = crate::nodes::resource(nid);
-    // The grant owns a lease of this node's unit (`Grant::units` lists runner units only).
-    let holds_node = grant.is_some_and(|g| g.node().as_deref() == Some(nid));
+    let owner = spec
+        .place
+        .as_ref()
+        .and_then(|(t, _)| *t)
+        .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
+    // A run that reaches a node after its grant gave a unit back (a node refused it, GitHub gave
+    // it back) takes a new one (#3887).
+    if let Some(g) = grant.filter(|g| !g.holds_node_unit(&res)) {
+        if let Some(l) = crate::remote::take_node_units_up_to(
+            d,
+            project,
+            owner,
+            &res,
+            1,
+            &format!("{} (on the node)", spec.label),
+        ) {
+            g.add_node_unit(l);
+        }
+    }
+    // The grant holds this node's unit, itself or through the step's lease (`Grant::units`
+    // lists runner units only).
+    let holds_node = grant.is_some_and(|g| g.holds_node_unit(&res));
     let extra: std::cell::RefCell<Vec<crate::sched::Lease>> = Default::default();
     let split = match (split, holds_node) {
         (Some((jobs, width, sc)), true) => {
-            let owner = spec
-                .place
-                .as_ref()
-                .and_then(|(t, _)| *t)
-                .or_else(|| check_owner(&rs.id).map(|(t, _)| mason_core::TaskId(t)));
             if let Some(l) = crate::remote::take_node_units_up_to(
                 d,
                 project,
@@ -1576,19 +1592,16 @@ pub(crate) fn execute_on_node(
             let feed = std::cell::RefCell::new(live);
             let rounds = std::sync::atomic::AtomicU32::new(0);
             // The check's node unit lasts as long as its node shards run (#2596).
-            let manages = grant.is_some_and(|g| g.units().contains_key(&res));
             let one = std::collections::BTreeMap::from([(res.clone(), 1u32)]);
             let release = || {
                 // The units the shards held go back with the check's own.
                 extra.borrow_mut().clear();
-                if let (true, Some(g)) = (manages, grant) {
-                    g.give(&one);
+                if let (true, Some(g)) = (holds_node, grant) {
+                    g.give_node();
                 }
             };
-            let regain = |give_up: &dyn Fn() -> bool| match (manages, grant) {
-                (true, Some(g)) => {
-                    g.ask_again(one.clone(), &|| give_up().then_some(rm::StopWhy::Skipped))
-                }
+            let regain = |give_up: &dyn Fn() -> bool| match (holds_node, grant) {
+                (true, Some(g)) => g.take_node(one.clone(), give_up),
                 _ => true,
             };
             let room = || {
@@ -1656,7 +1669,8 @@ pub(crate) fn execute_on_node(
         }
         (Some((jobs, width, sc)), None) => {
             let feed = std::cell::RefCell::new(live);
-            crate::node_split::run_node_share(
+            crate::node_split::run_node_alone(
+                &format!("node {nid}"),
                 jobs,
                 *width,
                 jobs.len() as u32,
@@ -1695,6 +1709,16 @@ pub(crate) fn execute_on_node(
             live,
         ),
     };
+    // The node refused the run or gave it back: its unit goes back before the run waits for
+    // anything else (#3887). Not while a job of it may still be out there; a caller that drops
+    // the jobs gives the unit back after.
+    if matches!(outcome, Err(rm::Fail::Environmental(_)))
+        && crate::node_exec::in_flight_node(d, &spec.log_dir, id).is_none()
+    {
+        if let Some(g) = grant {
+            g.give_node();
+        }
+    }
     // How long the build took here, for the allowance of the next run.
     if let Some(took) = budget.build_elapsed().filter(|_| builds_once) {
         record_build(d, project, &rs.suite, nid, took);
@@ -1815,11 +1839,7 @@ fn github_shards(
         false,
     )
     .ok_or_else(|| env("no GitHub site for the project"))?;
-    let site = if ps.github_only {
-        site.never_here()
-    } else {
-        site
-    };
+    let site = site.for_suite(Some(ps));
     // No node move for these: they are the shards the node had no room for, and the split
     // itself takes them back when it has (#2031).
     let rs_id = format!("{id}-g{round}");

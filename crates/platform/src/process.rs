@@ -595,6 +595,33 @@ pub fn read_table() -> Vec<ProcEntry> {
     }
 }
 
+/// The pids in the output of `ps -Eww -axo pid=,command=` (macOS: `-E` appends each process's
+/// environment to its command) that have a word starting with `want`, such as `NAME=prefix`.
+/// Unreadable lines are skipped.
+pub fn pids_with_env_text(ps_text: &str, want: &str) -> Vec<u32> {
+    ps_text
+        .lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let pid = w.next()?.parse().ok()?;
+            w.any(|word| word.starts_with(want)).then_some(pid)
+        })
+        .collect()
+}
+
+/// The processes whose environment has an entry starting with `want`, this one's parent or not.
+/// Empty if `ps` cannot be run. Macs only: Linux callers read `/proc`.
+#[cfg(target_os = "macos")]
+pub fn pids_with_env(want: &str) -> Vec<u32> {
+    Command::new("/bin/ps")
+        .args(["-Eww", "-axo", "pid=,command="])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| pids_with_env_text(&String::from_utf8_lossy(&o.stdout), want))
+        .unwrap_or_default()
+}
+
 /// Everything under `root` by parent pid, plus the members of the process group
 /// of `root` and of every descendant that leads one. Walks to a fixed point, so
 /// a grandchild that moved to its own group is found by its parent, and that
@@ -642,6 +669,25 @@ pub fn still_running(snapshot: &[ProcEntry], now: &[ProcEntry]) -> Vec<ProcEntry
         .collect()
 }
 
+/// What is left of the tree of `root` once `root` has exited and been reaped: the members of the
+/// process group it led, and everything under them. A pid cannot be given out again while a group
+/// still bears it, so these are the step's own. A `root` that is in the table is another process
+/// that got the pid, so nothing is returned.
+pub fn survivors(table: &[ProcEntry], root: u32, exclude: &[u32]) -> Vec<ProcEntry> {
+    if root <= 1 || table.iter().any(|p| p.pid == root) {
+        return Vec::new();
+    }
+    let mut found: Vec<ProcEntry> = Vec::new();
+    for member in table.iter().filter(|p| p.pgid == root) {
+        for e in descendants(table, member.pid, exclude) {
+            if !found.iter().any(|f| f.pid == e.pid) {
+                found.push(e);
+            }
+        }
+    }
+    found
+}
+
 /// A tree of processes noted before it was signalled, so it can still be found
 /// after its parent dies and the rest are reparented to init.
 #[derive(Clone, Debug, Default)]
@@ -655,9 +701,14 @@ impl TreeSnapshot {
     /// Note `root` and all its descendants now. `exclude` pids (and this
     /// process) are never part of it.
     pub fn take(root: u32, exclude: &[u32]) -> Self {
+        Self::take_from(&read_table(), root, exclude)
+    }
+
+    /// [`take`](Self::take) from a table already read.
+    pub fn take_from(table: &[ProcEntry], root: u32, exclude: &[u32]) -> Self {
         let mut exclude = exclude.to_vec();
         exclude.push(std::process::id());
-        let entries = descendants(&read_table(), root, &exclude);
+        let entries = descendants(table, root, &exclude);
         TreeSnapshot {
             entries,
             exclude,
@@ -682,13 +733,28 @@ impl TreeSnapshot {
     /// Add whatever has appeared under the root since the last look, and forget what has ended
     /// (it would never be signalled), so a long-watched tree that forks often stays small.
     pub fn refresh(&mut self) {
-        let table = read_table();
+        self.refresh_from(&read_table());
+    }
+
+    /// [`refresh`](Self::refresh) from a table already read.
+    pub fn refresh_from(&mut self, table: &[ProcEntry]) {
+        let new = descendants(table, self.root, &self.exclude);
+        self.merge(table, new);
+    }
+
+    /// The last look, after the root has exited: forget what has ended and add its [`survivors`].
+    pub fn finish_from(&mut self, table: &[ProcEntry]) {
+        let new = survivors(table, self.root, &self.exclude);
+        self.merge(table, new);
+    }
+
+    fn merge(&mut self, table: &[ProcEntry], new: Vec<ProcEntry>) {
         // An unreadable table says nothing about who has ended.
         if table.is_empty() {
             return;
         }
-        self.entries = still_running(&self.entries, &table);
-        for e in descendants(&table, self.root, &self.exclude) {
+        self.entries = still_running(&self.entries, table);
+        for e in new {
             if !self
                 .entries
                 .iter()
@@ -750,6 +816,22 @@ mod tests {
         assert_eq!(t.len(), 2);
         assert_eq!(t[1].ppid, 12);
         assert_eq!(t[1].start, "Fri Nov 13 10:00:01 2026");
+    }
+
+    #[test]
+    fn pids_with_env_finds_the_tag_word_and_not_a_longer_job_number() {
+        let text = "  10 python3 -c x HOME=/h MASON_COVMAP_TAG=77-3 A=b\n\
+                    11 sleep 600 MASON_COVMAP_TAG=77-4\n\
+                    12 sleep 600 MASON_COVMAP_TAG=770-3\n\
+                    13 sleep 600 HOME=/h\n\
+                    14 sleep 600 OLD_MASON_COVMAP_TAG=77-3\n\
+                    bad MASON_COVMAP_TAG=77-3\n";
+        assert_eq!(
+            pids_with_env_text(text, "MASON_COVMAP_TAG=77-"),
+            vec![10, 11]
+        );
+        assert_eq!(pids_with_env_text(text, "MASON_COVMAP_TAG=770-"), vec![12]);
+        assert!(pids_with_env_text(text, "MASON_COVMAP_TAG=7-").is_empty());
     }
 
     #[test]

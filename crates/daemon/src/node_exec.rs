@@ -848,6 +848,10 @@ pub(crate) fn start_job(c: &Candidate, body: &Value) -> Result<Started, String> 
 /// It starts "no node had room", which a split run (#1252) also reads.
 const FULL: &str = "no node had room, a node is full";
 
+/// [`start`]'s answer when no node would be asked: none is accepting by its last poll, and none
+/// of those is full.
+pub(crate) const NOT_TAKING: &str = "no node is taking work";
+
 /// Did [`start`] give up because a node was full? Such a run waits for a slot: it is not one of
 /// the failures [`MAX_ENV_FAILS`] counts. Pure.
 fn is_full(why: &str) -> bool {
@@ -869,6 +873,44 @@ fn full_unasked(d: &Arc<Daemon>, want: Option<&str>, spec: &RunSpec, tried: &[Ca
                 && only.is_none_or(|o| o == n.nid)
                 && tried.iter().all(|c| c.nid != n.nid)
         })
+}
+
+/// Jobs being sent or synced to a node, which the node does not list yet: data dir, node, job.
+type InSend = std::collections::BTreeMap<u64, (PathBuf, String, String)>;
+static SENDING: Mutex<InSend> = Mutex::new(InSend::new());
+static SEND_NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// While it lives, job `job` counts as on node `nid` ([`sending_to`]).
+pub struct Sending(u64);
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        SENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Note that `job` is being sent to node `nid`, until the guard drops (#3887).
+pub fn sending(d: &Daemon, nid: &str, job: &str) -> Sending {
+    let n = SEND_NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        n,
+        (d.cfg.data_dir.clone(), nid.to_string(), job.to_string()),
+    );
+    Sending(n)
+}
+
+/// The jobs of this daemon being sent to node `nid` now.
+pub fn sending_to(d: &Daemon, nid: &str) -> Vec<String> {
+    SENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|(dir, n, _)| *dir == d.cfg.data_dir && n == nid)
+        .map(|(_, _, job)| job.clone())
+        .collect()
 }
 
 /// Send `spec` to a node and have the job started there, leaving the record that a restart finds
@@ -895,8 +937,9 @@ pub fn start(
                 "{FULL}: every job slot is in use"
             )));
         }
-        return Err(Fail::Environmental("no node is taking work".into()));
+        return Err(Fail::Environmental(NOT_TAKING.into()));
     }
+    let _sending: Vec<Sending> = cands.iter().map(|c| sending(d, &c.nid, &spec.id)).collect();
     let sha = crate::remote::snapshot_gated(
         cwd,
         base_ref,
@@ -1673,7 +1716,12 @@ pub fn follow(
             node_stop,
             &finished.output,
         );
-    let cut_off = !bound && (killed || is_no_result(finished.timed_out, &finished.output));
+    // A share job that finished a shard before its cut is not thrown away: its shards are kept
+    // and the rest given back (#3848).
+    let cut_share = finished.timed_out
+        && !crate::node_split::finished_shards(&finished.output).is_empty();
+    let cut_off =
+        !bound && !cut_share && (killed || is_no_result(finished.timed_out, &finished.output));
     // The end of a red run, kept beside the placement note: the node forgets the job once acked.
     if finished.code != 0 || finished.signal != 0 {
         let end = format!(

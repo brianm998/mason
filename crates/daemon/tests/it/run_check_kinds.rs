@@ -216,3 +216,32 @@ fn an_unknown_name_runs_nothing_and_a_project_with_no_mapping_is_as_before() {
         "{logs}"
     );
 }
+
+/// A check's suite that declares `uses` holds that, not the test step's `test-suite` and
+/// `compile`; `MASON_HELD` says what each run holds.
+#[test]
+fn a_check_suite_holds_only_what_it_declares() {
+    let def = mapped()
+        .replace("RAN-BUILD {packages}", "RAN-BUILD {packages} HELD=$MASON_HELD")
+        .replace(
+            "RAN-UNIT {tests_for_change}",
+            "RAN-UNIT {tests_for_change} HELD=$MASON_HELD",
+        )
+        .replace(
+            "check = \"build\"\n",
+            "check = \"build\"\nuses = { compile = 1 }\n",
+        )
+        .replace("check = \"unit\"\n", "check = \"unit\"\nuses = {}\n");
+    let logs = run(
+        &def,
+        "echo '// x' >> crates/pk/src/lib.rs",
+        &["build", "unit"],
+    );
+    let held = |tag: &str| {
+        logs.lines()
+            .find_map(|l| l.split_once(tag).map(|(_, h)| h.trim().to_string()))
+            .unwrap_or_else(|| panic!("no {tag} line in {logs}"))
+    };
+    assert_eq!(held("RAN-BUILD -p pk HELD="), "compile", "{logs}");
+    assert_eq!(held("RAN-UNIT -p pk --lib HELD="), "", "{logs}");
+}

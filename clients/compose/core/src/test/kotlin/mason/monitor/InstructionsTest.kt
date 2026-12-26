@@ -216,6 +216,25 @@ class InstructionsTest {
         assertEquals("cd '/Users/me/my dir'\\''s' && ls", OwnerStepsRules.oneLine(step("marmot", "ls", dir = "/Users/me/my dir's")))
     }
 
+    @Test
+    fun aStepByHandIsTextItsPreviewIsWhyAndItsChatIsProminent() {
+        val hand = step("any", "").copy(why = "Install a JDK 21")
+        val c = card(steps = listOf(hand))
+        assertTrue(OwnerStepsRules.byHand(hand))
+        assertFalse(OwnerStepsRules.byHand(step("any", "ls")))
+        assertEquals("Install a JDK 21", OwnerStepsRules.preview(c.options[0]))
+        assertEquals("Install a JDK 21", OwnerStepsRules.oneLine(hand))
+        assertTrue(OwnerStepsRules.chatIsProminent(c.options[0].steps))
+        assertFalse(OwnerStepsRules.chatIsProminent(card().options[0].steps))
+        assertEquals("Help me with step 1: Install a JDK 21", OwnerStepsRules.chatMessage(0, hand))
+        assertTrue("agent about this step" in OwnerStepsRules.CHAT_ABOUT_STEP)
+        // Another step by hand does not take the first one's tick.
+        var s = InstructionsState.open(3, c, 0)!!.set(0, StepStatus.DONE)
+        assertTrue(s.canSend)
+        s = s.update(1, listOf(hand.copy(why = "Install the signing key"), hand))
+        assertEquals(listOf(StepStatus.PENDING, StepStatus.DONE), s.progress.map { it.status })
+    }
+
     private fun ownerCard(hash: String = "h9") = DecisionCard(
         ask = "Unlock the key?", hash = hash,
         options = listOf(

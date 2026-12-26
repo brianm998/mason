@@ -115,6 +115,8 @@ pub struct Facts {
     pub global: Mode,
     /// The project's `[remote_runs] runs_on`; `None` when the project has no `[remote_runs]`.
     pub project_runs_on: Option<String>,
+    /// The project's `[remote_runs] overflow`; see [`Facts::overflow_off`].
+    pub overflow: bool,
     /// `remote = false` on the suite keeps it here.
     pub suite_remote: bool,
     /// `github = false` on the suite rules GitHub out: a node or this machine only (#1993).
@@ -316,6 +318,18 @@ impl LocalLoad {
         None
     }
 
+    /// What a run that stays here although this machine is overloaded waits for.
+    pub fn waits_for(&self) -> String {
+        if self.held.is_some() {
+            "the hold to end".into()
+        } else if let Some(x) = &self.exclusive_waiting {
+            format!("the exclusive request ({x}) to finish")
+        } else {
+            let names: Vec<&str> = self.free.keys().map(String::as_str).collect();
+            format!("a {} slot", names.join("/"))
+        }
+    }
+
     /// Whether a run can start here now (#833): no hold is active and, when slots are named, one
     /// of them is free.
     pub fn has_room(&self) -> bool {
@@ -498,6 +512,7 @@ impl Facts {
             project: None,
             global,
             project_runs_on: Some("ubuntu-latest".into()),
+            overflow: true,
             suite_remote: true,
             suite_github: true,
             suite_github_only: false,
@@ -515,6 +530,12 @@ impl Facts {
             workflow_edit_unapproved: false,
             host_os: crate::nodes::host_os(),
         }
+    }
+
+    /// Is this a `favor-local` run of a project that says `overflow = false`? Then this
+    /// machine's load never sends it to GitHub.
+    pub fn overflow_off(&self) -> bool {
+        !self.overflow && self.effective().0 == Mode::FavorLocal
     }
 
     /// The mode in force and the level that set it: task, then project, then global.
@@ -709,6 +730,10 @@ pub fn balance(mode: Mode, f: &Facts, runs_on: &str, from: Source) -> Place {
             };
             match sp.load.overloaded(sp.spill_after_ms) {
                 None => local(sp.load.room_text()),
+                Some(why) if f.overflow_off() => local(format!(
+                    "{why}; overflow to GitHub is off, so it waits here for {}",
+                    sp.load.waits_for()
+                )),
                 Some(why) if sp.github_room => Place::GitHub {
                     runs_on: runs_on.to_string(),
                     from,
@@ -1132,7 +1157,9 @@ fn decide_here_or_off(f: &Facts) -> Place {
     // (`remote = false`, a device, `exclusive`) is not a Linux suite because the project's default
     // runner is: only a runner the suite names itself says what it needs.
     let stays = shared_stay(f).is_some();
-    let runner = if stays {
+    // Under `favor-local` the project's default runner says where a run goes once this machine is
+    // full, not what it needs, so it does not send the run off before this machine is asked.
+    let runner = if stays || mode == Mode::FavorLocal {
         f.suite_runs_on.as_deref()
     } else {
         f.suite_runs_on.as_deref().or(f.project_runs_on.as_deref())
@@ -1266,6 +1293,39 @@ pub fn node_room_or_why(
     }
 }
 
+/// The node whose line a landing batch's queued run joins (#3885): one with a unit free, else
+/// one that covers the suite and has all its units held by the broker, so one will free. The
+/// stay rules, `prefer = "github"` and the Xcode requirement hold as for a free node.
+pub fn node_line_room(
+    d: &Daemon,
+    project: &str,
+    suite: &mason_testing::Suite,
+) -> Result<NodeRoom, String> {
+    let why = match node_room_or_why(d, project, None, suite) {
+        Ok(n) => return Ok(n),
+        Err(why) => why,
+    };
+    let f = facts_for(d, project, None, suite);
+    let holds_for_github = crate::placetimes::holds_for_github(
+        if f.prefer_github {
+            crate::config::Prefer::Github
+        } else {
+            crate::config::Prefer::Nodes
+        },
+        f.project_runs_on.is_some(),
+    );
+    if shared_stay(&f).is_some() || holds_for_github {
+        return Err(why);
+    }
+    let macos = suite.runs_on.as_ref().is_some_and(|r| r.contains("macos"));
+    let mut full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    full.retain(|n| {
+        d.broker.used(&crate::nodes::resource(&n.nid)) > 0
+            && (!macos || crate::nodes::has_xcode(d, &n.nid))
+    });
+    best_node(&full).cloned().ok_or(why)
+}
+
 /// Does a node with `free` units have one for a check that is not yet in its line, with
 /// `waiting` requests already queued for the node's units? Pure.
 pub fn unspoken_for(free: u32, waiting: u32) -> bool {
@@ -1375,7 +1435,10 @@ fn decide_with_nodes(f: &Facts, mode: Mode, from: Source) -> Place {
             };
             match sp.load.overloaded(sp.spill_after_ms) {
                 None => local(sp.load.room_text()),
-                Some(why) => match (f.prefer_github && sp.github_room, github(String::new())) {
+                Some(why) => match (
+                    f.prefer_github && sp.github_room && !f.overflow_off(),
+                    github(String::new()),
+                ) {
                     (true, Some(g)) => match g {
                         Place::GitHub { runs_on, from, .. } => Place::GitHub {
                             runs_on,
@@ -1671,6 +1734,14 @@ pub fn global_placement(d: &Daemon) -> mason_protocol::Placement {
     }
 }
 
+/// The project's `[remote_runs] overflow`; `true` without the section.
+fn overflow_of(d: &Daemon, project: &str) -> bool {
+    d.project_id_by_name(project)
+        .and_then(|p| d.project(p))
+        .and_then(|p| p.services.remote.as_ref().map(|r| r.overflow))
+        .unwrap_or(true)
+}
+
 fn has_remote(d: &Daemon, project: &str) -> bool {
     d.project_id_by_name(project)
         .and_then(|p| d.project(p))
@@ -1703,6 +1774,7 @@ pub fn plain_place(d: &Daemon, project: &str, task: Option<u64>) -> Place {
     f.project_runs_on = pid
         .and_then(|p| d.project(p))
         .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone()));
+    f.overflow = overflow_of(d, project);
     let (nodes, prefer_github) = crate::nodes::rooms_for(d, project, None);
     f.nodes = nodes;
     f.prefer_github = prefer_github;
@@ -1761,6 +1833,9 @@ pub fn effective_line(d: &Daemon, task: u64) -> Value {
             format!("runs on: favor-remote, a node first ({label})")
         }
         Mode::Remote => format!("runs on: GitHub ({label})"),
+        Mode::FavorLocal if project.as_deref().is_some_and(|p| !overflow_of(d, p)) => {
+            format!("runs on: favor-local, this Mac first; overflow to GitHub is off ({label})")
+        }
         Mode::FavorLocal => format!("runs on: favor-local, this Mac first ({label})"),
         Mode::FavorRemote => format!("runs on: favor-remote, GitHub first ({label})"),
     };
@@ -1798,6 +1873,7 @@ pub fn facts_for(
         project_runs_on: pid
             .and_then(|p| d.project(p))
             .and_then(|p| p.services.remote.as_ref().map(|r| r.runs_on.clone())),
+        overflow: overflow_of(d, project),
         suite_remote: suite.remote,
         suite_github: suite.github,
         suite_github_only: suite.github_only,
@@ -1836,6 +1912,45 @@ pub fn facts_for(
         _ => {}
     }
     f
+}
+
+/// Where a run goes whose lease already holds a slot of this machine for it: here, under
+/// `favor-local`, when only this machine's load would send it away. Asked again as it starts, a
+/// run that had queued for its slot saw the others still waiting and left for GitHub with the
+/// slot in hand, and so did the rerun of its failures: the slot stood unused until GitHub
+/// answered, which kept the line long for the next one. `None`: place it as any other run. Only
+/// the CPU hold is passed over (the run is part of that load); a heat hold still sends it away.
+/// Pure.
+pub fn in_held_slot(f: &Facts) -> Option<Place> {
+    here_under_load(f, "it already holds a slot here")
+}
+
+/// Where a run no task owns goes (a landing batch's, a debt's): here, under `favor-local`,
+/// however long the line is. A landing goes to the front of it, so what others have waited says
+/// nothing about it, and a debt has all the time there is. GitHub is left as the fallback for a
+/// heat hold, and then only while it has room ([`balance`]). `None`: place it as any other. Pure.
+pub fn landing_here(f: &Facts) -> Option<Place> {
+    here_under_load(f, "landing runs here first, whatever waits")
+}
+
+/// Here, for `why`, when `f` would run here but for this machine's queue or CPU.
+fn here_under_load(f: &Facts, why: &str) -> Option<Place> {
+    let (mode, from) = f.effective();
+    if mode != Mode::FavorLocal {
+        return None;
+    }
+    let held = f.spill.as_ref().and_then(|s| s.load.held.as_deref());
+    if held.is_some_and(|h| !h.starts_with("held for CPU")) {
+        return None;
+    }
+    let idle = Facts {
+        spill: None,
+        ..f.clone()
+    };
+    matches!(decide(&idle), Place::Local { .. }).then(|| Place::Local {
+        why: format!("favor-local, {why}"),
+        from,
+    })
 }
 
 /// The load and GitHub's room for a suite of `project`, read from the scheduler (#832).
@@ -2066,8 +2181,12 @@ pub fn keep_or_move(prev: &(Place, u64), now: u64, f: &Facts) -> Option<Place> {
         return None;
     }
     let Place::Local { from, .. } = place else {
-        return Some(place.clone());
+        // With overflow turned off since, an earlier move to GitHub does not stand.
+        return (!(f.overflow_off() && place.is_github())).then(|| place.clone());
     };
+    if f.overflow_off() {
+        return Some(place.clone());
+    }
     if !f.suite_github {
         return None;
     }
@@ -2148,6 +2267,10 @@ pub fn place_of_at(
     now: u64,
 ) -> Place {
     let f = facts_for(d, project, task, suite);
+    if let Some(p) = task.is_none().then(|| landing_here(&f)).flatten() {
+        note(project, task, &suite.name, kind, &p);
+        return p;
+    }
     // A task's checks and suites share one home host (#3155).
     if let Some(t) = task {
         let data = d.cfg.data_dir.to_string_lossy().to_string();
@@ -2295,6 +2418,175 @@ pub fn batch_place_at(d: &Daemon, project: &str, batch: u64, now: u64) -> Place 
     }
     note(project, None, "landing", "check", &p);
     p
+}
+
+/// Where a suite run of a landing batch goes when the batch has a host for it (#3876).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BatchSuite {
+    /// Place it as any suite run, saying `why` when it left a host.
+    AsNow { why: Option<String> },
+    /// The host is full but within `[nodes] home_wait`: ask again.
+    Full(Place),
+    /// It goes there.
+    Go(Place),
+}
+
+/// The host a suite run of batch `batch` is bound to: the one that showed the red for a rerun
+/// (`red`), else the batch's home node. Where the node holds the suite's runner and needs.
+/// `None`: nothing binds it (no home, or the suite's own rules keep it off a node).
+fn batch_suite_target(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+) -> Option<(Option<String>, String)> {
+    use crate::batch_suite::RedKind;
+    let red = red.filter(|r| r.kind != RedKind::Mac);
+    let f = facts_for(d, project, None, suite);
+    if red.is_some_and(|r| r.kind == RedKind::Github) {
+        // With overflow off the rerun is placed afresh: GitHub only if the suite needs it.
+        return (!f.overflow_off()).then(|| (None, "GitHub".into()));
+    }
+    if shared_stay(&f).is_some() || f.suite_github_only {
+        return None;
+    }
+    match red {
+        Some(r) => {
+            let nid = crate::nodes::nid_of_name(d, &r.name).unwrap_or_default();
+            Some((Some(nid), r.name.clone()))
+        }
+        None => crate::batch_home::get(&d.cfg.data_dir, project, batch)
+            .filter(|h| !h.nid.is_empty())
+            .map(|h| (Some(h.nid), h.name)),
+    }
+}
+
+/// Does a suite run of the batch go to a node that is bound for it, so it needs no runner unit?
+pub fn batch_suite_on_node(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+) -> bool {
+    match batch_suite_target(d, project, batch, suite, red) {
+        Some((Some(nid), _)) => {
+            let (rooms, _) = crate::nodes::rooms_for(d, project, Some(suite));
+            let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+            rooms.iter().chain(&full).any(|n| n.nid == nid)
+        }
+        _ => false,
+    }
+}
+
+/// [`BatchSuite`] for a suite run of landing batch `batch`, at the given time. A first run goes
+/// to the batch's home node as its checks do ([`batch_place`]); a rerun of failed tests goes to
+/// the host of the run that failed. Either leaves it only as a batch leaves its home: full past
+/// `[nodes] home_wait`, unusable, or not taking this suite (a home keeps the batch then).
+/// `full_since` is kept by the caller between asks, for a host that is not the home.
+pub fn batch_suite_place_at(
+    d: &Daemon,
+    project: &str,
+    batch: u64,
+    suite: &mason_testing::Suite,
+    red: Option<&crate::batch_suite::RedHost>,
+    full_since: &mut Option<u64>,
+    now: u64,
+) -> BatchSuite {
+    use crate::batch_home as bh;
+    let as_now = BatchSuite::AsNow { why: None };
+    let rerun = red.is_some();
+    let Some((nid, name)) = batch_suite_target(d, project, batch, suite, red) else {
+        return as_now;
+    };
+    let Some(nid) = nid else {
+        let runs_on = suite
+            .runs_on
+            .clone()
+            .or_else(|| facts_for(d, project, None, suite).project_runs_on);
+        return match runs_on.filter(|_| suite.github) {
+            Some(runs_on) => BatchSuite::Go(Place::GitHub {
+                runs_on,
+                from: Source::Global,
+                why: "rerun where the red came from: GitHub".into(),
+            }),
+            None => BatchSuite::AsNow {
+                why: Some("rerun left GitHub: it does not take this suite".into()),
+            },
+        };
+    };
+    let data = d.cfg.data_dir.clone();
+    let home = bh::get(&data, project, batch).filter(|h| h.nid == nid);
+    let is_home = home.is_some();
+    let h = home.unwrap_or_else(|| bh::Home {
+        full_since: *full_since,
+        ..bh::Home::new(&nid, &name, now, vec![])
+    });
+    let (rooms, _) = crate::nodes::rooms_for(d, project, Some(suite));
+    let full = crate::nodes::rooms_with_full(d, project, Some(suite));
+    let usable = crate::nodes::usable_nids(d);
+    // Up, but not for this suite (its OS, needs or a refusal): the home stays the batch's.
+    let takes = rooms.iter().chain(&full).any(|n| n.nid == nid);
+    if !takes && usable.contains(&nid) {
+        return BatchSuite::AsNow {
+            why: rerun.then(|| format!("rerun left node {name}: it does not take this suite")),
+        };
+    }
+    let f = facts_for(d, project, None, suite);
+    let wait = d
+        .nodes
+        .cfg(&d.cfg.config_dir)
+        .home_wait_s
+        .saturating_mul(1000);
+    let step = bh::decide(&h, &rooms, &full, &usable, now, wait);
+    if is_home {
+        bh::apply(&data, project, batch, &h, &step, now);
+    }
+    match step {
+        bh::Step::Stay {
+            full_since: since,
+            why,
+        } => {
+            *full_since = since;
+            // As a suite run is placed: one that must not come back here waits for a node.
+            let bound = f.coordinator_only || f.effective().0 == Mode::Remote;
+            let place = Place::Node {
+                nid: if bound { wait_nid(&nid) } else { nid },
+                name,
+                from: Source::Global,
+                why: if rerun {
+                    format!("rerun where the red came from; {why}")
+                } else {
+                    why
+                },
+            };
+            if since.is_some() {
+                BatchSuite::Full(place)
+            } else {
+                BatchSuite::Go(place)
+            }
+        }
+        bh::Step::Leave { why } => BatchSuite::AsNow {
+            why: Some(format!(
+                "{} left its host: {why}",
+                if rerun { "rerun" } else { "batch" }
+            )),
+        },
+    }
+}
+
+/// `text` before the reason of `p`.
+pub(crate) fn prefix_why(p: &mut Place, text: &str) {
+    match p {
+        Place::Node { why, .. } | Place::GitHub { why, .. } | Place::Local { why, .. } => {
+            *why = if why.is_empty() {
+                text.to_string()
+            } else {
+                format!("{text}; {why}")
+            }
+        }
+    }
 }
 
 pub fn global_place(d: &Daemon, project: &str) -> Place {
@@ -2544,6 +2836,107 @@ mod tests {
         assert_eq!(crate::remote::median_pickup(&[500, 10, 30]), Some(30));
     }
 
+    /// `overflow = false`: no load of this machine sends a `favor-local` run to GitHub.
+    #[test]
+    fn with_overflow_off_every_load_stays_here() {
+        let exclusive = LocalLoad {
+            exclusive_waiting: Some("gate".into()),
+            ..load(None, 2, 0, 0)
+        };
+        let rows = [
+            (load(Some("held for heat (die 99 °C)"), 2, 0, 0), "the hold to end"),
+            (load(Some("held for CPU (100% busy, limit 85%)"), 2, 0, 0), "the hold to end"),
+            (load(None, 0, 3, 5), "a compile slot"),
+            (load(None, 1, 1, 121), "a compile slot"),
+            (exclusive, "the exclusive request (gate) to finish"),
+        ];
+        for (l, waits) in rows {
+            let on = favor_local(l, true);
+            assert!(decide(&on).is_github(), "{:?}", decide(&on));
+            let off = Facts {
+                overflow: false,
+                ..on
+            };
+            let p = decide(&off);
+            assert!(!p.is_off_machine(), "{p:?}");
+            let t = p.text();
+            assert!(
+                t.contains("overflow to GitHub is off") && t.contains(waits),
+                "{t}"
+            );
+            for p in [in_held_slot(&off), landing_here(&off)].into_iter().flatten() {
+                assert!(!p.is_off_machine(), "{p:?}");
+            }
+        }
+        // The setting is `favor-local`'s only.
+        let remote = Facts {
+            task: Some(Mode::Remote),
+            overflow: false,
+            ..favor_local(load(None, 2, 0, 0), true)
+        };
+        assert!(decide(&remote).is_github());
+    }
+
+    #[test]
+    fn with_overflow_off_github_still_takes_what_only_it_can() {
+        let off = || Facts {
+            overflow: false,
+            host_os: crate::nodes::Os::Macos,
+            ..favor_local(load(Some("held for heat (die 99 °C)"), 0, 3, 500), true)
+        };
+        let only = Facts {
+            suite_github_only: true,
+            ..off()
+        };
+        assert!(decide(&only).is_github());
+        for label in ["windows-2022", "ubuntu-latest"] {
+            let f = Facts {
+                suite_runs_on: Some(label.into()),
+                ..off()
+            };
+            assert!(decide(&f).is_github(), "{label}: {:?}", decide(&f));
+        }
+        let mac = Facts {
+            suite_runs_on: Some("macos-latest".into()),
+            ..off()
+        };
+        assert!(!decide(&mac).is_off_machine(), "{:?}", decide(&mac));
+        // A node with room still takes it, even where GitHub is preferred.
+        for prefer_github in [false, true] {
+            let f = Facts {
+                nodes: vec![room("marmot", 2, true, None)],
+                prefer_github,
+                ..off()
+            };
+            assert!(
+                matches!(decide(&f), Place::Node { ref name, .. } if name == "marmot"),
+                "{:?}",
+                decide(&f)
+            );
+        }
+    }
+
+    #[test]
+    fn with_overflow_off_a_waiting_run_is_not_moved_to_github() {
+        let here = Place::Local {
+            why: "favor-local, 1 compile slot free".into(),
+            from: Source::Task,
+        };
+        let placed_at = 1_000_000;
+        let held = favor_local(load(Some("held for heat (die 99 °C)"), 0, 1, 0), true);
+        let off = Facts {
+            overflow: false,
+            ..held.clone()
+        };
+        let now = placed_at + 130_000;
+        let prev = (here.clone(), placed_at);
+        let moved = keep_or_move(&prev, now, &held).expect("placed");
+        assert!(moved.is_github(), "{moved:?}");
+        assert_eq!(keep_or_move(&prev, now, &off), Some(here));
+        // A move made before the setting was turned off is decided afresh.
+        assert_eq!(keep_or_move(&(moved, placed_at), now, &off), None);
+    }
+
     /// #832: the pure favor-local table.
     #[test]
     fn favor_local_spills_only_when_overloaded_and_github_has_room() {
@@ -2588,6 +2981,48 @@ mod tests {
             ..favor_local(load(heat, 0, 3, 500), true)
         };
         assert!(!decide(&f).is_github());
+    }
+
+    #[test]
+    fn a_run_stays_in_the_slot_it_holds_here() {
+        let cpu = Some("held for CPU (100% busy, limit 85%)");
+        // Every load of ours that sends another run to GitHub leaves this one here.
+        for l in [
+            load(cpu, 0, 3, 500),
+            load(None, 0, 3, 0),
+            load(None, 1, 1, 500),
+        ] {
+            let f = favor_local(l, true);
+            assert!(decide(&f).is_github(), "{:?}", decide(&f));
+            let p = in_held_slot(&f).expect("stays");
+            assert!(!p.is_off_machine());
+            assert!(p.text().contains("already holds a slot here"), "{p:?}");
+            // So does a landing's, slot or none: it goes to the front of the line.
+            let p = landing_here(&f).expect("a landing stays");
+            assert!(!p.is_off_machine() && p.text().contains("landing"), "{p:?}");
+        }
+        // Heat still sends it away, and so does what the suite itself needs or another mode.
+        let hot = favor_local(load(Some("held for heat (die 99 °C)"), 1, 0, 0), true);
+        assert!(in_held_slot(&hot).is_none() && landing_here(&hot).is_none());
+        assert!(decide(&hot).is_github());
+        // And only while GitHub has room: with none, it queues here.
+        let hot_full = favor_local(load(Some("held for heat (die 99 °C)"), 1, 0, 0), false);
+        assert!(!decide(&hot_full).is_off_machine());
+        let windows = Facts {
+            suite_runs_on: Some("windows-2022".into()),
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&windows).is_none() && landing_here(&windows).is_none());
+        let only = Facts {
+            suite_github_only: true,
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&only).is_none());
+        let remote = Facts {
+            task: Some(Mode::Remote),
+            ..favor_local(load(cpu, 0, 3, 500), true)
+        };
+        assert!(in_held_slot(&remote).is_none());
     }
 
     #[test]
@@ -3105,6 +3540,35 @@ mod tests {
                 ..test_plain(Mode::Remote)
             };
             assert_eq!(decide(&f), gh("macos-latest", Source::Global), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn favor_local_asks_this_machine_before_the_projects_default_linux_runner() {
+        use crate::nodes::Os;
+        // No node can take it (none is given), and this Mac has room: it runs here.
+        let mac = || Facts {
+            host_os: Os::Macos,
+            ..test_plain(Mode::FavorLocal)
+        };
+        assert!(
+            matches!(decide(&mac()), Place::Local { .. }),
+            "{:?}",
+            decide(&mac())
+        );
+        // A suite that names a Linux runner itself still needs one.
+        let own = Facts {
+            suite_runs_on: Some("ubuntu-latest".into()),
+            ..mac()
+        };
+        assert!(decide(&own).is_github(), "{:?}", decide(&own));
+        // The other modes keep the default runner.
+        for m in [Mode::Remote, Mode::FavorRemote] {
+            let f = Facts {
+                host_os: Os::Macos,
+                ..test_plain(m)
+            };
+            assert!(decide(&f).is_github(), "{:?}", decide(&f));
         }
     }
 

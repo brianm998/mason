@@ -396,6 +396,12 @@ pub async fn load(
             let mut v = report(&samples, &r.nid, now, hours);
             v["name"] = json!(r.name);
             v["nid"] = json!(r.nid);
+            v["first_runs"] = json!(crate::placement_audit::first_runs_of(
+                &d,
+                None,
+                Some(&r.nid),
+                cfg.red_window
+            ));
             // What the node last said it runs under, else what it is sent.
             v["max_jobs"] = d
                 .nodes

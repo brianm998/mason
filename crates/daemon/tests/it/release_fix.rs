@@ -3,15 +3,19 @@
 //! Release failures (task 1705, decision 1825): each failure class raises one alert and clears
 //! it, and the opt-in release-fix loop files one task for a red build, follows it to landing and
 //! starts exactly one new build with the same version and the next build number. The `exit_`
-//! test is run by scripts/exit/s2050.sh.
+//! test is the one scripts/exit/s2050.sh ran before #3790 deleted it.
 
 use crate::support::release_fake::{FakeRelease, Scenario};
-use mason_adapter_api::release_provider::ReleaseProvider;
+use mason_adapter_api::release_provider::{
+    AttemptedRun, DestinationState, FailedJob, ReleaseProvider, RunFailures,
+};
 use mason_core::*;
 use mason_daemon::landing::Landing;
+use mason_daemon::releases::accounting::{ProjectSnap, Snap};
 use mason_daemon::releases::alerts;
 use mason_daemon::releases::fix;
 use mason_daemon::releases::runner::*;
+use mason_daemon::releases::view::releases_view;
 use mason_engine::World;
 use mason_releases::failure::FailureClass;
 use mason_releases::release_run::Ci;
@@ -362,11 +366,16 @@ fn each_failure_class_raises_an_alert_and_clearing_removes_it() {
         ),
         (FailureClass::Cancelled, None, None, Some("owner cancelled")),
     ];
+    // A cancelled build is the owner's own doing: it has a class and no alert.
     for (i, (class, failing, outcome, cancel)) in cases.into_iter().enumerate() {
         let rig = Rig::new();
         let r = rig.inject(1, failing, outcome, cancel);
         assert_eq!(alerts::class_of(&r), Some(class), "case {i}");
         alerts::sync(&rig.world(), &rig.landing);
+        if class == FailureClass::Cancelled {
+            assert!(rig.alerts().is_empty(), "{:?}", rig.alerts());
+            continue;
+        }
         let want = format!("landing:1:release:{}", r.id.0);
         let got = rig.alerts();
         let a = got
@@ -409,6 +418,193 @@ fn a_ready_build_has_no_alert_and_a_later_ready_one_clears_it() {
 }
 
 #[test]
+fn nine_failed_builds_leave_one_alert_and_only_a_ready_one_or_a_discard_clears_it() {
+    let rig = Rig::new();
+    let red = Some(("build", "the build run ended Failed: iOS App: never got a runner"));
+    let mut last = None;
+    for build in 1..=9 {
+        last = Some(rig.inject(build, red, Some(ReleaseOutcome::FailedBeforeUpload), None));
+        alerts::sync(&rig.world(), &rig.landing);
+    }
+    let last = last.unwrap();
+    let got = rig.alerts();
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0].0, format!("landing:1:release:{}", last.id.0));
+    let line = got[0].2.lines().next().unwrap().to_string();
+    assert!(
+        line.ends_with("build 9 failed: iOS App never got a runner"),
+        "{line}"
+    );
+    // A build that is running, and one that is cancelled, leave it as it is.
+    rig.inject(10, None, None, None);
+    alerts::sync(&rig.world(), &rig.landing);
+    assert_eq!(rig.alerts(), got);
+    rig.inject(11, None, None, Some("owner cancelled"));
+    alerts::sync(&rig.world(), &rig.landing);
+    assert_eq!(rig.alerts(), got);
+    // Discarding the failed build clears it and raises no older one.
+    rig.emit(EventKind::ReleaseVisibilityChanged {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 9,
+        visibility: ReleaseVisibility::Discarded,
+        observed: "discarded".into(),
+    });
+    alerts::sync(&rig.world(), &rig.landing);
+    assert!(rig.alerts().is_empty(), "{:?}", rig.alerts());
+}
+
+#[test]
+fn a_failure_run_again_into_the_same_tag_stays_on_the_card_with_its_reason() {
+    let rig = Rig::new();
+    let r = rig.inject(
+        1,
+        Some(("destinations", "testflight is Failed")),
+        Some(ReleaseOutcome::FailedAfterUpload),
+        None,
+    );
+    alerts::sync(&rig.world(), &rig.landing);
+    for step in ["build", alerts::RETRY_MARK] {
+        rig.emit(EventKind::ReleaseProviderRunAttached {
+            project: PROJECT,
+            train: "scratch".into(),
+            build: 1,
+            step: step.into(),
+            provider: "fake".into(),
+            run_id: "7".into(),
+            url: String::new(),
+        });
+    }
+    rig.emit(EventKind::ReleaseStepStarted {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 1,
+        step: "destinations".into(),
+    });
+    let w = rig.world();
+    let cur = alerts::current_failure(&w, PROJECT, "scratch").expect("it stands");
+    assert_eq!(cur.id, r.id);
+    assert!(!cur.finished());
+    let line = alerts::card_line(&w, &rig.landing, cur, now());
+    assert!(line.contains("testflight is Failed"), "{line}");
+}
+
+#[test]
+fn a_failed_run_records_its_jobs_and_a_job_of_its_own_is_still_fixed() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedBeforeUpload);
+    rig.fake.set_failures(RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt: 1,
+            failed: vec![
+                FailedJob {
+                    name: "iOS App".into(),
+                    infra: Some("never got a runner".into()),
+                    ..FailedJob::default()
+                },
+                FailedJob {
+                    name: "Server".into(),
+                    infra: None,
+                    ..FailedJob::default()
+                },
+            ],
+        }],
+    });
+    rig.runner.start(&rig.job(on(2))).unwrap();
+    let r = rig.records().pop().unwrap();
+    let why = "the build run ended Failed: iOS App: never got a runner; Server: failed";
+    let step = r.steps.iter().find(|s| s.name == "build").unwrap();
+    assert_eq!(step.reason, why);
+    let line = alerts::line(&rig.world(), &r);
+    assert!(
+        line.ends_with("failed: iOS App never got a runner, Server failed"),
+        "{line}"
+    );
+    assert_eq!(rig.pass(on(2)).filed.len(), 1);
+}
+
+/// The Releases card of the rig's one train.
+fn card(w: &World) -> mason_protocol::TrainReleases {
+    let mut snap = ProjectSnap::default();
+    snap.trains.insert(
+        "scratch".into(),
+        Snap {
+            public_tag: None,
+            build_tag: None,
+            account: Default::default(),
+            plan: None,
+        },
+    );
+    releases_view(w, "scratch", Some(snap)).trains.remove(0)
+}
+
+/// Task 3758, the shape of djukebox build 16: one upload finished, the other jobs did not.
+#[test]
+fn the_card_says_what_a_failed_build_shipped_until_a_retry_is_ready() {
+    let rig = Rig::new();
+    rig.fake.script(Scenario::FailedAfterUpload);
+    rig.fake
+        .set_destinations(&[("Mac App Store", DestinationState::Confirmed)]);
+    let job = |name: &str, infra: Option<&str>| FailedJob {
+        name: name.into(),
+        infra: infra.map(String::from),
+        ..FailedJob::default()
+    };
+    let failed = |attempt, failed| RunFailures {
+        runs: vec![AttemptedRun {
+            id: "900".into(),
+            attempt,
+            failed,
+        }],
+    };
+    rig.fake.set_failures(failed(
+        1,
+        vec![
+            job("iOS App", Some("never got a runner")),
+            job(".dmg", None),
+            job("Server", Some("never got a runner")),
+        ],
+    ));
+    rig.runner.start(&rig.job(FixConfig::default())).unwrap();
+    let build = rig.records().pop().unwrap();
+    let t = card(&rig.world());
+    let f = t.failure.expect("a failure");
+    assert_eq!(f.build.as_ref().unwrap().id, build.id.0);
+    assert_eq!(f.outcome, "failed-after-upload");
+    assert!(f.line.contains("build 1 failed after upload"), "{}", f.line);
+    assert_eq!(f.uploaded, ["Mac App Store"]);
+    assert_eq!(f.not_uploaded, ["iOS App", ".dmg", "Server"]);
+    assert!(f.not_known.is_empty(), "{:?}", f.not_known);
+    assert!(f.ended_ms > 0);
+    assert_eq!(t.drafts.unwrap().count, 0);
+
+    // A newer build that is running leaves the line.
+    rig.inject(2, None, None, None);
+    let t = card(&rig.world());
+    assert_eq!(t.phase, "running");
+    assert_eq!(t.failure.unwrap().build.unwrap().build, 1);
+    rig.emit(EventKind::ReleaseCancelled {
+        project: PROJECT,
+        train: "scratch".into(),
+        build: 2,
+        reason: "owner".into(),
+    });
+
+    // The failed jobs run again and succeed: nothing is left unfinished on record.
+    rig.fake.script_attempt(Scenario::Ready, failed(2, vec![]));
+    rig.runner
+        .retry(&rig.job(FixConfig::default()), 1)
+        .unwrap();
+    let r = rig.records().remove(0);
+    assert_eq!(r.outcome, Some(ReleaseOutcome::Ready), "{r:?}");
+    for s in r.steps.iter().filter(|s| s.name.starts_with("job:")) {
+        assert_eq!(s.state, ReleaseStepState::Done, "{}", s.name);
+    }
+    assert!(card(&rig.world()).failure.is_none());
+}
+
+#[test]
 fn with_fix_off_a_red_build_files_nothing() {
     let rig = Rig::new();
     rig.fake.script(Scenario::FailedBeforeUpload);
@@ -446,7 +642,7 @@ fn a_red_build_files_one_task_and_a_second_pass_files_none() {
     assert_eq!(rig.records().len(), 1);
 }
 
-/// The whole loop; also what scripts/exit/s2050.sh runs.
+/// The whole loop.
 #[test]
 fn exit_the_filed_task_lands_and_one_new_build_starts_with_the_next_number() {
     let rig = Rig::new();

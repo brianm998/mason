@@ -100,9 +100,12 @@ fn cfg() -> TrackerCfg {
     }
 }
 
+/// The owner's login on the fake tracker.
+const LOGIN: &str = "octo-owner";
+
 /// The project file's tracker section; `import_as` as the owner's machine config says it.
 fn tracker_section(import_as: &str, extra: &str) -> String {
-    format!("[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nimport_as = \"{import_as}\"\n{extra}")
+    format!("[tracker]\nkind = \"github\"\napi = \"http://127.0.0.1:1\"\nrepo = \"o/r\"\ntoken = \"env:MASON_NO_SUCH_TOKEN\"\ninterval_s = 3600\nowner_logins = [\"{LOGIN}\"]\nimport_as = \"{import_as}\"\n{extra}")
 }
 
 /// Imports are queued here: most of these tests are about what happens to a queued task.
@@ -133,7 +136,7 @@ fn task_for(d: &Arc<Daemon>, n: u64) -> Option<Task> {
 #[test]
 fn outside_issues_are_ignored_until_the_owner_labels_them_and_stay_untrusted() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = LOGIN.to_string();
     let mut pr = item(5, "A pull request", &owner, &["mason"]);
     pr.is_pr = true;
     let items = vec![
@@ -183,7 +186,7 @@ fn outside_issues_are_ignored_until_the_owner_labels_them_and_stay_untrusted() {
 #[test]
 fn the_tracker_owns_title_body_priority_and_closure() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = LOGIN.to_string();
     sync_items(&d, pid, "mason", &[item(1, "Old title", &owner, &[])]);
     let t = task_for(&d, 1).unwrap();
     assert_eq!(
@@ -211,7 +214,7 @@ fn the_tracker_owns_title_body_priority_and_closure() {
 #[test]
 fn state_is_mirrored_out_best_effort_and_never_blocks_work() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = LOGIN.to_string();
     sync_items(
         &d,
         pid,
@@ -276,10 +279,9 @@ fn state_is_mirrored_out_best_effort_and_never_blocks_work() {
 #[test]
 fn polling_is_conditional_a_permanent_error_stops_it_and_a_refresh_tries_once_more() {
     let (_s, d, pid) = world_with("");
-    let owner = d.cfg.owner_names[0].clone();
     let fake = Fake::default();
     fake.script.lock().unwrap().push(Ok(Listing::Items {
-        items: vec![item(1, "One", &owner, &[])],
+        items: vec![item(1, "One", LOGIN, &["mason"])],
         etag: Some("\"e1\"".into()),
     }));
     let sum = poll_once(&d, pid, &fake, &cfg()).unwrap();
@@ -423,7 +425,7 @@ fn alerts(d: &Arc<Daemon>) -> Vec<String> {
 #[test]
 fn a_chain_is_imported_in_dependency_order_whatever_the_listing_order() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     // Newest first, as GitHub lists: 103 (body line) on 102 (native) on 101.
     let items = vec![
         with_body(item(103, "Third", &o, &[]), "Depends on #102"),
@@ -449,7 +451,7 @@ fn a_chain_is_imported_in_dependency_order_whatever_the_listing_order() {
 #[test]
 fn an_issue_whose_open_blocker_is_not_a_task_waits_and_says_so() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![
         with_body(item(2, "Dependent", &o, &[]), "Blocked by #1"),
         item(1, "A stranger's, unlabeled", "stranger", &[]),
@@ -480,7 +482,7 @@ fn an_issue_whose_open_blocker_is_not_a_task_waits_and_says_so() {
 #[test]
 fn a_closed_blocker_that_was_never_a_task_is_nothing_to_wait_for() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![
         item(7, "Dependent", &o, &[]),
         Item {
@@ -500,7 +502,7 @@ fn a_closed_blocker_that_was_never_a_task_is_nothing_to_wait_for() {
 #[test]
 fn a_cycle_among_issues_is_not_imported_and_the_alert_names_it() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![
         with_body(item(4, "Four", &o, &[]), "Depends on #5"),
         with_body(item(5, "Five", &o, &[]), "Depends on #4"),
@@ -519,7 +521,7 @@ fn a_cycle_among_issues_is_not_imported_and_the_alert_names_it() {
 #[test]
 fn a_change_on_the_tracker_holds_or_releases_a_queued_task_but_never_pulls_back_a_started_one() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![
         item(1, "A", &o, &[]),
         item(2, "B", &o, &[]),
@@ -573,7 +575,7 @@ fn a_change_on_the_tracker_holds_or_releases_a_queued_task_but_never_pulls_back_
 #[test]
 fn a_canceled_blocker_keeps_the_dependent_held_and_raises_an_alert() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![item(1, "A", &o, &[]), item(2, "B", &o, &[])];
     let nat = native(&[(1, &[]), (2, &[(1, true)])]);
     sync_with_deps(&d, pid, "mason", "o/r", &items, Some(&nat));
@@ -615,7 +617,7 @@ fn owner_issues_are_never_refused_by_a_self_limit() {
         "{}[self]\nmax_open = 1\n",
         tracker_section("queued", "")
     ));
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = LOGIN.to_string();
     let items = vec![
         item(1, "First", &owner, &[]),
         item(2, "Second", &owner, &[]),
@@ -642,7 +644,7 @@ fn owner_issues_are_never_refused_by_a_self_limit() {
 #[test]
 fn the_last_poll_is_recorded_and_a_stop_keeps_the_counts_and_the_reason() {
     let (_s, d, pid) = world();
-    let owner = d.cfg.owner_names[0].clone();
+    let owner = LOGIN.to_string();
     assert!(d
         .tracker_record(pid)
         .is_none_or(|r| r.summary.imported == 0));
@@ -672,13 +674,13 @@ fn the_last_poll_is_recorded_and_a_stop_keeps_the_counts_and_the_reason() {
 // ---- Stage 65: imports start proposed, refusals are visible, hand-filed tasks are adopted ----
 
 /// The open issues of a recorded GitHub listing (`tests/fixtures/github_issues.json`), as
-/// the GitHub adapter reads them. `OWNER` in the recording is this machine's owner.
-fn recorded(d: &Arc<Daemon>) -> Vec<Item> {
+/// the GitHub adapter reads them. `OWNER` in the recording is the owner's login.
+fn recorded() -> Vec<Item> {
     let text = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/github_issues.json"),
     )
     .unwrap()
-    .replace("OWNER", &d.cfg.owner_names[0]);
+    .replace("OWNER", LOGIN);
     let http = Arc::new(mason_adapter_api::http::Recorded::from_json(&text).unwrap());
     let dir = tempfile::tempdir().unwrap();
     let tok = dir.path().join("token");
@@ -708,8 +710,8 @@ fn state_of(d: &Arc<Daemon>, task: TaskId) -> State {
 
 #[test]
 fn a_new_issue_becomes_a_proposed_task_that_waits_for_approval() {
-    let (_s, d, pid) = world_with("");
-    let items = recorded(&d);
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
+    let items = recorded();
     let sum = sync_items(&d, pid, "mason", &items);
     assert_eq!(sum.imported, 6, "{sum:?}");
     let t = task_for(&d, 21).unwrap();
@@ -745,7 +747,7 @@ fn a_new_issue_becomes_a_proposed_task_that_waits_for_approval() {
 #[test]
 fn import_as_queued_still_queues() {
     let (_s, d, pid) = world();
-    sync_items(&d, pid, "mason", &recorded(&d));
+    sync_items(&d, pid, "mason", &recorded());
     assert_eq!(task_for(&d, 22).unwrap().state, State::Queued);
 }
 
@@ -757,10 +759,27 @@ fn proposed_imports_are_never_refused_by_a_limit_and_leave_no_alert() {
     ));
     // The owner's own queued task fills max_open.
     file_task_as(&d, "mine", "x", false, TrustSource::Owner, false);
-    let sum = sync_items(&d, pid, "mason", &recorded(&d));
+    let sum = sync_items(&d, pid, "mason", &recorded());
     assert_eq!((sum.imported, sum.refused), (6, 0), "{sum:?}");
     assert!(not_imported(&d).is_empty());
     assert!(d.tracker_pending(pid).is_empty());
+}
+
+#[test]
+fn an_owner_issue_is_imported_past_a_self_cap_that_refuses_an_outside_one() {
+    let (_s, d, pid) = world_with(&format!(
+        "{}[self]\nmax_open = 50\nper_week = 1\n",
+        tracker_section("queued", "")
+    ));
+    let items = [
+        item(32, "outside", "stranger", &["mason"]),
+        item(33, "second outside", "stranger", &["mason"]),
+        item(31, "owner issue", LOGIN, &[]),
+    ];
+    let sum = sync_items(&d, pid, "mason", &items);
+    assert_eq!((sum.imported, sum.refused), (2, 1), "{sum:?}");
+    assert_eq!(task_for(&d, 31).unwrap().trust, TrustSource::Owner);
+    assert!(task_for(&d, 33).is_none());
 }
 
 #[test]
@@ -769,7 +788,7 @@ fn a_limit_refusal_raises_an_alert_naming_the_issues_and_clears_when_they_import
         "{}[self]\nmax_open = 3\n",
         tracker_section("queued", "")
     ));
-    let mut items = recorded(&d);
+    let mut items = recorded();
     // Issues by an owner name are never refused for a count; outside issues the owner
     // labeled are, so make these outside ones.
     for it in items.iter_mut() {
@@ -810,7 +829,7 @@ fn a_limit_refusal_raises_an_alert_naming_the_issues_and_clears_when_they_import
 
 #[test]
 fn an_open_task_titled_with_the_issue_is_adopted_not_duplicated() {
-    let (_s, d, pid) = world_with("");
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
     let mine = file_task_as(
         &d,
         "Add paging (GitHub #21)",
@@ -834,7 +853,7 @@ fn an_open_task_titled_with_the_issue_is_adopted_not_duplicated() {
     })
     .unwrap();
     let before = d.world().unwrap().tasks.len();
-    let sum = sync_items(&d, pid, "mason", &recorded(&d));
+    let sum = sync_items(&d, pid, "mason", &recorded());
     assert_eq!(sum.adopted, 1, "{sum:?}");
     assert_eq!(
         task_for(&d, 21).unwrap().id,
@@ -853,13 +872,13 @@ fn an_open_task_titled_with_the_issue_is_adopted_not_duplicated() {
         "six issues, one adopted"
     );
     // And it stays one task on the next pass.
-    assert_eq!(sync_items(&d, pid, "mason", &recorded(&d)).imported, 0);
+    assert_eq!(sync_items(&d, pid, "mason", &recorded()).imported, 0);
 }
 
 #[test]
 fn an_issue_linked_to_a_canceled_task_raises_the_relink_alert_and_relink_clears_it() {
-    let (_s, d, pid) = world_with("");
-    let items = recorded(&d);
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
+    let items = recorded();
     sync_items(&d, pid, "mason", &items);
     let t21 = task_for(&d, 21).unwrap().id;
     d.emit(EventKind::Canceled {
@@ -905,8 +924,8 @@ fn an_issue_linked_to_a_canceled_task_raises_the_relink_alert_and_relink_clears_
 
 #[test]
 fn relink_over_http_is_for_the_owner_only() {
-    let (_s, d, pid) = world_with("");
-    let items = recorded(&d);
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
+    let items = recorded();
     sync_items(&d, pid, "mason", &items);
     let t21 = task_for(&d, 21).unwrap().id;
     d.emit(EventKind::Canceled {
@@ -948,8 +967,8 @@ fn relink_over_http_is_for_the_owner_only() {
 
 #[test]
 fn closing_an_issue_cancels_its_proposed_task() {
-    let (_s, d, pid) = world_with("");
-    let mut items = recorded(&d);
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
+    let mut items = recorded();
     sync_items(&d, pid, "mason", &items);
     assert_eq!(task_for(&d, 23).unwrap().state, State::Proposed);
     items.iter_mut().find(|i| i.number == 23).unwrap().open = false;
@@ -964,8 +983,8 @@ fn closing_an_issue_cancels_its_proposed_task() {
 
 #[test]
 fn a_proposed_task_with_unlanded_blockers_shows_proposed_and_held() {
-    let (_s, d, pid) = world_with("");
-    let o = d.cfg.owner_names[0].clone();
+    let (_s, d, pid) = world_with(&tracker_section("proposed", ""));
+    let o = LOGIN.to_string();
     let items = vec![
         with_body(item(102, "Second", &o, &[]), "Depends on #101"),
         item(101, "First", &o, &[]),
@@ -988,14 +1007,10 @@ fn a_proposed_task_with_unlanded_blockers_shows_proposed_and_held() {
     );
 }
 
-fn owner(d: &Arc<Daemon>) -> String {
-    d.cfg.owner_names[0].clone()
-}
-
 #[test]
 fn a_release_is_not_undone_by_the_next_poll_and_lapses_when_github_changes_the_relationship() {
     let (_s, d, pid) = world();
-    let o = owner(&d);
+    let o = LOGIN.to_string();
     let items = vec![
         item(1, "A", &o, &[]),
         item(2, "B", &o, &[]),
@@ -1010,7 +1025,7 @@ fn a_release_is_not_undone_by_the_next_poll_and_lapses_when_github_changes_the_r
     );
     assert_eq!(task_for(&d, 3).unwrap().blockers.len(), 2);
     let msg =
-        mason_daemon::blockers::release(&d, &o, t3, mason_daemon::blockers::Which::From(vec![t1]))
+        mason_daemon::blockers::release(&d, &d.cfg.owner_names[0], t3, mason_daemon::blockers::Which::From(vec![t1]))
             .unwrap();
     assert!(msg.contains("still held by #"), "{msg}");
     // Two more polls with the same recorded answer: the release stands.
@@ -1031,7 +1046,7 @@ fn a_release_is_not_undone_by_the_next_poll_and_lapses_when_github_changes_the_r
 #[test]
 fn an_owner_addition_survives_edits_on_github() {
     let (_s, d, pid) = world();
-    let o = owner(&d);
+    let o = LOGIN.to_string();
     let items = vec![
         item(1, "A", &o, &[]),
         item(2, "B", &o, &[]),
@@ -1044,7 +1059,7 @@ fn an_owner_addition_survives_edits_on_github() {
         task_for(&d, 2).unwrap().id,
         task_for(&d, 3).unwrap().id,
     );
-    mason_daemon::blockers::block(&d, &o, t3, &[t1]).unwrap();
+    mason_daemon::blockers::block(&d, &d.cfg.owner_names[0], t3, &[t1]).unwrap();
     // GitHub drops its own blocker, then lists the one the owner added too and drops it again.
     for deps in [&[][..], &[(1, true)][..], &[][..]] {
         let nat = native(&[(1, &[]), (2, &[]), (3, deps)]);
@@ -1058,7 +1073,7 @@ fn an_owner_addition_survives_edits_on_github() {
 #[test]
 fn blockers_say_where_they_came_from() {
     let (_s, d, pid) = world();
-    let o = owner(&d);
+    let o = LOGIN.to_string();
     let items = vec![
         item(1, "A", &o, &[]),
         item(2, "B", &o, &[]),
@@ -1067,7 +1082,7 @@ fn blockers_say_where_they_came_from() {
     let nat = native(&[(1, &[]), (2, &[]), (3, &[(2, true)])]);
     sync_with_deps(&d, pid, "mason", "o/r", &items, Some(&nat));
     let (t1, t3) = (task_for(&d, 1).unwrap().id, task_for(&d, 3).unwrap().id);
-    mason_daemon::blockers::block(&d, &o, t3, &[t1]).unwrap();
+    mason_daemon::blockers::block(&d, &d.cfg.owner_names[0], t3, &[t1]).unwrap();
     let w = d.world().unwrap();
     let links = mason_daemon::blockers::links(&d, &w, &w.tasks[&t3]);
     let origin = |n: u64| {
@@ -1090,7 +1105,7 @@ fn cancel(d: &Arc<Daemon>, task: TaskId) {
 #[test]
 fn require_label_off_imports_the_owners_unlabelled_issue_and_on_ignores_it() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![item(1, "Owner, unlabelled", &o, &[])];
     let sum = sync_with_rule(&d, pid, "mason", false, "o/r", &items, None);
     assert_eq!((sum.imported, sum.ignored), (1, 0), "{sum:?}");
@@ -1105,7 +1120,7 @@ fn require_label_off_imports_the_owners_unlabelled_issue_and_on_ignores_it() {
 #[test]
 fn require_label_on_imports_labelled_issues_with_the_trust_of_their_author() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![
         item(1, "Owner, labelled", &o, &["mason"]),
         item(2, "Owner, other pipeline", &o, &["pipeline"]),
@@ -1122,7 +1137,7 @@ fn require_label_on_imports_labelled_issues_with_the_trust_of_their_author() {
 #[test]
 fn require_label_on_names_an_unlabelled_blocker_and_ignores_what_it_blocks_in_silence() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     // A labelled issue blocked by an unlabelled open one waits, and says why.
     let items = vec![
         with_body(
@@ -1158,7 +1173,7 @@ fn require_label_on_names_an_unlabelled_blocker_and_ignores_what_it_blocks_in_si
 fn an_unlabelled_issue_of_a_canceled_task_is_listed_as_waiting_only_when_the_label_is_not_required()
 {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let items = vec![item(1, "Unlabelled", &o, &[])];
     sync_with_rule(&d, pid, "mason", false, "o/r", &items, None);
     cancel(&d, task_for(&d, 1).unwrap().id);
@@ -1176,7 +1191,7 @@ fn an_unlabelled_issue_of_a_canceled_task_is_listed_as_waiting_only_when_the_lab
 #[test]
 fn a_label_added_after_the_cancel_files_the_issue_again_but_a_label_it_had_does_not() {
     let (_s, d, pid) = world();
-    let o = d.cfg.owner_names[0].clone();
+    let o = LOGIN.to_string();
     let plain = vec![item(1, "Was unlabelled", &o, &[])];
     let tagged = vec![item(1, "Was unlabelled", &o, &["mason"])];
     sync_with_rule(&d, pid, "mason", false, "o/r", &plain, None);

@@ -23,6 +23,7 @@ fn cover() -> BatchCover {
             runs: vec![],
             watch: false,
             project: String::new(),
+            kept: Default::default(),
         })),
         held: None,
         pool: None,
@@ -55,6 +56,7 @@ fn ask(d: &Arc<mason_daemon::Daemon>, suite: Arc<mason_testing::Suite>) -> Asked
                 &suite,
                 &Members::default(),
                 "batch b1535-test",
+                false,
             )
             .expect("placed on GitHub")
             .expect("the wait was not ended");

@@ -35,7 +35,7 @@ crates/daemon/src/node_fleet.rs	3	existing before #2926; not audited: wrap in ca
 crates/daemon/src/node_mem.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/node_run.rs	2	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/node_serve.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
-crates/daemon/src/nodes.rs	3	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/nodes.rs	4	NodeLine runs under guarded and stores a lease only on Ok; the poller runs each pass under catch_unwind (poll_pass); the browse thread sets no flag or claim; the reconnect thread sets only its view's reconnect_result, and reconnect_due goes by time, so it runs again
 crates/daemon/src/notices.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/notify.rs	2	the direct speech thread sets nothing; the older: existing before #2926, not audited
 crates/daemon/src/ownwait.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify

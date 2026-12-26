@@ -274,6 +274,7 @@ fn a_batch_suite_falling_back_here_takes_its_slots_ranked_as_the_batch() {
         runs: vec![],
         watch: false,
         project: String::new(),
+        kept: Default::default(),
     };
     let batch = {
         let (d, order) = (d.clone(), order.clone());

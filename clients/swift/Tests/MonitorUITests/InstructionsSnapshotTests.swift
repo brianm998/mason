@@ -43,6 +43,29 @@ final class InstructionsSnapshotTests: XCTestCase {
         return png.map { [UInt8]($0) }
     }
 
+    private final class Box { var frames = CodeBoxFrames() }
+
+    /// Whether the steps draw a copy icon, offscreen.
+    private func copyIconWidth(_ steps: [Mason_V1_OwnerStep]) -> CGFloat {
+        let m = MonitorModel()
+        XCTAssertTrue(m.openInstructions(task: 7, card: card(version: 0, steps: steps), option: 0))
+        let box = Box()
+        let view = InstructionsSteps(model: m, state: m.instructions!, showPrevious: .constant(false))
+            .frame(width: 600)
+            .onPreferenceChange(CodeBoxFramesKey.self) { box.frames = $0 }
+            .environment(\.theme, Theme(dark: false, scale: 1))
+        let host = NSHostingView(rootView: view)
+        host.frame = CGRect(x: 0, y: 0, width: 600, height: 500)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        return box.frames.icon.width
+    }
+
+    func testAStepByHandHasNoCopyControl() {
+        XCTAssertGreaterThan(copyIconWidth([step("any", "ls")]), 0)
+        XCTAssertEqual(copyIconWidth([step("any", "")]), 0)
+    }
+
     func testTheDialogRendersTwoHostsAndARevisedStep() {
         let first = [step("marmot", "security unlock-keychain login.keychain", dir: "/Users/me/git"), step("coordinator", "mason node doctor marmot")]
         let m = MonitorModel()

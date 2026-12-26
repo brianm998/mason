@@ -175,6 +175,35 @@ pub fn in_range(wt: &Path, base: &str, head: &str) -> Result<Added, git::GitErro
     Ok(from_parts(&diff, &paths, &[]))
 }
 
+/// The tests and exit scripts `base..head` adds or edits: what the landing minimum runs for the
+/// task that changed them (decision 3472). A test counts when its function is new or its text
+/// differs (`covtext::compare`, as test selection reads it); a deleted file has none.
+pub fn changed_in_range(wt: &Path, base: &str, head: &str) -> Result<Added, git::GitError> {
+    let range = format!("{base}..{head}");
+    let names = git::run(wt, &["diff", "--name-only", "--no-renames", &range, "--"])?;
+    let mut out = Added::default();
+    for p in names.lines().filter(|p| !p.is_empty()) {
+        let rust = p.ends_with(".rs");
+        if !rust && !is_exit_script(p) {
+            continue;
+        }
+        // Not at `head`: deleted by the range, nothing of it can run.
+        if git::run(wt, &["cat-file", "-e", &format!("{head}:{p}")]).is_err() {
+            continue;
+        }
+        if !rust {
+            out.exits.push(p.to_string());
+            continue;
+        }
+        let new = git::run(wt, &["show", &format!("{head}:{p}")])?;
+        let old = git::run(wt, &["show", &format!("{base}:{p}")]).ok();
+        let change = crate::covtext::compare(old.as_deref(), Some(&new));
+        out.tests
+            .extend(change.tests.into_iter().map(|n| (p.to_string(), n)));
+    }
+    Ok(out)
+}
+
 /// The test fn names a failing run's output names, among those `added` has (a line like
 /// `test a::b::name ... FAILED`).
 pub fn failing_among(added: &Added, output: &str) -> Vec<String> {

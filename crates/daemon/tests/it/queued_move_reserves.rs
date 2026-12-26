@@ -7,27 +7,35 @@
 //! the run queued; the clock is driven, and nothing asserts a duration. What is not run: the
 //! suite's command on the node, or a real runner.
 
-use crate::gha_hop::{status, suite, world, NID, ON};
+use crate::gha_hop::{hold, node_full, status, suite, world, NID, ON};
+use crate::support::wait_for;
 use mason_adapter_api::http::{Http, Request, Response, Transport};
 use mason_adapters::github::{GitHub, TokenRef};
+use mason_core::TaskId;
+use mason_daemon::batch_suite;
 use mason_daemon::nodes::{self, Os};
+use mason_daemon::place::{Place, Source};
 use mason_daemon::remote::{
     moves_of, run_or_fallback, units_for, Clock, Grant, NodeMove, Outcome, Reserved, RunSpec, Site,
     StopWhy,
 };
+use mason_daemon::sched::Lease;
+use mason_scheduler::{Needs, Rank};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-struct Fake(AtomicU64);
+/// The fake clock, and how long each sleep really takes (so that another thread can act).
+struct Fake(AtomicU64, Duration);
 impl Clock for Fake {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
     fn sleep(&self, ms: u64) {
         self.0.fetch_add(ms, Ordering::SeqCst);
+        std::thread::sleep(self.1);
     }
 }
 
@@ -127,10 +135,21 @@ fn repo(root: &Path) -> std::path::PathBuf {
 /// Follows one queued run for twenty minutes of the fake clock, then leaves it where it is.
 /// Returns whether it was handed back for a node, and how often it was cancelled.
 fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
+    follow_until(id, mv, gh, None)
+}
+
+/// [`follow`], or until `done` is set: the clock then runs on for as long as the test acts.
+fn follow_until(
+    id: &str,
+    mv: &NodeMove,
+    gh: Arc<Queued>,
+    done: Option<Arc<AtomicBool>>,
+) -> (bool, usize) {
     let root = tempfile::tempdir().unwrap();
     let token = root.path().join("token");
     std::fs::write(&token, "x").unwrap();
-    let clock = Arc::new(Fake(AtomicU64::new(1_000_000)));
+    let pause = Duration::from_millis(if done.is_some() { 5 } else { 0 });
+    let clock = Arc::new(Fake(AtomicU64::new(1_000_000), pause));
     let site = Site {
         cwd: repo(root.path()),
         remote: "origin".into(),
@@ -147,6 +166,7 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
         resplit: None,
         test_env: vec![],
         host_os: Os::Linux,
+        default_label_free: false,
         gh: GitHub::new(
             gh.clone(),
             "https://api.github.com",
@@ -188,7 +208,15 @@ fn follow(id: &str, mv: &NodeMove, gh: Arc<Queued>) -> (bool, usize) {
     };
     let grant = Grant::borrowed(None, units_for("ubuntu-latest", 8));
     let end = clock.now_ms() + 20 * 60_000;
-    let stop = move || (clock.now_ms() > end).then_some(StopWhy::Detached);
+    // A guard against a hang, should what the test waits for never happen.
+    let began = std::time::Instant::now();
+    let stop = move || {
+        let over = match &done {
+            Some(done) => done.load(Ordering::SeqCst) || began.elapsed().as_secs() > 90,
+            None => clock.now_ms() > end,
+        };
+        over.then_some(StopWhy::Detached)
+    };
     let out = run_or_fallback(&site, &spec, &root.path().join("logs"), &stop, &grant);
     let handed_back = match out {
         Ok(None) => true,
@@ -276,4 +304,116 @@ fn the_move_count_survives_a_restart() {
     let third = queued(&d, 1);
     assert_eq!(follow("a", &third, Arc::default()), (false, 0));
     assert_eq!(d.broker.used(&nodes::resource(NID)), 0);
+}
+
+/// Every request waiting for the node's unit.
+fn in_line(d: &Arc<mason_daemon::Daemon>) -> u32 {
+    let last = Rank::new(false, 0, 9, u64::MAX, u64::MAX, false).debt();
+    d.broker.waiting_ahead_of(&nodes::resource(NID), last)
+}
+
+/// An urgent, old task's request for the node's unit, waiting in its line.
+fn task_waits(d: &Arc<mason_daemon::Daemon>) -> std::sync::mpsc::Receiver<Lease> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let line = d.clone();
+    std::thread::spawn(move || {
+        let lease = line.broker.acquire_beside(
+            TaskId(5),
+            "#5 test",
+            Rank::new(false, 1, 0, 1, 5, false),
+            Needs::of(&[(&nodes::resource(NID), 1)]),
+            &|| true,
+            &mut |_| {},
+        );
+        let _ = tx.send(lease.unwrap());
+    });
+    wait_for("the task's request in the node's line", 60, || in_line(d) == 1);
+    rx
+}
+
+fn of_a_batch(d: &Arc<mason_daemon::Daemon>) -> NodeMove {
+    nodes::queued_move(d, "scratch", None, Some(&suite(None))).expect("a move is set")
+}
+
+const LANDING_RUN: &str = "b7-u-cargo-workspace";
+
+#[test]
+fn a_queued_landing_run_takes_the_next_node_slot_ahead_of_waiting_task_work() {
+    let (_s, d) = world(ON);
+    let other = node_full(&d);
+    let task = task_waits(&d);
+    let on_github = Place::GitHub {
+        runs_on: "ubuntu-latest".into(),
+        from: Source::Global,
+        why: String::new(),
+    };
+    batch_suite::placed(&d, "scratch", "b7-u", "cargo-workspace", &on_github);
+    let mv = of_a_batch(&d);
+    let run = {
+        let mv = mv.clone();
+        std::thread::spawn(move || {
+            follow_until(LANDING_RUN, &mv, Arc::default(), Some(Default::default()))
+        })
+    };
+    wait_for("the batch's request in the node's line", 60, || {
+        in_line(&d) == 2
+    });
+    drop(other);
+    assert_eq!(run.join().unwrap(), (true, 1));
+    let unit = mv.take().expect("the unit goes to the caller");
+    assert_eq!(unit.nid, NID);
+    assert!(task.try_recv().is_err(), "the task still waits");
+    let placed = batch_suite::read(&d.store, 7)[0].placed.clone();
+    assert!(placed.contains("also waiting for node marmot"), "{placed}");
+}
+
+#[test]
+fn a_landing_run_a_runner_started_gives_up_its_place_in_the_node_line() {
+    let (_s, d) = world(ON);
+    let other = node_full(&d);
+    let mv = of_a_batch(&d);
+    let gh: Arc<Queued> = Arc::default();
+    let done: Arc<AtomicBool> = Default::default();
+    let run = {
+        let (mv, gh, done) = (mv.clone(), gh.clone(), done.clone());
+        std::thread::spawn(move || follow_until(LANDING_RUN, &mv, gh, Some(done)))
+    };
+    wait_for("the batch's request in the node's line", 60, || {
+        in_line(&d) == 1
+    });
+    gh.started.store(true, Ordering::SeqCst);
+    wait_for("the request out of the line", 60, || in_line(&d) == 0);
+    drop(other);
+    // The freed unit is for others: nothing of the run holds it.
+    drop(hold(&d, &nodes::resource(NID), 6));
+    assert_eq!(d.broker.used(&nodes::resource(NID)), 0);
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(run.join().unwrap(), (false, 0));
+    assert!(mv.take().is_none());
+}
+
+#[test]
+fn an_outside_recheck_keeps_its_rank_behind_task_work() {
+    let (_s, d) = world(ON);
+    let other = node_full(&d);
+    let task = task_waits(&d);
+    let mv = of_a_batch(&d);
+    let ask = mv.landing.clone().expect("a run of no task may be a batch's");
+    for id in [
+        "outside-a8ee9b3926-u-cargo-workspace",
+        "b7-post-n-cargo-workspace",
+        "b7-post-exit-n-cargo-workspace",
+        "debt3-n-cargo-workspace",
+    ] {
+        assert!(ask(id).is_none(), "{id} is no landing run");
+    }
+    assert!(ask(LANDING_RUN).is_some());
+    drop(other);
+    let lease = task.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert_eq!(
+        follow("outside-a8ee9b3926-u-cargo-workspace", &mv, Arc::default()),
+        (false, 0)
+    );
+    assert!(mv.take().is_none());
+    drop(lease);
 }
