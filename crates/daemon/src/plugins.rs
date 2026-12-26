@@ -115,28 +115,23 @@ pub fn scan_commit(repo: &Path, commit: &str) -> Scan {
         commit: commit.to_string(),
         extensions: vec![],
     };
-    let Ok(out) = mason_landing::proc::output(
-        mason_landing::git::command_in(repo)
-            .args([
-                "ls-tree",
-                "-r",
-                "-z",
-                "--full-tree",
-                commit,
-                "--",
-                &format!("{DIR}/"),
-            ])
-            .current_dir(repo),
-        mason_landing::git::default_deadline(),
+    let Ok(listing) = mason_landing::git::run_bytes(
+        repo,
+        &[
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+            "--",
+            &format!("{DIR}/"),
+        ],
     ) else {
         return scan;
     };
-    if !out.status.success() {
-        return scan;
-    }
     let mut folders: BTreeMap<String, Vec<(String, bool, String)>> = BTreeMap::new();
     let mut odd: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for rec in String::from_utf8_lossy(&out.stdout)
+    for rec in String::from_utf8_lossy(&listing)
         .split('\0')
         .filter(|r| !r.is_empty())
     {

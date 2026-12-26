@@ -7,10 +7,10 @@
 #![cfg(unix)]
 
 use crate::support::orphans::{
-    blocking_loop, claim, is_leaked_fixture, parse_etime, scratch_root_of, sweep_leftovers,
-    sweep_now,
+    blocking_loop, claim, is_leaked_fixture, parse_etime, scratch_root_of, sweep_due,
+    sweep_leftovers, sweep_these,
 };
-use crate::support::GroupChild;
+use crate::support::{file_task, happy_script, wait_for, GroupChild, Scratch};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -68,7 +68,7 @@ fn owner_killed_leaves_nothing() {
         .unwrap();
     wait_until("the owner to hold its root", || root.join("ready").exists());
     let mut host = fake_host(&root);
-    sweep_now();
+    sweep_these(&[&root]);
     assert!(root.exists(), "a held root was removed");
     assert!(
         host.try_wait().unwrap().is_none(),
@@ -76,7 +76,7 @@ fn owner_killed_leaves_nothing() {
     );
     owner.kill().unwrap();
     owner.wait().unwrap();
-    sweep_now();
+    sweep_these(&[&root]);
     let status = host.wait().unwrap();
     assert!(!status.success());
     assert!(!root.exists(), "the dead root was not removed");
@@ -87,7 +87,7 @@ fn root_held_by_this_process_is_left_alone() {
     let root = fresh_root();
     let owner = claim(&root);
     let mut host = fake_host(&root);
-    sweep_now();
+    sweep_these(&[&root]);
     assert!(root.exists());
     assert!(host.try_wait().unwrap().is_none());
     drop(owner);
@@ -96,11 +96,128 @@ fn root_held_by_this_process_is_left_alone() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A root's time set `ago` in the past.
+fn aged(root: &Path, ago: Duration) {
+    std::fs::File::open(root)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - ago)
+        .unwrap();
+}
+
+/// What a removal that lost the race with a writer left: no lock, and only what a world holds.
+/// Such a root is removed well before the day a lock-less root of another kind is kept.
+#[test]
+fn what_a_removed_world_left_is_swept_and_nothing_else_is() {
+    let hour = Duration::from_secs(3600);
+    let marker = |root: &Path| {
+        std::fs::create_dir_all(root.join("d/t/1")).unwrap();
+        std::fs::write(root.join("d/t/1/worktree-busy"), "1\n").unwrap();
+    };
+    let left = fresh_root();
+    marker(&left);
+    let young = fresh_root();
+    marker(&young);
+    let named = fresh_root();
+    marker(&named);
+    let mut host = fake_host(&named);
+    // A test's own directory, not a world's: another name, or other things in it.
+    let gate = tempfile::Builder::new()
+        .prefix("msgate")
+        .tempdir_in("/tmp")
+        .unwrap()
+        .keep();
+    marker(&gate);
+    let other = fresh_root();
+    std::fs::write(other.join("started"), "").unwrap();
+    for root in [&left, &named, &gate, &other] {
+        aged(root, hour);
+    }
+    sweep_these(&[&left, &young, &named, &gate, &other]);
+    assert!(!left.exists(), "the leftover was kept");
+    for kept in [&young, &named, &gate, &other] {
+        assert!(kept.exists(), "{} was removed", kept.display());
+    }
+    assert!(
+        host.try_wait().unwrap().is_none(),
+        "a lock-less root's process was stopped"
+    );
+    host.kill().unwrap();
+    host.wait().unwrap();
+    for root in [young, named, gate, other] {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+/// A dead root that cannot be emptied keeps its lock, so it is still known to be dead.
+#[test]
+fn a_removal_that_fails_keeps_the_lock_for_the_next_sweep() {
+    use std::os::unix::fs::PermissionsExt;
+    // Not in `/tmp`: another run's sweep, of an older build, would take the lock with it.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    drop(claim(&root));
+    let stuck = root.join("stuck");
+    std::fs::create_dir(&stuck).unwrap();
+    std::fs::write(stuck.join("file"), "").unwrap();
+    let mode = |m| std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    sweep_these(&[&root]);
+    let kept = root.join("owner.lock").exists();
+    mode(0o700);
+    assert!(kept, "the lock went before the rest did");
+    sweep_these(&[&root]);
+    assert!(!root.exists(), "the dead root was not removed");
+}
+
+#[test]
+fn a_sweep_is_due_once_in_each_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let stamp = dir.path().join("stamp");
+    let hour = Duration::from_secs(3600);
+    assert!(sweep_due(&stamp, hour), "never swept");
+    assert!(!sweep_due(&stamp, hour), "swept a moment ago");
+    std::fs::File::options()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - 2 * hour)
+        .unwrap();
+    assert!(sweep_due(&stamp, hour), "the last sweep is old");
+}
+
+/// A world's end waits for its daemon's threads and then removes the root: a job still
+/// running would otherwise write into it (`d/t/<task>/worktree-busy`) after it had gone.
+#[test]
+fn a_world_with_a_step_running_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let release = dir.path().join("release");
+    let started = dir.path().join("started");
+    let gate = blocking_loop(dir.path(), &release, std::process::id(), "0.05");
+    let s = Scratch::new(
+        &format!("touch '{}'; {gate}", started.display()),
+        happy_script(),
+    );
+    let d = s.start();
+    file_task(&d, "hold");
+    wait_for("the test step to start", 600, || started.exists());
+    let threads = d.thread_probe();
+    let root = s.root.path().to_path_buf();
+    drop(d);
+    drop(s);
+    let jobs: Vec<String> = threads()
+        .into_iter()
+        .filter(|n| n.starts_with("job-"))
+        .collect();
+    assert!(jobs.is_empty(), "jobs outlived their world: {jobs:?}");
+    assert!(!root.exists(), "the world's root was left behind");
+}
+
 #[test]
 fn young_root_without_lock_is_left_alone() {
     let root = fresh_root();
     let mut host = fake_host(&root);
-    sweep_now();
+    sweep_these(&[&root]);
     assert!(root.exists());
     assert!(host.try_wait().unwrap().is_none());
     host.kill().unwrap();
@@ -132,7 +249,7 @@ fn a_sweep_spares_the_job_whose_group_an_orphan_is_in() {
     .unwrap();
     wait_until("the orphan to start", || pid_file.exists());
     std::fs::remove_dir_all(&root).unwrap();
-    sweep_now();
+    sweep_these(&[&root]);
     let gone = notes.path().join("pid.gone");
     wait_until("the orphan to be stopped", || {
         gone.exists() || job.try_wait().unwrap().is_some()

@@ -23,6 +23,12 @@ public enum LandingExplain {
         case "passed": out.append(Chip(text: "flaky", tone: "neutral"))
         default: break
         }
+        // The daemon's words for the base (#3572); an older daemon sends none.
+        if !t.baseVerdict.isEmpty {
+            let tone = t.base == "red" ? "good" : t.base == "red_different" ? "bad" : "neutral"
+            out.append(Chip(text: t.baseVerdict, tone: tone))
+            return out
+        }
         switch t.base {
         case "green": out.append(Chip(text: "green at base", tone: "neutral"))
         case "red": out.append(Chip(text: "red at base: excused", tone: "good"))
