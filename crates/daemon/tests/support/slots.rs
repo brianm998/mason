@@ -462,6 +462,10 @@ struct Watched {
     since: Instant,
     pids: Vec<u32>,
     killed: bool,
+    /// What the test is waiting for right now (see [`waiting`]).
+    waiting: Option<String>,
+    /// Its `mason-world-slow` line was written.
+    said_slow: bool,
 }
 
 static WATCHED: Mutex<Vec<Watched>> = Mutex::new(Vec::new());
@@ -496,6 +500,7 @@ fn watch_new() -> u64 {
             .name("world-watchdog".into())
             .spawn(|| loop {
                 std::thread::sleep(Duration::from_secs(2));
+                report_slow(max_hold() / 2);
                 kill_hung(max_hold());
             });
     });
@@ -506,6 +511,8 @@ fn watch_new() -> u64 {
         since: Instant::now(),
         pids: vec![],
         killed: false,
+        waiting: None,
+        said_slow: false,
     });
     id
 }
@@ -523,6 +530,66 @@ pub fn note_child(pid: u32) {
 pub fn forget_child(pid: u32) {
     for w in watched().iter_mut() {
         w.pids.retain(|p| *p != pid);
+    }
+}
+
+/// The current thread's test is waiting for something until this is dropped.
+pub struct Waiting(());
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        set_waiting(None);
+    }
+}
+
+/// Record what the current test thread is waiting for, for [`slow_lines`].
+pub fn waiting(what: &str) -> Waiting {
+    set_waiting(Some(what));
+    Waiting(())
+}
+
+fn set_waiting(what: Option<&str>) {
+    let me = thread_name();
+    for w in watched().iter_mut().filter(|w| w.test == me) {
+        w.waiting = what.map(str::to_string);
+    }
+}
+
+/// One `mason-world-slow <held_ms> <test> waiting for: <what>` line for each test (only `test`,
+/// when given) that has held a world for `after` or longer, once per world. A test stuck in
+/// its own code, and not in a wait, reads `not in a wait`.
+///
+/// A wait's floor can be as long as the limit of the script that runs the test, so a stuck
+/// wait is killed before it can fail and say what it waited for (s546, #3873).
+pub fn slow_lines(after: Duration, test: Option<&str>) -> Vec<String> {
+    let mut out = vec![];
+    for w in watched().iter_mut() {
+        let held = w.since.elapsed();
+        if w.said_slow || held < after || test.is_some_and(|t| t != w.test) {
+            continue;
+        }
+        w.said_slow = true;
+        let what = match &w.waiting {
+            Some(what) => format!("waiting for: {what}"),
+            None => "not in a wait".to_string(),
+        };
+        out.push(format!(
+            "mason-world-slow {} {} {what}",
+            held.as_millis(),
+            w.test
+        ));
+    }
+    out
+}
+
+/// Write the [`slow_lines`] to the process's stderr, past libtest's capture.
+fn report_slow(after: Duration) {
+    use std::io::Write;
+    // Collected first: the lock is not held while writing.
+    let lines = slow_lines(after, None);
+    let mut err = std::io::stderr();
+    for line in lines {
+        let _ = writeln!(err, "{line}");
     }
 }
 
