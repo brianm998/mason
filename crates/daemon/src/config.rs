@@ -3242,6 +3242,10 @@ pub struct RemoteCfg {
     pub test_env: Vec<(String, String)>,
     /// `prefer = "nodes" | "github"`: overrides `[nodes] prefer` for this project (#2029).
     pub prefer: Option<Prefer>,
+    /// `overflow = false`: under `favor-local` a busy or held machine never sends a run to
+    /// GitHub; it waits here (a node may still take it). `github_only` suites and suites whose
+    /// own `runs_on` needs an OS this Mac lacks still go. Default `true`.
+    pub overflow: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3809,6 +3813,12 @@ fn parse_services(id: &str, doc: &DocumentMut) -> Result<ServicesCfg, String> {
             remote_queue_max: int(t, "remote_queue_max", 4) as u32,
             fallback_local,
             mode,
+            overflow: match t.get("overflow") {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    format!("{id}: `[remote_runs] overflow` is `true` or `false`")
+                })?,
+            },
             prefer: match get(t, "prefer").as_deref() {
                 None => None,
                 Some("nodes") => Some(Prefer::Nodes),
@@ -5613,6 +5623,19 @@ mod tests {
         for bad in ["red_window = 51", "red_share = 2", "red_retry = -1"] {
             let e = parse_nodes(&format!("[nodes]\n{bad}\n")).unwrap_err();
             assert!(e.contains("nodes.red_"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_projects_overflow_is_read_and_must_be_a_bool() {
+        let f = "path=\"/r\"\nbase=\"m\"\ntest=\"t\"\nremote=\"origin\"\n[ci]\nkind=\"github-actions\"\nrepo=\"o/r\"\ntoken=\"env:T\"\n[remote_runs]\nkind=\"github-actions\"\n";
+        let read = |extra: &str| parse_project("p", &format!("{f}{extra}"));
+        assert!(read("").unwrap().services.remote.unwrap().overflow);
+        assert!(read("overflow=true\n").unwrap().services.remote.unwrap().overflow);
+        assert!(!read("overflow=false\n").unwrap().services.remote.unwrap().overflow);
+        for bad in ["overflow=\"false\"\n", "overflow=0\n"] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains("`[remote_runs] overflow`"), "{e}");
         }
     }
 

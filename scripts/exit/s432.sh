@@ -14,7 +14,8 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; tail -20 "$root/masond.log" >&2 || true; exit 1; }
 
 echo "== 1. a healthy daemon reports no findings"
-cargo build -q --features mason-daemon/test-config --workspace --bins
+. scripts/lib/e2e.sh
+e2e_build --features mason-daemon/test-config --workspace --bins
 bin=target/debug
 cpu="$root/cpu"; echo 0 > "$cpu"; printf 'cpu_file=%s\n' "$cpu" > "$root/test-config"; export MASON_TEST_CONFIG="$root/test-config"
 free() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
@@ -33,10 +34,12 @@ echo "PASS: no findings on a healthy daemon, and history is readable"
 kill "$daemon"; wait "$daemon" 2>/dev/null || true; daemon=""
 
 echo "== 2. stuck task, one tick, session, banner, count, proposal, end"
+if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
 out=$(cargo test -q -p mason-daemon --test it health:: 2>&1) || { echo "$out" >&2; fail "the health tests failed"; }
 echo "$out" | grep -E '^test result' | tail -2
 out=$(cargo test -q -p mason-core --lib -- health 2>&1) || { echo "$out" >&2; fail "the core health tests failed"; }
 echo "$out" | grep -E '^test result' | tail -1
 out=$(cargo test -q -p mason-adapter-api --lib -- health 2>&1) || { echo "$out" >&2; fail "the contract tests failed"; }
 echo "$out" | grep -E '^test result' | tail -1
+fi
 echo "s432: all checks passed"
