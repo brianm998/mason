@@ -542,9 +542,9 @@ pub(super) async fn add_task(
     let who = who_of(&headers);
     // A step's agent files as an agent: the `[self]` caps count its filings, and its `explored`
     // is not honoured (#2378). Only the owner, here or on a device, files as the owner.
-    let trust = match caller {
-        mason_core::access::Principal::Agent { .. } => TrustSource::OwnerAgent,
-        _ => TrustSource::Owner,
+    let agent = match caller {
+        mason_core::access::Principal::Agent { task, .. } => Some(TaskId(task)),
+        _ => None,
     };
     let d2 = d.clone();
     let v = d
@@ -587,7 +587,10 @@ pub(super) async fn add_task(
             if b["strict_after"].as_bool().unwrap_or(false) && !hint.is_empty() {
                 return Err(fail(StatusCode::BAD_REQUEST, hint_text(&hint)));
             }
-            let (task, seq) = file_request(&d2, pid, &b, trust)?;
+            let (task, seq) = match agent {
+                Some(from) => file_from_step_agent(&d2, pid, &b, from)?,
+                None => file_request(&d2, pid, &b, TrustSource::Owner)?,
+            };
             let mut r = json!({"task": task, "seq": seq});
             if !hint.is_empty() {
                 r["warning"] = json!(hint_text(&hint));
@@ -645,6 +648,24 @@ pub(crate) fn file_request(
     })
 }
 
+/// A filing by the agent of a step of task `from` (SR-13): it waits for the owner's approval,
+/// carries the lowest trust of its filer's chain (#2414) and no owner-only setting.
+fn file_from_step_agent(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    b: &Value,
+    from: TaskId,
+) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
+    let w = d.world().map_err(store_err)?;
+    let trust = match crate::proposals::inherited_trust(d, &w, Some(from)) {
+        Some(TrustSource::Outside) => TrustSource::Outside,
+        _ => TrustSource::OwnerAgent,
+    };
+    file_as(d, pid, b, trust, Some(from), |d, pid| {
+        crate::selfguard::check_filing_agent(d, pid, trust)
+    })
+}
+
 /// [`file_request`] with `guard` in place of selfguard's check for a filing that is not a
 /// proposal: a caller whose filings selfguard counts differently (a release setup) passes its own.
 pub(crate) fn file_request_guarded(
@@ -654,9 +675,21 @@ pub(crate) fn file_request_guarded(
     trust: TrustSource,
     guard: impl FnOnce(&Daemon, ProjectId) -> Result<(), String>,
 ) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
-    // A proposal spends nothing, so only the cooldown refuses it (decision 0046).
-    let proposed = b["proposed"].as_bool().unwrap_or(false);
-    if proposed {
+    file_as(d, pid, b, trust, None, guard)
+}
+
+fn file_as(
+    d: &Arc<Daemon>,
+    pid: ProjectId,
+    b: &Value,
+    trust: TrustSource,
+    step_agent: Option<TaskId>,
+    guard: impl FnOnce(&Daemon, ProjectId) -> Result<(), String>,
+) -> Result<(Option<u64>, u64), (StatusCode, Json<Value>)> {
+    // A proposal spends nothing, so only the cooldown refuses it (decision 0046). A step
+    // agent's filing is always one, and `guard` still holds it to the caps.
+    let proposed = step_agent.is_some() || b["proposed"].as_bool().unwrap_or(false);
+    if proposed && step_agent.is_none() {
         crate::selfguard::check_filing_proposal(d, pid)
     } else {
         guard(d, pid)
@@ -673,6 +706,12 @@ pub(crate) fn file_request_guarded(
     mason_definition::filing::refuse_run_on_claim(&filing)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     // Where its runs go (#699): the owner's choice, written with the filing.
+    if step_agent.is_some() && !b["run_on"].is_null() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "`run_on` is the owner's choice; a step's agent cannot set it in a filing",
+        ));
+    }
     let run_on = match b["run_on"].as_str() {
         None => None,
         Some(v) => {
@@ -693,6 +732,11 @@ pub(crate) fn file_request_guarded(
         None => mason_definition::filing::testing_claim(&filing)
             .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?,
     };
+    // A step's agent may ask for more testing than the default, never less.
+    let level = level.map(|l| match step_agent {
+        Some(_) => l.max(TestingLevel::default()),
+        None => l,
+    });
     let claimed_exact = mason_definition::filing::testing_override_claim(&filing, from_owner)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?;
     let asked_exact = b["testing_override"].as_bool().unwrap_or(false);
@@ -777,8 +821,17 @@ pub(crate) fn file_request_guarded(
             .set_task_override(t, mason_definition::layers::RUN_ON, &v, "owner", now_ms())
             .map_err(store_err)?;
     }
+    let by = match step_agent {
+        Some(from) => format!("agent of task #{}", from.0),
+        None => "owner".to_string(),
+    };
     if let Some(t) = task {
-        record_testing(d, t, level, exact, "owner").map_err(store_err)?;
+        record_testing(d, t, level, exact, &by).map_err(store_err)?;
+        if step_agent.is_some() {
+            d.store
+                .set_task_override(t, crate::selfguard::FILED_BY, &by, &by, now_ms())
+                .map_err(store_err)?;
+        }
     }
     Ok((task, appended.seq))
 }
