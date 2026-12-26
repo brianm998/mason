@@ -1859,6 +1859,15 @@ pub(super) fn run_hosted_once(
         tracing::info!(%id, "not attaching to the host: it was started for another tree or command");
         discard_host(&hosts, id, log_dir);
     }
+    // The project's sandbox (s3934); its proxy is held until the command ends.
+    let project = crate::sandboxing::project_at(d, cwd);
+    let egress = project.as_ref().map(|p| {
+        let task = env
+            .iter()
+            .find(|(k, _)| k == "MASON_TASK")
+            .and_then(|(_, v)| v.parse().ok());
+        crate::sandboxing::command_egress(d, p, task, id, log_dir)
+    });
     if !dir.join("host.kv").exists() {
         // The changed-exit-scripts runner is given the scripts the coverage map selects.
         let mut env = env;
@@ -1871,19 +1880,29 @@ pub(super) fn run_hosted_once(
             }
         }
         crate::exitcov::provide(cmd, cwd, id, &mut env);
+        // The run budget is this suite's own limit, the one the watcher below kills at, not
+        // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
+        // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
+        let mut env = crate::jobs::with_run_budget(
+            crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
+            limit,
+        );
+        let argv = crate::sandboxing::confine(
+            d,
+            project.as_ref(),
+            cwd,
+            vec!["sh".into(), "-c".into(), cmd.to_string()],
+            &mut env,
+            egress.as_ref(),
+        )
+        .map_err(HostedErr::Other)?;
         let o = SpawnOptions {
             host_bin: d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.to_string(),
-            cmd: vec!["sh".into(), "-c".into(), cmd.to_string()],
+            cmd: argv,
             cwd: Some(cwd.to_path_buf()),
-            // The run budget is this suite's own limit, the one the watcher below kills at, not
-            // the step's shortest (`step_env_pairs`): it replaces any value already in `env`.
-            // Only the allow-list and the suite's declared `env:` needs reach the command (s2923).
-            env: crate::jobs::with_run_budget(
-                crate::runenv::from_process(&env, &crate::runenv::needs_of_suites(watch)),
-                limit,
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
