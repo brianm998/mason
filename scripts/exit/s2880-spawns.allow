@@ -57,6 +57,7 @@ crates/daemon/src/second_stage.rs	1	existing before #2926; not audited: wrap in 
 crates/daemon/src/stable_app.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/stall.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/suites/evidence.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
+crates/daemon/src/suites/once.rs	1	bg::guarded reports a panic and Settle ends the names' Running entries however the run ends
 crates/daemon/src/suites/run.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/targets.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify
 crates/daemon/src/taskcache.rs	1	existing before #2926; not audited: wrap in catch_unwind or justify

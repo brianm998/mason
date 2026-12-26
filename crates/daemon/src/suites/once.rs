@@ -43,6 +43,38 @@ pub(crate) struct Had {
     pub passed: Vec<String>,
 }
 
+/// Ends the `Running` entries of one thread's names however the run ends: a name with no result,
+/// as after a panic, is unanswered. One left `Running` would keep the project from ever having
+/// another such run.
+struct Settle {
+    daemon: PathBuf,
+    project: String,
+    /// `(suite, name, how often it went unanswered)`.
+    names: Vec<(String, String, u32)>,
+    now: u64,
+    /// Each name the run answered, and whether it passed.
+    done: std::collections::BTreeMap<String, bool>,
+}
+
+impl Drop for Settle {
+    fn drop(&mut self) {
+        let mut l = asked();
+        for (_, name, tries) in &self.names {
+            let mine = |e: &&mut Entry| {
+                e.daemon == self.daemon && e.project == self.project && e.name == *name
+            };
+            for e in l.iter_mut().filter(mine) {
+                if e.state == State::Running {
+                    e.state = match self.done.get(name) {
+                        Some(passed) => State::Answered(*passed),
+                        None => State::Unanswered(tries + 1, self.now),
+                    };
+                }
+            }
+        }
+    }
+}
+
 /// Ask for one run of each of `wanted`, `(suite, name)`, for the red full run `run`, all in one
 /// thread with one run per suite; a project has one such thread at a time. Returns what has
 /// had its run by now, which the caller records so that it is not asked again.
@@ -109,26 +141,25 @@ pub(crate) fn run_once(
         return had_run;
     }
     let names: Vec<String> = start.iter().map(|s| s.1.clone()).collect();
-    let (d2, of, at) = (d.clone(), project.clone(), me.clone());
+    let d2 = d.clone();
+    let mut settle = Settle {
+        daemon: me.clone(),
+        project: project.clone(),
+        names: start,
+        now,
+        done: Default::default(),
+    };
     let spawned = std::thread::Builder::new()
         .name(format!("full-rerun-{project}"))
         .spawn(move || {
-            let done = run_on_tip(&d2, pid, &start).unwrap_or_else(|e| {
-                tracing::warn!("rerun of a red full run's failures: {e}");
-                Default::default()
-            });
-            let mut l = asked();
-            for (_, name, tries) in &start {
-                let mine = |e: &&mut Entry| e.daemon == at && e.project == of && e.name == *name;
-                for e in l.iter_mut().filter(mine) {
-                    if e.state == State::Running {
-                        e.state = match done.get(name) {
-                            Some(passed) => State::Answered(*passed),
-                            None => State::Unanswered(tries + 1, now),
-                        };
-                    }
-                }
-            }
+            let body = || {
+                settle.done = run_on_tip(&d2, pid, &settle.names).unwrap_or_else(|e| {
+                    tracing::warn!("rerun of a red full run's failures: {e}");
+                    Default::default()
+                });
+                drop(settle);
+            };
+            crate::bg::guarded(&d2, "the rerun of a red full run's failures", || {}, body);
         });
     if spawned.is_err() {
         asked().retain(|e| e.daemon != me || e.project != project || !names.contains(&e.name));
@@ -280,4 +311,37 @@ fn run_on_tip(
         crate::basecheck::record_red(d, name, &seen, &reds);
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod panic_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_in_the_rerun_leaves_no_name_running() {
+        let daemon = PathBuf::from("/nonexistent/once-panic-guard-test");
+        asked().push(Entry {
+            daemon: daemon.clone(),
+            project: "p".into(),
+            run: "r".into(),
+            name: "t".into(),
+            state: State::Running,
+        });
+        let settle = Settle {
+            daemon: daemon.clone(),
+            project: "p".into(),
+            names: vec![("s".into(), "t".into(), 1)],
+            now: 7,
+            done: Default::default(),
+        };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _settle = settle;
+            panic!("injected rerun panic");
+        }));
+        assert!(r.is_err());
+        let mut l = asked();
+        let left = l.iter().find(|e| e.daemon == daemon).map(|e| e.state);
+        l.retain(|e| e.daemon != daemon);
+        assert!(left == Some(State::Unanswered(2, 7)));
+    }
 }
