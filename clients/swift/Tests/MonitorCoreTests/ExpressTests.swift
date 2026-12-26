@@ -108,6 +108,21 @@ final class ExpressTests: XCTestCase {
         XCTAssertEqual(log.commands.map(\.landNow.task), [3])
     }
 
+    func testLandNowOnATestingTaskAsksAndConfirmSendsIt() {
+        for landingPresent in [true, false] {
+            let (m, log) = model()
+            if !landingPresent { m.landing = nil }
+            // Task 9 is in Testing: no landing card holds it.
+            m.perform(.landNow, task: 9)
+            XCTAssertEqual(m.landNowAsk, .task(9), "landing present: \(landingPresent)")
+            XCTAssertNil(m.expressAsk)
+            XCTAssertTrue(log.commands.isEmpty, "asks before sending")
+            m.confirmLandNow()
+            XCTAssertNil(m.landNowAsk)
+            XCTAssertEqual(log.commands.map(\.landNow.task), [9])
+        }
+    }
+
     func testPausedCardShowsBannerStateAndOffersEnd() {
         let (m, _) = model(paused: true)
         let c = m.landingCard("mason")!
