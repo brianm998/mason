@@ -6988,6 +6988,43 @@ impl Store {
         })
     }
 
+    /// Record the workflow files `who` approved for a task, replacing what was recorded before.
+    /// `None`: nothing is approved (there was no workflow change, or the approval was turned off).
+    pub fn set_workflow_approval(
+        &self,
+        task: u64,
+        content: Option<&str>,
+        who: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (w, content) = (who.to_string(), content.map(str::to_string));
+        self.write(move |c| {
+            match &content {
+                Some(content) => c.execute(
+                    "INSERT OR REPLACE INTO workflow_approvals(task, content, by, at) VALUES (?1,?2,?3,?4)",
+                    params![task as i64, content, w, now_ms as i64],
+                )?,
+                None => c.execute(
+                    "DELETE FROM workflow_approvals WHERE task = ?1",
+                    params![task as i64],
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    /// The workflow files approved for a task and who approved them.
+    pub fn workflow_approval(&self, task: u64) -> Result<Option<(String, String)>, StoreError> {
+        self.read(move |c| {
+            c.query_row(
+                "SELECT content, by FROM workflow_approvals WHERE task = ?1",
+                params![task as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
     /// Turn on the owner's standing approval of protected-file changes for a project (#2496).
     /// `expires_at` is a wall-clock time in ms, or `None` until the owner turns it off. A new
     /// grant replaces the one there.

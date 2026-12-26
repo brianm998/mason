@@ -1151,6 +1151,31 @@ impl State {
     }
 }
 
+/// A checkout path one run holds ([`Landing::claim_checkout`]); dropping it gives it up.
+struct CheckoutClaim<'a> {
+    held: &'a Mutex<BTreeSet<PathBuf>>,
+    path: PathBuf,
+}
+
+impl Drop for CheckoutClaim<'_> {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        held.remove(&self.path);
+    }
+}
+
+/// A run whose checkout `wt` is gone by its end proved nothing, green or red: no result.
+fn void_if_vanished(r: &mut crate::suites::OverRun, wt: &Path) {
+    // A linked worktree's `.git` is a file.
+    if !wt.join(".git").is_file() {
+        r.green = false;
+        r.network = Some(format!(
+            "infrastructure: the checkout {} vanished during the run",
+            wt.display()
+        ));
+    }
+}
+
 /// The landing queues of every project.
 #[derive(Default)]
 pub struct Landing {
@@ -1158,6 +1183,8 @@ pub struct Landing {
     cause_skew_ms: std::sync::atomic::AtomicU64,
     m: Mutex<State>,
     cv: Condvar,
+    /// The scratch checkouts a suite run is using now (see [`Landing::claim_checkout`]).
+    checkouts: Mutex<BTreeSet<PathBuf>>,
     /// Each batch's live CI, for the landing view (records only).
     pub ci: crate::batch_ci::CiBook,
 }
@@ -1281,6 +1308,26 @@ impl Landing {
             d.poke();
         }
         was
+    }
+
+    /// Claim a checkout path for one run: `base`, or `base-2`, `base-3` while another run has
+    /// it. A run removes its checkout before and after, and runs of a project overlap (the
+    /// post-land runner and the outside-push watch are different threads), so no two may share
+    /// one.
+    fn claim_checkout(&self, base: &Path) -> CheckoutClaim<'_> {
+        let mut held = self.checkouts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut path = base.to_path_buf();
+        let mut n = 1;
+        while !held.insert(path.clone()) {
+            n += 1;
+            let mut name = base.as_os_str().to_owned();
+            name.push(format!("-{n}"));
+            path = name.into();
+        }
+        CheckoutClaim {
+            held: &self.checkouts,
+            path,
+        }
     }
 
     /// Put a landing in the project's post-land queue. `true`: nothing runs yet, the caller
@@ -20257,7 +20304,8 @@ impl Runner {
         self.run_checkout("postland", def, commit, log_dir, label, &pick)?
     }
 
-    /// Run what `pick` chooses in a checkout of `commit` of its own (`<project>-<dir>`).
+    /// Run what `pick` chooses in a checkout of `commit` of its own (`<project>-<dir>`, with a
+    /// number after it while another run has that one).
     /// `None`: it could not be run at all. `Some(None)`: `pick` found no suite to run.
     fn run_checkout(
         &self,
@@ -20270,7 +20318,10 @@ impl Runner {
     ) -> Option<Option<crate::suites::OverRun>> {
         let d = &self.d;
         let p = self.project().clone();
-        let wt = self.int_wt().with_file_name(format!("{}-{dir}", p.id));
+        let claim = d
+            .landing
+            .claim_checkout(&self.int_wt().with_file_name(format!("{}-{dir}", p.id)));
+        let wt = claim.path.clone();
         let lock = d.repo_lock(self.pid);
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -20303,7 +20354,7 @@ impl Runner {
             cleanup();
             return None;
         };
-        let r = crate::suites::run_over(
+        let mut r = crate::suites::run_over(
             d,
             &p,
             def,
@@ -20320,6 +20371,7 @@ impl Runner {
             &cover,
             None,
         );
+        void_if_vanished(&mut r, &wt);
         cleanup();
         Some(Some(r))
     }
@@ -21294,7 +21346,7 @@ impl Runner {
                 return not_run("the suites were stopped before they had a slot".into());
             }
         };
-        let r = crate::suites::run_over(
+        let mut r = crate::suites::run_over(
             d,
             &p,
             def,
@@ -21311,6 +21363,7 @@ impl Runner {
             &cover,
             None,
         );
+        void_if_vanished(&mut r, &wt);
         {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
             git::remove_worktree(&p.path, &wt);

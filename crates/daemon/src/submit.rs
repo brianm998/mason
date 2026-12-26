@@ -13,11 +13,14 @@
 //! [`crate::selfguard::gate_submitted`] before its test step: it waits for the owner only under
 //! `[self] holds = "owner"`. Once a person approved it, a remote run uses the workflows the
 //! branch itself changed ([`workflows_from_branch`], decision 2019); without that, the base's.
+//! Any other task gets its own only while they are the content a person approved
+//! ([`branch_workflows`]).
 
 use crate::daemon::{now_ms, Daemon};
 use mason_core::*;
 use mason_landing::git;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The task override that names the branch the task adopted (its presence marks a submission).
@@ -56,17 +59,78 @@ pub fn skips_review(d: &Daemon, task: u64) -> bool {
         .any(|(k, v)| k == REVIEW && v == "0")
 }
 
-/// Does a remote run of `task` use the workflow files its branch changed, not the base's?
-/// Only for a submitted task whose protected changes the owner approved: in advance
-/// (`mason task approve-protected`) or for the diff that was held.
-pub fn workflows_from_branch(d: &Daemon, task: u64) -> bool {
-    is_submitted(d, task)
-        && (d.store.protected_approval(task).ok().flatten().is_some()
+/// Which workflow files a remote run of a task gets (decision 2019).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BranchWorkflows {
+    /// The base branch's.
+    #[default]
+    Base,
+    /// The ones the branch changed, over the base's: an approved submitted task.
+    Branch,
+    /// The ones the branch changed, only while they are exactly these, the content a person
+    /// approved ([`crate::remote::workflow_content`]).
+    Approved(String),
+}
+
+/// What a run of `task` made from the worktree `wt` against `base_ref` gets. A submitted task:
+/// its branch's once a person approved its protected changes, in advance (`mason task
+/// approve-protected`) or for the diff that was held. Any other task: only while its workflow
+/// files are the ones a person approved; anything that cannot be read is not approved.
+pub fn branch_workflows(d: &Daemon, task: u64, wt: &Path, base_ref: &str) -> BranchWorkflows {
+    if is_submitted(d, task) {
+        let approved = d.store.protected_approval(task).ok().flatten().is_some()
             || d.store.hold(task).ok().flatten().is_some_and(|h| {
                 h.approved_by
                     .as_deref()
                     .is_some_and(|by| !is_reviewed_by(by))
-            }))
+            });
+        return if approved {
+            BranchWorkflows::Branch
+        } else {
+            BranchWorkflows::Base
+        };
+    }
+    match d.store.workflow_approval(task) {
+        Ok(Some((approved, by)))
+            if !is_reviewed_by(&by)
+                && crate::remote::workflow_content(wt, base_ref).is_ok_and(|c| c == approved) =>
+        {
+            BranchWorkflows::Approved(approved)
+        }
+        _ => BranchWorkflows::Base,
+    }
+}
+
+/// Does a run of `task` from its own worktree use the workflow files its branch changed?
+pub fn workflows_from_branch(d: &Daemon, task: u64) -> bool {
+    let project = d
+        .world()
+        .ok()
+        .and_then(|w| w.tasks.get(&TaskId(task)).map(|t| t.project))
+        .and_then(|p| d.project(p));
+    project.is_some_and(|p| {
+        branch_workflows(d, task, &p.worktree(&d.cfg, task), &p.base_ref()) != BranchWorkflows::Base
+    })
+}
+
+/// A person approved `task`'s protected changes (`rev`: the commit they approved; `None`: they
+/// turned the approval off): record the workflow files it changes there, so a later change to
+/// them is not covered. A commit with no workflow change, or one that cannot be read, records
+/// nothing and forgets what was recorded.
+pub fn record_workflow_approval(
+    d: &Daemon,
+    task: u64,
+    repo: &Path,
+    base_ref: &str,
+    rev: Option<&str>,
+    who: &str,
+) -> Result<(), String> {
+    let content = rev
+        .and_then(|rev| crate::remote::workflow_content_at(repo, base_ref, rev).ok())
+        .filter(|c| !c.is_empty());
+    d.store
+        .set_workflow_approval(task, content.as_deref(), who, now_ms())
+        .map_err(|e| e.to_string())
 }
 
 /// Who approves a hold that `holds = "review"` let through without a person
