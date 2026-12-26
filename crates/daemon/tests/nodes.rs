@@ -4176,25 +4176,56 @@ fn a_sharded_suite_on_a_node_runs_every_shard_once_and_a_red_one_makes_it_red() 
 
 /// A shard leaves a process that ignores SIGTERM, so the node holds its slot for a few seconds
 /// after the shard reports done. The next shard finds both slots busy for a moment, and the
-/// coordinator waits for the slot rather than giving the node up (#2810).
+/// coordinator waits for the slot rather than giving the node up (#2810). The coordinator's view
+/// of the node also goes bad while the first shard runs, as after a poll on a loaded machine,
+/// and no poller pass is due to mend it: the next shard asks the node itself (#4105).
 #[test]
 fn a_split_check_waits_for_the_slot_of_a_shard_that_just_ended() {
     use mason_daemon::hostedcheck::run as run_check;
     // A fallback to the whole suite says why only in the log: show it with a failure.
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let p = working_pair(2);
+    // The poller reads the file before its first pass, so it passes once, with no node paired.
+    let every = "status_every_s = 3600";
+    let p = working_pair_full(
+        2,
+        every,
+        "",
+        |c| {
+            let toml = format!("[nodes]\nenabled = true\n{every}\n");
+            std::fs::write(c.config_dir.join("daemon.toml"), toml).unwrap();
+        },
+        |_| {},
+        |_| {},
+    );
     mason_daemon::place::set_global(&p.a, mason_daemon::place::Mode::Remote, "test").unwrap();
     let logs = tempfile::tempdir().unwrap();
     let m = tempfile::tempdir().unwrap();
     let mark = m.path().join("mark");
     let env = vec![("MASON_TEST_MARK".to_string(), mark.display().to_string())];
-    let cmd = format!("trap '' TERM\nsleep 30 >/dev/null 2>&1 &\n{RECORD_SHARD}");
+    let up = m.path().join("up");
+    let go = m.path().join("go");
+    let hold = format!(
+        "if [ \"$MASON_SHARD\" = 1 ]; then touch '{}'; until [ -e '{}' ]; do sleep 0.1; done; fi",
+        up.display(),
+        go.display()
+    );
+    let cmd = format!("trap '' TERM\nsleep 30 >/dev/null 2>&1 &\n{hold}\n{RECORD_SHARD}");
     let suite = sharded_suite(4, &cmd);
-    let r = run_check(
-        &p.a,
-        &sharded_check(&p, logs.path(), "t1r1-slow", &suite, env, "tree-s"),
-        &mason_daemon::remote::Grant::attached(),
-    )
+    let check = sharded_check(&p, logs.path(), "t1r1-slow", &suite, env, "tree-s");
+    let node = p.a.store.list_nodes().unwrap().remove(0);
+    let r = std::thread::scope(|sc| {
+        let run = sc.spawn(|| run_check(&p.a, &check, &mason_daemon::remote::Grant::attached()));
+        support::wait_for("the first shard to start", 60, || up.exists());
+        p.a.nodes.seed_at(
+            &node.nid,
+            &node.name,
+            node.port,
+            &node.fingerprint,
+            json!({"accepting": false, "why_not": "CPU 90 % from other work (limit 50 %)"}),
+        );
+        std::fs::write(&go, "").unwrap();
+        run.join().unwrap()
+    })
     .unwrap();
     assert!(r.passed, "{}", r.full);
     assert!(
