@@ -887,7 +887,26 @@ pub async fn poll_once(d: &Arc<Daemon>) {
     push_runtimes(d, &cfg);
 }
 
-/// Does a node need the runtime `mine`? It is not running it, does not hold it (installed, and
+/// Ask the paired node `nid` for its status now, between the poller's passes, for a run that
+/// finds its view unusable (#4105). Only an answer replaces the view: a request that fails
+/// counts nothing towards losing the node, which stays the poller's to judge.
+pub(crate) fn poll_now(d: &Arc<Daemon>, nid: &str) {
+    let cfg = load_nodes(&d.cfg.config_dir).unwrap_or_default();
+    let Some(row) = paired(d).into_iter().find(|r| r.nid == nid) else {
+        return;
+    };
+    let Ok(identity) = d.nodes.identity(d) else {
+        return;
+    };
+    let needs = wanted_needs(d, &cfg);
+    let v = crate::node_client::block_on(poll_one(d, &cfg, &row, identity, &needs));
+    if v.failures == 0 {
+        set_capacity(d, nid, &v, cfg.lost_after_polls);
+        d.nodes.set_view(nid, v);
+    }
+}
+
+/// Does a node need the runtime `mine`? It is not running it,does not hold it (installed, and
 /// waiting to take over) and is of an architecture there is a build for. Its protocol does not
 /// matter: `PUT /node/runtime` is how a node on another protocol is brought up to date, so a
 /// protocol bump must not strand it (s1122). Pure.
