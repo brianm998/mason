@@ -82,6 +82,8 @@ pub(crate) type LandedLook = (String, u64, Option<u64>);
 #[derive(Default)]
 pub struct Service {
     pub locks: Arc<Locks>,
+    /// The builds the watchdog flags as lost or slow (task 3759).
+    pub lost: super::lost::Watch,
     /// By (project, train). In memory only: a restart forgets it, the records do not.
     last: Mutex<BTreeMap<(u64, String), Value>>,
     kit: Mutex<Option<Kit>>,
@@ -920,6 +922,43 @@ fn take(d: &Arc<Daemon>, r: &BuildRecord, trigger: &str) -> Result<Option<Follow
         guard,
         build: r.build,
     }))
+}
+
+/// The daemon's side of the watchdog (task 3759): the train's own provider, and the take-over
+/// a restart uses.
+struct Watched<'a>(&'a Arc<Daemon>);
+
+impl super::lost::Probe for Watched<'_> {
+    fn provider(&self, r: &BuildRecord) -> Option<Arc<dyn ReleaseProvider>> {
+        let c = ctx(self.0, r.project, Some(&r.train)).ok()?;
+        Some(c.runner.provider)
+    }
+
+    fn follow(&self, r: &BuildRecord) -> super::lost::Followed {
+        use super::lost::Followed;
+        let f = match take(self.0, r, "watchdog") {
+            Ok(Some(f)) => f,
+            Ok(None) => return Followed::Held,
+            Err(e) => return Followed::Cannot(e.reason),
+        };
+        let d = self.0.clone();
+        match std::thread::Builder::new()
+            .name("release-follow".into())
+            .spawn(move || f.run(&d, "watchdog"))
+        {
+            Ok(_) => Followed::Started,
+            Err(e) => Followed::Cannot(e.to_string()),
+        }
+    }
+}
+
+/// One look of the watchdog over the open builds.
+pub fn watch_lost(d: &Arc<Daemon>) {
+    if let Ok(w) = d.world() {
+        d.release_cmds
+            .lost
+            .pass(&w, crate::daemon::now_ms(), &Watched(d));
+    }
 }
 
 /// Between two looks at the builds a restart left that are not followed yet.
