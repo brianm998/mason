@@ -1300,6 +1300,16 @@ fn a_base_red_entry_keeps_its_error_and_expires_once() {
         .unwrap()
         .iter()
         .any(|(t, _)| t == "own"));
+    // Once that quarantine has expired, a base red replaces it and it excuses as base.
+    s.put_quarantine("unit", "gone", "brian", 10, "x", 1)
+        .unwrap();
+    assert!(s
+        .ledger_seen_red_with("unit", "gone", "base", "b3", 20, "boom 3", "proj", 1_000)
+        .unwrap());
+    assert!(s
+        .ledger_base_reds("unit", 30)
+        .unwrap()
+        .contains(&("gone".to_string(), "boom 3".to_string())));
 }
 
 #[test]
