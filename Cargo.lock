@@ -1021,6 +1021,7 @@ dependencies = [
  "mason-workspace-hack",
  "rusqlite",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

@@ -103,6 +103,7 @@ pub fn plugin_kit(dir: &Path, timeout: Duration) -> Vec<Check> {
         dir: dir.to_path_buf(),
         run: m.run.clone(),
         log: None,
+        env: crate::host::minimal_env(),
     };
     let mut p = match Plugin::spawn(&launch) {
         Ok(p) => {

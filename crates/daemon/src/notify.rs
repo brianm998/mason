@@ -578,7 +578,7 @@ fn apns_targets(d: &Daemon, cfg: &ApnsCfg) -> Vec<(u64, Target)> {
 }
 
 /// The key file's text, refused unless only its owner can read it.
-fn read_key(path: &str) -> Result<String, String> {
+pub(crate) fn read_key(path: &str) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
