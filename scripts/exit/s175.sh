@@ -109,7 +109,7 @@ until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log"
 echo "== 1. mason schedule run dispatches (no green run yet)"
 said=$(m schedule run proj/nightly)
 echo "   $said"
-case "$said" in dispatched\ full.yml\ on\ main*) ;; *) fail "not dispatched: $said" ;; esac
+grep -q '^proj/nightly finished after [^:]*: dispatched full\.yml on main' <<<"$said" || fail "not dispatched: $said"
 grep -q '"ref":"main"' "$root/gh/dispatch.log" || fail "the dispatch had no ref: $(cat "$root/gh/dispatch.log")"
 grep -q '"features":""' "$root/gh/dispatch.log" || fail "the dispatch had no inputs"
 
@@ -141,7 +141,7 @@ if m status | grep -q 'scheduled CI run in flight'; then fail "the run is still 
 echo "== 4. a second run does not dispatch again: the tip was already tested"
 said=$(m schedule run proj/nightly)
 echo "   $said"
-case "$said" in not\ dispatched*) ;; *) fail "dispatched again: $said" ;; esac
+grep -q '^proj/nightly finished after [^:]*: not dispatched' <<<"$said" || fail "dispatched again: $said"
 [ "$(wc -l < "$root/gh/dispatch.log" | tr -d ' ')" = 1 ] || fail "dispatched twice"
 [ "$(m task list | grep -c '^#')" = 2 ] || fail "a task was filed again"
 echo "ok: dispatched, rerun once, one red task and one flaky task filed, no second dispatch"
