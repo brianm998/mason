@@ -763,7 +763,7 @@ pub fn execute_split(
                             let t = Instant::now();
                             std::thread::sleep(pause);
                             if matches!(&r, Err(Fail::Environmental(w))
-                                if w == crate::node_exec::NOT_TAKING)
+                                if w.starts_with(crate::node_exec::NOT_TAKING))
                             {
                                 crate::nodes::poll_now(d, nid);
                             }
