@@ -14,11 +14,10 @@ run() {  # PACKAGE TEST-NAME [TEST-FILE]
   [ -z "${MASON_TESTS_ALREADY_RAN:-}" ] || return 0
   local args=(-p "$1")
   if [ -n "${3:-}" ]; then args+=(--test "$3"); fi
-  # Read all of cargo's output first: piped into `grep -q`, cargo was killed writing the next
-  # test binary's lines after the match, and pipefail made a passed test a failure (s4034).
+  # Capture, then match: `| grep -q` closes the pipe at the first match while cargo still writes.
   local out
   out=$(cargo test -q "${args[@]}" -- --exact "$2" 2>&1) && grep -q 'test result: ok. 1 passed' <<<"$out" \
-    || { echo "FAILED: $2" >&2; tail -30 <<<"$out" >&2; exit 1; }
+    || { echo "FAILED: $2" >&2; printf '%s\n' "$out" | tail -30 >&2; exit 1; }
 }
 echo "== 1. a union-only red lands the first task and sends back the second"
 run mason-daemon landing_modes::direct_ci_batch_red_only_on_the_union_lands_the_first_and_tells_the_second it
