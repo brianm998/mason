@@ -15,11 +15,16 @@
 //!   descendant of its red base is cancelled while it is queued or exploring, and told in its
 //!   body and next prompt while it is developing or later.
 //!
+//! A named exit script that existed at the red's base and is gone from the base tip is settled
+//! too (task 3935): it never runs again, so it never turns green. A started task whose tests are
+//! all such scripts, and whose branch holds nothing but them and its own notes, is cancelled.
+//!
 //! Both log a `fix_moot` intervention.
 
 use crate::daemon::Daemon;
 use mason_core::{EventKind, ProjectId, State, Task};
 use mason_landing::git;
+use std::path::Path;
 use std::sync::Arc;
 
 /// The line a fix task is given when its red is already fixed.
@@ -126,6 +131,63 @@ fn named(t: &Task) -> Option<(String, Vec<String>)> {
     (!base.is_empty() && !tests.is_empty()).then_some((base, tests))
 }
 
+/// The line a fix task is given when develop has deleted its exit script.
+pub fn deleted_line(script: &str, sha: &str) -> String {
+    format!("`{script}` was deleted on develop at {sha}.")
+}
+
+/// The file of the exit script `test` names (`s12`, `s12-real`). A cargo test's name does not
+/// say where it lives, so it has none.
+fn script_path(test: &str) -> Option<String> {
+    let rest = test.strip_prefix('s')?;
+    let (number, suffix) = rest.split_once('-').unwrap_or((rest, ""));
+    let named = !number.is_empty()
+        && number.bytes().all(|c| c.is_ascii_digit())
+        && suffix.bytes().all(|c| c.is_ascii_lowercase());
+    named.then(|| format!("scripts/exit/{test}.sh"))
+}
+
+/// The commit on the base that deleted the script `path`, when the file is there at `base` and
+/// not at `tip`. A git read that fails answers `None`.
+fn deleted_at(repo: &Path, base: &str, tip: &str, path: &str) -> Option<String> {
+    let at = |rev: &str| git::run(repo, &["ls-tree", "--name-only", rev, "--", path]).ok();
+    if at(base)?.trim().is_empty() || !at(tip)?.trim().is_empty() {
+        return None;
+    }
+    let log = git::run(
+        repo,
+        &[
+            "log",
+            "-1",
+            "--first-parent",
+            "--diff-merges=first-parent",
+            "--diff-filter=D",
+            // `--diff-merges` alone would print the patch after the hash.
+            "--no-patch",
+            "--format=%H",
+            &format!("{base}..{tip}"),
+            "--",
+            path,
+        ],
+    )
+    .ok()?;
+    Some(log.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+/// Does `branch` change nothing since it left `tip` but the deleted `scripts` and notes it adds?
+/// `None` when git cannot tell.
+fn only_leftovers(repo: &Path, tip: &str, branch: &str, scripts: &[String]) -> Option<bool> {
+    let range = format!("{tip}...{branch}");
+    let diff = git::run(repo, &["diff", "--no-renames", "--name-status", &range]).ok()?;
+    Some(diff.lines().all(|l| {
+        l.split_once('\t').is_some_and(|(status, file)| {
+            let note = status == "A"
+                && (file.starts_with("docs/stages/") || file.starts_with("docs/decisions/"));
+            note || scripts.iter().any(|s| s == file)
+        })
+    }))
+}
+
 fn before_develop(s: State) -> bool {
     matches!(s, State::Proposed | State::Queued | State::Exploring)
 }
@@ -137,7 +199,51 @@ fn started(s: State) -> bool {
     )
 }
 
-/// Close what the greens on develop have made moot: one pass over the open fix tasks.
+/// Why nothing is left for a fix task to do.
+struct Settled {
+    /// The lines the task is given, each naming a commit.
+    lines: Vec<String>,
+    why: String,
+    /// The files of the deleted scripts, when every named test is one: a started task with
+    /// nothing else on its branch can be cancelled.
+    all_deleted: Option<Vec<String>>,
+}
+
+/// Is every one of `tests`, red at `base`, green later or deleted since?
+fn settled(d: &Daemon, project: ProjectId, base: &str, tests: &[String]) -> Option<Settled> {
+    let p = d.project(project)?;
+    let mut green = None;
+    let (mut lines, mut reasons, mut scripts) = (vec![], vec![], vec![]);
+    let mut tip = None;
+    for test in tests {
+        if let Some(g) = green_after(d, project, base, test) {
+            if !regressed(d, project, base, test) {
+                green.get_or_insert(g);
+                continue;
+            }
+        }
+        let path = script_path(test)?;
+        if tip.is_none() {
+            tip = git::rev_parse(&p.path, &p.base_ref()).ok();
+        }
+        let sha = deleted_at(&p.path, base, tip.as_deref()?.trim(), &path)?;
+        lines.push(deleted_line(test, &sha));
+        reasons.push(format!("`{test}` deleted on develop at {sha}"));
+        scripts.push(path);
+    }
+    let all_deleted = (green.is_none() && !scripts.is_empty()).then_some(scripts);
+    if let Some(g) = green {
+        lines.push(moot_line(&g));
+        reasons.push(format!("fixed on develop at {g} (test green there)"));
+    }
+    (!lines.is_empty()).then(|| Settled {
+        lines,
+        why: reasons.join(", "),
+        all_deleted,
+    })
+}
+
+/// Close what develop has made moot: one pass over the open fix tasks.
 /// Returns the tasks it cancelled or noted.
 pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
     let open: Vec<Task> = match d.world() {
@@ -154,32 +260,46 @@ pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
         let Some((base, tests)) = named(&t) else {
             continue;
         };
-        let project_name = d
-            .project(t.project)
-            .map(|p| p.id.clone())
-            .unwrap_or_default();
-        let mut sha = None;
-        let mut all = true;
-        for test in &tests {
-            match green_after(d, t.project, &base, test) {
-                Some(g) if !regressed(d, t.project, &base, test) => {
-                    sha.get_or_insert(g);
-                }
-                _ => {
-                    all = false;
-                    break;
-                }
-            }
-        }
-        let (true, Some(sha)) = (all, sha) else {
+        let Some(p) = d.project(t.project) else {
             continue;
         };
-        let line = moot_line(&sha);
-        if t.body.contains(&line) {
+        let Some(found) = settled(d, t.project, &base, &tests) else {
+            continue;
+        };
+        let cancel = if before_develop(t.state) {
+            true
+        } else if let Some(scripts) = &found.all_deleted {
+            let tip = p.base_ref();
+            let branch = format!("refs/heads/{}", p.branch(t.id.0));
+            match only_leftovers(&p.path, &tip, &branch, scripts) {
+                Some(only) => only,
+                None => continue,
+            }
+        } else {
+            false
+        };
+        let new: Vec<&str> = found
+            .lines
+            .iter()
+            .filter(|l| !t.body.contains(l.as_str()))
+            .map(String::as_str)
+            .collect();
+        // A task already told is left alone, unless it can now be cancelled.
+        if new.is_empty() && !cancel {
             continue;
         }
-        let why = format!("fixed on develop at {sha} (test green there)");
-        if before_develop(t.state) {
+        let line = new.join("\n");
+        // A cancelled task is told too when a script went: nothing else in it names the commit.
+        let note = !new.is_empty() && (!cancel || found.lines.iter().any(|l| l.contains("deleted")));
+        if note {
+            let _ = d.emit(EventKind::TrackerEdited {
+                task: t.id,
+                title: t.title.clone(),
+                body: format!("{}\n\n{line}", t.body.trim_end()),
+                priority: t.priority,
+            });
+        }
+        if cancel {
             if d.emit(EventKind::Canceled {
                 task: t.id,
                 delete_branch: false,
@@ -189,12 +309,6 @@ pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
                 continue;
             }
         } else {
-            let _ = d.emit(EventKind::TrackerEdited {
-                task: t.id,
-                title: t.title.clone(),
-                body: format!("{}\n\n{line}", t.body.trim_end()),
-                priority: t.priority,
-            });
             crate::repeatred::deliver(
                 &d.task_dir(t.id),
                 &format!(
@@ -206,10 +320,10 @@ pub fn sweep(d: &Arc<Daemon>) -> Vec<u64> {
         let _ = d.store.record_intervention(
             "fix_moot",
             Some(t.id.0),
-            &project_name,
+            &p.id,
             "mason",
-            &why,
-            &why,
+            &found.why,
+            &found.why,
             crate::daemon::now_ms(),
         );
         done.push(t.id.0);

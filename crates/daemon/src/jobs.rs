@@ -7222,6 +7222,23 @@ fn open_egress(
     }
 }
 
+/// [`open_egress`] for a command the daemon runs (s3934): refused connections are logged
+/// under `dir`.
+pub(crate) fn open_command_egress(
+    hosts: Vec<String>,
+    dir: &std::path::Path,
+    port_file: PathBuf,
+    sockets: PathBuf,
+    policy: &mut SandboxPolicy,
+) -> Option<Arc<Proxy>> {
+    let log = EgressLog {
+        log: dir.join(EGRESS_LOG),
+        step: "command",
+        port_file: Some(port_file),
+    };
+    open_egress(hosts, log, sockets, policy)
+}
+
 /// The same for a session that is not a step of the graph (an owner session, s364).
 pub(crate) fn adapter_for(
     d: &Daemon,
@@ -10604,6 +10621,8 @@ fn run_command_on(
         .budget
         .as_ref()
         .map_or(c.live().test_timeout, |a| a.value);
+    // Held until the command ends; opened again when a restarted daemon collects it.
+    let egress = crate::sandboxing::command_egress(&c.d, &c.project, Some(c.task.0), &id, &c.task_dir());
     if !dir.join("host.kv").exists() {
         let _ = std::fs::remove_file(result_file(c));
         let _ = std::fs::remove_file(progress_file(c));
@@ -10613,25 +10632,35 @@ fn run_command_on(
                 *v = held_text(held);
             }
         }
+        // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
+        let mut env = crate::runenv::from_process(
+            &env,
+            &crate::runenv::needs_of_suites(
+                c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
+            ),
+        );
+        let argv = vec![
+            mason_platform::shell::shell_program()?
+                .display()
+                .to_string(),
+            "-c".into(),
+            pty_wrap(c.step.pty, cmd),
+        ];
+        let argv = crate::sandboxing::confine(
+            &c.d,
+            Some(&c.project),
+            &c.wt,
+            argv,
+            &mut env,
+            Some(&egress),
+        )?;
         let o = SpawnOptions {
             host_bin: c.d.cfg.host_bin.clone(),
             root: hosts.clone(),
             id: id.clone(),
-            cmd: vec![
-                mason_platform::shell::shell_program()?
-                    .display()
-                    .to_string(),
-                "-c".into(),
-                pty_wrap(c.step.pty, cmd),
-            ],
+            cmd: argv,
             cwd: Some(c.wt.clone()),
-            // Built from an allow-list: no `SSH_AUTH_SOCK` or token of the daemon's (s2923).
-            env: crate::runenv::from_process(
-                &env,
-                &crate::runenv::needs_of_suites(
-                    c.step.suites.iter().filter_map(|n| c.def.testing.suite(n)),
-                ),
-            ),
+            env,
             clear_env: true,
             stdin: None,
             linger: Duration::from_secs(600),
