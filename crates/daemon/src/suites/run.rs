@@ -1453,7 +1453,10 @@ pub(super) fn run_remote(
     // runs as a separate `sh -c` before the command: joined with `&&`, two leading `cd`s break.
     let mut spec = rm::with_site_env(
         rm::with_build(
-            rm::spec_for(project, id, watch, cmd, limit, env, runs_on, ""),
+            rm::named_for(
+                rm::spec_for(project, id, watch, cmd, limit, env, runs_on, ""),
+                placed,
+            ),
             build,
         ),
         &site,
@@ -1694,15 +1697,14 @@ pub(super) fn run_on_node(
         return Ok(None);
     };
     let mut spec = rm::with_build(
-        rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
+        rm::named_for(
+            rm::spec_for(project, id, watch, cmd, limit, env, "node", ""),
+            place.map(|(_, s)| s),
+        ),
         build,
     );
     // A node's run is not split by this daemon: the skip list is not for it (decision 2864).
     rm::take_skip(&mut spec, "node");
-    // A rerun watches no suite: it is still that suite's, for what a node needs to run it.
-    if spec.suite.is_empty() {
-        spec.suite = place.map(|(_, s)| s.name.clone()).unwrap_or_default();
-    }
     let stop = || match check() {
         Stop::No => None,
         Stop::Skipped => Some(rm::StopWhy::Skipped),
