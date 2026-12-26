@@ -488,6 +488,41 @@ fn the_hung_line_has_a_stable_format() {
     );
 }
 
+/// A test that has held its world for long is named with what it waits for, once. The limit
+/// is a parameter and the lines are asked for by name, so nothing is printed and no other
+/// test's world is marked.
+#[test]
+fn a_slow_holder_is_named_with_what_it_waits_for_once() {
+    use std::time::Duration;
+    std::thread::Builder::new()
+        .name("slow::holder".into())
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let _held = slots::try_take(dir.path(), 1).unwrap();
+            let lines = |after| slots::slow_lines(after, Some("slow::holder"));
+            let mut said = vec![];
+            support::wait_for("both to land", 1, || {
+                assert!(lines(Duration::from_secs(24 * 3600)).is_empty());
+                said = lines(Duration::ZERO);
+                true
+            });
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].starts_with("mason-world-slow "), "{said:?}");
+            assert!(
+                said[0].ends_with(" slow::holder waiting for: both to land"),
+                "{said:?}"
+            );
+            assert!(lines(Duration::ZERO).is_empty(), "said twice");
+            drop(_held);
+            let _next = slots::try_take(dir.path(), 1).unwrap();
+            let said = lines(Duration::ZERO);
+            assert!(said[0].ends_with(" slow::holder not in a wait"), "{said:?}");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// A holder that exceeds the hold limit has its recorded child killed; one under it is left
 /// alone. The limit is a parameter, so the test needs no real minutes. It kills quietly: a
 /// `mason-world-hung` line printed here would read as a hung test of the suite run
