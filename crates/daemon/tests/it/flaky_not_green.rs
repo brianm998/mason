@@ -182,6 +182,16 @@ fn exit_world(added: &[&str], runner: &str) -> (Scratch, Arc<mason_daemon::Daemo
         c.env_retry = Duration::from_millis(200);
         c.auto_retry_delays = vec![];
     });
+    // The names a run at the base recorded, as a project that has run the suite there holds.
+    let base = std::process::Command::new("git")
+        .args(["rev-parse", "main"])
+        .current_dir(&s.origin)
+        .output()
+        .unwrap();
+    let base = String::from_utf8(base.stdout).unwrap();
+    d.store
+        .put_baseline(base.trim(), "exit", &[], &["s90".into()], 1, now_ms())
+        .unwrap();
     let t = file_task_as(&d, "Own", "Please do it.", true, TrustSource::Owner, false);
     (s, d, t, runs)
 }
