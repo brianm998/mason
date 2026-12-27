@@ -379,6 +379,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
         if crate::agentbin::is_waiting(d, t) {
             continue;
         }
+        // Held from landing by the owner (task 4179): neither stuck nor slow.
+        if w.waits
+            .get(&t.id)
+            .is_some_and(|x| x.class_name() == crate::landing_hold::CLASS)
+        {
+            continue;
+        }
         let in_state = age_up(&downs, t.state_entered_at.0, now);
         // "In the last day" is a span of the calendar, downtime included.
         let entered_ago = now.saturating_sub(t.state_entered_at.0);
@@ -390,6 +397,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 health::holder_fact(since, now, *depth, *position, *check)
             });
         let since_run = age_up(&downs, t.state_entered_at.0.max(last_start), now);
+        // A wait beside the step's own lease (a base check's slot) is not in the broker's task
+        // snapshot: the task's open wait holds it. Its age leaves out downtime, as every age does.
+        let beside = (wait.is_none() && t.state.is_step())
+            .then(|| w.waits.get(&t.id))
+            .flatten()
+            .filter(|x| health::is_capacity_wait(&x.on, x.class.as_deref()))
+            .map(|x| (x.on.clone(), age_up(&downs, x.since.0, now)));
         match t.state {
             State::Queued => {
                 // An owner-action task waits on the owner, not on a slot: it is never "queued, nothing started".
@@ -453,7 +467,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             let batch_quiet = (t.state == State::Landing)
                 .then(|| batch_quiet_ms(d, t, &downs, now))
                 .flatten();
-            if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
+            if running
+                && silent > 0
+                && wait.is_none()
+                && beside.is_none()
+                && !batch_moving(batch_quiet)
+            {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
                 let restarts = crate::never_polled::silent_restarts(d, t.id.0, now);
@@ -534,7 +553,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 in_state_ms: in_state,
                 typical_hi_ms: ix.typical_hi(t.project, &t.step),
                 silent_ms: silent,
-                waiting: wait.clone().map(|r| (r, since_run)),
+                waiting: wait.clone().map(|r| (r, since_run)).or(beside),
                 holders: hf.clone(),
                 held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
@@ -863,11 +882,30 @@ const PENDING_DIAGNOSIS: &str = "failures:pending-diagnosis";
 /// Whether a finding already has its own owner card or alert, so a health session has nothing to
 /// ask the owner about it.
 fn with_owner(d: &Daemon, f: &Finding) -> bool {
-    f.key == PENDING_DIAGNOSIS || f.key.starts_with("proposed:") || has_open_card(d, &f.key)
+    f.key == PENDING_DIAGNOSIS
+        || f.key.starts_with("proposed:")
+        || f.key.starts_with("wait-owner:")
+        || has_open_card(d, &f.key)
 }
 
-/// The numbers of the open owner cards: the failed tasks whose diagnosis card is pending, and
-/// those diagnoses' ids.
+/// Whether the step task `t` waits for an approval only the owner gives: of a held change (the
+/// same test as views.rs `pending_hold`), or of the workflow edit a suite waits for (task 4260).
+fn waits_for_approval(d: &Daemon, t: &Task) -> bool {
+    if !t.state.is_step() {
+        return false;
+    }
+    let held = d
+        .store
+        .hold(t.id.0)
+        .ok()
+        .flatten()
+        .is_some_and(|h| h.approved_by.is_none());
+    held || matches!(&t.activity, Activity::Waiting(WaitReason::On(on))
+        if on.contains(crate::place::WAITS_FOR_WORKFLOW_APPROVAL))
+}
+
+/// The numbers of what already waits for the owner: the failed tasks whose diagnosis card is
+/// pending and those diagnoses' ids, and the tasks that wait for an approval.
 fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
     let mut out = std::collections::BTreeSet::new();
     let Ok(w) = d.world() else { return out };
@@ -886,6 +924,12 @@ fn carded_numbers(d: &Daemon) -> std::collections::BTreeSet<u64> {
             out.insert(r.task);
         }
     }
+    out.extend(
+        w.tasks
+            .values()
+            .filter(|t| waits_for_approval(d, t))
+            .map(|t| t.id.0),
+    );
     out
 }
 
@@ -900,7 +944,7 @@ fn hash_numbers(text: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Whether a question names only diagnoses or tasks that already have an open owner card.
+/// Whether a question names only diagnoses or tasks that already wait for the owner.
 fn only_carded(d: &Daemon, question: &str) -> bool {
     let nums = hash_numbers(question);
     if nums.is_empty() {
@@ -1664,7 +1708,7 @@ pub fn apply(d: &Arc<Daemon>, sid: u64, self_pid: ProjectId, a: &Value, now: u64
         if only_carded(d, question) {
             lines.push(format!(
                 "needs_owner refused: the question names only diagnoses or tasks that already \
-                 have an open owner card; record them as known and end with your own findings: \
+                 wait for the owner (an open card or a pending approval); record them as known and end with your own findings: \
                  {question}"
             ));
         } else {
