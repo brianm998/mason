@@ -1151,7 +1151,7 @@ fn batch_on_the_node(set_mode: impl FnOnce(&Arc<Daemon>)) {
 /// the coordinator first.
 #[test]
 fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
-    use support::lw::world_rerun;
+    use support::lw::world_rerun_windowed;
     std::env::set_var(
         "MASON_NODE_TOOLCHAINS",
         r#"{"rust":["1.96.0"],"xcode":[],"java":[]}"#,
@@ -1165,8 +1165,9 @@ fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
         "#!/bin/sh\necho \"node=$MASON_NODE\" >> {}\n",
         built.display()
     );
-    let w = world_rerun(
-        "window = \"2s\"\nmax_size = 5\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
+    // One full batch of the three tasks: none may form while they are still being filed.
+    let w = world_rerun_windowed(
+        "window = \"60s\"\nmax_size = 3\n[[tier]]\nname = \"batch\"\nsuites = [\"integration\"]\n",
         &[("build.sh", &build)],
     );
     let (_sb, _rt) = node_for(&w);
@@ -1182,17 +1183,22 @@ fn a_bisect_of_a_suite_on_a_node_builds_nothing_on_the_coordinator() {
     support::wait_for("the culprit to go back", 60, || w.sent_back(t2).is_some());
 
     let batches = w.d.store.batches(Some("scratch"), 10).unwrap();
-    let first = batches.iter().map(|b| b.id).min().unwrap();
     let dir = w.d.cfg.task_dir(0).parent().unwrap().join("batches");
-    let logs: Vec<String> = std::fs::read_dir(dir.join(first.to_string()))
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let logs: Vec<String> = batches
+        .iter()
+        .filter_map(|b| std::fs::read_dir(dir.join(b.id.to_string())).ok())
+        .map(|r| {
+            r.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+        .find(|l| l.iter().any(|n| n.contains("-bis")))
+        .unwrap_or_default();
     assert!(
         logs.iter()
             .any(|n| n.contains("-bis") && n.contains("-n-integration")),
-        "a bisect ran the failing test: {logs:?}"
+        "a bisect ran the failing test: {}",
+        batch_logs(&w)
     );
     assert!(
         !logs.iter().any(|n| n.contains("-b0-integration")),
