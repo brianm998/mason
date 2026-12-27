@@ -21,7 +21,9 @@ struct IntakePage: View {
         let groups = model.intakeGroups()
         VStack(alignment: .leading, spacing: theme.spacingLarge) {
             section("Intake", theme: theme) {
-                if groups.isEmpty {
+                if model.sidebar == nil {
+                    ViewLoadingView(model: model, page: .sidebar, name: "Intake")
+                } else if groups.isEmpty {
                     Text("Nothing is waiting in intake.").font(theme.body()).foregroundStyle(theme.muted)
                 }
                 if model.intakeNeedsYouCount > 0 {
