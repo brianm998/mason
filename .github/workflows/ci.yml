@@ -155,12 +155,15 @@ jobs:
           mkdir -p "$root"
           daemon=
           m() { "$bin/mason.exe" --data-dir "$root/d" --config-dir "$root/c" "$@"; }
+          # Runs only from the EXIT trap, after the step has failed: print all there is. `set +e`
+          # lets a command that fails here be followed by the rest; the step keeps its status.
           diagnose() {
-            m task show 0 || true
-            m alerts || true
-            cat "$root/masond.log" || true
+            set +e
+            m task show 0
+            m alerts
+            cat "$root/masond.log"
             find "$root/d/h" -type f \( -name journal -o -name host.err -o -name host.kv \) \
-              -exec sh -c 'echo "== $1"; tail -c 4000 "$1"' _ {} \; || true
+              -exec sh -c 'echo "== $1"; tail -c 4000 "$1"' _ {} \;
           }
           trap 'rc=$?; [ $rc -eq 0 ] || diagnose; [ -z "$daemon" ] || kill "$daemon" 2>/dev/null || true' EXIT
           git config --global user.name ci
