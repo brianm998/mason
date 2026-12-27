@@ -91,6 +91,66 @@ class RemoteSessionTest {
         s.deactivate()
     }
 
+    @Test fun chatTextStaysThroughTheBackgroundAndNeverReachesAnotherDaemon() {
+        val sockets = CopyOnWriteArrayList<Sock>()
+        val model = MonitorModel(MemoryPreferences())
+        val store = MemoryPairedStore(PairedRecord("m.local", 7443, fp, "owner"))
+        val tokens = MemoryTokenStore().also { it.set(fp, "tok") }
+        val s = RemoteSession(model, store, tokens, null, socketFor = {
+            object : SocketFactory {
+                override fun open(port: Int, events: SocketEvents): MonitorSocket = error("unused")
+                override fun open(info: DaemonInfo, events: SocketEvents): MonitorSocket = Sock(info, events, null).also { sockets += it }
+            }
+        }, timing = timing)
+        // Text kept for session 7, and a message waiting in the open session 8: there is no welcome.
+        fun leaveText() {
+            for (id in listOf(7L, 8L)) {
+                model.openOwnerSession(id)
+                model.apply(mason.v1.ServerMessage(result = mason.v1.CommandResult(
+                    id = "osession:$id", ok = true, json = """{"session":{"id":$id,"state":"open","messages":[]}}""",
+                )))
+                model.editChatDraft("for $id")
+                model.submitChat()
+            }
+        }
+        fun nothingIsLeft() {
+            assertNull(model.ownerSessionDialog)
+            for (id in listOf(7L, 8L)) {
+                model.openOwnerSession(id)
+                assertEquals("", model.chatComposer.draft)
+                assertTrue(model.chatComposer.queued.isEmpty())
+            }
+        }
+
+        s.activate()
+        leaveText()
+        s.deactivate()
+        s.activate()
+        assertEquals(8L, model.ownerSessionDialog)
+        assertEquals(listOf("for 8"), model.chatComposer.queued.map { it.text })
+        model.openOwnerSession(7)
+        assertEquals("for 7", model.chatComposer.draft)
+
+        // Paired with another daemon.
+        val other = "cd".repeat(32)
+        leaveText()
+        store.save(PairedRecord("n.local", 7443, other, "owner"))
+        tokens.set(other, "tok2")
+        s.pairingChanged()
+        nothingIsLeft()
+
+        // Forgotten, then paired again.
+        leaveText()
+        s.unpair()
+        assertNull(model.ownerSessionDialog)
+        store.save(PairedRecord("n.local", 7443, other, "owner"))
+        tokens.set(other, "tok3")
+        s.pairingChanged()
+        model.closeOwnerSession()
+        nothingIsLeft()
+        s.deactivate()
+    }
+
     @Test fun forgetDeletesTheTokenAndShowsPairing() {
         val sockets = CopyOnWriteArrayList<Sock>()
         val (s, store, tokens) = rig(null, sockets)

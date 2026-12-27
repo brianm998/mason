@@ -167,4 +167,69 @@ class OwnerSessionTest {
         assertEquals("again", n.chatComposer.draft)
         assertEquals(2, posts(two).size)
     }
+
+    private fun refuse(m: MonitorModel, c: Command) =
+        m.apply(ServerMessage(result = CommandResult(id = c.id, ok = false, error = "the agent is still replying")))
+
+    @Test
+    fun returnedTextOutlivesTheDialogAndTypedTextDoesNot() {
+        val sent = mutableListOf<Command>()
+        val m = chat(sent)
+        type(m, "refused")
+        refuse(m, posts(sent).single())
+        m.closeOwnerSession()
+        m.openOwnerSession(7)
+        assertEquals("refused", m.chatComposer.draft)
+        m.openOwnerSession(8)
+        assertEquals("", m.chatComposer.draft)
+        m.openOwnerSession(7)
+        assertEquals("refused", m.chatComposer.draft)
+
+        m.editChatDraft("")
+        m.editChatDraft("only typed")
+        m.closeOwnerSession()
+        m.openOwnerSession(7)
+        assertEquals("", m.chatComposer.draft)
+    }
+
+    /** "a" and "b" on their way to session 7, each sent while it looked idle. */
+    private fun twoOnTheirWay(sent: MutableList<Command>): MonitorModel {
+        val m = chat(sent)
+        type(m, "a")
+        fetched(m, 7) // a stale answer: idle, and without the row yet
+        type(m, "b")
+        return m
+    }
+
+    @Test
+    fun messagesThatComeBackKeepTheirOrder() {
+        val sent = mutableListOf<Command>()
+        val m = twoOnTheirWay(sent)
+        type(m, "queued")
+        m.editChatDraft("typed since")
+        refuse(m, posts(sent)[0])
+        assertEquals("a\nqueued\ntyped since", m.chatComposer.draft)
+        refuse(m, posts(sent)[1])
+        assertEquals("a\nb\nqueued\ntyped since", m.chatComposer.draft)
+
+        // The same when one comes back on screen and the other after Close, or both after Close.
+        for (before in listOf(1, 0)) {
+            val posted = mutableListOf<Command>()
+            val n = twoOnTheirWay(posted)
+            if (before == 1) refuse(n, posts(posted)[0])
+            n.closeOwnerSession()
+            if (before == 0) refuse(n, posts(posted)[0])
+            refuse(n, posts(posted)[1])
+            n.openOwnerSession(7)
+            assertEquals("a\nb", n.chatComposer.draft, "$before returned before Close")
+        }
+
+        // The returned part was edited: the later one goes in front.
+        val edited = mutableListOf<Command>()
+        val e = twoOnTheirWay(edited)
+        refuse(e, posts(edited)[0])
+        e.editChatDraft("reworded")
+        refuse(e, posts(edited)[1])
+        assertEquals("b\nreworded", e.chatComposer.draft)
+    }
 }

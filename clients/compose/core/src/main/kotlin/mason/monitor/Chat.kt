@@ -368,6 +368,10 @@ data class ChatComposer(
     /** Where Up/Down stand in the history, and the entry they put in the draft. */
     val historyIndex: Int? = null,
     val recalled: String? = null,
+    /** The draft holds text that was not delivered; it outlives the dialog. */
+    val holdsReturned: Boolean = false,
+    /** The part at the start of the draft that was put back: a later return goes after it. */
+    val returned: String = "",
 ) {
     data class Queued(val id: Long, val text: String, /** The `choices` row this answers, if it does. */ val answers: Long? = null)
 
@@ -384,7 +388,7 @@ data class ChatComposer(
     fun submit(working: Boolean): Step {
         val t = draft.trim()
         if (t.isEmpty()) return Step(this)
-        val cleared = copy(draft = "", unfenced = null, historyIndex = null, recalled = null, submitted = submitted + 1)
+        val cleared = copy(draft = "", unfenced = null, historyIndex = null, recalled = null, submitted = submitted + 1, holdsReturned = false, returned = "")
         return if (working) Step(cleared.copy(queued = queued + Queued(nextId, t), nextId = nextId + 1)) else Step(cleared, t)
     }
 
@@ -411,8 +415,31 @@ data class ChatComposer(
     /** A message that waits: the link is down, or the open session is being fetched again. */
     fun enqueue(text: String, answers: Long? = null): ChatComposer = copy(queued = queued + Queued(nextId, text, answers), nextId = nextId + 1)
 
-    /** Text that was not delivered, ahead of whatever was typed since. */
-    fun putBack(text: String): ChatComposer = copy(draft = if (draft.isBlank()) text else "$text\n$draft", unfenced = null, historyIndex = null, recalled = null)
+    /**
+     * [text] was not delivered: it goes ahead of whatever was typed since, and after text put back
+     * before it unless the owner has edited that. [behind] is what was queued after it.
+     */
+    fun putBack(text: String, behind: String = ""): ChatComposer {
+        val follows = returned.isNotEmpty() && (draft == returned || draft.startsWith("$returned\n"))
+        val head = if (follows) "$returned\n$text" else text
+        val rest = if (follows) draft.substring(returned.length).removePrefix("\n") else draft
+        return copy(
+            draft = listOf(head, behind, rest).filter { it.isNotBlank() }.joinToString("\n"),
+            holdsReturned = true, returned = head, unfenced = null, historyIndex = null, recalled = null,
+        )
+    }
+
+    /** What outlives the dialog: a draft holding returned text, then [queued]; typed text alone does not. Null: nothing. */
+    fun kept(): ChatComposer? {
+        val mine = draft.takeIf { holdsReturned && it.isNotBlank() }
+        val texts = listOfNotNull(mine) + queued.map { it.text }
+        if (texts.isEmpty()) return null
+        return ChatComposer(draft = texts.joinToString("\n"), holdsReturned = true, returned = if (mine != null) returned else "")
+    }
+
+    /** [kept] comes back to a new composer, ahead of a seeded draft. */
+    fun restore(kept: ChatComposer): ChatComposer =
+        copy(draft = listOf(kept.draft, draft).filter { it.isNotBlank() }.joinToString("\n"), holdsReturned = true, returned = kept.returned)
 
     fun removeQueued(id: Long): ChatComposer = copy(queued = queued.filter { it.id != id })
     fun clearQueue(): ChatComposer = copy(queued = emptyList())
@@ -473,6 +500,8 @@ data class ChatComposer(
      * terminal output is wrapped in a code fence; [undoFence] takes it back.
      */
     fun draftChanged(old: String, new: String): ChatComposer {
+        // An emptied field holds nothing that was put back.
+        if (new.isBlank() && holdsReturned) return copy(holdsReturned = false, returned = "").draftChanged(old, new)
         var p = 0
         while (p < old.length && p < new.length && old[p] == new[p]) p++
         var s = 0

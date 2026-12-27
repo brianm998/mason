@@ -1232,7 +1232,7 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
         ownerSessionError = null
         chatRefreshing = false
         chatComposer = ChatComposer().let { if (!seed.isNullOrEmpty()) it.seed(seed) else it }
-        chatKept.remove(id)?.let { chatComposer = chatComposer.putBack(it) }
+        chatKept.remove(id)?.let { chatComposer = chatComposer.restore(it) }
         sessionHistoryOpen = false
         // Subscribe first, then fetch once: the pushed updates carry the rest.
         subscribe?.invoke()
@@ -1312,7 +1312,9 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
     private val chatSent = ArrayList<ChatSent>()
     private var chatSends = 0L
     /** Messages not delivered to a session that is not on screen; its composer gets them when it opens. */
-    private val chatKept = HashMap<Long, String>()
+    private val chatKept = HashMap<Long, ChatComposer>()
+    /** The paired daemon (its certificate's fingerprint) that the chat state above belongs to. */
+    private var chatDaemon: String? = null
     /** No greeted connection: a chat message waits in the queue. */
     internal var chatLinkDown = false
     /** Reconnected, and the open session not yet fetched again: nothing is sent before what was lost is known. */
@@ -1333,18 +1335,35 @@ class MonitorModel(private val prefs: Preferences = MemoryPreferences()) {
 
     private fun keepQueuedChat() {
         val id = ownerSessionDialog ?: return
-        val queued = chatComposer.queued.map { it.text }
-        if (queued.isNotEmpty()) chatKept[id] = (queued + listOfNotNull(chatKept[id])).joinToString("\n")
+        chatComposer.kept()?.let { chatKept[id] = it }
     }
 
     /** [texts] did not arrive: back to the composer, ahead of what was typed since, with what was queued behind them. */
     private fun returnChat(session: Long, texts: List<String>, why: String?) {
         if (session == ownerSessionDialog) {
-            chatComposer = chatComposer.clearQueue().putBack((texts + chatComposer.queued.map { it.text }).joinToString("\n"))
+            val queued = chatComposer.queued.map { it.text }
+            // An ended session returns only its queue.
+            val (back, behind) = if (texts.isEmpty()) queued to emptyList<String>() else texts to queued
+            chatComposer = chatComposer.clearQueue().putBack(back.joinToString("\n"), behind.joinToString("\n"))
             if (why != null) ownerSessionError = why
         } else {
-            chatKept[session] = (texts + listOfNotNull(chatKept[session])).joinToString("\n")
+            chatKept[session] = (chatKept[session] ?: ChatComposer()).putBack(texts.joinToString("\n"))
         }
+    }
+
+    /**
+     * Session ids mean nothing to another daemon. Paired with another one, or with none (null), the
+     * dialog closes and what was kept or in flight for the last one is dropped. [chatSends] goes on,
+     * so a late answer never names a new message.
+     */
+    fun chatBelongsTo(daemon: String?) {
+        val old = chatDaemon
+        chatDaemon = daemon
+        if (old == null || old == daemon) return
+        if (ownerSessionDialog != null) closeOwnerSession()
+        chatKept.clear()
+        chatSent.clear()
+        chatRefreshing = false
     }
 
     /**

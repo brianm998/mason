@@ -52,6 +52,7 @@ class RemoteSession(
         if (connection != null) return
         val d = paired ?: run { forget(); return }
         state = RemoteState.Paired
+        model.chatBelongsTo(d.fingerprint)
         val disc = RemoteDiscovery(d, source)
         disc.onChoose { e, _ -> ui.execute { reachedHost = e.host } }
         discovery = disc
@@ -91,6 +92,7 @@ class RemoteSession(
     private fun forget() {
         dropConnection()
         store.clear()
+        model.chatBelongsTo(null)
         state = RemoteState.Unpaired
     }
 
