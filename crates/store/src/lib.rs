@@ -3093,7 +3093,9 @@ impl Store {
     }
 
     /// The mean kept time of each test of a suite, over every host but `wait:` ones, and when
-    /// it was last recorded: `(test, mean_ms, at_ms)` (test groups).
+    /// it was last recorded: `(test, mean_ms, at_ms)` (test groups). Only rows from the 14 days
+    /// before the test's newest one count, so a host that no longer runs it does not hold it in
+    /// its old group.
     pub fn test_means(
         &self,
         project: &str,
@@ -3102,8 +3104,11 @@ impl Store {
         let (p, s) = (project.to_string(), suite.to_string());
         self.read(move |c| {
             let mut st = c.prepare(
-                "SELECT test, AVG(ms), MAX(at_ms) FROM test_times \
-                 WHERE project = ?1 AND suite = ?2 AND substr(host, 1, 5) != 'wait:' \
+                "SELECT test, AVG(ms), MAX(at_ms) FROM ( \
+                   SELECT test, ms, at_ms, MAX(at_ms) OVER (PARTITION BY test) AS newest \
+                   FROM test_times \
+                   WHERE project = ?1 AND suite = ?2 AND substr(host, 1, 5) != 'wait:') \
+                 WHERE at_ms >= newest - 1209600000 \
                  GROUP BY test ORDER BY test",
             )?;
             let rows = st.query_map(params![p, s], |r| {

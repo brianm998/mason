@@ -2289,3 +2289,28 @@ fn test_means_leave_out_wait_hosts_and_groups_follow_a_rename() {
     assert!(s.test_group_rows("q", None).unwrap().is_empty());
     assert_eq!(s.test_group_borders("q").unwrap(), None);
 }
+
+#[test]
+fn a_test_mean_counts_only_the_rows_near_its_newest_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("db")).unwrap();
+    const DAY: u64 = 86_400_000;
+    let put = |host: &str, test: &str, ms: u64, at: u64| {
+        s.record_test_times("p", "cargo", host, &[(test.to_string(), ms)], at)
+            .unwrap();
+    };
+    // An old host's times no longer hold the test where they put it.
+    put("gone", "a", 60_000, DAY);
+    put("here", "a", 100, 40 * DAY);
+    // A test last run long ago keeps its own times, and rows within 14 days are averaged.
+    put("here", "b", 200, 2 * DAY);
+    put("other", "b", 400, DAY);
+    let means = s.test_means("p", "cargo").unwrap();
+    assert_eq!(
+        means,
+        [
+            ("a".to_string(), 100.0, 40 * DAY),
+            ("b".to_string(), 300.0, 2 * DAY)
+        ]
+    );
+}
