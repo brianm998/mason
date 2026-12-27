@@ -21,6 +21,7 @@ on_red = "warn"                              # default "red"
 
 - Groups are ordered by `up_to_s`. Exactly one group has no `up_to_s`, and no two are equal.
 - A mean equal to a border belongs to the longer group.
+- A group's name is lowercase letters, digits, `-` and `_`, and a border is above 0.
 - Every group names at least one step. `nightly` must cover every group, so no test is never run.
 - `on_red = "warn"` weakens a guard: only the owner sets it, with a confirmation.
 
@@ -32,7 +33,20 @@ on_red = "warn"                              # default "red"
 - A test with no time yet is `unmeasured`. It runs in `testing` and `nightly`, is never a warning,
   and gets its group from its first recorded time.
 - A suite that records no time per test (exit scripts, fmt, clippy, guards) is not grouped and runs
-  as before.
+  as before. So does a suite with no recorded time yet, in every step.
+- Times are kept by bare test name, so tests of one name in two crates of a suite share a time and a
+  group.
+
+## Changing and reading them
+
+`mason project test-groups <P>` prints each group with its tests and estimated time; `set`, `remove`
+and `--preset time` change them (`GET|POST /projects/{name}/settings`, keys
+`test_groups.<name>.up_to_s|steps|on_red`; several keys in one `set` are checked and written as one).
+Setting or unsetting `on_red` needs a confirmation (`--yes`); borders and steps do not.
+
+The estimated time of a group is, per suite, the sum of its tests' means over the suite's `shards`
+(1 without them), never less than its longest test. A test not recorded in the last 14 days is not
+counted. The unmeasured count is the tests that ran in those 14 days and recorded no time.
 
 ## What runs
 
