@@ -14,6 +14,7 @@ struct LandingBatchStepsSection: View {
         switch tone {
         case "good": return theme.ok
         case "bad": return theme.attention
+        case "warn": return theme.slow
         default: return theme.text
         }
     }
