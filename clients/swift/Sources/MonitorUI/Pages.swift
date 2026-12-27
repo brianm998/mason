@@ -557,7 +557,8 @@ struct TaskDetailPage: View {
             if ctl.stepSquares {
                 progressRow {
                     LiveProgress(live: model.progress.detail, fallback: r.progress) {
-                        ProgressCells(clock: model.live, cells: $0, slow: r.slow)
+                        ProgressCells(clock: model.live, cells: $0, slow: r.slow,
+                                      context: ProgressMotionContext(task: r.id, stamp: model.progress.detail.stamp))
                     }
                     if !r.typical.isEmpty { Text(r.typical).font(theme.small()).foregroundStyle(theme.muted) }
                 }

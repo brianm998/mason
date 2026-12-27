@@ -2023,6 +2023,7 @@ public final class MonitorModel {
         if let x = heldSidebar {
             heldSidebar = nil
             if sidebarEpoch != heldSidebarEpoch { sidebarEpoch = heldSidebarEpoch }
+            progress.note(ProgressStamp(welcome: heldSidebarEpoch, project: x.project))
             if sidebar != x {
                 sidebarListEpoch &+= 1
                 sidebar = x
@@ -2234,6 +2235,7 @@ public final class MonitorModel {
             if visible {
                 heldSidebar = nil
                 if sidebarEpoch != welcomes { sidebarEpoch = welcomes }
+                progress.note(ProgressStamp(welcome: welcomes, project: x.project))
                 if sidebar != x {
                     if firstList { sidebarListEpoch &+= 1 }
                     sidebar = x
@@ -2255,6 +2257,7 @@ public final class MonitorModel {
         case .taskDetail(let x)?:
             // A different task's page starts its log over; the same task's view carries the tail again.
             progress.resetDetail()
+            progress.detail.note(ProgressStamp(welcome: welcomes, project: project))
             if taskDetail != x { taskDetail = x }
             var lines = x.logTail.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             if lines.last == "" { lines.removeLast() }
