@@ -326,6 +326,15 @@ fn file_once(
     })
 }
 
+/// The longest the base-red question waits for a session slot.
+const SLOT_WAIT: Duration = Duration::from_secs(600);
+
+/// Is the base-red question still wanted after waiting `waited` for a slot, with its step
+/// still `open`?
+fn slot_wanted(open: bool, waited: Duration) -> bool {
+    open && waited < SLOT_WAIT
+}
+
 /// Both the base and the task are red but the first lines differ (#2100): ask a light session
 /// whether it is one cause. Only an explicit `same` excuses the task; `unsure`, no reply and
 /// `different` keep the answer the comparison gave. The question and the reply are kept in the
@@ -370,7 +379,21 @@ fn judged_same(
     } else {
         c.project.path.clone()
     };
-    let reply = crate::blamejudge::ask(&who.d, c.task, &c.project, &wt, "base-red check", &prompt);
+    let began = Instant::now();
+    let reply = crate::blamejudge::ask(
+        &who.d,
+        c.task,
+        &c.project,
+        &wt,
+        "base-red check",
+        &prompt,
+        &|| slot_wanted(crate::jobs::still_open(c), began.elapsed()),
+        &mut |why| {
+            if let Some(why) = why {
+                tracing::info!(task = c.task.0, %why, "base-red check waits for a model session");
+            }
+        },
+    );
     let cause = reply.as_ref().map_or(judge::Cause::Unsure, judge::cause_of);
     let _ = std::fs::write(
         who.log_dir
@@ -538,5 +561,17 @@ mod live_host_tests {
         // Once the host is gone the directory is free to be replaced.
         std::fs::remove_dir_all(hosts.join("t1-bpabc-exit-scripts")).unwrap();
         assert_eq!(live_base_host(&hosts, &wt), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wait_for_a_slot_ends_with_the_step_or_its_limit() {
+        assert!(slot_wanted(true, Duration::ZERO));
+        assert!(!slot_wanted(false, Duration::ZERO));
+        assert!(!slot_wanted(true, SLOT_WAIT));
     }
 }
