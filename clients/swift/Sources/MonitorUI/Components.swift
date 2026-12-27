@@ -1171,7 +1171,7 @@ struct ActionButtons: View {
         case "defer": model.deferTask(row.id)
         case "undefer": model.undefer(row.id)
         case "explore_anyway": model.exploreAnyway(row.id)
-        case "land_now": model.landNow(row.id)
+        case "land_now": model.perform(.landNow, task: row.id)
         case "force": model.force(row.id)
         case "skip_test": model.skipTest(row.id, step: row.step)
         case "skip_all_tests": model.makeTestImmune(row.id)
