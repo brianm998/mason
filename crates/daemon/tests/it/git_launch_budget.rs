@@ -125,6 +125,10 @@ fn git_launches_stay_within_budget() {
     for l in said.lines().filter(|l| l.starts_with("git launch:")) {
         println!("{l}");
     }
+    // Without traces nothing would be over budget, whatever was started.
+    for (b, c) in [&LANDING, &IDLE].iter().zip(&counts) {
+        assert!(c.contains_key("fetch"), "{}: no git was traced: {c:?}", b.name);
+    }
     // Shown with `--nocapture`: what to copy into the budgets.
     for (b, c) in [&LANDING, &IDLE].iter().zip(&counts) {
         println!(
