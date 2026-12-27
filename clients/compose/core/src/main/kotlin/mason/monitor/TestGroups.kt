@@ -44,7 +44,7 @@ data class TestGroups(
     }
 
     val unmeasuredText: String
-        get() = "$unmeasured test${if (unmeasured == 1) "" else "s"} with no time yet. They run in Testing and Nightly."
+        get() = "$unmeasured test${if (unmeasured == 1) "" else "s"} with no time yet. They run in Testing, Landing and Nightly."
 
     companion object {
         const val NO_GROUPS = "No groups: all tests run in every step."
@@ -179,7 +179,7 @@ data class TestGroupsDraft(val rows: List<Row> = emptyList()) {
         if (rows.isEmpty()) return TestGroupsDraft(listOf(Row(0, "tests", "", develop = true, testing = true, warnOnly = false)))
         val before = if (rows.size > 1) ms(rows[rows.size - 2].upTo) ?: 0 else 0
         val upTo = if (before > 0) before * 2 else 1000
-        val row = Row(nextId, freeName("group"), TestGroups.seconds(upTo), develop = false, testing = true, warnOnly = false)
+        val row = Row(nextId, freeName("group"), TestGroups.seconds(upTo), develop = false, testing = true, warnOnly = false, landing = rows.any { it.landing })
         return TestGroupsDraft(rows.dropLast(1) + row + rows.last())
     }
 

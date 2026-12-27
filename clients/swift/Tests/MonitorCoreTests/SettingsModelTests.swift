@@ -151,7 +151,7 @@ final class SettingsModelTests: XCTestCase {
         XCTAssertEqual(t.wallMs("fast"), 12500)
         XCTAssertEqual(t.summaryText("fast"), "901 tests, about 12 s to run")
         XCTAssertEqual(t.summaryText("medium"), "No tests")
-        XCTAssertEqual(t.unmeasuredText, "4 tests with no time yet. They run in Testing and Nightly.")
+        XCTAssertEqual(t.unmeasuredText, "4 tests with no time yet. They run in Testing, Landing and Nightly.")
         XCTAssertEqual(t.written.count, 6)
         XCTAssertTrue(t.owner)
         // No groups is not the same as a daemon that says nothing of them.
@@ -183,6 +183,18 @@ final class SettingsModelTests: XCTestCase {
         d = TestGroupsDraft(withLanding)
         d.rows[1].landing = false
         XCTAssertEqual(d.changes(from: withLanding) as NSDictionary, ["test_groups.medium.steps": ["testing", "nightly"]])
+
+        // A new group takes Landing when any group has it, so adding one neither drops its tests
+        // from landing nor turns landing's filter on.
+        d = TestGroupsDraft(withLanding)
+        d.add()
+        XCTAssertEqual(d.changes(from: withLanding)["test_groups.group.steps"] as? [String], ["testing", "landing", "nightly"])
+        d = TestGroupsDraft(saved)
+        d.add()
+        XCTAssertEqual(d.changes(from: saved)["test_groups.group.steps"] as? [String], ["testing", "nightly"])
+        d = TestGroupsDraft()
+        d.add()
+        XCTAssertEqual(d.rows.map(\.landing), [false])
 
         var sent: [Mason_V1_Command] = []
         let m = groupsModel(Self.groupsAnswer()) { sent.append($0) }

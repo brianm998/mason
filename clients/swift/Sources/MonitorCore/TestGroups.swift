@@ -90,7 +90,7 @@ public struct TestGroups: Equatable, Sendable {
     }
 
     public var unmeasuredText: String {
-        "\(unmeasured) test\(unmeasured == 1 ? "" : "s") with no time yet. They run in Testing and Nightly."
+        "\(unmeasured) test\(unmeasured == 1 ? "" : "s") with no time yet. They run in Testing, Landing and Nightly."
     }
 
     public static let noGroupsText = "No groups: all tests run in every step."
@@ -224,7 +224,7 @@ public struct TestGroupsDraft: Equatable, Sendable {
         let before = rows.count > 1 ? (Self.ms(rows[rows.count - 2].upTo) ?? 0) : 0
         let upTo = before > 0 ? before * 2 : 1000
         let row = Row(id: nextID, name: freeName("group"), upTo: TestGroups.seconds(upTo),
-                      develop: false, testing: true, landing: false, warnOnly: false)
+                      develop: false, testing: true, landing: rows.contains(where: \.landing), warnOnly: false)
         rows.insert(row, at: rows.count - 1)
     }
 

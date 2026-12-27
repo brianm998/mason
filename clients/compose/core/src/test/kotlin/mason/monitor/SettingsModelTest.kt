@@ -125,7 +125,7 @@ class SettingsModelTest {
         assertEquals(listOf(false, false, true), t.groups.map { it.warnOnly })
         assertEquals("901 tests, about 12 s to run", t.summaryText("fast"))
         assertEquals("No tests", t.summaryText("medium"))
-        assertEquals("4 tests with no time yet. They run in Testing and Nightly.", t.unmeasuredText)
+        assertEquals("4 tests with no time yet. They run in Testing, Landing and Nightly.", t.unmeasuredText)
         assertEquals(6, t.written.size)
         assertEquals(emptyList(), SettingsSnapshot.parse("""{"project":"web","test_groups":null}""").testGroups?.groups)
         assertNull(SettingsSnapshot.parse("""{"project":"web"}""").testGroups)
@@ -151,6 +151,12 @@ class SettingsModelTest {
             mapOf<String, Any?>("test_groups.medium.steps" to listOf("testing", "nightly")),
             TestGroupsDraft.of(withLanding).update(1) { it.copy(landing = false) }.changes(withLanding),
         )
+
+        // A new group takes Landing when any group has it, so adding one neither drops its tests
+        // from landing nor turns landing's filter on.
+        assertEquals(listOf("testing", "landing", "nightly"), TestGroupsDraft.of(withLanding).add().changes(withLanding)["test_groups.group.steps"])
+        assertEquals(listOf("testing", "nightly"), base.add().changes(saved)["test_groups.group.steps"])
+        assertEquals(listOf(false), TestGroupsDraft().add().rows.map { it.landing })
 
         val sent = mutableListOf<Command>()
         val m = groupsModel(groupsAnswer(), sent)
