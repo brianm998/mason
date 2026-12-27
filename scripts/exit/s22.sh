@@ -14,6 +14,7 @@
 #  6. Base health files only failures that the baseline did not list.
 #  7. A schedule runs by itself and does not pile up tasks.
 set -Eeuo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s22.XXXXXX); daemon=""
 cleanup() {
@@ -176,7 +177,7 @@ start_daemon() {
   "$bin/masond" --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 \
     --introspect-ms 1500 --schedule-ms 300 --owner "$owner" --port 0 2>>"$root/masond.log" &
   daemon=$!
-  until m status >/dev/null 2>&1; do kill -0 "$daemon" || { echo "s22: masond exited before it answered" >&2; cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+  daemon_wait "$daemon" "$root/masond.log" m status || { echo "s22: masond exited before it answered" >&2; exit 1; }
 }
 start_daemon
 db="$root/d/store.db"

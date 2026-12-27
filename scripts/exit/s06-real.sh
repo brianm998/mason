@@ -4,6 +4,7 @@
 # real Claude Code (a few cents of haiku). Needs a logged-in `claude`.
 #   CLAUDE_BIN=/path/to/claude bash scripts/exit/s06-real.sh
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s06r.XXXXXX); daemon=""
 cleanup() {
@@ -53,7 +54,7 @@ TOML
 m doctor | grep -v '^warn' || true
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --sweep-ms 3600000 2>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.2; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 m task add "Add goodbye.txt" --body "Add a file goodbye.txt next to hello.txt, containing the single word goodbye followed by a newline."
 end=$((SECONDS + 600))

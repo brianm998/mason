@@ -12,6 +12,7 @@
 #  5. The same rules hold as the daemon's unit and integration tests.
 # Outcomes only, no timing assertions: the clock is `--now`.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$PWD
 cargo build -q --features mason-daemon/test-config -p mason-daemon --bin masond

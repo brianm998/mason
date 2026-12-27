@@ -1218,3 +1218,166 @@ fn a_shim_that_reaches_itself_through_another_program_stops_at_the_nesting_limit
     assert_eq!(code, 127, "{out}");
     assert!(out.contains("a shim is calling itself"), "{out}");
 }
+
+/// The processes the fake scripts below recorded in `marks`. Dropping it kills any still there,
+/// so a red run leaves nothing behind.
+struct Recorded<'a>(&'a Path);
+
+impl Recorded<'_> {
+    fn pids(&self) -> Vec<Pid> {
+        std::fs::read_to_string(self.0.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok().map(Pid::from_raw))
+            .collect()
+    }
+
+    /// Waits for `want` pids to be recorded; the deadline only guards against a hang.
+    fn wait_for(&self, want: usize) {
+        for _ in 0..1200 {
+            if self.pids().len() >= want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the scripts recorded {:?}, not {want} pids", self.pids());
+    }
+
+    /// Those still running. A killed orphan is a zombie until init collects it, so it gets a
+    /// moment; the ones asked about here would otherwise run for two minutes.
+    fn alive(&self) -> Vec<Pid> {
+        let mut alive = self.pids();
+        for _ in 0..200 {
+            alive.retain(|p| nix::sys::signal::kill(*p, None).is_ok());
+            if alive.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        alive
+    }
+}
+
+impl Drop for Recorded<'_> {
+    fn drop(&mut self) {
+        for p in self.pids() {
+            let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+        }
+    }
+}
+
+/// A grandchild that ignores TERM and outlives its parent, as a test binary under `cargo` does.
+const GRANDCHILD: &str =
+    r#"bash -c 'trap "" TERM HUP; sleep 120 & echo $! >> "$MASON_TEST_MARK/pids"; wait'"#;
+/// The same in a process group of its own, as a daemon a test starts has.
+const OWN_GROUP: &str = r#"bash -c 'set -m; sleep 120 & echo $! >> "$MASON_TEST_MARK/pids"; wait'"#;
+
+#[test]
+fn a_script_cut_for_time_leaves_nothing_it_started() {
+    let budget: &[(&str, &str)] = &[
+        ("MASON_RUN_BUDGET_S", "8"),
+        ("MASON_RUN_BUDGET_MARGIN_S", "0"),
+        ("MASON_RUN_BUDGET_FLOOR_S", "1"),
+    ];
+    for cut in [&[("MASON_EXIT_SCRIPT_LIMIT_S", "8")][..], budget] {
+        for body in [GRANDCHILD, OWN_GROUP] {
+            let marks = tempfile::tempdir().expect("tempdir");
+            let recorded = Recorded(marks.path());
+            let mut bystander = Group(
+                Command::new("sleep")
+                    .arg("120")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+            );
+            let r = Repo::new(&[("s10", body)]);
+            let mut env = cut.to_vec();
+            env.push(("MASON_TEST_MARK", marks.path().to_str().unwrap()));
+            let (out, code) = r.run(&env);
+            assert_ne!(code, 0, "{out}");
+            assert_eq!(recorded.pids().len(), 1, "{out}");
+            assert_eq!(recorded.alive(), [], "{body}\n{out}");
+            assert!(
+                bystander.0.try_wait().unwrap().is_none(),
+                "a process the script did not start was ended"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_script_that_ends_leaves_nothing_in_its_group() {
+    let marks = tempfile::tempdir().expect("tempdir");
+    let recorded = Recorded(marks.path());
+    let r = Repo::new(&[("s10", r#"sleep 120 & echo $! >> "$MASON_TEST_MARK/pids""#)]);
+    let (out, code) = r.run(&[("MASON_TEST_MARK", marks.path().to_str().unwrap())]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(recorded.pids().len(), 1, "{out}");
+    assert_eq!(recorded.alive(), [], "{out}");
+}
+
+/// The signal goes to the runner alone, so only the runner can pass it on to the scripts.
+#[test]
+fn an_interrupted_run_leaves_nothing_its_scripts_started() {
+    for jobs in ["1", "2"] {
+        let marks = tempfile::tempdir().expect("tempdir");
+        let recorded = Recorded(marks.path());
+        let r = Repo::new(&[("s10", GRANDCHILD), ("s11", GRANDCHILD)]);
+        let log = marks.path().join("out");
+        let file = std::fs::File::create(&log).unwrap();
+        let mut c = Command::new("bash");
+        c.arg(runner())
+            .current_dir(r.path())
+            .env("MASON_BASE", &r.base)
+            .env("MASON_EXIT_JOBS", jobs)
+            .env("MASON_TEST_MARK", marks.path())
+            .env_remove("MASON_EXIT_ONLY")
+            .env_remove("MASON_EXIT_SELECTION_FILE")
+            .env_remove("MASON_EXIT_SHARD")
+            .env_remove("MASON_EXIT_SCRIPT_LIMIT_S")
+            .env_remove("MASON_RUN_BUDGET_S")
+            .env_remove("MASON_EXIT_CACHE")
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .process_group(0);
+        let mut child = Group(c.spawn().unwrap());
+        recorded.wait_for(jobs.parse().unwrap());
+        nix::sys::signal::kill(Pid::from_raw(child.0.id() as i32), Signal::SIGTERM).unwrap();
+        let status = child.0.wait().unwrap();
+        let out = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(!status.success(), "{out}");
+        assert_eq!(recorded.alive(), [], "jobs={jobs}\n{out}");
+    }
+}
+
+/// scripts/run-exit-scripts.sh without timeout(1) (macOS): the limit must end a script that
+/// ignores TERM, not wait for it.
+#[test]
+fn the_shard_runner_kills_a_script_that_ignores_term_at_its_limit() {
+    let marks = tempfile::tempdir().expect("tempdir");
+    let r = Repo::new(&[(
+        "s10",
+        r#"trap "" TERM; for _ in $(seq 40); do sleep 1; done; : > "$MASON_TEST_MARK/outlived""#,
+    )]);
+    let o = Command::new("bash")
+        .arg(runner().with_file_name("run-exit-scripts.sh"))
+        .current_dir(r.path())
+        .env("MASON_EXIT_FALLBACK", "1")
+        .env("MASON_EXIT_SCRIPT_LIMIT_S", "3")
+        .env("MASON_TEST_MARK", marks.path())
+        .env_remove("MASON_EXIT_SELECTED")
+        .env_remove("MASON_EXIT_PLAN")
+        .env_remove("MASON_EXIT_SHARD")
+        .env_remove("MASON_EXIT_SHARDS_FOR")
+        .env_remove("MASON_EXIT_DIR")
+        .env_remove("MASON_CARGO_RUN_LOG")
+        .output()
+        .expect("the runner starts");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("FAILED: scripts/exit/s10.sh (over 3 s)"),
+        "{err}"
+    );
+    assert!(!marks.path().join("outlived").exists(), "{err}");
+}

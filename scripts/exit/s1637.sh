@@ -3,6 +3,7 @@
 # s1637 exit test: a codex account with the stand-in CLI replaying the (synthetic) usage-limit
 # fixture is held as a usage limit with the reset time. No real Codex run: none was possible.
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1637.XXXXXX)
 trap 'rm -rf "$root"' EXIT

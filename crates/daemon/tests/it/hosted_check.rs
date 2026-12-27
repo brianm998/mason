@@ -108,6 +108,30 @@ fn a_run_in_flight_is_pending_until_given_and_then_a_call_runs_afresh() {
 }
 
 #[test]
+fn a_check_whose_host_is_gone_is_not_collected_into_the_log_left_behind() {
+    // The host's directory was retired or swept while the run was still owed: the same id gets
+    // a new host, and the log under that id is another run's.
+    let s = Scratch::new("true", happy_script());
+    let d = s.start();
+    let work = tempfile::tempdir().unwrap();
+    let sp = spec(&d, work.path(), "echo done", "tree-a", 60);
+    let first = run(&d, &sp, &grant()).unwrap();
+    let record = sp.log_dir.join(format!("{}.check", first.id));
+    let owed = std::fs::read_to_string(&record)
+        .unwrap()
+        .replace("delivered=1", "delivered=0");
+    std::fs::write(&record, owed).unwrap();
+    std::fs::remove_dir_all(d.cfg.hosts_dir().join(&first.id)).unwrap();
+    let log = sp.log_dir.join(format!("{}.log", first.id));
+    std::fs::write(&log, "an earlier run\n".repeat(100)).unwrap();
+
+    let again = run(&d, &sp, &grant()).unwrap();
+    assert!(again.passed, "{again:?}");
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.full, "done\n");
+}
+
+#[test]
 fn a_hung_check_ends_at_the_limit() {
     let s = Scratch::new("true", happy_script());
     let d = s.start();

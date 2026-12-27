@@ -978,30 +978,6 @@ internal fun PlacementControl(model: MonitorModel, scope: PlacementScope, stacke
     }
 }
 
-/** The Land now button of the landing queue: owner devices only ([shown]), a one-line confirm, then the pending-command label until the queue changes. */
-@Composable
-internal fun LandNowButton(model: MonitorModel, target: LandNowTarget, shown: Boolean) {
-    if (!shown) return
-    val pending = model.landNowLabel(target)
-    androidx.compose.material3.OutlinedButton(
-        onClick = { model.askLandNow(target) },
-        enabled = pending == null,
-        modifier = Modifier.testTag("landnow:${target.pendingKey.first}"),
-    ) { Text(pending ?: "Land now") }
-    if (model.landNowAsk == target) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { model.cancelLandNow() },
-            text = { Text(target.confirmText) },
-            confirmButton = {
-                androidx.compose.material3.Button(onClick = { model.confirmLandNow() }, modifier = Modifier.testTag("landnow-confirm")) { Text("Land now") }
-            },
-            dismissButton = {
-                androidx.compose.material3.Button(onClick = { model.cancelLandNow() }) { Text("Cancel") }
-            },
-        )
-    }
-}
-
 /** The Close window button of the next planned group: owner devices only ([shown]), a one-line confirm, then the pending label. It keeps the group's tests, which Land now skips. */
 @Composable
 internal fun CloseWindowButton(model: MonitorModel, project: String, tasks: Int, shown: Boolean) {

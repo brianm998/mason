@@ -99,7 +99,7 @@ JSON
 # No task may start: the test is about what is filed.
 "$bin/masond" --port 0 --data-dir "$root/d" --config-dir "$root/c" --heartbeat-ms 100 --sweep-ms 3600000 --schedule-ms 2000 --max-concurrent 0 --owner "$owner" 2>>"$root/masond.log" &
 daemon=$!
-until m status >/dev/null 2>&1; do kill -0 "$daemon" || { cat "$root/masond.log" >&2; exit 1; }; sleep 0.1; done
+daemon_wait "$daemon" "$root/masond.log" m status || exit 1
 
 echo "== 2. mason schedule list shows the last full test line and the next trigger"
 end=$((SECONDS + 30))
@@ -114,13 +114,13 @@ m schedule list | grep -qE 'next: (when )?quiet for' || fail "no next trigger"
 echo "== 3. a manual run starts one (same rule), and the list shows it running"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched\ full.yml\ on\ main*"(manual)"*) ;; *) fail "not dispatched: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: dispatched full\.yml on main (manual)' <<<"$said" || fail "not dispatched: $said"
 m schedule list | grep -q 'running now: ' || fail "the list does not show the full test running"
 m schedule list | grep 'last full test' | sed 's/^/   /'
 
 echo "== 4. a second manual run does not start another: the running one is followed"
 said=$(m schedule run proj/full)
 echo "   $said"
-case "$said" in dispatched*) fail "started a second: $said" ;; esac
+grep -q '^proj/full finished after [^:]*: following run 77' <<<"$said" || fail "started a second: $said"
 [ "$(wc -l < "$root/gh/dispatch.log" | tr -d ' ')" = 1 ] || fail "dispatched twice"
 echo "ok: the record shows, one rule decides, a running full test is not started twice"

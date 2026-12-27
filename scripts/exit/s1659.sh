@@ -6,6 +6,7 @@
 # workspace-MCP switch in the caller's environment. A credit refusal is held with its reset and a
 # signed-out CLI is reported. Stand-in only: no real copilot run was possible (docs/stages/s1659.md).
 set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/../lib/e2e.sh"
 cd "$(git rev-parse --show-toplevel)"
 root=$(mktemp -d /tmp/mason-s1659.XXXXXX)
 trap 'rm -rf "$root"' EXIT
