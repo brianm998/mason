@@ -253,12 +253,16 @@ fn rank(name: &str) -> u32 {
     }
 }
 
-/// "green" when every run was, "red" when one was, otherwise empty (not known yet).
+/// "green" when every run was, "red" when one was, "warn" when the others only warned,
+/// otherwise empty (not known yet).
 fn verdict_of(runs: &[BatchSuiteRun]) -> &'static str {
     if runs.iter().any(|r| r.result == "red") {
         "red"
     } else if !runs.is_empty() && runs.iter().all(|r| r.result == "green") {
         "green"
+    } else if !runs.is_empty() && runs.iter().all(|r| matches!(r.result.as_str(), "green" | "warn"))
+    {
+        "warn"
     } else {
         ""
     }

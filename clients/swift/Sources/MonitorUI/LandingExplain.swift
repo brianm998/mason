@@ -23,7 +23,7 @@ struct LandingRedTestsSection: View {
     }
 
     private func color(_ tone: String) -> Color {
-        tone == "bad" ? theme.attention : tone == "good" ? theme.ok : theme.muted
+        tone == "bad" ? theme.attention : tone == "warn" ? theme.slow : tone == "good" ? theme.ok : theme.muted
     }
 
     @ViewBuilder private func row(_ t: Mason_V1_RedTest) -> some View {
@@ -34,7 +34,10 @@ struct LandingRedTestsSection: View {
                     Text(c.text).font(theme.small()).foregroundStyle(color(c.tone))
                 }
                 let o = LandingExplain.outcome(t)
-                if !o.isEmpty { Text(o).font(theme.small()).foregroundStyle(theme.muted) }
+                if !o.isEmpty {
+                    Text(o).font(theme.small(LandingExplain.isWarning(t) ? .semibold : .regular))
+                        .foregroundStyle(LandingExplain.isWarning(t) ? theme.slow : theme.muted)
+                }
             }
             let s = LandingExplain.suspects(t)
             if !s.isEmpty { Text("Suspects: \(s)").font(theme.small()).foregroundStyle(theme.muted) }
@@ -72,6 +75,7 @@ struct LandingSuiteRunsSection: View {
     @ViewBuilder private func run(_ r: Mason_V1_BatchSuiteRun) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(LandingExplain.suiteHead(r)).font(theme.body())
+                .foregroundStyle(LandingExplain.isWarning(r) ? theme.slow : theme.text)
             let s = LandingExplain.scope(r)
             if !s.isEmpty { Text(s).font(theme.small()).foregroundStyle(theme.muted) }
             let p = LandingExplain.placement(r)

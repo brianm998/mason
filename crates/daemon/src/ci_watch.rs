@@ -719,6 +719,8 @@ pub fn spawn(d: &Arc<Daemon>) {
         }
         let mut every = 20;
         for (pid, p) in &d.projects() {
+            // A post-land hold on tests that only warn now is not waited for.
+            crate::landing::lift_warned_hold(&d, *pid);
             // A freeze on suites no CI job covers (lint) lifts when they are green on a newer
             // base (task 3178).
             if let Ok(base) = base_sha(&p.path, &p.base) {
@@ -890,7 +892,7 @@ fn read_card(
     release: &[String],
     runs: &[ActionsRun],
     reruns: &mut Vec<crate::ci_rerun::Record>,
-    judge: &mut dyn FnMut(&mut crate::ci_card::FullRun),
+    (judge, warned): (&mut dyn FnMut(&mut crate::ci_card::FullRun), Warned),
     now: u64,
 ) -> Option<crate::ci_card::Reading> {
     let listed = runs
@@ -987,6 +989,17 @@ fn read_card(
         let seen = (set.as_slice(), excused.as_slice(), &infra);
         runnerless_push(src, seen, &which, (&sha, since), reruns, &mut card, now)
     };
+    if card.state == "red" {
+        let red = crate::releases::ci_read::red_runs(&set, &which);
+        if let Some(names) = warned(&red) {
+            card.state = "warn".into();
+            card.line = format!(
+                "CI on {}: {}",
+                sha.get(..7).unwrap_or(&sha),
+                crate::warnred::note(&names)
+            );
+        }
+    }
     if let Some(s) = superseded {
         card.line = format!("{} ({} superseded)", card.line, s.get(..7).unwrap_or(&s));
     }
@@ -1296,6 +1309,59 @@ fn workflow_names<'a>(runs: impl Iterator<Item = &'a CommitRun>) -> Vec<&'a str>
     out
 }
 
+/// The tests of these red commit runs, when all of it is only a warning.
+type Warned<'a> = &'a dyn Fn(&[&CommitRun]) -> Option<Vec<String>>;
+
+/// The tests of a failed job, when its whole log names only `warn` group tests.
+fn job_warned(
+    d: &Daemon,
+    pid: ProjectId,
+    project: &str,
+    src: &dyn Source,
+    (id, name): (u64, &str),
+) -> Option<Vec<String>> {
+    if !crate::test_groups::any_warn(d, project) {
+        return None;
+    }
+    let def = d.current_def(pid);
+    crate::warnred::ci_job_warned_once(d, project, &def, (id, name), &|| src.log_long(id))
+}
+
+/// The tests of a red run when every job that did not pass is only a warning.
+fn run_warned(
+    d: &Daemon,
+    pid: ProjectId,
+    project: &str,
+    src: &dyn Source,
+    run: u64,
+) -> Option<Vec<String>> {
+    if !crate::test_groups::any_warn(d, project) {
+        return None;
+    }
+    let mut names = BTreeSet::new();
+    for j in src.jobs(run).ok()? {
+        match j.conclusion.as_deref() {
+            Some("success" | "skipped" | "neutral") => {}
+            Some("failure") => {
+                names.extend(job_warned(d, pid, project, src, (j.id, &j.name))?);
+            }
+            _ => return None,
+        }
+    }
+    (!names.is_empty()).then(|| names.into_iter().collect())
+}
+
+/// A job that only warns is neither red nor a proven green: it ends a red and freezes nothing.
+fn soften(d: &Daemon, pid: ProjectId, project: &str, src: &dyn Source, jobs: &mut [JobRec]) {
+    for j in jobs {
+        if j.conclusion.as_deref() == Some("failure")
+            && job_warned(d, pid, project, src, (j.id, &j.name)).is_some()
+        {
+            j.conclusion = Some("neutral".into());
+        }
+    }
+}
+
 /// One look at the base branch's runs, one pass of the rules, and the filing and freezing that
 /// follow. State is kept only when everything it decided was done, so a failed pass is repeated.
 pub fn pass(
@@ -1325,9 +1391,29 @@ pub fn pass(
     reruns.iter_mut().for_each(|w| w.given_up = false);
     let mut settled = saved.settled.clone();
     let mut judge = |f: &mut crate::ci_card::FullRun| {
-        crate::full_settled::judge(d, pid, src, &runs, f, &mut settled, now)
+        crate::full_settled::judge(d, pid, src, &runs, f, &mut settled, now);
+        let run = runs.iter().find(|a| a.url == f.url);
+        let warned = run
+            .filter(|_| f.state == "red")
+            .and_then(|a| run_warned(d, pid, &p.id, src, a.id));
+        if let Some(names) = warned {
+            f.state = "warn".into();
+            f.line = format!(
+                "full run on {}: {}",
+                f.sha.get(..7).unwrap_or(&f.sha),
+                crate::warnred::note(&names)
+            );
+        }
     };
-    let read = read_card(src, r, &release, &runs, &mut reruns, &mut judge, now);
+    let warned = |red: &[&CommitRun]| {
+        let mut names = BTreeSet::new();
+        for c in red {
+            names.extend(run_warned(d, pid, &p.id, src, c.id.parse().ok()?)?);
+        }
+        (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>())
+    };
+    let judged: (&mut dyn FnMut(&mut crate::ci_card::FullRun), Warned) = (&mut judge, &warned);
+    let read = read_card(src, r, &release, &runs, &mut reruns, judged, now);
     saved.settled = settled;
     if let Some(card) = read {
         saved.card = Some(card);
@@ -1362,6 +1448,7 @@ pub fn pass(
                     name: j.name,
                 })
                 .collect();
+            soften(d, pid, &p.id, src, &mut rec.jobs);
         }
     }
     // A held freeze also looks at the run still going: its gate job may be green already.
@@ -1385,6 +1472,7 @@ pub fn pass(
                         signatures: vec![],
                     })
                     .collect();
+                soften(d, pid, &p.id, src, &mut rec.jobs);
             }
         }
     }
@@ -2614,7 +2702,7 @@ mod tests {
             dry_run: true,
             max_reverts_per_day: 0,
         };
-        read_card(&src, &r, &[], &runs, &mut vec![], &mut |_| {}, 500).unwrap()
+        read_card(&src, &r, &[], &runs, &mut vec![], (&mut |_| {}, &|_| None), 500).unwrap()
     }
 
     #[test]

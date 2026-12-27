@@ -108,4 +108,140 @@ class SettingsModelTest {
         assertEquals(Page.Settings, Page.from("mason://settings"))
         assertNull(Page.from("mason://settings/x"))
     }
+
+    // ---- test groups (docs/test-groups.md) ----
+
+    /** The settings answer of a project with the document's three groups. */
+    private fun groupsAnswer(owner: Boolean = true) =
+        """{"project":"web","test_groups":{"groups":[{"name":"fast","up_to_s":1.0,"steps":["develop","testing","nightly"],"on_red":"red"},{"name":"medium","up_to_s":20.0,"steps":["testing","nightly"],"on_red":"red"},{"name":"slow","up_to_s":null,"steps":["nightly"],"on_red":"warn"}],"summary":{"times":[{"group":"fast","suite":"cargo","tests":900,"total_ms":90000,"wall_ms":12000},{"group":"fast","suite":"swift","tests":1,"total_ms":500,"wall_ms":500}],"unmeasured":4}},"catalogue":{"caller":{"owner":$owner,"paired":false},"sections":[{"entries":[{"key":"test_groups.fast.steps","written":["develop","testing","nightly"]},{"key":"test_groups.fast.up_to_s","written":1},{"key":"test_groups.medium.steps","written":["testing","nightly"]},{"key":"test_groups.medium.up_to_s","written":20},{"key":"test_groups.slow.on_red","written":"warn"},{"key":"test_groups.slow.steps","written":["nightly"]},{"key":"max_in_flight","written":3}]}]}}"""
+
+    private val saved get() = SettingsSnapshot.parse(groupsAnswer()).testGroups!!
+    private val base get() = TestGroupsDraft.of(saved)
+
+    @Test fun theTestGroupsParseWithCountsTimesAndWrittenKeys() {
+        val t = saved
+        assertEquals(listOf("fast", "medium", "slow"), t.groups.map { it.name })
+        assertEquals(listOf(1000L, 20000L, null), t.groups.map { it.upToMs })
+        assertEquals(listOf(false, false, true), t.groups.map { it.warnOnly })
+        assertEquals("901 tests, about 12 s to run", t.summaryText("fast"))
+        assertEquals("No tests", t.summaryText("medium"))
+        assertEquals("4 tests with no time yet. They run in Testing and Nightly.", t.unmeasuredText)
+        assertEquals(6, t.written.size)
+        assertEquals(emptyList(), SettingsSnapshot.parse("""{"project":"web","test_groups":null}""").testGroups?.groups)
+        assertNull(SettingsSnapshot.parse("""{"project":"web"}""").testGroups)
+    }
+
+    @Test fun rangesArePlainAndOneBorderMovesBothNeighbours() {
+        assertEquals(listOf("under 1 s", "1 to 20 s", "over 20 s"), base.rows.map { base.rangeText(it.id) })
+        val d = base.update(1) { it.copy(upTo = "30") }
+        assertEquals(listOf("under 1 s", "1 to 30 s", "over 30 s"), d.rows.map { d.rangeText(it.id) })
+        assertEquals(mapOf<String, Any?>("test_groups.medium.up_to_s" to 30L), d.changes(saved))
+    }
+
+    @Test fun eachTestGroupRuleIsShownBesideItsField() {
+        fun name(n: String) = base.update(0) { it.copy(name = n) }.error(0, TestGroupsDraft.Field.NAME)
+        fun border(v: String, id: Int = 0) = base.update(0) { it.copy(upTo = v) }.error(id, TestGroupsDraft.Field.BORDER)
+        assertEquals("Use lowercase letters, digits, - and _.", name("Fast!"))
+        assertEquals("Give the group a name.", name(""))
+        assertEquals("Another group has this name.", name("slow"))
+        assertEquals("Enter a number of seconds.", border("soon"))
+        assertEquals("Must be above 0.", border("0"))
+        assertEquals("Must be more than 20 s, where the group before ends.", border("20", id = 1))
+        assertNull(border("20", id = 2))
+        assertEquals("range not set", base.update(0) { it.copy(upTo = "20") }.rangeText(1))
+        assertTrue(base.isValid)
+        assertFalse(base.update(0) { it.copy(upTo = "") }.isValid)
+    }
+
+    @Test fun addRemoveRenameAndTurnOffMakeOneSetEach() {
+        val added = base.add()
+        assertEquals(listOf("fast", "medium", "group", "slow"), added.rows.map { it.name })
+        assertEquals(mapOf<String, Any?>("test_groups.group.up_to_s" to 40L, "test_groups.group.steps" to listOf("testing", "nightly")), added.changes(saved))
+        assertEquals(mapOf<String, Any?>("test_groups.medium.steps" to null, "test_groups.medium.up_to_s" to null), base.remove(1).changes(saved))
+        assertEquals(
+            mapOf<String, Any?>("test_groups.slow.steps" to null, "test_groups.slow.on_red" to null, "test_groups.medium.up_to_s" to null),
+            base.remove(2).changes(saved),
+        )
+        assertEquals(
+            mapOf<String, Any?>("test_groups.slow.steps" to null, "test_groups.slow.on_red" to null, "test_groups.long.steps" to listOf("nightly"), "test_groups.long.on_red" to "warn"),
+            base.update(2) { it.copy(name = "long") }.changes(saved),
+        )
+        val off = TestGroupsDraft().changes(saved)
+        assertEquals(6, off.size)
+        assertTrue(off.values.all { it == null })
+        assertFalse(base.isDirty(saved))
+        val preset = TestGroupsDraft.preset().changes(TestGroups())
+        assertEquals(1L, preset["test_groups.fast.up_to_s"])
+        assertEquals(20L, preset["test_groups.medium.up_to_s"])
+        assertEquals("warn", preset["test_groups.slow.on_red"])
+        assertEquals(6, preset.size)
+    }
+
+    @Test fun warningMoreTestsOrChangingOnRedAsksFirst() {
+        assertEquals(TestGroupsDraft.WARN_MORE, base.update(1) { it.copy(warnOnly = true) }.confirmation(saved))
+        assertEquals(TestGroupsDraft.WARN_MORE, base.update(1) { it.copy(upTo = "10") }.confirmation(saved))
+        assertEquals(TestGroupsDraft.ON_RED, base.update(2) { it.copy(warnOnly = false) }.confirmation(saved))
+        assertNull(base.update(1) { it.copy(upTo = "30") }.confirmation(saved))
+    }
+
+    private fun groupsModel(json: String, sent: MutableList<Command>) = MonitorModel(MemoryPreferences()).also { m ->
+        m.project = "web"
+        m.isOwner = true
+        m.sender = { sent += it }
+        m.settings = SettingsSnapshot.parse(json)
+    }
+
+    private fun MonitorModel.groupsSaved(ok: Boolean, status: Int = 200, error: String = "") =
+        apply(ServerMessage(result = CommandResult(id = "test-groups-save", ok = ok, status = status, error = error)))
+
+    @Test fun saveSendsOneAtomicChangeAndKeepsTheDraftOnARefusal() {
+        val sent = mutableListOf<Command>()
+        val m = groupsModel(groupsAnswer(), sent)
+        m.editTestGroups { d -> d.update(0) { it.copy(upTo = "2") }.update(1) { it.copy(develop = true) } }
+        assertTrue(sent.isEmpty())
+        m.saveTestGroups()
+        assertEquals(listOf("/projects/web/settings"), sent.map { it.raw?.path })
+        assertEquals("""{"set":{"test_groups.fast.up_to_s":2,"test_groups.medium.steps":["develop","testing","nightly"]}}""", sent[0].raw?.json)
+        m.groupsSaved(false, 400, "test group `fast`: no")
+        assertEquals("test group `fast`: no", m.testGroupsError)
+        assertTrue(m.activeTestGroupsDraft != null)
+        sent.clear()
+        m.saveTestGroups()
+        m.groupsSaved(true)
+        assertNull(m.testGroupsDraft)
+        assertTrue(sent.any { it.id == "settings" })
+    }
+
+    @Test fun aConfirmationIsAskedByTheClientOrTheDaemon() {
+        val sent = mutableListOf<Command>()
+        val m = groupsModel(groupsAnswer(), sent)
+        m.editTestGroups { d -> d.update(1) { it.copy(warnOnly = true) } }
+        m.saveTestGroups()
+        assertTrue(sent.isEmpty())
+        assertEquals(TestGroupsDraft.WARN_MORE, m.testGroupsAsk)
+        m.saveTestGroups(confirmed = true)
+        assertEquals("""{"confirm":true,"set":{"test_groups.medium.on_red":"warn"}}""", sent[0].raw?.json)
+        m.cancelTestGroups()
+        m.testGroupsSaving = false
+        m.editTestGroups { d -> d.update(0) { it.copy(upTo = "2") } }
+        m.saveTestGroups()
+        m.groupsSaved(false, 409, "send it again with confirm: true after reading the diff")
+        assertEquals(TestGroupsDraft.ON_RED, m.testGroupsAsk)
+        assertNull(m.testGroupsError)
+    }
+
+    @Test fun cancelDropsTheDraftAndANonOwnerCannotEdit() {
+        val sent = mutableListOf<Command>()
+        val m = groupsModel(groupsAnswer(), sent)
+        m.editTestGroups { TestGroupsDraft() }
+        m.cancelTestGroups()
+        assertNull(m.activeTestGroupsDraft)
+        for (viewer in listOf(groupsModel(groupsAnswer(owner = false), sent), groupsModel(groupsAnswer(), sent).also { it.isOwner = false })) {
+            assertFalse(viewer.canEditTestGroups)
+            viewer.editTestGroups { TestGroupsDraft() }
+            assertNull(viewer.testGroupsDraft)
+            viewer.saveTestGroups()
+        }
+        assertTrue(sent.isEmpty())
+    }
 }

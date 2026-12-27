@@ -283,6 +283,7 @@ fn outcome_of(t: &RedTest) -> &'static str {
     match (t.outcome.as_str(), t.base.as_str()) {
         ("parked", _) => "parked",
         ("flaky", _) => "flaky",
+        ("warned", _) => "warned",
         (_, "red") => "base_red",
         ("excused", _) => "excused",
         _ => "unresolved",
@@ -291,7 +292,7 @@ fn outcome_of(t: &RedTest) -> &'static str {
 
 fn reds_json(batches: &[&BatchObs]) -> Value {
     let mut by: BTreeMap<&str, (u64, BTreeSet<u64>)> =
-        ["flaky", "base_red", "parked", "excused", "unresolved"]
+        ["flaky", "base_red", "parked", "excused", "warned", "unresolved"]
             .into_iter()
             .map(|k| (k, Default::default()))
             .collect();
