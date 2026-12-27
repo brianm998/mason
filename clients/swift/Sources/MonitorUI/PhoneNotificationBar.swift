@@ -35,8 +35,10 @@ struct PhoneNotificationBar: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(summary.title ?? summary.label)
                 .accessibilityIdentifier("phone-notification-bar")
+                .transition(.banner)
             }
         }
+        .clipped()
         .sessionSheets(model: model)
         .pairSheet(model: model)
         .daemonUpdateAlert(model: model)
