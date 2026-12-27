@@ -45,8 +45,7 @@ pub const OWN_RERUNS: usize = 5;
 /// Which of `failing` belong to the change: a test the base does not have (`base_names`, when
 /// known), or one whose module path has a segment equal to the stem of a file the change adds
 /// or edits (`crates/daemon/src/suites.rs` -> `suites`; `tests/it/a_b.rs` -> `a_b`). A name
-/// that matches neither is not the change's, and keeps the single rerun. A name that says the
-/// test never ran ([`never_ran`]) is no failure, so it is not one of them (s901866).
+/// that matches neither is not the change's, and keeps the single rerun.
 pub fn own_failing(
     failing: &[String],
     changed_files: &[String],
@@ -64,7 +63,7 @@ pub fn own_failing(
         .iter()
         .filter(|t| {
             let new = base_names.is_some_and(|b| !b.contains(t));
-            !never_ran(t) && (new || t.split("::").any(|seg| stems.contains(&seg)))
+            new || t.split("::").any(|seg| stems.contains(&seg))
         })
         .cloned()
         .collect()
@@ -470,19 +469,15 @@ mod tests {
     }
 
     #[test]
-    fn a_test_that_never_ran_is_not_the_changes_own_failure() {
+    fn a_script_that_never_ran_is_not_the_changes_own_failure() {
         let failing = strings(&[
             "s90 (not run: out of time; run the check again to continue)",
             "NOT RUN s91 (over 9 s)",
-            "added",
         ]);
-        let base = strings(&["s90", "s91"]);
-        assert_eq!(
-            super::own_failing(&failing, &[], Some(&base)),
-            strings(&["added"])
-        );
         let files = strings(&["scripts/exit/s90.sh"]);
-        assert!(super::own_failing_scripts(&failing[..1], &files, Some(&base)).is_empty());
+        assert!(failing.iter().all(|n| super::never_ran(n)));
+        assert!(!super::never_ran("s90 (over 900 s)"));
+        assert!(super::own_failing_scripts(&failing[..1], &files, Some(&[])).is_empty());
     }
 
     #[test]
