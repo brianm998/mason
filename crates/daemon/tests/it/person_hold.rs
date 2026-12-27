@@ -93,7 +93,7 @@ fn a_person_s_run_nothing_waits_for_is_left_alone() {
     step_waits(&b, "compile");
     let far = mason_daemon::daemon::now_ms() + 10 * HOUR;
     let stops = b.overlong_task_runs(far);
-    // Only the holder of the wanted unit is chosen: it gave no pid, so none is.
+    // The `test-suite` holder has no waiter; the `compile` holder gave no pid to stop.
     assert!(stops.is_empty(), "{stops:?}");
 }
 
