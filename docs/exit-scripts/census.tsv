@@ -149,7 +149,7 @@ s1431.sh	text-lint	-	wait_for  ;; \|\| true|(^|[;&| ])sleep  ;; ^review_done\(\)
 s1460.sh	e2e	-	$root/d/t/0/ci/run-500/job-5001.log ;; never instructions ;; pr-gate-linux-logs ;; FAILED remove red.marker ;; /repos/o/r/actions/artifacts/11/zip	n	n	-	sources scripts/lib
 s1466.sh	wrapper	-	fn a_symlinked_directory_is_mapped_under_both_names ;; #[cfg(unix)]	n	n	-	-
 s1467.sh	cargo+text	-p "$1" --lib "$2" 2>&1) || { tail -40 <<<"$out" >&2; exit 1; } ;; run mason-daemon landed_tasks_give_the_judge_a_typical_landing_time ;; run mason-daemon a_last_land_run_ends_when_its_task_landed ;; run mason-core a_landing_without_history_gets_the_long_landing_floor	test result: ok. 1 passed	n	n	-	tests MASON_TESTS_ALREADY_RAN; cargo via helper function
-s1468.sh	e2e	-	missing need env:MASON_S1468_SDK ;; ^kotlin here$ ;; ^kotlin node$ ;; ^unit node$ ;; needs_the_port ;; on node studio	y	n	-	sources scripts/lib
+s1468.sh	e2e	-	missing need env:MASON_S1468_SDK ;; ^kotlin here$ ;; ^kotlin node$ ;; ^unit node$ ;; needs_the_port ;; unit: excused, also failing at the merge base (.*needs_the_port ;; ^unit here$	y	n	-	sources scripts/lib
 s147.sh	e2e	-	testRowAndHeaderFitAtTheFloorWidth	n	n	-	-
 s1479.sh	e2e	-	fn a_symlinked_directory_is_mapped_under_both_names ;;  *#\[cfg(unix)\] ;; claude_bin = "$bin/fake-claude"	n	n	-	-
 s1480.sh	cargo+text	-p mason-daemon --test it exit_scripts_beside_the_cargo_suite	("scripts/cargo-only.sh", CARGO_ONLY_STAND_IN)	n	n	-	tests MASON_TESTS_ALREADY_RAN

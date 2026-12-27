@@ -11,6 +11,7 @@ use mason_daemon::health;
 use mason_daemon::Daemon;
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 const DAY: u64 = 86_400_000;
 
@@ -25,9 +26,11 @@ fn carded() -> (Scratch, Arc<Daemon>, TaskId, u64) {
     s.write_project(
         "scratch",
         "false",
-        "[self]\nholds = \"review\"\nmax_open = 50\nper_week = 50\nmax_steps = 500\n",
+        "auto_retry = false\ndiagnose = false\n[self]\nholds = \"review\"\nmax_open = 50\n\
+         per_week = 50\nmax_steps = 500\n",
     );
-    let d = s.start();
+    // No background pass may move the failed task: it must still be Failed at the health tick.
+    let d = s.start_with(|c| c.auto_retry_tick = Duration::from_secs(3600));
     let t = file_task(&d, "Red tests");
     wait_state(&d, t, State::Failed, 300);
     let failed_at = task_of(&d, t).state_entered_at.0;
@@ -78,8 +81,10 @@ fn the_health_prompt_lists_a_pending_diagnosis_as_already_with_the_owner() {
 
 #[test]
 fn pending_diagnosis_alone_opens_no_health_session() {
-    let (_s, d, _t, _id) = carded();
+    let (_s, d, t, _id) = carded();
     let now = later(&d);
+    // Health reads a pending diagnosis only while its task is failed.
+    assert_eq!(task_of(&d, t).state, State::Failed);
     let tick = health::tick(&d, now);
     assert!(
         tick.findings
