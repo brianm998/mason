@@ -2455,12 +2455,14 @@ impl OverRun {
 }
 
 /// The change's own failing tests that passed the first rerun (in place or dispatched): each is
-/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390).
+/// run again `OWN_RERUNS` times with fresh dispatched reruns (#2390). An exit script the runner
+/// never started (`not run: out of time`) is left out: it did not fail, and that rerun was its
+/// first run, so there is no flake to prove.
 fn own_passed_rerun(own_failing: &[String], rerun: Option<&[String]>) -> Vec<String> {
     rerun.map_or(vec![], |again| {
         own_failing
             .iter()
-            .filter(|t| !again.contains(t))
+            .filter(|t| crate::exhausted::ran(t) && !again.contains(t))
             .cloned()
             .collect()
     })
@@ -2538,6 +2540,24 @@ mod in_place_tests {
         let Rerun::Ran(again) = r else { panic!("ran") };
         let own = names(&["own", "other"]);
         assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["own"]));
+    }
+
+    /// A script the runner never started has its reason in its name, so the base never lists it
+    /// and it counts as the change's own. The rerun is its first run: a pass there is a pass,
+    /// not a flake to be run five more times (124 scripts of #3982, 30 minutes each time).
+    #[test]
+    fn a_script_that_never_started_is_not_repeated_after_it_passed() {
+        let failing = names(&[
+            "s1 (not run: out of time; run the check again to continue)",
+            "s2 (not run: out of time; cut at the run's time budget after 9 s; run again)",
+            "s3",
+            "s4",
+        ]);
+        let own = gates::own_failing(&failing, &names(&["docs/x.md"]), Some(&names(&["s0"])));
+        assert_eq!(own, failing, "the base lists none of them");
+        // `s4` failed again; `s3` failed, then passed, and is still repeated.
+        let again = names(&["s4"]);
+        assert_eq!(own_passed_rerun(&own, Some(&again)), names(&["s3"]));
     }
 }
 

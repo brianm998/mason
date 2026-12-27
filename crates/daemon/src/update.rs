@@ -1033,11 +1033,15 @@ pub fn build(cfg: &UpdateCfg, rt: &Runtimes, sha: &str) -> Result<(), String> {
         cpus,
         std::env::var("MASON_UPDATE_BUILD_JOBS").ok().as_deref(),
     );
+    // The source is a `git archive`: the build cannot read its commit from git, so it is told.
     shell(
         &src,
         &cfg.build,
         &log,
-        &[("CARGO_BUILD_JOBS", &jobs.to_string())],
+        &[
+            ("CARGO_BUILD_JOBS", &jobs.to_string()),
+            ("MASON_BUILD_SHA", sha),
+        ],
     )?;
     let dest = rt.root.join(format!("{sha}.partial"));
     let _ = std::fs::remove_dir_all(&dest);

@@ -5977,10 +5977,22 @@ impl Broker {
             .iter()
             .map(|h| {
                 let (label, command) = mason_scheduler::label_parts(&h.label);
+                // What other requests of the holder's task wait for (#4145).
+                let waiting_for: BTreeSet<&String> = task_of
+                    .get(&h.id)
+                    .into_iter()
+                    .flat_map(|task| {
+                        snap.waiting
+                            .iter()
+                            .filter(|r| task_of.get(&r.id) == Some(task))
+                            .flat_map(|r| r.needs.amounts.keys())
+                    })
+                    .collect();
                 json!({
                     "label": label,
                     "command": command,
                     "pipeline": pipeline_of(&st, h.id),
+                    "waiting_for": waiting_for,
                     "class": h.class.name(),
                     "since_ms": h.since,
                     "uses": h.needs.amounts,
