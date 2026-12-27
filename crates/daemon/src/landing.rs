@@ -10195,7 +10195,13 @@ impl Runner {
                         Rung::RerunFailed => {
                             // A red floor is rerun as the floor, a build, not as the whole
                             // runs of the suites it names: no names, no suites, the floor.
-                            let rerun: Vec<String> = if floor {
+                            // With a batch tier the floor may not run in this batch: a red that
+                            // is a suite's own build (#4153) is then rerun as its suites, or
+                            // nothing would run and the red would read as green.
+                            let floor_runs = self.cfg.batch_suites().is_none()
+                                || self.land_now()
+                                || !self.tests_taken(&def, false).is_empty();
+                            let rerun: Vec<String> = if floor && floor_runs {
                                 vec![]
                             } else {
                                 vr.failed.iter().cloned().collect()
@@ -12384,9 +12390,26 @@ impl Runner {
             g.notes = notes;
             g
         } else {
+            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let round = format!("{prefix}-{n}");
+            // Built before the slots are taken, so none is held while a build waits (#4153).
+            let builds = crate::suites::build_first(
+                &self.d,
+                self.project(),
+                def,
+                &local,
+                wt,
+                base,
+                log_dir,
+                &round,
+                &self.members(def),
+                self.owner(def, true).ok().flatten().map(Arc::new),
+                reuse,
+                Some(&impact),
+            );
             // Only the suites that run on this machine take its slots; one bound for GitHub takes
             // them if it comes back here (s943).
-            let (_lease, cover) = match self.hold_suites(def, &local, true) {
+            let (_lease, mut cover) = match self.hold_suites(def, &local, true) {
                 Ok(l) => l,
                 Err(e) if e == crate::remote::OWNER_STOPPED => {
                     return self.stopped_over(&local, notes);
@@ -12402,7 +12425,7 @@ impl Runner {
                     };
                 }
             };
-            let n = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            cover.builds = builds;
             // For the batch header's expected totals only (s1444, #2258): a suite landing did not
             // narrow runs whole.
             let plans: Vec<crate::batch_progress::SuitePlan> = local
@@ -12417,7 +12440,6 @@ impl Runner {
                     )
                 })
                 .collect();
-            let round = format!("{prefix}-{n}");
             crate::batch_progress::note_run(&self.d.store, &round, &plans);
             for plan in &plans {
                 let name = &plan.suite;
@@ -12490,7 +12512,7 @@ impl Runner {
                     wt,
                     base,
                     log_dir,
-                    &format!("{prefix}-{n}"),
+                    &round,
                     self.sink(),
                     base_excuses,
                     &self.members(def),
@@ -12509,6 +12531,7 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .extend(r.failing.values().flatten().cloned());
             r.notes.splice(0..0, notes);
+            self.note_unbuilt(&r, &cover.builds);
             if let Some(fit) = &fitted {
                 self.owe_cut_at_landing(&mut r, fit);
             }
@@ -12536,6 +12559,22 @@ impl Runner {
             }
             r
         }
+    }
+
+    /// A red that is only builds is judged as the build floor's is: the base is asked whether it
+    /// builds, and the files the errors name say whose it is (#4153).
+    fn note_unbuilt(&self, r: &crate::suites::OverRun, builds: &crate::suites::Prebuilt) {
+        let failures = builds.failures();
+        if failures.is_empty() || !r.failed.iter().all(|n| failures.contains_key(n)) {
+            return;
+        }
+        let text = failures.into_values().collect::<Vec<_>>().join("\n");
+        *self.ev.lint_files.lock().unwrap_or_else(|e| e.into_inner()) =
+            lint_files(&text, &self.union_files());
+        *self.ev.lint_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+        self.ev
+            .floor_red
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The definition with the `exit` tier's suites narrowed to the scripts of `wt` against `base`
@@ -15261,6 +15300,9 @@ impl Runner {
                 }
             };
             let mut ran_on = ran_on;
+            if here {
+                crate::suites::forget_other_builds(wt);
+            }
             let result = self.retry_check(&spec, || {
                 let result = self.run_held(def, d, &spec, floor_needs.clone());
                 // #962: preserve the build floor's fallback for a GitHub outage when this Mac
@@ -15285,9 +15327,13 @@ impl Runner {
                     "{name}: {what} not built to the end: {}",
                     o.stopped.unwrap_or_default()
                 )),
-                Ok(o) if o.passed => out
-                    .notes
-                    .push(format!("{name}: {what} builds ({ran_on}, {})", took())),
+                Ok(o) if o.passed => {
+                    if ran_on == "on this Mac" {
+                        crate::suites::note_built(wt, &build);
+                    }
+                    out.notes
+                        .push(format!("{name}: {what} builds ({ran_on}, {})", took()))
+                }
                 Ok(o) => {
                     out.green = false;
                     out.failed.insert(name.clone());
@@ -15806,7 +15852,7 @@ impl Runner {
         let cover = crate::suites::BatchCover {
             owner: self.owner(def, watch)?.map(Arc::new),
             held: (lease.is_some() || bound).then_some(needs),
-            pool: None,
+            ..Default::default()
         };
         Ok((lease, cover))
     }
@@ -21071,10 +21117,25 @@ impl Runner {
             cleanup();
             return Some(None);
         }
-        let Ok((_lease, cover)) = self.hold_suites(def, suites, false) else {
+        let builds = crate::suites::build_first(
+            d,
+            &p,
+            def,
+            suites,
+            &wt,
+            commit,
+            log_dir,
+            label,
+            &crate::suites::Members::default(),
+            self.owner(def, false).ok().flatten().map(Arc::new),
+            false,
+            None,
+        );
+        let Ok((_lease, mut cover)) = self.hold_suites(def, suites, false) else {
             cleanup();
             return None;
         };
+        cover.builds = builds;
         let mut r = crate::suites::run_over(
             d,
             &p,
@@ -22287,7 +22348,21 @@ impl Runner {
         let def = &grouped_def;
         // Held like any suite run; the batch's tasks have left landing by now, so
         // there is nothing to stop waiting for.
-        let (_lease, cover) = match self.hold_suites(def, &suites, false) {
+        let builds = crate::suites::build_first(
+            d,
+            &p,
+            def,
+            &suites,
+            &wt,
+            commit,
+            log_dir,
+            &format!("b{batch_id}-post"),
+            &crate::suites::Members::default(),
+            self.owner(def, false).ok().flatten().map(Arc::new),
+            false,
+            None,
+        );
+        let (_lease, mut cover) = match self.hold_suites(def, &suites, false) {
             Ok(l) => l,
             Err(_) => {
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -22295,6 +22370,7 @@ impl Runner {
                 return not_run("the suites were stopped before they had a slot".into());
             }
         };
+        cover.builds = builds;
         let mut r = crate::suites::run_over(
             d,
             &p,
@@ -22498,6 +22574,29 @@ fn run_for_revert(
             .cloned()
             .collect();
         let needs = suites_needs(def, &here);
+        let builds = crate::suites::build_first(
+            d,
+            p,
+            def,
+            suites,
+            &wt,
+            commit,
+            &log_dir,
+            &format!("b{batch}-{what}"),
+            &crate::suites::Members::default(),
+            // No members to wait for: ranked as a landing, as the suites' own slots are below.
+            Some(Arc::new(crate::remote::BatchOwner {
+                task: TaskId(0),
+                rank: mason_scheduler::Rank::new(false, 0, 0, now_ms(), 0, false).landing(),
+                tasks: vec![],
+                runs: vec![],
+                watch: false,
+                project: p.id.clone(),
+                kept: Default::default(),
+            })),
+            false,
+            None,
+        );
         let lease = if !needs.exclusive && needs.amounts.is_empty() {
             None
         } else {
@@ -22521,6 +22620,7 @@ fn run_for_revert(
         };
         let cover = crate::suites::BatchCover {
             held: lease.as_ref().map(|_| needs),
+            builds,
             ..Default::default()
         };
         let r = crate::suites::run_over(

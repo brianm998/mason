@@ -891,6 +891,12 @@ fn run_hosted_resuming_unchecked(
     // as its own step here has none when it goes remote: the build comes first in the command.
     // Held until this function returns, so for the whole local run.
     let mut fallback: Option<crate::sched::Lease> = None;
+    // A batch's run that was to go elsewhere and ends up here has had no build (#4153).
+    let unbuilt: Option<String> = crate::batch_home::batch_of(id)
+        .and(place)
+        .filter(|(task, _)| task.is_none() && !cover.base)
+        .and_then(|(_, s)| s.build.clone())
+        .filter(|b| b != cmd);
     // A node returns the same `Ran` GitHub does (`run_on_node`, the multi-machine plan).
     let batch = batch_of_run(id, place, cover);
     let observe = |decision: &crate::place::Place| {
@@ -1085,7 +1091,10 @@ fn run_hosted_resuming_unchecked(
             .join("host.kv")
             .exists()
         {
-            let uses = test_step_uses(d, project);
+            let mut uses = test_step_uses(d, project);
+            if unbuilt.as_deref().is_some_and(|b| !built_here(cwd, b)) {
+                uses.entry(mason_scheduler::COMPILE.to_string()).or_insert(1);
+            }
             let task = place.and_then(|(t, _)| t);
             let label = format!(
                 "{} {id} (no GitHub runner, run here)",
@@ -1123,8 +1132,48 @@ fn run_hosted_resuming_unchecked(
         }
     }
     let _fallback = fallback;
-    let key = run_key_for(cwd, cmd);
     let hosts = d.cfg.hosts_dir();
+    if let Some(build) = unbuilt.filter(|b| !hosts.join(id).join("host.kv").exists() && !built_here(cwd, b)) {
+        forget_other_builds(cwd);
+        let from = now_ms();
+        let held = Cover {
+            covered: true,
+            ..Default::default()
+        };
+        let built = run_hosted(
+            d,
+            project,
+            &format!("{id}-build{from}"),
+            &build,
+            cwd,
+            limit,
+            log_dir,
+            check.clone(),
+            run,
+            None,
+            th,
+            env.clone(),
+            None,
+            &held,
+        )?;
+        if let Some((round, suite)) = batch_round.zip(watch) {
+            crate::batch_suite::hosted_segment(
+                &d.store,
+                round,
+                &suite.name,
+                "build",
+                now_ms().saturating_sub(from),
+                Some("ran on this Mac"),
+                None,
+            );
+        }
+        // The build's own result is the suite's: red with its output.
+        if built.code != 0 || built.signal != 0 || built.timed_out || built.stop != Stop::No {
+            return Ok(built);
+        }
+        note_built(cwd, &build);
+    }
+    let key = run_key_for(cwd, cmd);
     let again_id = hl::rerun_id(id);
     let mut first = None;
     let mut on = id.to_string();
@@ -2498,6 +2547,9 @@ pub(super) fn env_up(
     Ok(())
 }
 
+/// The one failure a run at the base reports when the base does not build.
+pub(super) const BUILD_CASE: &str = "<build>";
+
 /// What a run at the base found: each failure with its error, every name seen, tests run.
 /// Then whether the run ended by itself with exit code 0 (not cut off, not signalled), and last
 /// where it ran, when not on this Mac (`ran on ...`).
@@ -2544,14 +2596,52 @@ pub(super) fn run_on_base(
         git::remove_worktree(c_repo, &wt);
         return None;
     }
+    // Off this Mac the build is the first part of the run itself.
+    let build = suite.build.as_deref().filter(|_| {
+        !crate::remote::executor_for(
+            &who.d,
+            &who.project,
+            crate::remote::Kind::Suite,
+            base_run_place(who, suite),
+        )
+        .is_off_machine()
+    });
     let outcome = (|| {
+        if let Some(build) = build {
+            let label = format!("{} base build of {}", who.id_prefix, suite.name);
+            let slot = compile_slot(who, None, &label).ok()?;
+            let mut builder = who.clone();
+            builder.cover = Cover {
+                covered: true,
+                ..Default::default()
+            };
+            let from = now_ms();
+            let built = run_build(&builder, suite, build, from as usize, &wt);
+            note_phase(who, &suite.name, "build", from, now_ms(), None);
+            drop(slot);
+            match built {
+                Built::Ok => {}
+                // Stopped, or no network: nothing is said of the base.
+                Built::Gone | Built::Network { .. } => return None,
+                Built::Red(output) => {
+                    let error = basered::first_error(base_red::output_of(&output));
+                    return Some((
+                        vec![(BUILD_CASE.to_string(), error)],
+                        vec![BUILD_CASE.to_string()],
+                        1,
+                        false,
+                        None,
+                    ));
+                }
+            }
+        }
         env_up(who, def, suite, &wt, dev).ok()?;
         if let Some(f) = &suite.results_file {
             remove_results(&wt, f);
         }
         let id = format!("{}-{tag}-{}", who.id_prefix, suite.name);
         // The develop comparison's directory (`base-<suite>`) is never a task's: prepare it (#556).
-        if let Some(p) = who.project_cfg() {
+        if let Some(p) = who.project_cfg().filter(|_| build.is_none()) {
             crate::taskcache::prepare_for_build(&who.d, &p, &wt, now_ms());
         }
         let ran = run_hosted(
@@ -3642,6 +3732,7 @@ pub(super) fn run_build_once(
             crate::taskcache::prune_task_objects(&who.d, &p, task.0, now_ms());
         }
     }
+    forget_other_builds(cwd);
     let counting = crate::buildfeed::Building::of(&suite.name);
     let ran = match run_hosted(
         &who.d,
@@ -3700,6 +3791,9 @@ pub(super) fn run_build_once(
             Some(line) => Built::Network { line, feedback },
             None => Built::Red(feedback),
         };
+    }
+    if ran.host == "local" && ran.ran_on.is_none() {
+        note_built(cwd, build);
     }
     // Display only: keep how many units this build compiled, for the usual figure.
     if let Some(run) = who.run() {
@@ -5561,6 +5655,8 @@ pub(super) enum End {
     Reused,
     /// The wait for its runner units was ended.
     Stopped,
+    /// Its build before the run left nothing to run.
+    Unbuilt(Unbuilt),
     Ran {
         res: SuiteRun,
         full: bool,
@@ -5642,27 +5738,7 @@ pub(crate) fn run_over(
         tree: tree_hash,
         base: base.to_string(),
     };
-    let who = Who {
-        d: d.clone(),
-        task: None,
-        step: String::new(),
-        project: p.id.clone(),
-        log_dir: log_dir.to_path_buf(),
-        id_prefix: id_prefix.to_string(),
-        sink,
-        env: vec![],
-        trust_base: base_excuses,
-        fresh: false,
-        candidate: false,
-        credit: true,
-        members: members.clone(),
-        reuse: None,
-        stop: None,
-        own_files: vec![],
-        rerun_on: Default::default(),
-        cut: Default::default(),
-        cover: Cover::default(),
-    };
+    let who = batch_who(d, &p.id, log_dir, id_prefix, sink, members, base_excuses);
     let _ = std::fs::create_dir_all(log_dir);
     let mut out = OverRun {
         green: true,
@@ -5717,11 +5793,23 @@ pub(crate) fn run_over(
         if !bound_for_github(d, &p.id, crate::batch_home::batch_of(id_prefix), suite) {
             who.cover.release_units();
         }
+        if let Some(u) = cover.builds.unbuilt(name) {
+            if members.stop_running(d, name).is_none() {
+                return Prepared {
+                    notes,
+                    end: End::Unbuilt(u.clone()),
+                };
+            }
+        }
         let mut left_out: Option<Suite> = None;
         let reuse = reuse && !who.fresh;
         let full = reuse && p.reuse_green && full_run_due(&p.id, p.reuse_full_hours);
         if reuse && p.reuse_green {
-            if let Some((s, plan)) = batch_reuse(&who, p, def, suite, wt, full) {
+            let made = cover
+                .builds
+                .take_plan(name)
+                .unwrap_or_else(|| batch_reuse(&who, p, def, suite, wt, full));
+            if let Some((s, plan)) = made {
                 if let Some(note) = plan.note() {
                     notes.push(note);
                 }
@@ -5878,7 +5966,21 @@ pub(crate) fn run_over(
                 continue;
             }
             End::Reused => continue,
-            End::Stopped => {
+            End::Unbuilt(Unbuilt::Red(output)) => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                out.notes.push(format!("{name}: {}", tail(&output, 12)));
+                continue;
+            }
+            End::Unbuilt(Unbuilt::Network(line)) => {
+                out.green = false;
+                out.failed.insert(name.clone());
+                let why = network_reason(name, &line);
+                out.notes.push(why.clone());
+                out.network = Some(why);
+                break;
+            }
+            End::Stopped | End::Unbuilt(Unbuilt::Stopped) => {
                 out.green = false;
                 out.failed.insert(name.clone());
                 out.notes.push(format!("{name}: stopped"));
