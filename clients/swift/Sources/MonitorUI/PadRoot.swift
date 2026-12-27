@@ -22,6 +22,7 @@ public struct PadRootView: View {
         Group {
             if model.header == nil { StartView(model: model) } else { split }
         }
+        .rootDialogs(model)
         .environment(\.theme, theme)
         .environment(\.features, .iPad)
         .foregroundStyle(theme.text)
