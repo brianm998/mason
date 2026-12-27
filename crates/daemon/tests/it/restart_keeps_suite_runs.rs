@@ -67,35 +67,16 @@ fn a_local_run_after_a_collected_github_run_starts_with_an_empty_log() {
     let def = r#"schema = 1
 start = "develop"
 
-[resources]
-test = 2
-
-[[step]]
-id = "develop"
-kind = "agent"
-agent = "developer"
-next = "test"
-on_fail = "develop"
-max_loops = 3
-
-[[step]]
-id = "test"
-kind = "command"
-run = "suites"
-uses = { test = 1 }
+[step.develop]
+type = "agent"
+category = "developing"
 next = "land"
-on_fail = "develop"
-max_loops = 3
 
-[[step]]
-id = "land"
-kind = "land"
-next = "done"
-on_fail = "develop"
-max_loops = 3
-
-[testing]
-minimum = "unit"
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
 
 [impact]
 "src/**" = ["cargo"]
