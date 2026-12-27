@@ -115,6 +115,8 @@ struct Setup<'a> {
     checks: &'a [Value],
     /// Task overrides, set before the agent commits.
     overrides: &'a [(&'a str, &'a str)],
+    /// The library's source, instead of three small tests.
+    lib: Option<&'a str>,
     /// The smoke set the project holds.
     smoke: Option<&'a str>,
     /// Tests recorded red for the task's `full` suite.
@@ -163,7 +165,7 @@ fn start(setup: Setup<'_>) -> Fx {
                 "[workspace]\nmembers = [\"crates/pk\"]\nresolver = \"2\"\n",
             ),
             ("crates/pk/Cargo.toml", manifest),
-            ("crates/pk/src/lib.rs", LIB),
+            ("crates/pk/src/lib.rs", setup.lib.unwrap_or(LIB)),
             (".gitignore", "Cargo.lock\ntarget\n"),
             (".mason/smoke-tests.txt", setup.smoke.unwrap_or("")),
         ],
@@ -224,6 +226,8 @@ fn start(setup: Setup<'_>) -> Fx {
             &log,
             &[],
             &[],
+            false,
+            dir.path(),
         ));
     }
     std::fs::write(&ready, "").unwrap();
@@ -528,4 +532,31 @@ fn the_nightly_timing_schedule_parses() {
     let specs = mason_daemon::schedule::parse("mason", &doc).unwrap();
     assert_eq!(specs.len(), 1);
     assert_eq!(specs[0].ci.as_ref().unwrap().suites, ["cargo-workspace"]);
+}
+
+#[test]
+fn a_list_too_long_for_a_command_line_leaves_nothing_out_and_says_so() {
+    // 1,500 slow tests with long names: their `--skip` words pass the limit of a command line.
+    let names: Vec<String> = (0..1500)
+        .map(|i| format!("slow_{}_{i:04}", "x".repeat(80)))
+        .collect();
+    let lib = format!(
+        "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn quick() {{}}\n{}}}\n",
+        names
+            .iter()
+            .map(|n| format!("    #[test]\n    fn {n}() {{}}\n"))
+            .collect::<String>()
+    );
+    let full: Vec<String> = names.iter().map(|n| format!("tests::{n}")).collect();
+    let mut times: Vec<(&str, u64)> = full.iter().map(|n| (n.as_str(), 60_000)).collect();
+    times.push(("tests::quick", 100));
+    let fx = start(Setup {
+        lib: Some(&lib),
+        times: Some(&times),
+        ..Default::default()
+    });
+    fx.landed();
+    assert_eq!(fx.runs("step"), ["-p pk --lib"], "{}", fx.logs());
+    let notes = fx.notes();
+    assert!(notes.contains("too long to pass"), "{notes}");
 }
