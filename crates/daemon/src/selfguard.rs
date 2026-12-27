@@ -27,7 +27,7 @@ use crate::config::{ProjectCfg, SelfCfg};
 use crate::daemon::now_ms;
 use crate::jobs::Ctx;
 use crate::protect;
-use crate::update::{Boots, Runtimes};
+use crate::update::{Boots, Rule, Runtimes};
 use crate::Daemon;
 use mason_core::*;
 use mason_landing::git;
@@ -1373,6 +1373,12 @@ pub fn on_start(d: &Arc<Daemon>) {
     if filed {
         return;
     }
+    // The rule the loader applied; without one, the database could not be read.
+    let said = match rt.rollback_rule().as_deref() {
+        Some("short") => Rule::Short.says(),
+        Some("long") => Rule::Long.says(),
+        _ => "could not read the database",
+    };
     let boots: Vec<String> = Boots::new(&rt)
         .all()
         .into_iter()
@@ -1391,8 +1397,8 @@ pub fn on_start(d: &Arc<Daemon>) {
             project: *pid,
             title: format!("Investigate the rollback from {}", &from[..from.len().min(12)]),
             body: format!(
-                "The update to {from} crashed three times in five minutes and the daemon rolled back to {to} (at {at} ms).\\n\\nStarts of that build, newest first:\\n{}\\n\\nFind out why it crashed and fix it. Self-tasks are on hold until the cooldown ends.",
-                boots.join("\\n")
+                "The update to {from} {said} and the daemon rolled back to {to} (at {at} ms).\n\nStarts of that build, newest first:\n{}\n\nFind out why and fix it. Self-tasks are on hold until the cooldown ends.",
+                boots.join("\n")
             ),
             priority: Priority::High,
             trust: TrustSource::Owner,

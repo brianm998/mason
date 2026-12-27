@@ -1350,6 +1350,7 @@ pub fn selftest(
     rt: &Runtimes,
     sha: &str,
     db_copy: &Path,
+    config_dir: &Path,
     limit: std::time::Duration,
 ) -> Result<String, String> {
     let out_path = db_copy.with_extension("selftest-output.txt");
@@ -1363,6 +1364,8 @@ pub fn selftest(
     let mut child = Command::new(rt.masond(sha))
         .args(["selftest", "--db"])
         .arg(db_copy)
+        .arg("--config-dir")
+        .arg(config_dir)
         .stdout(file)
         .stderr(file2)
         .spawn()
@@ -2211,7 +2214,8 @@ fn run_as(d: &Arc<Daemon>, req: &Request, holding: Option<&str>) -> Result<Strin
                 .map_err(|e| format!("could not back up the database: {e}"))?;
             std::fs::copy(&backup, &copy).map_err(|e| e.to_string())?;
         }
-        let said = selftest(&rt, &target, &copy, std::time::Duration::from_secs(600));
+        let limit = std::time::Duration::from_secs(600);
+        let said = selftest(&rt, &target, &copy, &d.cfg.config_dir, limit);
         let _ = std::fs::remove_file(&copy);
         // Keep the output file when the self-test failed: the error names it.
         if said.is_ok() {
@@ -5735,7 +5739,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let db = d.path().join("copy.db");
         // The limit is only a hang guard: the assertion is on the text.
-        let err = selftest(&rt, "abc", &db, Duration::from_secs(120)).unwrap_err();
+        let err = selftest(&rt, "abc", &db, d.path(), Duration::from_secs(120)).unwrap_err();
         assert!(err.starts_with("the self-test failed"), "{err:.200}");
         assert!(err.contains("first line says why"));
         assert!(err.contains("copy.selftest-output.txt"));
