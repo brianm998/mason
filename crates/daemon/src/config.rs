@@ -5010,7 +5010,7 @@ mod tests {
         assert_eq!(g.all()[1].on_red, OnRed::Warn);
         for (tables, why) in [
             (fast.to_string(), "has no up_to_s"),
-            (format!("{slow}[test_groups.x]\nsteps = [\"landing\"]\n"), "steps holds"),
+            (format!("{slow}[test_groups.x]\nsteps = [\"merging\"]\n"), "steps holds"),
             (format!("{slow}speed = 1\n"), "unknown key `speed`"),
             (format!("{slow}up_to_s = \"1\"\n"), "number of seconds"),
             (slow.replace("\"warn\"", "\"yellow\""), "red or warn"),
