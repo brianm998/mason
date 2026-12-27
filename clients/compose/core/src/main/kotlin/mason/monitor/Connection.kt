@@ -29,6 +29,8 @@ class MonitorConnection(
     private val onAttemptEnd: ((Boolean) -> Unit)? = null,
     /** Called with the HTTP status when the daemon refused the upgrade with 401; the connection then stops. */
     private val onRefused: ((Int) -> Unit)? = null,
+    /** Called on the socket's thread when the daemon welcomes an attempt. */
+    private val onWelcome: (() -> Unit)? = null,
 ) {
     /** A fixed port, for callers that were given one. */
     constructor(model: MonitorModel, port: Int) : this(model, { DaemonInfo(port) })
@@ -118,6 +120,7 @@ class MonitorConnection(
                 val msg = decode(text) ?: return  // decoded here, on the socket's thread
                 if (msg.welcome != null) {
                     welcomed.set(true)
+                    onWelcome?.invoke()
                     ui.execute {
                         model.apply(msg)
                         say(subscriptionMessage())

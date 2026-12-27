@@ -72,6 +72,25 @@ class RemoteSessionTest {
         s.deactivate()
     }
 
+    @Test fun aReturnToTheAppStartsAtTheLastGoodAddress() {
+        val sockets = CopyOnWriteArrayList<Sock>()
+        val (s, store, _) = rig(null, sockets)
+        s.activate()
+        waitFor("a socket") { sockets.size == 1 }
+        assertEquals("m.local", sockets[0].info.host)
+        sockets[0].events.onClosed()  // never welcomed: on to the next address
+        waitFor("a second socket") { sockets.size == 2 }
+        assertEquals("m.ts.net", sockets[1].info.host)
+        sockets[1].events.onOpen()
+        sockets[1].events.onMessage("""{"welcome":{"version":"test"}}""")
+        assertEquals(Address("m.ts.net", 7443), store.load()?.lastGood)
+        s.deactivate()
+        s.activate()
+        waitFor("a third socket") { sockets.size == 3 }
+        assertEquals("m.ts.net", sockets[2].info.host)
+        s.deactivate()
+    }
+
     @Test fun forgetDeletesTheTokenAndShowsPairing() {
         val sockets = CopyOnWriteArrayList<Sock>()
         val (s, store, tokens) = rig(null, sockets)
