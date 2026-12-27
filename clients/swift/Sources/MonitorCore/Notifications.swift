@@ -65,6 +65,9 @@ public struct NotificationRow: Equatable, Identifiable {
     /// The `mason://` page a spoken row opens, and what a folded summary stood for.
     public var spokenTarget: String = ""
     public var parts: [SpokenPart] = []
+    /// Which banner this is whatever it says (#3775): unlike `key`, a changed text or countdown
+    /// keeps it, so only an arrival or a departure moves. Unique among the rows.
+    public var motionKey: String = ""
 
     /// A row with more to say than its one line: the "?" button shows on it.
     public var hasDetails: Bool { !detail.isEmpty || !command.isEmpty || text.count > MonitorModel.notificationTextLimit }
@@ -283,7 +286,25 @@ extension MonitorModel {
             rows.append(NotificationRow(key: "issue:\(p.number)", kind: .pending, uiID: "pending:\(p.project):\(p.number)",
                 text: p.title, button: nil, icon: nil, daemonKind: nil, bannerIndex: nil, collapsed: [], issue: Int(p.number), clientID: nil))
         }
+        Self.fillMotionKeys(&rows, banners: banners)
         return rows
+    }
+
+    /// A daemon banner is known by what it is about, without its words; other rows by their key.
+    private static func fillMotionKeys(_ rows: inout [NotificationRow], banners: [Mason_V1_Banner]) {
+        var seen: [String: Int] = [:]
+        for i in rows.indices {
+            var id = rows[i].key
+            if let at = rows[i].bannerIndex, banners.indices.contains(at) {
+                let b = banners[at]
+                id = "banner:\(b.kind):\(b.project):\(b.mode):\(b.session):\(b.target)"
+            } else if !rows[i].collapsed.isEmpty {
+                id = "paused-collapsed"
+            }
+            let n = seen[id, default: 0]
+            seen[id] = n + 1
+            rows[i].motionKey = n == 0 ? id : "\(id)#\(n)"
+        }
     }
 
     private var dismissedKeys: [String] {
