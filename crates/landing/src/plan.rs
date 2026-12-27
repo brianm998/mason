@@ -1273,15 +1273,17 @@ pub fn pin_early_probed(
                 .filter(|(_, r)| **r)
                 .map(|(i, _)| *i)
                 .collect();
-            // Every other member red alone looks like the base's red: the usual search asks.
-            let looks_like_base = !base_first && reds.len() > 1 && reds.len() == rest.len();
-            if !looks_like_base {
-                if !reds.is_empty() {
-                    return Pin::Groups(reds.into_iter().map(|i| vec![i]).collect());
-                }
-                if red(&[*last]) {
-                    return Pin::Groups(vec![vec![*last]]);
-                }
+            // Every member probed red alone looks like the base's red, two members of two
+            // included, and no green probe says otherwise: the base is asked before any of
+            // them is blamed. With `base_first` it already was.
+            if !base_first && reds.len() == rest.len() && red(&[]) {
+                return Pin::Base;
+            }
+            if !reds.is_empty() {
+                return Pin::Groups(reds.into_iter().map(|i| vec![i]).collect());
+            }
+            if red(&[*last]) {
+                return Pin::Groups(vec![vec![*last]]);
             }
         }
     }
@@ -1348,21 +1350,17 @@ pub fn pin_sub_batches(
     base_first: bool,
     ops: &mut SubOps,
 ) -> SubFound {
-    if let Some(s) = suspect.filter(|s| ids.len() > 1 && ids.contains(s)) {
-        if (ops.probe)(&[vec![s]]).first().copied().unwrap_or(false) {
-            // Red alone: ask the base alone too, so a red base is not blamed on the suspect.
-            let pin = if (ops.probe)(&[vec![]]).first().copied().unwrap_or(false) {
-                Pin::Base
-            } else {
-                Pin::Groups(vec![vec![s]])
-            };
-            return SubFound {
-                pin,
-                landed: vec![],
-                interacts: vec![],
-            };
-        }
-    }
+    search_subs(ids, suspect, base_first, usize::MAX, ops).0
+}
+
+/// [`pin_sub_batches`] that starts no probe once `cap` runs are used; true when it refused one.
+fn search_subs(
+    ids: &[u64],
+    suspect: Option<u64>,
+    base_first: bool,
+    cap: usize,
+    ops: &mut SubOps,
+) -> (SubFound, bool) {
     let mut s = SubSearch {
         ops,
         groups: vec![],
@@ -1370,7 +1368,26 @@ pub fn pin_sub_batches(
         interacts: vec![],
         base_red: false,
         green_at: vec![],
+        used: 0,
+        cap,
+        cut: false,
     };
+    if let Some(t) = suspect.filter(|t| ids.len() > 1 && ids.contains(t)) {
+        if s.probe_one(vec![t]) == Some(true) {
+            // Red alone: ask the base alone too, so a red base is not blamed on the suspect.
+            let pin = if s.probe_one(vec![]) == Some(true) {
+                Pin::Base
+            } else {
+                Pin::Groups(vec![vec![t]])
+            };
+            let found = SubFound {
+                pin,
+                landed: vec![],
+                interacts: vec![],
+            };
+            return (found, s.cut);
+        }
+    }
     s.solve(ids, base_first && ids.len() > 1, &[]);
     let halted = (s.ops.halt)();
     let singles = s.groups.len() == ids.len() && s.groups.iter().all(|g| g.len() == 1);
@@ -1385,7 +1402,7 @@ pub fn pin_sub_batches(
         && ids.len() > 1
         && s.landed.is_empty()
         && singles
-        && (s.ops.probe)(&[vec![]]).first().copied().unwrap_or(false)
+        && s.probe_one(vec![]) == Some(true)
     {
         s.base_red = true;
     }
@@ -1394,11 +1411,12 @@ pub fn pin_sub_batches(
     } else {
         Pin::Groups(s.groups)
     };
-    SubFound {
+    let found = SubFound {
         pin,
         landed: s.landed,
         interacts: s.interacts,
-    }
+    };
+    (found, s.cut)
 }
 
 /// The most test runs a red batch's search may use before it hands over to the blame by the
@@ -1419,8 +1437,10 @@ pub enum BaseKnown {
 }
 
 /// [`pin_sub_batches`] with the ledger's word on the base and a cap on the runs. A base the
-/// ledger knows red is answered at once, with no run. Past `cap` runs the search stops and
-/// `handed_over` is set: what is still unproven is left to the model's blame.
+/// ledger knows red is answered at once, with no run. Once `cap` runs are used no further probe
+/// starts: the answers already paid for are still acted on (a single red task is blamed, a green
+/// half finishes and lands), and `handed_over` is set when a probe was refused, leaving what is
+/// still unproven to the model's blame. The caller's own `halt` still ends the search anywhere.
 pub fn pin_sub_batches_bounded(
     ids: &[u64],
     suspect: Option<u64>,
@@ -1437,32 +1457,7 @@ pub fn pin_sub_batches_bounded(
         };
         return (found, false);
     }
-    let used = std::cell::Cell::new(0usize);
-    let cut = std::cell::Cell::new(false);
-    let SubOps {
-        probe,
-        finish,
-        halt,
-    } = ops;
-    let mut p = |sets: &[Vec<u64>]| {
-        used.set(used.get() + sets.len());
-        probe(sets)
-    };
-    // A finish lands what the probes proved green: it is not part of the search's budget.
-    let mut f = |set: &[u64]| finish(set);
-    let h = || {
-        if used.get() >= cap {
-            cut.set(true);
-        }
-        cut.get() || halt()
-    };
-    let mut bounded = SubOps {
-        probe: &mut p,
-        finish: &mut f,
-        halt: &h,
-    };
-    let found = pin_sub_batches(ids, suspect, base_first, &mut bounded);
-    (found, cut.get())
+    search_subs(ids, suspect, base_first, cap, ops)
 }
 
 struct SubSearch<'a, 'b> {
@@ -1473,6 +1468,11 @@ struct SubSearch<'a, 'b> {
     base_red: bool,
     /// For each set that was green on R: how many tasks had landed by then.
     green_at: Vec<(Vec<u64>, usize)>,
+    /// The runs probed so far, and the most that may be started.
+    used: usize,
+    cap: usize,
+    /// A probe was refused by the cap.
+    cut: bool,
 }
 
 fn sorted(ids: &[u64]) -> Vec<u64> {
@@ -1484,6 +1484,22 @@ fn sorted(ids: &[u64]) -> Vec<u64> {
 impl SubSearch<'_, '_> {
     fn landed_count(&self) -> usize {
         self.landed.iter().map(Vec::len).sum()
+    }
+
+    /// Probe `sets`, or `None` when the cap is used up: tested before the runs start, never
+    /// after, so every answer asked for is read.
+    fn probe(&mut self, sets: &[Vec<u64>]) -> Option<Vec<bool>> {
+        if self.used >= self.cap {
+            self.cut = true;
+            return None;
+        }
+        self.used += sets.len();
+        Some((self.ops.probe)(sets))
+    }
+
+    fn probe_one(&mut self, set: Vec<u64>) -> Option<bool> {
+        self.probe(&[set])
+            .map(|r| r.first().copied().unwrap_or(false))
     }
 
     fn blame(&mut self, id: u64, with: &[u64]) {
@@ -1513,7 +1529,9 @@ impl SubSearch<'_, '_> {
         if with_base {
             sets.push(vec![]);
         }
-        let r = (self.ops.probe)(&sets);
+        let Some(r) = self.probe(&sets) else {
+            return;
+        };
         if (self.ops.halt)() {
             return;
         }
@@ -1589,18 +1607,21 @@ impl SubSearch<'_, '_> {
     /// Shrink a set that is red as a whole but whose halves are not, one task at a time, to
     /// the tasks that are needed.
     fn shrink(&mut self, ids: &[u64]) {
+        // No run left to narrow it with: nobody is named for the whole set.
+        if self.used >= self.cap {
+            self.cut = true;
+            return;
+        }
         let mut cur = ids.to_vec();
         for id in ids {
             if cur.len() <= 2 || (self.ops.halt)() {
                 break;
             }
             let without: Vec<u64> = cur.iter().copied().filter(|x| x != id).collect();
-            if (self.ops.probe)(std::slice::from_ref(&without))
-                .first()
-                .copied()
-                .unwrap_or(false)
-            {
-                cur = without;
+            match self.probe_one(without.clone()) {
+                Some(true) => cur = without,
+                Some(false) => {}
+                None => break,
             }
         }
         self.groups.push(cur);
@@ -2548,6 +2569,38 @@ mod tests {
     }
 
     #[test]
+    fn every_probed_member_red_asks_the_base_before_blaming() {
+        // Without failing tests by name. Two members (one is probed) and three (two are).
+        for ids in [&[1u64, 2][..], &[1, 2, 3]] {
+            for base_red in [true, false] {
+                let is_red = |s: &[u64]| base_red || s.contains(&1) || s.contains(&2);
+                let mut asked = vec![];
+                let r = pin_early_probed(
+                    ids,
+                    None,
+                    &mut |s| {
+                        asked.push(s.to_vec());
+                        is_red(s)
+                    },
+                    Some(&mut |sets: &[Vec<u64>]| sets.iter().map(|s| is_red(s)).collect()),
+                    None,
+                    &mut |_| {},
+                    false,
+                    &mut |_, _| false,
+                );
+                let blamed = ids[..ids.len() - 1].iter().map(|i| vec![*i]).collect();
+                let want = if base_red {
+                    Pin::Base
+                } else {
+                    Pin::Groups(blamed)
+                };
+                assert_eq!(r, want, "{ids:?}");
+                assert_eq!(asked, vec![Vec::<u64>::new()], "{ids:?}");
+            }
+        }
+    }
+
+    #[test]
     fn all_green_probes_blame_the_member_set_aside() {
         let mut rounds = 0;
         assert_eq!(
@@ -2794,6 +2847,45 @@ mod tests {
         let (f, log) = subs(&[1, 2, 3, 4], &[3], &[], false, false, Some(3));
         assert_eq!(f.pin, Pin::Groups(vec![vec![3]]));
         assert_eq!(log, vec!["probe [3]", "probe []"]);
+    }
+
+    #[test]
+    fn the_answers_of_the_last_allowed_run_are_used() {
+        // The one probe the cap allows shows 2 red and 1 green: 2 is blamed and 1 lands.
+        let search = |cap: usize, bad: &[u64], halted_after_probe: bool| {
+            let probed = std::cell::Cell::new(false);
+            let mut probe = |sets: &[Vec<u64>]| -> Vec<bool> {
+                probed.set(true);
+                sets.iter()
+                    .map(|s| s.iter().any(|t| bad.contains(t)))
+                    .collect()
+            };
+            let mut finish = |_: &[u64]| Finished::Landed;
+            let halt = || halted_after_probe && probed.get();
+            let mut ops = SubOps {
+                probe: &mut probe,
+                finish: &mut finish,
+                halt: &halt,
+            };
+            let ids: &[u64] = if bad.len() > 1 {
+                &[1, 2, 3, 4]
+            } else {
+                &[1, 2]
+            };
+            pin_sub_batches_bounded(ids, None, false, BaseKnown::Unknown, cap, &mut ops)
+        };
+        let (f, handed) = search(2, &[2], false);
+        assert_eq!(f.pin, Pin::Groups(vec![vec![2]]));
+        assert_eq!(f.landed, vec![vec![1]]);
+        assert!(!handed, "no further run was wanted");
+        // Both halves red: each needs another run, which is refused.
+        let (f, handed) = search(2, &[1, 3], false);
+        assert_eq!(f.pin, Pin::Groups(vec![]));
+        assert!(handed);
+        // The caller's own stop still ends the search with the answers unread.
+        let (f, handed) = search(2, &[2], true);
+        assert_eq!(f.pin, Pin::Groups(vec![]));
+        assert!(f.landed.is_empty() && !handed);
     }
 
     #[test]

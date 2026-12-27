@@ -13,8 +13,12 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn world() -> (Scratch, Arc<Daemon>) {
+    world_with("")
+}
+
+fn world_with(extra: &str) -> (Scratch, Arc<Daemon>) {
     let s = Scratch::new("true", json!({"steps": {}}));
-    s.write_project("scratch", "true", "");
+    s.write_project("scratch", "true", extra);
     let d = s.start();
     mason_daemon::attention::pause(&d, "", "claims", "test", 3600).unwrap();
     (s, d)
@@ -135,9 +139,11 @@ fn a_wait_on_a_cancelled_fix_moves_to_the_open_fix_the_ledger_now_names() {
 
 #[test]
 fn a_wait_on_a_cancelled_fix_with_the_test_still_red_and_no_fix_goes_to_recovery() {
-    let (_s, d) = world();
+    // Recovery is on, with no retry from develop left that a session without a verdict could make.
+    let (_s, d) = world_with("diagnose = true");
     let fix = file(&d, "fix");
     let t = file(&d, "waiter");
+    spend_ladder(&d, t);
     fail_red(&d, t);
     wait(&d, t, fix);
     hold(&d, None);

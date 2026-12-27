@@ -708,10 +708,38 @@ pub(super) fn effective_for(c: &Ctx, paths: Option<&[String]>) -> crate::scope::
     crate::scope::effective_level(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
 }
 
+/// A suite with no build and no `uses` of its own or of its environment (a shell guard, the
+/// format check): it costs seconds and no slot, so testing levels `none` and `smoke` keep it
+/// (#3913). The step's own `uses` do not count, they are not the suite's need.
+fn needs_nothing(def: &Definition, suite: &Suite) -> bool {
+    suite.build.is_none() && suite_uses(def, suite).is_empty()
+}
+
 /// The level line the test step says, when the level is anything but the untouched default.
-pub(super) fn level_line(c: &Ctx) -> Option<String> {
+/// Below `medium` it names the `selected` suites that run because they need nothing.
+pub(super) fn level_line<'a>(
+    c: &Ctx,
+    selected: impl IntoIterator<Item = &'a Suite>,
+) -> Option<String> {
+    use mason_core::testing_level::TestingLevel as L;
     let all = worktree_paths(&c.wt, &c.project.base_ref()).unwrap_or_default();
-    crate::scope::step_line(testing_of(&c.d, c.task.0), &crate::scope::wants_for(&c.wt, &all))
+    let testing = testing_of(&c.d, c.task.0);
+    let wants = crate::scope::wants_for(&c.wt, &all);
+    let mut line = crate::scope::step_line(testing, &wants)?;
+    if matches!(
+        crate::scope::effective_level(testing, &wants).level,
+        L::None | L::Smoke
+    ) {
+        let run: Vec<&str> = selected
+            .into_iter()
+            .filter(|s| needs_nothing(&c.def, s))
+            .map(|s| s.name.as_str())
+            .collect();
+        if !run.is_empty() {
+            line.push_str(&format!("; run as they need nothing: {}", run.join(", ")));
+        }
+    }
+    Some(line)
 }
 
 /// What the effective level does to `suite` in the test step; `None` leaves it to the ordinary
@@ -734,7 +762,10 @@ fn level_step(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) -> Option<Step
         L::None | L::Smoke => {
             let _ = ensure_level_debt(&c.d, c.task, eff.level, eff.forced.as_deref());
             // A suite red since its last green is never left to a thinner run.
-            if reds.is_some() || compile_only(&c.def, &c.step, suite) {
+            if reds.is_some()
+                || needs_nothing(&c.def, suite)
+                || compile_only(&c.def, &c.step, suite)
+            {
                 return None;
             }
             let word = eff.level.word();
@@ -1292,22 +1323,21 @@ fn testing_plan<'a>(
     }
     let forced: std::collections::BTreeSet<String> = reds.into_iter().flatten().cloned().collect();
     let tree = git::run(&c.wt, &["rev-parse", "HEAD^{tree}"]).ok()?;
-    // Passed on this very tree already, here or elsewhere: not run again, unless known red.
-    let mut credited: std::collections::BTreeSet<String> = super::credit_for(
+    // Passed on this very tree already, here or elsewhere: not run again, unless it must.
+    let mut credited =
+        step_credit(&c.d, &c.project.id, &c.def, suite, &c.wt, tree.trim()).0;
+    credited.extend(develop_passes(
         &c.d,
         &c.project.id,
         &c.def,
         suite,
+        &c.wt,
         tree.trim(),
-        "local",
-        Some(&c.wt),
-    )
-    .map(|cr| cr.names)
-    .unwrap_or_default();
-    credited.extend(develop_passes(c, suite, tree.trim()));
+    ));
     for known in crate::knownred::known_for(&c.d.store, &suite.name) {
         credited.remove(&known.test);
     }
+    credited.retain(|n| !forced.contains(n));
     Some(crate::group_run::Plan {
         d: &c.d,
         project: &c.project.id,
@@ -1318,14 +1348,42 @@ fn testing_plan<'a>(
     })
 }
 
-/// The tests of a `develop` group that a local `run_check` saw pass on this very tree. A name
-/// two source files hold is left out: the pass may be the other one's.
-fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
-    let family = super::family_hash(&c.def, suite);
-    let passed: Vec<String> = c
-        .d
+/// The names the testing step counts as green on `tree` from earlier runs, and whether that
+/// tree has any of its own (else they are folded in from an earlier one, #3147).
+fn step_credit(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> (std::collections::BTreeSet<String>, bool) {
+    let own = super::credit_for(d, project, def, suite, tree, "local", None);
+    if let Some(cr) = own {
+        return (cr.names, true);
+    }
+    let folded = super::credit_for(d, project, def, suite, tree, "local", Some(wt));
+    (folded.map(|cr| cr.names).unwrap_or_default(), false)
+}
+
+/// The tests of a `develop` group that a local `run_check` saw pass on this very tree, as the
+/// testing step credits them: none without test groups. A name two source files hold is left
+/// out: the pass may be the other one's.
+fn develop_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> Vec<String> {
+    if crate::test_groups::groups_of(d, project).is_none() {
+        return vec![];
+    }
+    let family = super::family_hash(def, suite);
+    let passed: Vec<String> = d
         .store
-        .credited_all(&c.project.id, &family, tree, super::DEVELOP_KIND)
+        .credited_all(project, &family, tree, super::DEVELOP_KIND)
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -1333,8 +1391,8 @@ fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
         return passed;
     }
     let out: std::collections::BTreeSet<String> = crate::test_groups::left_out_in(
-        &c.d,
-        &c.project.id,
+        d,
+        project,
         &[&suite.name],
         &passed,
         mason_core::test_groups::Step::Develop,
@@ -1342,11 +1400,38 @@ fn develop_passes(c: &Ctx, suite: &Suite, tree: &str) -> Vec<String> {
     .into_iter()
     .map(|(name, _)| name)
     .collect();
-    let universe = crate::filtercheck::universe(&c.wt).tests;
+    let universe = crate::filtercheck::universe(wt).tests;
     passed
         .into_iter()
         .filter(|n| !out.contains(n) && universe.iter().filter(|k| &k.full == n).count() < 2)
         .collect()
+}
+
+/// Every test a batch member's testing step passed, or credited, on its green tree `tree`.
+/// `wt` holds that tree. A name seen red on it is not one.
+pub(crate) fn member_passes(
+    d: &Daemon,
+    project: &str,
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tree: &str,
+) -> std::collections::BTreeSet<String> {
+    let (mut names, own) = step_credit(d, project, def, suite, wt, tree);
+    // The step folded before its run gave the tree greens of its own.
+    if own {
+        if let Some((_, folded, _)) =
+            super::folded_credit(&d.store, wt, project, def, suite, tree)
+        {
+            names.extend(folded);
+        }
+    }
+    names.extend(develop_passes(d, project, def, suite, wt, tree));
+    let family = super::family_hash(def, suite);
+    for red in d.store.red_names(project, &family, tree).unwrap_or_default() {
+        names.remove(&red);
+    }
+    names
 }
 
 /// The test groups on a suite the step would run whole (a level widened to `full`, a changed
@@ -1388,6 +1473,229 @@ pub(super) fn grouped_whole(c: &Ctx, suite: &Suite, reds: Option<&Vec<String>>) 
     );
     s.left_out = f.left;
     StepNarrow::Run(Box::new(s), note, None)
+}
+
+/// The batch (or landed range) a landing run of the test groups is for.
+pub(crate) struct AtLanding<'a> {
+    pub d: &'a Daemon,
+    pub project: &'a str,
+    /// The tree under test.
+    pub wt: &'a Path,
+    /// What it is compared with: the tests added or edited since run whatever their group.
+    pub base: &'a str,
+    /// The tasks in it: the tests one of them was filed to fix run whatever their group.
+    pub tasks: &'a [u64],
+    /// Tests seen red in this run of them: run whatever their group.
+    pub reds: &'a std::collections::BTreeSet<String>,
+    /// Tests a member passed with nothing since that reaches them: they need not run again.
+    pub passed: &'a std::collections::BTreeSet<String>,
+}
+
+/// What the note of a run says of the tests left out because a member passed them. A batch with
+/// it settles no debt.
+pub(crate) const MEMBER_PASSED: &str = "left out because a member already passed";
+
+/// What the landing step's test groups make of one suite.
+pub(crate) enum LandingGroups {
+    /// Nothing is left out; with a note when the list was too long to pass.
+    Same(Option<String>),
+    /// Every picked test is left out: the suite is not run.
+    Nothing(String),
+    /// The suite that runs, and what it leaves out.
+    Run(Box<Suite>, String),
+}
+
+/// The tests of the smoke and regression sets: they run whatever their group.
+fn set_names(
+    wt: &Path,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> std::collections::BTreeSet<String> {
+    let mut lines = vec![];
+    for file in [crate::scope::SMOKE_FILE, crate::scope::REGRESSION_FILE] {
+        if let Ok(text) = std::fs::read_to_string(wt.join(file)) {
+            let mut groups = Default::default();
+            lines.extend(crate::affected::add_smoke(&mut groups, &text));
+            lines.extend(crate::affected::render(&groups));
+        }
+    }
+    crate::group_run::names_of(pkgs, known, &lines)
+}
+
+/// What a landing run of `picked` (`suite` as narrowed, its command lines `lines`) leaves out:
+/// by the landing step's test groups, and what a member already passed. `binaries` is a command
+/// that names test binaries, which is only added to.
+pub(crate) fn landing_groups(
+    at: &AtLanding<'_>,
+    suite: &Suite,
+    picked: &Suite,
+    lines: &[String],
+    binaries: bool,
+) -> LandingGroups {
+    use mason_core::test_groups::Step;
+    let same = || LandingGroups::Same(None);
+    let grouped = crate::test_groups::groups_of(at.d, at.project)
+        .is_some_and(|g| g.filters(Step::Landing));
+    if lines.is_empty()
+        || suite.name == super::REGRESSION_SUITE
+        || (!grouped && at.passed.is_empty())
+    {
+        return same();
+    }
+    let Some(dc) = suite
+        .dev_command
+        .as_deref()
+        .filter(|dc| crate::scope::wants_tests(dc))
+    else {
+        return same();
+    };
+    let Some(pkgs) = crate::group_run::packages_of(at.wt) else {
+        return same();
+    };
+    let known = crate::filtercheck::universe(at.wt).tests;
+    // Run whatever says otherwise: the known reds and what a member was filed to fix.
+    let now = crate::daemon::now_ms();
+    let mut must = at.reds.clone();
+    let mut fixes = std::collections::BTreeSet::new();
+    for name in [suite.name.as_str(), super::CARGO_SUITE] {
+        fixes.extend(crate::autoquarantine::fixed_by(
+            &at.d.store,
+            name,
+            at.tasks,
+            now,
+        ));
+        // The whole ledger: quarantines and the reds of the base.
+        must.extend(
+            crate::knownred::known_at(&at.d.store, name, at.base)
+                .into_iter()
+                .map(|k| k.test),
+        );
+    }
+    must.extend(fixes.iter().cloned());
+    // Run whatever their group.
+    let mut forced = std::collections::BTreeSet::new();
+    if grouped {
+        forced = crate::group_run::changed_tests(at.wt, at.base);
+        forced.extend(fixes);
+        forced.extend(set_names(at.wt, &pkgs, &known));
+        forced.extend(at.reds.iter().cloned());
+    }
+    let mut suites = vec![suite.name.clone()];
+    if suite.name != super::CARGO_SUITE {
+        suites.push(super::CARGO_SUITE.to_string());
+    }
+    let mut plan = crate::group_run::Plan {
+        d: at.d,
+        project: at.project,
+        suites,
+        step: Step::Landing,
+        forced,
+        credited: at.passed.difference(&must).cloned().collect(),
+    };
+    let build = |f: &crate::group_run::Filtered| -> Suite {
+        let mut s = picked.clone();
+        if binaries {
+            let dashes = if s.command.contains(" -- ") { "" } else { " --" };
+            let skips: String = f.left.iter().map(|n| format!(" --skip {n}")).collect();
+            s.command = format!("{}{dashes}{skips}", s.command);
+            return s;
+        }
+        let run = crate::scope::Narrow::Targets(f.lines.clone());
+        // A shard runner reads the names left out from its `run.json`.
+        let bare = crate::scope::Narrow::Targets(f.bare.clone());
+        s.command = crate::scope::expand(dc, &run, false);
+        if let Some(db) = &suite.dev_build {
+            s.build = Some(crate::scope::expand(db, &run, true));
+        }
+        if !picked.narrowed {
+            let medians = at.d.store.target_medians(at.project, &suite.name).ok();
+            let (shard, _) = dev_shard_noted(suite, &bare, medians.as_ref(), true);
+            cap_landing_shards(&mut s, shard.is_some());
+            s.dev_shard_command = shard;
+        } else if picked.dev_shard_command.is_some() {
+            s.dev_shard_command = suite
+                .dev_shard_command
+                .as_deref()
+                .map(|t| crate::scope::expand(t, &bare, false));
+        }
+        s
+    };
+    let mut f = crate::group_run::apply(&plan, &pkgs, &known, lines);
+    let passed_picked = f.credited;
+    let mut s = build(&f);
+    // Too long to pass: fewer of the passed tests are left out, the slowest first kept out of
+    // the run. Running one is only slower.
+    let mut slowest: Option<Vec<String>> = None;
+    while oversized_command(&s).is_some() && !plan.credited.is_empty() {
+        let order = slowest.get_or_insert_with(|| {
+            let mut times = std::collections::BTreeMap::<String, f64>::new();
+            for name in &plan.suites {
+                for r in at
+                    .d
+                    .store
+                    .test_group_rows(at.project, Some(name))
+                    .unwrap_or_default()
+                {
+                    times.entry(r.test).or_insert(r.mean_ms.unwrap_or(0.0));
+                }
+            }
+            let mut names: Vec<String> = plan.credited.iter().cloned().collect();
+            let ms = |n: &String| times.get(n).copied().unwrap_or(0.0);
+            names.sort_by(|a, b| ms(b).total_cmp(&ms(a)).then_with(|| a.cmp(b)));
+            names
+        });
+        order.truncate(order.len() * 3 / 4);
+        plan.credited = order.iter().cloned().collect();
+        f = crate::group_run::apply(&plan, &pkgs, &known, lines);
+        s = build(&f);
+    }
+    let too_long = if oversized_command(&s).is_some() {
+        return LandingGroups::Same(Some(format!(
+            "{}: test groups: the list to leave out is too long to pass, so nothing is left out",
+            suite.name
+        )));
+    } else if f.credited < passed_picked {
+        format!(
+            "; {} more a member passed still run: the command would be too long",
+            passed_picked - f.credited
+        )
+    } else {
+        String::new()
+    };
+    if f.left.is_empty() {
+        return LandingGroups::Same(
+            (!too_long.is_empty()).then(|| format!("{}{too_long}", suite.name)),
+        );
+    }
+    let mut parts = vec![];
+    if !f.by_group.is_empty() {
+        let groups = crate::group_run::Filtered {
+            credited: 0,
+            ..f.clone()
+        };
+        parts.push(groups.note());
+    }
+    if f.credited > 0 {
+        parts.push(format!(
+            "{} test(s) {MEMBER_PASSED} them{too_long}",
+            f.credited
+        ));
+    }
+    let said = parts.join("; ");
+    if f.nothing() {
+        return LandingGroups::Nothing(if f.by_group.is_empty() {
+            format!("{}: not run, every picked test passed for a member; {said}", suite.name)
+        } else {
+            format!("{}: not run, nothing in this step's groups; {said}", suite.name)
+        });
+    }
+    s.narrowed = true;
+    s.min_tests = 1;
+    s.selected_tests
+        .retain(|x| f.kept.iter().any(|k| k.contains(x.as_str())));
+    let note = format!("{}: {said}", suite.name);
+    s.left_out = f.left;
+    LandingGroups::Run(Box::new(s), note)
 }
 
 /// The log line for impact picks the budget deferred to landing.
@@ -1652,9 +1960,9 @@ pub fn narrow_for_batch_smoke(
 /// What the re-check after a split (#2262) runs of one batch-tier suite.
 #[derive(Debug)]
 pub enum DeltaPick {
-    /// The suite narrowed to what differs, with its note and the number of test groups (or
-    /// packages) it runs.
-    Run(Box<Suite>, String, usize),
+    /// The suite narrowed to what differs, with its note and the test groups (or packages) it
+    /// runs.
+    Run(Box<Suite>, String, Vec<String>),
     /// Nothing the parked tasks changed is read by the suite's tests: it runs only the tests
     /// that were red. Says why.
     Nothing(String),
@@ -1688,7 +1996,8 @@ pub fn narrow_for_split_delta(
         .dev_command
         .as_ref()
         .ok_or_else(|| "it has no dev_command".to_string())?;
-    let diff = git::run(wt, &["diff", "--name-only", "HEAD", tested]).map_err(|e| e.to_string())?;
+    let diff = git::run(wt, &["diff", "--name-only", "--no-renames", "HEAD", tested])
+        .map_err(|e| e.to_string())?;
     let all: Vec<String> = diff
         .lines()
         .filter(|l| !l.is_empty())
@@ -1705,16 +2014,7 @@ pub fn narrow_for_split_delta(
             "the impact map sends the parked tasks' files only to other suites".into(),
         ));
     }
-    let named = [
-        Some(suite.command.as_str()),
-        suite.build.as_deref(),
-        suite.dev_command.as_deref(),
-        suite.dev_build.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n");
+    let named = named_in(suite);
     let mut n = match crate::scope::narrow_against(
         wt,
         &paths,
@@ -1728,10 +2028,6 @@ pub fn narrow_for_split_delta(
         Err(why) => return Err(why),
     };
     let widened = fit_narrow(&mut n, |n| narrowed_len(suite, n)).map_err(too_long_why)?;
-    let count = match &n {
-        crate::scope::Narrow::Packages(p) => p.len(),
-        crate::scope::Narrow::Targets(t) => t.len(),
-    };
     let mut s = suite.clone();
     s.command = crate::scope::expand(dc, &n, false);
     let (shard, _) = dev_shard_noted(suite, &n, medians, true);
@@ -1752,7 +2048,93 @@ pub fn narrow_for_split_delta(
         Some(x) => format!("{note}; {x}"),
         None => note,
     };
-    Ok(DeltaPick::Run(Box::new(s), note, count))
+    let lines = match n {
+        crate::scope::Narrow::Packages(p) => p,
+        crate::scope::Narrow::Targets(t) => t,
+    };
+    Ok(DeltaPick::Run(Box::new(s), note, lines))
+}
+
+/// The tests of `suite` (of `known`, the worktree's) that may answer differently in `wt` than
+/// in the tree `tested`, on which a batch member passed: what the selection landing narrows with
+/// ([`narrow_for_split_delta`]) picks over every file that differs between the two, by name or
+/// by a whole target. `Err` says why it cannot say: nothing passed there vouches for `wt`.
+pub(crate) fn picked_since(
+    def: &Definition,
+    suite: &Suite,
+    wt: &Path,
+    tested: &str,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> Result<std::collections::BTreeSet<String>, String> {
+    git::run(wt, &["cat-file", "-e", &format!("{tested}^{{tree}}")])
+        .map_err(|_| "its tested tree is not here".to_string())?;
+    // Without rename detection, so that the old name of a moved file is seen too.
+    let diff = git::run(
+        wt,
+        &["diff", "--name-only", "--no-renames", "-z", tested, "HEAD"],
+    )
+    .map_err(|_| "its tested tree could not be compared".to_string())?;
+    let all: Vec<String> = diff
+        .split('\0')
+        .filter(|p| !p.trim().is_empty())
+        .map(String::from)
+        .collect();
+    let (paths, _) = split_for_suite(def, suite, &all);
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let (narrowed, _) = match crate::scope::narrow_against(
+        wt,
+        &paths,
+        true,
+        false,
+        &named_in(suite),
+        tested,
+    ) {
+        Ok(n) => n,
+        Err(why) if picks_nothing(&why) => return Ok(Default::default()),
+        Err(why) => return Err(why),
+    };
+    let lines = match narrowed {
+        crate::scope::Narrow::Packages(p) => p,
+        crate::scope::Narrow::Targets(t) => t,
+    };
+    Ok(crate::group_run::names_of(pkgs, known, &lines))
+}
+
+/// The tests of the worktree that the smoke set and the regression set name. Some of them read
+/// the source tree in ways no selection sees, so no member's pass stands in for them.
+pub(crate) fn always_run(
+    wt: &Path,
+    pkgs: &[crate::affected::Pkg],
+    known: &[crate::filtercheck::Known],
+) -> std::collections::BTreeSet<String> {
+    let lines: Vec<String> = [crate::scope::SMOKE_FILE, crate::scope::REGRESSION_FILE]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(wt.join(f)).ok())
+        .flat_map(|text| {
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    crate::group_run::names_of(pkgs, known, &lines)
+}
+
+/// The text of a suite's commands: a change to a file they name runs the suite whole.
+fn named_in(suite: &Suite) -> String {
+    [
+        Some(suite.command.as_str()),
+        suite.build.as_deref(),
+        suite.dev_command.as_deref(),
+        suite.dev_build.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Whether `suite`'s run stops at its first failing test binary (a `cargo test` or `cargo
@@ -2713,5 +3095,115 @@ mod shard_weight_tests {
         let lists = crate::shards::assign(&names, &w, 2);
         assert_eq!(lists[0].len(), 2);
         assert_eq!(lists[1].len(), 2);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod picked_since_tests {
+    use super::*;
+
+    pub(super) const DEF: &str = r#"schema = 1
+start = "develop"
+
+[step.develop]
+type = "agent"
+category = "developing"
+next = "land"
+
+[step.land]
+type = "landing"
+category = "landing"
+on_red = "develop"
+max_rounds = 3
+
+[suite.cargo]
+command = "cargo test --workspace"
+dev_command = "cargo test {tests_for_change}"
+parser = "regex"
+pass_regex = '^test (.+) \.\.\. ok$'
+level = "unit"
+timeout = "5s"
+"#;
+
+    /// A one-crate workspace, then a commit that moves `b/src/data.txt` to `docs`. Gives the
+    /// tree before the move for `first`, and after it for anything else.
+    pub(super) fn moved(tested: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        let write = |p: &str, text: &str| {
+            std::fs::create_dir_all(wt.join(p).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(p), text).unwrap();
+        };
+        let run = |args: &[&str]| git::run(wt, args).unwrap().trim().to_string();
+        write("Cargo.toml", "[workspace]\nresolver = \"2\"\nmembers = [\"b\"]\n");
+        write(
+            "b/Cargo.toml",
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write("b/src/lib.rs", "#[test]\nfn b_one() {}\n");
+        write("b/src/data.txt", "a line that stays the same\n");
+        run(&["init", "-q"]);
+        let commit = |why: &str| {
+            run(&["add", "-A"]);
+            run(&[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@fixture",
+                "commit",
+                "-qm",
+                why,
+            ]);
+        };
+        commit("first");
+        let first = run(&["rev-parse", "HEAD^{tree}"]);
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        run(&["mv", "b/src/data.txt", "docs/data.txt"]);
+        commit("moved");
+        let at = match tested {
+            "first" => first,
+            _ => run(&["rev-parse", "HEAD^{tree}"]),
+        };
+        (dir, at)
+    }
+
+    /// A file moved out of a crate is a deletion there. Git's rename detection would name only
+    /// where it went, a doc that picks nothing.
+    #[test]
+    fn the_old_name_of_a_moved_file_counts_as_a_change() {
+        let (dir, tested) = moved("first");
+        let wt = dir.path();
+        let def = mason_definition::parse(DEF).unwrap();
+        let suite = def.testing.suite("cargo").unwrap();
+        let pkgs = crate::group_run::packages_of(wt).unwrap();
+        let known = crate::filtercheck::universe(wt).tests;
+        let picked = picked_since(&def, suite, wt, &tested, &pkgs, &known).unwrap();
+        assert!(picked.contains("b_one"), "{picked:?}");
+        let gone = "0000000000000000000000000000000000000001";
+        assert_eq!(
+            picked_since(&def, suite, wt, gone, &pkgs, &known),
+            Err("its tested tree is not here".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod split_delta_tests {
+    use super::*;
+
+    /// The parked task moved a file of a crate to the docs. Its old name is what the remaining
+    /// tree holds, and git's rename detection would not name it.
+    #[test]
+    fn a_file_moved_away_selects_the_tests_of_its_old_path() {
+        let (dir, tested) = picked_since_tests::moved("tested");
+        // The remaining tree still holds the file where it was.
+        git::run(dir.path(), &["checkout", "-q", "HEAD~1"]).unwrap();
+        let def = mason_definition::parse(picked_since_tests::DEF).unwrap();
+        let suite = def.testing.suite("cargo").unwrap();
+        let pick = narrow_for_split_delta(&def, suite, dir.path(), &tested, None).unwrap();
+        let DeltaPick::Run(suite, ..) = pick else {
+            panic!("nothing picked");
+        };
+        assert!(suite.command.contains("-p b"), "{}", suite.command);
     }
 }

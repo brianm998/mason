@@ -5,11 +5,12 @@
 //! source `outside`, however it is marked and whatever `[proposals]` says. Nothing here asserts
 //! on timing.
 
+use crate::principals::{call, live_run_of, served, token, Served};
 use crate::support::*;
 use mason_core::*;
 use mason_daemon::proposals::{self, Filing};
 use mason_daemon::Daemon;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 fn world(extra: &str) -> (Scratch, Arc<Daemon>, ProjectId) {
@@ -100,4 +101,83 @@ fn a_policy_that_queues_outside_work_does_not_queue_inherited_outside_trust() {
     let a = proposals::file(&d, &filing(parent, pid, "Delta problem in the parser")).unwrap();
     assert!(a.proposed);
     assert_outside_proposed(&d, a.task, parent);
+}
+
+/// A `POST /proposals` with the run token of a live step of a task of `trust`.
+fn agent_of(s: &Served, trust: TrustSource) -> (TaskId, impl Fn(Value) -> (u16, Value) + '_) {
+    let own = file_task_as(&s.d, "The agent's own", "body", false, trust, false);
+    let (_, run) = live_run_of(&s.d, own);
+    let tok = token(s, run);
+    let file = move |body: Value| {
+        let hdr = [("x-mason-run-token", tok.as_str())];
+        call(s.port, "POST", "/proposals", &hdr, &body)
+    };
+    (own, file)
+}
+
+fn proposal(title: &str) -> Value {
+    json!({
+        "title": title,
+        "body": format!("{title}: a distinct problem body for this test."),
+        "evidence": "src/lib.rs:12 shows the problem",
+    })
+}
+
+fn with(mut body: Value, key: &str, v: impl Into<Value>) -> Value {
+    body[key] = v.into();
+    body
+}
+
+#[test]
+fn a_step_agent_files_only_as_its_own_task() {
+    let s = served("");
+    let other = file_task(&s.d, "Another task");
+    let (own, file) = agent_of(&s, TrustSource::Outside);
+    let tasks = || s.d.world().unwrap().tasks.len();
+    let before = tasks();
+    let alpha = proposal("Alpha problem in the parser");
+    for body in [
+        with(alpha.clone(), "task", other.0),
+        with(alpha.clone(), "task", "not a number"),
+        with(alpha.clone(), "project", "scratch"),
+    ] {
+        let (code, out) = file(body);
+        assert_eq!(code, 403, "{out}");
+    }
+    assert_eq!(tasks(), before, "a refused filing files nothing");
+
+    for body in [
+        alpha,
+        with(proposal("Beta flaw in the scheduler"), "task", own.0),
+    ] {
+        let (code, out) = file(body);
+        assert_eq!(code, 200, "{out}");
+        let t = TaskId(out["task"].as_u64().unwrap());
+        assert_outside_proposed(&s.d, t, own);
+    }
+}
+
+#[test]
+fn the_owner_may_still_name_any_task() {
+    let s = served("");
+    let parent = outside_parent(&s.d);
+    let secret = owner_secret_in(&s.d.cfg.data_dir);
+    let file = |body: Value| {
+        let hdr = [("x-mason-secret", secret.as_str())];
+        call(s.port, "POST", "/proposals", &hdr, &body)
+    };
+    let (code, out) = file(with(
+        proposal("Gamma problem in the parser"),
+        "task",
+        parent.0,
+    ));
+    assert_eq!(code, 200, "{out}");
+    let t = TaskId(out["task"].as_u64().unwrap());
+    assert_outside_proposed(&s.d, t, parent);
+    let (code, out) = file(with(
+        proposal("Delta flaw in the scheduler"),
+        "project",
+        "scratch",
+    ));
+    assert_eq!(code, 200, "{out}");
 }

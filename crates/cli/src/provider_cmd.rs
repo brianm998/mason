@@ -1,12 +1,50 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `mason provider list|order|add|remove|reload|adapters` (task 1647): the Providers screen's API from
-//! the command line. `provider test`, `pause` and `resume` live elsewhere.
+//! the command line. `provider test`, `bench`, `stats`, `pause` and `resume` live elsewhere.
 
 use crate::client::Daemon;
 use serde_json::{json, Map, Value};
 
 pub const COMMANDS: &str = "provider list | adapters | models NAME | order A B C... | map ADAPTER TIER.LEVEL MODEL|builtin | add NAME --adapter A --billing B [--KEY V]... | remove NAME | label NAME \"TEXT\" | label NAME --clear | reload";
+
+/// A `mason provider` subcommand the daemon answers: the one list the early check and the
+/// dispatch both read. `test` and `bench` are not here; they need no daemon.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sub {
+    List,
+    Adapters,
+    Models,
+    Order,
+    Map,
+    Add,
+    Remove,
+    Label,
+    Reload,
+    Stats,
+    Pause,
+    Resume,
+}
+
+impl Sub {
+    pub fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "list" => Self::List,
+            "adapters" => Self::Adapters,
+            "models" => Self::Models,
+            "order" => Self::Order,
+            "map" => Self::Map,
+            "add" => Self::Add,
+            "remove" => Self::Remove,
+            "label" => Self::Label,
+            "reload" => Self::Reload,
+            "stats" => Self::Stats,
+            "pause" => Self::Pause,
+            "resume" => Self::Resume,
+            _ => return None,
+        })
+    }
+}
 
 /// The settings `add` takes as `--key value` (underscores or hyphens), and how each is typed.
 const KEYS: &[(&str, Kind)] = &[
@@ -171,8 +209,9 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
     let call = |method: &str, path: &str, body: Option<&Value>| {
         d.call(method, path, body).map_err(|e| e.to_string())
     };
-    match sub.as_str() {
-        "list" => {
+    let unknown = || format!("provider {sub}?\n  {COMMANDS}");
+    match Sub::parse(&sub).ok_or_else(unknown)? {
+        Sub::List => {
             if let Some(x) = rest.first() {
                 return Err(format!("unexpected argument {x:?}"));
             }
@@ -186,7 +225,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             );
         }
-        "adapters" => {
+        Sub::Adapters => {
             let r = call("GET", "/providers/adapters", None)?;
             print!(
                 "{}",
@@ -197,7 +236,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             );
         }
-        "models" => {
+        Sub::Models => {
             let name = match rest.as_slice() {
                 [n] => n.clone(),
                 [] => return Err("which account?".into()),
@@ -213,7 +252,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             );
         }
-        "map" => {
+        Sub::Map => {
             let [adapter, cell, model] = rest.as_slice() else {
                 return Err(
                     "usage: provider map <adapter> <tier>.<level> <model|builtin> \
@@ -245,7 +284,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("(shared by every {adapter} account; the next session launch uses it)");
             }
         }
-        "order" => {
+        Sub::Order => {
             if rest.is_empty() {
                 return Err("name every account, first choice first: provider order A B C".into());
             }
@@ -256,7 +295,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("order: {}", rest.join(" > "));
             }
         }
-        "add" => {
+        Sub::Add => {
             let body = add_body(&mut rest)?;
             let r = call("POST", "/providers", Some(&body))?;
             if json_out {
@@ -268,7 +307,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 }
             }
         }
-        "remove" => {
+        Sub::Remove => {
             let name = match rest.as_slice() {
                 [n] => n.clone(),
                 [] => return Err("which account?".into()),
@@ -281,7 +320,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("removed {name}");
             }
         }
-        "label" => {
+        Sub::Label => {
             let (name, label) = match rest.as_slice() {
                 [n, f] if f == "--clear" => (n.clone(), String::new()),
                 [n, l] if !l.starts_with("--") => (n.clone(), l.clone()),
@@ -302,7 +341,7 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("{name}: label {label:?}");
             }
         }
-        "reload" => {
+        Sub::Reload => {
             if let Some(x) = rest.first() {
                 return Err(format!("unexpected argument {x:?}"));
             }
@@ -313,7 +352,8 @@ pub fn run(d: &Daemon, mut rest: Vec<String>, json_out: bool) -> Result<i32, Str
                 println!("{}", reload_text(&r));
             }
         }
-        other => return Err(format!("provider {other}?\n  {COMMANDS}")),
+        // `main` runs these three itself.
+        Sub::Stats | Sub::Pause | Sub::Resume => return Err(unknown()),
     }
     Ok(0)
 }

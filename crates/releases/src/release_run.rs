@@ -141,14 +141,25 @@ pub struct GateFacts {
     pub ci: Ci,
     /// The owner's reason for building on a sha whose CI is not green.
     pub ci_override: Option<String>,
+    /// A pinned build (decision 3988): `local_sha` is the pinned commit, and this says whether
+    /// it is on the remote base. `None`: not pinned, the base's tip is judged.
+    pub pinned_on_base: Option<bool>,
 }
 
 /// The `gate` step. `Ok` carries the lines to log (an override is logged with its reason).
 pub fn gate(f: &GateFacts) -> Result<Vec<String>, GateRefusal> {
-    if f.base_red {
+    // `base_red` and the remote's head describe the tip, which a pinned build does not build.
+    if f.base_red && f.pinned_on_base.is_none() {
         return refuse(Gate::BaseRed, "the base branch is red; fix it first");
     }
     match &f.remote_sha {
+        _ if f.pinned_on_base == Some(true) => {}
+        _ if f.pinned_on_base == Some(false) => {
+            return refuse(
+                Gate::BaseNotRemote,
+                format!("{} is not on the remote base", short(&f.local_sha)),
+            )
+        }
         Some(r) if *r == f.local_sha => {}
         Some(r) => {
             return refuse(

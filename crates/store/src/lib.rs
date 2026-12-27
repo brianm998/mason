@@ -896,6 +896,8 @@ struct Shared {
     open_debts: Mutex<Option<(u64, Arc<OpenDebtSnapshot>)>>,
     /// How many times the table was read for it (a test's count).
     open_debt_reads: AtomicU64,
+    /// How many times [`Store::green_rows_of`] read the greens (a test's count).
+    green_rows_reads: AtomicU64,
     /// The world as of the last commit, published by the writer after each one. `world()`
     /// reads it and never queues behind the writer.
     published: RwLock<Option<Arc<World>>>,
@@ -2199,6 +2201,24 @@ impl Store {
                 params![task as i64, k, v, o, now_ms as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// One override of a task: its value, who set it and when.
+    pub fn task_override_row(
+        &self,
+        task: u64,
+        key: &str,
+    ) -> Result<Option<(String, String, u64)>, StoreError> {
+        let k = key.to_string();
+        self.read(move |c| {
+            let mut st = c.prepare(
+                "SELECT value, owner, created_at FROM task_overrides WHERE task = ?1 AND key = ?2",
+            )?;
+            let mut rows = st.query_map(params![task as i64, k], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?;
+            rows.next().transpose()
         })
     }
 
@@ -3601,35 +3621,95 @@ impl Store {
         })
     }
 
-    /// `(tree, test)` of every green row of `project` for one of `tests`, under any suite
-    /// definition or host but `develop`, that no red row of the same tree and test is as new as
-    /// (task 3818).
+    /// `(tree, test)` of every green row of `project` for one of `tests` on one of `trees`,
+    /// under any suite definition or host but `develop`, that no red row of the same tree and
+    /// test is as new as (task 3818). The keys of the trees are found first, so the greens read are names times
+    /// those few keys, each by primary key: never the greens of every tree the project tested.
     pub fn green_rows_of(
         &self,
         project: &str,
         tests: &[String],
+        trees: &[String],
     ) -> Result<Vec<(String, String)>, StoreError> {
-        if tests.is_empty() {
+        if tests.is_empty() || trees.is_empty() {
             return Ok(vec![]);
         }
-        let (p, t) = (project.to_string(), tests.to_vec());
+        self.shared.green_rows_reads.fetch_add(1, Ordering::SeqCst);
+        let p = project.to_string();
+        let (tests, trees) = (distinct(tests), distinct(trees));
         self.read(move |c| {
-            let marks = vec!["?"; t.len()].join(",");
-            let mut q = c.prepare(&format!(
-                "SELECT DISTINCT k.tree, n.name FROM test_green_names n \
-                 CROSS JOIN test_green_keys k \
-                 CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
-                 WHERE k.project = ? AND k.host_kind <> 'develop' AND n.name IN ({marks}) \
-                   AND NOT EXISTS \
-                   (SELECT 1 FROM test_reds r WHERE r.project = k.project AND r.tree = k.tree \
-                    AND (r.test = n.name OR substr(r.test, 1, length(n.name) + 2) = n.name || ' (') \
-                    AND r.at_ms >= g.at_ms)"
-            ))?;
-            let args = std::iter::once(&p).chain(t.iter());
-            let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-            rows.collect()
+            let mut out = vec![];
+            for some_trees in trees.chunks(IN_LIST_MAX) {
+                for some_tests in tests.chunks(IN_LIST_MAX) {
+                    let t_marks = vec!["?"; some_trees.len()].join(",");
+                    let n_marks = vec!["?"; some_tests.len()].join(",");
+                    let mut q = c.prepare(&format!(
+                        "WITH reds AS MATERIALIZED (SELECT tree, test, at_ms FROM test_reds \
+                           WHERE project = ? AND tree IN ({t_marks})) \
+                         SELECT DISTINCT k.tree, n.name FROM test_green_keys k \
+                         CROSS JOIN test_green_names n \
+                         CROSS JOIN test_greens g ON g.key_id = k.id AND g.name_id = n.id \
+                         WHERE k.project = ? AND k.host_kind <> 'develop' AND k.tree IN ({t_marks}) \
+                         AND n.name IN ({n_marks}) \
+                         AND NOT EXISTS (SELECT 1 FROM reds r WHERE r.tree = k.tree \
+                           AND (r.test = n.name \
+                             OR substr(r.test, 1, length(n.name) + 2) = n.name || ' (') \
+                           AND r.at_ms >= g.at_ms)"
+                    ))?;
+                    let args = std::iter::once(&p)
+                        .chain(some_trees)
+                        .chain(std::iter::once(&p))
+                        .chain(some_trees)
+                        .chain(some_tests);
+                    let rows = q.query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                    for row in rows {
+                        out.push(row?);
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// How many times [`Store::green_rows_of`] read the greens (for tests).
+    pub fn green_rows_reads(&self) -> u64 {
+        self.shared.green_rows_reads.load(Ordering::SeqCst)
+    }
+
+    /// A cheap marker of the green and red rows of `trees`: while it is the same,
+    /// [`Store::green_rows_of`] answers the same for the same names and trees. It is the number
+    /// and the sum of the newest times of the green keys (`develop` ones left out, which are no
+    /// green rows), then of the red rows. A green added
+    /// to a key always moves its `last_ms` on, and a red added or recorded again moves the
+    /// second pair.
+    pub fn green_marker(&self, project: &str, trees: &[String]) -> Result<[i64; 4], StoreError> {
+        let p = project.to_string();
+        let trees = distinct(trees);
+        self.read(move |c| {
+            let mut out = [0i64; 4];
+            for some in trees.chunks(IN_LIST_MAX) {
+                let marks = vec!["?"; some.len()].join(",");
+                for (at, from) in [
+                    (
+                        0,
+                        "COALESCE(SUM(last_ms), 0) FROM test_green_keys \
+                         WHERE host_kind <> 'develop' AND",
+                    ),
+                    (2, "COALESCE(SUM(at_ms), 0) FROM test_reds WHERE"),
+                ] {
+                    let sql = format!("SELECT COUNT(*), {from} project = ? AND tree IN ({marks})");
+                    let args = std::iter::once(&p).chain(some);
+                    let (n, sum): (i64, i64) =
+                        c.query_row(&sql, rusqlite::params_from_iter(args), |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                    out[at] += n;
+                    out[at + 1] += sum;
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -4080,6 +4160,152 @@ impl Store {
                 },
             )
             .optional()
+        })
+    }
+
+    /// Keep what a run on the develop commit `sha` did (#3750): `passes` are `(test, ms)` (0: not
+    /// timed), `reds` the failed tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_test_history(
+        &self,
+        project: &str,
+        group: &str,
+        system: &str,
+        sha: &str,
+        passes: &[(String, u64)],
+        reds: &[String],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, g, s, c_) = (
+            project.to_string(),
+            group.to_string(),
+            system.to_string(),
+            sha.to_string(),
+        );
+        let (passes, reds) = (passes.to_vec(), reds.to_vec());
+        self.write(move |c| {
+            let mut pass = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, pass_sha, pass_ms, took_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET pass_sha = excluded.pass_sha, pass_ms = excluded.pass_ms, \
+                 took_ms = CASE WHEN excluded.took_ms > 0 THEN excluded.took_ms ELSE took_ms END",
+            )?;
+            for (name, ms) in &passes {
+                pass.execute(params![p, g, name, s, c_, now_ms as i64, *ms as i64])?;
+            }
+            let mut red = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, red_sha, red_ms) \
+                 VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET red_sha = excluded.red_sha, red_ms = excluded.red_ms",
+            )?;
+            for name in &reds {
+                // A millisecond later than a pass of the same moment, so the red wins.
+                red.execute(params![p, g, name, s, c_, now_ms as i64 + 1])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A slice asked for these tests (`(group, test, system)`).
+    pub fn note_tests_tried(
+        &self,
+        project: &str,
+        tests: &[(String, String, String)],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, t) = (project.to_string(), tests.to_vec());
+        self.write(move |c| {
+            let mut ins = c.prepare(
+                "INSERT INTO test_history(project, grp, test, system, tried_ms) \
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(project, grp, test, system) DO UPDATE \
+                 SET tried_ms = excluded.tried_ms",
+            )?;
+            for (group, test, system) in &t {
+                ins.execute(params![p, group, test, system, now_ms as i64])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Everything [`Store::record_test_history`] keeps of a project.
+    pub fn test_history(
+        &self,
+        project: &str,
+    ) -> Result<
+        std::collections::BTreeMap<mason_core::rolling::Id, mason_core::rolling::Record>,
+        StoreError,
+    > {
+        let p = project.to_string();
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT grp, test, system, pass_sha, pass_ms, red_sha, red_ms, tried_ms, took_ms \
+                 FROM test_history WHERE project = ?1",
+            )?;
+            let rows = q.query_map(params![p], |r| {
+                Ok((
+                    mason_core::rolling::Id {
+                        group: r.get(0)?,
+                        name: r.get(1)?,
+                        system: r.get(2)?,
+                    },
+                    mason_core::rolling::Record {
+                        pass_sha: r.get(3)?,
+                        pass_ms: r.get::<_, i64>(4)? as u64,
+                        red_sha: r.get(5)?,
+                        red_ms: r.get::<_, i64>(6)? as u64,
+                        tried_ms: r.get::<_, i64>(7)? as u64,
+                        took_ms: r.get::<_, i64>(8)? as u64,
+                    },
+                ))
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// The tests of `suite` that have had a time recorded since `since_ms`.
+    pub fn tests_timed_since(
+        &self,
+        project: &str,
+        suite: &str,
+        since_ms: u64,
+    ) -> Result<Vec<String>, StoreError> {
+        let (p, s) = (project.to_string(), suite.to_string());
+        self.read(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT test FROM test_times WHERE project = ?1 AND suite = ?2 AND at_ms >= ?3",
+            )?;
+            let rows = q.query_map(params![p, s, since_ms as i64], |r| r.get(0))?;
+            rows.collect()
+        })
+    }
+
+    /// Every test has a standing pass on `sha` (#3750).
+    pub fn put_rolling_tested(
+        &self,
+        project: &str,
+        sha: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO rolling_tested(project, sha, at_ms) VALUES (?1,?2,?3)",
+                params![p, s, now_ms as i64],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn rolling_tested(&self, project: &str, sha: &str) -> Result<bool, StoreError> {
+        let (p, s) = (project.to_string(), sha.to_string());
+        self.read(move |c| {
+            c.query_row(
+                "SELECT 1 FROM rolling_tested WHERE project = ?1 AND sha = ?2",
+                params![p, s],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|r| r.is_some())
         })
     }
 
@@ -4983,6 +5209,19 @@ impl Store {
                 params![p, batch as i64],
             )
             .map(|_| ())
+        })
+    }
+
+    /// Count a post-land run of a landing that gave no result; the count so far (#3993).
+    pub fn count_postland_try(&self, project: &str, batch: u64) -> Result<u64, StoreError> {
+        let p = project.to_string();
+        self.write(move |c| {
+            c.query_row(
+                "UPDATE postland_pending SET tries = tries + 1
+                 WHERE project = ?1 AND batch = ?2 RETURNING tries",
+                params![p, batch as i64],
+                |r| r.get::<_, i64>(0).map(|n| n as u64),
+            )
         })
     }
 
@@ -9971,8 +10210,20 @@ fn src_of(n: i64) -> mason_core::progress::Source {
     }
 }
 
+/// The most values one `IN (...)` list holds; a statement with a few of them stays far under
+/// SQLite's limit of variables.
+const IN_LIST_MAX: usize = 500;
+
+/// `values`, each once.
+fn distinct(values: &[String]) -> Vec<String> {
+    let set: std::collections::BTreeSet<&String> = values.iter().collect();
+    set.into_iter().cloned().collect()
+}
+
 /// The greens of one key `[project, def_hash, tree, host_kind]` (#3976): the key and each name
-/// are stored once; a green already there stays as it is. `last_ms` moves only with a new green.
+/// are stored once; a green already there stays as it is. `last_ms` of the key moves only with a
+/// new green, and then always: past the one before, also for a green of the same or an earlier
+/// time, so [`Store::green_marker`] sees every one.
 fn put_greens(
     c: &Connection,
     key: [&String; 4],
@@ -10014,7 +10265,7 @@ fn put_greens(
     }
     if added {
         c.execute(
-            "UPDATE test_green_keys SET last_ms = ?2 WHERE id = ?1 AND last_ms < ?2",
+            "UPDATE test_green_keys SET last_ms = MAX(last_ms + 1, ?2) WHERE id = ?1",
             params![key_id, at],
         )?;
     }
