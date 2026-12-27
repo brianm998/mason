@@ -176,7 +176,8 @@ fun TaskRowItem(r: TaskRow, accounts: Int, onClick: () -> Unit) {
 /** The page a row pushed. Pages a phone does not have (the pipeline's graph, health, agent sessions) are not offered. */
 @Composable
 fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settings: @Composable () -> Unit) {
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+    val scroll = rememberScrollState()
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(bottom = 24.dp)) {
         if (!model.connected && page != Page.Settings) {
             Text("Not connected: showing nothing until the daemon answers.", Modifier.padding(16.dp))
             return@Column
@@ -192,7 +193,7 @@ fun DetailScreen(model: MonitorModel, page: Page, onOpen: (Page) -> Unit, settin
             Page.Usage -> UsagePage(model, onOpen)
             Page.Settings -> settings()
             is Page.Section -> SectionPage(model, page.name, onOpen)
-            Page.Graph -> GraphPage(model, onOpen)
+            Page.Graph -> CompositionLocalProvider(LocalPageScroll provides scroll) { GraphPage(model, onOpen) }
             Page.Timeline -> TimelinePage(model, onOpen)
             Page.Hosts -> Text("The Hosts page opens on the Mac or desktop monitor.", Modifier.padding(16.dp))
             Page.Projects -> ProjectsPage(model, onOpen)
