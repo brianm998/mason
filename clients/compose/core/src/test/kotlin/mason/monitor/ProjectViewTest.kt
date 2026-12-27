@@ -138,6 +138,15 @@ class ProjectViewTest {
         assertEquals(CiCardTone.UNKNOWN, CiCardTone.of("something new"))
     }
 
+    @Test fun aWarningCiIsItsOwnToneWithAWord() {
+        assertEquals(CiCardTone.WARN, CiCardTone.of("warn"))
+        assertFalse(CiCardTone.WARN.redBackground)
+        assertEquals("Warning", CiCardContent.of(ci("warn")).word)
+        val s = ci("warn").copy(full_state = "warn", full_sha = "a1ad6d7abcdef")
+        assertEquals("Full CI: warning a1ad6d7", CiCardContent.of(s).fullLine)
+        assertEquals("Full run on a1ad6d7 was red (warning)", CiCardContent.of(s.copy(full_line = "Full run on a1ad6d7 was red")).fullLine)
+    }
+
     @Test fun ciCardLinkIsTheUrlAndAbsentWhenEmpty() {
         val c = CiCardContent.of(ci("red"))
         assertEquals("https://github.com/o/r/actions/runs/7", c.link)

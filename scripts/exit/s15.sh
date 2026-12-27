@@ -58,9 +58,26 @@ fi
 
 echo "== 2. kill -9 during CI and during a pull request"
 if [ -z "${MASON_TESTS_ALREADY_RAN:-}" ]; then
-  # One test per (mode, point) since #779: run the whole module and require all 13 to pass.
-  cargo test -q -p mason-daemon --test it landing_crash::ci_at:: 2>&1 | tail -3 | grep -q 'test result: ok. 13 passed' \
-    || { echo "FAILED: landing_crash::ci_at" >&2; exit 1; }
+  # One test per (mode, point) since #779: name all 13. MASON_CRASH_ALL=1, or a run with a
+  # run id samples the boundaries and a case it skips passes without running.
+  names=(
+    landing_crash::ci_at::direct_ci_ci_pushed
+    landing_crash::ci_at::direct_ci_ci_finished
+    landing_crash::ci_at::direct_ci_batch_red
+    landing_crash::ci_at::direct_ci_batch_before_promote
+    landing_crash::ci_at::direct_ci_batch_after_promote
+    landing_crash::ci_at::pr_batch_pr_pushed
+    landing_crash::ci_at::pr_batch_pr_opened
+    landing_crash::ci_at::pr_batch_pr_checked
+    landing_crash::ci_at::pr_batch_batch_before_promote
+    landing_crash::ci_at::pr_batch_batch_after_promote
+    landing_crash::ci_at::host_queue_pr_opened
+    landing_crash::ci_at::host_queue_batch_before_promote
+    landing_crash::ci_at::host_queue_batch_after_promote
+  )
+  out=$(MASON_CRASH_ALL=1 cargo test -q -p mason-daemon --test it -- --exact "${names[@]}" 2>&1) \
+    && grep -q 'test result: ok. 13 passed; 0 failed' <<<"$out" \
+    || { tail -40 <<<"$out" >&2; echo "FAILED: landing_crash::ci_at" >&2; exit 1; }
 fi
 echo "   direct-ci: ci_pushed ci_finished batch_red before/after promote; pr-batch: pr_pushed pr_opened pr_checked ...; host-queue: pr_opened ...: each recovered, nothing left on the host"
 

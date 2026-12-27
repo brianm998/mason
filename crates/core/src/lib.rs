@@ -43,6 +43,7 @@ pub mod rolling;
 mod task;
 pub mod task_badge;
 pub mod task_graph;
+pub mod test_groups;
 pub mod testing_level;
 pub mod usage_text;
 

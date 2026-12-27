@@ -2255,8 +2255,78 @@ pub const AUTOCOMPACT_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// (`autocompact_window`; 0 leaves the CLI's own window).
 pub const DEFAULT_AUTOCOMPACT_WINDOW: u64 = 400_000;
 
+/// `[test_groups.<name>]` (docs/test-groups.md). No tables: `None`, the feature is off.
+pub fn parse_test_groups(
+    id: &str,
+    doc: &DocumentMut,
+) -> Result<Option<mason_core::test_groups::Groups>, String> {
+    use mason_core::test_groups::{Group, Groups, OnRed, Step};
+    let Some(item) = doc.get("test_groups") else {
+        return Ok(None);
+    };
+    let tables = item
+        .as_table_like()
+        .ok_or_else(|| format!("{id}: `test_groups` is a table of [test_groups.<name>] tables"))?;
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    let mut out = vec![];
+    for (name, item) in tables.iter() {
+        let at = format!("{id}: test_groups.{name}");
+        let t = item
+            .as_table_like()
+            .ok_or_else(|| format!("{at} must be a table"))?;
+        let mut g = Group {
+            name: name.to_string(),
+            up_to_ms: None,
+            steps: vec![],
+            on_red: OnRed::Red,
+        };
+        for (k, v) in t.iter() {
+            match k {
+                "up_to_s" => {
+                    let secs = v
+                        .as_float()
+                        .or_else(|| v.as_integer().map(|n| n as f64))
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .ok_or_else(|| format!("{at}.up_to_s must be a number of seconds"))?;
+                    g.up_to_ms = Some((secs * 1000.0).round() as u64);
+                }
+                "steps" => {
+                    let a = v
+                        .as_array()
+                        .ok_or_else(|| format!("{at}.steps must be a list"))?;
+                    for x in a.iter() {
+                        g.steps
+                            .push(x.as_str().and_then(Step::parse).ok_or_else(|| {
+                                format!("{at}.steps holds develop, testing, landing and nightly only")
+                            })?);
+                    }
+                }
+                "on_red" => {
+                    g.on_red = v
+                        .as_str()
+                        .and_then(OnRed::parse)
+                        .ok_or_else(|| format!("{at}.on_red is red or warn"))?;
+                }
+                other => {
+                    return Err(format!(
+                        "{at}: unknown key `{other}` (up_to_s, steps, on_red)"
+                    ))
+                }
+            }
+        }
+        out.push(g);
+    }
+    Groups::new(out)
+        .map(Some)
+        .map_err(|e| format!("{id}: {e}"))
+}
+
 #[derive(Clone, Debug)]
 pub struct ProjectCfg {
+    /// The project's test groups; `None` when it has none.
+    pub test_groups: Option<mason_core::test_groups::Groups>,
     pub id: String,
     pub path: PathBuf,
     pub base: String,
@@ -4589,6 +4659,7 @@ pub fn parse_project(id: &str, text: &str) -> Result<ProjectCfg, String> {
         overlay_text: text.to_string(),
         services: parse_services(id, &doc)?,
         self_cfg: parse_self(id, &doc)?,
+        test_groups: parse_test_groups(id, &doc)?,
         protect_minimal: doc
             .get("protect_minimal")
             .and_then(|v| v.as_bool())
@@ -4919,6 +4990,34 @@ mod tests {
             s.contains(&("kill_after_s", "0 (off)".to_string())),
             "{s:?}"
         );
+    }
+
+    #[test]
+    fn test_groups_are_read_in_border_order_and_bad_tables_are_refused() {
+        use mason_core::test_groups::{OnRed, Step};
+        let base = "path = \"/r\"\nbase = \"develop\"\ntest = \"t\"\n";
+        let parse = |extra: &str| {
+            parse_project("p", &format!("{base}{extra}")).map(|p| p.test_groups.clone())
+        };
+        assert_eq!(parse(""), Ok(None));
+        let slow = "[test_groups.slow]\nsteps = [\"nightly\"]\non_red = \"warn\"\n";
+        let fast = "[test_groups.fast]\nup_to_s = 0.5\nsteps = [\"develop\", \"nightly\"]\n";
+        let g = parse(&format!("{slow}{fast}")).unwrap().unwrap();
+        let f = &g.all()[0];
+        assert_eq!((f.name.as_str(), f.up_to_ms), ("fast", Some(500)));
+        assert_eq!(f.steps, [Step::Develop, Step::Nightly]);
+        assert_eq!(f.on_red, OnRed::Red);
+        assert_eq!(g.all()[1].on_red, OnRed::Warn);
+        for (tables, why) in [
+            (fast.to_string(), "has no up_to_s"),
+            (format!("{slow}[test_groups.x]\nsteps = [\"merging\"]\n"), "steps holds"),
+            (format!("{slow}speed = 1\n"), "unknown key `speed`"),
+            (format!("{slow}up_to_s = \"1\"\n"), "number of seconds"),
+            (slow.replace("\"warn\"", "\"yellow\""), "red or warn"),
+        ] {
+            let e = parse(&tables).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
     }
 
     #[test]

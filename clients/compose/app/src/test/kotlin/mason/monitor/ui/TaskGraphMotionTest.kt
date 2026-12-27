@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.monitor.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +42,8 @@ class TaskGraphMotionTest {
 
     private class Shown(initial: TaskGraphView) {
         var graph by mutableStateOf(initial)
+        var size by mutableStateOf(TaskCardSize.S)
+        var vertical by mutableStateOf(false)
         val motion = GraphMotion()
         val opened = mutableListOf<Long>()
         var density = 1f
@@ -46,7 +54,7 @@ class TaskGraphMotionTest {
         setContent {
             s.density = LocalDensity.current.density
             CompositionLocalProvider(LocalTheme provides theme, LocalMotion provides motion) {
-                TaskGraphCanvas(s.graph, motion = s.motion) { s.opened += it }
+                TaskGraphCanvas(s.graph, size = s.size, vertical = s.vertical, motion = s.motion) { s.opened += it }
             }
         }
         settle()
@@ -172,5 +180,93 @@ class TaskGraphMotionTest {
         val midway = top(2)
         finish()
         assertTrue(midway > start + 1 && midway < top(2) - 1, "$start < $midway < ${top(2)}")
+    }
+
+    private fun relaid(size: TaskCardSize, vertical: Boolean) = TaskGraphGeometry.of(before, 1.0, vertical, 1.0, size)
+
+    private fun ComposeUiTest.assertAt(g: TaskGraphGeometry, density: Float) {
+        val canvas = onNodeWithTag("graph:canvas").fetchSemanticsNode().positionInRoot
+        for (n in before.nodes) {
+            val r = g.cardRect(n)
+            assertEquals(r.minX.toFloat() * density, card(n.id).positionInRoot.x - canvas.x, 1f)
+            assertEquals(r.minY.toFloat() * density, card(n.id).positionInRoot.y - canvas.y, 1f)
+            assertEquals(r.width.toFloat() * density, card(n.id).size.width.toFloat(), 1f)
+            assertEquals(r.height.toFloat() * density, card(n.id).size.height.toFloat(), 1f)
+        }
+    }
+
+    private fun assertRelays(size: TaskCardSize, vertical: Boolean, motion: Motion = on) = runComposeUiTest {
+        val s = Shown(before)
+        show(s, motion)
+        val width = card(2).size.width
+        s.size = size
+        s.vertical = vertical
+        val end = relaid(size, vertical)
+        if (motion.move == 0) {
+            mainClock.advanceTimeByFrame()
+            assertAt(end, s.density)
+        } else {
+            settle()
+            mainClock.advanceTimeBy(MasonTokens.motionMove / 2L)
+            if (size != TaskCardSize.S) {
+                val midway = card(2).size.width
+                assertTrue(midway > width && midway < end.cardWidth * s.density, "$width < $midway")
+            }
+            finish()
+            assertAt(end, s.density)
+            assertEquals(end.edges(before), end.edges(before.edges, s.motion.rects(end)))
+        }
+    }
+
+    @Test fun biggerCardsGrowToWhereTheyBelong() = assertRelays(TaskCardSize.L, false)
+
+    @Test fun aRotatedGraphEndsWhereItBelongs() = assertRelays(TaskCardSize.S, true)
+
+    @Test fun reducedMotionResizesAndRotatesAtOnce() {
+        val reduced = Motion(enabled = true, reduced = true)
+        assertRelays(TaskCardSize.L, false, reduced)
+        assertRelays(TaskCardSize.S, true, reduced)
+    }
+
+    private val wide = TaskGraphView(nodes = (0..39).map { node(it + 1L, it) })
+
+    /** Scrolls the page to a late card, changes [change], and checks that the same slot is nearest the origin. */
+    private fun assertKeepsTheSlot(motion: Motion, change: (MonitorModel) -> Unit) = runComposeUiTest {
+        val model = MonitorModel()
+        model.taskGraph = wide
+        var density = 1f
+        setContent {
+            density = LocalDensity.current.density
+            CompositionLocalProvider(LocalTheme provides theme, LocalMotion provides motion) {
+                Box(Modifier.size(500.dp, 400.dp)) { TaskGraphPage(model) }
+            }
+        }
+        /** The slot whose card is nearest where slot 0's card sits in the unscrolled graph. */
+        fun nearest(): Int {
+            val g = TaskGraphGeometry.of(wide, 1.0, model.graphVertical, 1.0, model.graphSize)
+            val title = onNodeWithTag("graph:title-row").fetchSemanticsNode().boundsInRoot
+            return wide.nodes.minBy { n ->
+                val at = card(n.id).positionInRoot
+                if (g.vertical) abs(at.y - (title.bottom + (theme.spacing.value + g.slotOffset(0).toFloat()) * density))
+                else abs(at.x - (title.left + g.slotOffset(0).toFloat() * density))
+            }.slot
+        }
+        onNodeWithTag("graph:card:21").performScrollTo()
+        waitForIdle()
+        val before = nearest()
+        assertTrue(before > 0)
+        change(model)
+        waitForIdle()
+        assertEquals(before, nearest())
+    }
+
+    @Test fun rotatingKeepsTheSlotAtTheOrigin() {
+        assertKeepsTheSlot(on) { it.toggleGraphOrientation() }
+        assertKeepsTheSlot(Motion()) { it.toggleGraphOrientation() }
+    }
+
+    @Test fun resizingKeepsTheSlotAtTheOrigin() {
+        assertKeepsTheSlot(on) { it.stepTaskCardSize("graph", true, MonitorModel.KEY_GRAPH_SCALE, TaskCardSize.S, false) }
+        assertKeepsTheSlot(Motion()) { it.stepTaskCardSize("graph", false, MonitorModel.KEY_GRAPH_SCALE, TaskCardSize.S, false) }
     }
 }

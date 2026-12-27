@@ -299,7 +299,7 @@ pub fn spawn_host_within(o: &SpawnOptions, limit: Duration) -> io::Result<HostIn
     let mut warned = false;
     let result = loop {
         if let Ok(info) = HostInfo::read(&dir) {
-            if info.sock.exists() {
+            if info.sock.symlink_metadata().is_ok() {
                 break Ok(info);
             }
         }

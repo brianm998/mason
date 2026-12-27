@@ -1068,7 +1068,7 @@ fn run_session(
         crate::usage::record_snapshot(d, &p.account, u);
     }
     // The session counts toward the task's budget (task 2416), and a limit holds the account.
-    if let StepEnd::Hold(reason) = &report.end {
+    if let Some(reason) = report.hold() {
         sess.ended_hold(d, reason);
     }
     sess.record(

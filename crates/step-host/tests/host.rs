@@ -9,8 +9,8 @@ use mason_step_host::launcher::{
 };
 use mason_step_host::protocol::{self, Frame};
 use mason_step_host::registry::{
-    lost_report, pid_alive, proc_pgid, proc_start, read_kv, reap_dir, reap_verified, write_kv,
-    ExitRecord, HostInfo, HostState, Registry,
+    lost_report, pid_alive, proc_pgid, proc_start, read_journal, read_kv, reap_dir, reap_verified,
+    write_kv, ExitRecord, HostInfo, HostState, Registry,
 };
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -73,6 +73,30 @@ fn output_and_exit_status_come_back_with_stderr_merged() {
     let (bytes, rec, _) = drain(&mut connect(&info.sock), 0);
     assert_eq!(String::from_utf8(bytes).unwrap(), "out\nerr\n");
     assert_eq!((rec.code, rec.signal, rec.output_len), (3, 0, 8));
+}
+
+#[test]
+fn output_after_the_recorded_exit_does_not_spoil_the_result() {
+    let (d, r) = root();
+    let go = d.path().join("go");
+    // A grandchild keeps the output open and prints once told to.
+    let script = format!(
+        "echo first; (n=0; while [ ! -e '{}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); \
+         done; echo late) & exit 0",
+        go.display()
+    );
+    spawn_host(&opts(&r, "a", &script)).unwrap();
+    let dir = r.join("a");
+    wait_until("the exit record", || ExitRecord::read(&dir).is_ok());
+    assert_eq!(ExitRecord::read(&dir).unwrap().output_len, 6);
+    std::fs::write(&go, "").unwrap();
+    wait_until("the late line", || {
+        read_journal(&dir, 0, 64).unwrap().len() > 6
+    });
+    let (received, exit) = (d.path().join("received"), d.path().join("exit"));
+    let rec = collect_to_file(&dir, &received, &exit).unwrap();
+    assert_eq!(rec.output_len, 6);
+    assert_eq!(std::fs::read_to_string(received).unwrap(), "first\n");
 }
 
 #[test]

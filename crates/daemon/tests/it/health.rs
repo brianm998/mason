@@ -442,6 +442,29 @@ fn a_busy_task_is_stuck_long_and_the_prompt_names_the_restart() {
 }
 
 #[test]
+fn a_task_that_sat_through_a_downtime_is_not_stuck_long() {
+    let (_s, d, t, _g) = world(submit(json!({
+        "summary": "long", "false_alarm": {"finding": "stuck:long", "why": "x"}
+    })));
+    let entered = d.world().unwrap().tasks[&t].state_entered_at.0;
+    let now = entered + 12 * H;
+    let long = format!("stuck:long:{}", t.0);
+    let (_x, findings) = health::report(&d, now);
+    assert!(findings.iter().any(|f| f.key == long), "{findings:?}");
+    // masond ran for the first and the last ten minutes only.
+    let (from, to) = (entered + H / 6, now - H / 6);
+    std::fs::write(
+        d.cfg.data_dir.join("downtime.log"),
+        format!("{from} {to} 0\n"),
+    )
+    .unwrap();
+    let (x, findings) = health::report(&d, now);
+    let fact = x.tasks.iter().find(|f| f.id == t.0).unwrap();
+    assert_eq!(fact.in_state_ms, H / 3, "{fact:?}");
+    assert!(!findings.iter().any(|f| f.key == long), "{findings:?}");
+}
+
+#[test]
 fn health_facts_total_a_steps_capacity_waits_from_the_log() {
     let (_s, d, t, _g) = world(submit(json!({
         "summary": "long", "false_alarm": {"finding": "stuck:long", "why": "x"}

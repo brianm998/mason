@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! A runtime is healthy only after it serves, and a rollback does not undo itself (#2382).
-//! c2 is a build whose daemon fails before the store opens; run with `--healthy-after-ms 0`
+//! c2 is a build whose daemon fails to open the store; run with `--healthy-after-ms 0`
 //! the old sleeping timer would still have marked it healthy.
 
 #![cfg(unix)]
@@ -66,11 +66,11 @@ fn boots(s: &Scratch) -> String {
 #[test]
 fn a_build_that_fails_before_the_store_opens_is_never_healthy_and_never_comes_back() {
     let s = Scratch::new("true", json!({"steps": {}}));
-    // A configuration directory whose project file does not parse: `load_projects` fails
-    // before the store is opened.
-    let bad = s.root.path().join("badcfg");
-    std::fs::create_dir_all(bad.join("projects")).unwrap();
-    std::fs::write(bad.join("projects/broken.toml"), "this is [[ not toml").unwrap();
+    // A data directory whose `store.db` is no database: the store cannot be opened. (A
+    // configuration that does not parse is a refusal, not a crash.)
+    let bad = s.root.path().join("baddata");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join("store.db"), "not a database\n".repeat(100)).unwrap();
     let bad_path = bad.display().to_string();
     let src = source(
         &s,
@@ -97,9 +97,11 @@ fn a_build_that_fails_before_the_store_opens_is_never_healthy_and_never_comes_ba
     });
     assert_eq!(v["running"], c1.as_str(), "{v:#}");
     assert!((3..=4).contains(&tries), "started {tries} times");
-    assert!(boots(&s)
-        .lines()
-        .all(|l| !l.contains(&format!("{c2} healthy"))));
+    // Nor in the log of the data directory c2 ran on.
+    let theirs = std::fs::read_to_string(bad.join("runtimes/boots.log")).unwrap_or_default();
+    for log in [boots(&s), theirs] {
+        assert!(log.lines().all(|l| !l.contains(&format!("{c2} healthy"))));
+    }
     let prev = std::fs::read_to_string(s.data_dir.join("runtimes/previous")).unwrap_or_default();
     assert!(!prev.contains(&c2), "previous names the bad build: {prev}");
     assert_eq!(v["rollback_rule"], "short", "{v:#}");

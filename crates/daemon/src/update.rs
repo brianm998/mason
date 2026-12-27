@@ -332,6 +332,21 @@ impl Runtimes {
         atomic_write(&self.root.join("current"), sha)
     }
 
+    /// Write `current` and `previous` as given; `None` removes the file.
+    fn put_pointers(&self, current: Option<&str>, previous: Option<&str>) -> std::io::Result<()> {
+        for (name, sha) in [("current", current), ("previous", previous)] {
+            let path = self.root.join(name);
+            match sha {
+                Some(sha) => atomic_write(&path, sha)?,
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                },
+            }
+        }
+        Ok(())
+    }
+
     /// A rollback: `to` becomes the runtime that starts and `previous` is left alone (it is
     /// cleared when it names `to`), so it never names the build just rolled back from (#2382).
     pub fn roll_back_to(&self, to: &str) -> std::io::Result<()> {
@@ -1361,6 +1376,7 @@ pub fn selftest(
     rt: &Runtimes,
     sha: &str,
     db_copy: &Path,
+    config_dir: &Path,
     limit: std::time::Duration,
 ) -> Result<String, String> {
     let out_path = db_copy.with_extension("selftest-output.txt");
@@ -1374,6 +1390,8 @@ pub fn selftest(
     let mut child = Command::new(rt.masond(sha))
         .args(["selftest", "--db"])
         .arg(db_copy)
+        .arg("--config-dir")
+        .arg(config_dir)
         .stdout(file)
         .stderr(file2)
         .spawn()
@@ -1918,9 +1936,11 @@ pub fn decide(
     }
 }
 
-/// Put the live database aside and a backup in its place (#2376). The live files (`-wal` and
-/// `-shm` with them) are moved, never deleted, to `<backups>/stranded-<now>.db`. Returns the
-/// stranded file and the last event sequence of it and of the restored copy.
+/// Put the live database aside and a backup in its place (#2376). The backup is first copied
+/// to `<db>.restoring`, synced and opened, so a copy that fails leaves the live database where it
+/// was. Then the live files (`-wal` and `-shm` with them) are moved, never deleted, to
+/// `<backups>/stranded-<now>.db` and the copy is renamed into place; a failure there puts them
+/// back. Returns the stranded file and the last event sequence of it and of the restored copy.
 pub fn restore_database(
     db: &Path,
     backup: &Path,
@@ -1930,21 +1950,115 @@ pub fn restore_database(
     std::fs::create_dir_all(backups).map_err(|e| e.to_string())?;
     let stranded = backups.join(format!("stranded-{now_ms}.db"));
     let lost = last_seq_of(db);
-    let name = |p: &Path, ext: &str| {
-        let mut o = p.as_os_str().to_os_string();
-        o.push(ext);
-        PathBuf::from(o)
-    };
-    for ext in ["", "-wal", "-shm"] {
-        let from = name(db, ext);
-        if from.exists() {
-            std::fs::rename(&from, name(&stranded, ext))
-                .map_err(|e| format!("cannot move {} aside: {e}", from.display()))?;
-        }
+    let tmp = with_suffix(db, ".restoring");
+    let kept = copy_and_check(backup, &tmp)
+        .map_err(|e| format!("cannot copy {} into place: {e}", backup.display()))
+        .and_then(|kept| {
+            swap_in(db, &tmp, &stranded)?;
+            Ok(kept)
+        });
+    // Gone already when it was renamed into place.
+    let _ = std::fs::remove_file(&tmp);
+    Ok((stranded, lost, kept?))
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut o = p.as_os_str().to_os_string();
+    o.push(suffix);
+    PathBuf::from(o)
+}
+
+fn sync_file(p: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).open(p)?.sync_all()
+}
+
+/// Copy `backup` to `tmp`, sync it and open it. Returns its last event sequence.
+fn copy_and_check(backup: &Path, tmp: &Path) -> Result<u64, String> {
+    let _ = std::fs::remove_file(tmp);
+    std::fs::copy(backup, tmp).map_err(|e| e.to_string())?;
+    sync_file(tmp).map_err(|e| e.to_string())?;
+    let seq = mason_store::db_last_seq(tmp).map_err(|e| format!("the copy does not open: {e}"));
+    // What opening a database in WAL mode leaves beside it.
+    for ext in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(with_suffix(tmp, ext));
     }
-    std::fs::copy(backup, db)
-        .map_err(|e| format!("cannot copy {} into place: {e}", backup.display()))?;
-    Ok((stranded, lost, last_seq_of(db)))
+    seq
+}
+
+/// Move the live files to `stranded` and `tmp` to `db`; on any failure, put them back.
+fn swap_in(db: &Path, tmp: &Path, stranded: &Path) -> Result<(), String> {
+    let mut moved = vec![];
+    let done = (|| {
+        for ext in ["", "-wal", "-shm"] {
+            let from = with_suffix(db, ext);
+            if from.exists() {
+                let to = with_suffix(stranded, ext);
+                move_file(&from, &to, &|a, b| std::fs::rename(a, b))
+                    .map_err(|e| format!("cannot move {} aside: {e}", from.display()))?;
+                moved.push((from, to));
+            }
+        }
+        std::fs::rename(tmp, db)
+            .map_err(|e| format!("cannot move {} into place: {e}", tmp.display()))
+    })();
+    done.map_err(|mut why| {
+        for (from, to) in moved.iter().rev() {
+            if let Err(e) = move_file(to, from, &|a, b| std::fs::rename(a, b)) {
+                why.push_str(&format!(
+                    "; {} could not be put back and is at {}: {e}",
+                    from.display(),
+                    to.display()
+                ));
+            }
+        }
+        why
+    })
+}
+
+/// Rename `from` to `to`, or copy it there when they are on different volumes. `from` goes
+/// only once the copy is synced, and a failed copy leaves no part of `to`. `rename` is a seam
+/// for the test.
+fn move_file(
+    from: &Path,
+    to: &Path,
+    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        other => return other,
+    }
+    std::fs::copy(from, to)
+        .and_then(|_| sync_file(to))
+        .and_then(|()| std::fs::remove_file(from))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(to);
+        })
+}
+
+/// Why a start must not go on to create an empty store (#3996): there is no database at `db`,
+/// yet `rt` holds a database set aside or a pre-takeover backup. `None` when there is a database
+/// or nothing that says there was one.
+pub fn missing_database(db: &Path, rt: &Runtimes) -> Option<String> {
+    if !matches!(db.try_exists(), Ok(false)) {
+        return None;
+    }
+    let dir = rt.backups_dir();
+    let mut left: Vec<String> = rt
+        .backup_files()
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| (n.starts_with("stranded-") || n.starts_with("store-")) && n.ends_with(".db"))
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    left.sort();
+    Some(format!(
+        "there is no database at {}, but {} holds {}; not starting with an empty one. Copy one of them to that path (removing any -wal and -shm files beside it first), or move them out of that directory to start afresh",
+        db.display(),
+        dir.display(),
+        left.join(", ")
+    ))
 }
 
 fn last_seq_of(db: &Path) -> u64 {
@@ -2222,7 +2336,8 @@ fn run_as(d: &Arc<Daemon>, req: &Request, holding: Option<&str>) -> Result<Strin
                 .map_err(|e| format!("could not back up the database: {e}"))?;
             std::fs::copy(&backup, &copy).map_err(|e| e.to_string())?;
         }
-        let said = selftest(&rt, &target, &copy, std::time::Duration::from_secs(600));
+        let limit = std::time::Duration::from_secs(600);
+        let said = selftest(&rt, &target, &copy, &d.cfg.config_dir, limit);
         let _ = std::fs::remove_file(&copy);
         // Keep the output file when the self-test failed: the error names it.
         if said.is_ok() {
@@ -3904,6 +4019,42 @@ pub fn syspolicyd_refusal(held: bool, reading: Option<(u32, u32, Option<u64>)>) 
     }
 }
 
+/// What a takeover writes before it execs `sha` (`current`, `previous`, a `start` in
+/// `boots.log`), and how to take it back when the exec fails (#3996).
+struct TakeoverRecord {
+    rt: Runtimes,
+    sha: String,
+    current: Option<String>,
+    previous: Option<String>,
+}
+
+impl TakeoverRecord {
+    /// Make `sha` current. The `start` is recorded by [`Self::start`].
+    fn set(rt: &Runtimes, sha: &str) -> std::io::Result<TakeoverRecord> {
+        let was = TakeoverRecord {
+            rt: Runtimes {
+                root: rt.root.clone(),
+            },
+            sha: sha.to_string(),
+            current: rt.current(),
+            previous: rt.previous(),
+        };
+        rt.set_current(sha)?;
+        Ok(was)
+    }
+
+    fn start(&self, at_ms: u64) {
+        Boots::new(&self.rt).record(at_ms, &self.sha, "start");
+    }
+
+    /// The exec failed: both pointers as they were, and the start closed, so it is no crash.
+    fn undo(&self, at_ms: u64) -> std::io::Result<()> {
+        Boots::new(&self.rt).record(at_ms, &self.sha, "refused");
+        self.rt
+            .put_pointers(self.current.as_deref(), self.previous.as_deref())
+    }
+}
+
 /// Replace this process with the new runtime, keeping its pid. The step hosts
 /// are other processes and do not notice; the new daemon finds them as it
 /// would after any restart. Only returns if the exec fails.
@@ -3920,11 +4071,12 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
     // The bundle is built and signed first (it takes a while), and swapped in only once nothing
     // more can start from the old one: just before the exec.
     let staged = crate::stable_app::stage(&d.cfg, &rt, sha);
-    if let Err(e) = rt.set_current(sha) {
-        return fail(d, format!("could not record the new runtime: {e}"));
-    }
+    let record = match TakeoverRecord::set(&rt, sha) {
+        Ok(r) => r,
+        Err(e) => return fail(d, format!("could not record the new runtime: {e}")),
+    };
     let started_ms = now_ms();
-    Boots::new(&rt).record(started_ms, sha, "start");
+    record.start(started_ms);
     // Let an event being appended finish; nothing is half-written when we go.
     d.quiesce();
     crate::takeover_cost::exec(d, sha);
@@ -3974,10 +4126,11 @@ pub fn take_over(d: &Arc<Daemon>, sha: &str) -> String {
         s.revert();
     }
     let _ = d.store.add_health("cancelled", "", None, sha, now_ms());
-    if let Some(prev) = d.cfg.runtime_sha.as_deref() {
-        let _ = rt.set_current(prev);
+    let mut why = format!("could not start the new runtime: {err}");
+    if let Err(e) = record.undo(now_ms()) {
+        why.push_str(&format!("; the record of the runtime could not be put back: {e}"));
     }
-    fail(d, format!("could not start the new runtime: {err}"))
+    fail(d, why)
 }
 
 #[cfg(test)]
@@ -4307,6 +4460,60 @@ mod tests {
         assert!(stranded.ends_with("stranded-42.db") && stranded.is_file());
         assert_eq!(last_seq_of(&live), 3);
         assert_eq!(last_seq_of(&stranded), 5);
+    }
+
+    #[test]
+    fn a_restore_whose_copy_fails_leaves_the_live_database_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let live = d.path().join("mason.db");
+        let c = rusqlite::Connection::open(&live).unwrap();
+        c.execute_batch(
+            "CREATE TABLE events (seq INTEGER PRIMARY KEY, kind TEXT);
+             INSERT INTO events(kind) VALUES ('tick');",
+        )
+        .unwrap();
+        drop(c);
+        let backups = d.path().join("backups");
+        let garbage = d.path().join("garbage.db");
+        std::fs::write(&garbage, "not a database, however long it is".repeat(100)).unwrap();
+        // A copy that fails, and one that does not open.
+        for backup in [d.path().join("gone.db"), garbage] {
+            let err = restore_database(&live, &backup, &backups, 42).unwrap_err();
+            assert!(err.contains("cannot copy"), "{err}");
+            assert_eq!(last_seq_of(&live), 1);
+            assert!(!with_suffix(&live, ".restoring").exists());
+            assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn a_move_to_another_volume_copies_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("a"), d.path().join("b"));
+        std::fs::write(&from, "live").unwrap();
+        let other = |_: &Path, _: &Path| Err(std::io::ErrorKind::CrossesDevices.into());
+        move_file(&from, &to, &other).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "live");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_exec_keeps_the_previous_runtime_and_leaves_no_open_start() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = Runtimes::new(d.path());
+        rt.set_current("older").unwrap();
+        rt.set_current("old").unwrap();
+        let record = TakeoverRecord::set(&rt, "new").unwrap();
+        record.start(1);
+        let err = mason_platform::process::replace_process(&mut Command::new("/no/such/program"));
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        record.undo(2).unwrap();
+        assert_eq!(rt.current().as_deref(), Some("old"));
+        assert_eq!(rt.previous().as_deref(), Some("older"));
+        let log = Boots::new(&rt).all();
+        assert_eq!(crashes_in(&log, "new", 3, CRASH_WINDOW_MS), 0);
+        assert_eq!(unclean_in(&log, "new", 3, LONG_CRASH_WINDOW_MS), 0);
     }
 
     /// The copy starts out Apple-signed and ends ad-hoc signed, so the test never
@@ -5746,7 +5953,7 @@ mod tests {
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let db = d.path().join("copy.db");
         // The limit is only a hang guard: the assertion is on the text.
-        let err = selftest(&rt, "abc", &db, Duration::from_secs(120)).unwrap_err();
+        let err = selftest(&rt, "abc", &db, d.path(), Duration::from_secs(120)).unwrap_err();
         assert!(err.starts_with("the self-test failed"), "{err:.200}");
         assert!(err.contains("first line says why"));
         assert!(err.contains("copy.selftest-output.txt"));

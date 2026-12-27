@@ -2241,3 +2241,119 @@ fn published_world_includes_an_append_that_returned() {
     s.append(ev(2, file(1, "t"))).unwrap();
     assert_eq!(s.world().unwrap().tasks.len(), 1);
 }
+
+#[test]
+fn test_means_leave_out_wait_hosts_and_groups_follow_a_rename() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    let t = |ms| vec![("a".to_string(), ms)];
+    s.record_test_times("p", "cargo", "local", &t(10), 1)
+        .unwrap();
+    s.record_test_times("p", "cargo", "github", &t(20), 2)
+        .unwrap();
+    s.record_test_times("p", "cargo", "local", &t(60), 3)
+        .unwrap();
+    s.record_test_times("p", "cargo", "wait:local", &t(9_000), 4)
+        .unwrap();
+    // The mean of the three runs, not their median.
+    assert_eq!(
+        s.test_means("p", "cargo").unwrap(),
+        [("a".to_string(), 30.0, 3)]
+    );
+    assert_eq!(s.timed_suites("p").unwrap(), ["cargo"]);
+    let row = |test: &str, mean_ms| mason_store::TestGroupRow {
+        suite: "cargo".into(),
+        test: test.into(),
+        group: "fast".into(),
+        mean_ms,
+        since_ms: 5,
+        seen_ms: 6,
+    };
+    s.write_test_groups(
+        "p",
+        "cargo",
+        vec![row("a", Some(30.0)), row("b", None)],
+        vec![],
+    )
+    .unwrap();
+    s.set_test_group_borders("p", "fast;").unwrap();
+    s.rename_project("p", "q").unwrap();
+    assert_eq!(s.test_group_borders("q").unwrap().as_deref(), Some("fast;"));
+    s.write_test_groups("q", "cargo", vec![], vec!["b".into()])
+        .unwrap();
+    assert_eq!(
+        s.test_group_rows("q", Some("cargo")).unwrap(),
+        [row("a", Some(30.0))]
+    );
+    s.clear_test_groups("q").unwrap();
+    assert!(s.test_group_rows("q", None).unwrap().is_empty());
+    assert_eq!(s.test_group_borders("q").unwrap(), None);
+}
+
+#[test]
+fn a_test_mean_counts_only_the_rows_near_its_newest_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path().join("db")).unwrap();
+    const DAY: u64 = 86_400_000;
+    let put = |host: &str, test: &str, ms: u64, at: u64| {
+        s.record_test_times("p", "cargo", host, &[(test.to_string(), ms)], at)
+            .unwrap();
+    };
+    // An old host's times no longer hold the test where they put it.
+    put("gone", "a", 60_000, DAY);
+    put("here", "a", 100, 40 * DAY);
+    // A test last run long ago keeps its own times, and rows within 14 days are averaged.
+    put("here", "b", 200, 2 * DAY);
+    put("other", "b", 400, DAY);
+    let means = s.test_means("p", "cargo").unwrap();
+    assert_eq!(
+        means,
+        [
+            ("a".to_string(), 100.0, 40 * DAY),
+            ("b".to_string(), 300.0, 2 * DAY)
+        ]
+    );
+}
+
+#[test]
+fn an_interactive_read_finishes_while_every_shared_connection_is_held() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    register(&s);
+    let held = s.hold_shared_readers();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            mason_store::mark_thread_interactive();
+            let _ = tx.send(s.last_seq().unwrap());
+        });
+        // The bound only turns a read that never ends into a failure.
+        let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+        // Released before the assert, so that a stuck reader can end and the scope close.
+        drop(held);
+        assert_eq!(got.expect("the read waited for a shared connection"), 1);
+    });
+}
+
+#[test]
+fn a_background_read_never_takes_a_reserved_connection() {
+    let (_d, p) = db();
+    let s = Store::open(&p).unwrap();
+    register(&s);
+    let held = s.hold_shared_readers();
+    std::thread::scope(|scope| {
+        let read = scope.spawn(|| s.last_seq().unwrap());
+        // Until it is seen waiting, or has wrongly read.
+        while s.reader_stats().shared.waiting == 0 && !read.is_finished() {
+            std::thread::yield_now();
+        }
+        let stats = s.reader_stats();
+        let finished = read.is_finished();
+        drop(held);
+        assert!(!finished, "it read while every shared connection was held");
+        assert_eq!(stats.reserved.in_use, 0, "{stats:?}");
+        assert_eq!(stats.shared.in_use, stats.shared.connections, "{stats:?}");
+        assert_eq!(read.join().unwrap(), 1);
+    });
+    assert_eq!(s.reader_stats().shared.in_use, 0);
+}

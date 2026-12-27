@@ -167,6 +167,31 @@ pub fn render(steps: &str) -> String {
     TEMPLATE.replacen(MARK, steps.trim_end_matches('\n'), 1)
 }
 
+/// A `mason remote` subcommand: the one list the early check and the dispatch both read.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sub {
+    Setup,
+    Mode,
+    On,
+    Off,
+    Status,
+    Runs,
+}
+
+impl Sub {
+    pub fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "setup" => Self::Setup,
+            "mode" => Self::Mode,
+            "on" => Self::On,
+            "off" => Self::Off,
+            "status" => Self::Status,
+            "runs" => Self::Runs,
+            _ => return None,
+        })
+    }
+}
+
 /// Every `mason remote` subcommand, for the unknown-subcommand errors.
 pub const COMMANDS: &str =
     "the remote commands are `setup`, `mode`, `on`, `off`, `status` and `runs`";

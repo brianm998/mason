@@ -121,6 +121,7 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
                     .collect::<Vec<_>>(),
                 "event_loop_stalls": stalls,
                 "pools": {"blocking": d2.pool.stats(), "views": d2.view_pool.stats()},
+                "readers": readers_json(d2.store.reader_stats()),
                 "worst_stall_ms": worst,
                 "bugs": d2.store.bugs().map_or(0, |b| b.len()),
                 "thread_panics": d2.store.bugs().map_or(json!(0), |b| {
@@ -174,6 +175,14 @@ async fn status(Shared(d): Shared<Arc<Daemon>>) -> Res {
         .await
         .map_err(pool_err)??;
     Ok(Json(v))
+}
+
+/// The store's two sets of read connections, for `mason status`.
+fn readers_json(s: mason_store::ReaderStats) -> Value {
+    let set = |x: mason_store::ReaderSet| {
+        json!({"connections": x.connections, "in_use": x.in_use, "waiting": x.waiting})
+    };
+    json!({"shared": set(s.shared), "reserved": set(s.reserved)})
 }
 
 /// What each project's agent resolves to in this daemon's environment (`mason doctor`).
@@ -299,7 +308,7 @@ async fn report(Shared(d): Shared<Arc<Daemon>>, Query(q): Query<HashMap<String, 
 async fn cpu_usage(Shared(d): Shared<Arc<Daemon>>) -> Res {
     let d2 = d.clone();
     let v = d
-        .pool
+        .view_pool
         .run(move || {
             let w = d2.world().map_err(store_err)?;
             let u = crate::views::Ctx::new(&d2, &w).cpu_usage();
