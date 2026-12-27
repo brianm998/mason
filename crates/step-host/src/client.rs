@@ -212,6 +212,7 @@ pub fn stop_or_reap(dir: &Path, grace_ms: u32, who: &str) -> bool {
     for k in 0..STOP_TRIES {
         if let Ok(mut c) = HostClient::connect(&sock, protocol::PREVIOUS, protocol::CURRENT, who) {
             if c.stop(grace_ms).is_ok() {
+                registry::note_stop(dir, who, "sent to the host");
                 return true;
             }
         }
@@ -221,6 +222,7 @@ pub fn stop_or_reap(dir: &Path, grace_ms: u32, who: &str) -> bool {
         }
         std::thread::sleep(STOP_PAUSE);
     }
+    registry::note_stop(dir, who, "the host did not answer; reaping it");
     registry::reap_dir_by(dir, who);
     false
 }

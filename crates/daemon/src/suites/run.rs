@@ -46,9 +46,74 @@ pub(super) fn ran_clean(ran: &Ran) -> bool {
 
 /// A failed case the result parser adds itself (a world held, a world slot leaked): it is no
 /// test of the suite, so no `rerun` filter or base run can select it. It is judged from the run
-/// that produced it.
+/// that produced it, except that a hang follows its test ([`hangs_cleared`]).
 pub(super) fn is_synthetic_case(name: &str) -> bool {
     name.starts_with("world_slot_hung::") || name.starts_with("world_slot_leak::")
+}
+
+/// The test a `world_slot_hung::<test>` case names.
+pub(super) fn hang_of(case: &str) -> Option<&str> {
+    case.strip_prefix("world_slot_hung::")
+}
+
+/// The hang cases of `failures` whose test takes them off the red (#4144): the test was one of
+/// the `rerun_names`, it is among the `passed` of that rerun (it really ran to a pass, so a
+/// rerun cut short clears nothing), and neither it nor its hang is in `again`, what the rerun
+/// still found failing. A leak is never cleared.
+pub(super) fn hangs_cleared(
+    failures: &[String],
+    rerun_names: &[String],
+    passed: &[String],
+    again: &[String],
+) -> Vec<String> {
+    failures
+        .iter()
+        .filter(|f| {
+            hang_of(f).is_some_and(|t| {
+                let is = |n: &String| n == t;
+                rerun_names.iter().any(is)
+                    && passed.iter().any(is)
+                    && !again.iter().any(is)
+                    && !again.contains(f)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// `again` without the `cleared` hangs. A hang whose test is in `own_selected` (the change's
+/// own test, which then failed a further rerun) stays.
+pub(super) fn without_cleared_hangs(
+    mut again: Vec<String>,
+    cleared: &[String],
+    own_selected: &[String],
+) -> Vec<String> {
+    again.retain(|n| {
+        !cleared.contains(n)
+            || hang_of(n).is_some_and(|t| own_selected.iter().any(|o| o == t))
+    });
+    again
+}
+
+/// The flaky names as the flake log and auto-quarantine count them, each once: a hang counts
+/// against the test that hung. With them, the tests that had hung.
+pub(super) fn flake_names(flaky: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (mut names, mut hung) = (Vec::<String>::new(), Vec::<String>::new());
+    for f in flaky {
+        let name = match hang_of(&f) {
+            Some(t) => {
+                if !hung.iter().any(|h| h == t) {
+                    hung.push(t.to_string());
+                }
+                t.to_string()
+            }
+            None => f,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    (names, hung)
 }
 
 /// The note for a red whose failing names no rerun can select, with the first lines of the
@@ -2593,6 +2658,7 @@ pub(super) fn rerun_failing(
     failures: &[String],
     attempt: u32,
     dev: Option<&Dev>,
+    passed: &mut Vec<String>,
 ) -> Rerun {
     let cmd = crate::jobs::pty_wrap(
         suite.pty,
@@ -2634,7 +2700,19 @@ pub(super) fn rerun_failing(
         None => format!("{}-r{}-{}", who.id_prefix, now_ms(), suite.name),
     };
     note_attempt(who, "r", &suite.name, &id, &want);
-    let still = match run_tests_alone_in(who, suite, cwd, failures, &id, false, dev, None) {
+    let mut report = crate::batch_red_tests::Report::default();
+    let ran = run_tests_alone_in(
+        who,
+        suite,
+        cwd,
+        failures,
+        &id,
+        false,
+        dev,
+        Some(&mut report),
+    );
+    passed.extend(report.passes.remove(&suite.name).unwrap_or_default());
+    let still = match ran {
         Rerun::Ran(v) => v,
         other => return other,
     };

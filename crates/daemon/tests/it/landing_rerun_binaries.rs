@@ -170,3 +170,51 @@ fn a_flaky_binary_is_confirmed_by_its_own_rerun_and_the_batch_lands() {
         "{log}"
     );
 }
+
+/// The first run of `beta::flaky` hangs: the watchdog kills it and the parser marks the hang.
+/// Its rerun passes.
+const HANGING_CARGO: &str = r#"
+echo "$*" >> "$(cat calls.path)"
+for a in "$@"; do
+  if [ "$a" = --exact ]; then
+    echo "test beta::flaky ... ok"
+    exit 0
+  fi
+done
+echo "test alpha::one ... ok"
+echo "mason-world-hung 600000 beta::flaky killed after 600 s"
+echo "test beta::flaky ... FAILED"
+echo "test result: FAILED. 1 passed; 1 failed"
+exit 101
+"#;
+
+/// #4144: a hang whose test passes on its rerun is not red, and counts as a flake of the test.
+#[test]
+fn a_hang_whose_test_passes_on_its_rerun_lands_the_batch_as_its_flake() {
+    let scratch = tempfile::tempdir().unwrap();
+    let calls = scratch.path().join("calls");
+    let calls_path = format!("{}\n", calls.display());
+    let w = world_full(
+        LANDING,
+        &|_| String::new(),
+        &[
+            (".mason/mason.toml", DEFINITION),
+            ("fakecargo.sh", HANGING_CARGO),
+            ("calls.path", &calls_path),
+        ],
+        "true",
+        false,
+    );
+    let a = w.task("first", &[("b/one.txt", "1")]);
+    crate::support::wait_for("the task to land", 150, || w.landed(a));
+    let flaky: Vec<String> =
+        w.d.store
+            .flaky_since(0)
+            .unwrap()
+            .into_iter()
+            .map(|(_, test, _)| test)
+            .collect();
+    assert_eq!(flaky, ["beta::flaky"]);
+    let log = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
+}
