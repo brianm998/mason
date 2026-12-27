@@ -34,14 +34,18 @@ class MonitorConnection(
     constructor(model: MonitorModel, port: Int) : this(model, { DaemonInfo(port) })
 
     @Volatile private var socket: MonitorSocket? = null
+    /** The socket whose greeting is out: null until then and once it closes. [write] uses no other. */
+    @Volatile private var greetedSocket: MonitorSocket? = null
     @Volatile private var running = false
     @Volatile private var lastRefusal: Int? = null
     private var nextId = 1
     private var pings = 0L
 
     init {
-        model.sender = ::send
+        model.sender = { send(it) }
+        model.deliver = ::send
         model.subscribe = ::sendSubscription
+        model.chatLinkDown = true  // until the first welcome
     }
 
     fun start() {
@@ -94,17 +98,18 @@ class MonitorConnection(
         // Nothing but the hello may be first on the socket: OkHttp queues a send made before the
         // open, so a ping from the loop would reach the daemon ahead of the hello.
         val greeted = java.util.concurrent.atomic.AtomicBoolean(false)
-        fun say(m: ClientMessage) { mine.get()?.send(Codec.encode(m)) }
+        fun say(m: ClientMessage): Boolean = mine.get()?.send(Codec.encode(m)) ?: false
         val events = object : SocketEvents {
             override fun onOpen() {
                 ready.await()  // the session's socket is registered before the hello goes out
-                say(ClientMessage(hello = Hello(
+                val hello = say(ClientMessage(hello = Hello(
                     protocol = 2,
                     last_seq = model.lastSeq,
                     client = "mason-monitor-compose",
                     client_version = model.ownVersion,
                     actor = model.identity,
                 )))
+                if (hello) greetedSocket = mine.get()
                 greeted.set(true)
             }
 
@@ -122,7 +127,10 @@ class MonitorConnection(
                 }
             }
 
-            override fun onClosed() { closed.countDown() }
+            override fun onClosed() {
+                if (greetedSocket === mine.get()) greetedSocket = null
+                closed.countDown()
+            }
         }
         val s = factory.open(info, events)
         mine.set(s)
@@ -142,11 +150,13 @@ class MonitorConnection(
             if (quiet > timing.stallAfterSeconds) break  // a stall: show reconnecting
         }
         lastRefusal = s.refusal
+        greetedSocket = null
         s.close()
         return welcomed.get()
     }
 
-    /** Which views to keep sending, given the page being shown. */
+    /** Which views to keep sending, given the page being shown. Refused before the greeting, which
+     *  loses nothing: the welcome sends the subscription as the model then stands. */
     fun sendSubscription() {
         write(subscriptionMessage())
     }
@@ -194,11 +204,9 @@ class MonitorConnection(
     }
     }
 
-    private fun send(c: Command) {
+    private fun send(c: Command): Boolean =
         write(ClientMessage(command = if (c.id.isEmpty()) c.copy(id = "m${nextId++}") else c))
-    }
 
-    private fun write(m: ClientMessage) {
-        socket?.send(Codec.encode(m))
-    }
+    /** True when the message was handed to a greeted socket; a send ahead of the greeting ends the connection. */
+    private fun write(m: ClientMessage): Boolean = greetedSocket?.send(Codec.encode(m)) ?: false
 }

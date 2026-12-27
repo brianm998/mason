@@ -408,6 +408,12 @@ data class ChatComposer(
     /** The turn ended: the next queued message to send, if any. */
     fun turnEnded(): Step = if (queued.isEmpty()) Step(this) else Step(copy(queued = queued.drop(1)), queued.first().text, queued.first().answers)
 
+    /** A message that waits: the link is down, or the open session is being fetched again. */
+    fun enqueue(text: String, answers: Long? = null): ChatComposer = copy(queued = queued + Queued(nextId, text, answers), nextId = nextId + 1)
+
+    /** Text that was not delivered, ahead of whatever was typed since. */
+    fun putBack(text: String): ChatComposer = copy(draft = if (draft.isBlank()) text else "$text\n$draft", unfenced = null, historyIndex = null, recalled = null)
+
     fun removeQueued(id: Long): ChatComposer = copy(queued = queued.filter { it.id != id })
     fun clearQueue(): ChatComposer = copy(queued = emptyList())
 
