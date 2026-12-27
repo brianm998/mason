@@ -252,7 +252,10 @@ fn a_repay_skips_a_suite_already_green_on_the_same_tree() {
 fn a_repay_after_a_restart_continues_at_the_first_unfinished_suite() {
     // Beta ends unfinished on the first attempt; the second attempt is a new run in a new
     // worktree of the same tree, and it starts at beta.
-    let w = world(&[], json!({"steps": {}}), |_| {});
+    // Diagnoses are on: the first attempt is canceled under its own (see below).
+    let w = world(&[], json!({"steps": {}}), |s| {
+        s.write_project("scratch", "false", "diagnose = true")
+    });
     std::fs::write(w.ctl.join("late"), "x").unwrap();
     let id = debt(&w, "suite:alpha\nsuite:beta");
     let first = repay_task(&pay(&w.d, id));

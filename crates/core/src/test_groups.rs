@@ -12,16 +12,19 @@ const STICK: f64 = 0.10;
 pub enum Step {
     Develop,
     Testing,
+    /// Filtered only when a group names it ([`Groups::filters`]).
+    Landing,
     Nightly,
 }
 
 impl Step {
-    pub const ALL: [Step; 3] = [Step::Develop, Step::Testing, Step::Nightly];
+    pub const ALL: [Step; 4] = [Step::Develop, Step::Testing, Step::Landing, Step::Nightly];
 
     pub fn name(self) -> &'static str {
         match self {
             Step::Develop => "develop",
             Step::Testing => "testing",
+            Step::Landing => "landing",
             Step::Nightly => "nightly",
         }
     }
@@ -89,7 +92,7 @@ impl Groups {
             g.steps.dedup();
             if g.steps.is_empty() {
                 return Err(format!(
-                    "test group `{}` names no step; give it develop, testing or nightly",
+                    "test group `{}` names no step; give it develop, testing, landing or nightly",
                     g.name
                 ));
             }
@@ -137,6 +140,12 @@ impl Groups {
 
     pub fn all(&self) -> &[Group] {
         &self.0
+    }
+
+    /// Whether the groups filter `step` at all. `landing` is filtered only when a group names
+    /// it, so settings written without it leave landing as it was.
+    pub fn filters(&self, step: Step) -> bool {
+        step != Step::Landing || self.0.iter().any(|g| g.steps.contains(&step))
     }
 
     pub fn get(&self, name: &str) -> Option<&Group> {
@@ -320,6 +329,24 @@ mod tests {
         assert!(widens(&none, &base));
         assert!(!Groups::widens_warn(Some(&base), None));
         assert!(Groups::widens_warn(None, Some(&base)));
+    }
+
+    #[test]
+    fn landing_is_filtered_only_when_a_group_names_it() {
+        use Step::*;
+        let without = three();
+        assert!(!without.filters(Landing));
+        for step in [Develop, Testing, Nightly] {
+            assert!(without.filters(step), "{step:?}");
+        }
+        let with = Groups::new(vec![
+            group("slow", None, &[Nightly]),
+            group("fast", Some(1_000), &[Nightly, Landing, Develop]),
+        ])
+        .unwrap();
+        assert!(with.filters(Landing));
+        assert_eq!(with.all()[0].steps, [Develop, Landing, Nightly]);
+        assert_eq!(Step::parse("landing"), Some(Landing));
     }
 
     #[test]
