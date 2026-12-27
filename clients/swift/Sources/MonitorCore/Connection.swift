@@ -141,10 +141,19 @@ public final class MonitorConnection {
         socket = s
         s.open(info: info)
         defer { s.close() }
+        let box = WelcomeBox()
+        // Closing the socket ends whatever the attempt is waiting on, the hello included.
+        let delay = timing.attemptDelay
+        let limit = timing.attemptLimit.map { seconds in
+            Task {
+                do { try await delay(seconds) } catch { return }
+                if !box.value { s.close() }
+            }
+        }
+        defer { limit?.cancel() }
         try await hello(s)
         sendSubscription()
         liveness.record(timing.clock())
-        let box = WelcomeBox()
         let decode = self.decode
         let timing = self.timing
         let liveness = self.liveness

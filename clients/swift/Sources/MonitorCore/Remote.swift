@@ -95,7 +95,8 @@ public struct Endpoint: Equatable, Sendable {
 /// Chooses the endpoint for each connection attempt. On an attempt it looks at what Bonjour has
 /// found for the paired fingerprint (a record with any other fingerprint is ignored), puts that
 /// first, then walks `Reach.order`. An attempt that failed moves to the next endpoint; one that
-/// was welcomed keeps its endpoint for the next. While connected, the endpoint does not change.
+/// was welcomed keeps its endpoint for the next, behind only what is found on the local network.
+/// While connected, the endpoint does not change.
 public final class RemoteDiscovery: @unchecked Sendable {
     private let paired: PairedDaemon
     private let source: ServiceSource?
@@ -105,7 +106,8 @@ public final class RemoteDiscovery: @unchecked Sendable {
     private var chooseHandler: (@Sendable (Endpoint, ServiceRecord?) -> Void)?
     private var goodHandler: (@Sendable (String) -> Void)?
     private var failures = 0
-    private let lastGood: String?
+    /// `host:port` of the endpoint welcomed last: from the store at first, then from each welcome.
+    private var lastGood: String?
 
     public init(paired: PairedDaemon, source: ServiceSource?, lastGood: String? = nil) {
         self.paired = paired
@@ -121,19 +123,22 @@ public final class RemoteDiscovery: @unchecked Sendable {
     /// `host:port`, the form `lastGood` is kept in.
     public static func key(host: String, port: UInt16) -> String { "\(host):\(port)" }
 
-    /// The order to try: the last endpoint that connected (when it still exists, or is not in
-    /// the list at all), then the rest as given. Pure.
+    /// The order to try: what is found on the local network, then the last endpoint that
+    /// connected (also when it is no longer in the list), then the rest as given. Pure.
     public static func ordered(_ list: [Endpoint], lastGood: String?) -> [Endpoint] {
         guard let g = lastGood, !g.isEmpty else { return list }
+        let local = list.prefix(while: \.viaBonjour).count
         if let i = list.firstIndex(where: { key(host: $0.host, port: $0.port) == g }) {
             var out = list
-            out.insert(out.remove(at: i), at: 0)
+            if i >= local { out.insert(out.remove(at: i), at: local) }
             return out
         }
         guard let c = g.lastIndex(of: ":"), let p = UInt16(g[g.index(after: c)...]), p > 0 else { return list }
         let host = String(g[..<c])
         guard !host.isEmpty else { return list }
-        return [Endpoint(host: host, port: p, viaBonjour: false)] + list
+        var out = list
+        out.insert(Endpoint(host: host, port: p, viaBonjour: false), at: local)
+        return out
     }
 
     /// Attempts in a row that never got a welcome.
@@ -163,7 +168,8 @@ public final class RemoteDiscovery: @unchecked Sendable {
             if let f = found, f.host == h { return Endpoint(host: h, port: f.port, viaBonjour: true) }
             return Endpoint(host: h, port: paired.port, viaBonjour: false)
         }
-        return Self.ordered(list, lastGood: lastGood)
+        lock.lock(); let good = lastGood; lock.unlock()
+        return Self.ordered(list, lastGood: good)
     }
 
     /// The endpoint for the attempt in hand: asked at its start and again while connected, and
@@ -188,6 +194,7 @@ public final class RemoteDiscovery: @unchecked Sendable {
         lock.lock()
         let good = welcomed ? chosen : nil
         if welcomed { cursor = 0; failures = 0 } else { cursor += 1; failures += 1 }
+        if let g = good { lastGood = Self.key(host: g.host, port: g.port) }
         chosen = nil
         let f = goodHandler
         lock.unlock()
@@ -243,6 +250,9 @@ public enum RemoteState: Equatable, Sendable {
 /// the scene becomes active, `deactivate()` when it goes to the background.
 @MainActor
 public final class RemoteSession: ObservableObject {
+    /// An attempt with no welcome after this long is given up, so a dead address does not hold
+    /// up the next.
+    public static let attemptLimit: TimeInterval = 10
     @Published public private(set) var state: RemoteState = .unpaired
     private let model: MonitorModel
     private let store: PairedStore
@@ -290,12 +300,14 @@ public final class RemoteSession: ObservableObject {
         let discovery = RemoteDiscovery(paired: d, source: source, lastGood: store.load()?.lastGood)
         self.discovery = discovery
         discovery.onGood { [weak self] key in
-            Task { @MainActor in self?.rememberGood(key) }
+            Task { @MainActor in self?.rememberGood(key, fingerprint: d.fingerprint) }
         }
         discovery.onChoose { [weak self] e, rec in
             Task { @MainActor in self?.chose(e, rec) }
         }
         let socketFor = makeSocket
+        var timing = self.timing
+        if timing.attemptLimit == nil { timing.attemptLimit = Self.attemptLimit }
         let c = MonitorConnection(
             model: model, discover: { discovery.current() }, timing: timing,
             makeSocket: { socketFor(d) },
@@ -331,8 +343,10 @@ public final class RemoteSession: ObservableObject {
         discovery?.reset()
     }
 
-    private func rememberGood(_ key: String) {
-        guard var r = store.load(), r.lastGood != key else { return }
+    /// Not for another daemon than the one it was welcomed by: a new pairing starts with no
+    /// remembered address.
+    func rememberGood(_ key: String, fingerprint: String) {
+        guard var r = store.load(), r.fingerprint == fingerprint, r.lastGood != key else { return }
         r.lastGood = key
         store.save(r)
     }
