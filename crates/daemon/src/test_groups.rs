@@ -194,6 +194,9 @@ pub fn left_out_in(
     let Some(groups) = groups_of(d, project) else {
         return vec![];
     };
+    if !groups.filters(step) {
+        return vec![];
+    }
     let mut of: HashMap<String, String> = HashMap::new();
     for suite in suites {
         for (test, group) in grouped(d, &groups, project, suite) {

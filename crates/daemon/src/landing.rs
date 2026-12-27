@@ -27,6 +27,7 @@ use crate::jobs::Ctx;
 use crate::landing_base_first;
 use crate::landing_triage;
 use crate::newtests::Added;
+use crate::suites::LandingGroups;
 use crate::revert_blame::{self, Action, Candidate as Suspect, Facts};
 use mason_adapters::ci_infra::{all_infra, all_never_got_a_runner};
 use mason_adapter_api::service::{
@@ -540,6 +541,8 @@ struct State {
 struct PostLandQueue {
     running: bool,
     pending: Vec<(u64, String)>,
+    /// Landings whose run gave no result: folded into the next one (#3993).
+    kept: Vec<(u64, String)>,
 }
 
 /// Why a project admits nothing new, and the task filed for it.
@@ -588,6 +591,50 @@ fn red_names_of(
         );
     }
     out
+}
+
+/// What a later run says about the names a post-land range run saw red.
+#[derive(PartialEq, Eq)]
+enum SameRed {
+    /// Some of them are red again.
+    Red,
+    /// None is red, and the run got far enough to say so of each.
+    Green,
+    /// None is red, but the run did not finish for at least one: it says nothing.
+    NoResult,
+}
+
+/// Compare the red names of `at` (a bisect or confirming run) with `red`, those of the range
+/// run (#3993). A red on another name, or a part that ran out of time, moves no blame.
+fn range_red_in(at: &crate::suites::OverRun, red: &BTreeSet<(String, String)>) -> SameRed {
+    if at.network.is_some() {
+        return SameRed::NoResult;
+    }
+    if !red_names_of(at, &post_land_red(at)).is_disjoint(red) {
+        return SameRed::Red;
+    }
+    let finished = |(suite, test): &(String, String)| {
+        if !at.failed.contains(suite) {
+            return true;
+        }
+        if at.timed_out.contains(suite) || at.unfinished.contains_key(suite) {
+            return false;
+        }
+        match at.failing.get(suite) {
+            // The suite built and ran to its end; a script may still not have been started.
+            Some(f) if !f.is_empty() => {
+                test.is_empty()
+                    || !crate::exitcov::not_run_ids(f).contains(crate::exitcov::script_id(test))
+            }
+            // Red naming nothing (killed, or not built): no test is known to have run.
+            _ => false,
+        }
+    };
+    if at.green || red.iter().all(finished) {
+        SameRed::Green
+    } else {
+        SameRed::NoResult
+    }
 }
 
 /// Is the red `(suite, test)` proved green on `tree`: seen passing there by a run of this daemon
@@ -921,7 +968,9 @@ fn post_land_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<Strin
     r.failed
         .iter()
         .filter(|s| {
-            r.failing.get(*s).is_some_and(|t| !t.is_empty())
+            r.failing
+                .get(*s)
+                .is_some_and(|t| t.iter().any(|n| crate::exhausted::ran(n)))
                 || (!r.unfinished_without_failure(s) && did_not_compile(&r.notes, s))
         })
         .cloned()
@@ -942,6 +991,10 @@ fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
         let _ = d.store.ledger_lift(suite, passed);
     }
 }
+
+/// How often a post-land run that gave no result is made again before its suites are owed as
+/// debts (#3993).
+const POST_LAND_AGAIN: u64 = 3;
 
 /// At startup (#3012): the holds a red post-land run left are put back at once, and the landings
 /// whose post-land run never finished are run again (one thread per project, once the
@@ -1433,7 +1486,19 @@ impl Landing {
             q.running = false;
             return None;
         }
-        Some(std::mem::take(&mut q.pending))
+        let mut range = std::mem::take(&mut q.kept);
+        range.append(&mut q.pending);
+        Some(range)
+    }
+
+    /// Run `landings` again with the next post-land run (their run gave no result).
+    fn postland_keep(&self, p: ProjectId, landings: Vec<(u64, String)>) {
+        self.lock()
+            .postland
+            .entry(p)
+            .or_default()
+            .kept
+            .extend(landings);
     }
 
     /// A task's place in its project's landing queue, counting from 1 (#2611).
@@ -2998,6 +3063,22 @@ fn split_why(red: bool, source: &str, notes: Option<&[String]>) -> String {
         (true, Some(n)) => format!("red ({source}): {n}"),
         (true, None) => format!("red ({source})"),
         (false, _) => format!("green ({source})"),
+    }
+}
+
+/// Counts a search for a red's culprit while it runs.
+struct Searching<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Searching<'a> {
+    fn new(n: &'a std::sync::atomic::AtomicUsize) -> Self {
+        n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Searching(n)
+    }
+}
+
+impl Drop for Searching<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -6773,6 +6854,8 @@ impl Runner {
                     split_delta: Default::default(),
                     picks: Default::default(),
                     cut_rest: Default::default(),
+                    group_reds: Default::default(),
+                    searching: Default::default(),
                     forced_why: Default::default(),
                     forced_run: Default::default(),
                     red_light: Default::default(),
@@ -6892,13 +6975,18 @@ struct Runner {
     ci_focus: Mutex<Option<Vec<String>>>,
     /// While the re-check after a split runs (#2262): each batch-tier suite's pick over what the
     /// parked tasks changed, or `None` for a suite with nothing to run but the red tests.
-    split_delta: Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>,
+    split_delta: Mutex<Option<DeltaPicks>>,
     /// What `narrowed_def` last picked for each narrowed batch-tier suite: the suite as it ran
     /// and the groups of its pick. A cut-off run's rerun starts from these (decision 2463).
     picks: Mutex<BTreeMap<String, (mason_testing::Suite, Vec<String>)>>,
     /// While the rerun of a cut-off run goes: each suite's pick without the groups that had
     /// finished green.
     cut_rest: Mutex<BTreeMap<String, CutRest>>,
+    /// Tests seen red in a run of this batch: they run whatever their test group, so that a
+    /// half of a split never reads green by leaving one out.
+    group_reds: Mutex<BTreeSet<String>>,
+    /// Above zero while a red is being searched: nothing a member passed is left out then.
+    searching: std::sync::atomic::AtomicUsize,
     /// Why the batch tier runs whole for this batch (`whole_every`, #2388), once a run was forced.
     forced_why: Mutex<Option<String>>,
     /// Set by `narrowed_def` when the run being set up is a forced whole one.
@@ -12222,10 +12310,20 @@ impl Runner {
             Some(mason_core::testing_level::TestingLevel::Full) => {
                 notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
                 // Level `full` runs the batch tier whole; the exit tier is still fitted (#3553).
+                // Whole as far as the landing step's test groups go, as in the test step.
+                let grouped = self.group_full_tier(def, &local, wt, base, &mut notes, &mut not_run);
                 let narrowed_exit = self.narrow_exit_tier(
-                    def, &local, wt, base, &impact, true, &mut notes, &mut not_run, &mut fitted,
+                    grouped.as_ref().unwrap_or(def),
+                    &local,
+                    wt,
+                    base,
+                    &impact,
+                    true,
+                    &mut notes,
+                    &mut not_run,
+                    &mut fitted,
                 );
-                (None, false, narrowed_exit)
+                (grouped, false, narrowed_exit)
             }
             Some(lv) if lv < mason_core::testing_level::TestingLevel::Medium => {
                 notes.push(level.as_ref().map(|e| e.line()).unwrap_or_default());
@@ -12406,6 +12504,10 @@ impl Runner {
                 r
             });
             self.point("suites_finished");
+            self.group_reds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(r.failing.values().flatten().cloned());
             r.notes.splice(0..0, notes);
             if let Some(fit) = &fitted {
                 self.owe_cut_at_landing(&mut r, fit);
@@ -12845,10 +12947,28 @@ impl Runner {
                 .filter(|s| tier.contains(s) && !impact.whole(s))
             {
                 match delta.get(name) {
-                    Some(Some(s)) => {
+                    Some(Some((s, lines))) => {
+                        let Some(suite) = def.testing.suite(name) else {
+                            continue;
+                        };
+                        let s = match self.landing_groups(def, suite, s, lines, false, wt, base, Some(notes)) {
+                            LandingGroups::Same(said) => {
+                                notes.extend(said);
+                                s.clone()
+                            }
+                            LandingGroups::Nothing(said) => {
+                                notes.push(said);
+                                not_run.push(name.clone());
+                                continue;
+                            }
+                            LandingGroups::Run(s, said) => {
+                                notes.push(said);
+                                *s
+                            }
+                        };
                         if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name)
                         {
-                            *slot = s.clone();
+                            *slot = s;
                             any = true;
                         }
                     }
@@ -12908,7 +13028,33 @@ impl Runner {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(name)
                 .cloned();
-            if let Some(cr) = cut {
+            if let Some(mut cr) = cut {
+                match self.landing_groups(
+                    def,
+                    suite,
+                    &cr.suite,
+                    &cr.lines,
+                    cr.binaries,
+                    wt,
+                    base,
+                    Some(notes),
+                ) {
+                    LandingGroups::Same(said) => {
+                        notes.extend(said);
+                        // The batch's pick may have left names out; this command leaves none.
+                        cr.suite.left_out.clear();
+                    }
+                    LandingGroups::Nothing(said) => {
+                        notes.push(cr.note);
+                        notes.push(said);
+                        not_run.push(name.clone());
+                        continue;
+                    }
+                    LandingGroups::Run(s, said) => {
+                        notes.push(said);
+                        cr.suite = *s;
+                    }
+                }
                 if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
                     *slot = cr.suite;
                     any = true;
@@ -12944,25 +13090,24 @@ impl Runner {
                 &mut explanation,
             ) {
                 Ok((s, note, groups)) => {
-                    // What each member's own green already proved leaves the pick (#3133).
-                    let (s, note, groups) = match self
-                        .cross_member_trim(def, suite, wt, base, &groups)
+                    // The landing step's test groups, and what a member already passed.
+                    let s = match self
+                        .landing_groups(def, suite, &s, &groups, false, wt, base, Some(notes))
                     {
-                        Some(t) if t.kept.is_empty() => {
-                            notes.push(format!("{}; nothing is left to run", t.note(name, self.waits.len())));
+                        LandingGroups::Same(said) => {
+                            notes.extend(said);
+                            s
+                        }
+                        LandingGroups::Nothing(said) => {
+                            notes.push(note);
+                            notes.push(said);
                             not_run.push(name.clone());
                             continue;
                         }
-                        Some(t) => {
-                            match crate::suites::narrow_for_cut_rest(suite, &s, &t.kept, &[], medians.as_ref()) {
-                                Ok(trimmed) => {
-                                    let note = format!("{note}; {}", t.note(name, self.waits.len()));
-                                    (trimmed, note, t.kept)
-                                }
-                                Err(_) => (s, note, groups),
-                            }
+                        LandingGroups::Run(s, said) => {
+                            notes.push(said);
+                            *s
                         }
-                        None => (s, note, groups),
                     };
                     reasons.insert(name.clone(), explanation);
                     self.picks
@@ -12993,78 +13138,221 @@ impl Runner {
                 Err(why) => {
                     notes.push(format!("{name}: the batch runs it whole because {why}"));
                     reasons.insert(name.clone(), why);
+                    any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, true);
                 }
             }
+        }
+        // A suite the change to the definition runs whole, under the test groups too.
+        for name in local.iter().filter(|s| tier.contains(s) && impact.whole(s)) {
+            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, true);
         }
         any.then_some(out)
     }
 
-    /// The batch's pick for `suite` without the tests its members' own test steps ran green that
-    /// no other member's change reaches (#3133, decision 2965). `None` when nothing can be left
-    /// out: no fresh coverage map, no member with a green on its current head, or no test of the
-    /// pick that qualifies.
-    fn cross_member_trim(
+    /// [`crate::suites::landing_groups`] for this batch's run over `wt`. With `reuse` (the notes
+    /// to say why in when nothing can be), what members passed is left out too.
+    #[allow(clippy::too_many_arguments)]
+    fn landing_groups(
+        &self,
+        def: &mason_definition::Definition,
+        suite: &mason_testing::Suite,
+        picked: &mason_testing::Suite,
+        lines: &[String],
+        binaries: bool,
+        wt: &Path,
+        base: &str,
+        reuse: Option<&mut Vec<String>>,
+    ) -> LandingGroups {
+        let tasks: Vec<u64> = self.member_tasks.iter().map(|t| t.0).collect();
+        let reds = self
+            .group_reds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut passed = BTreeSet::new();
+        // A search for the culprit runs what it is asked to.
+        let searching = self.searching.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        if let Some(notes) = reuse.filter(|_| !searching) {
+            match self.member_passed(def, suite, wt) {
+                Ok(names) => passed = names,
+                Err(why) => notes.push(format!(
+                    "{}: could not leave out what members passed: {why}",
+                    suite.name
+                )),
+            }
+        }
+        let at = crate::suites::AtLanding {
+            d: &self.d,
+            project: &self.project().id,
+            wt,
+            base,
+            tasks: &tasks,
+            reds: &reds,
+            passed: &passed,
+        };
+        crate::suites::landing_groups(&at, suite, picked, lines, binaries)
+    }
+
+    /// The suite `name`, which would run whole, under the landing step's test groups: put in
+    /// `out`, or in `not_run`. Whether either changed.
+    #[allow(clippy::too_many_arguments)]
+    fn group_whole(
+        &self,
+        def: &mason_definition::Definition,
+        name: &str,
+        wt: &Path,
+        base: &str,
+        out: &mut mason_definition::Definition,
+        notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
+        reuse: bool,
+    ) -> bool {
+        let Some(suite) = def.testing.suite(name) else {
+            return false;
+        };
+        let all = ["--workspace".to_string()];
+        let said = reuse.then_some(&mut *notes);
+        match self.landing_groups(def, suite, suite, &all, false, wt, base, said) {
+            LandingGroups::Same(said) => {
+                notes.extend(said);
+                false
+            }
+            LandingGroups::Nothing(said) => {
+                notes.push(said);
+                not_run.push(name.to_string());
+                true
+            }
+            LandingGroups::Run(s, said) => {
+                notes.push(said);
+                if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == name) {
+                    *slot = *s;
+                }
+                true
+            }
+        }
+    }
+
+    /// The batch tier at testing level `full`, under the landing step's test groups. `None`
+    /// when nothing changes: no groups there, a forced whole run is due, or the owner asked a
+    /// member for everything (`--testing-override`).
+    fn group_full_tier(
+        &self,
+        def: &mason_definition::Definition,
+        local: &[String],
+        wt: &Path,
+        base: &str,
+        notes: &mut Vec<String>,
+        not_run: &mut Vec<String>,
+    ) -> Option<mason_definition::Definition> {
+        let tier = self.cfg.batch_suites()?;
+        let everything = self.member_tasks.iter().any(|t| {
+            let t = crate::suites::testing_of(&self.d, t.0);
+            t.exact && t.level == mason_core::testing_level::TestingLevel::Full
+        });
+        if everything || self.forced_reason_over(base).is_some() {
+            return None;
+        }
+        let mut out = def.clone();
+        let mut any = false;
+        for name in local.iter().filter(|s| tier.contains(s)) {
+            any |= self.group_whole(def, name, wt, base, &mut out, notes, not_run, false);
+        }
+        any.then_some(out)
+    }
+
+    /// The tests of `suite` that members' testing steps passed and nothing since can have
+    /// changed (#3133, decision 2965), or in a few words why there are none. A suite with no
+    /// command for picked tests has nothing to leave out.
+    fn member_passed(
         &self,
         def: &mason_definition::Definition,
         suite: &mason_testing::Suite,
         wt: &Path,
-        base: &str,
-        groups: &[String],
-    ) -> Option<crate::cross_member::Trim> {
-        if groups.is_empty() {
-            return None;
+    ) -> Result<BTreeSet<String>, String> {
+        let picks = suite
+            .dev_command
+            .as_deref()
+            .is_some_and(crate::scope::wants_tests);
+        if !picks || suite.name == crate::suites::REGRESSION_SUITE {
+            return Ok(BTreeSet::new());
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let cov = crate::covmap::load_fresh(now)?;
-        let hash = crate::suites::family_hash(def, suite);
+        let project = self.project().id.clone();
         let tree_of = |rev: &str| -> Option<String> {
             git::run(wt, &["rev-parse", &format!("{rev}^{{tree}}")])
                 .ok()
                 .map(|t| t.trim().to_string())
         };
+        let whole = tree_of("HEAD").ok_or("the batch's tree could not be read")?;
+        let pkgs = crate::group_run::packages_of(wt).ok_or("cargo gave no package list")?;
+        let known = crate::filtercheck::universe(wt).tests;
+        let hash = crate::suites::family_hash(def, suite);
         let mut members = vec![];
+        // Passes of a member whose green tree is the batch's own tree: all of them count.
+        let mut same_tree = BTreeSet::new();
+        // Seen red for a member: it runs.
+        let mut reds = BTreeSet::new();
+        let (mut on_head, mut recorded) = (false, false);
+        // Why the selection cannot say, for the members it cannot say it for.
+        let mut run_whole = vec![];
         for w in &self.waits {
-            let Some(f) = self.fps.get(&w.task.0) else {
+            let failed = self.d.store.task_step_reds(w.task.0).unwrap_or_default();
+            reds.extend(failed.into_iter().flat_map(|(_, names)| names));
+            let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
+            let (Some((gt, _)), Some(head_tree)) = (green, tree_of(&w.head)) else {
                 continue;
             };
-            let mut m = crate::cross_member::Member {
-                files: f.files.clone(),
-                ..Default::default()
-            };
-            let green = self.d.store.last_task_step_green(w.task.0).ok().flatten();
-            let from = self
-                .d
-                .store
-                .last_task_step_green_base(w.task.0)
-                .ok()
-                .flatten()
-                .filter(|b| !b.is_empty());
-            if let (Some((gt, _)), Some(from), Some(head_tree)) = (green, from, tree_of(&w.head)) {
-                if tree_of(&gt).as_deref() == Some(head_tree.as_str()) {
-                    if let Some(drift) = definition_selection::paths_between(wt, &from, base) {
-                        m.drift = drift.into_iter().collect();
-                        m.greens = self
-                            .d
-                            .store
-                            .credited_all(
-                                &self.project().id,
-                                &hash,
-                                &gt,
-                                crate::suites::GREEN_KIND,
-                            )
-                            .unwrap_or_default();
-                    }
-                }
+            // A tested tree that is gone cannot be compared with anything.
+            if tree_of(&gt).as_deref() != Some(head_tree.as_str()) {
+                continue;
             }
-            members.push(m);
+            on_head = true;
+            reds.extend(
+                self.d
+                    .store
+                    .red_names(&project, &hash, &gt)
+                    .unwrap_or_default(),
+            );
+            let passed = crate::suites::member_passes(&self.d, &project, def, suite, wt, &gt);
+            if passed.is_empty() {
+                continue;
+            }
+            recorded = true;
+            if head_tree == whole {
+                same_tree.extend(passed);
+                continue;
+            }
+            let picked = crate::suites::picked_since(def, suite, wt, &gt, &pkgs, &known)
+                .map_err(|why| run_whole.push(why))
+                .ok();
+            members.push(crate::cross_member::Member { passed, picked });
         }
-        if members.iter().all(|m| m.greens.is_empty()) {
-            return None;
+        if !on_head {
+            return Err("no member has a green test step on its current head".into());
         }
-        let t = crate::cross_member::trim_pick(&cov, &members, groups);
-        (t.skipped > 0).then_some(t)
+        if !recorded {
+            return Err("no test is recorded as passed on a member's green tree".into());
+        }
+        let mut places: std::collections::HashMap<&str, usize> = Default::default();
+        for k in &known {
+            *places.entry(k.full.as_str()).or_default() += 1;
+        }
+        let mut names = crate::cross_member::droppable(&members, &|n| {
+            places.get(n).copied().unwrap_or(0)
+        });
+        names.extend(same_tree);
+        let always = crate::suites::always_run(wt, &pkgs, &known);
+        names.retain(|n| !reds.contains(n) && !always.contains(n));
+        if names.is_empty() {
+            return Err(match run_whole.first() {
+                Some(why) if run_whole.len() == members.len() => {
+                    format!("the selection runs the suite whole over what changed since: {why}")
+                }
+                _ => "every passed test is picked by what changed since, red for a member, in the \
+                      smoke or regression set, or cannot be placed"
+                    .to_string(),
+            });
+        }
+        Ok(names)
     }
 
     /// What the rerun of a cut-off run needs to run, suite by suite (decision 2463): the batch's
@@ -13125,6 +13413,8 @@ impl Runner {
                 name.clone(),
                 CutRest {
                     suite: s,
+                    lines: rest.rest.clone(),
+                    binaries: false,
                     rest: rest.rest,
                     note,
                 },
@@ -15934,9 +16224,9 @@ impl Runner {
                 &c.tested_head,
                 medians.as_ref(),
             ) {
-                Ok(crate::suites::DeltaPick::Run(s, _, n)) => {
-                    groups += n;
-                    picks.insert(name.clone(), Some(*s));
+                Ok(crate::suites::DeltaPick::Run(s, _, lines)) => {
+                    groups += lines.len();
+                    picks.insert(name.clone(), Some((*s, lines)));
                 }
                 Ok(crate::suites::DeltaPick::Nothing(_)) => {
                     picks.insert(name.clone(), None);
@@ -18264,6 +18554,7 @@ impl Runner {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         let reading = self.with_red_evidence(|| {
+            let _searching = Searching::new(&self.searching);
             let result = if self.lint_only_red(&failed) {
                 self.lint_checks(def, wt, log_dir, &prefix)
             } else if let Some(mapped) = &mapped {
@@ -18992,6 +19283,7 @@ impl Runner {
         early: Option<EarlyLand<'_>>,
         round: Option<RedRound<'_>>,
     ) -> (plan::Pin, Vec<SplitRun>) {
+        let _searching = Searching::new(&self.searching);
         let ids: Vec<u64> = active.iter().map(|t| t.id).collect();
         // A red that came from CI jobs alone (the local suites and lint were green over the whole
         // batch) is searched by those jobs alone: each half's probe of CI is judged by them and
@@ -20071,6 +20363,8 @@ impl Runner {
                 CutRest {
                     suite: narrow,
                     rest: vec![],
+                    lines: vec![f.clone()],
+                    binaries: true,
                     note: format!(
                         "{name}: rerun of the binaries that held the failing tests ({f})"
                     ),
@@ -20803,6 +21097,112 @@ impl Runner {
         Some(Some(r))
     }
 
+    /// [`Runner::run_at`] on the tip of the landed `range`, under the landing step's test
+    /// groups; what they left out beside it.
+    fn run_post_land(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        range: &[(u64, String)],
+        log_dir: &Path,
+        label: &str,
+    ) -> Option<(crate::suites::OverRun, Grouped)> {
+        let (first, tip) = (range.first()?.1.clone(), range.last()?.1.clone());
+        let batches: BTreeSet<u64> = range.iter().map(|l| l.0).collect();
+        let tasks: Vec<u64> = self
+            .d
+            .store
+            .batches(Some(&self.project().id), 100_000)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| batches.contains(&b.id))
+            .flat_map(|b| {
+                b.tasks
+                    .split(',')
+                    .filter_map(|t| t.trim().trim_start_matches('#').parse().ok())
+                    .collect::<Vec<u64>>()
+            })
+            .collect();
+        // What a post-land hold waits to see green runs whatever its group; a hold on a red
+        // that names no test leaves nothing out.
+        let held = self
+            .d
+            .landing
+            .post_land_hold(self.pid)
+            .map(|h| h.red)
+            .unwrap_or_default();
+        let whole_suite_red = held.iter().any(|(_, t)| t.is_empty());
+        let reds: BTreeSet<String> = held.into_iter().map(|(_, t)| t).collect();
+        let grouped = std::cell::RefCell::new(Grouped::default());
+        let pick = |wt: &Path| {
+            if whole_suite_red {
+                return Some((def.clone(), suites.to_vec()));
+            }
+            let base = format!("{first}^1");
+            let (def, left, said) = self.grouped_suites(def, suites, wt, &base, &tasks, &reds);
+            *grouped.borrow_mut() = said;
+            Some((def, left))
+        };
+        let run = self.run_checkout("postland", def, &tip, log_dir, label, &pick)?;
+        // Every suite's tests were left out: nothing to run.
+        let run = run.unwrap_or_else(|| crate::suites::OverRun {
+            green: true,
+            ..Default::default()
+        });
+        Some((run, grouped.into_inner()))
+    }
+
+    /// `def` and `suites` under the landing step's test groups, each suite run whole in `wt`
+    /// (compared with `base`): the suites with nothing to run are taken out of the list.
+    fn grouped_suites(
+        &self,
+        def: &mason_definition::Definition,
+        suites: &[String],
+        wt: &Path,
+        base: &str,
+        tasks: &[u64],
+        reds: &BTreeSet<String>,
+    ) -> (mason_definition::Definition, Vec<String>, Grouped) {
+        let at = crate::suites::AtLanding {
+            d: &self.d,
+            project: &self.project().id,
+            wt,
+            base,
+            tasks,
+            reds,
+            passed: &Default::default(),
+        };
+        let mut out = def.clone();
+        let mut left = vec![];
+        let mut said = Grouped::default();
+        for name in suites {
+            let Some(suite) = def.testing.suite(name) else {
+                left.push(name.clone());
+                continue;
+            };
+            let all = ["--workspace".to_string()];
+            match crate::suites::landing_groups(&at, suite, suite, &all, false) {
+                LandingGroups::Same(note) => {
+                    said.notes.extend(note);
+                    left.push(name.clone());
+                }
+                LandingGroups::Nothing(note) => {
+                    said.notes.push(note);
+                    said.suites.insert(name.clone());
+                }
+                LandingGroups::Run(s, note) => {
+                    said.notes.push(note);
+                    said.suites.insert(name.clone());
+                    if let Some(slot) = out.testing.suites.iter_mut().find(|x| x.name == *name) {
+                        *slot = *s;
+                    }
+                    left.push(name.clone());
+                }
+            }
+        }
+        (out, left, said)
+    }
+
     /// The post-land run of a push landing did not make (#3172); see [`run_outside_post_land`].
     fn post_land_outside(
         &self,
@@ -20907,6 +21307,12 @@ impl Runner {
             let ranged = verify.then(|| self.post_land_range(&range, def, log_dir));
             let owed = self.post_land_owed(&range, def, log_dir);
             let kind = if verify { "range" } else { "owed" };
+            // Did the suites of these landings go unrun? Owed scripts stay listed either way, so
+            // when there was a range run it alone says (#3993).
+            let lost = matches!(
+                ranged.as_ref().or(owed.as_ref()),
+                Some(PostLandEnd::NoResult(_))
+            );
             let end = match (ranged, owed) {
                 (Some(a), Some(b)) => a.and(b),
                 (Some(e), None) | (None, Some(e)) => e,
@@ -20919,10 +21325,85 @@ impl Runner {
             }
             let batches: Vec<u64> = range.iter().map(|l| l.0).collect();
             let tip = range.last().map_or("", |l| l.1.as_str());
+            if lost {
+                // Counted first: what is recorded is then what a restart finds.
+                self.post_land_lost(&range, def, &end);
+                record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
+                continue;
+            }
             record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
             for (b, _) in &range {
                 let _ = self.d.store.done_postland_pending(&name, *b);
             }
+        }
+    }
+
+    /// The run of `range` gave no result (#3993): each landing stays owed one, to be made again
+    /// with the next landing or at the next start, up to [`POST_LAND_AGAIN`] times. After that
+    /// the loss is noted on its batch and the suites it did not run are owed by its tasks.
+    fn post_land_lost(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        end: &PostLandEnd,
+    ) {
+        let d = &self.d;
+        let name = self.project().id.clone();
+        let (mut kept, mut gone) = (vec![], vec![]);
+        for l in range {
+            match d.store.count_postland_try(&name, l.0) {
+                Ok(n) if n > POST_LAND_AGAIN => gone.push(l.clone()),
+                _ => kept.push(l.clone()),
+            }
+        }
+        d.landing.postland_keep(self.pid, kept);
+        if gone.is_empty() {
+            return;
+        }
+        // The suites of a batch verified before it landed have run; only owed scripts were left.
+        let unrun: Vec<(u64, String)> = gone
+            .iter()
+            .filter(|(b, _)| !self.verified_before_landing(*b))
+            .cloned()
+            .collect();
+        let suites = if unrun.is_empty() {
+            vec![]
+        } else {
+            self.post_land_selection(def, &unrun).0
+        };
+        let rows = d.store.batches(Some(&name), 500).unwrap_or_default();
+        let scheduled = crate::schedule::has_full_test_trigger(&self.project().schedules());
+        let scopes: Vec<String> = suites.iter().map(|s| format!("suite:{s}")).collect();
+        for (b, _) in &gone {
+            let lost_suites = !scopes.is_empty() && unrun.iter().any(|(u, _)| u == b);
+            let owed = if lost_suites {
+                let tasks: Vec<u64> = rows
+                    .iter()
+                    .find(|r| r.id == *b)
+                    .map(|r| {
+                        r.landed
+                            .split(',')
+                            .filter_map(|t| t.trim().parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let why = format!(
+                    "the post-land run of batch #{b} gave no result: {}",
+                    end.detail()
+                );
+                crate::suites::owe_to_full_test(d, &name, &tasks, &scopes, scheduled, &why);
+                format!("; {} owed as debts", suites.join(", "))
+            } else {
+                String::new()
+            };
+            let _ = d.store.append_batch_note(
+                *b,
+                &format!(
+                    "post-land run lost: no result after being made again {POST_LAND_AGAIN} \
+                     times{owed}"
+                ),
+            );
+            let _ = d.store.done_postland_pending(&name, *b);
         }
     }
 
@@ -20948,7 +21429,9 @@ impl Runner {
             return PostLandEnd::Green("no suite to run".into());
         }
         self.plan_step_suites(StepId::PostLand, &suites, |_| "post-land".into());
-        let Some(mut r) = self.run_at(def, &suites, &tip, log_dir, &label("")) else {
+        let Some((mut r, mut grouped)) =
+            self.run_post_land(def, &suites, range, log_dir, &label(""))
+        else {
             return PostLandEnd::NoResult("the suites could not be run (no checkout)".into());
         };
         if let Some(why) = &r.network {
@@ -20969,8 +21452,9 @@ impl Runner {
                 .map(|s| crate::suites::RunSuite {
                     suite: s.clone(),
                     failing: vec![],
-                    // A warned suite pays no debt: its failed tests are not proved.
-                    green: !warned.contains_key(s),
+                    // A warned suite pays no debt: its failed tests are not proved. Nor does
+                    // one whose test groups left tests out: those did not run.
+                    green: !warned.contains_key(s) && !grouped.suites.contains(s),
                 })
                 .collect();
             crate::suites::settle_by_run(
@@ -20980,22 +21464,26 @@ impl Runner {
                 &tip,
                 &results,
             );
-            let said: Vec<String> = warned
+            let mut said: Vec<String> = warned
                 .values()
                 .map(|n| crate::warnred::note(n))
                 .collect();
+            said.append(&mut grouped.notes);
             return PostLandEnd::Green(said.join("; "));
         }
         let ladder = &self.cfg.ladder;
         // Rung 1: a red that does not come back is not the landing's. A red in which nothing
         // ran and failed is run once again whatever the ladder says (#3552).
         if ladder.contains(&Rung::RerunFailed) || post_land_red(&r).is_empty() {
-            let no_result = match self.run_at(def, &suites, &tip, log_dir, &label("-rerun")) {
+            let rerun = self.run_post_land(def, &suites, range, log_dir, &label("-rerun"));
+            let no_result = match rerun.map(|(r, _)| r) {
                 Some(again) if again.green => {
                     tracing::info!(batch = last_batch, "post-land red did not come back");
                     lift_red_entries(d, &again);
                     lift("green on the rerun");
-                    return PostLandEnd::Green("a red did not come back on the rerun".into());
+                    let mut said = vec!["a red did not come back on the rerun".to_string()];
+                    said.append(&mut grouped.notes);
+                    return PostLandEnd::Green(said.join("; "));
                 }
                 Some(again) => match again.network.clone() {
                     Some(why) => Some(why),
@@ -21302,7 +21790,7 @@ impl Runner {
             .iter()
             .flat_map(|h| h.red.iter().cloned())
             .collect();
-        red.extend(red_now);
+        red.extend(red_now.iter().cloned());
         let early = PostLandHold {
             reason: reason_for(last_batch),
             fix: prior.as_ref().and_then(|h| h.fix),
@@ -21327,15 +21815,14 @@ impl Runner {
                 );
                 // No result: hold all the same, naming the newest landing still suspected, and
                 // back nothing out (#3878).
-                let Some(at) = at.filter(|a| a.network.is_none()) else {
-                    pinned = false;
-                    unbisected = true;
-                    break;
-                };
-                if at.green {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+                match at.map_or(SameRed::NoResult, |a| range_red_in(&a, &red_now)) {
+                    SameRed::Green => lo = mid + 1,
+                    SameRed::Red => hi = mid,
+                    SameRed::NoResult => {
+                        pinned = false;
+                        unbisected = true;
+                        break;
+                    }
                 }
             }
             culprit = if unbisected { hi } else { lo };
@@ -21349,7 +21836,7 @@ impl Runner {
         // The evidence is strong: back the landing out instead of filing a task (#3027).
         if pinned
             && self.cfg.post_land_revert
-            && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, r)
+            && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, &red_now, r)
         {
             // This red is backed out. An older one that named what was red is still held.
             match prior.filter(|h| !h.red.is_empty()) {
@@ -21394,10 +21881,15 @@ impl Runner {
                 "The landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`)."
             };
+            let mainline = if is_merge(&p.path, &cc) {
+                "-m 1 "
+            } else {
+                ""
+            };
             let body =
                 format!(
                 "{reason}.\n\n{verified} Fix the base, or revert the landing:\n\
-                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
+                 `git revert {mainline}{cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
                 r.notes.join("\n"),
                 crate::redfix::mark_line(&sig)
@@ -21511,6 +22003,7 @@ impl Runner {
     /// hold (closing the "Fix or revert" task if one was filed). `false` in every other case: the
     /// caller files "Fix or revert" as before. A fix task for a known red, and a revert, are
     /// never reverted.
+    #[allow(clippy::too_many_arguments)]
     fn post_land_revert(
         &self,
         def: &mason_definition::Definition,
@@ -21518,6 +22011,7 @@ impl Runner {
         log_dir: &Path,
         (cb, cc): (u64, &str),
         names: &str,
+        red: &BTreeSet<(String, String)>,
         r: &crate::suites::OverRun,
     ) -> bool {
         let d = &self.d;
@@ -21566,22 +22060,22 @@ impl Runner {
         }
         // The red reproduces on the landing's own commit once more, and not on its parent.
         match self.run_at(def, suites, cc, log_dir, &format!("b{cb}-postconfirm")) {
-            Some(again) if again.network.is_none() && !again.green => {}
+            Some(again) if range_red_in(&again, red) == SameRed::Red => {}
             _ => return no("the red did not reproduce on the landing's commit"),
         }
         let lock = d.repo_lock(self.pid);
         let (parent, merge) = {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let line = git::run(&p.path, &["rev-list", "--parents", "-n", "1", cc])
-                .unwrap_or_default();
-            let ids: Vec<&str> = line.split_whitespace().collect();
-            (ids.get(1).map(|s| s.to_string()), ids.len() > 2)
+            (
+                git::rev_parse(&p.path, &format!("{cc}^1")).ok(),
+                is_merge(&p.path, cc),
+            )
         };
         let Some(parent) = parent else {
             return no("the landing has no parent");
         };
         match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
-            Some(at) if at.network.is_none() && at.green => {}
+            Some(at) if range_red_in(&at, red) == SameRed::Green => {}
             _ => return no("the landing's parent is not green"),
         }
         // The revert, on the base as it is now.
@@ -21777,9 +22271,23 @@ impl Runner {
             git::remove_worktree(&p.path, &wt);
             return not_run(format!("the checkout could not be set up: {e}"));
         }
+        // The landing step's test groups. A frozen base is proved by the whole suites.
+        let frozen_now = d
+            .store
+            .freezes()
+            .ok()
+            .is_some_and(|v| v.iter().any(|f| f.project == p.id));
+        let (grouped_def, suites, mut grouped) = if frozen_now {
+            (def.clone(), tier.suites.clone(), Grouped::default())
+        } else {
+            let tasks: Vec<u64> = self.member_tasks.iter().map(|t| t.0).collect();
+            let base = format!("{commit}^1");
+            self.grouped_suites(def, &tier.suites, &wt, &base, &tasks, &BTreeSet::new())
+        };
+        let def = &grouped_def;
         // Held like any suite run; the batch's tasks have left landing by now, so
         // there is nothing to stop waiting for.
-        let (_lease, cover) = match self.hold_suites(def, &tier.suites, false) {
+        let (_lease, cover) = match self.hold_suites(def, &suites, false) {
             Ok(l) => l,
             Err(_) => {
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -21791,7 +22299,7 @@ impl Runner {
             d,
             &p,
             def,
-            &tier.suites,
+            &suites,
             &wt,
             commit,
             log_dir,
@@ -21823,7 +22331,7 @@ impl Runner {
             if frozen.is_some() {
                 let _ = d.store.clear_freeze(&p.id);
             }
-            PostLandEnd::Green(String::new())
+            PostLandEnd::Green(std::mem::take(&mut grouped.notes).join("; "))
         } else if tier.on_red.as_deref() == Some("freeze") && frozen.is_none() {
             let reason = format!("after batch #{batch_id} landed, {failed} went red on the base");
             let sig = crate::redfix::signature(&failed, commit);
@@ -21868,6 +22376,11 @@ impl Runner {
         d.poke();
         Some(end)
     }
+}
+
+/// Is `commit` a merge, so that reverting or picking it needs `-m 1`?
+fn is_merge(repo: &Path, commit: &str) -> bool {
+    git::rev_parse(repo, &format!("{commit}^2")).is_ok()
 }
 
 /// How long after a revert check that proved nothing (no network, a run cut off, a base that
@@ -22396,10 +22909,22 @@ struct SplitCarry {
 /// changed (`None`: nothing to run), and the red tests run on the remaining union.
 struct DeltaPlan {
     tested_head: String,
-    picks: BTreeMap<String, Option<mason_testing::Suite>>,
+    picks: DeltaPicks,
     failing: BTreeMap<String, Vec<String>>,
     summary: String,
 }
+
+/// What the test groups left out of a post-land run.
+#[derive(Default)]
+struct Grouped {
+    /// The suites that did not run whole.
+    suites: BTreeSet<String>,
+    notes: Vec<String>,
+}
+
+/// Each batch-tier suite's pick in the re-check after a split, with its command lines; `None`
+/// for a suite with nothing to run but the red tests.
+type DeltaPicks = BTreeMap<String, Option<(mason_testing::Suite, Vec<String>)>>;
 
 /// The `verify_kept` filter of a re-check after a split (#2262): `split-delta|...`, never equal to a
 /// round's `full|...` or a rerun's filter, so its result is never taken for a whole verification.
@@ -22421,6 +22946,10 @@ struct CutRest {
     suite: mason_testing::Suite,
     /// The groups it runs.
     rest: Vec<String>,
+    /// The cargo command lines it runs, for the test groups.
+    lines: Vec<String>,
+    /// It runs whole test binaries, its command not made from `dev_command`.
+    binaries: bool,
     /// For the batch note.
     note: String,
 }
@@ -22444,7 +22973,7 @@ impl Drop for CutGuard<'_> {
 }
 
 /// Clears [`Runner::split_delta`] when the re-check is over, however it ends.
-struct DeltaGuard<'a>(&'a Mutex<Option<BTreeMap<String, Option<mason_testing::Suite>>>>);
+struct DeltaGuard<'a>(&'a Mutex<Option<DeltaPicks>>);
 
 impl Drop for DeltaGuard<'_> {
     fn drop(&mut self) {

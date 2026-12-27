@@ -55,6 +55,8 @@ pub fn wait_class(on: &str, recorded: Option<&str>) -> String {
     if let Some(c) = recorded.filter(|c| !c.is_empty()) {
         return c.to_string();
     }
+    // A base check's slot wait is named for what asked; the class is that of the wait itself.
+    let on = on.strip_prefix("base check: ").unwrap_or(on);
     let has = |p: &str| on.starts_with(p);
     if let Some(r) = on.strip_prefix("Waiting for LLM session (") {
         if let Some(a) = r.split(')').next() {
@@ -178,6 +180,10 @@ mod wait_class_tests {
                 "compile",
             ),
             ("Waiting for test-suite slot: 1st in line", "test-suite"),
+            (
+                "base check: Waiting for test-suite slot: 4th in line",
+                "test-suite",
+            ),
             (
                 "Waiting for LLM session (claude): 10th in line",
                 "llm:claude",

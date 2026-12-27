@@ -390,6 +390,13 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 health::holder_fact(since, now, *depth, *position, *check)
             });
         let since_run = age_up(&downs, t.state_entered_at.0.max(last_start), now);
+        // A wait beside the step's own lease (a base check's slot) is not in the broker's task
+        // snapshot: the task's open wait holds it. Its age leaves out downtime, as every age does.
+        let beside = (wait.is_none() && t.state.is_step())
+            .then(|| w.waits.get(&t.id))
+            .flatten()
+            .filter(|x| health::is_capacity_wait(&x.on, x.class.as_deref()))
+            .map(|x| (x.on.clone(), age_up(&downs, x.since.0, now)));
         match t.state {
             State::Queued => {
                 // An owner-action task waits on the owner, not on a slot: it is never "queued, nothing started".
@@ -453,7 +460,12 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
             let batch_quiet = (t.state == State::Landing)
                 .then(|| batch_quiet_ms(d, t, &downs, now))
                 .flatten();
-            if running && silent > 0 && wait.is_none() && !batch_moving(batch_quiet) {
+            if running
+                && silent > 0
+                && wait.is_none()
+                && beside.is_none()
+                && !batch_moving(batch_quiet)
+            {
                 x.silent_hosts
                     .push((t.id.0, batch_silence(batch_quiet, silent)));
                 let restarts = crate::never_polled::silent_restarts(d, t.id.0, now);
@@ -534,7 +546,7 @@ pub fn gather(d: &Arc<Daemon>, now: u64) -> Facts {
                 in_state_ms: in_state,
                 typical_hi_ms: ix.typical_hi(t.project, &t.step),
                 silent_ms: silent,
-                waiting: wait.clone().map(|r| (r, since_run)),
+                waiting: wait.clone().map(|r| (r, since_run)).or(beside),
                 holders: hf.clone(),
                 held,
                 pool_wait: crate::remote_runs::pool_waiting(&d.cfg.hosts_dir(), t.id.0),
