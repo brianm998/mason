@@ -78,7 +78,7 @@ fn a_person_s_run_past_the_bound_while_a_step_waits_is_stopped() {
     assert_eq!(stops.len(), 1, "{stops:?}");
     assert_eq!((stops[0].id, stops[0].task), (id, None));
     assert!(stops[0].message.contains("person_run_hold_max_s"));
-    assert_eq!(stops[0].waiting, ["test step"]);
+    assert_eq!(stops[0].waiting, ["star test step"]);
     assert_eq!(b.take_stopped(id).as_deref(), Some(&*stops[0].message));
 }
 
