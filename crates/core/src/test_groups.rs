@@ -95,8 +95,7 @@ impl Groups {
             }
             if !g.steps.contains(&Step::Nightly) {
                 return Err(format!(
-                    "test group `{}` is not in `nightly`: nightly must cover every group, so no \
-                     test is never run",
+                    "test group `{}` is not in `nightly`: nightly must cover every group, so every test runs at least once a night",
                     g.name
                 ));
             }

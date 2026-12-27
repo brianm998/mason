@@ -12123,12 +12123,7 @@ impl Runner {
             let cargo = crate::suites::CARGO_SUITE;
             let fixing = crate::autoquarantine::fixed_by(&self.d.store, cargo, &members, now_ms());
             if new.iter().any(|t| own.contains(t) || fixing.contains(t))
-                || !crate::test_groups::all_warn(
-                &self.d,
-                &self.project().id,
-                    cargo,
-                    &new,
-                )
+                || !crate::test_groups::all_warn(&self.d, &self.project().id, cargo, &new)
                 || !crate::warnred::only_named_failures(&text)
             {
                 return false;

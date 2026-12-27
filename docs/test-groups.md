@@ -22,7 +22,7 @@ on_red = "warn"                              # default "red"
 - Groups are ordered by `up_to_s`. Exactly one group has no `up_to_s`, and no two are equal.
 - A mean equal to a border belongs to the longer group.
 - A group's name is lowercase letters, digits, `-` and `_`, and a border is above 0.
-- Every group names at least one step. `nightly` must cover every group, so no test is never run.
+- Every group names at least one step. `nightly` must cover every group, so every test runs at least once a night.
 - `on_red = "warn"` weakens a guard: only the owner sets it, with a confirmation.
 
 ## Which group a test is in

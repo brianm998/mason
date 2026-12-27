@@ -95,7 +95,7 @@ class TestGroupsUiTest {
                 "no-groups" to model("""{"project":"web","test_groups":null}"""),
                 "draft-errors" to model(answer).also { m ->
                     m.editTestGroups { d -> d.update(0) { it.copy(upTo = "30") }.update(1) { it.copy(name = "Medium", warnOnly = true) } }
-                    m.testGroupsError = "test group `medium` is not in `nightly`: nightly must cover every group, so no test is never run"
+                    m.testGroupsError = "test group `medium` is not in `nightly`: nightly must cover every group, so every test runs at least once a night"
                 },
                 "viewer" to model(answer, owner = false),
             )

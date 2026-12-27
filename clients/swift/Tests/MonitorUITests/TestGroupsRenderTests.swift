@@ -51,7 +51,7 @@ final class TestGroupsRenderTests: XCTestCase {
                 try shot("no-groups", width: width, dark: dark, TestGroupsSection(model: none, snapshot: none.settings!))
                 let draft = model(Self.answer)
                 draft.editTestGroups { $0.rows[0].upTo = "30"; $0.rows[1].name = "Medium"; $0.rows[1].warnOnly = true }
-                draft.testGroupsError = "test group `medium` is not in `nightly`: nightly must cover every group, so no test is never run"
+                draft.testGroupsError = "test group `medium` is not in `nightly`: nightly must cover every group, so every test runs at least once a night"
                 try shot("draft-errors", width: width, dark: dark, TestGroupsSection(model: draft, snapshot: draft.settings!))
                 let viewer = model(Self.answer, owner: false)
                 try shot("viewer", width: width, dark: dark, TestGroupsSection(model: viewer, snapshot: viewer.settings!))
