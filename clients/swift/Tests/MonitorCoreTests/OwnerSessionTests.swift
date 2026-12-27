@@ -49,4 +49,167 @@ final class OwnerSessionTests: XCTestCase {
         XCTAssertEqual(t.kind, "health")
         XCTAssertEqual(t.messages.map(\.text), ["hello"])
     }
+
+    // MARK: a message and a link that is down (#3998)
+
+    /// A model with session 7 open and idle, and the commands it sends.
+    @MainActor
+    private final class Chat {
+        let model = MonitorModel()
+        var sent: [Mason_V1_Command] = []
+        var texts: [String] {
+            sent.filter { $0.raw.path == "/sessions/7/messages" }.map {
+                let o = try? JSONSerialization.jsonObject(with: Data($0.raw.json.utf8)) as? [String: Any]
+                return o?["text"] as? String ?? ""
+            }
+        }
+        var lastSend: String { sent.last { $0.raw.path == "/sessions/7/messages" }?.id ?? "" }
+        var fetches: Int { sent.filter { $0.raw.path == "/sessions/7" }.count }
+    }
+
+    private func chat() -> Chat {
+        let c = Chat()
+        c.model.sender = { [unowned c] in c.sent.append($0) }
+        c.model.apply(welcome())
+        c.model.ownerSessionDialog = 7
+        fetched(c, [(1, "agent", "hello")])
+        return c
+    }
+
+    private func welcome() -> Mason_V1_ServerMessage {
+        var m = Mason_V1_ServerMessage()
+        m.welcome = Mason_V1_Welcome()
+        return m
+    }
+
+    private func result(_ c: Chat, _ id: String, ok: Bool, error: String = "", json: String = "") {
+        var r = Mason_V1_CommandResult()
+        r.id = id
+        r.ok = ok
+        r.error = error
+        r.json = json
+        c.model.handle(result: r)
+    }
+
+    /// masond's answer to the fetch of session 7.
+    private func fetched(_ c: Chat, _ rows: [(Int, String, String)], working: Bool = false) {
+        let list: [[String: Any]] = rows.map { ["id": $0.0, "role": $0.1, "text": $0.2] }
+        let o: [String: Any] = ["session": ["id": 7, "state": working ? "working" : "open", "working": working, "messages": list]]
+        result(c, "osession:7", ok: true, json: String(decoding: try! JSONSerialization.data(withJSONObject: o), as: UTF8.self))
+    }
+
+    private func say(_ c: Chat, _ text: String) {
+        c.model.chatComposer.draft = text
+        c.model.submitChat()
+    }
+
+    func testAMessageSentWhileTheLinkIsDownGoesOutAfterTheReconnect() {
+        let c = chat()
+        c.model.disconnected()
+        say(c, "first")
+        say(c, "second")
+        XCTAssertEqual(c.texts, [])
+        XCTAssertEqual(c.model.chatComposer.queued.map(\.text), ["first", "second"])
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        let before = c.fetches
+        c.model.apply(welcome())
+        XCTAssertEqual(c.fetches, before + 1)
+        XCTAssertEqual(c.texts, [], "not before the session is fetched again")
+        fetched(c, [(1, "agent", "hello")])
+        XCTAssertEqual(c.texts, ["first"])
+        XCTAssertEqual(c.model.chatComposer.queued.map(\.text), ["second"])
+    }
+
+    func testARefusedOrUnsentMessageReturnsToTheDraft() {
+        // Refused: back before what was typed since.
+        let c = chat()
+        say(c, "please")
+        XCTAssertEqual(c.model.chatComposer.draft, "")
+        c.model.chatComposer.draft = "typed since"
+        result(c, c.lastSend, ok: false, error: "the agent is still replying")
+        XCTAssertEqual(c.model.chatComposer.draft, "please\n\ntyped since")
+        XCTAssertEqual(c.model.ownerSessionError, "the agent is still replying")
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+
+        // Never handed to a socket: the connection has none.
+        let d = chat()
+        let connection = MonitorConnection(model: d.model, port: 1)
+        say(d, "lost one")
+        XCTAssertEqual(d.model.chatComposer.draft, "lost one")
+        XCTAssertFalse(d.model.ownerSession?.working ?? true)
+        withExtendedLifetime(connection) {}
+
+        // Another session is on screen by the time of the refusal: it does not get the text.
+        let e = chat()
+        say(e, "for seven")
+        let id = e.lastSend
+        e.model.openOwnerSession(8)
+        result(e, id, ok: false, error: "no")
+        XCTAssertEqual(e.model.chatComposer.draft, "")
+        XCTAssertNil(e.model.ownerSessionError)
+        e.model.openOwnerSession(7)
+        XCTAssertEqual(e.model.chatComposer.draft, "for seven")
+    }
+
+    func testAReconnectClearsAStuckWorkingState() {
+        let c = chat()
+        say(c, "go")
+        XCTAssertTrue(c.model.ownerSession?.working ?? false)
+        c.model.disconnected()
+        let before = c.fetches
+        c.model.apply(welcome())
+        XCTAssertEqual(c.fetches, before + 1)
+        fetched(c, [(1, "agent", "hello")])
+        XCTAssertFalse(c.model.ownerSession?.working ?? true)
+        XCTAssertEqual(c.model.chatComposer.draft, "go", "it did not arrive")
+        XCTAssertEqual(c.texts, ["go"], "and it is not sent again by itself")
+    }
+
+    func testAfterAReconnectTheTranscriptSaysWhetherAMessageArrived() {
+        // It arrived: nothing comes back, and the queue waits for its turn to end.
+        let c = chat()
+        say(c, "go")
+        say(c, "next")
+        c.model.disconnected()
+        c.model.apply(welcome())
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go")], working: true)
+        XCTAssertEqual(c.model.chatComposer.draft, "")
+        XCTAssertEqual(c.model.chatComposer.queued.map(\.text), ["next"])
+        fetched(c, [(1, "agent", "hello"), (2, "owner", "go"), (3, "agent", "done")])
+        XCTAssertEqual(c.texts, ["go", "next"])
+
+        // The same words again: the earlier row is not this message's. It did not arrive, so it
+        // and what was queued behind it go back, in order.
+        let d = chat()
+        fetched(d, [(1, "owner", "again")])
+        say(d, "again")
+        say(d, "after it")
+        d.model.disconnected()
+        d.model.apply(welcome())
+        fetched(d, [(1, "owner", "again")])
+        XCTAssertEqual(d.model.chatComposer.draft, "again\n\nafter it")
+        XCTAssertTrue(d.model.chatComposer.queued.isEmpty)
+        XCTAssertEqual(d.texts, ["again"])
+
+        // Two identical messages, one row: the first arrived, the second comes back.
+        let e = chat()
+        e.model.sendOwnerMessage("twice")
+        e.model.sendOwnerMessage("twice")
+        e.model.disconnected()
+        e.model.apply(welcome())
+        fetched(e, [(1, "agent", "hello"), (2, "owner", "twice")])
+        XCTAssertEqual(e.model.chatComposer.draft, "twice")
+    }
+
+    func testAnotherDaemonGetsNoneOfTheLastOnesText() {
+        let c = chat()
+        c.model.chatBelongs(toDaemon: "aa")
+        c.model.disconnected()
+        say(c, "for the first")
+        c.model.chatBelongs(toDaemon: "bb")
+        XCTAssertNil(c.model.ownerSessionDialog)
+        c.model.openOwnerSession(7)
+        XCTAssertEqual(c.model.chatComposer.draft, "")
+        XCTAssertTrue(c.model.chatComposer.queued.isEmpty)
+    }
 }
