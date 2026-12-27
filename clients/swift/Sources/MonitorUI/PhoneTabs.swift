@@ -189,6 +189,9 @@ struct PhoneTasksScreen: View {
         let shape = SidebarMotionInput(model: model, query: query, collapsed: collapsed)
         let animation = memory.step(shape, motion: motion)
         return List {
+            if model.sidebar == nil {
+                ViewLoadingView(model: model, page: .sidebar).listRowSeparator(.hidden)
+            }
             ForEach(model.sidebar?.sections ?? [], id: \.state) { sec in
                 let rows = sec.rows.filter { PhoneSearch.matches($0, query: query) }
                 if query.isEmpty || !rows.isEmpty {
