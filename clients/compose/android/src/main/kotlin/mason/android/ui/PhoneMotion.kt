@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package mason.android.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import mason.monitor.Motion
+import mason.monitor.ShownRow
+import mason.monitor.ShownRows
 import mason.monitor.ui.animatePlacement
 import mason.monitor.ui.distinctKeys
 import mason.monitor.ui.moveSpec
@@ -89,4 +99,64 @@ internal fun Modifier.movingRow(shown: RowMotion, key: RowKey): Modifier {
     LaunchedEffect(alpha) { if (alpha.value != 1f) alpha.animateTo(1f, motion.normalSpec()) }
     val moved = shown.moved
     return animatePlacement(shown.slide) { motion.moveSpec(moved) }.graphicsLayer { this.alpha = alpha.value }
+}
+
+/** How many of the keys in both lists stand in another order among themselves. */
+internal fun rowsReordered(before: List<String>, after: List<String>): Int {
+    val kept = before.filter(after.toHashSet()::contains)
+    val now = after.filter(before.toHashSet()::contains)
+    return kept.indices.count { kept[it] != now.getOrNull(it) }
+}
+
+/**
+ * What one list on the Landing page or Home's preview animates (#3783). A row that comes or goes
+ * opens or shuts, so the rest follow it without a slide of their own; rows slide only when they
+ * change order. Nothing animates on the first list or on another [update] epoch.
+ */
+internal class MovingRows<T> {
+    private val shown = ShownRows<T>()
+    private var last: List<Pair<String, T>> = emptyList()
+    private var epoch: Any? = null
+
+    val generation get() = shown.generation
+    var slide = false
+        private set
+    var moved = 0
+        private set
+
+    fun update(next: List<Pair<String, T>>, epoch: Any, motion: Motion): List<ShownRow<T>> {
+        // Composing the same list again must not cut a slide short.
+        if (next != last || epoch != this.epoch) {
+            moved = if (epoch == this.epoch) rowsReordered(last.map { it.first }, next.map { it.first }) else 0
+            slide = moved > 0 && motion.move(moved) > 0
+            last = next
+            this.epoch = epoch
+        }
+        return shown.update(next, epoch, motion.normal > 0)
+    }
+
+    fun drop(key: String) = shown.drop(key)
+}
+
+/** [items] as keyed rows of the enclosing column: new ones fade in, gone ones fade out, reordered ones slide. */
+@Composable
+internal fun <T> MovingList(items: List<Pair<String, T>>, epoch: Any, row: @Composable (T, Boolean) -> Unit) {
+    val motion = LocalMotion.current
+    val list = remember { MovingRows<T>() }
+    list.update(items, epoch, motion).forEach { r ->
+        key(list.generation, r.key) {
+            val state = remember { MutableTransitionState(!r.entering) }
+            state.targetState = !r.leaving
+            val moved = list.moved
+            AnimatedVisibility(
+                state,
+                Modifier.animatePlacement(list.slide) { motion.moveSpec(moved) },
+                enter = expandVertically(motion.normalSpec()) + fadeIn(motion.normalSpec()),
+                exit = shrinkVertically(motion.normalSpec()) + fadeOut(motion.normalSpec()),
+            ) { Column { row(r.value, r.leaving) } }
+            if (r.leaving) LaunchedEffect(state.isIdle, state.currentState) {
+                if (state.isIdle && !state.currentState) list.drop(r.key)
+            }
+        }
+    }
 }

@@ -24,6 +24,9 @@ struct ReleasesPage: View {
                 Text(v.problem).font(theme.body()).foregroundStyle(theme.attention)
                     .padding(.horizontal, theme.spacingLarge)
             }
+            if model.releases == nil {
+                ViewLoadingView(model: model, page: .releases).padding(.horizontal, theme.spacingLarge)
+            }
             ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: theme.spacingLarge) {
                     ForEach(cards, id: \.train.name) { c in
