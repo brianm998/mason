@@ -540,6 +540,8 @@ struct State {
 struct PostLandQueue {
     running: bool,
     pending: Vec<(u64, String)>,
+    /// Landings whose run gave no result: folded into the next one (#3993).
+    kept: Vec<(u64, String)>,
 }
 
 /// Why a project admits nothing new, and the task filed for it.
@@ -588,6 +590,50 @@ fn red_names_of(
         );
     }
     out
+}
+
+/// What a later run says about the names a post-land range run saw red.
+#[derive(PartialEq, Eq)]
+enum SameRed {
+    /// Some of them are red again.
+    Red,
+    /// None is red, and the run got far enough to say so of each.
+    Green,
+    /// None is red, but the run did not finish for at least one: it says nothing.
+    NoResult,
+}
+
+/// Compare the red names of `at` (a bisect or confirming run) with `red`, those of the range
+/// run (#3993). A red on another name, or a part that ran out of time, moves no blame.
+fn same_red(at: &crate::suites::OverRun, red: &BTreeSet<(String, String)>) -> SameRed {
+    if at.network.is_some() {
+        return SameRed::NoResult;
+    }
+    if !red_names_of(at, &post_land_red(at)).is_disjoint(red) {
+        return SameRed::Red;
+    }
+    let finished = |(suite, test): &(String, String)| {
+        if !at.failed.contains(suite) {
+            return true;
+        }
+        if at.timed_out.contains(suite) || at.unfinished.contains_key(suite) {
+            return false;
+        }
+        match at.failing.get(suite) {
+            // The suite built and ran to its end; a script may still not have been started.
+            Some(f) if !f.is_empty() => {
+                test.is_empty()
+                    || !crate::exitcov::not_run_ids(f).contains(crate::exitcov::script_id(test))
+            }
+            // Red naming nothing (killed, or not built): no test is known to have run.
+            _ => false,
+        }
+    };
+    if at.green || red.iter().all(finished) {
+        SameRed::Green
+    } else {
+        SameRed::NoResult
+    }
 }
 
 /// Is the red `(suite, test)` proved green on `tree`: seen passing there by a run of this daemon
@@ -884,7 +930,9 @@ fn post_land_red(r: &crate::suites::OverRun) -> std::collections::BTreeSet<Strin
     r.failed
         .iter()
         .filter(|s| {
-            r.failing.get(*s).is_some_and(|t| !t.is_empty())
+            r.failing
+                .get(*s)
+                .is_some_and(|t| t.iter().any(|n| crate::exhausted::ran(n)))
                 || (!r.unfinished_without_failure(s) && did_not_compile(&r.notes, s))
         })
         .cloned()
@@ -905,6 +953,10 @@ fn lift_red_entries(d: &Daemon, r: &crate::suites::OverRun) {
         let _ = d.store.ledger_lift(suite, passed);
     }
 }
+
+/// How often a post-land run that gave no result is made again before its suites are owed as
+/// debts (#3993).
+const POST_LAND_AGAIN: u64 = 3;
 
 /// At startup (#3012): the holds a red post-land run left are put back at once, and the landings
 /// whose post-land run never finished are run again (one thread per project, once the
@@ -1396,7 +1448,19 @@ impl Landing {
             q.running = false;
             return None;
         }
-        Some(std::mem::take(&mut q.pending))
+        let mut range = std::mem::take(&mut q.kept);
+        range.append(&mut q.pending);
+        Some(range)
+    }
+
+    /// Run `landings` again with the next post-land run (their run gave no result).
+    fn postland_keep(&self, p: ProjectId, landings: Vec<(u64, String)>) {
+        self.lock()
+            .postland
+            .entry(p)
+            .or_default()
+            .kept
+            .extend(landings);
     }
 
     /// A task's place in its project's landing queue, counting from 1 (#2611).
@@ -20785,6 +20849,12 @@ impl Runner {
             let ranged = verify.then(|| self.post_land_range(&range, def, log_dir));
             let owed = self.post_land_owed(&range, def, log_dir);
             let kind = if verify { "range" } else { "owed" };
+            // Did the suites of these landings go unrun? Owed scripts stay listed either way, so
+            // when there was a range run it alone says (#3993).
+            let lost = matches!(
+                ranged.as_ref().or(owed.as_ref()),
+                Some(PostLandEnd::NoResult(_))
+            );
             let end = match (ranged, owed) {
                 (Some(a), Some(b)) => a.and(b),
                 (Some(e), None) | (None, Some(e)) => e,
@@ -20797,10 +20867,85 @@ impl Runner {
             }
             let batches: Vec<u64> = range.iter().map(|l| l.0).collect();
             let tip = range.last().map_or("", |l| l.1.as_str());
+            if lost {
+                // Counted first: what is recorded is then what a restart finds.
+                self.post_land_lost(&range, def, &end);
+                record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
+                continue;
+            }
             record_post_land(&self.d, &name, &batches, tip, kind, &end, now_ms());
             for (b, _) in &range {
                 let _ = self.d.store.done_postland_pending(&name, *b);
             }
+        }
+    }
+
+    /// The run of `range` gave no result (#3993): each landing stays owed one, to be made again
+    /// with the next landing or at the next start, up to [`POST_LAND_AGAIN`] times. After that
+    /// the loss is noted on its batch and the suites it did not run are owed by its tasks.
+    fn post_land_lost(
+        &self,
+        range: &[(u64, String)],
+        def: &mason_definition::Definition,
+        end: &PostLandEnd,
+    ) {
+        let d = &self.d;
+        let name = self.project().id.clone();
+        let (mut kept, mut gone) = (vec![], vec![]);
+        for l in range {
+            match d.store.count_postland_try(&name, l.0) {
+                Ok(n) if n > POST_LAND_AGAIN => gone.push(l.clone()),
+                _ => kept.push(l.clone()),
+            }
+        }
+        d.landing.postland_keep(self.pid, kept);
+        if gone.is_empty() {
+            return;
+        }
+        // The suites of a batch verified before it landed have run; only owed scripts were left.
+        let unrun: Vec<(u64, String)> = gone
+            .iter()
+            .filter(|(b, _)| !self.verified_before_landing(*b))
+            .cloned()
+            .collect();
+        let suites = if unrun.is_empty() {
+            vec![]
+        } else {
+            self.post_land_selection(def, &unrun).0
+        };
+        let rows = d.store.batches(Some(&name), 500).unwrap_or_default();
+        let scheduled = crate::schedule::has_full_test_trigger(&self.project().schedules());
+        let scopes: Vec<String> = suites.iter().map(|s| format!("suite:{s}")).collect();
+        for (b, _) in &gone {
+            let lost_suites = !scopes.is_empty() && unrun.iter().any(|(u, _)| u == b);
+            let owed = if lost_suites {
+                let tasks: Vec<u64> = rows
+                    .iter()
+                    .find(|r| r.id == *b)
+                    .map(|r| {
+                        r.landed
+                            .split(',')
+                            .filter_map(|t| t.trim().parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let why = format!(
+                    "the post-land run of batch #{b} gave no result: {}",
+                    end.detail()
+                );
+                crate::suites::owe_to_full_test(d, &name, &tasks, &scopes, scheduled, &why);
+                format!("; {} owed as debts", suites.join(", "))
+            } else {
+                String::new()
+            };
+            let _ = d.store.append_batch_note(
+                *b,
+                &format!(
+                    "post-land run lost: no result after being made again {POST_LAND_AGAIN} \
+                     times{owed}"
+                ),
+            );
+            let _ = d.store.done_postland_pending(&name, *b);
         }
     }
 
@@ -21174,7 +21319,7 @@ impl Runner {
             .iter()
             .flat_map(|h| h.red.iter().cloned())
             .collect();
-        red.extend(red_now);
+        red.extend(red_now.iter().cloned());
         let early = PostLandHold {
             reason: reason_for(last_batch),
             fix: prior.as_ref().and_then(|h| h.fix),
@@ -21199,15 +21344,14 @@ impl Runner {
                 );
                 // No result: hold all the same, naming the newest landing still suspected, and
                 // back nothing out (#3878).
-                let Some(at) = at.filter(|a| a.network.is_none()) else {
-                    pinned = false;
-                    unbisected = true;
-                    break;
-                };
-                if at.green {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
+                match at.map_or(SameRed::NoResult, |a| same_red(&a, &red_now)) {
+                    SameRed::Green => lo = mid + 1,
+                    SameRed::Red => hi = mid,
+                    SameRed::NoResult => {
+                        pinned = false;
+                        unbisected = true;
+                        break;
+                    }
                 }
             }
             culprit = if unbisected { hi } else { lo };
@@ -21221,7 +21365,7 @@ impl Runner {
         // The evidence is strong: back the landing out instead of filing a task (#3027).
         if pinned
             && self.cfg.post_land_revert
-            && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, r)
+            && self.post_land_revert(def, suites, log_dir, (cb, &cc), &names, &red_now, r)
         {
             // This red is backed out. An older one that named what was red is still held.
             match prior.filter(|h| !h.red.is_empty()) {
@@ -21266,10 +21410,15 @@ impl Runner {
                 "The landing was verified only by lint and a build before the push \
                  (`verify = \"after\"`)."
             };
+            let mainline = if is_merge(&p.path, &cc) {
+                "-m 1 "
+            } else {
+                ""
+            };
             let body =
                 format!(
                 "{reason}.\n\n{verified} Fix the base, or revert the landing:\n\
-                 `git revert -m 1 {cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
+                 `git revert {mainline}{cc}`\n\nTasks landed: {landed}\nLandings in the run: {}\n\n{}\n\n{}\n",
                 range.iter().map(|(b, _)| format!("#{b}")).collect::<Vec<_>>().join(", "),
                 r.notes.join("\n"),
                 crate::redfix::mark_line(&sig)
@@ -21382,6 +21531,7 @@ impl Runner {
         log_dir: &Path,
         (cb, cc): (u64, &str),
         names: &str,
+        red: &BTreeSet<(String, String)>,
         r: &crate::suites::OverRun,
     ) -> bool {
         let d = &self.d;
@@ -21430,22 +21580,22 @@ impl Runner {
         }
         // The red reproduces on the landing's own commit once more, and not on its parent.
         match self.run_at(def, suites, cc, log_dir, &format!("b{cb}-postconfirm")) {
-            Some(again) if again.network.is_none() && !again.green => {}
+            Some(again) if same_red(&again, red) == SameRed::Red => {}
             _ => return no("the red did not reproduce on the landing's commit"),
         }
         let lock = d.repo_lock(self.pid);
         let (parent, merge) = {
             let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let line = git::run(&p.path, &["rev-list", "--parents", "-n", "1", cc])
-                .unwrap_or_default();
-            let ids: Vec<&str> = line.split_whitespace().collect();
-            (ids.get(1).map(|s| s.to_string()), ids.len() > 2)
+            (
+                git::rev_parse(&p.path, &format!("{cc}^1")).ok(),
+                is_merge(&p.path, cc),
+            )
         };
         let Some(parent) = parent else {
             return no("the landing has no parent");
         };
         match self.run_at(def, suites, &parent, log_dir, &format!("b{cb}-postparent")) {
-            Some(at) if at.network.is_none() && at.green => {}
+            Some(at) if same_red(&at, red) == SameRed::Green => {}
             _ => return no("the landing's parent is not green"),
         }
         // The revert, on the base as it is now.
@@ -21732,6 +21882,11 @@ impl Runner {
         d.poke();
         Some(end)
     }
+}
+
+/// Is `commit` a merge, so that reverting or picking it needs `-m 1`?
+fn is_merge(repo: &Path, commit: &str) -> bool {
+    git::rev_parse(repo, &format!("{commit}^2")).is_ok()
 }
 
 /// How long after a revert check that proved nothing (no network, a run cut off, a base that

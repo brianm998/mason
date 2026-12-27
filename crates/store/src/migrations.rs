@@ -1670,6 +1670,8 @@ const STEPS: &[&str] = &[
          CROSS JOIN test_green_names n ON n.name = o.test;
      CREATE INDEX test_greens_at ON test_greens(at_ms);
      DROP TABLE test_greens_old;",
+    // (#3993) How many post-land runs of a landing gave no result. Additive.
+    "ALTER TABLE postland_pending ADD COLUMN tries INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub const SCHEMA_VERSION: u32 = STEPS.len() as u32;
