@@ -127,6 +127,35 @@ fn a_green_full_test_pays_the_debts_of_its_pause() {
     assert_eq!(open_all(&w, p.id), 0);
 }
 
+#[test]
+fn a_full_test_with_only_warnings_pays_the_debts_and_does_not_say_green() {
+    let w = world(WORLD, &[("checks.sh", CHECKS)]);
+    let t = w.task("t0", &[("x/0.txt", "1")]);
+    let p = start(&w, "waiting", &[], 1);
+    wait_for("landed", 240, || w.landed(t));
+    let row = mason_store::FullTestRow {
+        project: "scratch".into(),
+        schedule: "testing-pause".into(),
+        commit: "abcdef1234567".into(),
+        trigger: full::TESTING_PAUSE.into(),
+        note: "warning: long tests failed: t_slow, t_slower".into(),
+        ..Default::default()
+    };
+    testing_pause::full_finished(&w.d, pid(&w), &row, full::GREEN);
+    assert_eq!(open_all(&w, p.id), 0);
+    let said = w.d.store.interventions(0).unwrap();
+    let said = &said
+        .iter()
+        .find(|i| i.kind == "testing_pause_green")
+        .expect("announced")
+        .detail;
+    assert!(
+        said.contains("passed with a warning (warning: long tests failed: t_slow, t_slower)"),
+        "{said}"
+    );
+    assert!(!said.contains("is green"), "{said}");
+}
+
 fn open_all(w: &W, id: u64) -> usize {
     w.d.store
         .debts(None, true)

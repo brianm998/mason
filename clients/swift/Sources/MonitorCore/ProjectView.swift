@@ -23,15 +23,17 @@ public enum ProjectCardTone: Equatable, Sendable {
 }
 
 /// How the CI card inside a project card is coloured (task 3061). Independent of the project card's
-/// tone: only `red` turns the card's background red, never `rerunning` or `unknown`.
+/// tone: only `red` turns the card's background red, never `rerunning` or `unknown`. `warn` (only tests of
+/// a warning-only group failed) turns it warning yellow.
 public enum CiCardTone: Equatable, Sendable {
-    case green, running, red, rerunning, unknown, none
+    case green, running, red, warn, rerunning, unknown, none
 
     public static func of(state: String) -> CiCardTone {
         switch state {
         case "green": return .green
         case "running": return .running
         case "red": return .red
+        case "warn": return .warn
         case "rerunning": return .rerunning
         case "none": return .none
         default: return .unknown
@@ -47,6 +49,7 @@ public enum CiCardTone: Equatable, Sendable {
         case .green: return "Green"
         case .running: return "Running"
         case .red: return "Red"
+        case .warn: return "Warning"
         case .rerunning: return "Rerunning"
         case .unknown: return "Unknown"
         case .none: return "No CI configured"
@@ -82,11 +85,13 @@ public struct CiCardContent: Equatable, Sendable {
         fullTone = CiCardTone.of(state: c.fullState)
         fullLink = c.fullURL.isEmpty ? nil : URL(string: c.fullURL)
         if !c.fullLine.isEmpty {
-            fullLine = c.fullLine
+            // A warning is never shown by colour alone.
+            let says = c.fullLine.lowercased().contains("warn")
+            fullLine = c.fullState == "warn" && !says ? "\(c.fullLine) (warning)" : c.fullLine
         } else if c.fullState.isEmpty {
             fullLine = ""
         } else {
-            var t = "Full CI: \(c.fullState) \(c.fullSha.prefix(7))"
+            var t = "Full CI: \(c.fullState == "warn" ? "warning" : c.fullState) \(c.fullSha.prefix(7))"
             if c.fullSinceMs != 0 { t += " " + CiCardContent.ago(now.timeIntervalSince1970 - Double(c.fullSinceMs) / 1000) }
             if c.fullBehind > 0 { t += ", \(c.fullBehind) behind" }
             if c.fullRunning { t += ", another running" }

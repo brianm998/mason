@@ -87,13 +87,14 @@ fn save(d: &Daemon, project: &str, items: &[Item]) {
     }
 }
 
-/// The open debts of `task` that the owner asked for (not MASON's own levels and brakes).
+/// The open debts of `task` that the owner asked for (not MASON's own levels and brakes, nor
+/// what landing left unrun when the base moved, though those carry the owner's name).
 fn owner_debts(d: &Daemon, task: u64) -> Vec<mason_store::DebtRow> {
     d.store
         .debts(Some(task), true)
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| !r.owner.starts_with("mason"))
+        .filter(|r| !r.owner.starts_with("mason") && !crate::suites::is_moved_base_debt(&r.reason))
         .collect()
 }
 

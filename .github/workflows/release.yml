@@ -221,6 +221,42 @@ jobs:
             --base-url "file://$RUNNER_TEMP/rel"
           "$RUNNER_TEMP/prefix/bin/mason" --version
 
+  # The installed .deb takes a task from filed to landed with the fake agent, and the previous
+  # published release updates to this run's tarball through the release channel. No secrets.
+  linux-land-e2e:
+    needs: [version, linux-package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, arch: amd64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      VER: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-cli-${{ matrix.arch }}
+          path: dist
+      - name: Install the .deb
+        run: |
+          set -euxo pipefail
+          bash scripts/package/apt-update.sh
+          sudo apt-get install -y ./dist/mason_*.deb minisign
+      - name: Fetch the newest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/package/e2e-previous.sh "${{ matrix.target }}" "$RUNNER_TEMP/previous"
+      - name: Land a task, then update from the last release
+        run: |
+          set -euo pipefail
+          E2E_NEW_TARBALL="dist/mason-$VER-${{ matrix.target }}.tar.gz" \
+          E2E_PREVIOUS_DIR="$RUNNER_TEMP/previous" \
+            bash scripts/package/e2e-installed.sh /usr/bin
+
   # ── macOS CLI + daemon (.pkg, per-arch tarballs) and Swift monitor (.dmg), signed ──
   # Developer ID identities go into a throwaway keychain, as in the star repository's
   # macos-signed-release. Without the secrets (a dry run on a fork) everything is
@@ -437,6 +473,42 @@ jobs:
           bash scripts/install.sh --version "$VER" --prefix "$RUNNER_TEMP/prefix" \
             --base-url "file://$RUNNER_TEMP/rel"
           "$RUNNER_TEMP/prefix/bin/mason" --version
+
+  # As linux-land-e2e, on the installed .pkg and, for the update, the tarball.
+  macos-land-e2e:
+    needs: [version, macos-package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      VER: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: macos-pkg, path: dist }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: macos-cli-tarballs, path: dist }
+      - name: Install the .pkg
+        run: |
+          set -euxo pipefail
+          sudo installer -pkg "$(ls dist/mason-*-macos.pkg)" -target /
+          bash scripts/package/macos-minisign.sh "$RUNNER_TEMP/minisign-bin"
+          echo "$RUNNER_TEMP/minisign-bin" >> "$GITHUB_PATH"
+      - name: Fetch the newest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/package/e2e-previous.sh "${{ matrix.target }}" "$RUNNER_TEMP/previous"
+      - name: Land a task, then update from the last release
+        run: |
+          set -euo pipefail
+          E2E_NEW_TARBALL="dist/mason-$VER-${{ matrix.target }}.tar.gz" \
+          E2E_PREVIOUS_DIR="$RUNNER_TEMP/previous" \
+            bash scripts/package/e2e-installed.sh /usr/local/bin
 
   # The dmg is checked, never launched: a window would block a headless runner.
   macos-dmg-e2e:
@@ -703,9 +775,11 @@ jobs:
       - version
       - linux-package
       - linux-e2e
+      - linux-land-e2e
       - macos-package
       - macos-pkg-e2e
       - macos-tarball-e2e
+      - macos-land-e2e
       - macos-dmg-e2e
       - compose-package
       - compose-deb-e2e
@@ -733,17 +807,20 @@ jobs:
           set -euo pipefail
           res() { echo "$NEEDS" | jq -r --arg j "$1" '.[$j].result // "missing"'; }
           mkdir -p dist
-          # artifact : the job that tested it
-          for pair in linux-cli-amd64:linux-e2e linux-cli-arm64:linux-e2e \
-                      macos-pkg:macos-pkg-e2e macos-cli-tarballs:macos-tarball-e2e \
+          # artifact : the jobs that tested it (all must have succeeded)
+          for pair in linux-cli-amd64:linux-e2e+linux-land-e2e linux-cli-arm64:linux-e2e+linux-land-e2e \
+                      macos-pkg:macos-pkg-e2e+macos-land-e2e macos-cli-tarballs:macos-tarball-e2e+macos-land-e2e \
                       macos-dmg:macos-dmg-e2e compose-deb:compose-deb-e2e compose-msi:compose-msi-e2e \
                       windows-cli-zip:windows-e2e windows-cli-msi:windows-e2e; do
-            art=${pair%%:*}; job=${pair##*:}
-            r=$(res "$job")
-            if [ "$r" != success ]; then
-              echo "::error::Dropping $art: $job finished '$r'"
-              continue
-            fi
+            art=${pair%%:*}; jobs=${pair##*:}; ok=1
+            for job in ${jobs//+/ }; do
+              r=$(res "$job")
+              if [ "$r" != success ]; then
+                echo "::error::Dropping $art: $job finished '$r'"
+                ok=0
+              fi
+            done
+            [ "$ok" = 1 ] || continue
             [ -d "artifacts/$art" ] && cp -v artifacts/"$art"/* dist/ || echo "::error::artifact $art is missing"
           done
           if [ "$DRY" != true ] && [ "$(res macos-package | tr -d '\n')" = success ] && \

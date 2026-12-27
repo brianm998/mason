@@ -23,8 +23,8 @@ out=$(run) && rc=0 || rc=$?
 [ "$rc" = 1 ]
 printf '%s\n' "$out" | grep -qF 'test exit_census_row::s99999.sh ... FAILED'
 printf '%s\n' "$out" | grep -qF 'python3 -I docs/exit-scripts/exit-census.py --out docs/exit-scripts/census.tsv'
-# (c) with a row
-printf 's99999.sh\tdead\t%b\n' "$cols" >> docs/exit-scripts/census.tsv
+# (c) with a row (e2e: any other class must be in not-e2e-allowed.txt, #3791)
+printf 's99999.sh\te2e\t%b\n' "$cols" >> docs/exit-scripts/census.tsv
 out=$(run) && rc=0 || rc=$?
 [ "$rc" = 0 ] && ! printf '%s\n' "$out" | grep -q FAILED
 # (d) row without a script

@@ -162,6 +162,17 @@ final class ProjectViewTests: XCTestCase {
         XCTAssertEqual(CiCardTone.of(state: "something new"), .unknown)
     }
 
+    func testAWarningCiIsItsOwnToneWithAWord() {
+        XCTAssertEqual(CiCardTone.of(state: "warn"), .warn)
+        XCTAssertFalse(CiCardTone.warn.redBackground)
+        XCTAssertEqual(CiCardContent(ci("warn")).word, "Warning")
+        var s = ci("warn")
+        s.fullState = "warn"; s.fullSha = "a1ad6d7abcdef"
+        XCTAssertEqual(CiCardContent(s).fullLine, "Full CI: warning a1ad6d7")
+        s.fullLine = "Full run on a1ad6d7 was red"
+        XCTAssertEqual(CiCardContent(s).fullLine, "Full run on a1ad6d7 was red (warning)")
+    }
+
     func testCiCardLinkIsTheUrlAndAbsentWhenEmpty() {
         let c = CiCardContent(ci("red"))
         XCTAssertEqual(c.link?.absoluteString, "https://github.com/o/r/actions/runs/7")

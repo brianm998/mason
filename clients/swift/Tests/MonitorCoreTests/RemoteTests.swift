@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import MasonProtocol
+import Network
 import XCTest
 
 @testable import MonitorCore
@@ -98,7 +99,106 @@ final class RemoteTests: XCTestCase {
         d.attemptEnded(welcomed: false)
         XCTAssertEqual(d.current()?.host, "m.ts.net")
         d.attemptEnded(welcomed: true)
-        XCTAssertEqual(d.current()?.host, "m.local", "a welcome starts the walk over")
+        XCTAssertEqual(d.current()?.host, "m.ts.net", "the address that worked is tried first")
+        d.attemptEnded(welcomed: false)
+        XCTAssertEqual(d.current()?.host, "m.local", "then the rest")
+    }
+
+    func testANewlyFoundLocalAddressStillGoesFirst() {
+        let s = FakeSource()
+        let d = RemoteDiscovery(paired: daemon(), source: s)
+        _ = d.current()
+        d.attemptEnded(welcomed: false)
+        _ = d.current()
+        d.attemptEnded(welcomed: true)
+        s.found = [service(fp: fp, host: "192.168.1.5", port: 9001)]
+        XCTAssertEqual(d.candidates().map(\.host), ["192.168.1.5", "m.ts.net", "m.local"])
+        // The same when the remembered address is one no longer listed.
+        let gone = RemoteDiscovery(paired: daemon(), source: s, lastGood: "10.1.1.1:7424")
+        XCTAssertEqual(gone.candidates().map(\.host), ["192.168.1.5", "10.1.1.1", "m.local", "m.ts.net"])
+    }
+
+    /// Stands in for the attempt's delay: each waits until `fire` or its cancellation.
+    final class Delays: @unchecked Sendable {
+        private let lock = NSLock()
+        private var waits: [AsyncStream<Void>.Continuation] = []
+        private var seen: [TimeInterval] = []
+        var asked: [TimeInterval] { lock.lock(); defer { lock.unlock() }; return seen }
+        func wait(_ seconds: TimeInterval) async throws {
+            let (stream, c) = AsyncStream<Void>.makeStream()
+            lock.lock(); waits.append(c); seen.append(seconds); lock.unlock()
+            for await _ in stream { break }
+            try Task.checkCancellation()
+        }
+        func fire(_ i: Int) { lock.lock(); defer { lock.unlock() }; if i < waits.count { waits[i].yield() } }
+    }
+
+    func testAnAttemptThatIsNotWelcomedInTimeIsEnded() async throws {
+        let model = MonitorModel()
+        let (store, tokens) = paired()
+        let sockets = Box<[RemoteFakeSocket]>([])
+        let delays = Delays()
+        var t = ConnectionTiming()
+        t.policy = ReconnectPolicy(scale: 0.01)
+        t.watchEvery = 0.02
+        t.pingEvery = 0.05
+        t.attemptDelay = { try await delays.wait($0) }
+        let s = RemoteSession(model: model, store: store, tokens: tokens, source: nil, timing: t, makeSocket: { _ in
+            let socket = RemoteFakeSocket()
+            sockets.value.append(socket)
+            return socket
+        })
+        s.activate()
+        await waitUntil("the first attempt's limit") { delays.asked.count == 1 }
+        guard delays.asked == [RemoteSession.attemptLimit] else {
+            s.deactivate()
+            return XCTFail("the attempt has no limit: \(delays.asked)")
+        }
+        delays.fire(0)
+        await waitUntil("the next attempt") { sockets.value.count == 2 && delays.asked.count == 2 }
+        XCTAssertTrue(sockets.value[0].closed)
+        XCTAssertEqual(sockets.value.map { $0.opened?.host }, ["m.local", "m.ts.net"])
+        guard sockets.value.count == 2 else { return s.deactivate() }
+        sockets.value[1].push(try welcomeJSON())
+        await waitUntil("connected") { model.connected }
+        delays.fire(1)
+        let pings = sockets.value[1].sent.count
+        await waitUntil("a later ping") { sockets.value[1].sent.count > pings }
+        XCTAssertFalse(sockets.value[1].closed, "a welcomed connection has no limit")
+        s.deactivate()
+    }
+
+    func testAResolveThatIsWaitingIsTriedAgain() {
+        let source = BonjourServiceSource()
+        let started = Started()
+        source.startConnection = { started.add($0) }
+        let record = ServiceRecord(instance: "MASON on m", proto: 1, fingerprint: fp, version: "1")
+        source.update([(record, .hostPort(host: "127.0.0.1", port: 9))])
+        _ = source.services()
+        XCTAssertEqual(started.all.count, 1, "one at a time")
+        started.all[0].stateUpdateHandler?(.waiting(.posix(.ENETUNREACH)))
+        XCTAssertTrue(source.services().isEmpty)
+        XCTAssertEqual(started.all.count, 2, "a waiting resolve is not resolved: it is tried again")
+        source.stop()
+    }
+
+    final class Started: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [NWConnection] = []
+        var all: [NWConnection] { lock.lock(); defer { lock.unlock() }; return list }
+        func add(_ c: NWConnection) { lock.lock(); list.append(c); lock.unlock() }
+    }
+
+    func testTheRememberedAddressBelongsToItsDaemon() {
+        let (store, tokens) = paired()
+        let s = session(model: MonitorModel(), store: store, tokens: tokens, sockets: Box([]))
+        s.rememberGood("m.ts.net:7424", fingerprint: other)
+        XCTAssertNil(store.load()?.lastGood, "a welcome from the daemon paired before")
+        s.rememberGood("m.ts.net:7424", fingerprint: fp)
+        XCTAssertEqual(store.load()?.lastGood, "m.ts.net:7424")
+        // Pairing writes a new record, and unpairing clears it: neither keeps the address.
+        store.save(PairedRecord(daemon()))
+        XCTAssertNil(store.load()?.lastGood)
     }
 
     func testARecordWithAnotherFingerprintIsIgnored() {

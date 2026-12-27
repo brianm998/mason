@@ -763,11 +763,7 @@ pub(super) fn suite_settled(
     landed: &str,
     tip: &str,
 ) -> Option<String> {
-    let moved = row
-        .reason
-        .strip_prefix(OWED_TO_FULL_TEST)
-        .unwrap_or(&row.reason)
-        .starts_with(MOVED_BASE_DEBT);
+    let moved = is_moved_base_debt(&row.reason);
     suite_proof(d, p, row, suite, landed, tip)
         .or_else(|| {
             (!moved)
@@ -2876,6 +2872,17 @@ fn pay_inner(
                     );
                 }
                 verdicts.push(notes.join("; "));
+            }
+            SuiteRun::Done {
+                outcome: SuiteOutcome::Warned,
+                notes,
+                ..
+            } => {
+                // Not paid for the tests that failed, but nothing a code change is owed for.
+                all_green = false;
+                let why = notes.join("; ");
+                verdicts.push(why.clone());
+                flaky_only.get_or_insert(why);
             }
             SuiteRun::Done { notes, .. } if repay.is_some() && only_unrun_excused(&notes) > 0 => {
                 // The same scripts never started at the base either: unfinished, not red.

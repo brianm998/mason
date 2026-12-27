@@ -117,6 +117,11 @@ jobs:
           shared-key: mason-run
           save-if: ${{ github.ref == 'refs/heads/develop' }}
           cache-on-failure: true
+      # cargo-nextest runs the cargo-workspace suite (#3347); the version is pinned in the script.
+      - name: install cargo-nextest
+        if: contains(fromJSON(inputs.toolchains), 'rust')
+        shell: bash
+        run: bash scripts/install-nextest.sh
       - name: build and pack the test executables
         shell: bash
         run: |
@@ -131,7 +136,9 @@ jobs:
           case "$command" in
           *test-shard.py*)
             # The same command the shards run: test-shard.py builds it, copies the executables
-            # and the helper binaries under $dir and writes manifest.json.
+            # and the helper binaries under $dir and writes manifest.json. With
+            # MASON_TEST_ENGINE=nextest it runs `cargo nextest archive` instead and leaves
+            # tests.tar.zst (plus helpers/) there, which each shard runs with --partition.
             MASON_EMIT_MANIFEST="$dir" sh -c "$command"
             ;;
           *)
@@ -218,6 +225,12 @@ jobs:
           shared-key: mason-run
           save-if: ${{ github.ref == 'refs/heads/develop' }}
           cache-on-failure: true
+      # cargo-nextest runs the cargo-workspace suite (#3347); the version is pinned in the script.
+      # Windows runs only `cargo check` (windows-check), and the script has no pinned build for it.
+      - name: install cargo-nextest
+        if: runner.os != 'Windows' && contains(fromJSON(inputs.toolchains), 'rust')
+        shell: bash
+        run: bash scripts/install-nextest.sh
       - name: Select Xcode
         if: runner.os == 'macOS' && contains(fromJSON(inputs.toolchains), 'swift')
         shell: bash
@@ -301,7 +314,7 @@ jobs:
               # executables (and fails, naming the file, when one is missing; it never rebuilds).
               export MASON_PREBUILT="$RUNNER_TEMP/mason-prebuilt"
               build=""
-              if [ ! -f "$MASON_PREBUILT/manifest.json" ]; then
+              if [ ! -f "$MASON_PREBUILT/manifest.json" ] && [ ! -f "$MASON_PREBUILT/tests.tar.zst" ]; then
                 command="echo 'the build job produced no prebuilt tests (it failed); see its log' >&2; exit 1"
               fi
               ;;

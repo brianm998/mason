@@ -77,6 +77,11 @@ fn message(partial: bool, sid: &str, id: u32, content: Value) {
     }
 }
 
+/// `sh`, or Git Bash on Windows, where `sh` need not be on the step's PATH (decision 0261).
+fn shell() -> std::path::PathBuf {
+    mason_platform::shell::shell_program().unwrap_or_else(|_| "sh".into())
+}
+
 fn head() -> String {
     let o = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -150,7 +155,7 @@ fn hooks(args: &[String], input: &Value) -> Vec<Value> {
         }
         for hook in entry["hooks"].as_array().into_iter().flatten() {
             let command = hook["command"].as_str().unwrap_or_default();
-            let child = std::process::Command::new("sh")
+            let child = std::process::Command::new(shell())
                 .args(["-c", command])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
@@ -415,7 +420,7 @@ fn main() {
         } else if let Some(cmd) = a.get("sh").and_then(Value::as_str) {
             // The prompt is handed to the command, so a scripted "agent" can read what
             // it was told (its reserved numbers, say) the way a real one would.
-            let st = std::process::Command::new("sh")
+            let st = std::process::Command::new(shell())
                 .args(["-c", cmd])
                 .env("FAKE_PROMPT", &prompt)
                 .status();
