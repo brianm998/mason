@@ -85,6 +85,8 @@ HAND = {
     PREFIX + "CARGO_SHIM_LOG": ("path", "the exit-script runners' copy of MASON_CARGO_RUN_LOG that the cargo shim in cargo-only.sh answers `cargo test` calls from (#2867); checked by hand", "keep"),
     PREFIX + "CARGO_SHIM_DEPTH": ("guard", "how many cargo shims of cargo-only.sh are nested around this call; a shim run inside 8 others exits 127 instead of looping; set only by the shim (#3896)", "keep"),
     PREFIX + "CARGO_SHIM_COUNT": ("test hook", "file the cargo shim in cargo-only.sh appends a line to for each call it answered from the run log, so a test can count them (#2867); checked by hand", "keep"),
+    PREFIX + "GIT_LAUNCH_CHILD_DIR": ("test hook", "names the directory the git launch budget test's child writes its traces to, so the child runs the scenarios under GIT_TRACE2_EVENT (git_launch_budget.rs); checked by hand", "make test-only"),
+    PREFIX + "GIT_LAUNCH_ARGS": ("test hook", "when set, the git launch budget test prints each git command it counts (git_launch_budget.rs); checked by hand", "make test-only"),
 }
 HAND_PREFIX = {
     PREFIX + "CARGO_ONLY_": ("gate", "scripts/cargo-only.sh family; T2's manifest replaces cargo-only.sh; checked by hand", "retired by T2's plan"),

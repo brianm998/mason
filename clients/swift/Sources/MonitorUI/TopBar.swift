@@ -511,7 +511,9 @@ struct BannersView: View {
         .accessibilityIdentifier("notification-detail")
     }
 
-    private func rowHeight(_ r: NotificationRow) -> CGFloat { heights[r.key] ?? 0 }
+    /// A row not measured yet (it is just arriving) counts as tall as a measured one, so the bar
+    /// does not first animate to a smaller height.
+    private func rowHeight(_ r: NotificationRow) -> CGFloat { heights[r.key] ?? heights.values.min() ?? 0 }
 
     /// The chosen height, kept between one row and all rows (and the window's share).
     private func scrollHeight(_ rows: [NotificationRow]) -> CGFloat {
@@ -556,19 +558,26 @@ struct BannersView: View {
         .onPreferenceChange(RowHeights.self) { heights = $0 }
         .onPreferenceChange(ButtonWidth.self) { buttonWidth = $0 }
         .onPreferenceChange(Probe.self) { onProbe?($0) }
+        // A row sliding in from the top stays inside the bar.
+        .clipped()
     }
 
     private func stack(_ rows: [NotificationRow], hidden: Int) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.key) { i, row in
-                // A 1 pt line between neighbouring rows, none above the first or below the last.
-                if i > 0 {
-                    Rectangle().fill(theme.border).frame(height: 1)
-                        .accessibilityHidden(true)
-                        .probe("divider:\(i)")
+            ForEach(Array(rows.enumerated()), id: \.element.motionKey) { i, row in
+                VStack(spacing: 0) {
+                    // A 1 pt line between neighbouring rows, none above the first or below the last.
+                    if i > 0 {
+                        Rectangle().fill(theme.border).frame(height: 1)
+                            .accessibilityHidden(true)
+                            .probe("divider:\(i)")
+                    }
+                    rowView(row, inset: i == 0 && hidden > 0 ? buttonWidth : 0)
+                        .background(GeometryReader { Color.clear.preference(key: RowHeights.self, value: [row.key: $0.size.height]) })
                 }
-                rowView(row, inset: i == 0 && hidden > 0 ? buttonWidth : 0)
-                    .background(GeometryReader { Color.clear.preference(key: RowHeights.self, value: [row.key: $0.size.height]) })
+                // A row slides out from behind the ones above it.
+                .zIndex(Double(-i))
+                .transition(.banner)
             }
         }
     }

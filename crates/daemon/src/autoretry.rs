@@ -210,6 +210,27 @@ fn is_network_failure(reason: &str) -> bool {
     reason.contains(crate::net::SUITE_REASON)
         || reason.contains(mason_core::AGENT_UNREACHABLE)
         || crate::net::log_failure(reason).is_some()
+        || crate::net::certificate_failure(reason).is_some()
+}
+
+/// The one alert of a network outage; `certificate` is git's or curl's line when a certificate
+/// did not verify, which waiting may not cure.
+fn outage_text(minutes: u64, tasks: &[u64], certificate: Option<&str>) -> String {
+    let tasks = if tasks.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = tasks.iter().map(|t| format!("#{t}")).collect();
+        format!("; tasks touched: {}", list.join(", "))
+    };
+    let mut text = format!(
+        "Network outage: several network failures within {minutes} minutes{tasks}. Landing waits and retries by itself"
+    );
+    if let Some(line) = certificate {
+        text.push_str(&format!(
+            ". A certificate does not verify, which waiting may not cure: {line}"
+        ));
+    }
+    text
 }
 
 /// The network failures inside the window as one burst, whatever their project or wording:
@@ -253,18 +274,23 @@ pub fn burst_alerts(d: &Daemon, w: &World) -> (Vec<(String, String, String)>, Ve
     let mut out = vec![];
     let mut covered = vec![];
     if let Some(b) = outage(&d.net.all(), &failed, now, window, min) {
-        let tasks = if b.tasks.is_empty() {
-            String::new()
-        } else {
-            let list: Vec<String> = b.tasks.iter().map(|t| format!("#{t}")).collect();
-            format!("; tasks touched: {}", list.join(", "))
-        };
+        // A certificate failure may last, so the owner is shown the line (#4117): from a failed
+        // task's reason, or from a batch held for it.
+        let since = now.saturating_sub(window.as_millis() as u64);
+        let held = d.store.batches(None, 20).unwrap_or_default();
+        let certificate = failed
+            .iter()
+            .map(|f| f.reason.as_str())
+            .chain(
+                held.iter()
+                    .filter(|b| b.finished_at.is_some_and(|t| t >= since))
+                    .map(|b| b.note.as_str()),
+            )
+            .find_map(crate::net::certificate_failure);
         out.push((
             "network-outage".to_string(),
             "environment".to_string(),
-            format!(
-                "Network outage: several network failures within {minutes} minutes{tasks}. Landing waits and retries by itself"
-            ),
+            outage_text(minutes, &b.tasks, certificate.as_deref()),
         ));
         failed.retain(|f| !is_network_failure(&f.reason));
         covered = b.tasks;
@@ -436,6 +462,17 @@ pub fn spawn(d: &Arc<Daemon>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outage_alert_shows_the_certificate_line() {
+        let line = "curl: (60) SSL certificate problem: unable to get local issuer certificate";
+        let note = format!("waiting for the network: suite `x`: could not reach the network: {line}");
+        let found = crate::net::certificate_failure(&note);
+        assert_eq!(found.as_deref(), Some(line));
+        let text = outage_text(10, &[7], found.as_deref());
+        assert!(text.contains("tasks touched: #7") && text.ends_with(line), "{text}");
+        assert!(!outage_text(10, &[], None).contains("certificate"));
+    }
 
     #[test]
     fn a_failure_logged_without_a_class_is_classified_from_its_reason() {
