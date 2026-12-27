@@ -15,7 +15,7 @@ public struct LandingBatchStepRow: Equatable {
     public let duration: String
     /// "passed", "red", "landed", "parked", "running", ...
     public let outcome: String
-    /// "good", "bad" or "neutral" (the same classes as the history rows).
+    /// "good", "bad", "warn" or "neutral" (the classes of the history rows, and warning yellow).
     public let tone: String
     public let open: Bool
 }
@@ -57,6 +57,7 @@ public enum LandingBatchSteps {
         if !s.outcome.isEmpty {
             switch s.outcome {
             case "landed": return (s.outcome, "good")
+            case "warned", "warn": return ("passed with warnings", "warn")
             case "parked", "failed", "abandoned", "interrupted": return (s.outcome, "bad")
             default: return (s.outcome, "neutral")
             }

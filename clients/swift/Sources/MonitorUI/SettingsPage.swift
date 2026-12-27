@@ -27,6 +27,7 @@ struct SettingsPage: View {
                     tracker(s)
                     placement(s)
                     inFlight(s)
+                    TestGroupsSection(model: model, snapshot: s)
                     approvals()
                 } else {
                     Text("Loading the project's settings.").font(theme.body()).foregroundStyle(theme.muted)

@@ -115,6 +115,7 @@ pub fn projects(ctx: &Ctx) -> ProjectsView {
             releases: release_failures,
             holds: card_landing.map_or_else(Vec::new, |c| c.holds.clone()),
             drain_hold: card_landing.is_some_and(|c| !c.drain_hold.is_empty()),
+            ci_warn: ci.state == "warn" || ci.full_state == "warn",
             testing_pause: card_landing
                 .and_then(|c| c.testing_pause.as_ref())
                 .is_some_and(|t| t.active),
@@ -323,12 +324,12 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         interval,
     );
     let f = r.full.unwrap_or_default();
-    let full_line = if f.state == "settled" {
+    let full_line = if f.state == "settled" || f.state == "warn" {
         f.line
     } else {
         String::new()
     };
-    CiStatus {
+    let mut out = CiStatus {
         state: r.state,
         line: r.line,
         url: r.url,
@@ -341,5 +342,24 @@ fn ci_card(d: &Daemon, p: &crate::config::ProjectCfg) -> CiStatus {
         full_behind: f.behind,
         full_running: f.running,
         full_line,
+    };
+    // MASON's own full test (no CI run to read) keeps its warning on the run's row.
+    if out.full_state.is_empty() {
+        let row = ctx.d.store.last_full_test(&p.id).ok().flatten();
+        let said = row.as_ref().and_then(|r| {
+            let at = r.note.find(crate::warnred::WARNING)?;
+            Some((r, r.note[at..].to_string()))
+        });
+        if let Some((row, said)) = said {
+            out.full_state = "warn".into();
+            out.full_sha.clone_from(&row.commit);
+            out.full_since_ms = row.started_ms;
+            out.full_line.clone_from(&said);
+            if matches!(out.state.as_str(), "" | "none" | "green") {
+                out.state = "warn".into();
+                out.line = said;
+            }
+        }
     }
+    out
 }
