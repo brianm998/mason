@@ -171,6 +171,11 @@ pub struct DaemonJudge {
 }
 
 impl Judge for DaemonJudge {
+    fn log_dir(&self) -> Option<std::path::PathBuf> {
+        let logs = self.d.cfg.data_dir.join("releases").join("logs");
+        Some(logs.join(self.pid.0.to_string()))
+    }
+
     fn registration_file(&self) -> Option<String> {
         let p = self.d.project(self.pid)?;
         let file = p.config_dir.join("projects").join(format!("{}.toml", p.id));

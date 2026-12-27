@@ -40,6 +40,10 @@ pub trait Judge: Send + Sync {
     fn registration_file(&self) -> Option<String> {
         None
     }
+    /// The folder the project's release logs are kept in.
+    fn log_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 pub struct GitHost {
@@ -231,6 +235,11 @@ impl Host for GitHost {
         self.judge
             .registration_file()
             .unwrap_or_else(|| "the project's registration file".into())
+    }
+
+    fn log_path(&self, train: &str, build: u64) -> Option<String> {
+        let file = format!("{}-{build}.log", train.replace(['/', '\\'], "_"));
+        Some(self.judge.log_dir()?.join(file).display().to_string())
     }
 
     fn now_ms(&self) -> u64 {
